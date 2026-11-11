@@ -143,7 +143,9 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
     pub async fn set_initial_state(&self) -> LbResult<()> {
         if self.get_account().is_ok() {
-            self.spawn_refresh_cap().await;
+            if self.config.background_work {
+                self.spawn_refresh_cap().await;
+            }
             let usage = self.get_usage().await.log_and_ignore();
             let mut current = self.status.current_status.write().await;
             if let Some(usage) = usage {
