@@ -28,6 +28,19 @@ pub enum AccountPanel {
     Upgrade {
         stage: UpgradeStage,
     },
+    SubAccounts,
+    NewSubAccount {
+        label: String,
+    },
+    SubAccount {
+        username: String,
+    },
+    SubAccountKeys {
+        username: String,
+    },
+    DeleteSubAccount {
+        username: String,
+    },
 }
 
 /// SI byte label (1000-based), matching lb `bytes_to_human` so caps read as 30 GB.
