@@ -1,10 +1,13 @@
 use libsecp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::model::file_metadata::DocumentHmac;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Diff {
+    pub doc_id: Uuid,
+    pub base: Option<DocumentHmac>,
     pub hmac: DocumentHmac,
     pub seq: u64,
     pub author: PublicKey,

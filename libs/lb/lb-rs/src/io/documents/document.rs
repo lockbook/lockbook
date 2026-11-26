@@ -90,7 +90,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             return Ok((None, vec![]));
         }
         let view = DocView::init(&Config::default().log_location(log_dir))?;
-        let content = read_latest(&doc_dir, &key, &view)?;
+        let content = read_latest(id, &doc_dir, &key, &view)?;
         Ok((view.latest, content))
     }
 
@@ -108,9 +108,11 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             return Err(LbErrKind::ReReadRequired.into());
         }
 
-        let old = read_latest(&doc_dir, &key, &view)?;
+        let old = read_latest(id, &doc_dir, &key, &view)?;
         let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &old, content);
         let diff = Diff {
+            doc_id: id,
+            base: old_hmac,
             hmac: document_hmac(&key, content)?,
             seq: tx.seq_no,
             author: self.keychain.get_pk()?,
@@ -140,20 +142,24 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     }
 }
 
-fn read_latest(doc_dir: &Path, key: &AESKey, view: &DocView) -> LbResult<DecryptedDocument> {
+fn read_latest(
+    id: Uuid, doc_dir: &Path, key: &AESKey, view: &DocView,
+) -> LbResult<DecryptedDocument> {
     let mut content = match &view.last_snapshot {
         Some(snapshot) => read_snapshot(&doc_dir.join("chunks"), key, snapshot)?,
         None => vec![],
     };
+    let mut current = view.last_snapshot.as_ref().map(|s| s.hmac);
 
     for (seq, hmac) in &view.diffs {
         let bytes = fs::read(doc_dir.join("diffs").join(seq.to_string()))?;
         let signed: ECSigned<AESEncrypted<Diff>> = bincode::deserialize(&bytes).map_unexpected()?;
         let diff = symkey::decrypt(key, &signed.timestamped_value.value)?;
-        if diff.seq != *seq || diff.hmac != *hmac {
+        if diff.doc_id != id || diff.base != current || diff.seq != *seq || diff.hmac != *hmac {
             return Err(LbErrKind::Unexpected("diff does not match the log".into()).into());
         }
         DiffOp::apply(&diff.ops, &mut content);
+        current = Some(diff.hmac);
     }
 
     if let Some(latest) = view.latest {
