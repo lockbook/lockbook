@@ -8,11 +8,12 @@ use uuid::Uuid;
 use crate::Lb;
 use crate::io::docs::LocalDocuments;
 use crate::io::server::Server;
-use crate::model::crypto::{AESEncrypted, AESKey, DecryptedDocument, EncryptedDocument};
+use crate::model::clock::get_time;
+use crate::model::crypto::{AESEncrypted, AESKey, DecryptedDocument, ECSigned, EncryptedDocument};
 use crate::model::errors::{LbErrKind, LbResult, Unexpected};
 use crate::model::file_metadata::DocumentHmac;
 use crate::model::secret_filename::HmacSha256;
-use crate::model::symkey;
+use crate::model::{pubkey, symkey};
 use crate::service::documents::{
     compress_encrypt_document, decrypt_decompress_document, document_hmac,
 };
@@ -112,16 +113,23 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let diff = Diff {
             hmac: document_hmac(&key, content)?,
             seq: tx.seq_no,
+            author: self.keychain.get_pk()?,
             ops: DiffOp::from_similar(&ops, content),
         };
 
         let dir = doc_dir.join("diffs");
         fs::create_dir_all(&dir)?;
         let encrypted = symkey::encrypt(&key, &diff)?;
+        let signed = pubkey::sign(
+            &self.keychain.get_account()?.private_key,
+            &diff.author,
+            encrypted,
+            get_time,
+        )?;
         let path = dir.join(diff.seq.to_string());
         let pending = dir.join(format!("{}.{}.pending", diff.seq, Uuid::new_v4()));
         let mut f = fs::File::create(&pending)?;
-        f.write_all(&bincode::serialize(&encrypted).map_unexpected()?)?;
+        f.write_all(&bincode::serialize(&signed).map_unexpected()?)?;
         f.sync_all()?;
         fs::rename(&pending, &path)?;
 
@@ -140,8 +148,8 @@ fn read_latest(doc_dir: &Path, key: &AESKey, view: &DocView) -> LbResult<Decrypt
 
     for (seq, hmac) in &view.diffs {
         let bytes = fs::read(doc_dir.join("diffs").join(seq.to_string()))?;
-        let encrypted: AESEncrypted<Diff> = bincode::deserialize(&bytes).map_unexpected()?;
-        let diff = symkey::decrypt(key, &encrypted)?;
+        let signed: ECSigned<AESEncrypted<Diff>> = bincode::deserialize(&bytes).map_unexpected()?;
+        let diff = symkey::decrypt(key, &signed.timestamped_value.value)?;
         if diff.seq != *seq || diff.hmac != *hmac {
             return Err(LbErrKind::Unexpected("diff does not match the log".into()).into());
         }

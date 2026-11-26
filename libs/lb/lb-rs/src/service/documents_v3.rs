@@ -13,10 +13,6 @@ use crate::model::validate;
 use super::events::Actor;
 
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
-    pub fn new_document(&self, id: Uuid) {
-        let _ = id;
-    }
-
     pub(crate) async fn read_v3(
         &self, id: Uuid, key: AESKey,
     ) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
