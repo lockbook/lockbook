@@ -25,12 +25,15 @@ use crate::config::{
     AdminConfig, AppleConfig, BillingConfig, Config, Environment, FeatureFlags, FilesConfig,
     GoogleConfig, IndexDbConf, MetricsConfig, ServerConfig, StripeConfig,
 };
+use crate::doc_log_service::{check_entry, entries_after};
 use crate::document_service::DocumentService;
 use crate::schema::ServerDb;
 use crate::utils::get_build_info;
 use crate::{RequestContext, ServerError, ServerState};
 use lb_rs::io::docs::DocumentStore;
-use lb_rs::model::errors::LbResult;
+use lb_rs::io::documents::diff::Diff;
+use lb_rs::io::documents::doc_log::{DocEntry, DocOp, DocView};
+use lb_rs::model::errors::{LbErrKind, LbResult};
 
 /// A server whose index and documents live in memory, with no billing.
 pub type InMemoryServer = ServerState<Nop, Nop, Nop, InMemDocuments>;
@@ -146,12 +149,46 @@ fn in_process_config() -> Config {
 #[derive(Clone, Default)]
 pub struct InMemDocuments {
     docs: Arc<Mutex<HashMap<(Uuid, DocumentHmac), EncryptedDocument>>>,
+    v3: Arc<Mutex<HashMap<Uuid, MemDoc>>>,
+}
+
+struct MemDoc {
+    view: DocView,
+    chunks: HashMap<DocumentHmac, EncryptedDocument>,
+    diffs: HashMap<u64, Diff>,
+}
+
+impl MemDoc {
+    fn new(ops: Vec<DocOp>) -> LbResult<Self> {
+        let mut view = DocView::init(&db_rs::config::Config::in_memory())?;
+        let tx = view.write_tx()?;
+        for op in ops {
+            view.push(op);
+        }
+        tx.end_tx(&mut view)?;
+        Ok(Self { view, chunks: HashMap::new(), diffs: HashMap::new() })
+    }
 }
 
 impl InMemDocuments {
     /// A store holding these documents, sharing nothing with this one.
     pub fn copy(&self) -> Self {
-        Self { docs: Arc::new(Mutex::new(self.docs.lock().unwrap().clone())) }
+        let v3 = self
+            .v3
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, doc)| {
+                let mut copy = MemDoc::new(doc.view.ops()).expect("an in-memory log copies");
+                copy.chunks = doc.chunks.clone();
+                copy.diffs = doc.diffs.clone();
+                (*id, copy)
+            })
+            .collect();
+        Self {
+            docs: Arc::new(Mutex::new(self.docs.lock().unwrap().clone())),
+            v3: Arc::new(Mutex::new(v3)),
+        }
     }
 }
 
@@ -184,6 +221,57 @@ impl DocumentService for InMemDocuments {
     fn get_path(&self, id: Uuid, hmac: DocumentHmac) -> PathBuf {
         let hmac = base64::encode_config(hmac, base64::URL_SAFE);
         PathBuf::from(format!("memory/{id}-{hmac}"))
+    }
+
+    fn put_chunk(&self, id: Uuid, hmac: DocumentHmac, chunk: &EncryptedDocument) -> LbResult<()> {
+        let mut v3 = self.v3.lock().unwrap();
+        let doc = match v3.entry(id) {
+            std::collections::hash_map::Entry::Occupied(doc) => doc.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(MemDoc::new(vec![])?),
+        };
+        doc.chunks.insert(hmac, chunk.clone());
+        Ok(())
+    }
+
+    fn get_chunk(&self, id: Uuid, hmac: DocumentHmac) -> LbResult<Option<EncryptedDocument>> {
+        Ok(self
+            .v3
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|doc| doc.chunks.get(&hmac).cloned()))
+    }
+
+    fn push_entry(&self, id: Uuid, entry: DocEntry) -> LbResult<Result<u64, DocLogError>> {
+        let mut v3 = self.v3.lock().unwrap();
+        let doc = match v3.entry(id) {
+            std::collections::hash_map::Entry::Occupied(doc) => doc.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot.insert(MemDoc::new(vec![])?),
+        };
+        let tx = doc.view.write_tx()?;
+        if let Err(err) = check_entry(&doc.view, id, &entry, |hmac| doc.chunks.contains_key(hmac)) {
+            return Ok(Err(err));
+        }
+        if let DocEntry::Diff(diff) = &entry {
+            doc.diffs.insert(diff.seq, diff.clone());
+        }
+        doc.view.push(entry.op());
+        tx.end_tx(&mut doc.view)?;
+        Ok(Ok(doc.view.head))
+    }
+
+    fn get_log(&self, id: Uuid, after: u64) -> LbResult<(u64, Vec<DocEntry>)> {
+        let v3 = self.v3.lock().unwrap();
+        let Some(doc) = v3.get(&id) else {
+            return Ok((0, vec![]));
+        };
+        let entries = entries_after(&doc.view, after, |seq| {
+            doc.diffs
+                .get(&seq)
+                .cloned()
+                .ok_or_else(|| LbErrKind::Unexpected(format!("diff {seq} missing")).into())
+        })?;
+        Ok((doc.view.head, entries))
     }
 }
 
@@ -260,6 +348,38 @@ where
         &self, account: &Account, request: GetDocRequest,
     ) -> ApiResult<GetDocRequest> {
         ServerState::get_document(self, context(account, request))
+            .await
+            .map_err(api_error)
+    }
+
+    async fn put_doc_chunk(
+        &self, account: &Account, request: PutChunkRequest,
+    ) -> ApiResult<PutChunkRequest> {
+        ServerState::put_doc_chunk(self, context(account, request))
+            .await
+            .map_err(api_error)
+    }
+
+    async fn get_doc_chunk(
+        &self, account: &Account, request: GetChunkRequest,
+    ) -> ApiResult<GetChunkRequest> {
+        ServerState::get_doc_chunk(self, context(account, request))
+            .await
+            .map_err(api_error)
+    }
+
+    async fn push_doc_entry(
+        &self, account: &Account, request: PushDocRequest,
+    ) -> ApiResult<PushDocRequest> {
+        ServerState::push_doc_entry(self, context(account, request))
+            .await
+            .map_err(api_error)
+    }
+
+    async fn get_doc_log(
+        &self, account: &Account, request: GetDocLogRequest,
+    ) -> ApiResult<GetDocLogRequest> {
+        ServerState::get_doc_log(self, context(account, request))
             .await
             .map_err(api_error)
     }

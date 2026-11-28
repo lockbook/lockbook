@@ -60,6 +60,22 @@ pub trait Server: Clone + MaybeSend + MaybeSync + 'static {
         &self, account: &Account, request: GetDocRequest,
     ) -> impl Future<Output = ApiResult<GetDocRequest>> + MaybeSend;
 
+    fn put_doc_chunk(
+        &self, account: &Account, request: PutChunkRequest,
+    ) -> impl Future<Output = ApiResult<PutChunkRequest>> + MaybeSend;
+
+    fn get_doc_chunk(
+        &self, account: &Account, request: GetChunkRequest,
+    ) -> impl Future<Output = ApiResult<GetChunkRequest>> + MaybeSend;
+
+    fn push_doc_entry(
+        &self, account: &Account, request: PushDocRequest,
+    ) -> impl Future<Output = ApiResult<PushDocRequest>> + MaybeSend;
+
+    fn get_doc_log(
+        &self, account: &Account, request: GetDocLogRequest,
+    ) -> impl Future<Output = ApiResult<GetDocLogRequest>> + MaybeSend;
+
     fn get_public_key(
         &self, account: &Account, request: GetPublicKeyRequest,
     ) -> impl Future<Output = ApiResult<GetPublicKeyRequest>> + MaybeSend;

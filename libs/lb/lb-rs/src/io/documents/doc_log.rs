@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::file_metadata::DocumentHmac;
 
+use super::diff::Diff;
 use super::snapshot::Snapshot;
+use super::version::SignedVersion;
 
 #[derive(Default)]
 pub struct DocView {
@@ -24,12 +26,75 @@ pub struct DocView {
 pub enum DocOp {
     SnapshotWritten(Snapshot),
     DiffWritten { seq: u64, hmac: DocumentHmac },
+    Trimmed { through: u64 },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum DocEntry {
+    Snapshot(Snapshot),
+    Diff(Diff),
+}
+
+impl DocEntry {
+    pub fn seq(&self) -> u64 {
+        match self {
+            DocEntry::Snapshot(snapshot) => snapshot.seq,
+            DocEntry::Diff(diff) => diff.seq,
+        }
+    }
+
+    pub fn version(&self) -> &SignedVersion {
+        match self {
+            DocEntry::Snapshot(snapshot) => &snapshot.version,
+            DocEntry::Diff(diff) => &diff.version,
+        }
+    }
+
+    pub fn op(&self) -> DocOp {
+        match self {
+            DocEntry::Snapshot(snapshot) => DocOp::SnapshotWritten(snapshot.clone()),
+            DocEntry::Diff(diff) => DocOp::DiffWritten {
+                seq: diff.seq,
+                hmac: diff.version.timestamped_value.value.hmac,
+            },
+        }
+    }
 }
 
 impl DocView {
     pub fn push(&mut self, op: DocOp) {
         self.apply(&op);
         self.pending.push(op);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.last_snapshot.is_none() && self.diffs.is_empty()
+    }
+
+    pub fn hmac_at(&self, seq: u64) -> Option<DocumentHmac> {
+        match &self.last_snapshot {
+            Some(snapshot) if snapshot.seq == seq => {
+                Some(snapshot.version.timestamped_value.value.hmac)
+            }
+            _ => self
+                .diffs
+                .iter()
+                .find(|(s, _)| *s == seq)
+                .map(|(_, hmac)| *hmac),
+        }
+    }
+
+    pub fn ops(&self) -> Vec<DocOp> {
+        self.last_snapshot
+            .clone()
+            .map(DocOp::SnapshotWritten)
+            .into_iter()
+            .chain(
+                self.diffs
+                    .iter()
+                    .map(|&(seq, hmac)| DocOp::DiffWritten { seq, hmac }),
+            )
+            .collect()
     }
 
     fn apply(&mut self, op: &DocOp) {
@@ -44,6 +109,19 @@ impl DocView {
                 self.head = *seq;
                 self.latest = Some(*hmac);
                 self.diffs.push((*seq, *hmac));
+            }
+            DocOp::Trimmed { through } => {
+                if self
+                    .last_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.seq <= *through)
+                {
+                    self.last_snapshot = None;
+                }
+                self.diffs.retain(|(seq, _)| seq > through);
+                if self.is_empty() {
+                    self.latest = None;
+                }
             }
         }
     }
@@ -85,18 +163,7 @@ impl View for DocView {
     }
 
     fn generate_snapshot(&mut self) -> Result<Vec<u8>> {
-        let ops: Vec<DocOp> = self
-            .last_snapshot
-            .clone()
-            .map(DocOp::SnapshotWritten)
-            .into_iter()
-            .chain(
-                self.diffs
-                    .iter()
-                    .map(|&(seq, hmac)| DocOp::DiffWritten { seq, hmac }),
-            )
-            .collect();
-        bincode::serialize(&ops)
+        bincode::serialize(&self.ops())
             .map_err(|err| Error::Io(io::Error::new(io::ErrorKind::InvalidData, err)))
     }
 }

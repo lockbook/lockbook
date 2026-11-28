@@ -1,0 +1,171 @@
+use crate::ServerError::ClientError;
+use crate::billing::app_store_client::AppStoreClient;
+use crate::billing::google_play_client::GooglePlayClient;
+use crate::billing::stripe_client::StripeClient;
+use crate::document_service::{DocumentService, stored};
+use crate::guard::ServerTx;
+use crate::{RequestContext, ServerError, ServerState};
+use lb_rs::io::documents::diff::Diff;
+use lb_rs::io::documents::doc_log::{DocEntry, DocView};
+use lb_rs::io::documents::snapshot::CHUNK_SIZE;
+use lb_rs::model::access_info::UserAccessMode;
+use lb_rs::model::api::*;
+use lb_rs::model::errors::LbResult;
+use lb_rs::model::file_like::FileLike;
+use lb_rs::model::file_metadata::{DocumentHmac, FileType, Owner};
+use lb_rs::model::pubkey;
+use lb_rs::model::server_tree::ServerTree;
+use lb_rs::model::tree_like::TreeLike;
+use uuid::Uuid;
+
+const MAX_CHUNK_BYTES: usize = CHUNK_SIZE + 64 * 1024;
+
+pub fn check_entry(
+    view: &DocView, id: Uuid, entry: &DocEntry, has_chunk: impl Fn(&DocumentHmac) -> bool,
+) -> Result<(), DocLogError> {
+    if entry.seq() != view.head + 1 {
+        return Err(DocLogError::Behind { head: view.head });
+    }
+    if entry.version().timestamped_value.value.base != view.latest {
+        return Err(DocLogError::BaseMismatch);
+    }
+    match entry {
+        DocEntry::Diff(diff) => {
+            if diff.doc_id != id {
+                return Err(DocLogError::WrongDocument);
+            }
+        }
+        DocEntry::Snapshot(snapshot) => {
+            let missing: Vec<DocumentHmac> = snapshot
+                .chunks
+                .iter()
+                .map(|chunk| chunk.hmac)
+                .filter(|hmac| !has_chunk(hmac))
+                .collect();
+            if !missing.is_empty() {
+                return Err(DocLogError::ChunksMissing(missing));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn entries_after(
+    view: &DocView, after: u64, read_diff: impl Fn(u64) -> LbResult<Diff>,
+) -> LbResult<Vec<DocEntry>> {
+    let mut entries = vec![];
+    let mut from = after;
+    if let Some(snapshot) = &view.last_snapshot {
+        if snapshot.seq > after {
+            entries.push(DocEntry::Snapshot(snapshot.clone()));
+            from = snapshot.seq;
+        }
+    }
+    for (seq, _) in &view.diffs {
+        if *seq > from {
+            entries.push(DocEntry::Diff(read_diff(*seq)?));
+        }
+    }
+    Ok(entries)
+}
+
+impl<S, A, G, D> ServerState<S, A, G, D>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
+    async fn doc_access(
+        &self, requester: Owner, id: Uuid, write: bool,
+    ) -> Result<(), ServerError<DocLogError>> {
+        let mut lock = self.index_db.lock().await;
+        let mut tx = ServerTx::begin(&mut lock)?;
+        let db = &mut *tx;
+        let meta_exists = db.metas.get(&id).is_some();
+        let mut tree = ServerTree::new(
+            requester,
+            &mut db.owned_files,
+            &mut db.shared_files,
+            &mut db.file_children,
+            &mut db.metas,
+        )?
+        .to_lazy();
+
+        let Some(file_type) = tree.maybe_find(&id).map(|file| file.file_type()) else {
+            return Err(ClientError(if meta_exists {
+                DocLogError::NotPermissioned
+            } else {
+                DocLogError::DocumentNotFound
+            }));
+        };
+        if file_type != FileType::Document {
+            return Err(ClientError(DocLogError::DocumentNotFound));
+        }
+        if tree.calculate_deleted(&id)? {
+            return Err(ClientError(DocLogError::DocumentDeleted));
+        }
+        if write
+            && !matches!(
+                tree.access_mode(requester, &id)?,
+                Some(UserAccessMode::Write | UserAccessMode::Owner)
+            )
+        {
+            return Err(ClientError(DocLogError::NotPermissioned));
+        }
+        tx.end()?;
+        Ok(())
+    }
+
+    pub async fn put_doc_chunk(
+        &self, context: RequestContext<PutChunkRequest>,
+    ) -> Result<(), ServerError<DocLogError>> {
+        let PutChunkRequest { id, hmac, chunk } = context.request;
+        if chunk.value.len() > MAX_CHUNK_BYTES {
+            return Err(ClientError(DocLogError::ChunkTooLarge));
+        }
+        self.doc_access(Owner(context.public_key), id, true).await?;
+        self.document_service
+            .put_chunk(id, hmac, &chunk)
+            .map_err(stored)
+    }
+
+    pub async fn get_doc_chunk(
+        &self, context: RequestContext<GetChunkRequest>,
+    ) -> Result<GetChunkResponse, ServerError<DocLogError>> {
+        let GetChunkRequest { id, hmac } = context.request;
+        self.doc_access(Owner(context.public_key), id, false)
+            .await?;
+        match self.document_service.get_chunk(id, hmac).map_err(stored)? {
+            Some(chunk) => Ok(GetChunkResponse { chunk }),
+            None => Err(ClientError(DocLogError::ChunkNotFound)),
+        }
+    }
+
+    pub async fn push_doc_entry(
+        &self, context: RequestContext<PushDocRequest>,
+    ) -> Result<PushDocResponse, ServerError<DocLogError>> {
+        let PushDocRequest { id, entry } = context.request;
+        let version = entry.version();
+        if version.public_key != context.public_key || pubkey::verify_signature(version).is_err() {
+            return Err(ClientError(DocLogError::BadSignature));
+        }
+        self.doc_access(Owner(context.public_key), id, true).await?;
+        let head = self
+            .document_service
+            .push_entry(id, entry)
+            .map_err(stored)?
+            .map_err(ClientError)?;
+        Ok(PushDocResponse { head })
+    }
+
+    pub async fn get_doc_log(
+        &self, context: RequestContext<GetDocLogRequest>,
+    ) -> Result<GetDocLogResponse, ServerError<DocLogError>> {
+        let GetDocLogRequest { id, after } = context.request;
+        self.doc_access(Owner(context.public_key), id, false)
+            .await?;
+        let (head, entries) = self.document_service.get_log(id, after).map_err(stored)?;
+        Ok(GetDocLogResponse { head, entries })
+    }
+}
