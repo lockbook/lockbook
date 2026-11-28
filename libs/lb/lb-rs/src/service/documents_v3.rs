@@ -31,7 +31,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     ) -> LbResult<DocumentHmac> {
         let snapshot = self.safe_write_snapshot(id, key, old_hmac, content.to_vec())?;
         self.events.doc_written(id, Actor::User(origin));
-        Ok(snapshot.hmac)
+        Ok(snapshot.version.timestamped_value.value.hmac)
     }
 
     pub async fn safe_write_diff(

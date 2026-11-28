@@ -1,17 +1,17 @@
-use libsecp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::file_metadata::DocumentHmac;
+use super::version::SignedVersion;
+use crate::model::crypto::AESEncrypted;
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub type EncryptedDiff = AESEncrypted<Vec<DiffOp>>;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Diff {
     pub doc_id: Uuid,
-    pub base: Option<DocumentHmac>,
-    pub hmac: DocumentHmac,
     pub seq: u64,
-    pub author: PublicKey,
-    pub ops: Vec<DiffOp>,
+    pub version: SignedVersion,
+    pub ops: EncryptedDiff,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

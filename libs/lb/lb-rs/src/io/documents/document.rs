@@ -9,7 +9,7 @@ use crate::Lb;
 use crate::io::docs::LocalDocuments;
 use crate::io::server::Server;
 use crate::model::clock::get_time;
-use crate::model::crypto::{AESEncrypted, AESKey, DecryptedDocument, ECSigned, EncryptedDocument};
+use crate::model::crypto::{AESKey, DecryptedDocument, EncryptedDocument};
 use crate::model::errors::{LbErrKind, LbResult, Unexpected};
 use crate::model::file_metadata::DocumentHmac;
 use crate::model::secret_filename::HmacSha256;
@@ -25,6 +25,7 @@ use db_rs::config::Config;
 use super::diff::{Diff, DiffOp};
 use super::doc_log::{DocOp, DocView};
 use super::snapshot::{CHUNK_SIZE, Chunk, Snapshot};
+use super::version::{SignedVersion, Version};
 
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
     pub fn write_snapshot(&self, id: Uuid, key: AESKey, content: Vec<u8>) -> LbResult<Snapshot> {
@@ -74,7 +75,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         }
 
         let hmac = whole.finalize().into_bytes().into();
-        let snapshot = Snapshot { hmac, chunks };
+        let version = self.sign_version(view.latest, hmac)?;
+        let snapshot = Snapshot { seq: view.head + 1, version, chunks };
         view.push(DocOp::SnapshotWritten(snapshot.clone()));
         tx.end_tx(&mut view)?;
 
@@ -110,35 +112,34 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         let old = read_latest(id, &doc_dir, &key, &view)?;
         let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &old, content);
+        let hmac = document_hmac(&key, content)?;
         let diff = Diff {
             doc_id: id,
-            base: old_hmac,
-            hmac: document_hmac(&key, content)?,
-            seq: tx.seq_no,
-            author: self.keychain.get_pk()?,
-            ops: DiffOp::from_similar(&ops, content),
+            seq: view.head + 1,
+            version: self.sign_version(old_hmac, hmac)?,
+            ops: symkey::encrypt(&key, &DiffOp::from_similar(&ops, content))?,
         };
 
         let dir = doc_dir.join("diffs");
         fs::create_dir_all(&dir)?;
-        let encrypted = symkey::encrypt(&key, &diff)?;
-        let signed = pubkey::sign(
-            &self.keychain.get_account()?.private_key,
-            &diff.author,
-            encrypted,
-            get_time,
-        )?;
         let path = dir.join(diff.seq.to_string());
         let pending = dir.join(format!("{}.{}.pending", diff.seq, Uuid::new_v4()));
         let mut f = fs::File::create(&pending)?;
-        f.write_all(&bincode::serialize(&signed).map_unexpected()?)?;
+        f.write_all(&bincode::serialize(&diff).map_unexpected()?)?;
         f.sync_all()?;
         fs::rename(&pending, &path)?;
 
-        view.push(DocOp::DiffWritten { seq: diff.seq, hmac: diff.hmac });
+        view.push(DocOp::DiffWritten { seq: diff.seq, hmac });
         tx.end_tx(&mut view)?;
 
-        Ok(diff.hmac)
+        Ok(hmac)
+    }
+
+    fn sign_version(
+        &self, base: Option<DocumentHmac>, hmac: DocumentHmac,
+    ) -> LbResult<SignedVersion> {
+        let account = self.keychain.get_account()?;
+        pubkey::sign(&account.private_key, &account.public_key(), Version { base, hmac }, get_time)
     }
 }
 
@@ -149,17 +150,21 @@ fn read_latest(
         Some(snapshot) => read_snapshot(&doc_dir.join("chunks"), key, snapshot)?,
         None => vec![],
     };
-    let mut current = view.last_snapshot.as_ref().map(|s| s.hmac);
+    let mut current = view
+        .last_snapshot
+        .as_ref()
+        .map(|s| s.version.timestamped_value.value.hmac);
 
     for (seq, hmac) in &view.diffs {
         let bytes = fs::read(doc_dir.join("diffs").join(seq.to_string()))?;
-        let signed: ECSigned<AESEncrypted<Diff>> = bincode::deserialize(&bytes).map_unexpected()?;
-        let diff = symkey::decrypt(key, &signed.timestamped_value.value)?;
-        if diff.doc_id != id || diff.base != current || diff.seq != *seq || diff.hmac != *hmac {
+        let diff: Diff = bincode::deserialize(&bytes).map_unexpected()?;
+        let version = &diff.version.timestamped_value.value;
+        if diff.doc_id != id || version.base != current || diff.seq != *seq || version.hmac != *hmac
+        {
             return Err(LbErrKind::Unexpected("diff does not match the log".into()).into());
         }
-        DiffOp::apply(&diff.ops, &mut content);
-        current = Some(diff.hmac);
+        DiffOp::apply(&symkey::decrypt(key, &diff.ops)?, &mut content);
+        current = Some(version.hmac);
     }
 
     if let Some(latest) = view.latest {
@@ -188,7 +193,7 @@ fn read_snapshot(dir: &Path, key: &AESKey, snapshot: &Snapshot) -> LbResult<Decr
     }
 
     let hmac: [u8; 32] = whole.finalize().into_bytes().into();
-    if hmac != snapshot.hmac {
+    if hmac != snapshot.version.timestamped_value.value.hmac {
         return Err(LbErrKind::Unexpected("snapshot does not match its hmac".into()).into());
     }
 

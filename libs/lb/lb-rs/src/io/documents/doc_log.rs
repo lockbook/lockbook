@@ -11,6 +11,7 @@ use super::snapshot::Snapshot;
 
 #[derive(Default)]
 pub struct DocView {
+    pub head: u64,
     pub last_snapshot: Option<Snapshot>,
     pub latest: Option<DocumentHmac>,
     pub diffs: Vec<(u64, DocumentHmac)>,
@@ -19,7 +20,7 @@ pub struct DocView {
     pub last_modified: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum DocOp {
     SnapshotWritten(Snapshot),
     DiffWritten { seq: u64, hmac: DocumentHmac },
@@ -34,11 +35,13 @@ impl DocView {
     fn apply(&mut self, op: &DocOp) {
         match op {
             DocOp::SnapshotWritten(snapshot) => {
-                self.latest = Some(snapshot.hmac);
+                self.head = snapshot.seq;
+                self.latest = Some(snapshot.version.timestamped_value.value.hmac);
                 self.last_snapshot = Some(snapshot.clone());
                 self.diffs.clear();
             }
             DocOp::DiffWritten { seq, hmac } => {
+                self.head = *seq;
                 self.latest = Some(*hmac);
                 self.diffs.push((*seq, *hmac));
             }
