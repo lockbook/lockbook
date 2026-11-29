@@ -119,25 +119,26 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         }
 
         let old = read_latest(id, &key, &doc)?;
-        let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &old, content);
-        let hmac = document_hmac(&key, content)?;
-        let diff = Diff {
-            doc_id: id,
-            seq: doc.next_seq(),
-            version: self.sign_version(old_hmac, hmac)?,
-            ops: symkey::encrypt(&key, &DiffOp::from_similar(&ops, content))?,
-        };
-
-        write_file(
-            &doc.dir.join("local").join("diffs"),
-            &diff.seq.to_string(),
-            &bincode::serialize(&diff).map_unexpected()?,
-        )?;
+        let diff = self.make_diff(id, &key, doc.next_seq(), old_hmac, &old, content)?;
+        let hmac = diff.version.timestamped_value.value.hmac;
+        write_diff_file(&doc.dir.join("local"), &diff)?;
         doc.local.push(DocOp::DiffWritten { seq: diff.seq, hmac });
         local_tx.end_tx(&mut doc.local)?;
         base_tx.end_tx(&mut doc.base)?;
 
         Ok(hmac)
+    }
+
+    fn make_diff(
+        &self, id: Uuid, key: &AESKey, seq: u64, base: Option<DocumentHmac>, old: &[u8], new: &[u8],
+    ) -> LbResult<Diff> {
+        let ops = similar::capture_diff_slices(similar::Algorithm::Myers, old, new);
+        Ok(Diff {
+            doc_id: id,
+            seq,
+            version: self.sign_version(base, document_hmac(key, new)?)?,
+            ops: symkey::encrypt(key, &DiffOp::from_similar(&ops, new))?,
+        })
     }
 
     pub fn base_head(&self, id: Uuid) -> LbResult<u64> {
@@ -160,9 +161,9 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 entries.push(DocEntry::Snapshot(snapshot.clone()));
             }
         }
-        for (seq, _) in &doc.local.diffs {
+        for (seq, hmac) in &doc.local.diffs {
             if *seq > doc.base.head {
-                entries.push(DocEntry::Diff(read_diff(&doc.dir.join("local"), *seq)?));
+                entries.push(DocEntry::Diff(read_diff(&doc.dir.join("local"), *seq, hmac)?));
             }
         }
         Ok(entries)
@@ -184,7 +185,10 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         write_file(&dir, &chunk_name(hmac), &bincode::serialize(chunk).map_unexpected()?)
     }
 
-    pub fn apply_to_base(&self, id: Uuid, entries: Vec<DocEntry>) -> LbResult<()> {
+    pub fn apply_to_base(
+        &self, id: Uuid, key: AESKey, entries: Vec<DocEntry>,
+        merge: impl FnOnce(&[u8], &[u8], &[u8]) -> Option<Vec<u8>>,
+    ) -> LbResult<()> {
         let mut doc = Doc::open(self.doc_dir(id))?;
         let base_tx = doc.base.write_tx()?;
         let local_tx = doc.local.write_tx()?;
@@ -226,29 +230,45 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             .chain(doc.local.diffs.iter().map(|(seq, _)| *seq))
             .filter(|seq| *seq <= head);
         let mut trim = false;
+        let mut conflict = false;
         for seq in local_seqs {
             let server = seen.get(&seq).copied().or(doc.base.hmac_at(seq));
             if server.is_none() || server != doc.local.hmac_at(seq) {
-                return Err(LbErrKind::Unexpected(
-                    "local changes conflict with the server's; rebase isn't implemented".into(),
-                )
-                .into());
+                conflict = true;
             }
             trim = true;
         }
 
+        let rebase = if conflict {
+            Some((read_base(id, &key, &doc)?, read_latest(id, &key, &doc)?))
+        } else {
+            None
+        };
+
         for entry in fresh {
             if let DocEntry::Diff(diff) = &entry {
-                write_file(
-                    &doc.dir.join("base").join("diffs"),
-                    &diff.seq.to_string(),
-                    &bincode::serialize(diff).map_unexpected()?,
-                )?;
+                write_diff_file(&doc.dir.join("base"), diff)?;
             }
             doc.base.push(entry.op());
         }
-        if trim {
-            doc.local.push(DocOp::Trimmed { through: head });
+
+        match rebase {
+            None if trim => doc.local.push(DocOp::Trimmed { through: head }),
+            None => {}
+            Some((ancestor, ours)) => {
+                let theirs = read_base(id, &key, &doc)?;
+                let merged = merge(&ancestor, &ours, &theirs).unwrap_or(ours);
+                doc.local.push(DocOp::Trimmed { through: u64::MAX });
+                if merged != theirs {
+                    let seq = doc.base.head + 1;
+                    let diff = self.make_diff(id, &key, seq, doc.base.latest, &theirs, &merged)?;
+                    write_diff_file(&doc.dir.join("local"), &diff)?;
+                    doc.local.push(DocOp::DiffWritten {
+                        seq,
+                        hmac: diff.version.timestamped_value.value.hmac,
+                    });
+                }
+            }
         }
         base_tx.end_tx(&mut doc.base)?;
         local_tx.end_tx(&mut doc.local)?;
@@ -269,24 +289,39 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     }
 }
 
-fn read_diff(side: &Path, seq: u64) -> LbResult<Diff> {
-    let bytes = fs::read(side.join("diffs").join(seq.to_string()))?;
+fn diff_name(seq: u64, hmac: &DocumentHmac) -> String {
+    format!("{seq}.{}", chunk_name(hmac))
+}
+
+fn write_diff_file(side: &Path, diff: &Diff) -> LbResult<()> {
+    let name = diff_name(diff.seq, &diff.version.timestamped_value.value.hmac);
+    write_file(&side.join("diffs"), &name, &bincode::serialize(diff).map_unexpected()?)
+}
+
+fn read_diff(side: &Path, seq: u64, hmac: &DocumentHmac) -> LbResult<Diff> {
+    let bytes = fs::read(side.join("diffs").join(diff_name(seq, hmac)))?;
     bincode::deserialize(&bytes).map_unexpected()
 }
 
+fn read_base(id: Uuid, key: &AESKey, doc: &Doc) -> LbResult<DecryptedDocument> {
+    let mut content = match &doc.base.last_snapshot {
+        Some(snapshot) => read_snapshot(&doc.dir.join("chunks"), key, snapshot)?,
+        None => vec![],
+    };
+    let mut current = doc.base.last_snapshot.as_ref().map(hmac_of);
+    apply_diffs(id, key, &doc.dir.join("base"), &doc.base, &mut content, &mut current)?;
+    if current != doc.base.latest {
+        return Err(LbErrKind::Unexpected("base does not match its log".into()).into());
+    }
+    Ok(content)
+}
+
 fn read_latest(id: Uuid, key: &AESKey, doc: &Doc) -> LbResult<DecryptedDocument> {
-    let chunks = doc.dir.join("chunks");
     let (mut content, mut current) = match &doc.local.last_snapshot {
-        Some(snapshot) => (read_snapshot(&chunks, key, snapshot)?, Some(hmac_of(snapshot))),
-        None => {
-            let mut content = match &doc.base.last_snapshot {
-                Some(snapshot) => read_snapshot(&chunks, key, snapshot)?,
-                None => vec![],
-            };
-            let mut current = doc.base.last_snapshot.as_ref().map(hmac_of);
-            apply_diffs(id, key, &doc.dir.join("base"), &doc.base, &mut content, &mut current)?;
-            (content, current)
+        Some(snapshot) => {
+            (read_snapshot(&doc.dir.join("chunks"), key, snapshot)?, Some(hmac_of(snapshot)))
         }
+        None => (read_base(id, key, doc)?, doc.base.latest),
     };
     apply_diffs(id, key, &doc.dir.join("local"), &doc.local, &mut content, &mut current)?;
 
@@ -308,7 +343,7 @@ fn apply_diffs(
     current: &mut Option<DocumentHmac>,
 ) -> LbResult<()> {
     for (seq, hmac) in &view.diffs {
-        let diff = read_diff(side, *seq)?;
+        let diff = read_diff(side, *seq, hmac)?;
         let version = &diff.version.timestamped_value.value;
         if diff.doc_id != id
             || version.base != *current
