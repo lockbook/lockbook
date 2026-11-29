@@ -13,6 +13,7 @@ pub fn release() -> CliResult<()> {
     update_aur()?;
     update_snap()?;
     upload_gh()?;
+    super::appimage::release()?;
     update_flatpak()?;
     Ok(())
 }
