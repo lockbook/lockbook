@@ -6,13 +6,26 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Channel (release, continuous)'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - continuous
   workflow_call:
+    inputs:
+      channel:
+        type: string
+        default: release
 
 jobs:
   upload-appimage:
     if: github.repository == 'lockbook/lockbook'
     runs-on: ubuntu-latest
-    concurrency: appimage-${{ github.event_name == 'push' && 'continuous' || github.run_id }}
+    concurrency: appimage-${{ (inputs.channel == 'continuous' || github.event_name == 'push') && 'continuous' || github.run_id }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -22,8 +35,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config cmake libfontconfig1-dev libxkbcommon-x11-dev libglib2.0-dev libgtk-3-dev libgdk-pixbuf-2.0-dev libxcursor1 libxi6
       - name: Upload continuous AppImage
-        if: github.event_name == 'push'
+        if: ${{ inputs.channel == 'continuous' || github.event_name == 'push' }}
         run: cargo run -p lbdev -- releaser linux desktop appimage-continuous
       - name: Upload release AppImage
-        if: github.event_name != 'push'
+        if: ${{ !(inputs.channel == 'continuous' || github.event_name == 'push') }}
         run: cargo run -p lbdev -- releaser linux desktop appimage
