@@ -1,0 +1,57 @@
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "https://lockbook.net/#organization",
+      "name": "Lockbook",
+      "url": "https://lockbook.net/",
+      "logo": "https://lockbook.net/favicon/web-app-manifest-512x512.png",
+      "sameAs": ["https://github.com/lockbook/lockbook"]
+    },
+    {
+      "@type": "WebPage",
+      "@id": "https://lockbook.net/android/#webpage",
+      "url": "https://lockbook.net/android/",
+      "name": {{ page.title | json_encode() | safe }},
+      "description": {{ page.description | json_encode() | safe }},
+      "inLanguage": "en",
+      "primaryImageOfPage": {"@type": "ImageObject", "url": "https://lockbook.net/android/social-android.jpg", "width": 1200, "height": 630},
+      "mainEntity": {"@id": "https://lockbook.net/android/#app"},
+      "publisher": {"@id": "https://lockbook.net/#organization"}
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://lockbook.net/android/#app",
+      "name": "Lockbook for Android",
+      "url": "https://lockbook.net/android/",
+      "applicationCategory": "ProductivityApplication",
+      "operatingSystem": "Android",
+      "description": {{ page.description | json_encode() | safe }},
+      "image": "https://lockbook.net/android/social-android.jpg",
+      "downloadUrl": "https://play.google.com/store/apps/details?id=app.lockbook",
+      "license": "https://github.com/lockbook/lockbook/blob/master/UNLICENSE",
+      "publisher": {"@id": "https://lockbook.net/#organization"},
+      "featureList": ["Markdown notes", "SVG drawings", "Offline editing", "End-to-end encrypted sync", "Folders and file search"],
+      "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD", "url": "https://play.google.com/store/apps/details?id=app.lockbook"}
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {"@type": "ListItem", "position": 1, "name": "Lockbook", "item": "https://lockbook.net/"},
+        {"@type": "ListItem", "position": 2, "name": "Android", "item": "https://lockbook.net/android/"}
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://lockbook.net/android/#faq",
+      "mainEntity": [
+        {% for faq in page.extra.faq %}
+        {"@type": "Question", "name": {{ faq.question | json_encode() | safe }}, "acceptedAnswer": {"@type": "Answer", "text": {{ faq.answer | json_encode() | safe }}}}{% if not loop.last %},{% endif %}
+        {% endfor %}
+      ]
+    }
+  ]
+}
+</script>

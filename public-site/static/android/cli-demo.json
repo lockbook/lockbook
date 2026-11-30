@@ -1,0 +1,20 @@
+[
+  {
+    "id": "read",
+    "label": "Read a note",
+    "command": "lockbook cat /work/brief.md",
+    "output": "# 🌙 After Hours — issue 01\n24 pages. 200 copies. One optimistic deadline.\nPrint budget: $420. Coffee doesn’t count.\nNext: send the cover to the printer."
+  },
+  {
+    "id": "write",
+    "label": "Save a result",
+    "command": "printf 'Send the cover to the printer\\n' | lockbook write /work/next-steps.md\nlockbook cat /work/next-steps.md",
+    "output": "Send the cover to the printer"
+  },
+  {
+    "id": "search",
+    "label": "Find a note",
+    "command": "lockbook search printer",
+    "output": "Files\n  no matches\n\nContent\n  /work/brief.md\n    …next: send the cover to the printer. …\n  /work/next-steps.md\n    …send the cover to the printer …"
+  }
+]

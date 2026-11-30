@@ -112,6 +112,7 @@ libs/content/workspace-ffi/include/
 clients/apple/lockbook.xcworkspace/xcshareddata/swiftpm/Package.resolved
 
 # website
+.taste-skill/
 public-site/public
 public-site/.docs/
 public-site/trunk-build

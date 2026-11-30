@@ -1,0 +1,12 @@
+{
+  "name": "lockbook-material-color-assets",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "generate": "node generate.mjs"
+  },
+  "devDependencies": {
+    "@material/material-color-utilities": "0.3.0",
+    "sharp": "0.35.6"
+  }
+}
