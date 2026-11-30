@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Lockbook
+Comment=Write, sketch, and share privately
+Exec=lockbook-desktop %u
+Icon=net.lockbook.Lockbook
+Terminal=false
+Categories=Office;
+MimeType=x-scheme-handler/lb;
+StartupWMClass=lockbook-desktop
