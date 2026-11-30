@@ -1,6 +1,5 @@
 use cli_rs::cli_error::CliResult;
 
-pub mod appimage;
 pub mod cli;
 pub mod desktop;
 

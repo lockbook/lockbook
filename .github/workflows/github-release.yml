@@ -70,6 +70,11 @@ jobs:
     uses: ./.github/workflows/linux-release.yml
     secrets: inherit
 
+  deploy_appimage:
+    needs: release
+    uses: ./.github/workflows/appimage.yml
+    secrets: inherit
+
   deploy_snap:
     needs: release
     uses: ./.github/workflows/snap.yml
