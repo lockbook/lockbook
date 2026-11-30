@@ -225,19 +225,21 @@ fn tessellate_path(
     let mut started = false;
     for i in 0..path.data.len_segments() {
         let segment = path.data.get_segment(i)?;
-        let mut thickness = stroke.width * path.stroke_scale();
-        if let Some(forces) = pressures.get(id) {
-            let force = forces
-                .get(i)
-                .or_else(|| i.checked_sub(1).and_then(|i| forces.get(i)))
+        // Pressure belongs to anchors, including both ends of a curve.
+        // Older paths can have fewer pressure entries; hold their last value.
+        let thickness_at = |anchor: usize| {
+            let force = pressures
+                .get(id)
+                .and_then(|forces| forces.get(anchor).or_else(|| forces.last()))
                 .copied()
                 .unwrap_or(0.0);
-            thickness *= 1.0 + force;
-        }
+            stroke.width * path.stroke_scale() * (1.0 + force)
+        };
         if !started {
-            builder.begin(devc_to_point(segment.start()), &[thickness]);
+            builder.begin(devc_to_point(segment.start()), &[thickness_at(0)]);
             started = true;
         }
+        let thickness = thickness_at(i + 1);
         match (segment.handle_start(), segment.handle_end()) {
             (Some(start), Some(end)) => builder.cubic_bezier_to(
                 devc_to_point(start),
@@ -290,5 +292,30 @@ mod tests {
         assert!(!path.bounding_box().intersects(viewport));
         assert!(bounds.intersects(viewport));
         assert!(bounds.expand(0.001).contains_rect(mesh.calc_bounds()));
+    }
+    #[test]
+    fn pressure_at_the_final_anchor_controls_the_end_width() {
+        let mut buffer = Buffer::new(
+            "<svg xmlns='http://www.w3.org/2000/svg'><path fill='none' stroke='black' \
+             stroke-width='10' d='M0 0 L100 0'/></svg>",
+        );
+        let id = *buffer.elements.keys().next().unwrap();
+        buffer.weak_path_pressures.insert(id, vec![-0.5, 1.0]);
+        let EditableElement::Path(path) = &buffer.elements[&id] else { unreachable!() };
+        let mesh = tessellate_path(path, &id, false, &buffer.weak_path_pressures, 1.0).unwrap();
+        let end_radius = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.pos.x >= 99.0)
+            .map(|v| v.pos.y.abs())
+            .fold(0.0_f32, f32::max);
+        let start_radius = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.pos.x <= 1.0)
+            .map(|v| v.pos.y.abs())
+            .fold(0.0_f32, f32::max);
+        assert!((end_radius - 10.0).abs() < 0.1);
+        assert!((start_radius - 2.5).abs() < 0.1);
     }
 }

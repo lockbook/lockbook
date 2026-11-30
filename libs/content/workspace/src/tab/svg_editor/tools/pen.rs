@@ -1,13 +1,12 @@
 use crate::tab::input_controller::{InputControllerEvent, ToolPayload};
 use crate::tab::svg_editor::CanvasAction;
-use bezier_rs::{Bezier, Subpath};
+use bezier_rs::Subpath;
 use lb_rs::Uuid;
 use lb_rs::model::svg::buffer::{get_dyn_color, get_highlighter_colors, get_pen_colors};
 use lb_rs::model::svg::diff::DiffState;
 use lb_rs::model::svg::element::{Color, DynamicColor, EditableElement, Path, Stroke};
 use resvg::usvg::Transform;
 use serde::{Deserialize, Serialize};
-use tracing::{Level, event, trace};
 
 use crate::tab::svg_editor::InsertElement;
 use crate::tab::svg_editor::coordinates::{CanvasCoordinates, DocumentLength, ScreenLength};
@@ -118,7 +117,7 @@ impl InputControllerTool for Pen {
     }
 
     fn handle_tool_event(&mut self, _: &mut egui::Ui, event: PathEvent, pen_ctx: &mut ToolContext) {
-        if self.path_builder.first_predicted_mg.is_some() {
+        if self.path_builder.has_prediction {
             self.clear_predicted_points(pen_ctx);
         }
 
@@ -210,9 +209,10 @@ impl Pen {
     }
 
     fn cancel_path(&mut self, pen_ctx: &mut ToolContext<'_>) {
+        self.path_builder.clear();
+        pen_ctx.buffer.weak_path_pressures.remove(&self.current_id);
         if let Some(EditableElement::Path(path)) = pen_ctx.buffer.elements.get_mut(&self.current_id)
         {
-            self.path_builder.clear();
             path.diff_state.data_changed = true;
             path.data = Subpath::new(vec![], false);
         }
@@ -237,52 +237,40 @@ impl Pen {
         self.path_builder.tolerance = pen_ctx
             .viewport_settings
             .coordinates()
-            .document_length(ScreenLength(0.5))
+            .document_length(ScreenLength(0.75))
             .into_inner() as f64;
 
-        if let Some(EditableElement::Path(p)) = pen_ctx.buffer.elements.get_mut(&self.current_id) {
-            p.diff_state.data_changed = true;
-            p.stroke = Some(path_stroke);
-
-            let new_seg_i = self.path_builder.line_to(document_pos, &mut p.data);
-
-            if new_seg_i.is_some() {
-                self.insert_force(pen_ctx, payload.force);
-            }
-        } else {
-            event!(Level::TRACE, "starting a new path");
-            self.insert_force(pen_ctx, payload.force);
-
-            let el = EditableElement::Path(Path {
-                data: Subpath::new(vec![], false),
-                visible: true,
-                fill: None,
-                stroke: Some(path_stroke),
-                transform: Transform::identity(),
-                diff_state: DiffState::default(),
-                deleted: false,
-            });
-
-            pen_ctx.buffer.insert(self.current_id, el);
-
-            if let Some(EditableElement::Path(p)) =
-                pen_ctx.buffer.elements.get_mut(&self.current_id)
-            {
-                self.path_builder.line_to(document_pos, &mut p.data);
-            }
+        if !pen_ctx.buffer.elements.contains_key(&self.current_id) {
+            pen_ctx.buffer.insert(
+                self.current_id,
+                EditableElement::Path(Path {
+                    data: Subpath::new(vec![], false),
+                    visible: true,
+                    fill: None,
+                    stroke: Some(path_stroke),
+                    transform: Transform::identity(),
+                    diff_state: DiffState::default(),
+                    deleted: false,
+                }),
+            );
         }
-    }
-
-    fn insert_force(&mut self, pen_ctx: &mut ToolContext<'_>, force: Option<f32>) {
-        if let Some(force) = force {
-            if let Some(forces) = pen_ctx.buffer.weak_path_pressures.get_mut(&self.current_id) {
-                forces.push((force * 2. - 1.) * self.pressure_alpha);
-            } else {
+        if let Some(EditableElement::Path(path)) = pen_ctx.buffer.elements.get_mut(&self.current_id)
+        {
+            path.diff_state.data_changed = true;
+            path.stroke = Some(path_stroke);
+            let pressure = payload
+                .force
+                .map(|force| (force * 2.0 - 1.0) * self.pressure_alpha);
+            self.path_builder.push(
+                document_pos,
+                pressure,
+                &mut path.data,
                 pen_ctx
                     .buffer
                     .weak_path_pressures
-                    .insert(self.current_id, vec![(force * 2. - 1.) * self.pressure_alpha]);
-            }
+                    .entry(self.current_id)
+                    .or_default(),
+            );
         }
     }
 
@@ -291,9 +279,32 @@ impl Pen {
         if let Some(EditableElement::Path(path)) = pen_ctx.buffer.elements.get_mut(&self.current_id)
         {
             path.diff_state.data_changed = true;
-            self.path_builder.line_to(document_pos, &mut path.data);
+            // Release coordinates are real samples too; missing pressure holds
+            // the last value rather than inventing a zero-pressure endpoint.
+            let pressure = payload
+                .force
+                .map(|force| (force * 2.0 - 1.0) * self.pressure_alpha);
+            self.path_builder.finish(
+                document_pos,
+                pressure,
+                &mut path.data,
+                pen_ctx
+                    .buffer
+                    .weak_path_pressures
+                    .entry(self.current_id)
+                    .or_default(),
+            );
 
             self.path_builder.clear();
+            // Neutral pressure needs no sidecar in the saved SVG.
+            if pen_ctx
+                .buffer
+                .weak_path_pressures
+                .get(&self.current_id)
+                .is_some_and(|forces| forces.iter().all(|force| *force == 0.0))
+            {
+                pen_ctx.buffer.weak_path_pressures.remove(&self.current_id);
+            }
 
             let path = &mut path.data;
             if path.is_empty() {
@@ -313,57 +324,33 @@ impl Pen {
     }
 
     fn predict_draw(&mut self, pen_ctx: &mut ToolContext<'_>, payload: CanvasPointer) {
-        let document_pos = payload.document_pos.into_inner();
-        if let Some(EditableElement::Path(p)) = pen_ctx.buffer.elements.get_mut(&self.current_id) {
-            p.diff_state.data_changed = true;
-            let maybe_new_mg = self.path_builder.line_to(document_pos, &mut p.data);
-            trace!(maybe_new_mg, "adding predicted touch to the path at");
-
-            // let's repeat the last known force for predicted touches
-            if maybe_new_mg.is_some() {
-                if let Some(forces) = pen_ctx.buffer.weak_path_pressures.get_mut(&self.current_id) {
-                    if let Some(last_force) = forces.last() {
-                        forces.push(*last_force);
-                    }
-                }
-            }
-
-            if self.path_builder.first_predicted_mg.is_none() && maybe_new_mg.is_some() {
-                self.path_builder.first_predicted_mg = maybe_new_mg;
-                trace!(maybe_new_mg, "setting start of mg");
-            }
+        if let Some(EditableElement::Path(path)) = pen_ctx.buffer.elements.get_mut(&self.current_id)
+        {
+            path.diff_state.data_changed = true;
+            self.path_builder.predict(
+                payload.document_pos.into_inner(),
+                &mut path.data,
+                pen_ctx
+                    .buffer
+                    .weak_path_pressures
+                    .entry(self.current_id)
+                    .or_default(),
+            );
         }
     }
 
     fn clear_predicted_points(&mut self, pen_ctx: &mut ToolContext<'_>) {
-        if let Some(first_predicted_mg) = self.path_builder.first_predicted_mg {
-            if let Some(EditableElement::Path(p)) =
-                pen_ctx.buffer.elements.get_mut(&self.current_id)
-            {
-                p.diff_state.data_changed = true;
-                for n in (first_predicted_mg..p.data.manipulator_groups().len()).rev() {
-                    trace!(n, "removing predicted touch at ");
-                    p.data.remove_manipulator_group(n);
-
-                    if let Some(forces) =
-                        pen_ctx.buffer.weak_path_pressures.get_mut(&self.current_id)
-                    {
-                        forces.pop();
-                    }
-                }
-                // Removing the first predicted movement can leave just the
-                // starting anchor. Restore its dot until a real sample arrives.
-                if p.data.len() == 1 {
-                    let anchor = p.data.manipulator_groups()[0].anchor;
-                    p.data.append_bezier(
-                        &Bezier::from_linear_dvec2(anchor, anchor),
-                        bezier_rs::AppendType::IgnoreStart,
-                    );
-                }
-                self.path_builder.first_predicted_mg = None;
-            } else {
-                trace!("no path found ");
-            }
+        if let Some(EditableElement::Path(path)) = pen_ctx.buffer.elements.get_mut(&self.current_id)
+        {
+            path.diff_state.data_changed = true;
+            self.path_builder.clear_prediction(
+                &mut path.data,
+                pen_ctx
+                    .buffer
+                    .weak_path_pressures
+                    .entry(self.current_id)
+                    .or_default(),
+            );
         }
     }
 }

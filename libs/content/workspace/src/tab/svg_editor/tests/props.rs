@@ -1077,3 +1077,61 @@ fn eraser_preview_does_not_change_saved_opacity() {
     canvas.act(CanvasAction::Undo);
     assert_eq!(canvas.file(), before);
 }
+
+#[test]
+fn smoothed_strokes_survive_prediction_batching_save_and_history() {
+    for tool in [Tool::Pen, Tool::Highlighter] {
+        let wrap = if tool == Tool::Pen { CanvasAction::Pen } else { CanvasAction::Highlighter };
+        let payload = |i: usize| {
+            let t = i as f32 / 100.0;
+            ToolPayload {
+                pos: pos2(200.0 + 200.0 * t, 250.0 + 40.0 * (t * 6.0).sin()),
+                force: Some(0.3 + t * 0.4),
+                id: None,
+            }
+        };
+        let mut expected: Option<Vec<StrokeSnapshot>> = None;
+        for predicted in [false, true] {
+            let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+            canvas.tool(tool);
+            canvas.svg().toolbar.pen.pressure_alpha = 0.5;
+            canvas.svg().toolbar.highlighter.pressure_alpha = 0.5;
+            let mut actions = vec![];
+            for i in 0..=100 {
+                actions.push(wrap(PathEvent::Draw(payload(i))));
+                if predicted {
+                    let mut prediction = payload(i);
+                    prediction.pos += vec2(15.0, -10.0);
+                    actions.push(wrap(PathEvent::PredictedDraw(prediction)));
+                }
+            }
+            actions.push(wrap(PathEvent::End(payload(100))));
+            Program::actions(actions)
+                .with_batches(vec![if predicted { 17 } else { 1 }])
+                .run(&mut canvas);
+            let drawn = snapshot(&canvas);
+            assert_eq!(drawn.len(), 1);
+            assert!(drawn[0].data.len() < 50);
+            assert_eq!(drawn[0].pressures.as_ref().unwrap().len(), drawn[0].data.len());
+            assert!(drawn[0].data.iter().any(|b| b.handle_start().is_some()));
+            if let Some(mut prior) = expected.clone() {
+                // Element IDs are random for independently created strokes.
+                prior[0].id = drawn[0].id;
+                assert_eq!(prior, drawn);
+            }
+            expected = Some(drawn.clone());
+            let saved = canvas.save();
+            let mut reopened = TestCanvas::open_with_images(&saved, canvas.images.clone());
+            reopened.set_viewport(canvas.master());
+            let restored = snapshot(&reopened);
+            assert_eq!(restored[0].pressures, drawn[0].pressures);
+            assert!(restored[0].data.iter().any(|b| b.handle_start().is_some()));
+            differs("reopened smoothed stroke", &canvas_mask(&canvas), &canvas_mask(&reopened))
+                .unwrap();
+            canvas.act(CanvasAction::Undo);
+            assert!(snapshot(&canvas).is_empty());
+            canvas.act(CanvasAction::Redo);
+            assert_eq!(snapshot(&canvas), drawn);
+        }
+    }
+}
