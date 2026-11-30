@@ -73,6 +73,8 @@ jobs:
   deploy_appimage:
     needs: release
     uses: ./.github/workflows/appimage.yml
+    with:
+      channel: release
     secrets: inherit
 
   deploy_snap:
