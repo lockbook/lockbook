@@ -1,6 +1,6 @@
 [package]
 name = "winstaller"
-version = "26.11.26"
+version = "26.11.30"
 edition = "2021"
 
 [target.'cfg(windows)'.dependencies]
