@@ -11,7 +11,7 @@
 <meta name="application-name" content="Lockbook" />
 <meta property="og:image:type" content="image/jpeg" />
 <link rel="preload" href="/fonts/google-sans-latin.woff2" as="font" type="font/woff2" crossorigin />
-<link rel="stylesheet" href="/android/android.css?v=tour-progress-36" />
+<link rel="stylesheet" href="/android/android.css?v=tour-progress-37" />
 {% endblock %}
 {% block header %}
 <header class="a-nav">
@@ -75,7 +75,10 @@
   <section id="writing" class="a-section a-writing" aria-labelledby="writing-title">
     <div class="a-wrap">
       <div class="a-section-head">
-        <div><h2 id="writing-title">Notes with room for <strong>the details.</strong></h2><p class="a-writing-subheader">Powerful Markdown editor</p><p class="a-tour-scroll-hint">Scroll to explore, or choose a feature.</p></div>
+        <div><h2 id="writing-title">Notes with room for <strong>the details.</strong></h2><p class="a-writing-subheader">Powerful Markdown editor</p><div class="a-tour-progress" data-tour-progress role="progressbar" aria-label="Markdown feature tour progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Checklists, 1 of 5">
+        <svg class="a-tour-progress-track" viewBox="0 0 320 16" preserveAspectRatio="none" aria-hidden="true"><path d="M2 8H318" /><circle cx="318" cy="8" r="2" /></svg>
+        <div class="a-tour-progress-fill"><svg viewBox="0 0 320 16" preserveAspectRatio="none" aria-hidden="true"><path d="M0 8 Q6 2 12 8 T24 8 T36 8 T48 8 T60 8 T72 8 T84 8 T96 8 T108 8 T120 8 T132 8 T144 8 T156 8 T168 8 T180 8 T192 8 T204 8 T216 8 T228 8 T240 8 T252 8 T264 8 T276 8 T288 8 T300 8 T312 8 T324 8 T336 8" /></svg></div>
+      </div></div>
       </div>
       <div class="a-editor-tour" data-editor-tour>
         <div class="a-tour-options" role="tablist" aria-label="Markdown features">
@@ -129,10 +132,7 @@
           </div>
         </div>
       </div>
-      <div class="a-tour-progress" data-tour-progress role="progressbar" aria-label="Markdown feature tour progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Checklists, 1 of 5">
-        <svg class="a-tour-progress-track" viewBox="0 0 320 16" preserveAspectRatio="none" aria-hidden="true"><path d="M2 8H318" /><circle cx="318" cy="8" r="2" /></svg>
-        <div class="a-tour-progress-fill"><svg viewBox="0 0 320 16" preserveAspectRatio="none" aria-hidden="true"><path d="M0 8 Q6 2 12 8 T24 8 T36 8 T48 8 T60 8 T72 8 T84 8 T96 8 T108 8 T120 8 T132 8 T144 8 T156 8 T168 8 T180 8 T192 8 T204 8 T216 8 T228 8 T240 8 T252 8 T264 8 T276 8 T288 8 T300 8 T312 8 T324 8 T336 8" /></svg></div>
-      </div>
+
     </div>
   </section>
 
@@ -321,7 +321,7 @@
   </div>
 </main>
 {% endblock %}
-{% block scripts %}<script src="/android/android.js?v=tour-progress-36" defer></script>{% endblock %}
+{% block scripts %}<script src="/android/android.js?v=tour-progress-37" defer></script>{% endblock %}
 
 {% block footer_note %}
 <p class="a-android-credit">Demo photography: <a href="https://www.pexels.com/photo/close-up-of-person-hand-kneading-a-dough-5403020/" target="_blank" rel="noopener noreferrer nofollow">ricardo rojas</a> and <a href="https://www.pexels.com/photo/photo-of-a-grey-concrete-building-during-night-time-2475272/" target="_blank" rel="noopener noreferrer nofollow">Brett Sayles</a> / Pexels. Notebook people and stories are fictional.</p>
