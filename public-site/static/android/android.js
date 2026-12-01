@@ -445,6 +445,7 @@
       }
       const direction = next > active ? 1 : -1;
       active = next;
+      progressBar?.setAttribute('aria-valuetext', `${tab.querySelector('span').textContent}, ${next + 1} of ${tabs.length}`);
       tabs.forEach((item, index) => {
         const selected = index === active;
         item.setAttribute('aria-selected', String(selected));
@@ -487,6 +488,8 @@
 
     const section = tour.closest('.a-writing');
     const stage = section.querySelector('.a-wrap');
+    const progressBar = section.querySelector('[data-tour-progress]');
+    let lastProgress = -1;
     const desktopTour = window.matchMedia('(min-width: 1001px) and (min-height: 700px)');
     let scrollEnabled = false;
     let stepDistance = 0;
@@ -502,6 +505,15 @@
     function updateScrollFeature() {
       tourFrame = 0;
       if (!scrollEnabled) return;
+      const completion = Math.max(0, Math.min(1, (window.scrollY - scrollStart) / (stepDistance * tabs.length)));
+      if (progressBar) {
+        progressBar.style.setProperty('--a-tour-progress', String(completion));
+        const percent = Math.round(completion * 100);
+        if (percent !== lastProgress) {
+          progressBar.setAttribute('aria-valuenow', String(percent));
+          lastProgress = percent;
+        }
+      }
       if (jumpTarget !== null) {
         if (Math.abs(window.scrollY - jumpTarget) > 3) return;
         jumpTarget = null;

@@ -2960,3 +2960,17 @@
   .is-scroll-tour .a-tour-options button{min-height:68px;padding:10px 20px}
   .is-scroll-tour .a-note-preview{right:0}
 }
+
+/* Determinate M3-inspired wavy tour progress; its length follows scroll, not a timer. */
+.a-tour-progress{display:none;--a-tour-progress:0}
+@media(min-width:1001px) and (min-height:700px){
+  .a-writing.is-scroll-tour>.a-wrap{height:calc(100svh - var(--a-nav-height) - 56px);max-height:736px}
+  .is-scroll-tour .a-tour-progress{display:block;position:absolute;bottom:-24px;left:50%;translate:-50% 0;width:min(360px,60%);height:16px;pointer-events:none}
+  .a-tour-progress svg{display:block;width:100%;height:16px;overflow:hidden}
+  .a-tour-progress path{fill:none;stroke-width:3;stroke-linecap:round;vector-effect:non-scaling-stroke}
+  .a-tour-progress-track{color:var(--a-outline);clip-path:inset(0 0 0 calc(var(--a-tour-progress) * 100% + 6px))}
+  .a-tour-progress-track path{stroke:currentColor}
+  .a-tour-progress-track circle{fill:var(--a-primary)}
+  .a-tour-progress-fill{position:absolute;inset:0;clip-path:inset(0 calc((1 - var(--a-tour-progress)) * 100%) 0 0)}
+  .a-tour-progress-fill path{stroke:var(--a-primary)}
+}
