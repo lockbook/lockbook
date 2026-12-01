@@ -1135,3 +1135,59 @@ fn smoothed_strokes_survive_prediction_batching_save_and_history() {
         }
     }
 }
+
+#[test]
+fn advanced_pen_values_are_saved_when_the_popover_closes() {
+    let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+    let svg = canvas.svg();
+    svg.toolbar.pen.sample_error = 1.4;
+    svg.toolbar.pen.pressure_alpha = 0.7;
+    svg.toolbar
+        .hide_tool_popover(&mut svg.settings, &mut svg.cfg);
+    let settings = svg.cfg.get_canvas_settings().pen;
+    assert_eq!(settings.sample_error, 1.4);
+    assert_eq!(settings.pressure_alpha, 0.7);
+    let restored =
+        super::super::tools::pen::Pen::new(settings, super::super::tools::pen::PenKind::Pen);
+    assert_eq!(restored.sample_error, 1.4);
+    assert_eq!(restored.pressure_alpha, 0.7);
+}
+
+#[test]
+fn sample_error_controls_the_number_of_fitted_pen_segments() {
+    let counts: Vec<_> = [0.05, 0.75, 3.0]
+        .into_iter()
+        .map(|error| {
+            let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+            canvas.svg().toolbar.pen.sample_error = error;
+            let payload = |i: usize| ToolPayload {
+                pos: pos2(200.0 + i as f32, 300.0 + (i as f32 * 0.35).sin() * 0.5),
+                force: None,
+                id: None,
+            };
+            let mut events: Vec<_> = (0..=240)
+                .map(|i| CanvasAction::Pen(PathEvent::Draw(payload(i))))
+                .collect();
+            events.push(CanvasAction::Pen(PathEvent::End(payload(240))));
+            canvas.act_many(events);
+            snapshot(&canvas)[0].data.len_segments()
+        })
+        .collect();
+    assert!(counts[0] > counts[1], "{counts:?}");
+    assert!(counts[1] >= counts[2], "{counts:?}");
+}
+
+#[test]
+fn full_pressure_sensitivity_handles_zero_force_endpoints() {
+    let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+    canvas.svg().toolbar.pen.pressure_alpha = 1.0;
+    let payload = |x, force| ToolPayload { pos: pos2(x, 300.0), force: Some(force), id: None };
+    for (x, force) in [(200.0, 0.0), (205.0, 0.1), (220.0, 1.0), (240.0, 0.0)] {
+        canvas.act(CanvasAction::Pen(PathEvent::Draw(payload(x, force))));
+    }
+    canvas.act(CanvasAction::Pen(PathEvent::End(payload(240.0, 0.0))));
+    let saved = canvas.save();
+    let mut reopened = TestCanvas::open_with_images(&saved, canvas.images.clone());
+    reopened.set_viewport(canvas.master());
+    differs("full pressure stroke", &canvas_mask(&canvas), &canvas_mask(&reopened)).unwrap();
+}

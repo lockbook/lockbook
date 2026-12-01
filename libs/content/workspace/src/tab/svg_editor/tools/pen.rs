@@ -12,11 +12,18 @@ use crate::tab::svg_editor::InsertElement;
 use crate::tab::svg_editor::coordinates::{CanvasCoordinates, DocumentLength, ScreenLength};
 use crate::tab::svg_editor::history::History;
 use crate::tab::svg_editor::toolbar::ToolContext;
-use crate::tab::svg_editor::tools::path_builder::PathBuilder;
+use crate::tab::svg_editor::tools::bezier_fitter::BezierFitter;
 use crate::tab::svg_editor::tools::{CanvasPointer, InputControllerTool};
 use crate::theme::palette::ThemePalette;
 
 pub const DEFAULT_PEN_STROKE_WIDTH: f32 = 1.0;
+pub const DEFAULT_SAMPLE_ERROR: f32 = 0.75;
+pub const MIN_SAMPLE_ERROR: f32 = 0.05;
+pub const MAX_SAMPLE_ERROR: f32 = 3.0;
+
+fn default_sample_error() -> f32 {
+    DEFAULT_SAMPLE_ERROR
+}
 pub const DEFAULT_HIGHLIGHTER_STROKE_WIDTH: f32 = 15.0;
 
 #[derive(Default)]
@@ -26,7 +33,6 @@ pub enum PenKind {
     Highlighter,
 }
 
-#[derive(Default)]
 pub struct Pen {
     kind: PenKind,
     pub active_color: DynamicColor,
@@ -34,17 +40,27 @@ pub struct Pen {
     pub active_stroke_width: f32,
     pub active_opacity: f32,
     pub pressure_alpha: f32,
+    pub sample_error: f32,
     pub has_inf_thick: bool,
-    path_builder: PathBuilder,
+    pub(crate) show_advanced_settings: bool,
+    path_builder: BezierFitter,
     pub current_id: Uuid, // todo: this should be at a higher component state, maybe in buffer
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+impl Default for Pen {
+    fn default() -> Self {
+        Self::new(PenSettings::default_pen(), PenKind::default())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct PenSettings {
     pub color: egui::Color32,
     pub width: f32,
     pub opacity: f32,
     pub pressure_alpha: f32,
+    #[serde(default = "default_sample_error")]
+    pub sample_error: f32,
     pub has_inf_thick: bool,
 }
 
@@ -67,6 +83,7 @@ impl PenSettings {
             } else {
                 0.0
             },
+            sample_error: DEFAULT_SAMPLE_ERROR,
             has_inf_thick: false,
         }
     }
@@ -78,6 +95,7 @@ impl PenSettings {
             width: DEFAULT_HIGHLIGHTER_STROKE_WIDTH,
             opacity: 0.1,
             pressure_alpha: 0.0,
+            sample_error: DEFAULT_SAMPLE_ERROR,
             has_inf_thick: false,
         }
     }
@@ -200,10 +218,18 @@ impl Pen {
             active_color,
             active_stroke_width: settings.width,
             current_id: Uuid::new_v4(),
-            path_builder: PathBuilder::new(),
+            path_builder: BezierFitter::default(),
             active_opacity: settings.opacity,
             has_inf_thick: settings.has_inf_thick,
             pressure_alpha: settings.pressure_alpha,
+            sample_error: if settings.sample_error.is_finite() {
+                settings
+                    .sample_error
+                    .clamp(MIN_SAMPLE_ERROR, MAX_SAMPLE_ERROR)
+            } else {
+                DEFAULT_SAMPLE_ERROR
+            },
+            show_advanced_settings: false,
             colors_history: [pen_colors[1], pen_colors[2]],
         }
     }
@@ -234,11 +260,12 @@ impl Pen {
         };
 
         let document_pos = payload.document_pos.into_inner();
-        self.path_builder.tolerance = pen_ctx
-            .viewport_settings
-            .coordinates()
-            .document_length(ScreenLength(0.75))
+        let coordinates = pen_ctx.viewport_settings.coordinates();
+        self.path_builder.tolerance = coordinates
+            .document_length(ScreenLength(self.sample_error))
             .into_inner() as f64;
+        self.path_builder.units_per_screen_point =
+            coordinates.document_length(ScreenLength(1.0)).into_inner() as f64;
 
         if !pen_ctx.buffer.elements.contains_key(&self.current_id) {
             pen_ctx.buffer.insert(
@@ -351,6 +378,49 @@ impl Pen {
                     .entry(self.current_id)
                     .or_default(),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_pen_settings_keep_their_values_and_default_to_relaxed_fitting() {
+        let mut settings = PenSettings::default_pen();
+        settings.width = 4.0;
+        settings.pressure_alpha = 0.6;
+        let mut value = serde_json::to_value(settings).unwrap();
+        value.as_object_mut().unwrap().remove("sample_error");
+        let restored: PenSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.width, 4.0);
+        assert_eq!(restored.pressure_alpha, 0.6);
+        assert_eq!(restored.sample_error, DEFAULT_SAMPLE_ERROR);
+    }
+
+    #[test]
+    fn pen_settings_round_trip_sample_error_and_pressure() {
+        let mut settings = PenSettings::default_pen();
+        settings.sample_error = 1.25;
+        settings.pressure_alpha = 0.8;
+        let restored: PenSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored, settings);
+        let pen = Pen::new(restored, PenKind::Pen);
+        assert_eq!(pen.sample_error, 1.25);
+        assert_eq!(pen.pressure_alpha, 0.8);
+        assert!(!pen.show_advanced_settings);
+    }
+
+    #[test]
+    fn invalid_saved_error_values_cannot_break_the_fitter() {
+        for (value, expected) in
+            [(f32::NAN, DEFAULT_SAMPLE_ERROR), (-2.0, MIN_SAMPLE_ERROR), (10.0, MAX_SAMPLE_ERROR)]
+        {
+            let mut settings = PenSettings::default_pen();
+            settings.sample_error = value;
+            assert_eq!(Pen::new(settings, PenKind::Pen).sample_error, expected);
         }
     }
 }

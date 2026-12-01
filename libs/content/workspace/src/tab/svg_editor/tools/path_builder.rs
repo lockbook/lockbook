@@ -14,8 +14,9 @@ struct Sample {
 #[derive(Clone, Debug)]
 pub struct PathBuilder {
     pub has_prediction: bool,
-    /// Maximum geometric deviation, in document units (0.75 screen points).
-    pub tolerance: f64,
+    /// Point-reduction tolerance in document units (0.25 screen points).
+    /// This is not a denoising threshold or a bound on the interpolated curve.
+    pub simplification_tolerance: f64,
     anchors: Vec<Sample>,
     candidates: Vec<Sample>,
     previous: Option<Sample>,
@@ -32,7 +33,7 @@ impl PathBuilder {
     pub fn new() -> Self {
         Self {
             has_prediction: false,
-            tolerance: 0.75,
+            simplification_tolerance: 0.25,
             anchors: Vec::new(),
             candidates: Vec::new(),
             previous: None,
@@ -43,20 +44,6 @@ impl PathBuilder {
     pub fn push(
         &mut self, dest: egui::Pos2, pressure: Option<f32>, path: &mut Subpath<ManipulatorGroupId>,
         pressures: &mut Vec<f32>,
-    ) {
-        self.push_sample(dest, pressure, path, pressures, false);
-    }
-
-    pub fn finish(
-        &mut self, dest: egui::Pos2, pressure: Option<f32>, path: &mut Subpath<ManipulatorGroupId>,
-        pressures: &mut Vec<f32>,
-    ) {
-        self.push_sample(dest, pressure, path, pressures, true);
-    }
-
-    fn push_sample(
-        &mut self, dest: egui::Pos2, pressure: Option<f32>, path: &mut Subpath<ManipulatorGroupId>,
-        pressures: &mut Vec<f32>, finish: bool,
     ) {
         let pos = DVec2::new(dest.x as f64, dest.y as f64);
         if !pos.is_finite() {
@@ -69,7 +56,7 @@ impl PathBuilder {
         if let Some(last) = self.anchors.last_mut() {
             // Repeated samples may update pressure, but never introduce zero
             // knot intervals. The special coincident segment is reserved for taps.
-            if last.pos.distance_squared(pos) < 1e-12 {
+            if last.pos == pos {
                 last.pressure = pressure;
                 if let Some(last) = self.candidates.last_mut() {
                     last.pressure = pressure;
@@ -78,22 +65,15 @@ impl PathBuilder {
                 return;
             }
         }
-        // Reject subpixel position noise before it can affect corner detection.
-        // Release bypasses this gate, preserving the exact final coordinate.
-        if !finish
-            && self.anchors.last().is_some_and(|last| {
-                last.pos.distance(pos) < self.tolerance / 3.0
-                    && (last.pressure - pressure).abs() <= 0.025
-            })
-        {
-            return;
-        }
+        // Every distinct finite sample reaches geometric simplification;
+        // no distance gate discards fine movements beforehand.
         let n = self.anchors.len();
         let replace = n >= 2
             && self.candidates.len() < 32
             && !(is_corner(self.anchors[n - 2].pos, self.anchors[n - 1].pos, pos)
-                && self.anchors[n - 2].pos.distance(self.anchors[n - 1].pos) >= self.tolerance
-                && self.anchors[n - 1].pos.distance(pos) >= self.tolerance)
+                && self.anchors[n - 2].pos.distance(self.anchors[n - 1].pos)
+                    >= self.simplification_tolerance * 3.0
+                && self.anchors[n - 1].pos.distance(pos) >= self.simplification_tolerance * 3.0)
             && self.can_replace(sample);
         if replace {
             self.anchors[n - 1] = sample;
@@ -110,6 +90,13 @@ impl PathBuilder {
         }
     }
 
+    pub fn finish(
+        &mut self, dest: egui::Pos2, pressure: Option<f32>, path: &mut Subpath<ManipulatorGroupId>,
+        pressures: &mut Vec<f32>,
+    ) {
+        self.push(dest, pressure, path, pressures);
+    }
+
     fn can_replace(&self, end: Sample) -> bool {
         let start = self.anchors[self.anchors.len() - 2];
         let chord = end.pos - start.pos;
@@ -124,7 +111,7 @@ impl PathBuilder {
             let expected_pressure = start.pressure + (end.pressure - start.pressure) * t as f32;
             let valid = t >= previous_t
                 && t <= 1.0
-                && distance <= self.tolerance / 3.0
+                && distance <= self.simplification_tolerance
                 && (sample.pressure - expected_pressure).abs() <= 0.025;
             previous_t = t;
             valid
@@ -150,7 +137,7 @@ impl PathBuilder {
     }
 
     pub fn clear(&mut self) {
-        *self = Self { tolerance: self.tolerance, ..Self::new() };
+        *self = Self { simplification_tolerance: self.simplification_tolerance, ..Self::new() };
     }
 
     fn render(&self, path: &mut Subpath<ManipulatorGroupId>, pressures: &mut Vec<f32>) {
@@ -203,11 +190,9 @@ impl PathBuilder {
         let left = a.distance(p).sqrt();
         let right = p.distance(b).sqrt();
         let tangent = (p - a) / left - (b - a) / (left + right) + (b - p) / right;
-        // A common scale for both sides preserves tangent direction at joins.
-        // Each stage gets a third of the error budget: input sampling,
-        // simplification, and curve deviation from the simplified chord.
-        // Keeping handles inside the chord's projection and tolerance strip
-        // bounds the whole curve, by the convex hull property of Beziers.
+        // Keep handles within each chord's longitudinal extent. This is a
+        // dimensionless overshoot guard; there is no screen-space curve budget.
+        // A common scale preserves tangent direction on both sides of a join.
         let mut scale: f64 = 1.0;
         for neighbor in [before, after].into_iter().flatten() {
             let chord = neighbor - p;
@@ -219,10 +204,6 @@ impl PathBuilder {
             }
             if projection > 1.0 {
                 scale = scale.min(1.0 / projection);
-            }
-            let perpendicular = (handle - chord * projection).length();
-            if perpendicular > self.tolerance / 3.0 {
-                scale = scale.min(self.tolerance / (3.0 * perpendicular));
             }
         }
         tangent * scale
@@ -284,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn noisy_diagonal_is_reduced_without_escaping_the_error_budget() {
+    fn noisy_diagonal_is_reduced_and_stays_near_the_sampled_line() {
         let points: Vec<_> = (0..200)
             .map(|i| {
                 let x = i as f32;
@@ -412,7 +393,7 @@ mod tests {
         let (_, reference, _) = stroke(&points);
         for zoom in [0.25_f64, 4.0] {
             let mut builder = PathBuilder::new();
-            builder.tolerance /= zoom;
+            builder.simplification_tolerance /= zoom;
             let mut path = Subpath::new(vec![], false);
             let mut forces = vec![];
             for &(x, y, force) in &points {
@@ -434,5 +415,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_distinct_subpixel_movement_reaches_simplification() {
+        let (mut builder, mut path, mut forces) = stroke(&[(0.0, 0.0, 0.2)]);
+        for point in [pos2(0.0000001, 0.0), pos2(0.1, 0.0), pos2(0.1, 0.1), pos2(0.0, 0.1)] {
+            builder.push(point, Some(0.2), &mut path, &mut forces);
+            let expected = DVec2::new(point.x as f64, point.y as f64);
+            assert_eq!(builder.candidates.last().unwrap().pos, expected);
+            assert_eq!(path.manipulator_groups().last().unwrap().anchor, expected);
+            assert_eq!(forces.len(), path.len());
+        }
+    }
+
+    #[test]
+    fn curve_handles_are_not_clamped_to_a_screen_space_error_strip() {
+        let (_, path, _) = stroke(&[(0.0, 0.0, 0.0), (30.0, 10.0, 0.0), (60.0, 0.0, 0.0)]);
+        let has_free_curve = path.iter().any(|segment| {
+            let chord = segment.end() - segment.start();
+            [segment.handle_start(), segment.handle_end()]
+                .into_iter()
+                .flatten()
+                .any(|handle| {
+                    let delta = handle - segment.start();
+                    (chord.x * delta.y - chord.y * delta.x).abs() / chord.length() > 0.25
+                })
+        });
+        assert!(has_free_curve);
     }
 }

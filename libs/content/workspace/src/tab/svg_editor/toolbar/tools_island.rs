@@ -13,7 +13,8 @@ use crate::tab::svg_editor::renderer::VertexConstructor;
 use crate::tab::svg_editor::toolbar::{show_color_btn, show_opacity_slider, show_thickness_slider};
 use crate::tab::svg_editor::tools::eraser::DEFAULT_ERASER_RADIUS;
 use crate::tab::svg_editor::tools::pen::{
-    DEFAULT_HIGHLIGHTER_STROKE_WIDTH, DEFAULT_PEN_STROKE_WIDTH, Pen, PenSettings,
+    DEFAULT_HIGHLIGHTER_STROKE_WIDTH, DEFAULT_PEN_STROKE_WIDTH, MAX_SAMPLE_ERROR, MIN_SAMPLE_ERROR,
+    Pen, PenSettings,
 };
 use crate::tab::svg_editor::tools::shapes::ShapeType;
 use crate::tab::svg_editor::util::{bb_to_rect, devc_to_point};
@@ -336,6 +337,7 @@ impl Toolbar {
             width: self.pen.active_stroke_width,
             opacity: self.pen.active_opacity,
             pressure_alpha: self.pen.pressure_alpha,
+            sample_error: self.pen.sample_error,
             has_inf_thick: self.pen.has_inf_thick,
         };
 
@@ -435,10 +437,16 @@ impl Toolbar {
 }
 
 fn show_pen_popover(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarContext) {
-    let width = 220.0;
-    ui.style_mut().spacing.slider_width = width;
-    ui.set_width(width);
+    ui.set_width(220.0);
+    let max_height = (tlbr_ctx.controls_rect.height() - 2.0 * SCREEN_PADDING.y - 80.0).max(100.0);
+    egui::ScrollArea::vertical()
+        .id_salt("pen_settings_scroll")
+        .max_height(max_height)
+        .show(ui, |ui| show_pen_popover_contents(ui, pen, tlbr_ctx));
+}
 
+fn show_pen_popover_contents(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarContext) {
+    ui.spacing_mut().slider_width = ui.available_width();
     show_stroke_preview(ui, pen, tlbr_ctx);
     // a bit hacky but without this there will be collision with
     // thickness hints.
@@ -450,12 +458,6 @@ fn show_pen_popover(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarCont
         DEFAULT_PEN_STROKE_WIDTH..=10.0,
         BRUSH_THICKNESS_STEP,
     );
-
-    if cfg!(target_os = "ios") || cfg!(target_os = "android") {
-        ui.add_space(10.0);
-
-        show_pressure_alpha_slider(ui, pen);
-    }
 
     ui.add_space(10.0);
 
@@ -477,14 +479,71 @@ fn show_pen_popover(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarCont
 
     show_opacity_slider(ui, &mut pen.active_opacity, &pen.active_color);
 
-    ui.add_space(10.0);
+    ui.add_space(16.0);
+    show_advanced_pen_settings(ui, pen);
+    ui.add_space(4.0);
 }
 
-fn show_pressure_alpha_slider(ui: &mut egui::Ui, pen: &mut Pen) {
-    ui.label(RichText::new("Pressure Sensitivity").size(13.0));
-    ui.horizontal(|ui| {
-        ui.add(egui::Slider::new(&mut pen.pressure_alpha, 0.0..=1.0).show_value(false));
-    });
+fn show_advanced_pen_settings(ui: &mut egui::Ui, pen: &mut Pen) -> Response {
+    let chevron = if pen.show_advanced_settings { Icon::CHEVRON_UP } else { Icon::CHEVRON_DOWN };
+    let response = ui.add_sized(
+        [ui.available_width(), 30.0],
+        egui::Button::new("Advanced")
+            .right_text(egui::WidgetText::from(&chevron))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(ui.visuals().window_stroke),
+    );
+    if response.clicked() {
+        pen.show_advanced_settings = !pen.show_advanced_settings;
+    }
+    if !pen.show_advanced_settings {
+        return response;
+    }
+    ui.add_space(10.0);
+    let label = ui.label(RichText::new("Sample error").size(13.0));
+    ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(80.0);
+    ui.add(
+        egui::Slider::new(&mut pen.sample_error, MIN_SAMPLE_ERROR..=MAX_SAMPLE_ERROR)
+            .step_by(0.05)
+            .fixed_decimals(2)
+            .suffix(" pt"),
+    )
+    .labelled_by(label.id);
+    ui.add(
+        egui::Label::new(
+            RichText::new("Higher values smooth more. Lower values follow your input.")
+                .small()
+                .weak(),
+        )
+        .wrap(),
+    );
+
+    ui.add_space(12.0);
+    let label = ui.label(RichText::new("Pressure sensitivity").size(13.0));
+    ui.add(
+        egui::Slider::new(&mut pen.pressure_alpha, 0.0..=1.0)
+            .step_by(0.01)
+            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
+            .custom_parser(|value| {
+                value
+                    .trim()
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|value| value / 100.0)
+            }),
+    )
+    .labelled_by(label.id);
+    ui.add(
+        egui::Label::new(
+            RichText::new("Controls how pressure changes stroke width. 0% keeps a constant width.")
+                .small()
+                .weak(),
+        )
+        .wrap(),
+    );
+    response
 }
 
 fn show_highlighter_popover(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarContext) {
@@ -600,4 +659,133 @@ fn show_stroke_preview(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarC
     };
 
     painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanded_pen_popover_fits_short_viewports() {
+        use crate::tab::svg_editor::history::History;
+        use crate::tab::svg_editor::{InputContext, ViewportSettings};
+        use lb_rs::model::svg::buffer::Buffer;
+        for (height, dark) in [(700.0, true), (700.0, false), (320.0, false)] {
+            let ctx = crate::tab::markdown_editor::test_egui_ctx();
+            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+            let mut pen = Pen::default();
+            pen.show_advanced_settings = true;
+            pen.pressure_alpha = 0.5;
+            let mut buffer = Buffer::new("<svg xmlns='http://www.w3.org/2000/svg'></svg>");
+            let mut history = History::default();
+            let mut settings = CanvasSettings::default();
+            let mut viewport = ViewportSettings::default();
+            let mut cfg = WsPersistentStore::in_memory();
+            let input = InputContext::default();
+            for _ in 0..2 {
+                let mut rect = egui::Rect::NOTHING;
+                let mut output = ctx.run_pass(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(300.0, height),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        ctx.root_ui(|ui| {
+                            egui::Frame::window(ui.style()).show(ui, |ui| {
+                                let mut painter = ui.painter().clone();
+                                let mut context = ToolbarContext {
+                                    controls_rect: egui::Rect::from_min_size(
+                                        egui::Pos2::ZERO,
+                                        egui::vec2(300.0, height),
+                                    ),
+                                    painter: &mut painter,
+                                    buffer: &mut buffer,
+                                    history: &mut history,
+                                    settings: &mut settings,
+                                    viewport_settings: &mut viewport,
+                                    cfg: &mut cfg,
+                                    input_ctx: &input,
+                                    read_only: false,
+                                };
+                                rect = ui
+                                    .scope(|ui| show_pen_popover(ui, &mut pen, &mut context))
+                                    .response
+                                    .rect;
+                            });
+                        });
+                    },
+                );
+                output.textures_delta.clear();
+                assert!(rect.height() <= height - 100.0, "{rect:?}");
+                assert!(rect.width() <= 222.0, "{rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn advanced_settings_expand_by_click_and_collapse_by_keyboard() {
+        let ctx = crate::tab::markdown_editor::test_egui_ctx();
+        let mut pen = Pen::default();
+        pen.sample_error = 1.25;
+        pen.pressure_alpha = 0.6;
+        let mut frame = |events| {
+            let mut response = None;
+            let mut output = ctx.run_pass(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 500.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            ui.set_width(220.0);
+                            response = Some(show_advanced_pen_settings(ui, &mut pen));
+                        });
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            let text: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            (response.unwrap(), text)
+        };
+        let (button, text) = frame(vec![]);
+        assert!(!text.iter().any(|t| t == "Sample error"));
+        let pos = button.rect.center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), press(true)]);
+        let (_, text) = frame(vec![press(false)]);
+        assert!(text.iter().any(|t| t == "Sample error"));
+        assert!(text.iter().any(|t| t == "Pressure sensitivity"));
+        ctx.memory_mut(|m| m.request_focus(button.id));
+        let (_, text) = frame(vec![egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!text.iter().any(|t| t == "Sample error"));
+        assert!(!pen.show_advanced_settings);
+        assert_eq!(pen.sample_error, 1.25);
+        assert_eq!(pen.pressure_alpha, 0.6);
+    }
 }

@@ -25,7 +25,9 @@ impl CanvasPointer {
     }
 }
 
+mod bezier_fitter;
 pub mod eraser;
+#[cfg(test)]
 mod path_builder;
 pub mod pen;
 pub mod selection;
