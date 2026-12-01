@@ -243,6 +243,18 @@ impl<'w> RendererState<'w> {
         self.backend.take().expect("renderer backend unavailable")
     }
 
+    /// Block until in-flight GPU submissions finish (or `timeout` elapses).
+    /// Call before iOS suspends the app so Metal does not abort pending
+    /// texture uploads or render passes in the background.
+    pub fn wait_for_gpu(&self, timeout: Duration) {
+        if let Some(backend) = &self.backend {
+            let _ = backend.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(timeout),
+            });
+        }
+    }
+
     pub fn shame_slow_frame(&mut self) {
         let Some(frame_start) = self.frame_start.take() else {
             return;

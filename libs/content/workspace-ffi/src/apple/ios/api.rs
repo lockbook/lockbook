@@ -45,6 +45,21 @@ pub unsafe extern "C" fn ios_layout_frame(obj: *mut c_void) -> IOSResponse {
     response
 }
 
+/// Wait for in-flight Metal submissions to complete before iOS suspends the
+/// app, so the OS does not abort pending texture uploads or render passes.
+///
+/// # Safety
+/// obj must be a valid pointer to WgpuWorkspace, or null.
+#[no_mangle]
+pub unsafe extern "C" fn ios_wait_for_gpu(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let obj = unsafe { &*(obj as *const WgpuWorkspace) };
+    obj.renderer
+        .wait_for_gpu(std::time::Duration::from_secs(1));
+}
+
 /// Page scroll from the text view's pan; `dy` is finger travel in points.
 ///
 /// # Safety
