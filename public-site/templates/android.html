@@ -11,7 +11,7 @@
 <meta name="application-name" content="Lockbook" />
 <meta property="og:image:type" content="image/jpeg" />
 <link rel="preload" href="/fonts/google-sans-latin.woff2" as="font" type="font/woff2" crossorigin />
-<link rel="stylesheet" href="/android/android.css?v=link-behavior-34" />
+<link rel="stylesheet" href="/android/android.css?v=hero-privacy-35" />
 {% endblock %}
 {% block header %}
 <header class="a-nav">
@@ -44,21 +44,16 @@
             <img src="/android/after-hours/hero-light.png" width="1344" height="2992" fetchpriority="high" alt="Lockbook on Pixel 8 Pro showing a December dashboard linking magazine plans, a print budget, interviews, and personal notes" decoding="async" />
           </picture>
         </div>
-        <!-- Enlarged details repeat the screenshot and are decorative. -->
-        <div class="a-hero-detail a-hero-highlight" aria-hidden="true">
-          <mark>Get a printed copy into Eli’s<br />hands before Christmas.</mark>
+        <div class="a-hero-detail a-hero-privacy">
+          <span class="a-hero-privacy-icon" aria-hidden="true"><svg width="20" height="20" focusable="false"><use href="/android/icons.svg#lock" /></svg></span>
+          <p class="a-sr">Your notes, encrypted. Only you and the people you share with can read them.</p>
+          <p class="a-hero-private-copy" aria-hidden="true"><mark data-hero-cipher>Your notes, encrypted.</mark><span data-hero-cipher>Only you and the people</span><span data-hero-cipher>you share with can read them.</span></p>
         </div>
-        <div class="a-hero-detail a-hero-table" aria-hidden="true">
-          <table>
-            <thead>
-              <tr><th scope="col">The first issue</th><th scope="col">Budget</th></tr>
-            </thead>
-            <tbody>
-              <tr><td>Print 200 copies</td><td>$900</td></tr>
-              <tr><td>Photos + travel</td><td>$300</td></tr>
-              <tr><td>Proof + setup</td><td>$150</td></tr>
-            </tbody>
-          </table>
+        <div class="a-hero-file a-hero-pdf" data-material-shape="cookie4" role="img" aria-label="Keep PDFs with your notes">
+          <svg width="34" height="34" aria-hidden="true" focusable="false"><use href="/android/icons.svg#pdf" /></svg><span>PDFs</span>
+        </div>
+        <div class="a-hero-file a-hero-drawing" data-material-shape="clover4" role="img" aria-label="Draw and sketch in Lockbook">
+          <svg width="38" height="38" aria-hidden="true" focusable="false"><use href="/android/icons.svg#drawing" /></svg><span>Drawings</span>
         </div>
       </div>
     </div>
@@ -111,8 +106,8 @@
           <div id="example-links" class="a-example" role="tabpanel" aria-labelledby="feature-links" hidden>
             <div class="a-editor-capture">
               <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="links" aria-label="The native Lockbook Android editor showing a rich preview of neofetch issue 922, then typing a bracket and p to suggest and insert a note link.">
-                <source data-src="/android/after-hours/links-light.mp4?v=link-behavior-34" type="video/mp4" />
-                <a href="/android/after-hours/links-light.mp4?v=link-behavior-34" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
+                <source data-src="/android/after-hours/links-light.mp4?v=hero-privacy-35" type="video/mp4" />
+                <a href="/android/after-hours/links-light.mp4?v=hero-privacy-35" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
               </video>
             </div>
           </div>
@@ -322,7 +317,7 @@
   </div>
 </main>
 {% endblock %}
-{% block scripts %}<script src="/android/android.js?v=link-behavior-34" defer></script>{% endblock %}
+{% block scripts %}<script src="/android/android.js?v=hero-privacy-35" defer></script>{% endblock %}
 
 {% block footer_note %}
 <p class="a-android-credit">Demo photography: <a href="https://www.pexels.com/photo/close-up-of-person-hand-kneading-a-dough-5403020/" target="_blank" rel="noopener noreferrer nofollow">ricardo rojas</a> and <a href="https://www.pexels.com/photo/photo-of-a-grey-concrete-building-during-night-time-2475272/" target="_blank" rel="noopener noreferrer nofollow">Brett Sayles</a> / Pexels. Notebook people and stories are fictional.</p>

@@ -63,6 +63,50 @@
   const hero = document.querySelector('.a-hero-visual');
   if (hero) move(hero, 'slowSpatial', 'transform', p => ({ transform: `scale(${0.96 + 0.04 * p})` }));
 
+  // Visual-only cipher text settles once; assistive technology gets the real copy.
+  const heroCipher = Array.from(document.querySelectorAll('[data-hero-cipher]'), element => ({ element, text: element.textContent }));
+  if (hero && heroCipher.length) {
+    let started = false;
+    let cipherFrame = 0;
+    const settleCipher = () => {
+      cancelAnimationFrame(cipherFrame);
+      cipherFrame = 0;
+      heroCipher.forEach(({ element, text }) => { element.textContent = text; });
+    };
+    const revealCipher = () => {
+      if (started) return;
+      started = true;
+      if (reducedMotion.matches) return;
+      const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+      const start = performance.now();
+      let lastTick = -1;
+      const tick = now => {
+        const elapsed = now - start;
+        if (elapsed >= 1450 || reducedMotion.matches || document.hidden) { settleCipher(); return; }
+        const frame = Math.floor(elapsed / 65);
+        if (frame !== lastTick) {
+          lastTick = frame;
+          const progress = Math.max(0, (elapsed - 220) / 1100);
+          heroCipher.forEach(({ element, text }) => {
+            element.textContent = Array.from(text, (letter, index) =>
+              !/[A-Za-z0-9]/.test(letter) || index / text.length <= progress
+                ? letter : alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
+          });
+        }
+        cipherFrame = requestAnimationFrame(tick);
+      };
+      cipherFrame = requestAnimationFrame(tick);
+    };
+    if ('IntersectionObserver' in window) {
+      const observer = new IntersectionObserver(entries => {
+        if (entries.some(entry => entry.isIntersecting)) { revealCipher(); observer.disconnect(); }
+      }, { threshold: .35 });
+      observer.observe(hero);
+    } else revealCipher();
+    reducedMotion.addEventListener('change', () => { if (reducedMotion.matches) settleCipher(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) settleCipher(); });
+  }
+
   const nav = document.querySelector('.a-nav');
   const heroSection = document.querySelector('.a-hero');
   const navDownload = nav?.querySelector('.a-nav-download');

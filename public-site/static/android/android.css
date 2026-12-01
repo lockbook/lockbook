@@ -385,122 +385,37 @@
   border-radius: 23px
 }
 
-/* Enlarged details from the note, attached to the phone rather than separate feature cards. */
-.a-hero-detail {
-  position: absolute;
-  z-index: 1;
-  pointer-events: none;
-  box-shadow: 0 8px 24px #14213c20, 0 2px 5px #14213c0d
+/* One readable privacy message, supported by two quiet file-format bubbles. */
+.a-hero-detail{position:absolute;z-index:1;pointer-events:none;box-shadow:0 8px 24px #14213c20,0 2px 5px #14213c0d}
+.a-hero-privacy{top:30%;left:-2%;width:304px;padding:16px;background:var(--a-paper);border:1px solid var(--a-outline);border-radius:20px 20px 6px 20px;transform:rotate(-4deg)}
+.a-hero-privacy-icon{display:flex;color:var(--a-primary);margin-bottom:10px}
+.a-hero-private-copy{margin:0;font-size:16px;line-height:25px;font-weight:500;min-height:75px;white-space:nowrap}
+.a-hero-private-copy span{display:block;font-size:14px;font-weight:400}
+.a-hero-private-copy mark{display:inline-block;background:var(--a-mark);color:var(--a-ink);padding:0 4px;margin-bottom:4px;border-radius:3px}
+.a-hero-file{position:absolute;z-index:1;isolation:isolate;width:92px;height:92px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;color:var(--a-primary);font-size:12px;line-height:16px;font-weight:500;pointer-events:none;filter:drop-shadow(0 6px 12px #14213c18);animation:a-hero-file-float 6s ease-in-out infinite}
+.a-hero-file::before{content:"";position:absolute;inset:0;z-index:-1;background:var(--a-paper);border-radius:24px;-webkit-mask:var(--a-catalogue-shape) center/contain no-repeat;mask:var(--a-catalogue-shape) center/contain no-repeat;transition:background-color var(--a-motion-effects-time) var(--a-motion-effects)}
+.a-hero-pdf{right:5%;top:14%;rotate:8deg;animation-delay:-1.8s}
+.a-hero-drawing{right:1%;top:67%;rotate:-6deg;animation-duration:6.8s;animation-delay:-3.2s}
+@keyframes a-hero-file-float{0%,100%{transform:translateY(3px)}50%{transform:translateY(-3px)}}
+@media(min-width:601px) and (max-width:1000px){
+  .a-hero-privacy{left:-6%;width:268px;padding:12px;top:33%}
+  .a-hero-private-copy{font-size:15px;line-height:23px}
+  .a-hero-private-copy span{font-size:13px}
+  .a-hero-file{width:76px;height:76px;font-size:11px;gap:2px}
+  .a-hero-file svg{width:30px;height:30px}
+  .a-hero-pdf{right:0;top:12%}
+  .a-hero-drawing{right:-3%;top:72%}
 }
-
-.a-hero-highlight {
-  top: 30%;
-  left: 1%;
-  max-width: 290px;
-  padding: 12px 16px;
-  background: var(--a-paper);
-  border: 1px solid var(--a-outline);
-  border-radius: 16px 16px 4px 16px;
-  transform: rotate(-5deg);
-  font-size: 17px;
-  line-height: 26px;
-  font-weight: 500
+@media(max-width:600px){
+  .a-hero-privacy{left:0;top:32%;width:268px;padding:12px}
+  .a-hero-private-copy{font-size:15px;line-height:23px}
+  .a-hero-private-copy span{font-size:13px}
+  .a-hero-file{width:76px;height:76px;font-size:11px;gap:2px}
+  .a-hero-file svg{width:30px;height:30px}
+  .a-hero-pdf{right:0;top:10%}
+  .a-hero-drawing{right:0;top:73%}
 }
-
-.a-hero-highlight mark {
-  background: var(--a-mark);
-  color: var(--a-ink);
-  padding: 1px 3px;
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone
-}
-
-.a-hero-table {
-  right: -2%;
-  top: 58%;
-  width: 270px;
-  padding: 8px 16px;
-  background: var(--a-paper);
-  border: 1px solid var(--a-outline);
-  border-radius: 4px 20px 20px 20px;
-  transform: rotate(4deg)
-}
-
-.a-hero-table table {
-  font-size: 14px;
-  line-height: 20px;
-  text-align: left
-}
-
-.a-hero-table th,
-.a-hero-table td {
-  padding: 9px 6px
-}
-
-.a-hero-table th {
-  font-weight: 700;
-  color: var(--a-primary)
-}
-
-.a-hero-table td:last-child,
-.a-hero-table th:last-child {
-  text-align: right;
-  white-space: nowrap
-}
-
-@media(min-width:601px) and (max-width:1000px) {
-  .a-hero-highlight {
-    left: -6%;
-    max-width: 225px;
-    font-size: 15px;
-    line-height: 23px;
-    padding: 10px 12px
-  }
-
-  .a-hero-table {
-    right: -5%;
-    width: 218px;
-    padding: 6px 10px
-  }
-
-  .a-hero-table table {
-    font-size: 12px;
-    line-height: 18px
-  }
-
-  .a-hero-table th,
-  .a-hero-table td {
-    padding: 8px 4px
-  }
-}
-
-@media(max-width:600px) {
-  .a-hero-highlight {
-    left: 0;
-    max-width: 240px;
-    font-size: 15px;
-    line-height: 23px;
-    padding: 10px 12px;
-    top: 29%
-  }
-
-  .a-hero-table {
-    right: 0;
-    width: 225px;
-    top: 59%;
-    padding: 6px 10px
-  }
-
-  .a-hero-table table {
-    font-size: 12px;
-    line-height: 18px
-  }
-
-  .a-hero-table th,
-  .a-hero-table td {
-    padding: 8px 4px
-  }
-}
+@media(prefers-reduced-motion:reduce){.a-hero-file{animation:none}}
 
 .android-page table {
   border-collapse: collapse;
