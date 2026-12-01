@@ -24,7 +24,7 @@ on:
 jobs:
   upload-appimage:
     if: github.repository == 'lockbook/lockbook'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     concurrency: appimage-${{ (inputs.channel == 'continuous' || github.event_name == 'push') && 'continuous' || github.run_id }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
