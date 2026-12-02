@@ -229,8 +229,12 @@ pub fn upload_gh() -> CliResult<()> {
     Ok(())
 }
 
+pub fn build_appimage() -> CliResult<()> {
+    package_appimage(false)
+}
+
 pub fn upload_appimage_gh() -> CliResult<()> {
-    build_appimage()?;
+    package_appimage(true)?;
 
     let client = ReleaseClient::new(Github::env().0).unwrap();
     let release = client
@@ -240,7 +244,7 @@ pub fn upload_appimage_gh() -> CliResult<()> {
     Ok(())
 }
 
-pub fn build_appimage() -> CliResult<()> {
+fn package_appimage(validate_metadata: bool) -> CliResult<()> {
     let (appimagetool_sha, runtime_sha) = match ARCH {
         "x86_64" => (
             "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0",
@@ -297,10 +301,15 @@ pub fn build_appimage() -> CliResult<()> {
         .assert_success()?;
 
     let updates = format!("gh-releases-zsync|lockbook|lockbook|latest|{}.zsync", appimage_name());
-    Command::new(&appimagetool)
+    let mut appimagetool = Command::new(&appimagetool);
+    appimagetool
         .arg("--appimage-extract-and-run")
         .arg("--runtime-file")
-        .arg(&runtime)
+        .arg(&runtime);
+    if !validate_metadata {
+        appimagetool.arg("--no-appstream");
+    }
+    appimagetool
         .args(["--updateinformation", &updates, "AppDir", &appimage_name()])
         .env("ARCH", ARCH)
         .env("VERSION", lb_version())
