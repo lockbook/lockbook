@@ -1,9 +1,8 @@
 use crate::releaser::secrets::Github;
-use crate::releaser::utils::{commit_hash, lb_repo, lb_version, sha_file};
+use crate::releaser::utils::{lb_repo, lb_version, sha_file};
 use crate::utils::CommandRunner;
 use cli_rs::cli_error::{CliError, CliResult};
 use gh_release::ReleaseClient;
-use gh_release::release::CreateReleaseInfo;
 use std::env;
 use std::env::consts::ARCH;
 use std::fs::{self, File, OpenOptions};
@@ -14,7 +13,6 @@ use std::process::Command;
 const APPIMAGE_ID: &str = "net.lockbook.Lockbook";
 const APPIMAGE_PACKAGE: &str = "utils/dev/appimage-package";
 const APPIMAGE_OUT: &str = "target/appimage";
-const APPIMAGE_CONTINUOUS: &str = "continuous";
 const APPIMAGETOOL: &str = "https://github.com/AppImage/appimagetool/releases/download/1.9.1";
 const APPIMAGE_RUNTIME: &str =
     "https://github.com/AppImage/type2-runtime/releases/download/20251108";
@@ -231,11 +229,6 @@ pub fn upload_gh() -> CliResult<()> {
     Ok(())
 }
 
-pub fn build_appimage() -> CliResult<()> {
-    let updates = format!("gh-releases-zsync|lockbook|lockbook|latest|{}.zsync", appimage_name());
-    package_appimage(&lb_version(), &updates)
-}
-
 pub fn upload_appimage_gh() -> CliResult<()> {
     build_appimage()?;
 
@@ -247,45 +240,7 @@ pub fn upload_appimage_gh() -> CliResult<()> {
     Ok(())
 }
 
-pub fn upload_appimage_continuous_gh() -> CliResult<()> {
-    let commit = commit_hash();
-    let version = format!("{}-{}", lb_version(), commit.get(..7).unwrap_or(&commit));
-    let updates = format!(
-        "zsync|https://github.com/lockbook/lockbook/releases/download/{APPIMAGE_CONTINUOUS}/{}.zsync",
-        appimage_name()
-    );
-    package_appimage(&version, &updates)?;
-
-    Command::new("git")
-        .args(["push", "--force", "origin", &format!("HEAD:refs/tags/{APPIMAGE_CONTINUOUS}")])
-        .assert_success()?;
-
-    let client = ReleaseClient::new(Github::env().0).unwrap();
-    if client
-        .get_release_by_tag_name(&lb_repo(), APPIMAGE_CONTINUOUS)
-        .is_err()
-    {
-        let release_info = CreateReleaseInfo {
-            tag_name: APPIMAGE_CONTINUOUS.to_string(),
-            target_commitish: None,
-            name: Some("Continuous build".to_string()),
-            body: Some("Built from the latest commit on master.".to_string()),
-            draft: None,
-            prerelease: Some(true),
-            discussion_category_name: None,
-            generate_release_notes: None,
-            make_latest: Some("false".to_string()),
-        };
-        client.create_a_release(&lb_repo(), &release_info).unwrap();
-    }
-    let release = client
-        .get_release_by_tag_name(&lb_repo(), APPIMAGE_CONTINUOUS)
-        .unwrap();
-    upload_appimage(&client, release.id);
-    Ok(())
-}
-
-fn package_appimage(version: &str, updates: &str) -> CliResult<()> {
+pub fn build_appimage() -> CliResult<()> {
     let (appimagetool_sha, runtime_sha) = match ARCH {
         "x86_64" => (
             "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0",
@@ -341,13 +296,14 @@ fn package_appimage(version: &str, updates: &str) -> CliResult<()> {
         .arg(&appimagetool)
         .assert_success()?;
 
+    let updates = format!("gh-releases-zsync|lockbook|lockbook|latest|{}.zsync", appimage_name());
     Command::new(&appimagetool)
         .arg("--appimage-extract-and-run")
         .arg("--runtime-file")
         .arg(&runtime)
-        .args(["--updateinformation", updates, "AppDir", &appimage_name()])
+        .args(["--updateinformation", &updates, "AppDir", &appimage_name()])
         .env("ARCH", ARCH)
-        .env("VERSION", version)
+        .env("VERSION", lb_version())
         .current_dir(out_dir)
         .assert_success()
 }
