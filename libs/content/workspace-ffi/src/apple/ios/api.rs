@@ -56,8 +56,7 @@ pub unsafe extern "C" fn ios_wait_for_gpu(obj: *mut c_void) {
         return;
     }
     let obj = unsafe { &*(obj as *const WgpuWorkspace) };
-    obj.renderer
-        .wait_for_gpu(std::time::Duration::from_secs(1));
+    obj.renderer.wait_for_gpu(std::time::Duration::from_secs(1));
 }
 
 /// Page scroll from the text view's pan; `dy` is finger travel in points.

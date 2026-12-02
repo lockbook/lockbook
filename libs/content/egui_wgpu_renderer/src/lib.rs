@@ -248,10 +248,9 @@ impl<'w> RendererState<'w> {
     /// texture uploads or render passes in the background.
     pub fn wait_for_gpu(&self, timeout: Duration) {
         if let Some(backend) = &self.backend {
-            let _ = backend.device.poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(timeout),
-            });
+            let _ = backend
+                .device
+                .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(timeout) });
         }
     }
 
