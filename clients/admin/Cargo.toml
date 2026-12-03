@@ -9,5 +9,4 @@ lb = { package="lb-rs", path = "../../libs/lb/lb-rs" }
 dialoguer = { version = "0.10.1", features = ["fuzzy-select"] }
 basic-human-duration = "0.2.0"
 time = "0.3.20"
-libsecp256k1 = "0.7.1"
 base64 = "0.13.0"

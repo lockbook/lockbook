@@ -11,7 +11,7 @@ use crate::model::filename::DocumentType;
 use crate::model::secret_filename::HmacSha256;
 use crate::model::tree_like::TreeLike;
 use crate::model::{compression_service, symkey, validate};
-use hmac::{Mac, NewMac};
+use hmac::{KeyInit, Mac};
 use uuid::Uuid;
 
 use super::events::Actor;

@@ -7,7 +7,7 @@ use crate::{ClientError, RequestContext, ServerError, ServerState, StripeWebhook
 use constant_time_eq::constant_time_eq;
 use google_androidpublisher3::hyper::body::Bytes;
 use google_androidpublisher3::hyper::header::HeaderValue;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use lb_rs::model::api::{
     AdminStripeAccountCheck, AdminStripeAccountStatus, AdminStripeSnapshot, AdminSyncStripeError,
     AdminSyncStripeRequest, AdminSyncStripeResponse, StripeAccountState, StripeBillingPortalError,
@@ -15,7 +15,7 @@ use lb_rs::model::api::{
     StripeCheckoutRequest, StripeCheckoutResponse,
 };
 use lb_rs::model::file_metadata::Owner;
-use libsecp256k1::PublicKey;
+use lb_rs::model::pubkey::PublicKey;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::time::Duration;
