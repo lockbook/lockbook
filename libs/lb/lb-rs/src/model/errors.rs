@@ -17,7 +17,6 @@ use crate::io::network::ApiError;
 use crate::model::ValidationFailure;
 
 use super::api;
-use super::pubkey::KeyError;
 
 pub type LbResult<T> = Result<T, LbErr>;
 
@@ -365,7 +364,7 @@ pub enum DiffError {
 pub enum SignError {
     SignatureInvalid,
     // todo: candidate for unexpected
-    SignatureParseError(KeyError),
+    SignatureParseError,
     WrongPublicKey,
     SignatureInTheFuture(u64),
     SignatureExpired(u64),

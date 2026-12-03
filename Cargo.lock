@@ -4497,7 +4497,6 @@ dependencies = [
  "aes-gcm",
  "async-trait",
  "base64 0.13.1",
- "base64 0.22.1",
  "basic-human-duration",
  "bezier-rs",
  "bincode 1.3.3",
