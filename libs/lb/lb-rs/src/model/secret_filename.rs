@@ -3,7 +3,7 @@ use crate::model::symkey::{convert_key, generate_nonce};
 use aes_gcm::aead::Aead;
 use aes_gcm::aead::Payload;
 use aes_gcm::aead::generic_array::GenericArray;
-use hmac::{Hmac, Mac, NewMac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::hash::Hash;
@@ -55,7 +55,7 @@ impl SecretFileName {
         let decrypted = self.to_string(key)?;
         let mut mac = HmacSha256::new_from_slice(parent_key).map_unexpected()?;
         mac.update(decrypted.as_ref());
-        mac.verify(&self.hmac)
+        mac.verify_slice(&self.hmac)
             .map_err(|err| LbErrKind::Crypto(CryptoError::HmacVerification(err)))?;
         Ok(())
     }
@@ -120,5 +120,12 @@ mod unit_tests {
         secret2.encrypted_value = secret1.encrypted_value;
 
         secret2.verify_hmac(&key, &parent_key).unwrap_err();
+    }
+
+    #[test]
+    fn hmac_known_answer() {
+        let secret = SecretFileName::from_str("test", &[1; 32], &[2; 32]).unwrap();
+
+        assert_eq!(base64::encode(secret.hmac), "EHeGp5nyI5XMDH8116o3QcrbjhV/EXMIGw3miu7dbmE=");
     }
 }
