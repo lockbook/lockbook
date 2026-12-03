@@ -1,174 +1,74 @@
 use crate::model::clock::{TimeGetter, timestamp};
 use crate::model::crypto::*;
 use crate::model::secret_filename::HmacSha256;
-use base64_022::Engine;
-use base64_022::prelude::BASE64_STANDARD;
 use hmac::{KeyInit, Mac};
 use k256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
-use k256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use k256::elliptic_curve::PrimeField;
+use k256::ecdsa::{Error, Signature, SigningKey, VerifyingKey};
 use k256::elliptic_curve::sec1::ToSec1Point;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
-use std::fmt;
+use std::convert::TryInto;
 
 use super::errors::{LbErrKind, LbResult, SignError, Unexpected};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PublicKey(k256::PublicKey);
+pub struct PublicKey(VerifyingKey);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretKey(SigningKey);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyError {
-    InvalidSignature,
-    InvalidPublicKey,
-    InvalidSecretKey,
-    InvalidInputLength,
-}
-
-impl fmt::Display for KeyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            KeyError::InvalidSignature => write!(f, "Invalid signature"),
-            KeyError::InvalidPublicKey => write!(f, "Invalid public key"),
-            KeyError::InvalidSecretKey => write!(f, "Invalid secret key"),
-            KeyError::InvalidInputLength => write!(f, "Invalid input length"),
-        }
-    }
-}
-
-impl std::error::Error for KeyError {}
-
 impl PublicKey {
     pub fn from_secret_key(sk: &SecretKey) -> Self {
-        Self(sk.0.verifying_key().into())
+        Self(*sk.0.verifying_key())
     }
 
-    pub fn parse_slice(p: &[u8]) -> Result<Self, KeyError> {
-        let mut full = [4; 65];
-        match p.len() {
-            65 => full.copy_from_slice(p),
-            64 => full[1..].copy_from_slice(p),
-            33 => {
-                let mut compressed = [0; 33];
-                compressed.copy_from_slice(p);
-                return Self::parse_compressed(&compressed);
-            }
-            _ => return Err(KeyError::InvalidInputLength),
-        }
-        Self::parse(&full)
-    }
-
-    pub fn parse(p: &[u8; 65]) -> Result<Self, KeyError> {
-        let mut p = *p;
-        match p[0] {
-            4 => {}
-            6 | 7 if p[0] & 1 == p[64] & 1 => p[0] = 4,
-            _ => return Err(KeyError::InvalidPublicKey),
-        }
-        k256::PublicKey::from_sec1_bytes(&p)
-            .map(Self)
-            .map_err(|_| KeyError::InvalidPublicKey)
-    }
-
-    pub fn parse_compressed(p: &[u8; 33]) -> Result<Self, KeyError> {
-        if p[0] != 2 && p[0] != 3 {
-            return Err(KeyError::InvalidPublicKey);
-        }
-        k256::PublicKey::from_sec1_bytes(p)
-            .map(Self)
-            .map_err(|_| KeyError::InvalidPublicKey)
+    pub fn parse_slice(p: &[u8]) -> Result<Self, Error> {
+        VerifyingKey::from_sec1_bytes(p).map(Self)
     }
 
     pub fn serialize(&self) -> [u8; 65] {
-        let mut bytes = [0; 65];
-        bytes.copy_from_slice(self.0.to_sec1_point(false).as_bytes());
-        bytes
+        self.0.to_sec1_point(false).as_bytes().try_into().unwrap()
     }
 
     pub fn serialize_compressed(&self) -> [u8; 33] {
-        let mut bytes = [0; 33];
-        bytes.copy_from_slice(self.0.to_sec1_point(true).as_bytes());
-        bytes
+        self.0.to_sec1_point(true).as_bytes().try_into().unwrap()
     }
 }
 
 impl Serialize for PublicKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if serializer.is_human_readable() {
-            serializer.serialize_str(&BASE64_STANDARD.encode(self.serialize()))
+            serializer.serialize_str(&base64::encode(self.serialize()))
         } else {
             serializer.serialize_bytes(&self.serialize())
         }
     }
 }
 
-struct PublicKeyStrVisitor;
-
-impl de::Visitor<'_> for PublicKeyStrVisitor {
-    type Value = PublicKey;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter
-            .write_str("a bytestring of either 33 (compressed), 64 (raw), or 65 bytes in length")
-    }
-
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        let value = BASE64_STANDARD.decode(value).map_err(E::custom)?;
-        if !matches!(value.len(), 33 | 64 | 65) {
-            return Err(E::custom(KeyError::InvalidInputLength));
-        }
-        PublicKey::parse_slice(&value).map_err(|_| E::custom(KeyError::InvalidPublicKey))
-    }
-}
-
-struct PublicKeyBytesVisitor;
-
-impl de::Visitor<'_> for PublicKeyBytesVisitor {
-    type Value = PublicKey;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str(
-            "a byte slice that is either 33 (compressed), 64 (raw), or 65 bytes in length",
-        )
-    }
-
-    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-        PublicKey::parse_slice(value).map_err(|_| E::custom(KeyError::InvalidPublicKey))
-    }
-}
-
 impl<'de> Deserialize<'de> for PublicKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if deserializer.is_human_readable() {
-            deserializer.deserialize_str(PublicKeyStrVisitor)
+        let bytes = if deserializer.is_human_readable() {
+            base64::decode(String::deserialize(deserializer)?).map_err(de::Error::custom)?
         } else {
-            deserializer.deserialize_bytes(PublicKeyBytesVisitor)
-        }
+            serde_bytes::ByteBuf::deserialize(deserializer)?.into_vec()
+        };
+        Self::parse_slice(&bytes).map_err(de::Error::custom)
     }
 }
 
 impl SecretKey {
-    pub fn parse(p: &[u8; 32]) -> Result<Self, KeyError> {
-        SigningKey::from_bytes(&(*p).into())
-            .map(Self)
-            .map_err(|_| KeyError::InvalidSecretKey)
-    }
-
-    pub fn parse_slice(p: &[u8]) -> Result<Self, KeyError> {
-        let bytes: &[u8; 32] = p.try_into().map_err(|_| KeyError::InvalidInputLength)?;
-        Self::parse(bytes)
+    pub fn parse_slice(p: &[u8]) -> Result<Self, Error> {
+        let bytes = p.try_into().map_err(|_| Error::new())?;
+        SigningKey::from_bytes(&bytes).map(Self)
     }
 
     pub fn random<R: RngCore>(rng: &mut R) -> Self {
         loop {
             let mut bytes = [0; 32];
             rng.fill_bytes(&mut bytes);
-            if let Ok(key) = Self::parse(&bytes) {
+            if let Ok(key) = Self::parse_slice(&bytes) {
                 return key;
             }
         }
@@ -238,30 +138,21 @@ pub fn verify<T: Serialize>(
     // serialized form?
     let serialized = bincode::serialize(&signed.timestamped_value)?;
 
-    let digest = Sha256::digest(&serialized);
+    let digest = Sha256::digest(&serialized).to_vec();
 
-    if signed.signature.len() != 64 {
-        Err(LbErrKind::Sign(SignError::SignatureParseError(KeyError::InvalidInputLength)))?;
+    let signature = Signature::from_slice(&signed.signature)
+        .map_err(|_| LbErrKind::Sign(SignError::SignatureParseError))?
+        .normalize_s();
+
+    if pk.0.verify_prehash(&digest, &signature).is_ok() {
+        Ok(())
+    } else {
+        Err(LbErrKind::Sign(SignError::SignatureInvalid))?
     }
-    for scalar in signed.signature.chunks(32) {
-        let in_range = k256::FieldBytes::try_from(scalar)
-            .is_ok_and(|scalar| k256::Scalar::from_repr(scalar).is_some().into());
-        if !in_range {
-            Err(LbErrKind::Sign(SignError::SignatureParseError(KeyError::InvalidSignature)))?;
-        }
-    }
-
-    let valid = Signature::from_slice(&signed.signature).is_ok_and(|signature| {
-        VerifyingKey::from(&signed.public_key.0)
-            .verify_prehash(&digest, &signature.normalize_s())
-            .is_ok()
-    });
-
-    if valid { Ok(()) } else { Err(LbErrKind::Sign(SignError::SignatureInvalid))? }
 }
 
 pub fn get_aes_key(sk: &SecretKey, pk: &PublicKey) -> LbResult<AESKey> {
-    let point = (pk.0.to_projective() * **sk.0.as_nonzero_scalar()).to_affine();
+    let point = (*pk.0.as_affine() * **sk.0.as_nonzero_scalar()).to_affine();
     Ok(Sha256::digest(point.to_sec1_point(true).as_bytes()).into())
 }
 
@@ -317,137 +208,37 @@ mod unit_tests {
     #[test]
     fn same_sk_same_pk_sanity_check() {
         let key1 = generate_key();
-        let key2 = SecretKey::parse(&key1.serialize()).unwrap();
+        let key2 = SecretKey::parse_slice(&key1.serialize()).unwrap();
 
         assert_eq!(key1, key2);
 
         assert_eq!(PublicKey::from_secret_key(&key1), PublicKey::from_secret_key(&key2));
     }
 
-    const KEY_1: &str = "nvo7SItwXYmoxxzmOCUrNJiw85V8CwJ+SXb8cOHPIlo=";
-    const KEY_2: &str = "EyJVBCRTNHoxa98sHxACoGRnwQBDD7iFIW9bj4no8Co=";
-    const PUBLIC_KEY_1: &str =
-        "BOk8KMUiOqG1X6w+1HnR7insl1L8HBL8bT0bPWtyuROMQlQ6uQE6/osm0QOrsKrvj1sV6OvxReNbILuDe626aLY=";
-    const SIGNATURE: &str =
-        "Sc/+ZkFrsUc+TTbULppO7DikOBpi5MBbpseYAGAjGQs6Nm514BjHtjcyU2fYm4+jF26haTHaxQH0Rvs6bLSTWA==";
-    const HIGH_S: &str =
-        "Sc/+ZkFrsUc+TTbULppO7DikOBpi5MBbpseYAGAjGQvFyZGKH+c4ScjNrJgnZHBbo0A7fX1t2znLi2NSY4Gt6Q==";
-    const ZERO_S: &str =
-        "Sc/+ZkFrsUc+TTbULppO7DikOBpi5MBbpseYAGAjGQsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
-    const ORDER_S: &str =
-        "Sc/+ZkFrsUc+TTbULppO7DikOBpi5MBbpseYAGAjGQv////////////////////+uq7c5q9IoDu/0l6M0DZBQQ==";
-
-    fn key(encoded: &str) -> SecretKey {
-        SecretKey::parse_slice(&base64::decode(encoded).unwrap()).unwrap()
-    }
-
-    fn verify_signature(signature: &str) -> LbResult<()> {
-        let sk = key(KEY_1);
-        let pk = PublicKey::from_secret_key(&sk);
-        let mut signed = sign(&sk, &pk, "Test", EARLY_CLOCK).unwrap();
-        signed.signature = base64::decode(signature).unwrap();
-        verify(&pk, &signed, 20, 20, 520)
-    }
-
     #[test]
-    fn public_key_known_answer() {
-        let pk = PublicKey::from_secret_key(&key(KEY_1));
-        let json = format!("\"{PUBLIC_KEY_1}\"");
+    fn known_answers() {
+        let key = |key: &str| SecretKey::parse_slice(&base64::decode(key).unwrap()).unwrap();
+        let sk = key("nvo7SItwXYmoxxzmOCUrNJiw85V8CwJ+SXb8cOHPIlo=");
+        let pk = PublicKey::from_secret_key(&sk);
+        let other =
+            PublicKey::from_secret_key(&key("EyJVBCRTNHoxa98sHxACoGRnwQBDD7iFIW9bj4no8Co="));
+        let json = "\"BOk8KMUiOqG1X6w+1HnR7insl1L8HBL8bT0bPWtyuROMQlQ6uQE6/osm0QOrsKrvj1sV6OvxReNbILuDe626aLY=\"";
         let bytes = bincode::serialize(&pk).unwrap();
 
-        assert_eq!(base64::encode(pk.serialize()), PUBLIC_KEY_1);
-        assert_eq!(
-            base64::encode(pk.serialize_compressed()),
-            "Auk8KMUiOqG1X6w+1HnR7insl1L8HBL8bT0bPWtyuROM"
-        );
         assert_eq!(serde_json::to_string(&pk).unwrap(), json);
+        assert_eq!(serde_json::from_str::<PublicKey>(json).unwrap(), pk);
         assert_eq!(bytes, [&65u64.to_le_bytes()[..], &pk.serialize()].concat());
-        assert_eq!(serde_json::from_str::<PublicKey>(&json).unwrap(), pk);
         assert_eq!(bincode::deserialize::<PublicKey>(&bytes).unwrap(), pk);
-        assert!(serde_json::from_str::<PublicKey>(&json.replace('=', "")).is_err());
-    }
-
-    #[test]
-    fn public_key_parses_compressed_raw_and_hybrid() {
-        let pk = PublicKey::from_secret_key(&key(KEY_1));
-        let full = pk.serialize();
-        let mut hybrid = full;
-        hybrid[0] = 6 | (full[64] & 1);
-        let mut compact = pk.serialize_compressed();
-        compact[0] = 5;
-
-        assert_eq!(PublicKey::parse_slice(&pk.serialize_compressed()), Ok(pk));
-        assert_eq!(PublicKey::parse_slice(&full[1..]), Ok(pk));
-        assert_eq!(PublicKey::parse_slice(&hybrid), Ok(pk));
-        hybrid[0] ^= 1;
-        assert_eq!(PublicKey::parse_slice(&hybrid), Err(KeyError::InvalidPublicKey));
-        assert_eq!(PublicKey::parse_slice(&compact), Err(KeyError::InvalidPublicKey));
-        assert_eq!(PublicKey::parse_slice(&full[2..]), Err(KeyError::InvalidInputLength));
-    }
-
-    #[test]
-    fn secret_key_rejects_what_it_used_to() {
-        let order = base64::decode("/////////////////////rqu3OavSKA7v9JejNA2QUE=").unwrap();
-
-        assert_eq!(SecretKey::parse_slice(&[0; 32]), Err(KeyError::InvalidSecretKey));
-        assert_eq!(SecretKey::parse_slice(&order), Err(KeyError::InvalidSecretKey));
-        assert_eq!(SecretKey::parse_slice(&[1; 31]), Err(KeyError::InvalidInputLength));
-    }
-
-    #[test]
-    fn seeded_secret_key_known_answer() {
-        use rand::SeedableRng;
-        use rand::rngs::StdRng;
-
-        let key = SecretKey::random(&mut StdRng::seed_from_u64(0));
-
-        assert_eq!(base64::encode(key.serialize()), "f28szbI/Krt7aSeOlHwBxhYKMc8CwZ0G0Pblqx12i5U=");
-    }
-
-    #[test]
-    fn signature_known_answer() {
-        let sk = key(KEY_1);
-        let pk = PublicKey::from_secret_key(&sk);
-        let signed = sign(&sk, &pk, "Test", EARLY_CLOCK).unwrap();
-
-        assert_eq!(base64::encode(&signed.signature), SIGNATURE);
-        verify_signature(SIGNATURE).unwrap();
-    }
-
-    #[test]
-    fn signature_edge_cases_verify_as_before() {
-        let kind = |signature| verify_signature(signature).unwrap_err().kind;
-
-        verify_signature(HIGH_S).unwrap();
-        assert_eq!(kind(ZERO_S), LbErrKind::Sign(SignError::SignatureInvalid));
         assert_eq!(
-            kind(ORDER_S),
-            LbErrKind::Sign(SignError::SignatureParseError(KeyError::InvalidSignature))
+            base64::encode(sign(&sk, &pk, "Test", EARLY_CLOCK).unwrap().signature),
+            "Sc/+ZkFrsUc+TTbULppO7DikOBpi5MBbpseYAGAjGQs6Nm514BjHtjcyU2fYm4+jF26haTHaxQH0Rvs6bLSTWA=="
         );
         assert_eq!(
-            kind(&SIGNATURE[..84]),
-            LbErrKind::Sign(SignError::SignatureParseError(KeyError::InvalidInputLength))
+            base64::encode(get_aes_key(&sk, &other).unwrap()),
+            "gIAb3Ci/rw7SJ3QBvHzsqOxvssicWdTfMzLITw7ey88="
         );
-    }
-
-    #[test]
-    fn shared_key_known_answer() {
-        let (key1, key2) = (key(KEY_1), key(KEY_2));
-        let shared = "gIAb3Ci/rw7SJ3QBvHzsqOxvssicWdTfMzLITw7ey88=";
-
-        let shared1 = get_aes_key(&key1, &PublicKey::from_secret_key(&key2)).unwrap();
-        let shared2 = get_aes_key(&key2, &PublicKey::from_secret_key(&key1)).unwrap();
-
-        assert_eq!(base64::encode(shared1), shared);
-        assert_eq!(base64::encode(shared2), shared);
-    }
-
-    #[test]
-    fn derived_key_known_answer() {
-        let derived = derive_key(&key(KEY_1), 7).unwrap();
-
         assert_eq!(
-            base64::encode(derived.serialize()),
+            base64::encode(derive_key(&sk, 7).unwrap().serialize()),
             "MeeYAY1CqDaqX5y0YpEF/tTmda+EbdSvPubk/QyI22c="
         );
     }

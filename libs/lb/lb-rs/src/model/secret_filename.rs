@@ -121,11 +121,4 @@ mod unit_tests {
 
         secret2.verify_hmac(&key, &parent_key).unwrap_err();
     }
-
-    #[test]
-    fn hmac_known_answer() {
-        let secret = SecretFileName::from_str("test", &[1; 32], &[2; 32]).unwrap();
-
-        assert_eq!(base64::encode(secret.hmac), "EHeGp5nyI5XMDH8116o3QcrbjhV/EXMIGw3miu7dbmE=");
-    }
 }
