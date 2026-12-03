@@ -16,7 +16,7 @@ pub struct DocView {
     pub head: u64,
     pub last_snapshot: Option<Snapshot>,
     pub latest: Option<DocumentHmac>,
-    pub diffs: Vec<(u64, DocumentHmac)>,
+    pub diffs: Vec<Diff>,
     pub pending: Vec<DocOp>,
     pub log: Option<Log>,
     pub last_modified: u64,
@@ -25,7 +25,7 @@ pub struct DocView {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum DocOp {
     SnapshotWritten(Snapshot),
-    DiffWritten { seq: u64, hmac: DocumentHmac },
+    DiffWritten(Diff),
     Trimmed { through: u64 },
 }
 
@@ -53,10 +53,7 @@ impl DocEntry {
     pub fn op(&self) -> DocOp {
         match self {
             DocEntry::Snapshot(snapshot) => DocOp::SnapshotWritten(snapshot.clone()),
-            DocEntry::Diff(diff) => DocOp::DiffWritten {
-                seq: diff.seq,
-                hmac: diff.version.timestamped_value.value.hmac,
-            },
+            DocEntry::Diff(diff) => DocOp::DiffWritten(diff.clone()),
         }
     }
 }
@@ -79,8 +76,8 @@ impl DocView {
             _ => self
                 .diffs
                 .iter()
-                .find(|(s, _)| *s == seq)
-                .map(|(_, hmac)| *hmac),
+                .find(|diff| diff.seq == seq)
+                .map(|diff| diff.version.timestamped_value.value.hmac),
         }
     }
 
@@ -89,11 +86,7 @@ impl DocView {
             .clone()
             .map(DocOp::SnapshotWritten)
             .into_iter()
-            .chain(
-                self.diffs
-                    .iter()
-                    .map(|&(seq, hmac)| DocOp::DiffWritten { seq, hmac }),
-            )
+            .chain(self.diffs.iter().cloned().map(DocOp::DiffWritten))
             .collect()
     }
 
@@ -105,10 +98,10 @@ impl DocView {
                 self.last_snapshot = Some(snapshot.clone());
                 self.diffs.clear();
             }
-            DocOp::DiffWritten { seq, hmac } => {
-                self.head = *seq;
-                self.latest = Some(*hmac);
-                self.diffs.push((*seq, *hmac));
+            DocOp::DiffWritten(diff) => {
+                self.head = diff.seq;
+                self.latest = Some(diff.version.timestamped_value.value.hmac);
+                self.diffs.push(diff.clone());
             }
             DocOp::Trimmed { through } => {
                 if self
@@ -118,7 +111,7 @@ impl DocView {
                 {
                     self.last_snapshot = None;
                 }
-                self.diffs.retain(|(seq, _)| seq > through);
+                self.diffs.retain(|diff| diff.seq > *through);
                 if self.is_empty() {
                     self.latest = None;
                 }

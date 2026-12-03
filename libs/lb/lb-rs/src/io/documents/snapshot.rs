@@ -4,7 +4,7 @@ use crate::model::file_metadata::DocumentHmac;
 
 use super::version::SignedVersion;
 
-pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+pub const CHUNK_SIZE: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Snapshot {

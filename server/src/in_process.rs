@@ -25,15 +25,14 @@ use crate::config::{
     AdminConfig, AppleConfig, BillingConfig, Config, Environment, FeatureFlags, FilesConfig,
     GoogleConfig, IndexDbConf, MetricsConfig, ServerConfig, StripeConfig,
 };
-use crate::doc_log_service::{check_entry, entries_after};
+use crate::doc_log_service::{check_entries, entries_after};
 use crate::document_service::DocumentService;
 use crate::schema::ServerDb;
 use crate::utils::get_build_info;
 use crate::{RequestContext, ServerError, ServerState};
 use lb_rs::io::docs::DocumentStore;
-use lb_rs::io::documents::diff::Diff;
 use lb_rs::io::documents::doc_log::{DocEntry, DocOp, DocView};
-use lb_rs::model::errors::{LbErrKind, LbResult};
+use lb_rs::model::errors::LbResult;
 
 /// A server whose index and documents live in memory, with no billing.
 pub type InMemoryServer = ServerState<Nop, Nop, Nop, InMemDocuments>;
@@ -155,7 +154,6 @@ pub struct InMemDocuments {
 struct MemDoc {
     view: DocView,
     chunks: HashMap<DocumentHmac, EncryptedDocument>,
-    diffs: HashMap<u64, Diff>,
 }
 
 impl MemDoc {
@@ -166,7 +164,7 @@ impl MemDoc {
             view.push(op);
         }
         tx.end_tx(&mut view)?;
-        Ok(Self { view, chunks: HashMap::new(), diffs: HashMap::new() })
+        Ok(Self { view, chunks: HashMap::new() })
     }
 }
 
@@ -181,7 +179,6 @@ impl InMemDocuments {
             .map(|(id, doc)| {
                 let mut copy = MemDoc::new(doc.view.ops()).expect("an in-memory log copies");
                 copy.chunks = doc.chunks.clone();
-                copy.diffs = doc.diffs.clone();
                 (*id, copy)
             })
             .collect();
@@ -242,20 +239,21 @@ impl DocumentService for InMemDocuments {
             .and_then(|doc| doc.chunks.get(&hmac).cloned()))
     }
 
-    fn push_entry(&self, id: Uuid, entry: DocEntry) -> LbResult<Result<u64, DocLogError>> {
+    fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> LbResult<Result<u64, DocLogError>> {
         let mut v3 = self.v3.lock().unwrap();
         let doc = match v3.entry(id) {
             std::collections::hash_map::Entry::Occupied(doc) => doc.into_mut(),
             std::collections::hash_map::Entry::Vacant(slot) => slot.insert(MemDoc::new(vec![])?),
         };
         let tx = doc.view.write_tx()?;
-        if let Err(err) = check_entry(&doc.view, id, &entry, |hmac| doc.chunks.contains_key(hmac)) {
+        if let Err(err) =
+            check_entries(&doc.view, id, &entries, |hmac| doc.chunks.contains_key(hmac))
+        {
             return Ok(Err(err));
         }
-        if let DocEntry::Diff(diff) = &entry {
-            doc.diffs.insert(diff.seq, diff.clone());
+        for entry in &entries {
+            doc.view.push(entry.op());
         }
-        doc.view.push(entry.op());
         tx.end_tx(&mut doc.view)?;
         Ok(Ok(doc.view.head))
     }
@@ -265,13 +263,7 @@ impl DocumentService for InMemDocuments {
         let Some(doc) = v3.get(&id) else {
             return Ok((0, vec![]));
         };
-        let entries = entries_after(&doc.view, after, |seq| {
-            doc.diffs
-                .get(&seq)
-                .cloned()
-                .ok_or_else(|| LbErrKind::Unexpected(format!("diff {seq} missing")).into())
-        })?;
-        Ok((doc.view.head, entries))
+        Ok((doc.view.head, entries_after(&doc.view, after)))
     }
 }
 

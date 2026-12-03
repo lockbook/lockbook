@@ -5,12 +5,10 @@ use crate::billing::stripe_client::StripeClient;
 use crate::document_service::{DocumentService, stored};
 use crate::guard::ServerTx;
 use crate::{RequestContext, ServerError, ServerState};
-use lb_rs::io::documents::diff::Diff;
 use lb_rs::io::documents::doc_log::{DocEntry, DocView};
 use lb_rs::io::documents::snapshot::CHUNK_SIZE;
 use lb_rs::model::access_info::UserAccessMode;
 use lb_rs::model::api::*;
-use lb_rs::model::errors::LbResult;
 use lb_rs::model::file_like::FileLike;
 use lb_rs::model::file_metadata::{DocumentHmac, FileType, Owner};
 use lb_rs::model::pubkey;
@@ -20,39 +18,44 @@ use uuid::Uuid;
 
 const MAX_CHUNK_BYTES: usize = CHUNK_SIZE + 64 * 1024;
 
-pub fn check_entry(
-    view: &DocView, id: Uuid, entry: &DocEntry, has_chunk: impl Fn(&DocumentHmac) -> bool,
+pub fn check_entries(
+    view: &DocView, id: Uuid, entries: &[DocEntry], has_chunk: impl Fn(&DocumentHmac) -> bool,
 ) -> Result<(), DocLogError> {
-    if entry.seq() != view.head + 1 {
-        return Err(DocLogError::Behind { head: view.head });
-    }
-    if entry.version().timestamped_value.value.base != view.latest {
-        return Err(DocLogError::BaseMismatch);
-    }
-    match entry {
-        DocEntry::Diff(diff) => {
-            if diff.doc_id != id {
-                return Err(DocLogError::WrongDocument);
+    let mut head = view.head;
+    let mut latest = view.latest;
+    for entry in entries {
+        let version = &entry.version().timestamped_value.value;
+        if entry.seq() != head + 1 {
+            return Err(DocLogError::Behind { head: view.head });
+        }
+        if version.base != latest {
+            return Err(DocLogError::BaseMismatch);
+        }
+        match entry {
+            DocEntry::Diff(diff) => {
+                if diff.doc_id != id {
+                    return Err(DocLogError::WrongDocument);
+                }
+            }
+            DocEntry::Snapshot(snapshot) => {
+                let missing: Vec<DocumentHmac> = snapshot
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.hmac)
+                    .filter(|hmac| !has_chunk(hmac))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(DocLogError::ChunksMissing(missing));
+                }
             }
         }
-        DocEntry::Snapshot(snapshot) => {
-            let missing: Vec<DocumentHmac> = snapshot
-                .chunks
-                .iter()
-                .map(|chunk| chunk.hmac)
-                .filter(|hmac| !has_chunk(hmac))
-                .collect();
-            if !missing.is_empty() {
-                return Err(DocLogError::ChunksMissing(missing));
-            }
-        }
+        head = entry.seq();
+        latest = Some(version.hmac);
     }
     Ok(())
 }
 
-pub fn entries_after(
-    view: &DocView, after: u64, read_diff: impl Fn(u64) -> LbResult<Diff>,
-) -> LbResult<Vec<DocEntry>> {
+pub fn entries_after(view: &DocView, after: u64) -> Vec<DocEntry> {
     let mut entries = vec![];
     let mut from = after;
     if let Some(snapshot) = &view.last_snapshot {
@@ -61,12 +64,12 @@ pub fn entries_after(
             from = snapshot.seq;
         }
     }
-    for (seq, _) in &view.diffs {
-        if *seq > from {
-            entries.push(DocEntry::Diff(read_diff(*seq)?));
+    for diff in &view.diffs {
+        if diff.seq > from {
+            entries.push(DocEntry::Diff(diff.clone()));
         }
     }
-    Ok(entries)
+    entries
 }
 
 impl<S, A, G, D> ServerState<S, A, G, D>
@@ -145,15 +148,19 @@ where
     pub async fn push_doc_entry(
         &self, context: RequestContext<PushDocRequest>,
     ) -> Result<PushDocResponse, ServerError<DocLogError>> {
-        let PushDocRequest { id, entry } = context.request;
-        let version = entry.version();
-        if version.public_key != context.public_key || pubkey::verify_signature(version).is_err() {
-            return Err(ClientError(DocLogError::BadSignature));
+        let PushDocRequest { id, entries } = context.request;
+        for entry in &entries {
+            let version = entry.version();
+            if version.public_key != context.public_key
+                || pubkey::verify_signature(version).is_err()
+            {
+                return Err(ClientError(DocLogError::BadSignature));
+            }
         }
         self.doc_access(Owner(context.public_key), id, true).await?;
         let head = self
             .document_service
-            .push_entry(id, entry)
+            .push_entries(id, entries)
             .map_err(stored)?
             .map_err(ClientError)?;
         Ok(PushDocResponse { head })

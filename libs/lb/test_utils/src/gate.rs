@@ -102,8 +102,8 @@ impl<D: DocumentService> DocumentService for GatedDocuments<D> {
         self.docs.get_chunk(id, hmac)
     }
 
-    fn push_entry(&self, id: Uuid, entry: DocEntry) -> LbResult<Result<u64, DocLogError>> {
-        self.docs.push_entry(id, entry)
+    fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> LbResult<Result<u64, DocLogError>> {
+        self.docs.push_entries(id, entries)
     }
 
     fn get_log(&self, id: Uuid, after: u64) -> LbResult<(u64, Vec<DocEntry>)> {

@@ -71,8 +71,12 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     pub async fn push_doc_v3(&self, id: Uuid) -> LbResult<()> {
         let account = self.get_account()?;
         let (id, key, _) = self.v3_doc(id).await?;
-        for entry in self.local_entries(id)? {
-            if let DocEntry::Snapshot(snapshot) = &entry {
+        let entries = self.local_entries(id)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        for entry in &entries {
+            if let DocEntry::Snapshot(snapshot) = entry {
                 for chunk in &snapshot.chunks {
                     let content = self.read_chunk(id, &chunk.hmac)?;
                     self.client
@@ -83,12 +87,11 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                         .await?;
                 }
             }
-            self.client
-                .push_doc_entry(account, PushDocRequest { id, entry: entry.clone() })
-                .await?;
-            self.apply_to_base(id, key, vec![entry], |_, ours, _| Some(ours.to_vec()))?;
         }
-        Ok(())
+        self.client
+            .push_doc_entry(account, PushDocRequest { id, entries: entries.clone() })
+            .await?;
+        self.apply_to_base(id, key, entries, |_, ours, _| Some(ours.to_vec()))
     }
 
     pub async fn pull_doc_v3(&self, id: Uuid) -> LbResult<()> {

@@ -1,6 +1,6 @@
 use crate::ServerError;
 use crate::config::Config;
-use crate::doc_log_service::{check_entry, entries_after};
+use crate::doc_log_service::{check_entries, entries_after};
 use db_rs::View;
 use lb_rs::io::docs::DocumentStore;
 use lb_rs::io::documents::doc_log::DocEntry;
@@ -23,7 +23,7 @@ pub trait DocumentService: DocumentStore {
 
     fn get_chunk(&self, id: Uuid, hmac: DocumentHmac) -> LbResult<Option<EncryptedDocument>>;
 
-    fn push_entry(&self, id: Uuid, entry: DocEntry) -> LbResult<Result<u64, DocLogError>>;
+    fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> LbResult<Result<u64, DocLogError>>;
 
     fn get_log(&self, id: Uuid, after: u64) -> LbResult<(u64, Vec<DocEntry>)>;
 }
@@ -115,24 +115,19 @@ impl DocumentService for OnDiskDocuments {
         Ok(Some(bincode::deserialize(&std::fs::read(path)?).map_err(unexpected)?))
     }
 
-    fn push_entry(&self, id: Uuid, entry: DocEntry) -> LbResult<Result<u64, DocLogError>> {
+    fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> LbResult<Result<u64, DocLogError>> {
         let dir = self.v3_dir(id);
         let chunks = dir.join("chunks");
         let mut view = open_view(&dir.join("log"))?;
         let tx = view.write_tx()?;
         if let Err(err) =
-            check_entry(&view, id, &entry, |hmac| chunks.join(chunk_name(hmac)).exists())
+            check_entries(&view, id, &entries, |hmac| chunks.join(chunk_name(hmac)).exists())
         {
             return Ok(Err(err));
         }
-        if let DocEntry::Diff(diff) = &entry {
-            write_file(
-                &dir.join("diffs"),
-                &diff.seq.to_string(),
-                &bincode::serialize(diff).map_err(unexpected)?,
-            )?;
+        for entry in &entries {
+            view.push(entry.op());
         }
-        view.push(entry.op());
         tx.end_tx(&mut view)?;
         Ok(Ok(view.head))
     }
@@ -143,11 +138,7 @@ impl DocumentService for OnDiskDocuments {
             return Ok((0, vec![]));
         }
         let view = open_view(&dir.join("log"))?;
-        let entries = entries_after(&view, after, |seq| {
-            let bytes = std::fs::read(dir.join("diffs").join(seq.to_string()))?;
-            bincode::deserialize(&bytes).map_err(unexpected)
-        })?;
-        Ok((view.head, entries))
+        Ok((view.head, entries_after(&view, after)))
     }
 }
 

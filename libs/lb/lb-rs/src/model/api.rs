@@ -195,7 +195,7 @@ impl Request for GetChunkRequest {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PushDocRequest {
     pub id: Uuid,
-    pub entry: DocEntry,
+    pub entries: Vec<DocEntry>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
