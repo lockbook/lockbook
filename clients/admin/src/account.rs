@@ -11,7 +11,7 @@ use lb::model::api::{
     AdminStripeSnapshot, PaymentPlatformV2, UnixTimeMillis,
 };
 use lb::model::errors::LbErrKind;
-use libsecp256k1::PublicKey;
+use lb::model::pubkey::PublicKey;
 use time::{Duration, OffsetDateTime};
 
 pub fn list(
