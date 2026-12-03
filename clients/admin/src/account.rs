@@ -57,7 +57,7 @@ pub fn info(lb: &Lb, username: String, public_key: String) -> CliResult<()> {
     } else if !public_key.is_empty() {
         let key = base64::decode(public_key)?;
         let key = <&[u8; 33]>::try_from(key.as_slice())?;
-        AccountIdentifier::PublicKey(PublicKey::parse_compressed(key)?)
+        AccountIdentifier::PublicKey(PublicKey::parse_slice(key)?)
     } else {
         return Err(CliError::from("pass --username=<name> or --public-key=<key>"));
     };
