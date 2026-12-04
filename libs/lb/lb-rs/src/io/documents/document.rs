@@ -50,7 +50,7 @@ impl Doc {
         fs::create_dir_all(dir.join("chunks"))?;
         let log = dir.join("log");
         fs::create_dir_all(&log)?;
-        let mut doc = Doc::init(&Config::default().log_location(log))?;
+        let mut doc = Doc::init(&Config::default().no_flush().log_location(log))?;
         doc.dir = dir;
         Ok(doc)
     }
