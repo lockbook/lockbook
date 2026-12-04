@@ -4,11 +4,14 @@ use crate::billing::google_play_client::GooglePlayClient;
 use crate::billing::stripe_client::StripeClient;
 use crate::config::Config;
 use crate::document_service::DocumentService;
+use crate::guard::ServerTx;
+use crate::schema::{Client, ServerDb};
 use crate::utils::get_build_info;
 use crate::{ServerError, ServerState, handle_version_header, router_service, verify_auth};
 use lazy_static::lazy_static;
 use lb_rs::model::api::{ErrorWrapper, Request, RequestWrapper, *};
 use lb_rs::model::errors::{LbErrKind, SignError};
+use lb_rs::model::file_metadata::Owner;
 use lb_rs::model::wire::WireFormat;
 use prometheus::{
     CounterVec, HistogramVec, TextEncoder, register_counter_vec, register_histogram_vec,
@@ -62,6 +65,21 @@ pub fn normalize_os(os: Option<&str>) -> &'static str {
     }
 }
 
+pub fn record_client(db: &mut ServerDb, owner: Owner, os: &str, core_version: &str) {
+    let seen = db.schema.last_client.get(&owner);
+    if seen.is_some_and(|client| client.os == os && client.core_version == core_version) {
+        return;
+    }
+    let client = Client { os: os.to_string(), core_version: core_version.to_string() };
+    let result = ServerTx::begin(db).and_then(|mut tx| {
+        tx.last_client.insert(owner, client)?;
+        tx.end()
+    });
+    if let Err(err) = result {
+        error!(?err, "could not record client");
+    }
+}
+
 pub fn normalize_client_type(client_type: Option<&str>) -> &'static str {
     match client_type {
         Some("cli") => "cli",
@@ -108,8 +126,9 @@ macro_rules! core_req {
                         tracing::error!("ip not present in request");
                     }
                     let wire_format = WireFormat::from_header(wire_format_header.as_deref());
+                    let os_label = router_service::normalize_os(os.as_deref());
                     router_service::CLIENT_OS_COUNTER
-                        .with_label_values(&[router_service::normalize_os(os.as_deref())])
+                        .with_label_values(&[os_label])
                         .inc();
                     router_service::CLIENT_TYPE_COUNTER
                         .with_label_values(&[router_service::normalize_client_type(
@@ -141,7 +160,7 @@ macro_rules! core_req {
                         let request: RequestWrapper<$Req> = match deserialize_and_check(
                             &state.config,
                             request,
-                            version,
+                            &version,
                             wire_format,
                             request_time,
                         ) {
@@ -174,14 +193,22 @@ macro_rules! core_req {
 
                         let req_pk = request.signed_request.public_key;
                         let username = {
-                            let db = state.index_db.lock().await;
+                            let mut db = state.index_db.lock().await;
                             match db
                                 .schema
                                 .accounts
                                 .get(&Owner(req_pk))
                                 .map(|account| account.username.clone())
                             {
-                                Some(username) => username,
+                                Some(username) => {
+                                    router_service::record_client(
+                                        &mut db,
+                                        Owner(req_pk),
+                                        os_label,
+                                        version.as_deref().unwrap_or_default(),
+                                    );
+                                    username
+                                }
                                 None => "~unknown~".to_string(),
                             }
                         };
@@ -608,13 +635,13 @@ pub fn method(name: Method) -> impl Filter<Extract = (), Error = Rejection> + Cl
 }
 
 pub fn deserialize_and_check<Req>(
-    config: &Config, request: Bytes, version: Option<String>, wire_format: WireFormat,
+    config: &Config, request: Bytes, version: &Option<String>, wire_format: WireFormat,
     request_time: lb_rs::model::clock::Timestamp,
 ) -> Result<RequestWrapper<Req>, ErrorWrapper<Req::Error>>
 where
     Req: Request + DeserializeOwned + Serialize,
 {
-    handle_version_header::<Req>(config, &version)?;
+    handle_version_header::<Req>(config, version)?;
 
     let request = wire_format.deserialize(request.as_ref()).map_err(|err| {
         warn!("Request parsing failure ({:?}): {}", wire_format, err);

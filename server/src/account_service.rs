@@ -475,6 +475,7 @@ where
                         .ok_or(ClientError(DeleteAccountHelperError::UserNotFound))?
                         .username;
                     db.usernames.remove(&username)?;
+                    db.last_client.remove(&Owner(*public_key))?;
                 }
 
                 if let Some(mut sub_account) = db.sub_accounts.get(&Owner(*public_key)).cloned() {

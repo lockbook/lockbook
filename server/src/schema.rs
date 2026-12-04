@@ -39,6 +39,12 @@ pub struct SubAccount {
     pub deleted: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Client {
+    pub os: String,
+    pub core_version: String,
+}
+
 pub type ServerDb = Composite<ServerV6>;
 
 #[derive(Default)]
@@ -60,11 +66,12 @@ pub struct ServerV6 {
     pub sub_accounts: DbHashMap<Owner, SubAccount>,
     pub sub_accounts_by_parent: DbHashMapSet<Owner, Owner>,
     pub file_attachments: DbHashMapSet<Uuid, Uuid>,
+    pub last_client: DbHashMap<Owner, Client>,
 }
 
 impl Schema for ServerV6 {
     fn views_mut(&mut self) -> impl AsMut<[&mut dyn View]> {
-        let views: [&mut dyn View; 17] = [
+        let views: [&mut dyn View; 18] = [
             &mut self.usernames,
             &mut self.metas,
             &mut self.google_play_ids,
@@ -82,6 +89,7 @@ impl Schema for ServerV6 {
             &mut self.sub_accounts,
             &mut self.sub_accounts_by_parent,
             &mut self.file_attachments,
+            &mut self.last_client,
         ];
         views
     }
