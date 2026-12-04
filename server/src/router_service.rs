@@ -65,12 +65,20 @@ pub fn normalize_os(os: Option<&str>) -> &'static str {
     }
 }
 
-pub fn record_client(db: &mut ServerDb, owner: Owner, os: &str, core_version: &str) {
+pub fn record_client(
+    db: &mut ServerDb, owner: Owner, os: &str, client_type: &str, core_version: &str,
+) {
     let seen = db.schema.last_client.get(&owner);
-    if seen.is_some_and(|client| client.os == os && client.core_version == core_version) {
+    if seen.is_some_and(|client| {
+        client.os_and_client_type.split_once('/') == Some((os, client_type))
+            && client.core_version == core_version
+    }) {
         return;
     }
-    let client = Client { os: os.to_string(), core_version: core_version.to_string() };
+    let client = Client {
+        os_and_client_type: format!("{os}/{client_type}"),
+        core_version: core_version.to_string(),
+    };
     let result = ServerTx::begin(db).and_then(|mut tx| {
         tx.last_client.insert(owner, client)?;
         tx.end()
@@ -130,10 +138,10 @@ macro_rules! core_req {
                     router_service::CLIENT_OS_COUNTER
                         .with_label_values(&[os_label])
                         .inc();
+                    let client_label =
+                        router_service::normalize_client_type(client_type.as_deref());
                     router_service::CLIENT_TYPE_COUNTER
-                        .with_label_values(&[router_service::normalize_client_type(
-                            client_type.as_deref(),
-                        )])
+                        .with_label_values(&[client_label])
                         .inc();
                     let span1 = span!(
                         Level::INFO,
@@ -205,6 +213,7 @@ macro_rules! core_req {
                                         &mut db,
                                         Owner(req_pk),
                                         os_label,
+                                        client_label,
                                         version.as_deref().unwrap_or_default(),
                                     );
                                     username

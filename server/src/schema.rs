@@ -41,7 +41,7 @@ pub struct SubAccount {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Client {
-    pub os: String,
+    pub os_and_client_type: String,
     pub core_version: String,
 }
 
