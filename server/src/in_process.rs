@@ -177,7 +177,7 @@ impl InMemDocuments {
             .unwrap()
             .iter()
             .map(|(id, doc)| {
-                let mut copy = MemDoc::new(doc.view.ops()).expect("an in-memory log copies");
+                let mut copy = MemDoc::new(doc.view.state.ops()).expect("an in-memory log copies");
                 copy.chunks = doc.chunks.clone();
                 (*id, copy)
             })
@@ -247,7 +247,7 @@ impl DocumentService for InMemDocuments {
         };
         let tx = doc.view.write_tx()?;
         if let Err(err) =
-            check_entries(&doc.view, id, &entries, |hmac| doc.chunks.contains_key(hmac))
+            check_entries(&doc.view.state, id, &entries, |hmac| doc.chunks.contains_key(hmac))
         {
             return Ok(Err(err));
         }
@@ -255,7 +255,7 @@ impl DocumentService for InMemDocuments {
             doc.view.push(entry.op());
         }
         tx.end_tx(&mut doc.view)?;
-        Ok(Ok(doc.view.head))
+        Ok(Ok(doc.view.state.head))
     }
 
     fn get_log(&self, id: Uuid, after: u64) -> LbResult<(u64, Vec<DocEntry>)> {
@@ -263,7 +263,7 @@ impl DocumentService for InMemDocuments {
         let Some(doc) = v3.get(&id) else {
             return Ok((0, vec![]));
         };
-        Ok((doc.view.head, entries_after(&doc.view, after)))
+        Ok((doc.view.state.head, entries_after(&doc.view.state, after)))
     }
 }
 

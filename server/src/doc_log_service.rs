@@ -5,7 +5,7 @@ use crate::billing::stripe_client::StripeClient;
 use crate::document_service::{DocumentService, stored};
 use crate::guard::ServerTx;
 use crate::{RequestContext, ServerError, ServerState};
-use lb_rs::io::documents::doc_log::{DocEntry, DocView};
+use lb_rs::io::documents::doc_log::{DocEntry, DocState};
 use lb_rs::io::documents::snapshot::CHUNK_SIZE;
 use lb_rs::model::access_info::UserAccessMode;
 use lb_rs::model::api::*;
@@ -20,7 +20,7 @@ use uuid::Uuid;
 const MAX_CHUNK_BYTES: usize = CHUNK_SIZE + 64 * 1024;
 
 pub fn check_entries(
-    view: &DocView, id: Uuid, entries: &[DocEntry], has_chunk: impl Fn(&DocumentHmac) -> bool,
+    view: &DocState, id: Uuid, entries: &[DocEntry], has_chunk: impl Fn(&DocumentHmac) -> bool,
 ) -> Result<(), DocLogError> {
     let mut head = view.head;
     let mut latest = view.latest;
@@ -56,7 +56,7 @@ pub fn check_entries(
     Ok(())
 }
 
-pub fn entries_after(view: &DocView, after: u64) -> Vec<DocEntry> {
+pub fn entries_after(view: &DocState, after: u64) -> Vec<DocEntry> {
     let mut entries = vec![];
     let mut from = after;
     if let Some(snapshot) = &view.last_snapshot {

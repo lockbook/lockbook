@@ -12,11 +12,16 @@ use super::snapshot::Snapshot;
 use super::version::SignedVersion;
 
 #[derive(Default)]
-pub struct DocView {
+pub struct DocState {
     pub head: u64,
     pub last_snapshot: Option<Snapshot>,
     pub latest: Option<DocumentHmac>,
     pub diffs: Vec<Diff>,
+}
+
+#[derive(Default)]
+pub struct DocView {
+    pub state: DocState,
     pub pending: Vec<DocOp>,
     pub log: Option<Log>,
     pub last_modified: u64,
@@ -60,10 +65,12 @@ impl DocEntry {
 
 impl DocView {
     pub fn push(&mut self, op: DocOp) {
-        self.apply(&op);
+        self.state.apply(&op);
         self.pending.push(op);
     }
+}
 
+impl DocState {
     pub fn is_empty(&self) -> bool {
         self.last_snapshot.is_none() && self.diffs.is_empty()
     }
@@ -90,7 +97,7 @@ impl DocView {
             .collect()
     }
 
-    fn apply(&mut self, op: &DocOp) {
+    pub fn apply(&mut self, op: &DocOp) {
         match op {
             DocOp::SnapshotWritten(snapshot) => {
                 self.head = snapshot.seq;
@@ -140,7 +147,7 @@ impl View for DocView {
     fn handle_events(&mut self, seq_no: u64, events: &[u8]) -> Result<()> {
         let ops: Vec<DocOp> = decode(events)?;
         for op in &ops {
-            self.apply(op);
+            self.state.apply(op);
         }
         self.last_modified = seq_no;
         Ok(())
@@ -156,12 +163,12 @@ impl View for DocView {
     }
 
     fn generate_snapshot(&mut self) -> Result<Vec<u8>> {
-        bincode::serialize(&self.ops())
+        bincode::serialize(&self.state.ops())
             .map_err(|err| Error::Io(io::Error::new(io::ErrorKind::InvalidData, err)))
     }
 }
 
-fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
+pub fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
     bincode::deserialize(bytes)
         .map_err(|err| Error::Io(io::Error::new(io::ErrorKind::InvalidData, err)))
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use rayon::prelude::*;
 use uuid::Uuid;
@@ -18,25 +18,51 @@ use crate::service::documents::{
 };
 
 use db_rs::View;
+use db_rs::config::Config;
+use db_rs::errors::{Error, Result as DbResult};
+use db_rs::log::Log;
+use serde::{Deserialize, Serialize};
 
 use super::diff::{Diff, DiffOp, Gap};
-use super::doc_log::{DocEntry, DocOp, DocView};
+use super::doc_log::{DocEntry, DocOp, DocState, decode};
 use super::snapshot::{CHUNK_SIZE, Chunk, Snapshot};
-use super::store::{chunk_name, open_view, write_file};
+use super::store::{chunk_name, write_file};
 use super::version::{SignedVersion, Version};
 
+#[derive(Serialize, Deserialize)]
+enum Side {
+    Base,
+    Local,
+}
+
+#[derive(Default)]
 struct Doc {
     dir: PathBuf,
-    base: DocView,
-    local: DocView,
+    base: DocState,
+    local: DocState,
+    pending: Vec<(Side, DocOp)>,
+    log: Option<Log>,
+    last_modified: u64,
 }
 
 impl Doc {
     fn open(dir: PathBuf) -> LbResult<Self> {
         fs::create_dir_all(dir.join("chunks"))?;
-        let base = open_view(&dir.join("base").join("log"))?;
-        let local = open_view(&dir.join("local").join("log"))?;
-        Ok(Self { dir, base, local })
+        let log = dir.join("log");
+        fs::create_dir_all(&log)?;
+        let mut doc = Doc::init(&Config::default().log_location(log))?;
+        doc.dir = dir;
+        Ok(doc)
+    }
+
+    fn push_base(&mut self, op: DocOp) {
+        self.base.apply(&op);
+        self.pending.push((Side::Base, op));
+    }
+
+    fn push_local(&mut self, op: DocOp) {
+        self.local.apply(&op);
+        self.pending.push((Side::Local, op));
     }
 
     fn latest(&self) -> Option<DocumentHmac> {
@@ -45,6 +71,57 @@ impl Doc {
 
     fn next_seq(&self) -> u64 {
         self.base.head.max(self.local.head) + 1
+    }
+}
+
+impl View for Doc {
+    fn log(&self) -> &Log {
+        self.log.as_ref().expect("view has no initialized log")
+    }
+
+    fn log_mut(&mut self) -> &mut Log {
+        self.log.as_mut().expect("view has no initialized log")
+    }
+
+    fn set_log(&mut self, log: Log) {
+        self.log = Some(log);
+    }
+
+    fn last_modified(&self) -> u64 {
+        self.last_modified
+    }
+
+    fn handle_events(&mut self, seq_no: u64, events: &[u8]) -> DbResult<()> {
+        let ops: Vec<(Side, DocOp)> = decode(events)?;
+        for (side, op) in &ops {
+            match side {
+                Side::Base => self.base.apply(op),
+                Side::Local => self.local.apply(op),
+            }
+        }
+        self.last_modified = seq_no;
+        Ok(())
+    }
+
+    fn take_pending(&mut self, seq_no: u64) -> Vec<u8> {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return vec![];
+        }
+        self.last_modified = seq_no;
+        bincode::serialize(&pending).expect("encoding doc ops cannot fail")
+    }
+
+    fn generate_snapshot(&mut self) -> DbResult<Vec<u8>> {
+        let ops: Vec<(Side, DocOp)> = self
+            .base
+            .ops()
+            .into_iter()
+            .map(|op| (Side::Base, op))
+            .chain(self.local.ops().into_iter().map(|op| (Side::Local, op)))
+            .collect();
+        bincode::serialize(&ops)
+            .map_err(|err| Error::Io(io::Error::new(io::ErrorKind::InvalidData, err)))
     }
 }
 
@@ -63,8 +140,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         &self, id: Uuid, key: AESKey, content: Vec<u8>, expected: Option<Option<DocumentHmac>>,
     ) -> LbResult<Snapshot> {
         let mut doc = Doc::open(self.doc_dir(id))?;
-        let base_tx = doc.base.write_tx()?;
-        let local_tx = doc.local.write_tx()?;
+        let tx = doc.write_tx()?;
         if let Some(expected) = expected {
             if doc.latest() != expected {
                 return Err(LbErrKind::ReReadRequired.into());
@@ -92,9 +168,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         let version = self.sign_version(doc.base.latest, hmac?)?;
         let snapshot = Snapshot { seq: doc.base.head + 1, version, chunks: chunks? };
-        doc.local.push(DocOp::SnapshotWritten(snapshot.clone()));
-        local_tx.end_tx(&mut doc.local)?;
-        base_tx.end_tx(&mut doc.base)?;
+        doc.push_local(DocOp::SnapshotWritten(snapshot.clone()));
+        tx.end_tx(&mut doc)?;
 
         Ok(snapshot)
     }
@@ -115,8 +190,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         &self, id: Uuid, key: AESKey, old_hmac: Option<DocumentHmac>, content: &[u8],
     ) -> LbResult<DocumentHmac> {
         let mut doc = Doc::open(self.doc_dir(id))?;
-        let base_tx = doc.base.write_tx()?;
-        let local_tx = doc.local.write_tx()?;
+        let tx = doc.write_tx()?;
         if doc.latest() != old_hmac {
             return Err(LbErrKind::ReReadRequired.into());
         }
@@ -124,9 +198,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let old = read_latest(&key, &doc)?;
         let diff = self.make_diff(id, &key, doc.next_seq(), old_hmac, &old, content)?;
         let hmac = diff.version.timestamped_value.value.hmac;
-        doc.local.push(DocOp::DiffWritten(diff));
-        local_tx.end_tx(&mut doc.local)?;
-        base_tx.end_tx(&mut doc.base)?;
+        doc.push_local(DocOp::DiffWritten(diff));
+        tx.end_tx(&mut doc)?;
 
         Ok(hmac)
     }
@@ -191,8 +264,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         merge: impl FnOnce(&[u8], &[u8], &[u8]) -> Option<Vec<u8>>,
     ) -> LbResult<()> {
         let mut doc = Doc::open(self.doc_dir(id))?;
-        let base_tx = doc.base.write_tx()?;
-        let local_tx = doc.local.write_tx()?;
+        let tx = doc.write_tx()?;
 
         let mut head = doc.base.head;
         let mut latest = doc.base.latest;
@@ -247,25 +319,24 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             if conflict { Some((read_base(&key, &doc)?, read_latest(&key, &doc)?)) } else { None };
 
         for entry in fresh {
-            doc.base.push(entry.op());
+            doc.push_base(entry.op());
         }
 
         match rebase {
-            None if trim => doc.local.push(DocOp::Trimmed { through: head }),
+            None if trim => doc.push_local(DocOp::Trimmed { through: head }),
             None => {}
             Some((ancestor, ours)) => {
                 let theirs = read_base(&key, &doc)?;
                 let merged = merge(&ancestor, &ours, &theirs).unwrap_or(ours);
-                doc.local.push(DocOp::Trimmed { through: u64::MAX });
+                doc.push_local(DocOp::Trimmed { through: u64::MAX });
                 if merged != theirs {
                     let seq = doc.base.head + 1;
                     let diff = self.make_diff(id, &key, seq, doc.base.latest, &theirs, &merged)?;
-                    doc.local.push(DocOp::DiffWritten(diff));
+                    doc.push_local(DocOp::DiffWritten(diff));
                 }
             }
         }
-        base_tx.end_tx(&mut doc.base)?;
-        local_tx.end_tx(&mut doc.local)?;
+        tx.end_tx(&mut doc)?;
         Ok(())
     }
 
@@ -299,12 +370,12 @@ fn read_latest(key: &AESKey, doc: &Doc) -> LbResult<DecryptedDocument> {
     apply_diffs(key, &doc.local, content)
 }
 
-fn apply_diffs(key: &AESKey, view: &DocView, content: Vec<u8>) -> LbResult<DecryptedDocument> {
-    if view.diffs.is_empty() {
+fn apply_diffs(key: &AESKey, state: &DocState, content: Vec<u8>) -> LbResult<DecryptedDocument> {
+    if state.diffs.is_empty() {
         return Ok(content);
     }
     let mut gap = Gap::new(content);
-    for diff in &view.diffs {
+    for diff in &state.diffs {
         gap.apply(&symkey::decrypt(key, &diff.ops)?)?;
     }
     Ok(gap.finish())

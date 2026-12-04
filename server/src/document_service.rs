@@ -121,7 +121,7 @@ impl DocumentService for OnDiskDocuments {
         let mut view = open_view(&dir.join("log"))?;
         let tx = view.write_tx()?;
         if let Err(err) =
-            check_entries(&view, id, &entries, |hmac| chunks.join(chunk_name(hmac)).exists())
+            check_entries(&view.state, id, &entries, |hmac| chunks.join(chunk_name(hmac)).exists())
         {
             return Ok(Err(err));
         }
@@ -129,7 +129,7 @@ impl DocumentService for OnDiskDocuments {
             view.push(entry.op());
         }
         tx.end_tx(&mut view)?;
-        Ok(Ok(view.head))
+        Ok(Ok(view.state.head))
     }
 
     fn get_log(&self, id: Uuid, after: u64) -> LbResult<(u64, Vec<DocEntry>)> {
@@ -138,7 +138,7 @@ impl DocumentService for OnDiskDocuments {
             return Ok((0, vec![]));
         }
         let view = open_view(&dir.join("log"))?;
-        Ok((view.head, entries_after(&view, after)))
+        Ok((view.state.head, entries_after(&view.state, after)))
     }
 }
 
