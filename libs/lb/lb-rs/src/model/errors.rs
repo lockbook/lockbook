@@ -7,7 +7,7 @@ use std::sync::PoisonError;
 
 use aes_gcm::aead;
 use db_rs::errors::Error as DbError;
-use hmac::crypto_mac::MacError;
+use hmac::digest::MacError;
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use tracing::error;
@@ -364,7 +364,7 @@ pub enum DiffError {
 pub enum SignError {
     SignatureInvalid,
     // todo: candidate for unexpected
-    SignatureParseError(libsecp256k1::Error),
+    SignatureParseError,
     WrongPublicKey,
     SignatureInTheFuture(u64),
     SignatureExpired(u64),

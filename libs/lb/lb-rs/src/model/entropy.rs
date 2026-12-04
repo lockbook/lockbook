@@ -1,7 +1,6 @@
 #[cfg(feature = "test-seed")]
 use std::sync::{Arc, Mutex};
 
-use libsecp256k1::SecretKey;
 use rand::RngCore;
 use rand::rngs::OsRng;
 #[cfg(feature = "test-seed")]
@@ -10,6 +9,7 @@ use uuid::Uuid;
 
 use crate::model::core_config::Config;
 use crate::model::crypto::AESKey;
+use crate::model::pubkey::SecretKey;
 
 /// Where an instance draws the ids and keys of the files and accounts it creates: the OS, or a
 /// config's seed with the `test-seed` feature, so a test that takes the same steps creates the same
