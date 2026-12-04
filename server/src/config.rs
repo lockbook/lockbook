@@ -112,6 +112,7 @@ impl FeatureFlags {
         match file.timestamped_value.value {
             Meta::V1 { .. } => false,
             Meta::V2 { .. } => !self.meta_v2,
+            Meta::V3 { .. } => true,
         }
     }
 }

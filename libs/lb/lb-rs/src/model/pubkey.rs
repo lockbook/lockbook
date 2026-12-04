@@ -148,7 +148,12 @@ pub fn verify_signature<T: Serialize>(signed: &ECSigned<T>) -> LbResult<()> {
         .map_err(|_| LbErrKind::Sign(SignError::SignatureParseError))?
         .normalize_s();
 
-    if pk.0.verify_prehash(&digest, &signature).is_ok() {
+    if signed
+        .public_key
+        .0
+        .verify_prehash(&digest, &signature)
+        .is_ok()
+    {
         Ok(())
     } else {
         Err(LbErrKind::Sign(SignError::SignatureInvalid))?

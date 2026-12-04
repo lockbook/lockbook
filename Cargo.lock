@@ -4521,6 +4521,7 @@ dependencies = [
  "nucleo",
  "qrcode-generator",
  "rand 0.8.7",
+ "rayon",
  "reqwest",
  "serde",
  "serde_bytes",
