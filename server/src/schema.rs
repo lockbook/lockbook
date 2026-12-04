@@ -39,6 +39,12 @@ pub struct SubAccount {
     pub deleted: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Client {
+    pub os: String,
+    pub core_version: String,
+}
+
 pub type ServerDb = Composite<ServerV6>;
 
 #[derive(Default)]
@@ -60,7 +66,7 @@ pub struct ServerV6 {
     pub sub_accounts: DbHashMap<Owner, SubAccount>,
     pub sub_accounts_by_parent: DbHashMapSet<Owner, Owner>,
     pub file_attachments: DbHashMapSet<Uuid, Uuid>,
-    pub user_os: DbHashMapSet<Owner, String>,
+    pub last_client: DbHashMap<Owner, Client>,
 }
 
 impl Schema for ServerV6 {
@@ -83,7 +89,7 @@ impl Schema for ServerV6 {
             &mut self.sub_accounts,
             &mut self.sub_accounts_by_parent,
             &mut self.file_attachments,
-            &mut self.user_os,
+            &mut self.last_client,
         ];
         views
     }

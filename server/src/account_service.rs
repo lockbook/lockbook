@@ -5,7 +5,7 @@ use crate::billing::google_play_client::GooglePlayClient;
 use crate::billing::stripe_client::StripeClient;
 use crate::document_service::{DocumentService, stored};
 use crate::guard::ServerTx;
-use crate::schema::{Account, ServerV6};
+use crate::schema::{Account, Client, ServerV6};
 use crate::utils::username_is_valid;
 use crate::{RequestContext, ServerError, ServerState};
 use lb_rs::model::account::Username;
@@ -37,23 +37,19 @@ where
     G: GooglePlayClient,
     D: DocumentService,
 {
-    pub async fn record_os(&self, owner: Owner, os: &str) {
+    pub async fn record_client(&self, owner: Owner, client: Client) {
         let mut db = self.index_db.lock().await;
         if !db.schema.accounts.contains_key(&owner)
-            || db
-                .schema
-                .user_os
-                .get(&owner)
-                .is_some_and(|seen| seen.contains(os))
+            || db.schema.last_client.get(&owner) == Some(&client)
         {
             return;
         }
         let result = ServerTx::begin(&mut db).and_then(|mut tx| {
-            tx.user_os.insert(owner, os.to_string())?;
+            tx.last_client.insert(owner, client)?;
             tx.end()
         });
         if let Err(err) = result {
-            tracing::error!(?err, "could not record client os");
+            tracing::error!(?err, "could not record client");
         }
     }
 
@@ -495,7 +491,7 @@ where
                         .ok_or(ClientError(DeleteAccountHelperError::UserNotFound))?
                         .username;
                     db.usernames.remove(&username)?;
-                    db.user_os.clear_key(&Owner(*public_key))?;
+                    db.last_client.remove(&Owner(*public_key))?;
                 }
 
                 if let Some(mut sub_account) = db.sub_accounts.get(&Owner(*public_key)).cloned() {

@@ -108,9 +108,12 @@ macro_rules! core_req {
                         tracing::error!("ip not present in request");
                     }
                     let wire_format = WireFormat::from_header(wire_format_header.as_deref());
-                    let os_label = router_service::normalize_os(os.as_deref());
+                    let client = $crate::schema::Client {
+                        os: router_service::normalize_os(os.as_deref()).to_string(),
+                        core_version: version.clone().unwrap_or_default(),
+                    };
                     router_service::CLIENT_OS_COUNTER
-                        .with_label_values(&[os_label])
+                        .with_label_values(&[router_service::normalize_os(os.as_deref())])
                         .inc();
                     router_service::CLIENT_TYPE_COUNTER
                         .with_label_values(&[router_service::normalize_client_type(
@@ -174,13 +177,13 @@ macro_rules! core_req {
                         };
 
                         let req_pk = request.signed_request.public_key;
-                        let owner = Owner(req_pk);
+                        state.record_client(Owner(req_pk), client).await;
                         let username = {
                             let db = state.index_db.lock().await;
                             match db
                                 .schema
                                 .accounts
-                                .get(&owner)
+                                .get(&Owner(req_pk))
                                 .map(|account| account.username.clone())
                             {
                                 Some(username) => username,
@@ -224,7 +227,6 @@ macro_rules! core_req {
                                     Err(ErrorWrapper::InternalError)
                                 }
                             };
-                            state.record_os(owner, os_label).await;
                             let body = match wire_format.serialize(&to_serialize) {
                                 Ok(body) => body,
                                 Err(e) => {
