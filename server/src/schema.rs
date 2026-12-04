@@ -39,7 +39,7 @@ pub struct SubAccount {
     pub deleted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Client {
     pub os: String,
     pub core_version: String,

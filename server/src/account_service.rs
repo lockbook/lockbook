@@ -5,7 +5,7 @@ use crate::billing::google_play_client::GooglePlayClient;
 use crate::billing::stripe_client::StripeClient;
 use crate::document_service::{DocumentService, stored};
 use crate::guard::ServerTx;
-use crate::schema::{Account, Client, ServerV6};
+use crate::schema::{Account, ServerV6};
 use crate::utils::username_is_valid;
 use crate::{RequestContext, ServerError, ServerState};
 use lb_rs::model::account::Username;
@@ -37,22 +37,6 @@ where
     G: GooglePlayClient,
     D: DocumentService,
 {
-    pub async fn record_client(&self, owner: Owner, client: Client) {
-        let mut db = self.index_db.lock().await;
-        if !db.schema.accounts.contains_key(&owner)
-            || db.schema.last_client.get(&owner) == Some(&client)
-        {
-            return;
-        }
-        let result = ServerTx::begin(&mut db).and_then(|mut tx| {
-            tx.last_client.insert(owner, client)?;
-            tx.end()
-        });
-        if let Err(err) = result {
-            tracing::error!(?err, "could not record client");
-        }
-    }
-
     /// Create a new account given a username, public_key, and root folder.
     /// Checks that username is valid, and that username, public_key and root_folder are new.
     /// Inserts all of these values into their respective keys along with the default free account tier size
