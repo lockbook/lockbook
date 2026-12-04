@@ -204,6 +204,30 @@ impl Server for Network {
         self.request(account, request).await
     }
 
+    async fn put_doc_chunk(
+        &self, account: &Account, request: PutChunkRequest,
+    ) -> ApiResult<PutChunkRequest> {
+        self.request(account, request).await
+    }
+
+    async fn get_doc_chunk(
+        &self, account: &Account, request: GetChunkRequest,
+    ) -> ApiResult<GetChunkRequest> {
+        self.request(account, request).await
+    }
+
+    async fn push_doc_entry(
+        &self, account: &Account, request: PushDocRequest,
+    ) -> ApiResult<PushDocRequest> {
+        self.request(account, request).await
+    }
+
+    async fn get_doc_log(
+        &self, account: &Account, request: GetDocLogRequest,
+    ) -> ApiResult<GetDocLogRequest> {
+        self.request(account, request).await
+    }
+
     async fn get_public_key(
         &self, account: &Account, request: GetPublicKeyRequest,
     ) -> ApiResult<GetPublicKeyRequest> {
