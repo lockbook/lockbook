@@ -20,7 +20,6 @@ pub fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> LbResult<()> {
     let pending = dir.join(format!("{name}.{}.pending", Uuid::new_v4()));
     let mut f = fs::File::create(&pending)?;
     f.write_all(bytes)?;
-    f.sync_all()?;
     fs::rename(&pending, dir.join(name))?;
     Ok(())
 }

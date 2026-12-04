@@ -14,6 +14,7 @@ use lb_rs::model::file_metadata::{DocumentHmac, FileType, Owner};
 use lb_rs::model::pubkey;
 use lb_rs::model::server_tree::ServerTree;
 use lb_rs::model::tree_like::TreeLike;
+use rayon::prelude::*;
 use uuid::Uuid;
 
 const MAX_CHUNK_BYTES: usize = CHUNK_SIZE + 64 * 1024;
@@ -150,13 +151,11 @@ where
         &self, context: RequestContext<PushDocRequest>,
     ) -> Result<PushDocResponse, ServerError<DocLogError>> {
         let PushDocRequest { id, entries } = context.request;
-        for entry in &entries {
+        if entries.par_iter().any(|entry| {
             let version = entry.version();
-            if version.public_key != context.public_key
-                || pubkey::verify_signature(version).is_err()
-            {
-                return Err(ClientError(DocLogError::BadSignature));
-            }
+            version.public_key != context.public_key || pubkey::verify_signature(version).is_err()
+        }) {
+            return Err(ClientError(DocLogError::BadSignature));
         }
         self.doc_access(Owner(context.public_key), id, true).await?;
         let head = self
