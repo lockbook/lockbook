@@ -195,5 +195,5 @@ fn server_transactions_flush_on_drop_and_catch_up() {
 
     let reopened = ServerDb::init(&config).unwrap();
     assert_eq!(reopened.schema.usernames.len(), 2);
-    assert_eq!(reopened.last_modified(), 2);
+    assert_eq!(reopened.last_modified(), second.last_modified());
 }
