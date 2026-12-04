@@ -62,7 +62,12 @@ impl AccountStanding {
         let cap_is_free = data_cap_exact.is_some_and(|c| c <= FREE_TIER_USAGE_SIZE);
 
         let Some(info) = info else {
-            return Self { tier: AccountTier::Free, detail: None, source: None, card_last_4: None };
+            let tier = if data_cap_exact.is_some_and(|c| c > FREE_TIER_USAGE_SIZE) {
+                AccountTier::Premium
+            } else {
+                AccountTier::Free
+            };
+            return Self { tier, detail: None, source: None, card_last_4: None };
         };
 
         let date = format_period_end(info.period_end);
@@ -189,9 +194,31 @@ impl AccountStanding {
     /// True when cancel is a meaningful action (premium / still billed).
     pub fn can_cancel(&self) -> bool {
         self.tier == AccountTier::Premium
+            && self.source.is_some()
             && !matches!(
                 self.detail.as_deref(),
                 Some(d) if d.starts_with("Access continues") || d == "Canceled"
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_infers_premium_before_subscription_info_arrives_without_cancel_row() {
+        let premium = AccountStanding::from_subscription_and_cap(None, Some(30_000_000_000));
+        assert_eq!(premium.tier, AccountTier::Premium);
+        assert_eq!(premium.source, None);
+        assert!(!premium.can_cancel());
+
+        let free = AccountStanding::from_subscription_and_cap(None, Some(FREE_TIER_USAGE_SIZE));
+        assert_eq!(free.tier, AccountTier::Free);
+        assert!(!free.can_cancel());
+
+        let unknown = AccountStanding::from_subscription_and_cap(None, None);
+        assert_eq!(unknown.tier, AccountTier::Free);
+        assert!(!unknown.can_cancel());
     }
 }

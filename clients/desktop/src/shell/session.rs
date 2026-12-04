@@ -10,7 +10,7 @@
 //! | `SignedOut` | yes (empty account) | **none** | onboard only |
 //! | `Ready` | yes (inside `Workspace`) | yes (`Workspace.files`) | shell chrome |
 //!
-//! Cold start only inits core + opens an existing account (no network sync).
+//! Cold start only inits core + opens an existing account (no network calls).
 //! Create/import still syncs on a worker with a plate.
 //!
 //! **Logout** wipes the data dir and `process::exit(0)`. In-process re-init
@@ -32,7 +32,7 @@ use workspace_rs::file_cache::FileCache;
 use workspace_rs::workspace::Workspace;
 
 pub enum CoreLoad {
-    Ready { core: Lb, files: FileCache, sub_info: Option<SubscriptionInfo> },
+    Ready { core: Lb, files: FileCache },
     SignedOut { core: Lb },
     Failed(String),
 }
@@ -89,9 +89,7 @@ pub struct Ready {
 
 impl Ready {
     #[tracing::instrument(name = "Ready::new", level = "trace", skip_all)]
-    pub fn new(
-        core: Lb, files: FileCache, ctx: &Context, sub_info: Option<SubscriptionInfo>,
-    ) -> Self {
+    pub fn new(core: Lb, files: FileCache, ctx: &Context) -> Self {
         let file_cache = Arc::new(RwLock::new(files));
         let root = file_cache.read().unwrap().root.id;
         let mut workspace = Workspace::new(&core, ctx, true, Some(file_cache));
@@ -112,7 +110,7 @@ impl Ready {
             status_msg: "Up to date".into(),
             syncing: false,
             pinned,
-            sub_info,
+            sub_info: None,
             nav_order: Vec::new(),
             // Start at 1 so empty caches (epoch 0) rebuild on first paint.
             files_epoch: 1,
@@ -262,10 +260,10 @@ impl Session {
                 }
             };
             if signed_in {
-                // Local open only — no sync. Create/import syncs on its own worker.
+                // Local open only — no network calls. Subscription info warms after Ready.
                 match FileCache::new(&core) {
                     Ok(files) => {
-                        let _ = tx.send(prepare_ready(core, files));
+                        let _ = tx.send(CoreLoad::Ready { core, files });
                     }
                     Err(e) => {
                         let _ = tx.send(CoreLoad::Failed(format!("{e:?}")));
@@ -288,8 +286,8 @@ impl Session {
             return;
         };
         match load {
-            CoreLoad::Ready { core, files, sub_info } => {
-                *self = Session::Ready(Box::new(Ready::new(core, files, ctx, sub_info)));
+            CoreLoad::Ready { core, files } => {
+                *self = Session::Ready(Box::new(Ready::new(core, files, ctx)));
             }
             CoreLoad::SignedOut { core } => {
                 *self = Session::SignedOut { core };
@@ -320,9 +318,4 @@ impl Session {
             _ => None,
         }
     }
-}
-
-pub(crate) fn prepare_ready(core: Lb, files: FileCache) -> CoreLoad {
-    let sub_info = core.get_subscription_info().ok().flatten();
-    CoreLoad::Ready { core, files, sub_info }
 }
