@@ -37,6 +37,26 @@ where
     G: GooglePlayClient,
     D: DocumentService,
 {
+    pub async fn record_os(&self, owner: Owner, os: &str) {
+        let mut db = self.index_db.lock().await;
+        if !db.schema.accounts.contains_key(&owner)
+            || db
+                .schema
+                .user_os
+                .get(&owner)
+                .is_some_and(|seen| seen.contains(os))
+        {
+            return;
+        }
+        let result = ServerTx::begin(&mut db).and_then(|mut tx| {
+            tx.user_os.insert(owner, os.to_string())?;
+            tx.end()
+        });
+        if let Err(err) = result {
+            tracing::error!(?err, "could not record client os");
+        }
+    }
+
     /// Create a new account given a username, public_key, and root folder.
     /// Checks that username is valid, and that username, public_key and root_folder are new.
     /// Inserts all of these values into their respective keys along with the default free account tier size
@@ -475,6 +495,7 @@ where
                         .ok_or(ClientError(DeleteAccountHelperError::UserNotFound))?
                         .username;
                     db.usernames.remove(&username)?;
+                    db.user_os.clear_key(&Owner(*public_key))?;
                 }
 
                 if let Some(mut sub_account) = db.sub_accounts.get(&Owner(*public_key)).cloned() {
