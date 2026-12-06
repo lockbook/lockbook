@@ -263,7 +263,7 @@ pub(crate) fn compress_encrypt_document(
     Ok((hmac, encrypted))
 }
 
-fn decrypt_decompress_document(
+pub(crate) fn decrypt_decompress_document(
     key: &AESKey, encrypted: &EncryptedDocument,
 ) -> LbResult<DecryptedDocument> {
     let compressed = symkey::decrypt(key, encrypted)?;
