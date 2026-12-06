@@ -6,8 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::Stream;
 use lb_rs::io::docs::{DocumentStore, LocalDocuments, PendingDocument};
-use lb_rs::io::server::{ApiResult, Server};
+use lb_rs::io::documents::doc_log::DocEntry;
+use lb_rs::io::network::ApiError;
+use lb_rs::io::server::{ApiResult, MaybeSend, Server};
 use lb_rs::model::account::Account;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
@@ -92,6 +95,22 @@ impl<D: DocumentService> DocumentService for GatedDocuments<D> {
     fn get_path(&self, id: Uuid, hmac: DocumentHmac) -> PathBuf {
         self.docs.get_path(id, hmac)
     }
+
+    fn put_chunk(&self, id: Uuid, hmac: DocumentHmac, chunk: &EncryptedDocument) -> LbResult<()> {
+        self.docs.put_chunk(id, hmac, chunk)
+    }
+
+    fn get_chunk(&self, id: Uuid, hmac: DocumentHmac) -> LbResult<Option<EncryptedDocument>> {
+        self.docs.get_chunk(id, hmac)
+    }
+
+    fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> LbResult<Result<u64, DocLogError>> {
+        self.docs.push_entries(id, entries)
+    }
+
+    fn get_log(&self, id: Uuid, after: u64) -> LbResult<(u64, Vec<DocEntry>)> {
+        self.docs.get_log(id, after)
+    }
 }
 
 impl<D: LocalDocuments> LocalDocuments for GatedDocuments<D> {
@@ -142,6 +161,10 @@ impl<S: Server> Server for GatedServer<S> {
         upsert_file_metadata_v2: UpsertRequestV2,
         get_document: GetDocRequest,
         get_public_key: GetPublicKeyRequest,
+        put_doc_chunk: PutChunkRequest,
+        get_doc_chunk: GetChunkRequest,
+        push_doc_entry: PushDocRequest,
+        get_doc_log: GetDocLogRequest,
         get_username: GetUsernameRequest,
         get_usage: GetUsageRequest,
         get_file_ids: GetFileIdsRequest,
@@ -169,5 +192,11 @@ impl<S: Server> Server for GatedServer<S> {
         new_sub_account: NewSubAccountRequest,
         list_sub_accounts: ListSubAccountsRequest,
         delete_sub_account: DeleteSubAccountRequest,
+    }
+
+    async fn doc_events(
+        &self, account: &Account,
+    ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<()>> {
+        self.server.doc_events(account).await
     }
 }
