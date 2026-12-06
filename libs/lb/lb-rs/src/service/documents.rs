@@ -8,6 +8,7 @@ use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_like::FileLike;
 use crate::model::file_metadata::{DocumentHmac, FileType};
 use crate::model::filename::DocumentType;
+use crate::model::meta::Meta;
 use crate::model::secret_filename::HmacSha256;
 use crate::model::tree_like::TreeLike;
 use crate::model::{compression_service, symkey, validate};
@@ -28,7 +29,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     #[instrument(level = "debug", skip(self, content), err(Debug))]
     pub async fn write_document(&self, id: Uuid, content: &[u8]) -> LbResult<()> {
         // get info so we can do operations while not holding lock
-        let (id, key) = {
+        let (id, key, v3) = {
             let tx = self.ro_tx().await;
             let db = tx.db();
             let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
@@ -36,9 +37,15 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 FileType::Document | FileType::Folder => id,
                 FileType::Link { target } => target,
             };
-            validate::is_document(tree.find(&id)?)?;
-            (id, tree.decrypt_key(&id, &self.keychain)?)
+            let file = tree.find(&id)?;
+            validate::is_document(file)?;
+            let v3 = matches!(file.timestamped_value.value, Meta::V3 { .. });
+            (id, tree.decrypt_key(&id, &self.keychain)?, v3)
         };
+
+        if v3 {
+            return self.write_v3(id, key, content).await;
+        }
 
         // do the operations
         let (hmac, encrypted) = compress_encrypt_document(&key, content)?;
@@ -75,11 +82,18 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
             let file = tree.find(&id)?;
             validate::is_document(file)?;
-            let hmac = file.document_hmac().copied();
 
             if tree.calculate_deleted(&id)? {
                 return Err(LbErrKind::FileNonexistent.into());
             }
+
+            if matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. }) {
+                let key = tree.decrypt_key(&id, &self.keychain)?;
+                drop(tx);
+                return self.read_v3(id, key).await;
+            }
+
+            let hmac = tree.find(&id)?.document_hmac().copied();
 
             match hmac {
                 Some(hmac) => {
@@ -125,15 +139,22 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             let tx = self.ro_tx().await;
             let db = tx.db();
             let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
-            let file = tree.find(&id)?;
-            if file.document_hmac() != old_hmac.as_ref() {
-                return Err(LbErrKind::ReReadRequired.into());
-            }
-            let target_id = match file.file_type() {
+            let target_id = match tree.find(&id)?.file_type() {
                 FileType::Document | FileType::Folder => id,
                 FileType::Link { target } => target,
             };
-            validate::is_document(tree.find(&target_id)?)?;
+            let target = tree.find(&target_id)?;
+            validate::is_document(target)?;
+            if matches!(target.timestamped_value.value, Meta::V3 { .. }) {
+                let key = tree.decrypt_key(&target_id, &self.keychain)?;
+                drop(tx);
+                return self
+                    .safe_write_v3(target_id, key, old_hmac, content, origin)
+                    .await;
+            }
+            if tree.find(&id)?.document_hmac() != old_hmac.as_ref() {
+                return Err(LbErrKind::ReReadRequired.into());
+            }
             (target_id, tree.decrypt_key(&target_id, &self.keychain)?)
         };
 
