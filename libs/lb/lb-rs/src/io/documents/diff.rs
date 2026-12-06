@@ -154,3 +154,58 @@ impl Gap {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random(seed: &mut u64, below: usize) -> usize {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 33) as usize % below
+    }
+
+    #[test]
+    fn replayed_diffs_rebuild_the_document() {
+        let mut seed = 7;
+        let mut doc: Vec<u8> = (0..2_000)
+            .map(|_| b"abc \n"[random(&mut seed, 5)])
+            .collect();
+        let mut replayed = Gap::new(doc.clone());
+        for round in 0..200 {
+            let mut next = doc.clone();
+            let big = round == 195;
+            for _ in 0..if big { 1 } else { random(&mut seed, 3) + 1 } {
+                let at = random(&mut seed, next.len() + 1);
+                let remove = if big { 0 } else { random(&mut seed, 40).min(next.len() - at) };
+                let insert = if big { 100_000 } else { random(&mut seed, 40) };
+                let bytes: Vec<u8> = (0..insert)
+                    .map(|_| b"abc \n"[random(&mut seed, 5)])
+                    .collect();
+                next.splice(at..at + remove, bytes);
+            }
+            let ops = DiffOp::diff(&doc, &next);
+            let mut single = Gap::new(doc);
+            single.apply(&ops).unwrap();
+            assert_eq!(single.finish(), next);
+            replayed.apply(&ops).unwrap();
+            doc = next;
+        }
+        assert_eq!(replayed.finish(), doc);
+    }
+
+    #[test]
+    fn a_diff_past_the_end_is_an_error() {
+        let mut gap = Gap::new(vec![1, 2, 3]);
+        assert!(gap.apply(&[DiffOp::Delete { at: 2, len: 5 }]).is_err());
+        assert!(
+            gap.apply(&[DiffOp::Insert { at: 4, bytes: vec![9] }])
+                .is_err()
+        );
+        assert!(
+            gap.apply(&[DiffOp::Delete { at: usize::MAX, len: 2 }])
+                .is_err()
+        );
+    }
+}

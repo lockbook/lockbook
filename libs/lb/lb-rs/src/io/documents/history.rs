@@ -355,3 +355,70 @@ impl<T: Copy + Default> Track<T> {
         self.start += insert.len();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replayed(start: &str, ops: &[(u32, DiffOp)]) -> Vec<(u32, String)> {
+        let mut content = Track::<u8>::default();
+        let mut touched = Track::<u32>::default();
+        let whole = DiffOp::Insert { at: 0, bytes: start.as_bytes().to_vec() };
+        splice(&mut content, &mut touched, &whole, 0).unwrap();
+        for (entry, op) in ops {
+            splice(&mut content, &mut touched, op, *entry).unwrap();
+        }
+        let history = DocHistory {
+            content: content.to_vec(),
+            touched: touched.to_vec(),
+            ..Default::default()
+        };
+        history
+            .blame()
+            .into_iter()
+            .map(|(entry, line)| {
+                (entry as u32, String::from_utf8_lossy(&history.content[line]).into_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_line_belongs_to_the_newest_entry_that_touched_it() {
+        let lines = replayed(
+            "one\ntwo\nthree\nfour\n",
+            &[
+                (1, DiffOp::Insert { at: 4, bytes: b"t".to_vec() }),
+                (2, DiffOp::Delete { at: 12, len: 2 }),
+                (3, DiffOp::Replace { at: 13, len: 4, bytes: b"4".to_vec() }),
+            ],
+        );
+        assert_eq!(
+            lines,
+            vec![
+                (0, "one\n".to_string()),
+                (1, "ttwo\n".to_string()),
+                (2, "thr\n".to_string()),
+                (3, "4\n".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn deleting_whole_lines_leaves_their_neighbours_alone() {
+        let lines = replayed("one\ntwo\nthree\n", &[(1, DiffOp::Delete { at: 4, len: 4 })]);
+        assert_eq!(lines, vec![(0, "one\n".to_string()), (0, "three\n".to_string())]);
+    }
+
+    #[test]
+    fn joining_two_lines_touches_the_joined_line() {
+        let lines = replayed("one\ntwo\n", &[(1, DiffOp::Delete { at: 3, len: 1 })]);
+        assert_eq!(lines, vec![(1, "onetwo\n".to_string())]);
+    }
+
+    #[test]
+    fn an_edit_past_the_end_is_refused() {
+        let mut content = Track::<u8>::default();
+        let mut touched = Track::<u32>::default();
+        assert!(splice(&mut content, &mut touched, &DiffOp::Delete { at: 0, len: 1 }, 0).is_none());
+    }
+}

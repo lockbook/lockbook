@@ -90,6 +90,20 @@ mod tests {
     }
 
     #[test]
+    fn decompress_into_needs_the_exact_length() {
+        let original = "hello world ".repeat(64);
+        let original = original.as_bytes();
+        let compressed = compress(original).unwrap();
+
+        let mut exact = vec![0; original.len()];
+        decompress_into(&compressed, &mut exact).unwrap();
+        assert_eq!(exact, original);
+
+        assert!(decompress_into(&compressed, &mut vec![0; original.len() - 1]).is_err());
+        assert!(decompress_into(&compressed, &mut vec![0; original.len() + 1]).is_err());
+    }
+
+    #[test]
     fn level_none_for_small_payload() {
         let small = vec![b'a'; MIN_COMPRESS_SIZE - 1];
         assert_eq!(level_for_content(&small).level(), Compression::none().level());
