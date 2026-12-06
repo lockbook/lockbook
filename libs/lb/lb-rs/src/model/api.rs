@@ -1,3 +1,4 @@
+use crate::io::documents::doc_log::DocEntry;
 use crate::model::ValidationFailure;
 use crate::model::account::{Account, Username};
 use crate::model::crypto::*;
@@ -143,6 +144,105 @@ impl Request for GetDocRequest {
     type Error = GetDocumentError;
     const METHOD: Method = Method::GET;
     const ROUTE: &'static str = "/get-document";
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub enum DocLogError {
+    DocumentNotFound,
+    DocumentDeleted,
+    NotPermissioned,
+    Behind { head: u64 },
+    BaseMismatch,
+    WrongDocument,
+    ChunksMissing(Vec<DocumentHmac>),
+    ChunkNotFound,
+    ChunkTooLarge,
+    BadSignature,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PutChunkRequest {
+    pub id: Uuid,
+    pub hmac: DocumentHmac,
+    pub chunk: EncryptedDocument,
+}
+
+impl Request for PutChunkRequest {
+    type Response = ();
+    type Error = DocLogError;
+    const METHOD: Method = Method::PUT;
+    const ROUTE: &'static str = "/put-doc-chunk";
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct GetChunkRequest {
+    pub id: Uuid,
+    pub hmac: DocumentHmac,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct GetChunkResponse {
+    pub chunk: EncryptedDocument,
+}
+
+impl Request for GetChunkRequest {
+    type Response = GetChunkResponse;
+    type Error = DocLogError;
+    const METHOD: Method = Method::GET;
+    const ROUTE: &'static str = "/get-doc-chunk";
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PushDocRequest {
+    pub id: Uuid,
+    pub entries: Vec<DocEntry>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PushDocResponse {
+    pub head: u64,
+}
+
+impl Request for PushDocRequest {
+    type Response = PushDocResponse;
+    type Error = DocLogError;
+    const METHOD: Method = Method::POST;
+    const ROUTE: &'static str = "/push-doc-entry";
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct GetDocLogRequest {
+    pub id: Uuid,
+    pub after: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct GetDocLogResponse {
+    pub head: u64,
+    pub entries: Vec<DocEntry>,
+}
+
+impl Request for GetDocLogRequest {
+    type Response = GetDocLogResponse;
+    type Error = DocLogError;
+    const METHOD: Method = Method::GET;
+    const ROUTE: &'static str = "/get-doc-log";
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct DocEventsRequest {}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
+pub struct DocEvent {
+    pub id: Uuid,
+    pub head: u64,
+}
+
+impl Request for DocEventsRequest {
+    type Response = ();
+    type Error = ();
+    const METHOD: Method = Method::GET;
+    const ROUTE: &'static str = "/doc-events";
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
