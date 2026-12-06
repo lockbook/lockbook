@@ -51,6 +51,15 @@ pub fn decompress(content: &[u8]) -> LbResult<Vec<u8>> {
     Ok(result)
 }
 
+pub fn decompress_into(content: &[u8], out: &mut [u8]) -> LbResult<()> {
+    let mut decoder = ZlibDecoder::new(content);
+    let filled = decoder.read_exact(out).is_ok();
+    if !filled || !matches!(decoder.read(&mut [0]), Ok(0)) {
+        return Err(LbErrKind::Unexpected("content is not its recorded length".into()).into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
