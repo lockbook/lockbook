@@ -4770,6 +4770,7 @@ dependencies = [
  "pagerduty-rs",
  "prometheus",
  "prometheus-static-metric",
+ "rayon",
  "reqwest",
  "semver",
  "serde",
@@ -8581,6 +8582,7 @@ version = "26.12.4"
 dependencies = [
  "async-trait",
  "bincode 1.3.3",
+ "futures",
  "lb-rs",
  "lockbook-server",
  "rand 0.8.7",

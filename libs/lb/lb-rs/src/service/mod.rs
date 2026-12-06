@@ -10,6 +10,7 @@ pub mod billing;
 pub mod budget;
 pub mod debug;
 pub mod documents;
+pub mod documents_v3;
 pub mod events;
 pub mod file;
 pub mod import_export;

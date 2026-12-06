@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -21,7 +22,7 @@ use db_rs::log::Log;
 use serde::{Deserialize, Serialize};
 
 use super::diff::{Diff, DiffOp, Gap};
-use super::doc_log::{DocOp, DocState, decode};
+use super::doc_log::{DocEntry, DocOp, DocState, decode};
 use super::snapshot::{CHUNK_SIZE, Chunk, Snapshot};
 use super::store::{chunk_name, write_file};
 use super::version::{SignedVersion, Version};
@@ -212,11 +213,154 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         })
     }
 
+    pub fn base_head(&self, id: Uuid) -> LbResult<u64> {
+        let dir = self.doc_dir(id);
+        if !fs::exists(&dir)? {
+            return Ok(0);
+        }
+        Ok(Doc::open(dir)?.base.head)
+    }
+
+    pub fn local_entries(&self, id: Uuid) -> LbResult<Vec<DocEntry>> {
+        let dir = self.doc_dir(id);
+        if !fs::exists(&dir)? {
+            return Ok(vec![]);
+        }
+        let doc = Doc::open(dir)?;
+        let mut entries = vec![];
+        if let Some(snapshot) = &doc.local.last_snapshot {
+            if snapshot.seq > doc.base.head {
+                entries.push(DocEntry::Snapshot(snapshot.clone()));
+            }
+        }
+        for diff in &doc.local.diffs {
+            if diff.seq > doc.base.head {
+                entries.push(DocEntry::Diff(diff.clone()));
+            }
+        }
+        Ok(entries)
+    }
+
+    pub fn has_chunk(&self, id: Uuid, hmac: &DocumentHmac) -> LbResult<bool> {
+        Ok(fs::exists(self.doc_dir(id).join("chunks").join(chunk_name(hmac)))?)
+    }
+
+    pub fn read_chunk(&self, id: Uuid, hmac: &DocumentHmac) -> LbResult<EncryptedDocument> {
+        let bytes = fs::read(self.doc_dir(id).join("chunks").join(chunk_name(hmac)))?;
+        bincode::deserialize(&bytes).map_unexpected()
+    }
+
+    pub fn write_chunk(
+        &self, id: Uuid, hmac: &DocumentHmac, chunk: &EncryptedDocument,
+    ) -> LbResult<()> {
+        let dir = self.doc_dir(id).join("chunks");
+        write_file(&dir, &chunk_name(hmac), &bincode::serialize(chunk).map_unexpected()?)
+    }
+
+    pub fn apply_to_base(
+        &self, id: Uuid, key: AESKey, entries: Vec<DocEntry>,
+        merge: impl FnOnce(&[u8], &[u8], &[u8]) -> Option<Vec<u8>>,
+    ) -> LbResult<()> {
+        let mut doc = Doc::open(self.doc_dir(id))?;
+        let tx = doc.write_tx()?;
+
+        let mut head = doc.base.head;
+        let mut latest = doc.base.latest;
+        let mut seen = HashMap::new();
+        let mut fresh = vec![];
+        for entry in entries {
+            let seq = entry.seq();
+            if seq <= head {
+                continue;
+            }
+            let version = entry.version().timestamped_value.value.clone();
+            match &entry {
+                DocEntry::Diff(diff) => {
+                    if seq != head + 1 || diff.doc_id != id || version.base != latest {
+                        return Err(LbErrKind::Unexpected("diff out of place".into()).into());
+                    }
+                }
+                DocEntry::Snapshot(snapshot) => {
+                    for chunk in &snapshot.chunks {
+                        if !fs::exists(doc.dir.join("chunks").join(chunk_name(&chunk.hmac)))? {
+                            return Err(
+                                LbErrKind::Unexpected("snapshot chunk missing".into()).into()
+                            );
+                        }
+                    }
+                }
+            }
+            head = seq;
+            latest = Some(version.hmac);
+            seen.insert(seq, version.hmac);
+            fresh.push(entry);
+        }
+
+        let local_seqs = doc
+            .local
+            .last_snapshot
+            .iter()
+            .map(|s| s.seq)
+            .chain(doc.local.diffs.iter().map(|diff| diff.seq))
+            .filter(|seq| *seq <= head);
+        let mut trim = false;
+        let mut conflict = false;
+        for seq in local_seqs {
+            let server = seen.get(&seq).copied().or(doc.base.hmac_at(seq));
+            if server.is_none() || server != doc.local.hmac_at(seq) {
+                conflict = true;
+            }
+            trim = true;
+        }
+
+        let rebase =
+            if conflict { Some((read_base(&key, &doc)?, read_latest(&key, &doc)?)) } else { None };
+
+        for entry in fresh {
+            doc.push_base(entry.op());
+        }
+
+        match rebase {
+            None if trim => doc.push_local(DocOp::Trimmed { through: head }),
+            None => {}
+            Some((ancestor, ours)) => {
+                let theirs = read_base(&key, &doc)?;
+                let merged = merge(&ancestor, &ours, &theirs).unwrap_or(ours);
+                doc.push_local(DocOp::Trimmed { through: u64::MAX });
+                if merged != theirs {
+                    let seq = doc.base.head + 1;
+                    let diff = self.make_diff(id, &key, seq, doc.base.latest, &theirs, &merged)?;
+                    doc.push_local(DocOp::DiffWritten(diff));
+                }
+            }
+        }
+        tx.end_tx(&mut doc)?;
+        Ok(())
+    }
+
     fn sign_version(
         &self, base: Option<DocumentHmac>, hmac: DocumentHmac,
     ) -> LbResult<SignedVersion> {
         let account = self.keychain.get_account()?;
         pubkey::sign(&account.private_key, &account.public_key(), Version { base, hmac }, get_time)
+    }
+
+    pub fn v3_docs(&self) -> LbResult<Vec<Uuid>> {
+        let dir = Path::new(&self.config.writeable_path).join("documents_v3");
+        if !fs::exists(&dir)? {
+            return Ok(vec![]);
+        }
+        let mut ids = vec![];
+        for entry in fs::read_dir(dir)? {
+            if let Some(id) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     pub(crate) fn doc_dir(&self, id: Uuid) -> PathBuf {

@@ -10,8 +10,10 @@ use crate::utils::get_build_info;
 use crate::{
     RequestContext, ServerError, ServerState, handle_version_header, router_service, verify_auth,
 };
+use futures::{StreamExt, stream};
 use lazy_static::lazy_static;
 use lb_rs::model::api::{ErrorWrapper, Request, RequestWrapper, *};
+use lb_rs::model::clock::{Timestamp, get_time};
 use lb_rs::model::errors::{LbErrKind, SignError};
 use lb_rs::model::file_metadata::Owner;
 use lb_rs::model::wire::{CLIENT_HEADER, OS_HEADER, WIRE_FORMAT_HEADER, WireFormat};
@@ -27,7 +29,7 @@ use std::sync::Arc;
 use tracing::*;
 use warp::http::{HeaderValue, Method, StatusCode};
 use warp::hyper::body::Bytes;
-use warp::{Filter, Rejection, reject};
+use warp::{Filter, Rejection, Reply, reject};
 
 lazy_static! {
     pub static ref HTTP_REQUEST_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
@@ -327,6 +329,10 @@ where
         .or(core_req(server_state, ServerState::change_doc_v2))
         .or(core_req(server_state, ServerState::upsert_file_metadata_v2))
         .or(core_req(server_state, ServerState::get_document))
+        .or(core_req(server_state, ServerState::put_doc_chunk))
+        .or(core_req(server_state, ServerState::get_doc_chunk))
+        .or(core_req(server_state, ServerState::push_doc_entry))
+        .or(core_req(server_state, ServerState::get_doc_log))
         .or(core_req(server_state, ServerState::get_public_key))
         .or(core_req(server_state, ServerState::get_username))
         .or(core_req(server_state, ServerState::get_usage))
@@ -351,7 +357,61 @@ where
         .or(core_req(server_state, ServerState::admin_rebuild_index))
         .or(core_req(server_state, ServerState::admin_set_user_tier))
         .or(core_req(server_state, ServerState::admin_sync_stripe))
+        .or(doc_events(server_state))
         .map(warp::Reply::into_response)
+        .boxed()
+}
+
+pub fn doc_events<S, A, G, D>(
+    server_state: &Arc<ServerState<S, A, G, D>>,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
+    let cloned_state = server_state.clone();
+
+    method(DocEventsRequest::METHOD)
+        .and(warp::path(&DocEventsRequest::ROUTE[1..]))
+        .and(warp::any().map(move || cloned_state.clone()))
+        .and(warp::any().map(get_time))
+        .and(warp::body::bytes())
+        .and(warp::header::optional::<String>("Accept-Version"))
+        .and(warp::header::optional::<String>(WIRE_FORMAT_HEADER))
+        .map(
+            |state: Arc<ServerState<S, A, G, D>>,
+             request_time: Timestamp,
+             request: Bytes,
+             version: Option<String>,
+             wire_format: Option<String>| {
+                let wire_format = WireFormat::from_header(wire_format.as_deref());
+                let request = deserialize_and_check::<DocEventsRequest>(
+                    &state.config,
+                    request,
+                    &version,
+                    wire_format,
+                    request_time,
+                );
+                match request {
+                    Ok(request) => {
+                        let owner = Owner(request.signed_request.public_key);
+                        let mut events = state.doc_events.subscribe(owner);
+                        let events = stream::poll_fn(move |cx| events.poll_recv(cx))
+                            .map(|event| warp::sse::Event::default().json_data(event));
+                        warp::sse::reply(warp::sse::keep_alive().stream(events)).into_response()
+                    }
+                    Err(err) => {
+                        warn!("doc events request rejected: {:?}", err);
+                        let body = wire_format
+                            .serialize::<Result<(), _>>(&Err(err))
+                            .unwrap_or_default();
+                        build_response(body, StatusCode::BAD_REQUEST)
+                    }
+                }
+            },
+        )
         .boxed()
 }
 

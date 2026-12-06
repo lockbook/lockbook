@@ -1,13 +1,11 @@
 use web_time::{Duration, Instant};
 
-#[cfg(not(target_family = "wasm"))]
 use bytes::Bytes;
-#[cfg(not(target_family = "wasm"))]
-use futures::stream;
-use reqwest::{Body, Client};
+use futures::{Stream, StreamExt, stream};
+use reqwest::{Body, Client, Response};
 
 use crate::get_code_version;
-use crate::io::server::{ApiResult, Server};
+use crate::io::server::{ApiResult, MaybeSend, Server};
 use crate::model::account::Account;
 use crate::model::api::*;
 use crate::model::clock::{Timestamp, get_time};
@@ -74,6 +72,21 @@ impl Network {
     pub async fn request<T: Request>(
         &self, account: &Account, request: T,
     ) -> Result<T::Response, ApiError<T::Error>> {
+        let serialized_response = self
+            .send(account, request)
+            .await?
+            .bytes()
+            .await
+            .map_err(|err| ApiError::ReceiveFailed(err.to_string()))?;
+        let response: Result<T::Response, ErrorWrapper<T::Error>> = WireFormat::CLIENT_DEFAULT
+            .deserialize(&serialized_response)
+            .map_err(|err| ApiError::Deserialize(err.to_string()))?;
+        response.map_err(ApiError::from)
+    }
+
+    async fn send<T: Request>(
+        &self, account: &Account, request: T,
+    ) -> Result<Response, ApiError<T::Error>> {
         let signed_request =
             pubkey::sign(&account.private_key, &account.public_key(), request, self.get_time)
                 .map_err(ApiError::Sign)?;
@@ -113,15 +126,7 @@ impl Network {
         if start.elapsed() > Duration::from_millis(1000) {
             warn!("network request took {:?}", start.elapsed());
         }
-
-        let serialized_response = sent
-            .bytes()
-            .await
-            .map_err(|err| ApiError::ReceiveFailed(err.to_string()))?;
-        let response: Result<T::Response, ErrorWrapper<T::Error>> = wire_format
-            .deserialize(&serialized_response)
-            .map_err(|err| ApiError::Deserialize(err.to_string()))?;
-        response.map_err(ApiError::from)
+        Ok(sent)
     }
 }
 
@@ -159,6 +164,41 @@ fn body_for(serialized_request: Vec<u8>) -> Body {
 #[cfg(target_family = "wasm")]
 fn body_for(serialized_request: Vec<u8>) -> Body {
     Body::from(serialized_request)
+}
+
+fn doc_events(
+    bytes: impl Stream<Item = reqwest::Result<Bytes>> + Unpin,
+) -> impl Stream<Item = DocEvent> {
+    stream::unfold((bytes, Vec::new()), |(mut bytes, mut buffer)| async move {
+        loop {
+            let Some(end) = buffer.iter().position(|byte| *byte == b'\n') else {
+                buffer.extend_from_slice(&next_bytes(&mut bytes).await?);
+                continue;
+            };
+            let line: Vec<u8> = buffer.drain(..=end).collect();
+            let event = line
+                .strip_prefix(b"data:")
+                .and_then(|data| serde_json::from_slice(data).ok());
+            if let Some(event) = event {
+                return Some((event, (bytes, buffer)));
+            }
+        }
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn next_bytes(
+    bytes: &mut (impl Stream<Item = reqwest::Result<Bytes>> + Unpin),
+) -> Option<Bytes> {
+    const IDLE: Duration = Duration::from_secs(45);
+    tokio::time::timeout(IDLE, bytes.next()).await.ok()??.ok()
+}
+
+#[cfg(target_family = "wasm")]
+async fn next_bytes(
+    bytes: &mut (impl Stream<Item = reqwest::Result<Bytes>> + Unpin),
+) -> Option<Bytes> {
+    bytes.next().await?.ok()
 }
 
 impl Server for Network {
@@ -202,6 +242,40 @@ impl Server for Network {
         &self, account: &Account, request: GetDocRequest,
     ) -> ApiResult<GetDocRequest> {
         self.request(account, request).await
+    }
+
+    async fn put_doc_chunk(
+        &self, account: &Account, request: PutChunkRequest,
+    ) -> ApiResult<PutChunkRequest> {
+        self.request(account, request).await
+    }
+
+    async fn get_doc_chunk(
+        &self, account: &Account, request: GetChunkRequest,
+    ) -> ApiResult<GetChunkRequest> {
+        self.request(account, request).await
+    }
+
+    async fn push_doc_entry(
+        &self, account: &Account, request: PushDocRequest,
+    ) -> ApiResult<PushDocRequest> {
+        self.request(account, request).await
+    }
+
+    async fn get_doc_log(
+        &self, account: &Account, request: GetDocLogRequest,
+    ) -> ApiResult<GetDocLogRequest> {
+        self.request(account, request).await
+    }
+
+    async fn doc_events(
+        &self, account: &Account,
+    ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<()>> {
+        let sent = self.send(account, DocEventsRequest {}).await?;
+        if !sent.status().is_success() {
+            return Err(ApiError::ReceiveFailed(sent.status().to_string()));
+        }
+        Ok(doc_events(Box::pin(sent.bytes_stream())))
     }
 
     async fn get_public_key(
