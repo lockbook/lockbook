@@ -1,7 +1,7 @@
 use crate::model::account::Account;
 use crate::model::crypto::{AESEncrypted, AESKey};
+use crate::model::pubkey::PublicKey;
 use crate::model::{pubkey, symkey};
-use libsecp256k1::PublicKey;
 use serde::{Deserialize, Serialize};
 
 use super::errors::LbResult;
@@ -39,8 +39,7 @@ impl UserAccessInfo {
         account: &Account, encrypted_by: &PublicKey, encrypted_for: &PublicKey, key: &AESKey,
         mode: UserAccessMode,
     ) -> LbResult<Self> {
-        let private_key = account.private_key;
-        let user_key = pubkey::get_aes_key(&private_key, encrypted_for)?;
+        let user_key = pubkey::get_aes_key(&account.private_key, encrypted_for)?;
         let encrypted_file_key = symkey::encrypt(&user_key, key)?;
         Ok(UserAccessInfo {
             mode,
