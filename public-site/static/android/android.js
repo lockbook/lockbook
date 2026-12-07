@@ -396,172 +396,78 @@
     });
   });
 
+  // The copy stays sticky; recordings remain in normal document flow.
   const tour = document.querySelector('[data-editor-tour]');
   if (tour) {
-    const tabs = Array.from(tour.querySelectorAll('[role="tab"]'));
-    const options = tour.querySelector('.a-tour-options');
-    const panels = tabs.map(tab => document.getElementById(tab.getAttribute('aria-controls')));
-    const indicator = document.createElement('span');
-    indicator.className = 'a-tour-indicator';
-    indicator.setAttribute('aria-hidden', 'true');
-    options.prepend(indicator);
-    options.classList.add('has-indicator');
-    let active = tabs.findIndex(tab => tab.getAttribute('aria-selected') === 'true');
-    let positioned = false;
+    const buttons = Array.from(tour.querySelectorAll('[data-feature]'));
+    const panels = buttons.map(button => document.getElementById(button.getAttribute('aria-controls')));
+    const progressBar = tour.querySelector('[data-tour-progress]');
+    let active = 0;
+    let frame = 0;
+    let inView = false;
 
-    function positionIndicator(animate) {
-      // Capture the current presentation before cancelling a rapid, in-flight switch.
-      const before = indicator.getBoundingClientRect();
-      byElement.get(indicator)?.get('transform')?.cancel();
-      const container = options.getBoundingClientRect();
-      const target = tabs[active].getBoundingClientRect();
-      Object.assign(indicator.style, {
-        left: `${target.left - container.left}px`, top: `${target.top - container.top}px`,
-        width: `${target.width}px`, height: `${target.height}px`,
+    function select(index, replay = false) {
+      if (index === active && !replay) return;
+      active = index;
+      buttons.forEach((button, i) => {
+        if (i === index) button.setAttribute('aria-current', 'step');
+        else button.removeAttribute('aria-current');
+        panels[i].classList.toggle('is-current', i === index);
+        if (i !== index) panels[i].querySelector('video')?.pause();
       });
-      if (animate && positioned) {
-        const x = before.left - target.left;
-        const y = before.top - target.top;
-        const sx = before.width / target.width;
-        const sy = before.height / target.height;
-        move(indicator, 'fastSpatial', 'transform', p => ({
-          transform: `translate(${x * (1 - p)}px,${y * (1 - p)}px) scale(${sx + (1 - sx) * p},${sy + (1 - sy) * p})`,
-        }));
-      }
-      positioned = true;
-    }
-
-    function select(tab, replay = true) {
-      const next = tabs.indexOf(tab);
-      if (next === active && !replay) return;
-      const video = panels[next].querySelector('video');
-      if (video) {
-        video.pause();
-        video.currentTime = 0;
-      }
-      if (next === active) {
-        syncEditorVideos();
-        return;
-      }
-      const direction = next > active ? 1 : -1;
-      active = next;
-      progressBar?.setAttribute('aria-valuetext', `${tab.querySelector('span').textContent}, ${next + 1} of ${tabs.length}`);
-      tabs.forEach((item, index) => {
-        const selected = index === active;
-        item.setAttribute('aria-selected', String(selected));
-        item.tabIndex = selected ? 0 : -1;
-        panels[index].hidden = !selected;
-        if (!selected) {
-          byElement.get(panels[index])?.forEach(animation => animation.cancel());
-          panels[index].querySelector('video')?.pause();
-        }
-      });
+      const video = panels[index].querySelector('video');
+      if (video) video.currentTime = 0;
+      progressBar?.setAttribute('aria-valuetext', `${buttons[index].querySelector('span').textContent}, ${index + 1} of ${buttons.length}`);
       syncEditorVideos();
-      positionIndicator(true);
-      // Indicator and complete new example respond together; no child stagger or delay.
-      move(panels[active], 'spatial', 'transform', p => ({ transform: `translateX(${direction * 12 * (1 - p)}px)` }));
-      move(panels[active], 'fastEffects', 'opacity', p => ({ opacity: p }));
     }
 
-    tabs.forEach((tab, index) => {
-      tab.addEventListener('click', () => chooseFeature(tab));
-      tab.addEventListener('keydown', event => {
-        let next;
-        if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (index + 1) % tabs.length;
-        if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (index - 1 + tabs.length) % tabs.length;
-        if (event.key === 'Home') next = 0;
-        if (event.key === 'End') next = tabs.length - 1;
-        if (next === undefined) return;
-        event.preventDefault();
-        chooseFeature(tabs[next]);
-        tabs[next].focus();
+    function update() {
+      frame = 0;
+      const readingLine = innerHeight * .5;
+      const boxes = panels.map(panel => panel.getBoundingClientRect());
+      // Change copy halfway across the gap between neighboring recordings.
+      // Unlike a pinned video swap, the next recording is already in view.
+      let nearest = 0;
+      let distance = Infinity;
+      boxes.forEach((box, index) => {
+        const delta = Math.abs(box.top + box.height / 2 - readingLine);
+        if (delta < distance) { distance = delta; nearest = index; }
+      });
+      select(nearest);
+      if (progressBar) {
+        const first = boxes[0].top + boxes[0].height / 2;
+        const last = boxes[boxes.length - 1].top + boxes[boxes.length - 1].height / 2;
+        const progress = Math.max(0, Math.min(1, (readingLine - first) / Math.max(1, last - first)));
+        progressBar.style.setProperty('--a-tour-progress', String(progress));
+        progressBar.setAttribute('aria-valuenow', String(Math.round(progress * 100)));
+      }
+    }
+    function queue() {
+      if (inView && !frame) frame = requestAnimationFrame(update);
+    }
+    buttons.forEach((button, index) => {
+      button.addEventListener('click', () => {
+        // Scroll only: the visible recording determines the active copy during a jump.
+        // Clicking the current feature also replays it.
+        if (index === active) select(index, true);
+        const box = panels[index].getBoundingClientRect();
+        window.scrollTo({
+          top: window.scrollY + box.top + box.height / 2 - innerHeight * .5,
+          behavior: reducedMotion.matches ? 'instant' : 'smooth',
+        });
       });
     });
-    let lastWidth = 0;
-    const sync = () => positionIndicator(false);
-    new ResizeObserver(entries => {
-      const width = entries[0].contentRect.width;
-      if (width !== lastWidth) { lastWidth = width; sync(); }
-    }).observe(options);
-    document.fonts.ready.then(sync);
-    sync();
-
-    const section = tour.closest('.a-writing');
-    const stage = section.querySelector('.a-wrap');
-    const progressBar = section.querySelector('[data-tour-progress]');
-    let lastProgress = -1;
-    const desktopTour = window.matchMedia('(min-width: 1001px) and (min-height: 700px)');
-    let scrollEnabled = false;
-    let stepDistance = 0;
-    let scrollStart = 0;
-    let tourFrame = 0;
-    let jumpTarget = null;
-    function chooseFeature(tab) {
-      select(tab);
-      if (!scrollEnabled) return;
-      jumpTarget = Math.max(0, scrollStart + tabs.indexOf(tab) * stepDistance + stepDistance * .25);
-      window.scrollTo({ top: jumpTarget, behavior: 'smooth' });
-    }
-    function updateScrollFeature() {
-      tourFrame = 0;
-      if (!scrollEnabled) return;
-      const completion = Math.max(0, Math.min(1, (window.scrollY - scrollStart) / (stepDistance * tabs.length)));
-      if (progressBar) {
-        progressBar.style.setProperty('--a-tour-progress', String(completion));
-        const percent = Math.round(completion * 100);
-        if (percent !== lastProgress) {
-          progressBar.setAttribute('aria-valuenow', String(percent));
-          lastProgress = percent;
-        }
-      }
-      if (jumpTarget !== null) {
-        if (Math.abs(window.scrollY - jumpTarget) > 3) return;
-        jumpTarget = null;
-      }
-      const bounds = section.getBoundingClientRect();
-      if (bounds.bottom < 0 || bounds.top > innerHeight) return;
-      const progress = window.scrollY - scrollStart;
-      if (progress < 0) return;
-      const next = Math.max(0, Math.min(tabs.length - 1, Math.floor(progress / stepDistance)));
-      // A small dead band prevents replaying two clips around a boundary.
-      if (next === active + 1 && progress < next * stepDistance + 24) return;
-      if (next === active - 1 && progress > active * stepDistance - 24) return;
-      select(tabs[next], false);
-    }
-    function queueScrollFeature() {
-      if (scrollEnabled && !tourFrame) tourFrame = requestAnimationFrame(updateScrollFeature);
-    }
-    function measureScrollTour() {
-      scrollEnabled = desktopTour.matches && !reducedMotion.matches;
-      section.classList.toggle('is-scroll-tour', scrollEnabled);
-      jumpTarget = null;
-      if (scrollEnabled) {
-        stepDistance = Math.max(560, window.innerHeight * .8);
-        const style = getComputedStyle(section);
-        const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-        section.style.minHeight = `${stage.getBoundingClientRect().height + stepDistance * tabs.length + padding}px`;
-        scrollStart = window.scrollY + section.getBoundingClientRect().top + parseFloat(style.paddingTop) - parseFloat(getComputedStyle(stage).top);
-      } else {
-        section.style.removeProperty('min-height');
-      }
-      positionIndicator(false);
-      queueScrollFeature();
-    }
-    window.addEventListener('scroll', queueScrollFeature, { passive: true });
-    window.addEventListener('resize', measureScrollTour);
-    // User input interrupts a button's smooth jump immediately; no scroll capture.
-    window.addEventListener('wheel', () => { jumpTarget = null; }, { passive: true });
-    window.addEventListener('pointerdown', () => { jumpTarget = null; }, { passive: true });
-    window.addEventListener('keydown', event => {
-      if (['PageDown', 'PageUp', 'Home', 'End', ' ', 'Escape'].includes(event.key)) jumpTarget = null;
-    });
-    desktopTour.addEventListener('change', measureScrollTour);
-    reducedMotion.addEventListener('change', measureScrollTour);
-    document.fonts.ready.then(measureScrollTour);
-    requestAnimationFrame(measureScrollTour);
+    new IntersectionObserver(entries => {
+      inView = entries[0].isIntersecting;
+      queue();
+    }, { rootMargin: '100px 0px' }).observe(tour);
+    window.addEventListener('scroll', queue, { passive: true });
+    window.addEventListener('resize', queue);
+    new ResizeObserver(queue).observe(tour);
+    document.fonts.ready.then(queue);
   }
 
-  // Muted inline demos autoplay only in the active, visible panel.
+  // Muted inline demos autoplay only for the current, visible recording.
   // Camera easing is encoded into the recordings, so it stays in sync with scroll.
   const demoTheme = window.matchMedia('(prefers-color-scheme: dark)');
   const editorVideos = Array.from(document.querySelectorAll('[data-editor-video]'));
@@ -569,7 +475,8 @@
   function syncEditorVideos() {
     editorVideos.forEach(video => {
       const playing = visibleVideos.has(video) && !video.closest('[hidden]') &&
-        !document.hidden && !reducedMotion.matches;
+        !document.hidden && !reducedMotion.matches &&
+        (!video.closest('.a-example') || video.closest('.a-example').classList.contains('is-current'));
       video.autoplay = playing;
       if (playing) video.play().catch(() => { /* Keep the poster if autoplay is blocked. */ });
       else video.pause();

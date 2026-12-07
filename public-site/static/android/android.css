@@ -2888,88 +2888,46 @@
 }
 /* END GENERATED TOOL COLORS */
 
-/* Enlarge desktop recordings while preserving the feature list beside them. */
-@media(min-width:801px) {
-  .a-writing>.a-wrap {
-    display: grid;
-    grid-template-columns: 380px minmax(0, 1fr);
-    grid-template-rows: auto 1fr;
-    gap: 32px;
-    align-items: start
-  }
-
-  .a-writing .a-section-head {
-    grid-column: 1;
-    grid-row: 1;
-    display: block;
-    margin-bottom: 0
-  }
-
-  .a-editor-tour {
-    display: contents
-  }
-
-  .a-tour-options {
-    grid-column: 1;
-    grid-row: 2;
-    align-self: start
-  }
-
-  .a-note-preview {
-    grid-column: 2;
-    grid-row: 1 / span 2;
-    align-self: stretch;
-    justify-self: center;
-    height: 100%;
-    width: auto;
-    max-width: 100%;
-    aspect-ratio: 4 / 5;
-    contain: size;
-    position: relative;
-    right: -10%;
-  }
-
-  .a-note-preview .a-example,
-  .a-note-preview .a-editor-capture {
-    height: 100%
-  }
-
-  .a-note-preview .a-editor-capture {
-    aspect-ratio: auto
-  }
-
-  .a-note-preview .a-editor-capture video {
-    width: 100%;
-    height: 100%;
-    aspect-ratio: auto;
-    object-fit: contain
-  }
-}
-/* Progressive enhancement: content is visible without JS or with reduced motion. */
+/* Feature tour: sticky copy beside a continuous column of native recordings. */
 .a-scroll-reveal-pending{opacity:0}
 @media(prefers-reduced-motion:reduce){.a-scroll-reveal-pending{opacity:1}}
-
-/* Desktop scroll tour: the page keeps scrolling while its editor stage stays put. */
-.a-tour-scroll-hint{display:none}
-@media(min-width:1001px) and (min-height:700px){
-  .a-writing.is-scroll-tour>.a-wrap{position:sticky;top:calc(var(--a-nav-height) + 16px);height:calc(100svh - var(--a-nav-height) - 32px);max-height:760px;grid-template-rows:auto minmax(0,1fr);row-gap:24px}
-  .is-scroll-tour .a-section-head h2{font-size:36px;line-height:44px}
-  .is-scroll-tour .a-writing-subheader{font-size:18px;line-height:24px;margin-top:12px}
-  .is-scroll-tour .a-tour-scroll-hint{display:block;color:var(--a-muted);font-size:14px;line-height:20px;margin:8px 0 0}
-  .is-scroll-tour .a-tour-options{gap:6px}
-  .is-scroll-tour .a-tour-options button{min-height:68px;padding:10px 20px}
-  .is-scroll-tour .a-note-preview{right:0}
+.a-writing>.a-wrap{display:block}
+.a-writing .a-editor-tour{display:grid;grid-template-columns:380px minmax(0,1fr);gap:clamp(40px,6vw,96px);align-items:start}
+.a-writing-nav{position:sticky;top:calc(var(--a-nav-height) + 24px)}
+.a-writing .a-section-head{display:block;margin:0 0 24px}
+.a-writing .a-section-head h2{font-size:36px;line-height:44px}
+.a-writing .a-writing-subheader{font-size:18px;line-height:24px;margin-top:12px}
+.a-writing .a-tour-options{display:flex;flex-direction:column;gap:4px}
+.a-writing .a-tour-options button{display:block;width:100%;min-height:56px;padding:12px 0;border-radius:8px;color:var(--a-muted);background:transparent;text-align:left;transition:color var(--a-motion-effects-time,240ms) var(--a-motion-effects,ease-out)}
+.a-writing .a-tour-options button:hover,.a-writing .a-tour-options button[aria-current]{color:var(--a-ink);background:transparent}
+.a-writing .a-tour-options button span{font-size:24px;line-height:32px;font-weight:var(--a-weight-medium);color:inherit}
+.a-writing .a-tour-options small{display:block;max-height:0;margin:0;overflow:hidden;opacity:0;font-size:16px;line-height:24px;color:var(--a-muted);transition:max-height var(--a-motion-spatial-time,400ms) var(--a-motion-spatial,ease-out),opacity var(--a-motion-effects-time,240ms) var(--a-motion-effects,ease-out),margin var(--a-motion-spatial-time,400ms) var(--a-motion-spatial,ease-out)}
+.a-writing .a-tour-options button[aria-current] small{max-height:64px;margin-top:8px;opacity:1}
+.a-writing .a-note-preview{display:flex;flex-direction:column;gap:clamp(56px,10vh,100px);grid-column:auto;grid-row:auto;align-self:auto;justify-self:stretch;position:static;contain:none;aspect-ratio:auto;width:100%;max-width:none;height:auto;min-height:0;background:transparent;border:0;border-radius:0;overflow:visible}
+.a-writing .a-example{width:min(100%,calc((100svh - var(--a-nav-height) - 64px)*.8));max-width:640px;align-self:center;scroll-margin-top:calc(var(--a-nav-height) + 24px)}
+.a-writing .a-editor-capture{width:100%;aspect-ratio:4/5;border:1px solid var(--a-outline);border-radius:24px;background:var(--a-paper)}
+.a-writing .a-editor-capture video{width:100%;height:100%;object-fit:contain;aspect-ratio:4/5}
+.a-tour-caption{display:none}
+/* Determinate wavy progress follows the visible feature's position. */
+.a-tour-progress{display:block;position:relative;width:100%;height:16px;margin-top:12px;pointer-events:none;--a-tour-progress:0}
+.a-tour-progress svg{display:block;width:100%;height:16px;overflow:hidden}
+.a-tour-progress path{fill:none;stroke-width:3;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.a-tour-progress-track{color:var(--a-outline);clip-path:inset(0 0 0 calc(var(--a-tour-progress)*100% + 6px))}
+.a-tour-progress-track path{stroke:currentColor}
+.a-tour-progress-track circle{fill:var(--a-primary)}
+.a-tour-progress-fill{position:absolute;inset:0;clip-path:inset(0 calc((1 - var(--a-tour-progress))*100%) 0 0)}
+.a-tour-progress-fill path{stroke:var(--a-primary)}
+@media(max-width:1000px),(max-height:699px){
+  .a-writing .a-editor-tour{grid-template-columns:minmax(0,1fr);gap:32px}
+  .a-writing-nav{position:static}
+  .a-writing .a-section-head{margin-bottom:0}
+  .a-writing .a-tour-options,.a-tour-progress{display:none}
+  .a-tour-caption{display:block;margin-bottom:20px}
+  .a-tour-caption h3{font-size:24px;line-height:32px;margin:0}
+  .a-tour-caption p{font-size:16px;line-height:24px;margin:8px 0 0;color:var(--a-muted)}
+  .a-writing .a-example{width:100%;max-width:560px}
+  .a-writing .a-editor-capture{max-height:none}
 }
-
-/* Determinate M3-inspired wavy tour progress; its length follows scroll, not a timer. */
-.a-tour-progress{display:none;--a-tour-progress:0}
-@media(min-width:1001px) and (min-height:700px){
-  .is-scroll-tour .a-tour-progress{display:block;position:relative;width:100%;height:16px;margin-top:8px;pointer-events:none}
-  .a-tour-progress svg{display:block;width:100%;height:16px;overflow:hidden}
-  .a-tour-progress path{fill:none;stroke-width:3;stroke-linecap:round;vector-effect:non-scaling-stroke}
-  .a-tour-progress-track{color:var(--a-outline);clip-path:inset(0 0 0 calc(var(--a-tour-progress) * 100% + 6px))}
-  .a-tour-progress-track path{stroke:currentColor}
-  .a-tour-progress-track circle{fill:var(--a-primary)}
-  .a-tour-progress-fill{position:absolute;inset:0;clip-path:inset(0 calc((1 - var(--a-tour-progress)) * 100%) 0 0)}
-  .a-tour-progress-fill path{stroke:var(--a-primary)}
+@media(prefers-reduced-motion:reduce){
+  .a-writing .a-tour-options button,.a-writing .a-tour-options small{transition:none}
 }

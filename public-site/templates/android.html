@@ -11,7 +11,7 @@
 <meta name="application-name" content="Lockbook" />
 <meta property="og:image:type" content="image/jpeg" />
 <link rel="preload" href="/fonts/google-sans-latin.woff2" as="font" type="font/woff2" crossorigin />
-<link rel="stylesheet" href="/android/android.css?v=tour-progress-38" />
+<link rel="stylesheet" href="/android/android.css?v=feature-flow-39" />
 {% endblock %}
 {% block header %}
 <header class="a-nav">
@@ -74,23 +74,38 @@
 
   <section id="writing" class="a-section a-writing" aria-labelledby="writing-title">
     <div class="a-wrap">
-      <div class="a-section-head">
-        <div><h2 id="writing-title">Notes with room for <strong>the details.</strong></h2><p class="a-writing-subheader">Powerful Markdown editor</p><div class="a-tour-progress" data-tour-progress role="progressbar" aria-label="Markdown feature tour progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Checklists, 1 of 5">
-        <svg class="a-tour-progress-track" viewBox="0 0 320 16" preserveAspectRatio="none" aria-hidden="true"><path d="M2 8H318" /><circle cx="318" cy="8" r="2" /></svg>
-        <div class="a-tour-progress-fill"><svg viewBox="0 0 320 16" preserveAspectRatio="none" aria-hidden="true"><path d="M0 8 Q6 2 12 8 T24 8 T36 8 T48 8 T60 8 T72 8 T84 8 T96 8 T108 8 T120 8 T132 8 T144 8 T156 8 T168 8 T180 8 T192 8 T204 8 T216 8 T228 8 T240 8 T252 8 T264 8 T276 8 T288 8 T300 8 T312 8 T324 8 T336 8" /></svg></div>
-      </div></div>
-      </div>
       <div class="a-editor-tour" data-editor-tour>
-        <div class="a-tour-options" role="tablist" aria-label="Markdown features">
-          <button type="button" id="feature-tasks" role="tab" aria-selected="true" aria-controls="example-tasks" tabindex="0" data-feature="tasks"><span>Checklists</span><small>Turn the plan into something done.</small></button>
-          <button type="button" id="feature-tables" role="tab" aria-selected="false" aria-controls="example-tables" tabindex="-1" data-feature="tables"><span>Tables &amp; math</span><small>Plan it out. Work it out.</small></button>
-          <button type="button" id="feature-highlights" role="tab" aria-selected="false" aria-controls="example-highlights" tabindex="-1" data-feature="highlights"><span>Text formatting</span><small>Highlights, code, and more.</small></button>
-          <button type="button" id="feature-links" role="tab" aria-selected="false" aria-controls="example-links" tabindex="-1" data-feature="links"><span>Powerful links</span><small>Preview the web. Connect your notes.</small></button>
-          <button type="button" id="feature-callouts" role="tab" aria-selected="false" aria-controls="example-callouts" tabindex="-1" data-feature="callouts"><span>Tips &amp; warnings</span><small>Give important things their space.</small></button>
-
+        <div class="a-writing-nav">
+          <div class="a-section-head">
+            <div>
+              <h2 id="writing-title">Notes with room for <strong>the details.</strong></h2>
+              <p class="a-writing-subheader">Powerful Markdown editor</p>
+              <div class="a-tour-progress" data-tour-progress role="progressbar" aria-label="Markdown feature tour progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="Checklists, 1 of 5">
+                <svg class="a-tour-progress-track" viewBox="0 0 320 16" preserveAspectRatio="none" aria-hidden="true"><path d="M2 8H318" /><circle cx="318" cy="8" r="2" /></svg>
+                <div class="a-tour-progress-fill"><svg viewBox="0 0 320 16" preserveAspectRatio="none" aria-hidden="true"><path d="M0 8 Q6 2 12 8 T24 8 T36 8 T48 8 T60 8 T72 8 T84 8 T96 8 T108 8 T120 8 T132 8 T144 8 T156 8 T168 8 T180 8 T192 8 T204 8 T216 8 T228 8 T240 8 T252 8 T264 8 T276 8 T288 8 T300 8 T312 8 T324 8 T336 8" /></svg></div>
+              </div>
+            </div>
+          </div>
+          <nav class="a-tour-options" aria-label="Markdown features">
+            <button type="button" id="feature-tasks" aria-current="step" aria-controls="example-tasks" data-feature="tasks"><span>Checklists</span><small>Turn the plan into something done.</small></button>
+            <button type="button" id="feature-tables" aria-controls="example-tables" data-feature="tables"><span>Tables &amp; math</span><small>Plan it out. Work it out.</small></button>
+            <button type="button" id="feature-highlights" aria-controls="example-highlights" data-feature="highlights"><span>Text formatting</span><small>Highlights, code, and more.</small></button>
+            <button type="button" id="feature-links" aria-controls="example-links" data-feature="links"><span>Powerful links</span><small>Preview the web. Connect your notes.</small></button>
+            <button type="button" id="feature-callouts" aria-controls="example-callouts" data-feature="callouts"><span>Tips &amp; warnings</span><small>Give important things their space.</small></button>
+          </nav>
         </div>
         <div class="a-note-preview">
-          <div id="example-tables" class="a-example" role="tabpanel" aria-labelledby="feature-tables" hidden>
+          <div id="example-tasks" class="a-example is-current" role="region" aria-labelledby="feature-tasks">
+            <div class="a-tour-caption"><h3>Checklists</h3><p>Turn the plan into something done.</p></div>
+            <div class="a-editor-capture">
+              <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="tasks" aria-label="Checking off collecting the first print run, followed by a delivery checklist in the Lockbook editor on Pixel 8 Pro.">
+                <source data-src="/android/after-hours/tasks-light.mp4?v=demo-split-notes-4" type="video/mp4" />
+                <a href="/android/after-hours/tasks-light.mp4?v=demo-split-notes-4" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
+              </video>
+            </div>
+          </div>
+          <div id="example-tables" class="a-example" role="region" aria-labelledby="feature-tables">
+            <div class="a-tour-caption"><h3>Tables &amp; math</h3><p>Plan it out. Work it out.</p></div>
             <div class="a-editor-capture">
               <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="tables" aria-label="A print budget with a cost table and rendered LaTeX break-even equation in Lockbook on Pixel 8 Pro.">
                 <source data-src="/android/after-hours/tables-light.mp4?v=demo-camera-2" type="video/mp4" />
@@ -98,7 +113,8 @@
               </video>
             </div>
           </div>
-          <div id="example-highlights" class="a-example" role="tabpanel" aria-labelledby="feature-highlights" hidden>
+          <div id="example-highlights" class="a-example" role="region" aria-labelledby="feature-highlights">
+            <div class="a-tour-caption"><h3>Text formatting</h3><p>Highlights, code, and more.</p></div>
             <div class="a-editor-capture">
               <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="highlights" aria-label="Production notes showing standalone highlights, bold, italic, strikethrough, inline and fenced code, subscript, superscript, and underline in Lockbook on Pixel 8 Pro.">
                 <source data-src="/android/after-hours/highlights-light.mp4?v=demo-formatting-5" type="video/mp4" />
@@ -106,7 +122,8 @@
               </video>
             </div>
           </div>
-          <div id="example-links" class="a-example" role="tabpanel" aria-labelledby="feature-links" hidden>
+          <div id="example-links" class="a-example" role="region" aria-labelledby="feature-links">
+            <div class="a-tour-caption"><h3>Powerful links</h3><p>Preview the web. Connect your notes.</p></div>
             <div class="a-editor-capture">
               <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="links" aria-label="The native Lockbook Android editor showing a rich preview of neofetch issue 922, then typing a bracket and p to suggest and insert a note link.">
                 <source data-src="/android/after-hours/links-light.mp4?v=hero-privacy-35" type="video/mp4" />
@@ -114,19 +131,12 @@
               </video>
             </div>
           </div>
-          <div id="example-callouts" class="a-example" role="tabpanel" aria-labelledby="feature-callouts" hidden>
+          <div id="example-callouts" class="a-example" role="region" aria-labelledby="feature-callouts">
+            <div class="a-tour-caption"><h3>Tips &amp; warnings</h3><p>Give important things their space.</p></div>
             <div class="a-editor-capture">
               <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="callouts" aria-label="Bakery shoot notes with a portrait permission warning, photography tip, and interview reminder in Lockbook on Pixel 8 Pro.">
                 <source data-src="/android/after-hours/callouts-light.mp4?v=demo-split-notes-4" type="video/mp4" />
                 <a href="/android/after-hours/callouts-light.mp4?v=demo-split-notes-4" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
-              </video>
-            </div>
-          </div>
-          <div id="example-tasks" class="a-example" role="tabpanel" aria-labelledby="feature-tasks">
-            <div class="a-editor-capture">
-              <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="tasks" aria-label="Checking off collecting the first print run, followed by a delivery checklist in the Lockbook editor on Pixel 8 Pro.">
-                <source data-src="/android/after-hours/tasks-light.mp4?v=demo-split-notes-4" type="video/mp4" />
-                <a href="/android/after-hours/tasks-light.mp4?v=demo-split-notes-4" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
               </video>
             </div>
           </div>
@@ -321,7 +331,7 @@
   </div>
 </main>
 {% endblock %}
-{% block scripts %}<script src="/android/android.js?v=tour-progress-38" defer></script>{% endblock %}
+{% block scripts %}<script src="/android/android.js?v=feature-flow-39" defer></script>{% endblock %}
 
 {% block footer_note %}
 <p class="a-android-credit">Demo photography: <a href="https://www.pexels.com/photo/close-up-of-person-hand-kneading-a-dough-5403020/" target="_blank" rel="noopener noreferrer nofollow">ricardo rojas</a> and <a href="https://www.pexels.com/photo/photo-of-a-grey-concrete-building-during-night-time-2475272/" target="_blank" rel="noopener noreferrer nofollow">Brett Sayles</a> / Pexels. Notebook people and stories are fictional.</p>
