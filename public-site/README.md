@@ -66,21 +66,10 @@ The Android sales page is `/android/`, from `content/android.md` and
 scoped to the page in `static/android/`. Build it with the content build command
 above; no WASM rebuild is required. Serve `public/` to preview it locally.
 
-Android editor and drawing captures were taken from the current source at
-`d07fbd5eb`, app version `26.11.25` (version code `4468`), on 26 November 2026.
-Both the Rust workspace and Play debug APK were rebuilt using
-`cargo run -p lbdev -- android run emulator-5554`, then the installed version was
-checked with `adb shell dumpsys package app.lockbook`. The hero uses fresh light
-and dark editor screenshots rather than the older `shots/android-editor.png`.
-
-The Markdown used for the editor capture lives in
-`scripts/android-screenshots/kyoto.md`. The drawing was made directly with the
-app's pen tool on a 1600 × 1000 emulator viewport, then the emulator's original
-phone dimensions were restored. The writing tabs use additional 1600 × 1000
-light and dark editor captures of the same note at each feature, rather than
-recreating editor content in HTML. Image dimensions reserve a consistent panel
-height. Captures are static images without enlargement links. Keep real captures when
-refreshing the page.
+The current page uses After Hours editor recordings from Pixel 8 Pro and a
+portrait Pixel Tablet canvas capture. Media and regeneration instructions are
+listed below. Earlier Kyoto captures and unused campaign source artifacts have
+been removed.
 
 ### Android visual language
 
@@ -238,10 +227,10 @@ The approved After Hours notebook is now populated and synced. Editor captures u
 user (10) holds the local account; the existing owner account remains intact.
 Only the canvas uses the portrait Pixel Tablet at 1600 × 2560.
 
-Campaign source files and stock-photo credits are in
-`scripts/android-screenshots/after-hours/` and `after-hours-credits.md`.
-`prepare-after-hours.py` extracts the approved Markdown and drawing from
-`docs/marketing/android-campaign-notebooks.md`.
+The original campaign notebook, cover SVG, and stock-photo source files are not
+required to build the site and have been removed. Photo credits for images
+embedded in the retained captures remain in
+`scripts/android-screenshots/after-hours-credits.md` and the page footer.
 
 Page media lives in `static/android/after-hours/`: native portrait PNG stills,
 720 × 900 MP4 camera tours and compact JPEG video posters. `encode-after-hours.py`
