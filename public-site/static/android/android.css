@@ -2896,10 +2896,11 @@
 .a-writing .a-tour-options .a-feature-row:hover{background:var(--a-surface);border-radius:16px}
 .a-writing .a-feature-icon{display:grid;place-items:center;flex:0 0 40px;width:40px;height:40px;border-radius:50%;background:var(--a-surface);color:var(--a-primary);transition:background-color var(--a-motion-effects-time) var(--a-motion-effects),color var(--a-motion-effects-time) var(--a-motion-effects)}
 .a-writing [aria-current="true"] .a-feature-icon{background:var(--a-primary);color:var(--a-on-primary)}
-.a-writing .a-feature-copy{flex:1;min-width:0}
-.a-writing .a-tour-options .a-feature-label{display:block;font-size:20px;line-height:28px;font-weight:var(--a-weight-emphasized);color:inherit}
-.a-writing .a-tour-options small{display:block;height:auto;min-height:20px;max-height:none;margin:4px 0 0;overflow:hidden;opacity:0;transform:translateY(6px);font-size:14px;line-height:20px;font-weight:var(--a-weight-regular);color:var(--a-muted);transition:opacity var(--a-motion-effects-time) var(--a-motion-effects),transform var(--a-motion-spatial-time) var(--a-motion-spatial)}
-/* Reserve supporting text space even when hidden, so pointer targets never move. */
+.a-writing .a-feature-copy{flex:1;min-width:0;position:relative}
+.a-writing .a-tour-options .a-feature-label{display:block;position:absolute;top:50%;transform:translateY(-50%);font-size:20px;line-height:28px;font-weight:var(--a-weight-emphasized);color:inherit;transition:top var(--a-motion-spatial-time) var(--a-motion-spatial),transform var(--a-motion-spatial-time) var(--a-motion-spatial)}
+.a-writing .a-tour-options small{display:block;height:auto;min-height:20px;max-height:none;margin:0;padding-top:32px;overflow:hidden;opacity:0;transform:translateY(6px);font-size:14px;line-height:20px;font-weight:var(--a-weight-regular);color:var(--a-muted);transition:opacity var(--a-motion-effects-time) var(--a-motion-effects),transform var(--a-motion-spatial-time) var(--a-motion-spatial)}
+/* Overlay copy in a stable slot: center the label at rest, reveal details below it. */
+.a-writing .a-tour-options [aria-current="true"] .a-feature-label{top:0;transform:translateY(0)}
 .a-writing .a-tour-options [aria-current="true"] small{opacity:1;transform:translateY(0)}
 .a-writing .a-note-preview{
   display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);place-items:center;position:relative;contain:none;aspect-ratio:auto;
@@ -2923,14 +2924,15 @@
   .a-writing .a-tour-options .a-feature-row{gap:10px;padding:12px;min-height:64px;border:0;border-radius:16px;background:var(--a-bg)}
   .a-writing .a-feature-icon{flex-basis:32px;width:32px;height:32px}
   .a-writing .a-feature-icon svg{width:20px;height:20px}
-  .a-writing .a-tour-options .a-feature-label{font-size:15px;line-height:20px}
+  .a-writing .a-feature-copy{padding:0}
+  .a-writing .a-tour-options .a-feature-label{position:static;font-size:15px;line-height:20px;transform:none}
   .a-writing .a-tour-options small{display:none}
   .a-writing .a-note-preview{height:auto;aspect-ratio:4/5;padding:20px;border-radius:24px}
   .a-writing .a-example{width:100%;height:100%}
   .a-writing .a-editor-capture{border-radius:16px}
 }
 @media(prefers-reduced-motion:reduce){
-  .a-writing .a-tour-options .a-feature-row,.a-writing .a-tour-options small,.a-feature-icon{transition:none}
+  .a-writing .a-tour-options .a-feature-row,.a-writing .a-tour-options small,.a-writing .a-tour-options .a-feature-label,.a-feature-icon{transition:none}
   .a-writing .a-tour-options small{transform:none}
 }
 
