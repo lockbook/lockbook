@@ -85,10 +85,7 @@ shape catalogue throughout the page.
 
 Shape backplates are static SVGs exported from the official
 [AndroidX MaterialShapes definitions](https://github.com/androidx/androidx/blob/androidx-main/compose/material3/material3/src/commonMain/kotlin/androidx/compose/material3/MaterialShapes.kt)
-using AndroidX Graphics Shapes 1.0.1. `scripts/ExportMaterialShapes.java` retains the
-source points, corner rounding, and repetition algorithm; compile/run it with
-Graphics Shapes, Kotlin standard library, and AndroidX Collection on the JVM
-classpath to refresh the exports. The SVG view boxes use the curves' actual
+using AndroidX Graphics Shapes 1.0.1. The SVG view boxes use the curves' actual
 bounds, so background plates fill their layout boxes. Apache-2.0 attribution and
 license are in `static/android/shapes/`. There is no browser geometry dependency.
 
@@ -211,55 +208,20 @@ Android page, external links open new tabs with noopener/noreferrer; local ancho
 and lockbook.net links remain in the current tab. Feature screenshots have no
 full-size action or enlargement overlay.
 
-### Tablet capture preparation (27 November 2026)
+### Android media
 
-`Pixel_Tablet` (`emulator-5556`, 2560 × 1600) was rebuilt from `d07fbd5eb`
-and runs app 26.11.25 / version code 4468. It uses fresh local account
-`android-demo` on the isolated server at `http://127.0.0.1:18081`, reached with
-`adb -s emulator-5556 reverse tcp:18081 tcp:18081`. Server data and private
-recovery backup are under `/tmp/lockbook-tablet-demo`; never publish this folder.
-The local server uses a 24-hour authentication clock-skew tolerance for the
-drifting emulator clock; production configuration is unchanged. The app reported
-“Last Synced: just now”. Wi-Fi and direct-IP HTTPS worked; public DNS lookups
-remained unreliable despite cold boots with public and host DNS resolvers.
-The approved After Hours notebook is now populated and synced. Editor captures use
-`Pixel_8_Pro` (`emulator-5558`) in portrait at 1344 × 2992. A separate Android demo
-user (10) holds the local account; the existing owner account remains intact.
-Only the canvas uses the portrait Pixel Tablet at 1600 × 2560.
+`static/android/after-hours/` contains only the hero and canvas images used by
+the page/build, plus final light/dark MP4 demos and their JPEG posters. Recording
+scripts, intermediate captures, campaign notes, and other production artifacts
+are kept outside this repository; the notebook content is synced in Lockbook.
+Photography credits remain in the page footer.
 
-The original campaign notebook, cover SVG, and stock-photo source files are not
-required to build the site and have been removed. Photo credits for images
-embedded in the retained captures remain in
-`scripts/android-screenshots/after-hours-credits.md` and the page footer.
-
-Page media lives in `static/android/after-hours/`: native portrait PNG stills,
-720 × 900 MP4 camera tours and compact JPEG video posters. `encode-after-hours.py`
-renders 60fps H.264 camera tours using subpixel CoreGraphics transforms and
-quintic easing. The camera has feature-specific focal stops, using settled native
-captures so no page-scroll gesture appears at the start. The task clip includes
-matching native before/after captures of the actual checkbox interaction. Checklists uses a print-run and delivery note; Tips & warnings uses a separate bakery-shoot note with three alert blocks. `camera-timelines.json` defines the focal points. The four feature tabs
-autoplay muted inline when active and visible, pause when hidden or when the browser
-is backgrounded, and follow system light/dark. Native playback controls are hidden. Selecting a feature always restarts its tour,
-including selecting the currently active feature again.
-Reduced-motion visitors see a still frame. The camera moves establish the editor, hold the featured details, then return to the same
-starting composition for a clean loop. The table reaches 1.4× and the equation 2.05×. Images embedded in the notebook are synced files, not live
-stock-site requests.
-
-Every phone capture closes the sidebar and scrolls slightly to dismiss the
-floating document bar. The current app only supports that behavior for Markdown;
-the tablet canvas keeps its normal drawing and document controls. Its cover uses
-independent stroked polylines, with lettering flattened to paths and an actual red
-pen annotation. No SVG text elements or filled paths are needed.
-
-The navbar stays visible within the hero. Below it, downward scrolling hides the
-bar and upward scrolling reveals it, with small direction thresholds to avoid
-jitter. Keyboard focus reveals it; reduced motion skips the slide transition.
-
-The Text formatting tab uses `Magazine/production.md` (“One last pass”), including a standalone highlight, bold/italic/strikethrough, inline and fenced code, underline, and sub/superscript. Media retains the `highlights-*` filenames for compatibility with the existing player.
+Demos autoplay muted while active and visible, pause when hidden or backgrounded,
+and follow the system theme. Reduced-motion visitors see a still poster.
 
 Android production metadata includes a canonical URL, Open Graph and Twitter cards, and a 1200×630 social image. `templates/android-seo.html` contains the application, page, organization, breadcrumb, and FAQ schemas. FAQ text is maintained once in `content/android.md`; native `<details>` disclosures work without JavaScript. The preview stays noindex while canonical links point to lockbook.net.
 
-After replacing hero, canvas, formatting, or desktop captures, run the normal content build; responsive screenshots and the social card regenerate automatically. Capture widths must meet the largest `srcset` candidate: hero 960px, canvas 1200px, formatting 640px, desktop 1600px. This prevents upscaling or mismatched width descriptors. The page uses WebP width descriptors and accurate `sizes`, retaining PNG fallbacks, native dimensions, lazy loading below the hero, and asynchronous decoding. The hero remains eager/high priority.
+After replacing hero, canvas, or desktop captures, run the normal content build; responsive screenshots and the social card regenerate automatically. Capture widths must meet the largest `srcset` candidate: hero 960px, canvas 1200px, desktop 1600px. This prevents upscaling or mismatched width descriptors. The page uses WebP width descriptors and accurate `sizes`, retaining PNG fallbacks, native dimensions, lazy loading below the hero, and asynchronous decoding. The hero remains eager/high priority.
 
 FAQ motion progressively enhances native `<details>` with the Web Animations API. Answer height, opacity, and a 6px translation use the existing sampled Material Expressive springs; closing keeps the disclosure open until its animation finishes. Rapid reversals use the current rendered state, and reduced-motion changes settle directly into the requested state. No animation library is added.
 
@@ -268,8 +230,6 @@ The devices section shows one centered laptop with a responsive real app screens
 The CLI demo is a keyboard-accessible set of three tabs, using genuine command output captured from the isolated local demo account in `static/android/cli-demo.json`. It does not execute commands in the visitor’s browser or call an AI service. Commands and output animate together using the existing Material motion helpers. Premium scoped accounts link to the public documentation.
 
 The agents section has a centered H2, a full-width terminal, and three official harness logos on exported Material shape masks. The logo group enters once via IntersectionObserver and the existing Material spring sampler, with a 70ms stagger; reduced motion shows them immediately. The scoped-account guide is a semantic three-step list. Its decorative vertical rail follows the reader’s scroll position via a passive scroll listener and requestAnimationFrame, with ResizeObserver keeping marker positions accurate after reflow. Highlighted steps indicate reading position, not completed account setup.
-
-The Powerful links tab uses a real Pixel 8 Pro recording: the fetched GitHub issue at `https://github.com/dylanaraps/neofetch/issues/922`, typing `[p`, the native note suggestions, and inserting the selected link. It is encoded with `scripts/android-screenshots/encode-links.py RAW_RECORDINGS_DIR`, using AVFoundation to decode the native input and CoreGraphics for smooth 60fps camera transforms. The other four demos retain their existing still-camera renderer. Raw captures use `screenrecord --size 720x1600` to avoid the emulator’s default pillarboxing.
 
 The navbar download stays hidden while the hero is visible. After the hero has scrolled completely out of view, it becomes available in the existing scroll-up navigation. The agents terminal and scope timeline share a two-column grid; the terminal sticks below the navbar until their parent ends. Narrow screens stack the two for readability.
 

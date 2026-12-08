@@ -85,12 +85,6 @@ fn generate(site: &Path, output: &Path) -> Result<()> {
                 widths,
             )?;
         }
-        variants(
-            &captures.join(format!("highlights-{theme}.png")),
-            &responsive,
-            &format!("formatting-{theme}"),
-            &[320, 640],
-        )?;
     }
     variants(
         &site.join("static/shots/mac-editor.png"),
