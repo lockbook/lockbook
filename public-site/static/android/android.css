@@ -2911,9 +2911,9 @@
 .a-writing [aria-selected="true"] .a-feature-icon{background:var(--a-primary);color:var(--a-on-primary)}
 .a-writing .a-feature-copy{flex:1;min-width:0}
 .a-writing .a-tour-options .a-feature-label{display:block;font-size:20px;line-height:28px;font-weight:var(--a-weight-emphasized);color:inherit}
-.a-writing .a-tour-options small{display:block;height:20px;max-height:none;margin:4px 0 0;overflow:hidden;opacity:0;font-size:14px;line-height:20px;font-weight:var(--a-weight-regular);color:var(--a-muted);transition:opacity var(--a-motion-effects-time) var(--a-motion-effects)}
+.a-writing .a-tour-options small{display:block;height:20px;max-height:none;margin:4px 0 0;overflow:hidden;opacity:0;transform:translateY(6px);font-size:14px;line-height:20px;font-weight:var(--a-weight-regular);color:var(--a-muted);transition:opacity var(--a-motion-effects-time) var(--a-motion-effects),transform var(--a-motion-spatial-time) var(--a-motion-spatial)}
 /* Reserve supporting text space even when hidden, so pointer targets never move. */
-.a-writing .a-tour-options [aria-selected="true"] small{opacity:1}
+.a-writing .a-tour-options [aria-selected="true"] small{opacity:1;transform:translateY(0)}
 .a-feature-arrow{flex:none;opacity:0;transition:opacity var(--a-motion-effects-time) var(--a-motion-effects)}
 .a-writing [aria-selected="true"] .a-feature-arrow{opacity:1}
 .a-writing .a-note-preview{
@@ -2946,4 +2946,5 @@
 }
 @media(prefers-reduced-motion:reduce){
   .a-writing .a-tour-options button,.a-writing .a-tour-options small,.a-feature-icon,.a-feature-arrow{transition:none}
+  .a-writing .a-tour-options small{transform:none}
 }
