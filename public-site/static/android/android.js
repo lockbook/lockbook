@@ -538,6 +538,40 @@
     });
   }
 
+  // One Material spring entrance from the viewport edge, then a quiet float.
+  const drawingStylus = document.querySelector('[data-drawing-stylus]');
+  if (drawingStylus && 'IntersectionObserver' in window) {
+    const canvas = drawingStylus.closest('.a-drawing-visual');
+    let entered = reducedMotion.matches;
+    let visible = false;
+    if (!entered) drawingStylus.classList.add('is-stylus-pending');
+    const float = () => drawingStylus.classList.toggle('is-stylus-visible', visible && !document.hidden && !reducedMotion.matches);
+    const observer = new IntersectionObserver(entries => {
+      visible = entries[0].isIntersecting;
+      if (visible && !entered) {
+        entered = true;
+        drawingStylus.classList.remove('is-stylus-pending');
+        if (!reducedMotion.matches) {
+          const distance = Math.max(160, innerWidth - drawingStylus.getBoundingClientRect().left + 80);
+          move(drawingStylus, 'slowSpatial', 'transform', p => ({
+            transform: `translate(${distance * (1 - p)}px,${24 * (1 - p)}px) rotate(${8 * (1 - p)}deg)`,
+          }));
+        }
+      }
+      float();
+    }, { threshold: .25 });
+    observer.observe(canvas);
+    document.addEventListener('visibilitychange', float);
+    reducedMotion.addEventListener('change', () => {
+      if (reducedMotion.matches) {
+        entered = true;
+        drawingStylus.classList.remove('is-stylus-pending');
+        byElement.get(drawingStylus)?.forEach(animation => animation.cancel());
+      }
+      float();
+    });
+  }
+
   // A few quiet scroll entrances share the same Material springs as the file cards.
   // Headings stay still; each list/card/stage moves once, without nested entrances.
   const scrollGroups = Array.from(document.querySelectorAll('[data-scroll-reveal]'));

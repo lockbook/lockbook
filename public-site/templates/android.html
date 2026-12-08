@@ -11,7 +11,7 @@
 <meta name="application-name" content="Lockbook" />
 <meta property="og:image:type" content="image/jpeg" />
 <link rel="preload" href="/fonts/google-sans-latin.woff2" as="font" type="font/woff2" crossorigin />
-<link rel="stylesheet" href="/android/android.css?v=privacy-center-46" />
+<link rel="stylesheet" href="/android/android.css?v=drawing-stylus-47" />
 {% endblock %}
 {% block header %}
 <header class="a-nav">
@@ -139,8 +139,10 @@
   </section>
 
   <section class="a-section a-drawing" aria-labelledby="drawing-title"><div class="a-wrap a-split">
-    <div><h2 id="drawing-title">Some ideas<br />need <strong>a sketch.</strong></h2><p>Draw a diagram, map out an idea, or work through a thought by hand. Keep your drawings next to the notes they belong to.</p><p class="a-detail">Drawings are SVGs. They stay sharp when you zoom, and you can take them with you.</p></div>
-    <div class="a-drawing-visual" data-material-shape="slanted"><picture><source media="(prefers-color-scheme: dark)" type="image/webp" srcset="/android/responsive/canvas-dark-400.webp 400w, /android/responsive/canvas-dark-800.webp 800w, /android/responsive/canvas-dark-1200.webp 1200w" sizes="(max-width: 504px) calc(100vw - 80px), (max-width: 600px) 400px, (max-width: 800px) min(400px, calc((100vw - 96px) / 2 - 64px)), (max-width: 1100px) min(400px, calc((100vw - 112px) / 2 - 64px)), 400px" /><source media="(prefers-color-scheme: dark)" srcset="/android/after-hours/canvas-dark.png" /><source type="image/webp" srcset="/android/responsive/canvas-light-400.webp 400w, /android/responsive/canvas-light-800.webp 800w, /android/responsive/canvas-light-1200.webp 1200w" sizes="(max-width: 504px) calc(100vw - 80px), (max-width: 600px) 400px, (max-width: 800px) min(400px, calc((100vw - 96px) / 2 - 64px)), (max-width: 1100px) min(400px, calc((100vw - 112px) / 2 - 64px)), 400px" /><img src="/android/after-hours/canvas-light.png" width="1600" height="2560" loading="lazy" alt="Lockbook drawing editor on a portrait Pixel Tablet showing an After Hours magazine cover made from paths, with its lit window circled in red" decoding="async" /></picture></div>
+    <div><h2 id="drawing-title">Some ideas<br />need <strong>a sketch.</strong></h2><p>Pick up your stylus. Draw a diagram, map out an idea, or work through a thought by hand. Keep your drawings next to the notes they belong to.</p><p class="a-detail">Drawings are SVGs. They stay sharp when you zoom, and you can take them with you.</p></div>
+    <div class="a-drawing-visual" data-material-shape="slanted"><picture><source media="(prefers-color-scheme: dark)" type="image/webp" srcset="/android/responsive/canvas-dark-400.webp 400w, /android/responsive/canvas-dark-800.webp 800w, /android/responsive/canvas-dark-1200.webp 1200w" sizes="(max-width: 504px) calc(100vw - 80px), (max-width: 600px) 400px, (max-width: 800px) min(400px, calc((100vw - 96px) / 2 - 64px)), (max-width: 1100px) min(400px, calc((100vw - 112px) / 2 - 64px)), 400px" /><source media="(prefers-color-scheme: dark)" srcset="/android/after-hours/canvas-dark.png" /><source type="image/webp" srcset="/android/responsive/canvas-light-400.webp 400w, /android/responsive/canvas-light-800.webp 800w, /android/responsive/canvas-light-1200.webp 1200w" sizes="(max-width: 504px) calc(100vw - 80px), (max-width: 600px) 400px, (max-width: 800px) min(400px, calc((100vw - 96px) / 2 - 64px)), (max-width: 1100px) min(400px, calc((100vw - 112px) / 2 - 64px)), 400px" /><img src="/android/after-hours/canvas-light.png" width="1600" height="2560" loading="lazy" alt="Lockbook on a portrait Pixel Tablet showing a handwritten diagram, drawing tools, and a freeform canvas" decoding="async" /></picture>
+      <div class="a-drawing-stylus" aria-hidden="true" data-drawing-stylus><img class="a-stylus-art" src="/android/stylus.svg" width="32" height="320" loading="lazy" decoding="async" alt="" /></div>
+    </div>
   </div></section>
 
   <section class="a-section" id="organization" aria-labelledby="organization-title">
@@ -322,7 +324,7 @@
   </div>
 </main>
 {% endblock %}
-{% block scripts %}<script src="/android/android.js?v=privacy-center-46" defer></script>{% endblock %}
+{% block scripts %}<script src="/android/android.js?v=drawing-stylus-47" defer></script>{% endblock %}
 
 {% block footer_note %}
 <p class="a-android-credit">Demo photography: <a href="https://www.pexels.com/photo/close-up-of-person-hand-kneading-a-dough-5403020/" target="_blank" rel="noopener noreferrer nofollow">ricardo rojas</a> and <a href="https://www.pexels.com/photo/photo-of-a-grey-concrete-building-during-night-time-2475272/" target="_blank" rel="noopener noreferrer nofollow">Brett Sayles</a> / Pexels. Notebook people and stories are fictional.</p>
