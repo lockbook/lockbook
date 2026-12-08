@@ -396,79 +396,56 @@
     });
   });
 
-  // The copy stays sticky; recordings remain in normal document flow.
+  // One shared preview responds to hover, keyboard focus, and touch/click.
   const tour = document.querySelector('[data-editor-tour]');
   if (tour) {
     const buttons = Array.from(tour.querySelectorAll('[data-feature]'));
     const panels = buttons.map(button => document.getElementById(button.getAttribute('aria-controls')));
-    const progressBar = tour.querySelector('[data-tour-progress]');
     let active = 0;
-    let frame = 0;
-    let inView = false;
-
     function select(index, replay = false) {
       if (index === active && !replay) return;
+      const changed = index !== active;
       active = index;
       buttons.forEach((button, i) => {
-        if (i === index) button.setAttribute('aria-current', 'step');
-        else button.removeAttribute('aria-current');
+        button.setAttribute('aria-selected', String(i === index));
+        button.tabIndex = i === index ? 0 : -1;
+        panels[i].hidden = i !== index;
         panels[i].classList.toggle('is-current', i === index);
-        if (i !== index) panels[i].querySelector('video')?.pause();
+        if (i !== index) {
+          panels[i].querySelector('video')?.pause();
+          byElement.get(panels[i])?.forEach(animation => animation.cancel());
+        }
       });
       const video = panels[index].querySelector('video');
       if (video) video.currentTime = 0;
-      progressBar?.setAttribute('aria-valuetext', `${buttons[index].querySelector('span').textContent}, ${index + 1} of ${buttons.length}`);
       syncEditorVideos();
-    }
-
-    function update() {
-      frame = 0;
-      const readingLine = innerHeight * .5;
-      const boxes = panels.map(panel => panel.getBoundingClientRect());
-      // Change copy halfway across the gap between neighboring recordings.
-      // Unlike a pinned video swap, the next recording is already in view.
-      let nearest = 0;
-      let distance = Infinity;
-      boxes.forEach((box, index) => {
-        const delta = Math.abs(box.top + box.height / 2 - readingLine);
-        if (delta < distance) { distance = delta; nearest = index; }
-      });
-      select(nearest);
-      if (progressBar) {
-        const first = boxes[0].top + boxes[0].height / 2;
-        const last = boxes[boxes.length - 1].top + boxes[boxes.length - 1].height / 2;
-        const progress = Math.max(0, Math.min(1, (readingLine - first) / Math.max(1, last - first)));
-        progressBar.style.setProperty('--a-tour-progress', String(progress));
-        progressBar.setAttribute('aria-valuenow', String(Math.round(progress * 100)));
+      if (changed) {
+        // The complete recording enters as one object; its tonal plate stays still.
+        move(panels[index], 'fastSpatial', 'transform', p => ({ transform: `translateY(${8 * (1 - p)}px)` }));
+        move(panels[index], 'fastEffects', 'opacity', p => ({ opacity: .8 + .2 * p }));
       }
     }
-    function queue() {
-      if (inView && !frame) frame = requestAnimationFrame(update);
-    }
     buttons.forEach((button, index) => {
-      button.addEventListener('click', () => {
-        // Scroll only: the visible recording determines the active copy during a jump.
-        // Clicking the current feature also replays it.
-        if (index === active) select(index, true);
-        const box = panels[index].getBoundingClientRect();
-        window.scrollTo({
-          top: window.scrollY + box.top + box.height / 2 - innerHeight * .5,
-          behavior: reducedMotion.matches ? 'instant' : 'smooth',
-        });
+      button.addEventListener('pointerenter', event => {
+        if (event.pointerType === 'mouse' || event.pointerType === 'pen') select(index);
+      });
+      button.addEventListener('focus', () => select(index));
+      button.addEventListener('click', () => select(index, true));
+      button.addEventListener('keydown', event => {
+        let next;
+        if (['ArrowDown', 'ArrowRight'].includes(event.key)) next = (index + 1) % buttons.length;
+        if (['ArrowUp', 'ArrowLeft'].includes(event.key)) next = (index - 1 + buttons.length) % buttons.length;
+        if (event.key === 'Home') next = 0;
+        if (event.key === 'End') next = buttons.length - 1;
+        if (next === undefined) return;
+        event.preventDefault();
+        buttons[next].focus();
       });
     });
-    new IntersectionObserver(entries => {
-      inView = entries[0].isIntersecting;
-      queue();
-    }, { rootMargin: '100px 0px' }).observe(tour);
-    window.addEventListener('scroll', queue, { passive: true });
-    window.addEventListener('resize', queue);
-    new ResizeObserver(queue).observe(tour);
-    document.fonts.ready.then(queue);
   }
 
   // Muted inline demos autoplay only for the current, visible recording.
-  // Camera easing is encoded into the recordings, so it stays in sync with scroll.
+  // Camera easing is encoded into each recording, keeping zooms in sync with its content.
   const demoTheme = window.matchMedia('(prefers-color-scheme: dark)');
   const editorVideos = Array.from(document.querySelectorAll('[data-editor-video]'));
   const visibleVideos = new Set();
