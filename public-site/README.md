@@ -13,8 +13,25 @@ All of this can be done though `./build.sh` which will also start a development 
 ensure that you have `trunk`, `zola` and added `wasm` as rust compilation target. this can be done through `./setup_macos.sh`
 
 To build the HTML and docs without rebuilding WASM or starting a server, run
-`sh scripts/build-content.sh`. This requires Zola and mdBook. Both deployment
-scripts use the same content build.
+`sh scripts/build-content.sh`. This requires Rust/Cargo, Zola, and mdBook.
+Both production and staging deployment scripts use the same content build. CI's
+existing Rust toolchain builds and tests the `lb-site-assets` helper; no Python,
+Pillow, external image commands, or system fonts are needed. The `webp` crate
+builds its bundled encoder with a C compiler (included in CI's Nix shell).
+
+Every content build generates responsive WebPs and the Android social card before
+building HTML, then copies them into `public/android/`. Missing inputs or undersized
+captures fail the build instead of publishing stale images. Only original captures
+are tracked; generated images live in the ignored `public/` output.
+
+The helper uses `image` for Lanczos resizing, `webp` for quality-86 WebP encoding, and `resvg`
+with the repository's Nunito font for the social card. To generate images alone:
+
+```sh
+cargo run --locked --release -p lb-site-assets
+```
+
+Run its regression tests with `cargo test --locked -p lb-site-assets`.
 
 ## Search and sharing metadata
 
@@ -253,7 +270,7 @@ The Text formatting tab uses `Magazine/production.md` (“One last pass”), inc
 
 Android production metadata includes a canonical URL, Open Graph and Twitter cards, and a 1200×630 social image. `templates/android-seo.html` contains the application, page, organization, breadcrumb, and FAQ schemas. FAQ text is maintained once in `content/android.md`; native `<details>` disclosures work without JavaScript. The preview stays noindex while canonical links point to lockbook.net.
 
-After replacing hero, canvas, or desktop captures, regenerate responsive screenshots with `python scripts/optimize-android-images.py` (requires Pillow). The page uses WebP width descriptors and accurate `sizes`, retaining PNG fallbacks, native dimensions, lazy loading below the hero, and asynchronous decoding. The hero remains eager/high priority.
+After replacing hero, canvas, formatting, or desktop captures, run the normal content build; responsive screenshots and the social card regenerate automatically. Capture widths must meet the largest `srcset` candidate: hero 960px, canvas 1200px, formatting 640px, desktop 1600px. This prevents upscaling or mismatched width descriptors. The page uses WebP width descriptors and accurate `sizes`, retaining PNG fallbacks, native dimensions, lazy loading below the hero, and asynchronous decoding. The hero remains eager/high priority.
 
 FAQ motion progressively enhances native `<details>` with the Web Animations API. Answer height, opacity, and a 6px translation use the existing sampled Material Expressive springs; closing keeps the disclosure open until its animation finishes. Rapid reversals use the current rendered state, and reduced-motion changes settle directly into the requested state. No animation library is added.
 
