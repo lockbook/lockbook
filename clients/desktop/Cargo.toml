@@ -2,6 +2,7 @@
 name = "lockbook-desktop"
 version = "26.12.4"
 edition = "2021"
+default-run = "lockbook-desktop"
 
 [dependencies]
 arboard = { version = "3.6", features = ["image", "wayland-data-control"] }
@@ -24,6 +25,7 @@ lb = { package = "lb-rs", path = "../../libs/lb/lb-rs", default-features = false
 log = "0.4"
 tracing = "0.1"
 rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "async-std"] }
+resvg = "0.47.0"
 serde = { version = "1.0.140", features = ["derive"] }
 serde_json = "1.0.82"
 wgpu = "30.0.1"

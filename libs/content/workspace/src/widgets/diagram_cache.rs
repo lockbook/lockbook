@@ -16,7 +16,7 @@ use egui::{Color32, ColorImage, Context, Id, TextureHandle, TextureId, TextureOp
 use glyphon::cosmic_text::{
     CacheKey, CacheKeyFlags, Command, SwashCache, SwashContent, SwashImage,
 };
-use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight};
+use glyphon::{Buffer, Family, FontSystem, Metrics, Shaping, Style, Weight};
 use lb_rs::spawn;
 use merman::svg::{
     CssOverridePolicy, DeterministicTextMeasurer, HostTheme, HostThemeAppearance,
@@ -1051,7 +1051,7 @@ impl Shaper {
         let fonts = &mut self.fonts;
         let mut buffer = Buffer::new(fonts, Metrics::new(SHAPE_SIZE, SHAPE_SIZE * 1.2));
         buffer.set_size(None, None);
-        let attrs = Attrs::new()
+        let attrs = crate::font::attrs()
             .family(Family::SansSerif)
             .weight(Weight(weight))
             .style(if italic { Style::Italic } else { Style::Normal });

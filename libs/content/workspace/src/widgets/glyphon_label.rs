@@ -105,6 +105,13 @@ impl ShapedLabel {
         self.hint.as_ref().map(|h| h.size)
     }
 
+    /// Override the main text tint without re-shaping the underlying buffer.
+    /// Useful when a widget measures text before resolving hover/press color.
+    pub fn with_color(mut self, color: egui::Color32) -> Self {
+        self.main.color = glyphon_color(color);
+        self
+    }
+
     /// Creates [`TextBufferArea`]s positioned within `rect`.
     /// Main text is left-aligned, hint (if any) is right-aligned.
     /// Extra width beyond `self.size.x` goes between the two.
@@ -620,7 +627,7 @@ impl<'a> GlyphonLabel<'a> {
                     Buffer::new(&mut fs, Metrics::new(font_size * ppi, line_height * ppi));
                 buf.set_size(Some(max_width * ppi), None);
 
-                let base = Attrs::new().family(Family::SansSerif);
+                let base = crate::font::attrs().family(Family::SansSerif);
                 let emoji = Attrs::new().family(Family::Name("Twemoji Mozilla"));
                 // Route emoji graphemes to the color font; the rest keep the
                 // span's own attrs. Mirrors the editor's `shape_chunk`.

@@ -30,7 +30,7 @@ mod storage_report;
 pub mod titlebar;
 pub mod toasts;
 
-pub use action::{Modal, SidebarPane};
+pub use action::Modal;
 pub(crate) use apply::native_file_dialog_open;
 
 // Domain surfaces live in the component library; re-export for shell-local paths.
@@ -48,6 +48,7 @@ use lb::service::events::{self, Event};
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::search::SearchType;
 
+use crate::components::ds::{self, DesktopDs, kit::button::update_focus_modality};
 use crate::components::{
     self, Space, Spacer, Theme, ThemeExt, TypeRole, handle_toggle_shortcut, set_mode_preference,
     set_theme_accent, set_theme_family, sheet_panel_fit,
@@ -82,7 +83,14 @@ pub enum AccountQrCache {
 pub struct ShellApp {
     pub session: Session,
     pub sidebar_open: bool,
-    pub pane: SidebarPane,
+    /// Active smart view open in the workspace (`Recents` / `Shared`); `None` = tabs.
+    pub workspace_view: Option<action::WorkspaceSmartView>,
+    /// True when the sidebar/tree was last interacted with (controls AccentTint vs NeutralWash).
+    pub sidebar_focused: bool,
+    /// Current docked/sliding sidebar width in logical pts (`0.0` when collapsed).
+    pub docked_sidebar_w: f32,
+    /// Hover-to-expand state for the collapsed rail / left-edge drawer.
+    pub sidebar_hover: sidebar::SidebarHoverState,
     pub modal: Option<Modal>,
     /// Desktop chrome — sole store for `egui/settings.json` (no ShellPrefs mirror).
     pub settings: Settings,
@@ -169,7 +177,10 @@ impl Default for ShellApp {
         Self {
             session: Session::Error("not started".into()),
             sidebar_open,
-            pane: SidebarPane::Files,
+            workspace_view: None,
+            sidebar_focused: false,
+            docked_sidebar_w: 0.0,
+            sidebar_hover: sidebar::SidebarHoverState::default(),
             modal: None,
             settings,
             account_panel: AccountPanel::Closed,
@@ -363,7 +374,9 @@ impl ShellApp {
             }
         }
 
+        update_focus_modality(ctx);
         let t = ctx.get_lb_theme();
+        let ds = DesktopDs::resolve(ctx);
         let mut queue = std::mem::take(&mut self.queue);
 
         match &self.session {
@@ -371,10 +384,10 @@ impl ShellApp {
                 // Opening local account — empty chrome, no plate / no spinner.
                 ctx.root_ui(|ui| {
                     CentralPanel::default()
-                        .frame(Frame::new().fill(t.neutral_bg()).inner_margin(0.0))
+                        .frame(Frame::new().fill(ds.cs.neutral.app_bg()).inner_margin(0.0))
                         .show(ui, |_| {});
                 });
-                titlebar::show(self, ctx, &t, &mut queue);
+                titlebar::show(self, ctx, &t, &ds, &mut queue);
                 for a in queue {
                     apply::apply(self, ctx, a);
                 }
@@ -383,7 +396,7 @@ impl ShellApp {
             Session::Loading { kind: session::LoadKind::Onboard, status, .. } => {
                 let msg = session::read_load_status(status);
                 boot_screen(ctx, &t, &msg, true);
-                titlebar::show(self, ctx, &t, &mut queue);
+                titlebar::show(self, ctx, &t, &ds, &mut queue);
                 for a in queue {
                     apply::apply(self, ctx, a);
                 }
@@ -391,7 +404,7 @@ impl ShellApp {
             }
             Session::Error(msg) => {
                 boot_screen(ctx, &t, msg, false);
-                titlebar::show(self, ctx, &t, &mut queue);
+                titlebar::show(self, ctx, &t, &ds, &mut queue);
                 for a in queue {
                     apply::apply(self, ctx, a);
                 }
@@ -408,6 +421,8 @@ impl ShellApp {
 
         settings::end_hidden_theme_preview(self, ctx, &mut queue);
         if self.modal.is_some() {
+            ds::close_popup(ctx);
+            self.sync_footer.popover_open = false;
             sheets::show_modals(self, ctx, &t, &mut queue);
         }
 
@@ -416,13 +431,15 @@ impl ShellApp {
         }
 
         let show_side = self.product_open() && self.sidebar_open && !self.defaults_zen();
+        if show_side {
+            self.sidebar_hover.reset();
+        }
 
         // One SidePanel: slide its contents (right edge glued to visible width).
         // Resting width is stored separately so the wipe does not persist 1px.
         let how = sidebar::open_t(ctx, show_side);
-        let side_frame = Frame::new()
-            .fill(t.neutral_bg_secondary())
-            .inner_margin(0.0);
+        let side_frame = Frame::new().fill(ds.sidebar_fill()).inner_margin(0.0);
+        self.docked_sidebar_w = 0.0;
         if how >= 1.0 {
             // Only after a slide: wipe uses exact_width down to 1px on this same
             // panel id. Don't restore every resting frame — that undoes drag.
@@ -437,19 +454,33 @@ impl ShellApp {
                     .show_separator_line(false)
                     .frame(side_frame)
                     .show(root, |ui| {
-                        // Same paint path as the slide so tree/recents scroll ids match.
-                        sidebar::show_sliding(self, ui, &t, &mut queue, ui.max_rect().width());
+                        let w = ui.max_rect().width();
+                        self.docked_sidebar_w = w;
+                        // Same paint path as the slide so tree scroll ids match.
+                        sidebar::show_sliding(self, ui, &t, &ds, &mut queue, w);
                     });
             });
-            sidebar::resize_over_workspace(ctx, &t, titlebar::HEADER_H);
+            sidebar::resize_over_workspace(ctx, &ds, titlebar::HEADER_H);
             if let Some(state) =
                 egui::containers::panel::PanelState::load(ctx, sidebar::panel_id(ctx))
             {
-                sidebar::remember_resting_width(ctx, state.outer_rect.width());
+                let w = state.outer_rect.width();
+                self.docked_sidebar_w = w;
+                sidebar::remember_resting_width(ctx, w);
             }
         } else if how > 0.0 {
             let full_w = sidebar::resting_width(ctx);
-            let w = (how * full_w).max(1.0);
+            let min_w = if self.product_open()
+                && !self.defaults_zen()
+                && self.settings.collapsed_sidebar
+                    == crate::settings::CollapsedSidebarStyle::IconRail
+            {
+                sidebar::RAIL_WIDTH
+            } else {
+                1.0
+            };
+            let w = (min_w + how * (full_w - min_w)).max(1.0);
+            self.docked_sidebar_w = w;
             ctx.root_ui(|root| {
                 Panel::left(sidebar::PANEL_ID)
                     .resizable(false)
@@ -457,25 +488,33 @@ impl ShellApp {
                     .show_separator_line(false)
                     .frame(side_frame)
                     .show(root, |ui| {
-                        sidebar::show_sliding(self, ui, &t, &mut queue, full_w);
+                        sidebar::show_sliding(self, ui, &t, &ds, &mut queue, full_w);
                     });
             });
-            sidebar::paint_split_line(ctx, &t, titlebar::HEADER_H);
+            sidebar::paint_split_line(ctx, &ds, titlebar::HEADER_H);
         }
 
         ctx.root_ui(|root| {
             CentralPanel::default()
-                .frame(Frame::new().fill(t.neutral_bg()).inner_margin(0.0))
+                .frame(Frame::new().fill(ds.cs.neutral.app_bg()).inner_margin(0.0))
                 .show(root, |ui| {
                     if self.product_open() {
-                        editor::show(self, ui, &t, &mut queue);
+                        editor::show(self, ui, &t, &ds, &mut queue);
                     } else if self.onboard.is_some() {
                         onboard::show(self, ui, &t, &mut queue);
                     }
                 });
         });
 
-        titlebar::show(self, ctx, &t, &mut queue);
+        // Flush hover-to-expand drawer when collapsed (overlays workspace below HEADER_H).
+        if how <= 0.0 {
+            sidebar::show_hover_drawer(self, ctx, &t, &ds, &mut queue);
+        }
+
+        titlebar::show(self, ctx, &t, &ds, &mut queue);
+
+        // Clear any DS popup whose owning widget/row did not render this pass.
+        ds::sweep_stale_popup(ctx);
 
         for a in queue {
             apply::apply(self, ctx, a);
@@ -611,10 +650,13 @@ impl ShellApp {
     fn process_keys(&mut self, ctx: &egui::Context) {
         const CMD: egui::Modifiers = egui::Modifiers::COMMAND;
 
-        // An open menu takes Escape first; egui closes it.
+        // An open menu or sync popover takes Escape first.
+        let any_overlay_open = egui::Popup::is_any_open(ctx)
+            || ds::is_any_popup_open(ctx)
+            || self.sync_footer.popover_open;
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            && (self.modal.is_some() || self.onboard.is_some())
-            && !egui::Popup::is_any_open(ctx)
+            && (self.modal.is_some() || self.onboard.is_some() || self.workspace_view.is_some())
+            && !any_overlay_open
         {
             if self.modal.is_some() {
                 let action = match &self.modal {
@@ -670,6 +712,9 @@ impl ShellApp {
                         d.insert_temp(apply_onboard::onboard_server_editing_key(), false);
                     });
                 }
+            } else if self.workspace_view.is_some() {
+                self.queue.push(A::CloseWorkspaceView);
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             }
         }
 

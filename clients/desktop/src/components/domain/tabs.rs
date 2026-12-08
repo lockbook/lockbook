@@ -68,7 +68,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                 .enumerate()
                 .map(|(i, slot)| {
                     let title = tab_label(&files, &slot.place.dest);
-                    let active = current == Some(slot.id);
+                    let active = app.workspace_view.is_none() && current == Some(slot.id);
                     let file_id = match &slot.place.dest {
                         Destination::File(id) => Some(*id),
                         _ => None,

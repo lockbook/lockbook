@@ -1,7 +1,6 @@
 //! App-shaped surfaces that still belong in the component library
 //! (multi-caller product chrome — sticky trees, pins, tabs, sync footer, …).
 
-pub mod chips;
 pub mod footer;
 pub mod import_card;
 pub mod nudge_card;

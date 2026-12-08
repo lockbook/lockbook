@@ -1,0 +1,478 @@
+//! Proposed layered 24×24 SVG object icons for Lockbook's major vault file
+//! types (`Folder`, `Note`, `Drawing`, `Image`, `PDF`, `Code`).
+//!
+//! Follows the exact rasterization pattern established in
+//! `workspace::tab::chat::glyphs`: each icon is a clean `24×24` SVG template
+//! whose semantic color tokens are resolved from the active 12-step OKLCH
+//! [`ColorSystem`], rasterized once per `(icon, variant, physical_px, theme_hash)`
+//! via `resvg`, and cached as an `egui::TextureHandle` so per-frame painting is
+//! a single GPU textured quad.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+use egui::load::SizedTexture;
+use egui::{Color32, ColorImage, Context, Id, Pos2, Rect, TextureHandle, TextureOptions, Ui, vec2};
+use workspace_rs::style::phosphor;
+use workspace_rs::theme::palette_v2::Mode;
+
+use super::color::{Accent, ColorSystem, Hue, Scale12};
+use super::elements::FileIconPalette;
+
+/// Lockbook's major vault object / file types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileIcon {
+    Folder,
+    FolderOpen,
+    Note,
+    Drawing,
+    Image,
+    Pdf,
+    Code,
+}
+
+impl FileIcon {
+    pub const ALL: [Self; 6] =
+        [Self::Folder, Self::Note, Self::Drawing, Self::Image, Self::Pdf, Self::Code];
+
+    pub const fn is_folder(self) -> bool {
+        matches!(self, Self::Folder | Self::FolderOpen)
+    }
+
+    /// Return the open or closed folder variant when `self` is a folder.
+    pub const fn with_open(self, open: bool) -> Self {
+        match (self, open) {
+            (Self::Folder, true) => Self::FolderOpen,
+            (Self::FolderOpen, false) => Self::Folder,
+            _ => self,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Folder => "Folder",
+            Self::FolderOpen => "Open folder",
+            Self::Note => "Note",
+            Self::Drawing => "Drawing",
+            Self::Image => "Image",
+            Self::Pdf => "PDF",
+            Self::Code => "Code",
+        }
+    }
+
+    pub const fn ext(self) -> &'static str {
+        match self {
+            Self::Folder | Self::FolderOpen => "dir",
+            Self::Note => ".md",
+            Self::Drawing => ".svg",
+            Self::Image => ".png",
+            Self::Pdf => ".pdf",
+            Self::Code => ".rs",
+        }
+    }
+
+    pub const fn sample_name(self) -> &'static str {
+        match self {
+            Self::Folder | Self::FolderOpen => "Projects",
+            Self::Note => "Roadmap",
+            Self::Drawing => "Wireframe",
+            Self::Image => "Header",
+            Self::Pdf => "Spec",
+            Self::Code => "Parser",
+        }
+    }
+
+    /// Matching Phosphor 2.1 glyph used when `FolderIconStyle::Phosphor` is selected.
+    pub const fn phosphor_glyph(self) -> &'static str {
+        match self {
+            Self::Folder => phosphor::FOLDER,
+            Self::FolderOpen => phosphor::FOLDER_OPEN,
+            Self::Note => phosphor::FILE_TEXT,
+            Self::Drawing => phosphor::PENCIL,
+            Self::Image => phosphor::IMAGE_SQUARE,
+            Self::Pdf => phosphor::FILE_PDF,
+            Self::Code => phosphor::CODE,
+        }
+    }
+
+    /// Resting tint when rendered as a Phosphor glyph under `palette`.
+    pub fn phosphor_color(self, cs: &ColorSystem, palette: FileIconPalette) -> Color32 {
+        match palette {
+            FileIconPalette::Accent => match self {
+                Self::Folder | Self::FolderOpen => cs.accent().solid(),
+                _ => cs.accent().text_low(),
+            },
+            FileIconPalette::PerType => match self {
+                Self::Folder | Self::FolderOpen => cs.accent().solid(),
+                Self::Note => cs.neutral.text_low(),
+                Self::Drawing => cs.scale(Hue::Magenta).text_low(),
+                Self::Image => cs.scale(Hue::Green).text_low(),
+                Self::Pdf => cs.scale(Hue::Red).text_low(),
+                Self::Code => cs.scale(Hue::Blue).text_low(),
+            },
+        }
+    }
+}
+
+/// Rendering style for custom vault object icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileIconVariant {
+    /// Multi-layer 24×24 SVG with crisp paper borders, catchlight creases, and
+    /// full semantic color accents.
+    LayeredSvg,
+}
+
+#[derive(Clone, Default)]
+struct FileIconCache {
+    textures: HashMap<(FileIcon, FileIconVariant, u32, u64), TextureHandle>,
+}
+
+/// Paint a crisp `resvg`-rasterized vault object icon centered at `center`.
+pub fn paint_file_icon(
+    ui: &Ui, center: Pos2, logical_size: f32, icon: FileIcon, variant: FileIconVariant,
+    palette: FileIconPalette, cs: &ColorSystem,
+) {
+    let tex = get_or_rasterize(ui.ctx(), icon, variant, palette, logical_size, cs);
+    let rect = Rect::from_center_size(center, vec2(logical_size, logical_size));
+    ui.painter().image(
+        tex.id,
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn get_or_rasterize(
+    ctx: &Context, icon: FileIcon, variant: FileIconVariant, palette: FileIconPalette,
+    logical_size: f32, cs: &ColorSystem,
+) -> SizedTexture {
+    let physical = (logical_size * ctx.pixels_per_point()).ceil().max(1.0) as u32;
+    let svg = build_svg(icon, variant, palette, cs);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    svg.hash(&mut hasher);
+    let theme_hash = hasher.finish();
+
+    let cache_id = Id::unique("design_lab_file_icon_svg_cache");
+    let key = (icon, variant, physical, theme_hash);
+
+    if let Some(tex) = ctx.data(|d| {
+        d.get_temp::<FileIconCache>(cache_id)
+            .and_then(|c| c.textures.get(&key).map(SizedTexture::from_handle))
+    }) {
+        return tex;
+    }
+
+    let img = rasterize_svg(&svg, physical);
+    let handle = ctx.load_texture(
+        format!("file_icon_{:?}_{:?}_{physical}_{theme_hash:x}", icon, variant),
+        img,
+        TextureOptions::LINEAR,
+    );
+    let sized = SizedTexture::from_handle(&handle);
+    ctx.data_mut(|d| {
+        let mut cache = d.get_temp::<FileIconCache>(cache_id).unwrap_or_default();
+        // Bound cache growth if user sweeps through many themes/accents
+        if cache.textures.len() > 256 {
+            cache.textures.clear();
+        }
+        cache.textures.insert(key, handle);
+        d.insert_temp(cache_id, cache);
+    });
+    sized
+}
+
+/// Rasterize a `24×24` SVG into a full-color premultiplied RGBA `ColorImage`.
+fn rasterize_svg(svg: &str, px: u32) -> ColorImage {
+    let fallible = || -> Option<ColorImage> {
+        let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()?;
+        let size = tree.size();
+        let scale = px as f32 / size.width().max(size.height());
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
+        let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        let pixels = pixmap
+            .pixels()
+            .iter()
+            .map(|p| Color32::from_rgba_premultiplied(p.red(), p.green(), p.blue(), p.alpha()))
+            .collect();
+        Some(ColorImage::new([px as usize; 2], pixels))
+    };
+    fallible().unwrap_or_else(|| ColorImage::filled([px as usize; 2], Color32::TRANSPARENT))
+}
+
+fn hex(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
+}
+
+/// Paper sheet palette shared across Note, Drawing, PDF, and Code so every
+/// document icon feels cut from the same unified desk-paper family.
+struct PaperTokens {
+    sheet: String,
+    fold: String,
+    border: String,
+    heading: String,
+    lines: String,
+}
+
+fn paper_tokens(cs: &ColorSystem) -> PaperTokens {
+    let n = cs.neutral;
+    match cs.mode {
+        Mode::Light => PaperTokens {
+            sheet: hex(mix(n.app_bg(), n.subtle_bg(), 0.45)),
+            fold: hex(n.ui_bg_active()),
+            border: hex(n.border()),
+            heading: hex(n.text_low()),
+            lines: hex(n.border_hover()),
+        },
+        Mode::Dark => PaperTokens {
+            sheet: hex(n.ui_bg()),
+            fold: hex(n.border()),
+            border: hex(n.border_hover()),
+            heading: hex(n.text_low()),
+            lines: hex(mix(n.border_hover(), n.text_low(), 0.35)),
+        },
+    }
+}
+
+/// Two-tone back/front shade pair for a given semantic hue in the active mode.
+fn two_tone_hue(cs: &ColorSystem, hue_scale: Scale12) -> (String, String) {
+    match cs.mode {
+        Mode::Light => {
+            // Darker rich back layer + lighter luminous front layer
+            let back = mix(hue_scale.solid(), hue_scale.text_low(), 0.22);
+            let front = mix(hue_scale.solid(), Color32::WHITE, 0.36);
+            (hex(back), hex(front))
+        }
+        Mode::Dark => {
+            // Deep saturated back layer + brighter luminous front layer
+            let back = mix(hue_scale.border(), hue_scale.solid(), 0.45);
+            let front = mix(hue_scale.solid(), Color32::WHITE, 0.16);
+            (hex(back), hex(front))
+        }
+    }
+}
+
+/// Resolve the active semantic scale for `icon` under `palette`.
+fn scale_for(icon: FileIcon, palette: FileIconPalette, cs: &ColorSystem) -> (Scale12, bool) {
+    let mono_acc = cs.seed.accent == Accent::Ink;
+    match palette {
+        FileIconPalette::Accent => (cs.accent(), mono_acc),
+        FileIconPalette::PerType => match icon {
+            FileIcon::Folder | FileIcon::FolderOpen => (cs.accent(), mono_acc),
+            FileIcon::Note => (cs.neutral, true),
+            FileIcon::Drawing => (cs.scale(Hue::Magenta), false),
+            FileIcon::Image => (cs.scale(Hue::Green), false),
+            FileIcon::Pdf => (cs.scale(Hue::Red), false),
+            FileIcon::Code => (cs.scale(Hue::Blue), false),
+        },
+    }
+}
+
+/// Build the theme-resolved `24×24` SVG markup for `(icon, variant, palette)`.
+pub fn build_svg(
+    icon: FileIcon, variant: FileIconVariant, palette: FileIconPalette, cs: &ColorSystem,
+) -> String {
+    match variant {
+        FileIconVariant::LayeredSvg => build_layered_svg(icon, palette, cs),
+    }
+}
+
+/// Multi-layer `24×24` SVG markup with crisp borders and semantic accents (flat-lit).
+fn build_layered_svg(icon: FileIcon, palette: FileIconPalette, cs: &ColorSystem) -> String {
+    let p = paper_tokens(cs);
+    let (scale, _) = scale_for(icon, palette, cs);
+
+    match icon {
+        // 1. Folder (closed) — darker back tab + organic sloped shoulder + lighter luminous front
+        FileIcon::Folder => {
+            let (tab, front) = two_tone_hue(cs, scale);
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M 2 6.2 C 2 4.98 2.98 4 4.2 4 H 8.5 C 9.28 4 10.0 4.4 10.42 5.05 L 11.25 6.32 C 11.58 6.82 12.14 7.12 12.74 7.12 H 19.8 C 21.02 7.12 22 8.1 22 9.32 V 17.8 C 22 19.02 21.02 20 19.8 20 H 4.2 C 2.98 20 2 19.02 2 17.8 Z" fill="{tab}"/>
+  <rect x="2" y="8.65" width="20" height="11.35" rx="2.4" fill="{front}"/>
+</svg>"##
+            )
+        }
+
+        // 1b. Folder (open) — same upright back shell & tab with a deeper, wider-tilted luminous front flap
+        FileIcon::FolderOpen => {
+            let (tab, front) = two_tone_hue(cs, scale);
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M 2 6.2 C 2 4.98 2.98 4 4.2 4 H 8.4 C 9.18 4 9.88 4.4 10.30 5.05 L 11.10 6.28 C 11.42 6.78 11.98 7.08 12.58 7.08 H 17.0 C 18.22 7.08 19.2 8.06 19.2 9.28 V 17.8 C 19.2 19.02 18.22 20 17.0 20 H 4.2 C 2.98 20 2 19.02 2 17.8 Z" fill="{tab}"/>
+  <path d="M 4.44 13.09 Q 5.10 11.20 7.10 11.20 H 20.30 Q 22.30 11.20 21.64 13.09 L 19.86 18.11 Q 19.20 20.00 17.20 20.00 H 4.00 Q 2.00 20.00 2.66 18.11 Z" fill="{front}"/>
+</svg>"##
+            )
+        }
+
+        // 2. Note (.md) — folded-corner paper sheet + balanced 3-line paragraph block
+        FileIcon::Note => {
+            let (sheet, border, lines) = (&p.sheet, &p.border, &p.lines);
+            let (fold, heading) = match palette {
+                FileIconPalette::Accent => (
+                    hex(match cs.mode {
+                        Mode::Light => mix(scale.ui_bg_active(), scale.border(), 0.55),
+                        Mode::Dark => mix(scale.border(), scale.solid(), 0.35),
+                    }),
+                    hex(scale.solid()),
+                ),
+                FileIconPalette::PerType => (p.fold.clone(), p.heading.clone()),
+            };
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M 6.2 2.5 H 14.1 L 19.5 7.9 V 19.3 C 19.5 20.52 18.52 21.5 17.3 21.5 H 6.2 C 4.98 21.5 4 20.52 4 19.3 V 4.7 C 4 3.48 4.98 2.5 6.2 2.5 Z" fill="{sheet}" stroke="{border}" stroke-width="1.15" stroke-linejoin="round"/>
+  <path d="M 14.1 2.5 V 6.35 C 14.1 7.21 14.79 7.9 15.65 7.9 H 19.5 Z" fill="{fold}" stroke="{border}" stroke-width="1.0" stroke-linejoin="round"/>
+  <line x1="7.0" y1="10.8" x2="16.5" y2="10.8" stroke="{heading}" stroke-width="1.4" stroke-linecap="round"/>
+  <line x1="7.0" y1="14.0" x2="16.5" y2="14.0" stroke="{lines}" stroke-width="1.3" stroke-linecap="round"/>
+  <line x1="7.0" y1="17.2" x2="13.2" y2="17.2" stroke="{lines}" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"##
+            )
+        }
+
+        // 3. Drawing (.svg) — rounded artboard + crisp slender S-curve & hollow anchor handles
+        FileIcon::Drawing => {
+            let (sheet, border) = (&p.sheet, &p.border);
+            let stroke_col = hex(scale.solid());
+            let soft_col = hex(match cs.mode {
+                Mode::Light => mix(scale.solid(), Color32::WHITE, 0.50),
+                Mode::Dark => mix(scale.solid(), cs.neutral.ui_bg(), 0.42),
+            });
+            let node_fill = hex(match cs.mode {
+                Mode::Light => Color32::WHITE,
+                Mode::Dark => cs.neutral.app_bg(),
+            });
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="3" y="3" width="18" height="18" rx="3" fill="{sheet}" stroke="{border}" stroke-width="1.15"/>
+  <line x1="6.8" y1="16.8" x2="10.2" y2="7.6" stroke="{soft_col}" stroke-width="1.0" stroke-linecap="round"/>
+  <path d="M 6.8 16.8 C 6.8 10.6, 17.2 13.4, 17.2 7.2" fill="none" stroke="{stroke_col}" stroke-width="1.5" stroke-linecap="round"/>
+  <circle cx="10.2" cy="7.6" r="1.0" fill="{soft_col}"/>
+  <rect x="5.5" y="15.5" width="2.6" height="2.6" rx="0.6" fill="{node_fill}" stroke="{stroke_col}" stroke-width="1.2"/>
+  <rect x="15.9" y="5.9" width="2.6" height="2.6" rx="0.6" fill="{node_fill}" stroke="{stroke_col}" stroke-width="1.2"/>
+</svg>"##
+            )
+        }
+
+        // 4. Image (.png) — framed sky + sun + layered two-tone mountains
+        FileIcon::Image => {
+            let (hill_back, hill_front) = two_tone_hue(cs, scale);
+            let (sky, sun) = match palette {
+                FileIconPalette::Accent => (
+                    hex(match cs.mode {
+                        Mode::Light => mix(scale.subtle_bg(), Color32::WHITE, 0.25),
+                        Mode::Dark => mix(cs.neutral.ui_bg(), scale.ui_bg(), 0.45),
+                    }),
+                    hex(match cs.mode {
+                        Mode::Light => mix(scale.solid(), Color32::WHITE, 0.22),
+                        Mode::Dark => mix(scale.solid(), Color32::WHITE, 0.35),
+                    }),
+                ),
+                FileIconPalette::PerType => {
+                    let yellow = cs.scale(Hue::Yellow);
+                    (
+                        hex(match cs.mode {
+                            Mode::Light => {
+                                mix(cs.scale(Hue::Blue).subtle_bg(), Color32::WHITE, 0.25)
+                            }
+                            Mode::Dark => {
+                                mix(cs.neutral.ui_bg(), cs.scale(Hue::Blue).ui_bg(), 0.40)
+                            }
+                        }),
+                        hex(match cs.mode {
+                            Mode::Light => mix(yellow.solid(), Color32::WHITE, 0.08),
+                            Mode::Dark => mix(yellow.solid(), Color32::WHITE, 0.18),
+                        }),
+                    )
+                }
+            };
+            let border = &p.border;
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <defs>
+    <clipPath id="img_clip">
+      <rect x="2.5" y="3.5" width="19" height="17" rx="2.8"/>
+    </clipPath>
+  </defs>
+  <rect x="2.5" y="3.5" width="19" height="17" rx="2.8" fill="{sky}"/>
+  <g clip-path="url(#img_clip)">
+    <circle cx="16.3" cy="8.1" r="1.85" fill="{sun}"/>
+    <path d="M 10.2 21 L 15.6 13.0 C 16.0 12.4 16.8 12.4 17.2 13.0 L 22.5 21 Z" fill="{hill_back}"/>
+    <path d="M 1.5 21 L 8.2 11.4 C 8.65 10.75 9.55 10.75 10.0 11.4 L 16.6 21 Z" fill="{hill_front}"/>
+  </g>
+  <rect x="2.5" y="3.5" width="19" height="17" rx="2.8" fill="none" stroke="{border}" stroke-width="1.15"/>
+</svg>"##
+            )
+        }
+
+        // 5. PDF (.pdf) — folded sheet + distinct protruding left PDF badge pill
+        FileIcon::Pdf => {
+            let (sheet, border) = (&p.sheet, &p.border);
+            let (_, accent_light) = two_tone_hue(cs, scale);
+            let badge_fill = hex(scale.solid());
+            let on_badge = hex(scale.on_solid);
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M 7.0 2.5 H 14.5 L 19.9 7.9 V 19.3 C 19.9 20.52 18.92 21.5 17.7 21.5 H 7.0 C 5.78 21.5 4.8 20.52 4.8 19.3 V 4.7 C 4.8 3.48 5.78 2.5 7.0 2.5 Z" fill="{sheet}" stroke="{border}" stroke-width="1.15" stroke-linejoin="round"/>
+  <path d="M 14.5 2.5 V 6.35 C 14.5 7.21 15.19 7.9 16.05 7.9 H 19.9 Z" fill="{accent_light}" stroke="{border}" stroke-width="1.0" stroke-linejoin="round"/>
+  <rect x="2.2" y="11.2" width="15.2" height="7.0" rx="1.7" fill="{badge_fill}"/>
+  <g fill="none" stroke="{on_badge}" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 4.4 16.6 V 12.8 H 5.8 C 6.55 12.8 7.0 13.25 7.0 13.95 C 7.0 14.65 6.55 15.1 5.8 15.1 H 4.4"/>
+    <path d="M 8.6 16.6 V 12.8 H 9.75 C 10.8 12.8 11.45 13.55 11.45 14.7 C 11.45 15.85 10.8 16.6 9.75 16.6 Z"/>
+    <path d="M 13.1 16.6 V 12.8 H 15.3 M 13.1 14.7 H 14.8"/>
+  </g>
+</svg>"##
+            )
+        }
+
+        // 6. Code (.rs) — unified folded sheet + open, slender `< / >` syntax chevrons
+        FileIcon::Code => {
+            let (sheet, fold, border) = (&p.sheet, &p.fold, &p.border);
+            let code_ink = hex(scale.solid());
+            let code_slash = hex(match cs.mode {
+                Mode::Light => mix(scale.solid(), Color32::WHITE, 0.32),
+                Mode::Dark => mix(scale.solid(), Color32::WHITE, 0.28),
+            });
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M 6.2 2.5 H 14.1 L 19.5 7.9 V 19.3 C 19.5 20.52 18.52 21.5 17.3 21.5 H 6.2 C 4.98 21.5 4 20.52 4 19.3 V 4.7 C 4 3.48 4.98 2.5 6.2 2.5 Z" fill="{sheet}" stroke="{border}" stroke-width="1.15" stroke-linejoin="round"/>
+  <path d="M 14.1 2.5 V 6.35 C 14.1 7.21 14.79 7.9 15.65 7.9 H 19.5 Z" fill="{fold}" stroke="{border}" stroke-width="1.0" stroke-linejoin="round"/>
+  <path d="M 9.1 11.5 L 6.4 14.1 L 9.1 16.7 M 14.9 11.5 L 17.6 14.1 L 14.9 16.7" fill="none" stroke="{code_ink}" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="12.9" y1="10.9" x2="11.1" y2="17.3" stroke="{code_slash}" stroke-width="1.2" stroke-linecap="round"/>
+</svg>"##
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::design_lab::kit::color::ThemeSeed;
+
+    #[test]
+    fn all_file_icons_rasterize_cleanly_in_light_and_dark() {
+        for (mode, mode_name) in [(Mode::Dark, "Dark"), (Mode::Light, "Light")] {
+            let cs = ColorSystem::derive(ThemeSeed::mnemonic(), mode);
+            for variant in [FileIconVariant::LayeredSvg] {
+                for palette in [FileIconPalette::Accent, FileIconPalette::PerType] {
+                    for icon in FileIcon::ALL.into_iter().chain([FileIcon::FolderOpen]) {
+                        let svg = build_svg(icon, variant, palette, &cs);
+                        let img = rasterize_svg(&svg, 48);
+                        let covered = img.pixels.iter().filter(|p| p.a() > 16).count();
+                        assert!(
+                            covered > 120,
+                            "file icon {:?} ({:?}, {:?}) in {mode_name} mode rasterized too few pixels ({covered})",
+                            icon,
+                            variant,
+                            palette,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

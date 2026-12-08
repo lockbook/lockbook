@@ -143,7 +143,7 @@ pub fn reinstall_style(ctx: &Context) {
     ensure_style(ctx);
 }
 
-/// Install workspace fonts once (includes Phosphor).
+/// Install workspace fonts once (includes Phosphor + Design System weight families).
 fn ensure_fonts(ctx: &Context) {
     let id = Id::unique("design_fonts_installed");
     if ctx.data(|d| d.get_temp::<()>(id).is_some()) {
@@ -151,6 +151,7 @@ fn ensure_fonts(ctx: &Context) {
     }
     let mut fonts = FontDefinitions::default();
     workspace_rs::register_fonts(&mut fonts);
+    crate::design_lab::kit::elements::register_phosphor_weights(&mut fonts);
     ctx.set_fonts(fonts);
     ctx.data_mut(|d| d.insert_temp(id, ()));
 }
@@ -184,6 +185,12 @@ pub fn set_theme_family(ctx: &Context, family: ThemeFamily) {
         d.insert_temp(Id::unique(THEME_ACCENT_ID), None::<Palette>);
     });
     ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
+}
+
+/// Current accent override, or `None` when using the active theme family's default.
+pub fn theme_accent(ctx: &Context) -> Option<Palette> {
+    ctx.data(|d| d.get_temp::<Option<Palette>>(Id::unique(THEME_ACCENT_ID)))
+        .flatten()
 }
 
 /// Overrides the family's accent until the family changes.

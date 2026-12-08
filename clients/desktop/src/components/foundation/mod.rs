@@ -7,6 +7,7 @@ pub use workspace_rs::style::{chrome, color, interact, layout, space, spacer, ty
 #[allow(unused_imports)]
 pub use workspace_rs::style::{overlay, tree_metrics};
 
+pub mod ds;
 pub mod style;
 
 pub use style::{
@@ -21,13 +22,10 @@ pub use workspace_rs::style::handle_toggle_shortcut;
 pub use workspace_rs::style::sense_click;
 pub use workspace_rs::style::{FG_HOVER, FG_PRESS, Theme, ThemeExt};
 pub use workspace_rs::style::{
-    FixedPadContent, claim, origin, place_at, remaining_height, ui_width, with_h_pad,
-    with_h_pad_in, with_pad_fit,
+    FixedPadContent, claim, place_at, remaining_height, ui_width, with_h_pad, with_pad_fit,
 };
 pub use workspace_rs::style::{
     Radius, STROKE_HAIRLINE, control_height, display_file_name, file_row_icon, overlay_shadow,
     paint_plate_shadow, phosphor, phosphor_font_id, phosphor_ui_font_id, pin_shadow,
     plate_content_shadow, shortcut_enter, shortcut_esc, shortcut_return, shortcut_s, tab_icon,
 };
-#[cfg(test)]
-pub use workspace_rs::style::{begin_spacer_record, take_spacer_record};

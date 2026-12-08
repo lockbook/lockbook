@@ -4,16 +4,15 @@
 //! the right edge. These helpers codify grab size, latch, and content-side half.
 
 use crate::components::compounds::scroll::SIDEBAR_RESIZING_LATCH;
-use crate::components::foundation::Theme;
+use crate::components::ds::DesktopDs;
 
 /// Must match the [`egui::Panel::left`] id salt in the shell.
 pub const PANEL_ID: &str = "shell_sidebar";
 /// Keep in sync with the Panel's `.default_size` in the shell.
-pub const WIDTH_DEFAULT: f32 = 300.0;
-/// Sidebar min width = titleband controls' right edge, so a min-width split
-/// lines up with parked tabs (open vs closed, tabs do not move).
+pub const WIDTH_DEFAULT: f32 = 252.0;
+/// Compact floor for the refreshed sidebar (no longer stretched by 5 titlebar icons).
 pub fn width_min() -> f32 {
-    crate::shell::titlebar::controls_right()
+    204.0
 }
 
 /// `max(min, half the window)`. Never below min, even on a narrow window.
@@ -106,7 +105,7 @@ fn resize_cursor(width: f32, max: f32) -> egui::CursorIcon {
 }
 
 /// Resize handle straddling the split. The Panel's built-in grab is off.
-pub fn resize_over_workspace(ctx: &egui::Context, _t: &Theme, _header_h: f32) {
+pub fn resize_over_workspace(ctx: &egui::Context, ds: &DesktopDs, _header_h: f32) {
     let panel_id = panel_id(ctx);
     let Some(state) = egui::containers::panel::PanelState::load(ctx, panel_id) else {
         return;
@@ -134,8 +133,38 @@ pub fn resize_over_workspace(ctx: &egui::Context, _t: &Theme, _header_h: f32) {
             let resp = ui
                 .interact(ui.max_rect(), drag_id, egui::Sense::click_and_drag())
                 .on_hover_cursor(cursor);
-            if resp.hovered() || resp.dragged() {
+            let active = resp.hovered() || resp.dragged();
+            if active {
                 ui.ctx().set_cursor_icon(cursor);
+            }
+
+            // HairlineGlow seam: quiet 1px border_subtle at rest, soft accent glow on hover/drag.
+            let glow_t = ui
+                .ctx()
+                .animate_bool_with_time(drag_id.with("glow"), active, 0.12);
+            let painter = ui.painter();
+            let seam_x = edge_x - 0.5;
+            let rest_rule = ds.cs.neutral.border_subtle();
+            let accent = ds.cs.accent().solid();
+            if glow_t > 0.01 {
+                let halo = accent.gamma_multiply(0.22 * glow_t);
+                painter.vline(
+                    seam_x,
+                    state.outer_rect.top()..=state.outer_rect.bottom(),
+                    egui::Stroke::new(3.0, halo),
+                );
+                let line = rest_rule.lerp_to_gamma(accent, 0.85 * glow_t);
+                painter.vline(
+                    seam_x,
+                    state.outer_rect.top()..=state.outer_rect.bottom(),
+                    egui::Stroke::new(1.5, line),
+                );
+            } else {
+                painter.vline(
+                    seam_x,
+                    state.outer_rect.top()..=state.outer_rect.bottom(),
+                    egui::Stroke::new(1.0, rest_rule),
+                );
             }
 
             if resp.dragged() {
@@ -158,7 +187,7 @@ pub fn resize_over_workspace(ctx: &egui::Context, _t: &Theme, _header_h: f32) {
                     });
                     ui.ctx().request_repaint();
                 }
-            } else if diag && (resp.hovered() || resp.dragged()) {
+            } else if diag && active {
                 eprintln!(
                     "[resize] hover={} dragged={} w={:.1}",
                     resp.hovered(),
@@ -170,5 +199,20 @@ pub fn resize_over_workspace(ctx: &egui::Context, _t: &Theme, _header_h: f32) {
     sync_resizing_latch(ctx);
 }
 
-/// No-op: split is a fill step (sidebar secondary / workspace paper).
-pub fn paint_split_line(_ctx: &egui::Context, _t: &Theme, _header_h: f32) {}
+/// Quiet 1px hairline seam during slide transitions.
+pub fn paint_split_line(ctx: &egui::Context, ds: &DesktopDs, _header_h: f32) {
+    let Some(state) = egui::containers::panel::PanelState::load(ctx, panel_id(ctx)) else {
+        return;
+    };
+    let seam_x = state.outer_rect.right() - 0.5;
+    let rule = ds.cs.neutral.border_subtle();
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::unique("shell_sidebar_split_line"),
+    ))
+    .vline(
+        seam_x,
+        state.outer_rect.top()..=state.outer_rect.bottom(),
+        egui::Stroke::new(1.0, rule),
+    );
+}

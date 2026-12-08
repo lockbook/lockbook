@@ -35,27 +35,19 @@ use tracing::instrument;
 pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
     let _sample = lb::service::perf::Sample::new();
     match action {
-        A::SelectPane(p) => {
-            if app.pane == p && app.sidebar_open && !app.settings.zen_mode {
-                app.sidebar_open = false;
-            } else {
-                app.pane = p;
-                app.sidebar_open = true;
-                if app.settings.zen_mode {
-                    let _ = app.settings.write_zen_mode(false);
-                }
-            }
-            if let Some(r) = app.session.ready_mut() {
-                r.workspace.sidebar_open = app.sidebar_open;
-            }
-            persist_zen(app);
-        }
         A::ToggleSidebar => {
+            crate::components::ds::close_popup(ctx);
+            app.sync_footer.popover_open = false;
             if app.settings.zen_mode {
                 let _ = app.settings.write_zen_mode(false);
                 app.sidebar_open = true;
             } else {
                 app.sidebar_open = !app.sidebar_open;
+            }
+            if !app.sidebar_open {
+                app.sidebar_hover.arm_require_reenter();
+            } else {
+                app.sidebar_hover.reset();
             }
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.sidebar_open = app.sidebar_open;
@@ -92,14 +84,25 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::ExpandSubtree(id) => expand_or_collapse(app, id, true),
         A::CollapseSubtree(id) => expand_or_collapse(app, id, false),
-        A::OpenFile(id) => open_documents(app, &[id], false),
-        A::OpenFileNewTab(id) => open_documents(app, &[id], true),
+        A::OpenFile(id) => {
+            app.workspace_view = None;
+            open_documents(app, &[id], false);
+        }
+        A::OpenFileNewTab(id) => {
+            app.workspace_view = None;
+            open_documents(app, &[id], true);
+        }
         A::OpenLink(url) => {
+            app.workspace_view = None;
             app.incoming_link = Some(IncomingLink::Waiting(url));
             // actions apply after the editor draws, so the next frame opens it
             ctx.request_repaint();
         }
-        A::NavBack => nav_history(app, true),
+        A::NavBack => {
+            if app.workspace_view.take().is_none() {
+                nav_history(app, true);
+            }
+        }
         A::ToggleSidecar => {
             if let Some(md) = app
                 .session
@@ -114,9 +117,17 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 r.workspace.toggle_source();
             }
         }
-        A::NavForward => nav_history(app, false),
-        A::OpenDocuments { ids, new_tab } => open_documents(app, &ids, new_tab),
+        A::NavForward => {
+            app.workspace_view = None;
+            nav_history(app, false);
+        }
+        A::OpenDocuments { ids, new_tab } => {
+            app.workspace_view = None;
+            open_documents(app, &ids, new_tab);
+        }
         A::SelectTab(i) => {
+            app.workspace_view = None;
+            app.sidebar_focused = false;
             if let Some(r) = app.session.ready_mut() {
                 // Prefer by-index; if content is still loading, still force the slot.
                 if !r.workspace.make_current(i) {
@@ -173,6 +184,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::ReopenClosedTab => {
+            app.workspace_view = None;
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.reopen_closed_tab();
                 if let Some(id) = r.workspace.current_tab_id() {
@@ -660,7 +672,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::RevealInFiles(id) => {
-            app.pane = super::action::SidebarPane::Files;
+            app.workspace_view = None;
             app.sidebar_open = true;
             if app.settings.zen_mode {
                 let _ = app.settings.write_zen_mode(false);
@@ -750,6 +762,8 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::OpenSearch(search_type) => {
+            app.workspace_view = None;
+            app.sidebar_focused = false;
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.upsert_search(search_type);
             }
@@ -848,6 +862,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::SetPrefSidebarUsage(v) => {
             app.settings.sidebar_usage = v;
+            let _ = app.settings.to_file();
+        }
+        A::SetPrefCollapsedSidebar(style) => {
+            app.settings.collapsed_sidebar = style;
+            app.sidebar_hover.reset();
             let _ = app.settings.to_file();
         }
 
@@ -998,8 +1017,26 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::Create => {
-            // Sidebar Create chip / ⌘N — open tab (not tree selection).
+            // Sidebar Create / ⌘N — open tab (not tree selection).
             open_create_sheet(app, ctx, None, None, false);
+        }
+        A::OpenCreateKind(kind) => {
+            open_create_sheet(app, ctx, None, None, kind == CreateKind::Folder);
+            if kind != CreateKind::Note && kind != CreateKind::Folder {
+                apply(app, ctx, A::CreateSetKind(kind));
+            }
+        }
+        A::OpenWorkspaceView(view) => {
+            if app.workspace_view == Some(view) {
+                // Clicking the already-active smart row returns cleanly to tabs.
+                app.workspace_view = None;
+            } else {
+                app.workspace_view = Some(view);
+                app.sidebar_focused = false;
+            }
+        }
+        A::CloseWorkspaceView => {
+            app.workspace_view = None;
         }
         A::SaveAll => {
             if let Some(r) = app.session.ready_mut() {
@@ -1292,6 +1329,9 @@ fn confirm_create(app: &mut ShellApp) {
     match outcome {
         Ok(_) => {
             app.modal = None;
+            if !is_folder {
+                app.workspace_view = None;
+            }
         }
         Err(e) => {
             if let Some(Modal::Create { error, .. }) = &mut app.modal {
@@ -1376,12 +1416,14 @@ fn toggle_pins(app: &mut ShellApp, ids: &[Uuid]) {
             let _ = res;
         }
         refresh_pinned(r);
+        note_files_changed(r);
     }
 }
 
 #[instrument(level = "trace", skip_all)]
 fn duplicate_files(app: &mut ShellApp, ids: &[Uuid]) {
     let mut created = Vec::new();
+    let mut opened_doc = false;
     if let Some(r) = app.session.ready_mut() {
         for id in ids {
             match r.workspace.core.duplicate_file(id) {
@@ -1396,6 +1438,7 @@ fn duplicate_files(app: &mut ShellApp, ids: &[Uuid]) {
             for (i, f) in created.iter().enumerate() {
                 if f.is_document() {
                     r.workspace.open_file(f.id, true, i > 0);
+                    opened_doc = true;
                 }
             }
             if created.len() > 1 {
@@ -1405,6 +1448,9 @@ fn duplicate_files(app: &mut ShellApp, ids: &[Uuid]) {
                 r.select_only(last);
             }
         }
+    }
+    if opened_doc {
+        app.workspace_view = None;
     }
 }
 

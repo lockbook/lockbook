@@ -19,7 +19,7 @@ mod windows;
 
 pub use metrics::{
     HEADER_CENTER, HEADER_H, TOGGLE_X, controls_right, tab_drag_gap, tab_left_inset,
-    tab_right_inset, toolbar_cluster_w,
+    tab_right_inset, toolbar_cluster_w, toolbar_origin_x,
 };
 
 use metrics::sidecar_toggle_inset;
@@ -28,16 +28,18 @@ use metrics::sidecar_toggle_inset;
 use egui::Sense;
 use egui::{Area, Id, Order, Rect, pos2, vec2};
 
-use crate::components::{
-    Theme, claim, icon_button_glyph, icon_plate, phosphor, phosphor_font_id, place_at, tip_text,
+use crate::components::ds::{
+    self, DesktopDs,
+    kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
 };
-use egui::{Align, Layout};
+use crate::components::{Theme, claim, phosphor, place_at};
+use egui::Layout;
 
 use super::ShellApp;
+use super::action::Action;
 use super::action::Action as A;
-use super::action::{Action, SidebarPane};
 
-use metrics::{group_gap, icon_hit_size, icon_size, left_chrome_w, titlebar_glyph, toolbar_gap};
+use metrics::{group_gap, icon_size, left_chrome_w, toolbar_gap};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use linux::window_controls;
@@ -124,13 +126,15 @@ fn titleband_double_click_interval() -> f64 {
 
 /// Paint drag strip, resize edges, floating toolbar, and window controls.
 /// Call once per frame from the shell root (after panels so tab blockers exist).
-pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>) {
+pub fn show(
+    app: &mut ShellApp, ctx: &egui::Context, t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>,
+) {
     // Chrome first so its rects are in the blocker list before drag_strip.
     // Pane / history icons are workspace chrome — hide them on onboard.
     if app.product_open() {
-        floating_toolbar(app, ctx, t, queue);
-        sidecar_toggle(app, ctx, t, queue);
-        source_toggle(app, ctx, t, queue);
+        floating_toolbar(app, ctx, ds, queue);
+        sidecar_toggle(app, ctx, ds, queue);
+        source_toggle(app, ctx, ds, queue);
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -138,6 +142,8 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
         window_resize_edges(ctx);
         window_controls(ctx, t);
     }
+    #[cfg(target_os = "macos")]
+    let _ = t;
 
     // macOS: fullsize + transparent titlebar still needs app-driven `StartDrag`
     // (content view owns mouseDown). Win/Linux: frameless — same path.
@@ -240,70 +246,100 @@ fn drag_strip(ctx: &egui::Context) {
     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
 }
 
-fn floating_toolbar(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>) {
+fn floating_toolbar(
+    app: &mut ShellApp, ctx: &egui::Context, ds: &DesktopDs, queue: &mut Vec<Action>,
+) {
     let y = HEADER_CENTER - icon_size() / 2.0;
-    // Pane cluster always sits on titleband chrome (tab strip / sidebar head).
-    let ground = t.neutral_bg_secondary();
+    let cluster_x = toolbar_origin_x(app.docked_sidebar_w);
     let cluster_w = left_chrome_w();
     let cluster_h = icon_size();
     // Same-frame blocker: drag_strip runs after this in `show`.
-    block_window_drag(ctx, Rect::from_min_size(pos2(TOGGLE_X, y), vec2(cluster_w, cluster_h)));
+    block_window_drag(ctx, Rect::from_min_size(pos2(cluster_x, y), vec2(cluster_w, cluster_h)));
 
-    let (can_back, can_fwd) = app
+    let (can_back, can_fwd, has_tabs) = app
         .session
         .ready()
-        .map(|r| (r.workspace.can_back(), r.workspace.can_forward()))
-        .unwrap_or((false, false));
-    let unseen_shares = app
-        .session
-        .ready()
-        .is_some_and(|r| r.workspace.has_unseen_shares());
+        .map(|r| {
+            (
+                r.workspace.can_back() || app.workspace_view.is_some(),
+                r.workspace.can_forward(),
+                !r.workspace.tab_strip.is_empty(),
+            )
+        })
+        .unwrap_or((false, false, false));
+
+    let toggle_kbd = ds::cmd_shortcut("\\");
 
     Area::new(Id::unique("shell_sidebar_toolbar"))
         .enabled(app.modal.is_none())
         .order(Order::Foreground)
-        .fixed_pos(pos2(TOGGLE_X, y))
+        .fixed_pos(pos2(cluster_x, y))
         .show(ctx, |ui| {
             // Absolute place: icon slots at fixed x (no horizontal placer).
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let origin = ui.cursor().min;
             let mut x = origin.x;
-            for (i, pane) in SidebarPane::ALL.iter().enumerate() {
-                if i > 0 {
-                    x += toolbar_gap();
-                }
-                let slot = Rect::from_min_size(pos2(x, origin.y), vec2(icon_size(), cluster_h));
-                let active = app.sidebar_open && app.pane == *pane;
-                let (resp, _) = place_at(ui, slot, Layout::top_down(Align::Min), |ui| {
-                    titlebar_icon(ui, t, pane.icon(), active, true, ground, pane.title())
-                });
-                // An open pane marks its shares seen after the titlebar draws.
-                if *pane == SidebarPane::Shared && unseen_shares && !active {
-                    paint_badge(ui, t, resp.rect, pane.icon(), icon_plate(ui, t, &resp, ground));
-                }
-                if resp.clicked() {
-                    queue.push(A::SelectPane(*pane));
-                }
-                x += icon_size();
+
+            // 1) Sidebar collapse / expand toggle pinned to the workspace seam (H6a).
+            let toggle_slot = Rect::from_min_size(pos2(x, origin.y), vec2(icon_size(), cluster_h));
+            let toggle_tip = if app.sidebar_open { "Hide sidebar" } else { "Show sidebar" };
+            let (toggle_resp, _) = place_at(
+                ui,
+                toggle_slot,
+                Layout::centered_and_justified(egui::Direction::TopDown),
+                |ui| {
+                    titlebar_icon(
+                        ui,
+                        ds,
+                        phosphor::SIDEBAR_SIMPLE,
+                        false,
+                        true,
+                        false,
+                        "tb_sidebar_toggle",
+                        toggle_tip,
+                        Some(&toggle_kbd),
+                    )
+                },
+            );
+            if activated(&toggle_resp) {
+                queue.push(A::ToggleSidebar);
             }
-            x += group_gap();
+            x += icon_size() + group_gap();
+
+            // 2) Back / Forward history controls.
             let nav = [
-                (phosphor::ARROW_LEFT, can_back, A::NavBack, "Back"),
-                (phosphor::ARROW_RIGHT, can_fwd, A::NavForward, "Forward"),
+                (phosphor::ARROW_LEFT, can_back, A::NavBack, "tb_back", "Back"),
+                (phosphor::ARROW_RIGHT, can_fwd, A::NavForward, "tb_fwd", "Forward"),
             ];
-            for (i, (icon, enabled, action, tip)) in nav.into_iter().enumerate() {
+            for (i, (icon, enabled, action, id_salt, tip)) in nav.into_iter().enumerate() {
                 if i > 0 {
                     x += toolbar_gap();
                 }
                 let slot = Rect::from_min_size(pos2(x, origin.y), vec2(icon_size(), cluster_h));
-                let (resp, _) = place_at(ui, slot, Layout::top_down(Align::Min), |ui| {
-                    titlebar_icon(ui, t, icon, false, enabled, ground, tip)
-                });
-                if enabled && resp.clicked() {
+                let (resp, _) = place_at(
+                    ui,
+                    slot,
+                    Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| titlebar_icon(ui, ds, icon, false, enabled, false, id_salt, tip, None),
+                );
+                if enabled && activated(&resp) {
                     queue.push(action);
                 }
                 x += icon_size();
             }
+
+            // Quiet vertical hairline separating controls from the tab strip.
+            if has_tabs {
+                let sep_x = x + (crate::components::Space::Md.pts() * 0.5).round();
+                let sep_h = 14.0;
+                let sep_y = origin.y + (cluster_h - sep_h) * 0.5;
+                ui.painter().vline(
+                    sep_x,
+                    sep_y..=(sep_y + sep_h),
+                    egui::Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+                );
+            }
+
             claim(ui, Rect::from_min_size(origin, vec2(cluster_w, cluster_h)));
         });
 }
@@ -311,7 +347,7 @@ fn floating_toolbar(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &
 /// The sidecar toggle at the titleband's right, before the window controls:
 /// the current note's outline, docked beside its text. Muted where there's
 /// no note to outline.
-fn sidecar_toggle(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>) {
+fn sidecar_toggle(app: &mut ShellApp, ctx: &egui::Context, ds: &DesktopDs, queue: &mut Vec<Action>) {
     let size = icon_size();
     let y = HEADER_CENTER - size / 2.0;
     let right = ctx.content_rect().right() - sidecar_toggle_inset();
@@ -323,14 +359,23 @@ fn sidecar_toggle(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mu
         .and_then(|r| r.workspace.current_tab_markdown())
         .map(|md| (md.outline_offered, md.outline_open()))
         .unwrap_or_default();
-    let ground = t.neutral_bg_secondary();
     Area::new(Id::unique("shell_sidecar_toggle"))
         .enabled(app.modal.is_none())
         .order(Order::Foreground)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
-            let resp = titlebar_icon(ui, t, phosphor::INFO, active, enabled, ground, "Outline");
-            if enabled && resp.clicked() {
+            let resp = titlebar_icon(
+                ui,
+                ds,
+                phosphor::INFO,
+                active,
+                enabled,
+                true,
+                "tb_outline_toggle",
+                "Outline",
+                None,
+            );
+            if enabled && activated(&resp) {
                 queue.push(A::ToggleSidecar);
             }
         });
@@ -338,7 +383,7 @@ fn sidecar_toggle(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mu
 
 /// The source toggle, left of the sidecar toggle: files with a rendered form
 /// shown as their text. Muted where the file has no rendered form.
-fn source_toggle(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>) {
+fn source_toggle(app: &mut ShellApp, ctx: &egui::Context, ds: &DesktopDs, queue: &mut Vec<Action>) {
     let size = icon_size();
     let y = HEADER_CENTER - size / 2.0;
     let right = ctx.content_rect().right() - sidecar_toggle_inset() - size;
@@ -349,61 +394,45 @@ fn source_toggle(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut
         .ready()
         .map(|r| (r.workspace.source_offered(), r.workspace.source_on()))
         .unwrap_or_default();
-    let ground = t.neutral_bg_secondary();
     Area::new(Id::unique("shell_source_toggle"))
         .enabled(app.modal.is_none())
         .order(Order::Foreground)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
-            let resp = titlebar_icon(ui, t, phosphor::CODE, active, enabled, ground, "Source");
-            if enabled && resp.clicked() {
+            let resp = titlebar_icon(
+                ui,
+                ds,
+                phosphor::CODE,
+                active,
+                enabled,
+                false,
+                "tb_source_toggle",
+                "Source",
+                None,
+            );
+            if enabled && activated(&resp) {
                 queue.push(A::ToggleSource);
             }
         });
 }
 
-/// Titleband icon: pane toggles (accent when selected) and back/forward
-/// (foreground when enabled; muted, no hover, when disabled).
+/// Titleband icon button powered by `kit::button::Button` (Ghost icon-only).
+#[allow(clippy::too_many_arguments)]
 fn titlebar_icon(
-    ui: &mut egui::Ui, t: &Theme, icon: &'static str, active: bool, enabled: bool,
-    ground: egui::Color32, tip: &str,
+    ui: &mut egui::Ui, ds: &DesktopDs, icon: &'static str, active: bool, enabled: bool,
+    icon_morph: bool, id_salt: &'static str, tip: &str, shortcut: Option<&str>,
 ) -> egui::Response {
-    let hit = icon_hit_size();
-    if enabled {
-        let resp = icon_button_glyph(ui, t, icon, active, ground, hit, titlebar_glyph());
-        tip_text(ui.ctx(), &resp, tip);
-        resp
-    } else {
-        let (rect, resp) = ui.allocate_exact_size(vec2(hit, hit), egui::Sense::hover());
-        let color = t.neutral_fg_secondary();
-        let g = ui
-            .painter()
-            .layout_no_wrap(icon.into(), phosphor_font_id(titlebar_glyph()), color);
-        ui.painter()
-            .galley(rect.center() - g.size() / 2.0, g, color);
-        tip_text(ui.ctx(), &resp, tip);
-        resp
-    }
-}
-
-/// Accent dot on the top-right corner of `icon`'s glyph inside `hit`, ringed
-/// in `plate` so it reads as cut out of the glyph.
-fn paint_badge(ui: &egui::Ui, t: &Theme, hit: Rect, icon: &'static str, plate: egui::Color32) {
-    const R: f32 = 3.0;
-    const RING: f32 = 1.5;
-    let painter = ui.painter();
-    let g = painter.layout_no_wrap(
-        icon.into(),
-        phosphor_font_id(titlebar_glyph()),
-        egui::Color32::PLACEHOLDER,
-    );
-    // Drawn ink, not the line box: placed the way icon_button_glyph places it.
-    let ink = g
-        .mesh_bounds
-        .translate((hit.center() - g.size() / 2.0).to_vec2());
-    let c = ink.right_top();
-    painter.circle_filled(c, R + RING, plate);
-    painter.circle_filled(c, R, t.accent());
+    let resp = Button::icon_only(&ds.cs, Emphasis::Ghost, icon)
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(SurfaceGround::Canvas)
+        .selected(active)
+        .icon_morph(icon_morph)
+        .disabled(!enabled)
+        .id(ui.make_persistent_id(id_salt))
+        .show(ui);
+    ds::show_tooltip(ui.ctx(), ds, &resp, tip, shortcut);
+    resp
 }
 
 #[cfg(not(target_os = "macos"))]

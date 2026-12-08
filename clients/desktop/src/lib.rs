@@ -6,6 +6,7 @@
 #![allow(clippy::large_enum_variant)]
 
 mod components;
+pub mod design_lab;
 pub mod host;
 mod link_inbox;
 mod perf;

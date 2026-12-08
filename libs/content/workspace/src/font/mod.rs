@@ -255,7 +255,7 @@ fn settle_interface(ctx: &egui::Context) {
             .families
             .keys()
             .filter(|family| {
-                !matches!(family, epaint::text::FontFamily::Name(n) if &**n == "phosphor" || &**n == "Icons")
+                !matches!(family, epaint::text::FontFamily::Name(n) if n.starts_with("phosphor") || &**n == "Icons")
             })
             .cloned()
             .collect()
@@ -388,6 +388,23 @@ pub fn ascender_height(mono: bool) -> Option<f32> {
         None => 1.,
     };
     em.map(|em| em * adjust)
+}
+
+/// How tall the platform interface sans draws its lowercase `x`, in em —
+/// independent of the chosen note font.
+pub fn interface_x_height() -> Option<f32> {
+    let chosen = CHOSEN.read().unwrap();
+    platform_x_height(&chosen, false)
+}
+
+/// How tall the platform interface sans stands from baseline to ascender
+/// (its `d`), in em — independent of the chosen note font.
+pub fn interface_ascender_height() -> Option<f32> {
+    let chosen = CHOSEN.read().unwrap();
+    match &chosen.platform[0] {
+        Some(family) => family.ascender,
+        None => bundled_letter_height(false, 'd'),
+    }
 }
 
 /// Changes with each [`poll`] that redraws in new families, so text measured
@@ -641,6 +658,20 @@ fn system_font(family: &str, weight: u16, style: glyphon::fontdb::Style) -> Opti
     }
     let data = system::face_data(face)?;
     Some(FontData::from_blob(data, face.index).tweak(FontTweak { coords, ..Default::default() }))
+}
+
+/// Default `Attrs` for glyphon text rendering.
+///
+/// On Apple platforms, disables Swash's TrueType bytecode hinter to match
+/// CoreText (which ignores TT bytecode hinting; legacy hinting tables in Apple
+/// system fonts such as Avenir Next can otherwise shift glyph heights by 2–3px).
+pub fn attrs() -> glyphon::Attrs<'static> {
+    let a = glyphon::Attrs::new();
+    if cfg!(target_vendor = "apple") {
+        a.cache_key_flags(cosmic_text::CacheKeyFlags::DISABLE_HINTING)
+    } else {
+        a
+    }
 }
 
 /// Spaces what the system sans draws at `points` as CoreText's system font

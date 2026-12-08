@@ -1,34 +1,42 @@
-//! Shared-with-me sidebar pane.
+//! Shared-with-me workspace view (`Model 1`): expandable share trees grouped
+//! by sharer on `kit::file_row::FileRow` + `kit::scroll::ScrollView` +
+//! `MenuMotion::Paper` menus.
 
-use egui::{Id, Layout, Rect, ScrollArea, Sense, Ui, pos2, vec2};
+use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 use lb::Uuid;
 use workspace_rs::file_cache::FilesExt;
 
-use crate::components::interact::sense_click;
-use crate::components::{
-    FileRow, LIST_PAD, SECTION_GAP, SECTION_HEAD_GAP, Space, Theme, TypeRole, context_menu,
-    control_height, icon_button_hit, paint_list_section, phosphor, tip_text, with_overlay_scroll,
+use crate::components::ds::{
+    self, DesktopDs,
+    kit::button::SurfaceGround,
+    kit::controls::MenuEntry,
+    kit::file_row::{FileRow, FileRowState},
+    kit::scroll::{Edge, Extent, ScrollView},
+    kit::space::Space,
+    kit::sticky::RowGeom,
+    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::{LIST_PAD, phosphor, remaining_height, ui_width};
 use crate::shell::ShellApp;
 use crate::shell::action::Action;
 use crate::shell::prefs::relative_modified;
 
-use super::{FileCmd, RowGeom, TreeRowChrome, empty_state, paint_tree_file_row, row_type_icon};
+use super::empty_state;
 
-/// One visible row in Shared with me (share root or descendant under an expanded folder).
+const SECTION_H_FIRST: f32 = 24.0;
+const SECTION_H_NEXT: f32 = 38.0;
+
 #[derive(Clone, Debug)]
 struct SharedFlat {
     id: Uuid,
     name: String,
     depth: usize,
     is_folder: bool,
-    /// Share-root only: Save / Decline. Descendants under an expanded folder are not.
     is_root: bool,
-    /// Share-root second line (`last_modified`; Share has no timestamp).
     subtitle: Option<String>,
 }
 
-pub fn show_shared(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
+pub fn show_shared(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Action>) {
     app.ensure_shared_cache();
     if app
         .session
@@ -38,14 +46,15 @@ pub fn show_shared(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
         queue.push(Action::MarkSharesSeen);
     }
     let pending = app.shared_cache.pending.clone();
-
     if pending.is_empty() {
-        empty_state(ui, t, "Nothing shared with you");
+        empty_state(ui, ds, "Nothing shared with you");
         return;
     }
 
-    // Flatten roots + expanded descendants, grouped by sharer (same section
-    // contract as Recents time buckets). FileCache includes pending share trees.
+    let single_h = ds.file.density.single_height();
+    let sub_h = ds.file.density.subtitle_height();
+    let row_gap = ds.file.row_gap.pts();
+
     let mut items: Vec<SharedItem> = Vec::with_capacity(pending.len() + 8);
     {
         let Some(ready) = app.session.ready() else {
@@ -58,7 +67,7 @@ pub fn show_shared(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
                 let had_prior = !last_from.is_empty();
                 items.push(SharedItem::Section {
                     title: from.clone(),
-                    h: shared_section_h(had_prior),
+                    h: if had_prior { SECTION_H_NEXT } else { SECTION_H_FIRST },
                 });
                 last_from = from.as_str();
             }
@@ -75,199 +84,215 @@ pub fn show_shared(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
                 *is_folder,
                 true,
                 subtitle,
+                single_h,
+                sub_h,
                 &mut items,
             );
         }
     }
     let heights: Vec<f32> = items.iter().map(|it| it.h()).collect();
-    let geom = RowGeom::from_heights(&heights);
+    let geom = RowGeom::from_heights_with_gap(&heights, row_gap);
 
     let pad = LIST_PAD.pts();
-    let scroll_id = Id::unique("shell_shared_scroll");
-    with_overlay_scroll(ui, scroll_id, |ui| {
-        let out = ScrollArea::vertical()
-            .id_salt("shell_shared_scroll")
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, viewport| {
-                let content_min = ui.max_rect().min;
-                let view_screen =
-                    Rect::from_min_size(content_min + viewport.min.to_vec2(), viewport.size());
-                let view_clip = view_screen.intersect(ui.clip_rect());
-                ui.set_clip_rect(view_clip);
+    let full_w = ui_width(ui);
+    let view_h = remaining_height(ui).max(sub_h);
+    let scroll_id = ui.make_persistent_id("shell_shared_scroll");
 
-                let total_h = geom.total + pad * 2.0;
-                ui.allocate_exact_size(
-                    vec2(view_screen.width(), total_h.max(view_screen.height())),
-                    Sense::hover(),
-                );
+    ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
+        .extent(Extent::Fixed(view_h))
+        .cross(full_w)
+        .ground(ds.cs.neutral.app_bg())
+        .edges(Edge::Open, Edge::Open)
+        .tail(true)
+        .row(single_h)
+        .show(ui, |ui, port| {
+            let viewport = port.viewport();
+            let content_min = ui.max_rect().min;
+            let view_screen = port.view;
+            let view_clip = view_screen.intersect(ui.clip_rect());
+            ui.set_clip_rect(view_clip);
 
-                let offset = viewport.min.y;
-                let view_bot = offset + viewport.height();
-                let inner_w = (view_screen.width() - pad * 2.0).max(1.0);
-                let text_left = view_screen.left() + pad;
+            let total_h = (geom.total + pad * 2.0).max(view_screen.height());
+            ui.allocate_exact_size(vec2(full_w, total_h), Sense::hover());
 
-                for (i, item) in items.iter().enumerate() {
-                    let y0 = pad + geom.top(i);
-                    let y1 = y0 + item.h();
-                    if y1 < offset || y0 > view_bot {
-                        continue;
+            let offset = viewport.min.y;
+            let view_bot = offset + viewport.height();
+            let inner_w = (full_w - pad * 2.0).max(1.0);
+            let text_left = view_screen.left() + pad;
+
+            for (i, item) in items.iter().enumerate() {
+                let y0 = pad + geom.top(i);
+                let y1 = y0 + item.h();
+                if y1 < offset || y0 > view_bot {
+                    continue;
+                }
+                let top = content_min.y + y0;
+                match item {
+                    SharedItem::Section { title, h } => {
+                        paint_sharer_heading(ui, ds, title, text_left, top, *h, inner_w);
                     }
-                    let top = content_min.y + y0;
-                    match item {
-                        SharedItem::Section { title, h } => {
-                            paint_shared_section(ui, t, title, text_left, top, *h);
-                        }
-                        SharedItem::File { row, h } => {
-                            let rect = Rect::from_min_size(pos2(text_left, top), vec2(inner_w, *h));
-                            paint_shared_row(app, ui, t, queue, row, rect);
-                        }
+                    SharedItem::File { row, h } => {
+                        let rect = Rect::from_min_size(pos2(text_left, top), vec2(inner_w, *h));
+                        paint_shared_row(app, ui, ds, queue, row, rect, view_clip);
                     }
                 }
-            });
-        ((), out.state.clamped_offset().y, out.id)
-    });
+            }
+        });
 }
 
-fn paint_shared_section(ui: &Ui, t: &Theme, title: &str, x: f32, top: f32, h: f32) {
-    let head = TypeRole::Body.line_height() + SECTION_HEAD_GAP.pts();
-    let mut y = top;
-    if h > head + 0.5 {
-        y += h - head;
-    }
-    paint_list_section(ui, t, title, pos2(x, y));
+fn paint_sharer_heading(
+    ui: &Ui, ds: &DesktopDs, title: &str, left: f32, top: f32, h: f32, max_w: f32,
+) {
+    let label = format!("FROM @{title}");
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &label,
+        10.5,
+        14.0,
+        Weight::Strong,
+        ds.cs.muted_text,
+        max_w,
+        1,
+        false,
+        false,
+    );
+    let baseline_y = top + h - Space::S8.pts();
+    paint_on_baseline(ui.painter(), sh, m, left + Space::S8.pts(), baseline_y);
 }
 
-/// Paint one Shared-with-me file row (share root or descendant).
 fn paint_shared_row(
-    app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>, row: &SharedFlat, rect: Rect,
+    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Action>, row: &SharedFlat,
+    rect: Rect, view_clip: Rect,
 ) {
     let expanded = app
         .session
         .ready()
-        .map(|r| r.expanded.contains(&row.id))
-        .unwrap_or(false);
-    let icon = row_type_icon(&row.name, row.is_folder, expanded);
+        .is_some_and(|r| r.expanded.contains(&row.id));
     let kids_empty = shared_folder_empty(app, row.id, row.is_folder);
+    let row_id = ui.make_persistent_id(("shell_shared_row", row.id, row.is_root));
+    let menu_id = Id::unique(("shell_shared_menu", row.id, row.is_root));
+    let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
+    let any_menu = ds::is_any_popup_open(ui.ctx());
 
-    // Shared: every row is interactive (folders expand, docs open). Roots add
-    // Save control + Decline menu — not display-only like delete preview.
-    let chrome = TreeRowChrome::new(row.depth);
+    let state = if menu_open { FileRowState::ContextTarget } else { FileRowState::Rest };
+    let icon = ds::file_icon_for(&row.name, row.is_folder, expanded);
+    let indent_px = row.depth as f32 * ds.file.tree_indent.pts();
 
+    let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &row.name)
+        .ground(SurfaceGround::Canvas)
+        .indent(indent_px)
+        .state(state)
+        .suppress_hover(any_menu && !menu_open)
+        .id(row_id);
+
+    if row.is_folder {
+        fr = fr.chevron(expanded);
+    } else if row.depth > 0 {
+        fr = fr.reserve_chevron(true);
+    }
+    if let Some(sub) = &row.subtitle {
+        fr = fr.subtitle(sub);
+    }
     if row.is_root {
-        // Dense hit: glyph stays body phosphor; wash smaller than full control.
-        let side = Space::Xs.pts();
-        let hit = (TypeRole::Body.size() + side * 2.0)
-            .min(control_height())
-            .min((rect.height() - side * 2.0).max(1.0))
-            .max(1.0);
-        // Band for Save: [gap · hit · gap] inside the content inset.
-        let trail = hit + side * 2.0;
-        // Carve Save out of the row hit so the row does not hover under the
-        // button (mixed grounds / double wash was the animation color bug).
-        let mut row_hit = rect;
-        row_hit.max.x = row_hit.max.x.min(rect.right() - trail).max(row_hit.min.x);
-        let ground = t.neutral_bg_secondary();
-        let id = ui.scope_id().with("shared_root").with(row.id);
-        let subtitle = row.subtitle.clone().unwrap_or_default();
-        let resp =
-            paint_tree_file_row(ui, t, row.name.clone(), icon, chrome, id, rect, row_hit, |r| {
-                r.subtitle(subtitle)
-                    .trail_reserve(trail)
-                    .sense(sense_click())
-            });
+        fr = fr.hover_actions(&[phosphor::FOLDER_PLUS, phosphor::DOTS_THREE]);
+    } else {
+        fr = fr.hover_actions(&[phosphor::DOTS_THREE]);
+    }
 
-        // Contained in the trail band: right air `side`, vertical center in row.
-        let btn_right = rect.right() - side;
-        let btn_rect =
-            Rect::from_min_size(pos2(btn_right - hit, rect.center().y - hit / 2.0), vec2(hit, hit));
-        let mut accept = false;
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(btn_rect)
-                .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
-            |ui| {
-                let r = icon_button_hit(ui, t, phosphor::FOLDER_PLUS, false, ground, hit);
-                tip_text(ui.ctx(), &r, "Save to your files…");
-                if r.clicked() {
-                    accept = true;
-                }
-            },
-        );
-        if accept {
+    let out = fr.paint_at(ui, rect, rect.intersect(view_clip));
+
+    if let Some(act) = out.hover_action_clicked {
+        if row.is_root && act == 0 {
             queue.push(Action::OpenAcceptShare { id: row.id, name: row.name.clone() });
-        } else if resp.clicked() && !resp.double_clicked() {
-            if row.is_folder {
-                queue.push(Action::ToggleExpand(row.id));
-            } else {
-                queue.push(Action::OpenFile(row.id));
-            }
+        } else {
+            let trigger = out.hover_action_rect.unwrap_or(rect);
+            let anchor = pos2(trigger.left(), trigger.bottom() + 4.0);
+            ds::toggle_popup(ui.ctx(), menu_id, anchor, trigger);
         }
-        if resp.middle_clicked() && !row.is_folder {
-            queue.push(Action::OpenFileNewTab(row.id));
+    } else if out.chevron_clicked {
+        queue.push(Action::ToggleExpand(row.id));
+    } else if out.resp.clicked() && !out.resp.double_clicked() {
+        if row.is_folder {
+            queue.push(Action::ToggleExpand(row.id));
+        } else {
+            queue.push(Action::OpenFile(row.id));
         }
-        if let Some(cmd) = context_menu::show(&resp, t, |e| {
-            if !row.is_folder {
-                e.item(phosphor::ARROW_SQUARE_OUT, "Open", FileCmd::Open);
-                e.item(phosphor::APP_WINDOW, "Open in New Tab", FileCmd::OpenNewTab);
-                e.separator();
-            }
-            if row.is_folder && !kids_empty {
-                e.item(phosphor::CARET_DOWN, "Expand All", FileCmd::ExpandAll);
-                e.item(phosphor::CARET_LEFT, "Collapse All", FileCmd::CollapseAll);
-                e.separator();
-            }
-            e.item(phosphor::FOLDER_PLUS, "Save to Your Files…", FileCmd::OrganizeShare);
-            e.separator();
-            e.item_danger(phosphor::TRASH, "Decline…", FileCmd::DeclineShare);
-        }) {
+    }
+    if out.resp.middle_clicked() && !row.is_folder {
+        queue.push(Action::OpenFileNewTab(row.id));
+    }
+    if out.resp.secondary_clicked() {
+        let anchor = out
+            .resp
+            .interact_pointer_pos()
+            .unwrap_or_else(|| rect.center());
+        ds::open_popup(ui.ctx(), menu_id, anchor);
+    }
+
+    if ds::is_popup_open(ui.ctx(), menu_id) {
+        let entries = build_shared_menu(row.is_root, row.is_folder, kids_empty);
+        if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
             match cmd {
-                FileCmd::Open => queue.push(Action::OpenFile(row.id)),
-                FileCmd::OpenNewTab => queue.push(Action::OpenFileNewTab(row.id)),
-                FileCmd::ExpandAll => queue.push(Action::ExpandSubtree(row.id)),
-                FileCmd::CollapseAll => queue.push(Action::CollapseSubtree(row.id)),
-                FileCmd::OrganizeShare => {
-                    queue.push(Action::OpenAcceptShare { id: row.id, name: row.name.clone() })
-                }
-                FileCmd::DeclineShare => {
+                "open" => queue.push(Action::OpenFile(row.id)),
+                "open_tab" => queue.push(Action::OpenFileNewTab(row.id)),
+                "expand_all" => queue.push(Action::ExpandSubtree(row.id)),
+                "collapse_all" => queue.push(Action::CollapseSubtree(row.id)),
+                "save" => queue.push(Action::OpenAcceptShare { id: row.id, name: row.name.clone() }),
+                "decline" => {
                     queue.push(Action::OpenDeclineShare { id: row.id, name: row.name.clone() })
                 }
                 _ => {}
             }
         }
-    } else {
-        let id = ui.scope_id().with("shared_child").with(row.id);
-        let resp =
-            paint_tree_file_row(ui, t, row.name.clone(), icon, chrome, id, rect, rect, |r| {
-                r.sense(sense_click())
-            });
-        if resp.clicked() && !resp.double_clicked() {
-            if row.is_folder {
-                queue.push(Action::ToggleExpand(row.id));
-            } else {
-                queue.push(Action::OpenFile(row.id));
-            }
-        }
-        if resp.middle_clicked() && !row.is_folder {
-            queue.push(Action::OpenFileNewTab(row.id));
-        }
-        if let Some(cmd) = context_menu::show(&resp, t, |e| {
-            if !row.is_folder {
-                e.item(phosphor::ARROW_SQUARE_OUT, "Open", FileCmd::Open);
-                e.item(phosphor::APP_WINDOW, "Open in New Tab", FileCmd::OpenNewTab);
-            } else if !kids_empty {
-                e.item(phosphor::CARET_DOWN, "Expand All", FileCmd::ExpandAll);
-                e.item(phosphor::CARET_LEFT, "Collapse All", FileCmd::CollapseAll);
-            }
-        }) {
-            match cmd {
-                FileCmd::Open => queue.push(Action::OpenFile(row.id)),
-                FileCmd::OpenNewTab => queue.push(Action::OpenFileNewTab(row.id)),
-                FileCmd::ExpandAll => queue.push(Action::ExpandSubtree(row.id)),
-                FileCmd::CollapseAll => queue.push(Action::CollapseSubtree(row.id)),
-                _ => {}
-            }
-        }
     }
+}
+
+fn build_shared_menu(is_root: bool, is_folder: bool, kids_empty: bool) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    if !is_folder {
+        entries.push(MenuEntry::item("open", Some(phosphor::ARROW_SQUARE_OUT), true, "Open", None));
+        entries.push(MenuEntry::item(
+            "open_tab",
+            Some(phosphor::APP_WINDOW),
+            false,
+            "Open in New Tab",
+            None,
+        ));
+    }
+    if is_folder && !kids_empty {
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        entries.push(MenuEntry::item(
+            "expand_all",
+            Some(phosphor::CARET_DOWN),
+            false,
+            "Expand All",
+            None,
+        ));
+        entries.push(MenuEntry::item(
+            "collapse_all",
+            Some(phosphor::CARET_LEFT),
+            false,
+            "Collapse All",
+            None,
+        ));
+    }
+    if is_root {
+        if !entries.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        entries.push(MenuEntry::item(
+            "save",
+            Some(phosphor::FOLDER_PLUS),
+            true,
+            "Save to Your Files…",
+            None,
+        ));
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::danger("decline", Some(phosphor::TRASH), "Decline…", None));
+    }
+    entries
 }
 
 fn shared_folder_empty(app: &ShellApp, id: Uuid, is_folder: bool) -> bool {
@@ -280,13 +305,13 @@ fn shared_folder_empty(app: &ShellApp, id: Uuid, is_folder: bool) -> bool {
         .unwrap_or(true)
 }
 
-/// DFS under a share root (or any folder), respecting [`Ready::expanded`].
+#[allow(clippy::too_many_arguments)]
 fn flatten_shared(
     files: &impl FilesExt, expanded: &std::collections::HashSet<Uuid>, id: Uuid, name: String,
-    depth: usize, is_folder: bool, is_root: bool, subtitle: Option<String>,
-    out: &mut Vec<SharedItem>,
+    depth: usize, is_folder: bool, is_root: bool, subtitle: Option<String>, single_h: f32,
+    sub_h: f32, out: &mut Vec<SharedItem>,
 ) {
-    let h = FileRow::height_for(subtitle.is_some());
+    let h = if subtitle.is_some() { sub_h } else { single_h };
     out.push(SharedItem::File {
         row: SharedFlat { id, name, depth, is_folder, is_root, subtitle },
         h,
@@ -307,15 +332,11 @@ fn flatten_shared(
             kid.is_folder(),
             false,
             None,
+            single_h,
+            sub_h,
             out,
         );
     }
-}
-
-/// Pitch for a Shared section label (matches [`SECTION_GAP`] + header).
-fn shared_section_h(had_prior: bool) -> f32 {
-    let head = TypeRole::Body.line_height() + SECTION_HEAD_GAP.pts();
-    if had_prior { SECTION_GAP.pts() + head } else { head }
 }
 
 enum SharedItem {

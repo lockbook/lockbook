@@ -1,0 +1,385 @@
+//! Shared visual-chrome, interaction-motion, cascading-surface, and tree-guide
+//! primitives for Design Lab.
+//!
+//! Centralizes cross-cutting patterns that were previously duplicated across
+//! `mod.rs`, `button.rs`, `file_row.rs`, `file_tree.rs`, `sticky.rs`, and
+//! `sidebar_page.rs`:
+//! - [`SurfaceCtx`]: top-down cascading surface context (inspired by the
+//!   markdown editor's `Format { ..parent }` pattern) so nested controls inherit
+//!   ground and disabled state cleanly.
+//! - [`SelectionChrome`]: single source of truth for `SelectionSurface` ×
+//!   `SelectionBorder` × `IconTone` resolution.
+//! - [`step_hover_press`]: shared `AnimChannel` hover/press + `PressFeel`
+//!   geometry step.
+//! - [`indent_guide_hover_alpha`] + [`paint_indent_guides`]: single source of
+//!   truth for `IndentGuides` (`None` / `Hover` / `ActiveBranch` / `Always`)
+//!   with smooth hover easing across every tree widget.
+
+use egui::{Color32, Context, Id, Painter, Rect, Stroke, StrokeKind};
+
+use super::button::{AnimChannel, PressFeel, SurfaceGround, lerp_color, solid_press_fill};
+use super::color::{ColorSystem, Scale12};
+use super::elements::{DesignElements, IconTone, SelectionBorder, SelectionSurface};
+use super::file_row::{FileStyle, IndentGuides, chevron_center_x};
+use super::sidebar::SidebarGround;
+
+// ---------------------------------------------------------------------------
+// 1. Cascading Surface Context
+// ---------------------------------------------------------------------------
+
+/// Top-down surface context passed into nested containers and controls.
+///
+/// Mirrors the markdown editor's `Format { field, ..parent }` inheritance:
+/// containers override only the axis they introduce (`ctx.on(SurfaceGround::Chrome)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceCtx {
+    pub ground: SurfaceGround,
+    pub sidebar_ground: SidebarGround,
+    pub disabled: bool,
+}
+
+impl SurfaceCtx {
+    pub const fn new(ground: SurfaceGround, sidebar_ground: SidebarGround) -> Self {
+        Self { ground, sidebar_ground, disabled: false }
+    }
+
+    pub const fn on(self, ground: SurfaceGround) -> Self {
+        Self { ground, ..self }
+    }
+
+    pub const fn disabled(self, disabled: bool) -> Self {
+        Self { disabled, ..self }
+    }
+
+    /// Resolved background fill for this surface level.
+    pub fn bg_fill(self, cs: &ColorSystem) -> Color32 {
+        match self.ground {
+            SurfaceGround::Canvas => cs.neutral.app_bg(),
+            SurfaceGround::Chrome => self.sidebar_ground.sidebar_fill(cs),
+            SurfaceGround::Tinted => cs.accent().subtle_bg(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Unified Selection Chrome (`SelectionSurface` × `SelectionBorder`)
+// ---------------------------------------------------------------------------
+
+/// Resolved colors for any selected / active surface (buttons, rows, sidebar
+/// nav items, top menu triggers, popover rows, icon rail buttons).
+#[derive(Clone, Copy, Debug)]
+pub struct SelectionChrome {
+    pub fill: Color32,
+    pub stroke: Stroke,
+    pub text: Color32,
+    pub icon: Color32,
+    pub meta: Color32,
+    pub kbd_bg: Color32,
+    pub kbd_border: Option<Color32>,
+}
+
+impl SelectionChrome {
+    /// Resolve selection chrome for an interactive control with live `hover_t`
+    /// and `press_t` channels in `0.0..=1.0`.
+    pub fn resolve(
+        cs: &ColorSystem, el: DesignElements, ground: SurfaceGround, sel_scale: Scale12,
+        hover_t: f32, press_t: f32,
+    ) -> Self {
+        let eng = hover_t.max(press_t);
+        match el.selection_surface {
+            SelectionSurface::AccentTint => {
+                let base = lerp_color(sel_scale.ui_bg(), sel_scale.ui_bg_hover(), hover_t);
+                let fill = lerp_color(base, sel_scale.ui_bg_active(), press_t);
+                let stroke = match el.selection_border {
+                    SelectionBorder::None => Stroke::NONE,
+                    SelectionBorder::Subtle => Stroke::new(
+                        1.0,
+                        lerp_color(sel_scale.border_subtle(), sel_scale.border(), eng),
+                    ),
+                    SelectionBorder::Crisp => Stroke::new(
+                        1.0,
+                        lerp_color(sel_scale.border(), sel_scale.border_hover(), eng),
+                    ),
+                };
+                let text = sel_scale.text_high();
+                let icon = match el.icon_tone {
+                    IconTone::Muted => lerp_color(sel_scale.text_low(), text, eng),
+                    IconTone::Matched => text,
+                };
+                Self {
+                    fill,
+                    stroke,
+                    text,
+                    icon,
+                    meta: sel_scale.text_low(),
+                    kbd_bg: sel_scale.ui_bg_active(),
+                    kbd_border: Some(sel_scale.border_subtle()),
+                }
+            }
+            SelectionSurface::NeutralStep => {
+                let b_scale = match ground {
+                    SurfaceGround::Tinted => cs.accent(),
+                    SurfaceGround::Canvas | SurfaceGround::Chrome => cs.neutral,
+                };
+                let rest_bg = b_scale.ui_bg_hover();
+                let act_bg = b_scale.ui_bg_active();
+                let base = lerp_color(rest_bg, act_bg, hover_t * 0.6);
+                let fill = lerp_color(base, act_bg, press_t);
+                let stroke = match el.selection_border {
+                    SelectionBorder::None => Stroke::NONE,
+                    SelectionBorder::Subtle => {
+                        Stroke::new(1.0, lerp_color(b_scale.border_subtle(), b_scale.border(), eng))
+                    }
+                    SelectionBorder::Crisp => {
+                        Stroke::new(1.0, lerp_color(b_scale.border(), b_scale.border_hover(), eng))
+                    }
+                };
+                let text = b_scale.text_high();
+                let icon = match el.icon_tone {
+                    IconTone::Muted => lerp_color(b_scale.text_low(), text, eng),
+                    IconTone::Matched => text,
+                };
+                Self {
+                    fill,
+                    stroke,
+                    text,
+                    icon,
+                    meta: b_scale.text_low(),
+                    kbd_bg: act_bg,
+                    kbd_border: Some(b_scale.border_subtle()),
+                }
+            }
+            SelectionSurface::AccentSolid => {
+                let base = sel_scale.solid();
+                let hov = sel_scale.solid_hover();
+                let act =
+                    solid_press_fill(base, hov, sel_scale.border_hover(), sel_scale.text_low());
+                let fill = lerp_color(lerp_color(base, hov, hover_t), act, press_t);
+                let on_fill = sel_scale.on_solid;
+                Self {
+                    fill,
+                    stroke: Stroke::NONE,
+                    text: on_fill,
+                    icon: on_fill,
+                    meta: on_fill.gamma_multiply(0.72),
+                    kbd_bg: lerp_color(fill, on_fill, 0.16),
+                    kbd_border: None,
+                }
+            }
+        }
+    }
+
+    /// Resolve resting (unhovered, unpressed) selection chrome.
+    pub fn resolve_static(
+        cs: &ColorSystem, el: DesignElements, ground: SurfaceGround, sel_scale: Scale12,
+    ) -> Self {
+        Self::resolve(cs, el, ground, sel_scale, 0.0, 0.0)
+    }
+
+    /// Paint the fill and optional inside border at `rect` with corner `radius`.
+    pub fn paint(&self, painter: &Painter, rect: Rect, radius: f32) {
+        if self.fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, radius, self.fill);
+        }
+        if self.stroke != Stroke::NONE {
+            painter.rect_stroke(rect, radius, self.stroke, StrokeKind::Inside);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Shared Hover / Press Motion + PressFeel Geometry
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct HoverPressOut {
+    pub hover_t: f32,
+    pub press_t: f32,
+    pub engaged: f32,
+    pub paint_rect: Rect,
+    pub paint_radius: f32,
+    pub press_dy: f32,
+}
+
+/// Step paired hover & press [`AnimChannel`]s and compute the [`PressFeel`]
+/// transform for any interactive rect.
+#[allow(clippy::too_many_arguments)]
+pub fn step_hover_press(
+    ctx: &Context, id: Id, el: DesignElements, rect: Rect, radius: f32, hovered: bool,
+    pressed: bool, now: f64,
+) -> HoverPressOut {
+    let h_id = id.with("hp_hover");
+    let mut hch = ctx.data(|d| d.get_temp::<AnimChannel>(h_id).unwrap_or_default());
+    let h_target = if hovered || pressed { 1.0 } else { 0.0 };
+    let h_dur = if h_target > 0.5 {
+        el.motion_attack.duration_secs()
+    } else {
+        el.motion_settle.duration_secs()
+    };
+    let (hover_t, moving_h) = hch.step(h_target, now, h_dur);
+    ctx.data_mut(|d| d.insert_temp(h_id, hch));
+
+    let p_id = id.with("hp_press");
+    let mut pch = ctx.data(|d| d.get_temp::<AnimChannel>(p_id).unwrap_or_default());
+    let p_target = if pressed { 1.0 } else { 0.0 };
+    let p_dur = if pressed {
+        el.motion_attack.press_duration_secs()
+    } else {
+        el.motion_settle.duration_secs()
+    };
+    let (press_t, moving_p) = pch.step(p_target, now, p_dur);
+    ctx.data_mut(|d| d.insert_temp(p_id, pch));
+
+    if moving_h || moving_p {
+        ctx.request_repaint();
+    }
+
+    let (paint_rect, press_dy) = if press_t > 0.005 {
+        match el.press_feel {
+            PressFeel::ColorOnly => (rect, 0.0),
+            PressFeel::Settle => (rect, 0.5 * press_t),
+            PressFeel::MicroScale => (rect.shrink(0.6 * press_t), 0.0),
+        }
+    } else {
+        (rect, 0.0)
+    };
+    let paint_radius = (radius - (rect.height() - paint_rect.height()) * 0.5).max(1.0);
+    HoverPressOut {
+        hover_t,
+        press_t,
+        engaged: hover_t.max(press_t),
+        paint_rect,
+        paint_radius,
+        press_dy,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Unified Tree Indent Guides (all 4 modes + smooth hover fade)
+// ---------------------------------------------------------------------------
+
+/// Step the per-tree hover opacity channel once per frame.
+///
+/// Returns `0.0` for `IndentGuides::None`, an eased `0.0..=1.0` scalar for
+/// `IndentGuides::Hover`, and `1.0` for `ActiveBranch` / `Always`.
+pub fn indent_guide_hover_alpha(
+    ctx: &Context, tree_id: Id, el: DesignElements, file_style: FileStyle, tree_hovered: bool,
+) -> f32 {
+    match file_style.indent_guides {
+        IndentGuides::None => 0.0,
+        IndentGuides::Hover => {
+            let now = ctx.input(|i| i.time);
+            let ch_id = tree_id.with("indent_guide_hover_ch");
+            let mut ch = ctx.data(|d| d.get_temp::<AnimChannel>(ch_id).unwrap_or_default());
+            let target = if tree_hovered { 1.0 } else { 0.0 };
+            let dur = if target > 0.5 {
+                el.motion_attack.duration_secs()
+            } else {
+                el.motion_settle.duration_secs()
+            };
+            let (alpha, moving) = ch.step(target, now, dur);
+            ctx.data_mut(|d| d.insert_temp(ch_id, ch));
+            if moving {
+                ctx.request_repaint();
+            }
+            alpha
+        }
+        IndentGuides::ActiveBranch | IndentGuides::Always => 1.0,
+    }
+}
+
+/// Paint vertical indent guide rails for a single tree row at `depth`.
+///
+/// - `None`: no rails.
+/// - `Hover`: smooth `hover_alpha`-eased `1pt` subtle rails while hovering the tree.
+/// - `ActiveBranch`: shows only active-branch ancestor rails — outer ancestors in
+///   subtle neutral `1pt`, deepest active branch rail accented in `1.5pt`.
+/// - `Always`: subtle `1pt` rails at every ancestor depth.
+///
+/// `is_active_depth(d)` reports whether ancestor level `d` (`0..depth`) belongs
+/// to the currently active/selected branch; `deepest_active_depth` is the highest
+/// active depth on this row (if any) so it receives the accent highlight.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_indent_guides(
+    painter: &Painter, cs: &ColorSystem, file_style: FileStyle, hover_alpha: f32, spine_left: f32,
+    y_top: f32, y_bot: f32, depth: usize, is_active_depth: impl Fn(usize) -> bool,
+) {
+    if depth == 0 || hover_alpha <= 0.005 {
+        return;
+    }
+    let indent_step = file_style.tree_indent.pts();
+    match file_style.indent_guides {
+        IndentGuides::None => {}
+        IndentGuides::Hover => {
+            let col = cs.neutral.border_subtle().gamma_multiply(hover_alpha);
+            for d in 0..depth {
+                let gx = chevron_center_x(spine_left, d as f32 * indent_step);
+                painter.vline(gx, y_top..=y_bot, Stroke::new(1.0, col));
+            }
+        }
+        IndentGuides::ActiveBranch => {
+            let deepest_active = (0..depth).rev().find(|&d| is_active_depth(d));
+            let Some(deepest) = deepest_active else {
+                return;
+            };
+            for d in 0..depth {
+                if !is_active_depth(d) {
+                    continue;
+                }
+                let gx = chevron_center_x(spine_left, d as f32 * indent_step);
+                let (w, col) = if d == deepest {
+                    (1.5, cs.accent().border_hover())
+                } else {
+                    (1.0, cs.neutral.border_subtle())
+                };
+                painter.vline(gx, y_top..=y_bot, Stroke::new(w, col));
+            }
+        }
+        IndentGuides::Always => {
+            let col = cs.neutral.border_subtle();
+            for d in 0..depth {
+                let gx = chevron_center_x(spine_left, d as f32 * indent_step);
+                painter.vline(gx, y_top..=y_bot, Stroke::new(1.0, col));
+            }
+        }
+    }
+}
+
+/// Convenience helper for checking pointer hover over a known rect without
+/// interfering with child click/drag hit-testing.
+pub fn rect_hovered(ctx: &Context, rect: Rect) -> bool {
+    ctx.pointer_hover_pos()
+        .is_some_and(|pos| rect.contains(pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::design_lab::kit::color::ThemeSeed;
+    use workspace_rs::theme::palette_v2::Mode;
+
+    #[test]
+    fn surface_ctx_cascades_overrides_and_selection_chrome_resolves_all_modes() {
+        let root = SurfaceCtx::new(SurfaceGround::Canvas, SidebarGround::PureWhite);
+        let nested = root.on(SurfaceGround::Chrome).disabled(true);
+        assert_eq!(nested.ground, SurfaceGround::Chrome);
+        assert_eq!(nested.sidebar_ground, SidebarGround::PureWhite);
+        assert!(nested.disabled);
+
+        for mode in [Mode::Dark, Mode::Light] {
+            let cs = ColorSystem::derive(ThemeSeed::mnemonic(), mode);
+            for surf in [
+                SelectionSurface::AccentTint,
+                SelectionSurface::NeutralStep,
+                SelectionSurface::AccentSolid,
+            ] {
+                let mut el = DesignElements::default();
+                el.selection_surface = surf;
+                let sc =
+                    SelectionChrome::resolve(&cs, el, SurfaceGround::Chrome, cs.accent(), 0.5, 0.0);
+                assert_ne!(sc.fill, Color32::TRANSPARENT);
+                assert_ne!(sc.text, sc.fill);
+            }
+        }
+    }
+}

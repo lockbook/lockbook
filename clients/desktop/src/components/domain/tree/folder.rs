@@ -7,7 +7,7 @@ use workspace_rs::file_cache::FilesExt;
 use crate::components::{ROW_H, Theme, with_overlay_scroll};
 use crate::shell::ShellApp;
 
-use super::{
+use workspace_rs::style::{
     FlatRow, RowGeom, TreeRowChrome, flatten, paint_sticky_viewport, paint_tree_file_row,
     row_type_icon,
 };

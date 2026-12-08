@@ -1447,7 +1447,7 @@ fn format_to_attrs(format: &Format, base_row_height: f32) -> glyphon::AttrsOwned
         glyphon::Color::rgba(r, g, b, a)
     };
     let family = format.family.glyphon_family();
-    let mut attrs = glyphon::Attrs::new()
+    let mut attrs = crate::font::attrs()
         .color(color)
         .family(family)
         .weight(if format.bold { glyphon::Weight::BOLD } else { glyphon::Weight::NORMAL })

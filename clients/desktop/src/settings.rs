@@ -4,6 +4,16 @@ use crate::components::{ModePreference, ThemeFamily};
 use crate::util::data_dir;
 use workspace_rs::theme::palette_v2::Palette;
 
+/// Resting chrome when the sidebar is collapsed (`⌘\`). Both modes reveal the
+/// real sidebar flush-left on hover.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollapsedSidebarStyle {
+    #[default]
+    IconRail,
+    Hidden,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -13,6 +23,7 @@ pub struct Settings {
     /// Overrides the theme's accent; cleared when the theme changes.
     pub theme_accent: Option<Palette>,
     pub sidebar_usage: bool,
+    pub collapsed_sidebar: CollapsedSidebarStyle,
     pub zen_mode: bool, // hide side panel and maximize the content workspace
     /// installed family names; unset draws in the platform's
     pub text_font: Option<String>,
@@ -82,6 +93,7 @@ impl Default for Settings {
             theme_family: ThemeFamily::default(),
             theme_accent: None,
             sidebar_usage: true,
+            collapsed_sidebar: CollapsedSidebarStyle::default(),
             path: "".to_string(),
             zen_mode: false,
             text_font: None,
@@ -109,5 +121,19 @@ mod tests {
         assert_eq!(old.theme_family, ThemeFamily::default());
         let resaved = serde_json::to_string(&old).unwrap();
         assert!(resaved.contains(r#""theme_name":"mnemonic""#), "{resaved}");
+    }
+
+    #[test]
+    fn collapsed_sidebar_style_defaults_to_icon_rail_and_round_trips() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.collapsed_sidebar, CollapsedSidebarStyle::IconRail);
+
+        let hidden = Settings {
+            collapsed_sidebar: CollapsedSidebarStyle::Hidden,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&hidden).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.collapsed_sidebar, CollapsedSidebarStyle::Hidden);
     }
 }

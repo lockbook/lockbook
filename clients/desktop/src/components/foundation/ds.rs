@@ -1,0 +1,669 @@
+//! Product bridge to the Lockbook Design System (`crate::design_lab::kit`).
+//!
+//! Resolves a cached 12-step OKLCH [`ColorSystem`] and Lockbook's locked
+//! component style tokens from the active desktop [`ThemeFamily`], accent, and
+//! light/dark [`Mode`], plus shared product helpers for `Paper`-motion popup
+//! menus, matched tooltips, vault file icons, and sidebar section kickers.
+
+use egui::{Area, Color32, Context, Id, Key, Order, Pos2, Rect, Response, Sense, Ui, pos2, vec2};
+use workspace_rs::show::DocType;
+use workspace_rs::theme::palette_v2::{Mode, Palette};
+
+pub use crate::design_lab::kit;
+
+use kit::button::{ButtonStyle, PrimaryFill, SecondaryStyle, SurfaceGround};
+use kit::color::{Accent, ColorSystem, Hue, ThemeSeed};
+use kit::controls::{
+    ControlStyle, Ctl, MenuEntry, MenuIconStyle, MenuMotion, SettingsGroup, SwatchCue,
+    SwatchLayout, SwatchShape, measure_menu_height, menu_width, normalize_menu_entries,
+    paint_menu_at,
+};
+use kit::dnd::DndStyle;
+use kit::elements::{
+    DesignElements, GlowLift, SurfaceBorder, SurfaceShadow, SurfaceStyle,
+};
+use kit::feedback::{CalloutStyle, FeedbackStyle, ProgressShape};
+use kit::file_icons::FileIcon;
+use kit::file_row::{
+    FileStyle, IndentGuides, StickySeparator, StickySurface, SubtitleGap,
+};
+use kit::input::InputStyle;
+use kit::overlays::{ModalFooter, OverlayStyle, ScrimStyle, TooltipSurface, show_floating_tooltip};
+use kit::scroll::ScrollStyle;
+use kit::sidebar::{CollapsedAccess, SidebarGround, SidebarStyle};
+use kit::space::Space;
+use kit::text::{Weight, paint_on_baseline, prepare_custom};
+
+use super::style::{ThemeFamily, resolved_mode, theme_accent, theme_family};
+
+/// Resolved Lockbook Design System snapshot for one frame.
+///
+/// The expensive OKLCH/APCA derivation in [`ColorSystem`] is cached per
+/// `(ThemeFamily, Option<Palette>, Mode)` in `ctx` temp data so per-frame
+/// lookup is a cheap copy.
+#[derive(Clone, Copy)]
+pub struct DesktopDs {
+    pub cs: ColorSystem,
+    pub btn: ButtonStyle,
+    pub file: FileStyle,
+    pub sidebar: SidebarStyle,
+    pub controls: ControlStyle,
+    pub feedback: FeedbackStyle,
+    pub overlays: OverlayStyle,
+    pub scroll: ScrollStyle,
+    pub dnd: DndStyle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ColorCacheKey {
+    family: ThemeFamily,
+    accent: Option<Palette>,
+    mode: Mode,
+}
+
+#[derive(Clone, Copy)]
+struct CachedColorSystem {
+    key: ColorCacheKey,
+    cs: ColorSystem,
+}
+
+impl DesktopDs {
+    /// Resolve the active [`ColorSystem`] and locked Design System tokens for
+    /// this frame.
+    pub fn resolve(ctx: &Context) -> Self {
+        let family = theme_family(ctx);
+        let accent = theme_accent(ctx);
+        let mode = resolved_mode(ctx);
+        let key = ColorCacheKey { family, accent, mode };
+
+        let cache_id = Id::unique("desktop_ds_color_cache");
+        let cs = if let Some(cached) = ctx
+            .data(|d| d.get_temp::<CachedColorSystem>(cache_id))
+            .filter(|c| c.key == key)
+        {
+            cached.cs
+        } else {
+            let mut seed = seed_for_family(family);
+            if let Some(p) = accent {
+                seed.accent = accent_from_palette(p);
+            }
+            let derived = ColorSystem::derive(seed, mode);
+            ctx.data_mut(|d| {
+                d.insert_temp(cache_id, CachedColorSystem { key, cs: derived });
+            });
+            derived
+        };
+
+        Self::from_color_system(cs)
+    }
+
+    /// Build a [`DesktopDs`] with Lockbook's locked production design tokens
+    /// over a resolved [`ColorSystem`].
+    pub fn from_color_system(cs: ColorSystem) -> Self {
+        let mode = cs.mode;
+        let is_dark = mode == Mode::Dark;
+
+        let sidebar_ground = if is_dark { SidebarGround::Tinted } else { SidebarGround::PureWhite };
+        let sticky_surface =
+            if is_dark { StickySurface::Elevated } else { StickySurface::MatchGround };
+        let sticky_separator = StickySeparator::ShadowAndRule;
+
+        let controls = ControlStyle {
+            settings_group: SettingsGroup::Tiles,
+            swatch_layout: SwatchLayout::Row,
+            swatch_shape: SwatchShape::Dot,
+            swatch_cue: SwatchCue::Plate,
+            menu_icons: MenuIconStyle::Muted,
+            menu_check: kit::controls::MenuCheck::Row,
+            menu_motion: MenuMotion::Paper,
+            ..ControlStyle::default()
+        };
+
+        let feedback = FeedbackStyle {
+            progress_shape: ProgressShape::Medium,
+            callout: CalloutStyle::AccentRail,
+            ..FeedbackStyle::default()
+        };
+
+        let overlays = OverlayStyle {
+            tooltip_surface: TooltipSurface::Matched,
+            scrim: ScrimStyle::Quiet,
+            modal_footer: ModalFooter::Split,
+            ..OverlayStyle::default()
+        };
+
+        let scroll = ScrollStyle::default();
+        let dnd = DndStyle::default();
+
+        let elements = DesignElements {
+            glow_lift: GlowLift::Classic,
+            surface: SurfaceStyle {
+                border: SurfaceBorder::None,
+                shadow: SurfaceShadow::Contact,
+            },
+            list_grouping: controls.settings_group,
+            overlay_border: overlays.border,
+            scroll,
+            scroll_under: sticky_separator,
+            ..DesignElements::default()
+        };
+
+        let btn = ButtonStyle {
+            primary: PrimaryFill::Restrained,
+            secondary: SecondaryStyle::Plate,
+            elements,
+            ..ButtonStyle::default()
+        };
+
+        let file = FileStyle {
+            subtitle_gap: SubtitleGap::Open,
+            indent_guides: IndentGuides::Hover,
+            sticky_surface,
+            sticky_separator,
+            ..FileStyle::default()
+        };
+
+        let sidebar = SidebarStyle {
+            ground: sidebar_ground,
+            collapsed_access: CollapsedAccess::IconRail,
+            ..SidebarStyle::default()
+        };
+
+        Self { cs, btn, file, sidebar, controls, feedback, overlays, scroll, dnd }
+    }
+
+    pub const fn el(&self) -> DesignElements {
+        self.btn.elements
+    }
+
+    pub fn ctl(&self) -> Ctl<'_> {
+        Ctl::new(&self.cs, self.btn, InputStyle::default(), self.controls).on(self.sidebar_ground())
+    }
+
+    pub fn sidebar_fill(&self) -> Color32 {
+        self.sidebar.ground.sidebar_fill(&self.cs)
+    }
+
+    pub const fn sidebar_ground(&self) -> SurfaceGround {
+        self.sidebar.ground.surface_ground()
+    }
+}
+
+fn seed_for_family(family: ThemeFamily) -> ThemeSeed {
+    match family {
+        ThemeFamily::Mnemonic => ThemeSeed::mnemonic(),
+        other => ThemeSeed::from_lb_theme(other.label(), &other.build(Mode::Dark)),
+    }
+}
+
+fn accent_from_palette(p: Palette) -> Accent {
+    match p {
+        Palette::Black | Palette::White => Accent::Ink,
+        other => Accent::from_hue(Hue::from_palette(other)),
+    }
+}
+
+/// Map a Lockbook vault filename + folder state to its canonical Design System
+/// [`FileIcon`] (`TwoTone` SVG folder / `PerType` document icon).
+pub fn file_icon_for(name: &str, is_folder: bool, expanded: bool) -> FileIcon {
+    if is_folder {
+        return FileIcon::Folder.with_open(expanded);
+    }
+    if name.to_ascii_lowercase().ends_with(".pdf") {
+        return FileIcon::Pdf;
+    }
+    match DocType::from_name(name) {
+        DocType::SVG => FileIcon::Drawing,
+        DocType::Image | DocType::ImageUnsupported => FileIcon::Image,
+        DocType::Code => FileIcon::Code,
+        _ => FileIcon::Note,
+    }
+}
+
+/// Paint a quiet tracked uppercase sidebar section kicker (`PINNED`, `FILES`)
+/// aligned with [`kit::file_row::FileRow`]'s left spine.
+pub fn paint_section_kicker(ui: &mut Ui, ds: &DesktopDs, h_pad: f32, title: &str) {
+    let w = ui.available_width().max(1.0);
+    let h = 20.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let upper = title.to_ascii_uppercase();
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &upper,
+        10.0,
+        14.0,
+        Weight::Strong,
+        ds.cs.muted_text,
+        (w - h_pad * 2.0).max(16.0),
+        1,
+        false,
+        false,
+    );
+    let x = rect.left() + h_pad + Space::S8.pts();
+    let baseline_y = rect.center().y + m.ascender_h * 0.5;
+    paint_on_baseline(ui.painter(), sh, m, x, baseline_y);
+}
+
+/// Platform-appropriate primary command shortcut label (`"⌘N"` on macOS, `"Ctrl+N"` elsewhere).
+pub fn cmd_shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+/// Show a Design System matched floating tooltip while `resp` is hovered
+/// (suppressed while any popup menu is open so tooltips never float over menus).
+pub fn show_tooltip(
+    ctx: &Context, ds: &DesktopDs, resp: &Response, text: &str, shortcut: Option<&str>,
+) {
+    if resp.hovered() && !is_any_popup_open(ctx) {
+        show_floating_tooltip(
+            ctx,
+            &ds.cs,
+            ds.el(),
+            ds.overlays,
+            resp.rect,
+            resp.id.with("ds_tip"),
+            text,
+            shortcut,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Design-System Popup Menu Host (`MenuMotion::Paper` + `paint_menu_at`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct ActivePopup {
+    id: Id,
+    anchor: Pos2,
+    trigger_rect: Option<Rect>,
+    measured_w: f32,
+    opened_at: f64,
+    opened_pass: u64,
+    last_rendered_pass: u64,
+}
+
+impl Default for ActivePopup {
+    fn default() -> Self {
+        Self {
+            id: Id::NULL,
+            anchor: Pos2::ZERO,
+            trigger_rect: None,
+            measured_w: 0.0,
+            opened_at: 0.0,
+            opened_pass: 0,
+            last_rendered_pass: 0,
+        }
+    }
+}
+
+fn active_popup_key() -> Id {
+    Id::unique("desktop_ds_active_popup")
+}
+
+/// Open (or reposition) a popup menu keyed by `id` at screen coordinate `anchor`.
+pub fn open_popup(ctx: &Context, id: Id, anchor: Pos2) {
+    open_popup_with_trigger(ctx, id, anchor, None);
+}
+
+fn open_popup_with_trigger(ctx: &Context, id: Id, anchor: Pos2, trigger_rect: Option<Rect>) {
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            active_popup_key(),
+            ActivePopup {
+                id,
+                anchor,
+                trigger_rect,
+                measured_w: 0.0,
+                opened_at: now,
+                opened_pass: pass,
+                last_rendered_pass: pass,
+            },
+        );
+    });
+    ctx.request_repaint();
+}
+
+/// Toggle a popup menu keyed by `id`, exempting `trigger_rect` from outside-press
+/// dismissal so clicking the trigger cleanly closes its own open menu.
+pub fn toggle_popup(ctx: &Context, id: Id, anchor: Pos2, trigger_rect: Rect) {
+    if is_popup_open(ctx, id) {
+        close_popup(ctx);
+    } else {
+        open_popup_with_trigger(ctx, id, anchor, Some(trigger_rect));
+    }
+}
+
+pub fn close_popup(ctx: &Context) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<ActivePopup>(active_popup_key());
+    });
+}
+
+/// Clear any popup whose owning row/widget was not rendered this pass (e.g.
+/// scrolled out of view, sidebar collapsed, or file deleted) so orphaned state
+/// never suppresses row hover or latches the hover drawer.
+pub fn sweep_stale_popup(ctx: &Context) {
+    let pass = ctx.cumulative_pass_nr();
+    let stale = ctx
+        .data(|d| d.get_temp::<ActivePopup>(active_popup_key()))
+        .is_some_and(|p| p.last_rendered_pass < pass && p.opened_pass < pass);
+    if stale {
+        close_popup(ctx);
+    }
+}
+
+pub fn is_popup_open(ctx: &Context, id: Id) -> bool {
+    ctx.data(|d| d.get_temp::<ActivePopup>(active_popup_key()))
+        .is_some_and(|p| p.id == id)
+}
+
+pub fn is_any_popup_open(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<ActivePopup>(active_popup_key()))
+        .is_some()
+}
+
+/// Render the popup menu for `id` if it is the currently active popup, returning
+/// the clicked [`MenuEntry`] id if an item was chosen this frame.
+pub fn show_popup_menu(
+    ctx: &Context, ds: &DesktopDs, id: Id, min_width: f32, entries: &[MenuEntry],
+) -> Option<&'static str> {
+    let mut active = ctx
+        .data(|d| d.get_temp::<ActivePopup>(active_popup_key()))
+        .filter(|p| p.id == id)?;
+
+    let pass = ctx.cumulative_pass_nr();
+    let bounds = ctx.content_rect().shrink(6.0);
+    let ctl = ds.ctl();
+    let norm = normalize_menu_entries(entries);
+    if norm.is_empty() {
+        close_popup(ctx);
+        return None;
+    }
+
+    let now = ctx.input(|i| i.time);
+    let motion = ds.controls.menu_motion;
+    let dur = motion.duration_secs(ds.el());
+    let u = if dur <= 0.001 {
+        1.0
+    } else {
+        (((now - active.opened_at) as f32) / dur).clamp(0.0, 1.0)
+    };
+    if u < 1.0 {
+        ctx.request_repaint();
+    }
+    let (alpha, dy) = motion.enter_sample(u);
+
+    let est_h = measure_menu_height(&norm, ds.controls.menu_density);
+    let est_w = active.measured_w.max(min_width);
+    let clamped_x = active
+        .anchor
+        .x
+        .min(bounds.right() - est_w)
+        .max(bounds.left());
+    let clamped_y = if active.anchor.y + est_h <= bounds.bottom() {
+        active.anchor.y
+    } else {
+        (active.anchor.y - est_h).max(bounds.top())
+    };
+    let origin = pos2(clamped_x, clamped_y + dy);
+
+    let mut clicked = None;
+    let mut root_rect = Rect::NOTHING;
+    let mut sub_rect: Option<Rect> = None;
+
+    Area::new(id.with("ds_popup_area"))
+        .order(Order::Foreground)
+        .fixed_pos(origin)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let actual_w = menu_width(ui, &ctl, &norm, min_width);
+            if (actual_w - active.measured_w).abs() > 0.5 {
+                active.measured_w = actual_w;
+                ctx.request_repaint();
+            }
+            // Allocate click-and-drag-sensing background rect for the menu card
+            // so padding, separators, and section headers block click-through and
+            // register the popup layer as topmost under the pointer.
+            let bg_rect = Rect::from_min_size(origin, vec2(actual_w, est_h));
+            ui.allocate_rect(bg_rect, Sense::click_and_drag());
+
+            if alpha < 0.999 {
+                ui.multiply_opacity(alpha);
+            }
+            let out = paint_menu_at(ui, &ctl, id, origin, min_width, &norm, bounds);
+            if let Some(sr) = out.submenu_rect {
+                ui.allocate_rect(sr, Sense::click_and_drag());
+            }
+            clicked = out.clicked_id;
+            root_rect = out.root_rect;
+            sub_rect = out.submenu_rect;
+        });
+
+    // Absorb wheel scroll while pointer hovers the menu so the list underneath stays put.
+    if let Some(ptr) = ctx.pointer_hover_pos() {
+        if root_rect.contains(ptr) || sub_rect.is_some_and(|sr| sr.contains(ptr)) {
+            ctx.input_mut(|i| {
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+            });
+        }
+    }
+
+    active.last_rendered_pass = pass;
+    ctx.data_mut(|d| d.insert_temp(active_popup_key(), active));
+
+    let same_pass = active.opened_pass == pass;
+    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let outside_press = !same_pass
+        && ctx.input(|i| i.pointer.any_pressed())
+        && ctx.pointer_interact_pos().is_some_and(|p| {
+            !root_rect.contains(p)
+                && !sub_rect.is_some_and(|sr| sr.contains(p))
+                && !active.trigger_rect.is_some_and(|tr| tr.contains(p))
+        });
+
+    if clicked.is_some() || esc || outside_press {
+        close_popup(ctx);
+    }
+
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_icon_maps_folders_and_file_types() {
+        assert_eq!(file_icon_for("Notes", true, false), FileIcon::Folder);
+        assert_eq!(file_icon_for("Notes", true, true), FileIcon::FolderOpen);
+        assert_eq!(file_icon_for("Spec.pdf", false, false), FileIcon::Pdf);
+        assert_eq!(file_icon_for("Wireframe.svg", false, false), FileIcon::Drawing);
+        assert_eq!(file_icon_for("Hero.png", false, false), FileIcon::Image);
+        assert_eq!(file_icon_for("main.rs", false, false), FileIcon::Code);
+        assert_eq!(file_icon_for("Roadmap.md", false, false), FileIcon::Note);
+    }
+
+    #[test]
+    fn desktop_ds_resolves_polarity_surfaces() {
+        let dark = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark));
+        let light = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Light));
+        assert_eq!(dark.sidebar.ground, SidebarGround::Tinted);
+        assert_eq!(light.sidebar.ground, SidebarGround::PureWhite);
+        assert_eq!(dark.file.sticky_surface, StickySurface::Elevated);
+        assert_eq!(light.file.sticky_surface, StickySurface::MatchGround);
+        assert_eq!(dark.file.sticky_separator, StickySeparator::ShadowAndRule);
+        assert_eq!(light.file.sticky_separator, StickySeparator::ShadowAndRule);
+        assert_eq!(dark.btn.secondary, SecondaryStyle::Plate);
+        assert_eq!(light.btn.secondary, SecondaryStyle::Plate);
+    }
+
+    #[test]
+    fn tooltip_and_popup_do_not_collide_with_host_widget_ids() {
+        use kit::button::{Button, ButtonSize};
+
+        let ctx = Context::default();
+        crate::components::install(&ctx);
+        let _ = workspace_rs::register_font_system(&ctx);
+        let ds = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark));
+
+        let mut btn_rect = Rect::NOTHING;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        // Frame 1: real Design System Button inside nested Panel::left -> Panel::top -> horizontal.
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            egui::Panel::left("test_sb").show(ui, |ui| {
+                egui::Panel::top("test_head").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = Button::secondary(&ds.cs, "Search")
+                            .style(ds.btn)
+                            .size(ButtonSize::Compact)
+                            .ground(ds.sidebar_ground())
+                            .shortcut("⌘O")
+                            .spread(true)
+                            .min_width(140.0)
+                            .id(ui.make_persistent_id("n4_search_btn"))
+                            .show(ui);
+                        btn_rect = resp.rect;
+                    });
+                });
+            });
+        });
+        out.textures_delta.clear();
+
+        // Frame 2: hover over the button center so tooltip gate arms.
+        raw.events.push(egui::Event::PointerMoved(btn_rect.center()));
+        raw.time = Some(0.1);
+        let mut hovered = false;
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            egui::Panel::left("test_sb").show(ui, |ui| {
+                egui::Panel::top("test_head").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = Button::secondary(&ds.cs, "Search")
+                            .style(ds.btn)
+                            .size(ButtonSize::Compact)
+                            .ground(ds.sidebar_ground())
+                            .shortcut("⌘O")
+                            .spread(true)
+                            .min_width(140.0)
+                            .id(ui.make_persistent_id("n4_search_btn"))
+                            .show(ui);
+                        hovered = resp.hovered();
+                        show_tooltip(ui.ctx(), &ds, &resp, "Search vault", Some("⌘O"));
+                    });
+                });
+            });
+        });
+        out.textures_delta.clear();
+        assert!(hovered, "pointer at button center must hover the button");
+
+        // Frame 3 (past tooltip delay): tooltip Area mounts cleanly without colliding with button Id.
+        raw.time = Some(1.5);
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            egui::Panel::left("test_sb").show(ui, |ui| {
+                egui::Panel::top("test_head").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = Button::secondary(&ds.cs, "Search")
+                            .style(ds.btn)
+                            .size(ButtonSize::Compact)
+                            .ground(ds.sidebar_ground())
+                            .shortcut("⌘O")
+                            .spread(true)
+                            .min_width(140.0)
+                            .id(ui.make_persistent_id("n4_search_btn"))
+                            .show(ui);
+                        assert!(resp.hovered());
+                        show_tooltip(ui.ctx(), &ds, &resp, "Search vault", Some("⌘O"));
+                    });
+                });
+            });
+        });
+        out.textures_delta.clear();
+
+        // Frame 4: popup menu mounts cleanly alongside the button (and suppresses tooltip).
+        raw.time = Some(1.6);
+        let menu_id = Id::unique("test_popup_menu");
+        open_popup(&ctx, menu_id, pos2(40.0, 70.0));
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::Panel::left("test_sb").show(ui, |ui| {
+                egui::Panel::top("test_head").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = Button::secondary(&ds.cs, "Search")
+                            .style(ds.btn)
+                            .size(ButtonSize::Compact)
+                            .ground(ds.sidebar_ground())
+                            .shortcut("⌘O")
+                            .spread(true)
+                            .min_width(140.0)
+                            .id(ui.make_persistent_id("n4_search_btn"))
+                            .show(ui);
+                        show_tooltip(ui.ctx(), &ds, &resp, "Search vault", Some("⌘O"));
+                    });
+                    let entries = [MenuEntry::item("new", None, true, "New Note", Some("⌘N"))];
+                    let _ = show_popup_menu(ui.ctx(), &ds, menu_id, 160.0, &entries);
+                });
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn popup_trigger_exempt_from_outside_press_and_stale_sweeps() {
+        let ctx = Context::default();
+        crate::components::install(&ctx);
+        let _ = workspace_rs::register_font_system(&ctx);
+        let ds = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark));
+        let menu_id = Id::unique("test_toggle_menu");
+        let trigger = Rect::from_min_size(pos2(10.0, 10.0), vec2(28.0, 28.0));
+        let entries = [MenuEntry::item("a", None, true, "Alpha", None)];
+
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+
+        // Frame 1: open popup via toggle_popup from trigger rect.
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            toggle_popup(ui.ctx(), menu_id, pos2(10.0, 42.0), trigger);
+            let _ = show_popup_menu(ui.ctx(), &ds, menu_id, 160.0, &entries);
+            sweep_stale_popup(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(is_popup_open(&ctx, menu_id));
+
+        // Frame 2: pressing inside `trigger` does NOT dismiss on press so release can toggle-close.
+        raw.time = Some(0.1);
+        raw.events.push(egui::Event::PointerMoved(trigger.center()));
+        raw.events.push(egui::Event::PointerButton {
+            pos: trigger.center(),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let _ = show_popup_menu(ui.ctx(), &ds, menu_id, 160.0, &entries);
+            sweep_stale_popup(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(is_popup_open(&ctx, menu_id), "press inside trigger must not pre-dismiss popup");
+
+        // Frame 3: owner stops rendering (e.g., scrolled off / collapsed) -> sweep clears popup.
+        raw.time = Some(0.2);
+        raw.events.clear();
+        let mut out = ctx.run_ui(raw, |ui| {
+            sweep_stale_popup(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(!is_any_popup_open(&ctx), "unrendered popup must be swept at end of pass");
+    }
+}

@@ -1,64 +1,43 @@
-//! Pinned section: caption + two-column chip grid on sidebar chrome.
+//! Pinned section: quiet single-column list built on `kit::file_row::FileRow`
+//! with right-aligned parent folder hints and uniform hover actions
+//! (`[ pin ] [ … ]`).
 //!
-//! Chips are paper plates; hover is ground-relative ink wash (no outline).
-//! Layout air uses [`Spacer`] so F2 space overlay paints token bands.
-//! Right-click: file menu (same intents as tree/recents; always **Unpin**).
+//! Hidden completely when no documents are pinned.
 
-use egui::{FontFamily, FontId, Id, Ui, pos2, vec2};
+use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 use lb::Uuid;
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::style::file_row::CRUMB_SEP;
 use workspace_rs::style::{display_file_name, home_crumb};
 use workspace_rs::tab::{Destination, Place};
 
-use crate::components::{
-    EqualCells, FixedPadContent, LIST_PAD, QuietChipAlign, QuietChipLabel, Space, Spacer, Theme,
-    TypeRole, context_menu, file_row_icon, phosphor, quiet_chip, quiet_chip_height, with_h_pad,
-    with_overlay_scroll,
+use crate::components::ds::{
+    self, DesktopDs,
+    kit::controls::MenuEntry,
+    kit::file_row::{FileRow, FileRowState},
+    kit::scroll::{Edge, Extent, ScrollView},
+    kit::space::{Space, vgap},
 };
+use crate::components::{LIST_PAD, phosphor, ui_width};
 
 use crate::shell::action::Action;
 use crate::shell::action::Action as A;
 use crate::shell::ops::is_saved_share;
 
-const COLS: usize = 2;
-const MAX_ROWS: usize = 3;
-
-fn chip_h() -> f32 {
-    quiet_chip_height()
-}
-
-/// Pin-chip menu — subset of tree file commands that make sense off the strip.
-#[derive(Clone, Copy)]
-enum PinCmd {
-    Open,
-    OpenNewTab,
-    Create,
-    ExpandAll,
-    CollapseAll,
-    Rename,
-    Unpin,
-    Move,
-    Duplicate,
-    Share,
-    CopyLink,
-    Export,
-    Delete,
-}
+const MAX_VISIBLE_ROWS: usize = 6;
 
 struct PinRow {
     id: Uuid,
     parent: Uuid,
     name: String,
-    /// Set when another pin shows the same name.
+    /// Immediate parent folder hint (or disambiguating trail when duplicated).
     folder: Option<String>,
-    is_folder: bool,
     saved_share: bool,
 }
 
 pub fn show(
-    ui: &mut Ui, t: &Theme, files: &impl FilesExt, pinned: &[Uuid], me: &str,
-    queue: &mut Vec<Action>,
+    ui: &mut Ui, ds: &DesktopDs, files: &impl FilesExt, pinned: &[Uuid], active_id: Option<Uuid>,
+    accent_sel: bool, me: &str, sidebar_focused: &mut bool, queue: &mut Vec<Action>,
 ) {
     let mut rows: Vec<PinRow> = pinned
         .iter()
@@ -72,7 +51,6 @@ pub fn show(
                 parent: f.parent,
                 name: f.name.clone(),
                 folder: None,
-                is_folder: false,
                 saved_share: is_saved_share(f, files.get_by_id(f.parent), me),
             })
         })
@@ -81,201 +59,182 @@ pub fn show(
         return;
     }
     rows.sort_by_key(|a| a.name.to_lowercase());
-    let pins: Vec<(&str, Vec<String>)> = rows
-        .iter()
-        .map(|r| (display_file_name(&r.name), folder_crumbs(&files.path(r.parent))))
-        .collect();
-    let folders = disambiguating_folders(&pins);
-    for (row, folder) in rows.iter_mut().zip(folders) {
+    let resolved_folders: Vec<Option<String>> = {
+        let pins: Vec<(&str, Vec<String>)> = rows
+            .iter()
+            .map(|r| (display_file_name(&r.name), folder_crumbs(&files.path(r.parent))))
+            .collect();
+        let disambig = disambiguating_folders(&pins);
+        disambig
+            .into_iter()
+            .zip(pins)
+            .map(|(dis, (_, crumbs))| {
+                dis.or_else(|| crumbs.last().filter(|c| *c != &home_crumb()).cloned())
+            })
+            .collect()
+    };
+    for (row, folder) in rows.iter_mut().zip(resolved_folders) {
         row.folder = folder;
     }
 
-    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let pad = LIST_PAD.pts();
+    ds::paint_section_kicker(ui, ds, pad, "Pinned");
 
-    // No band fill — pins sit on sidebar chrome. Pad via Spacers, not Frame margin.
-    egui::Frame::new().inner_margin(0.0).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-        // Equal L/R LIST_PAD Spacers (same helper as Files tree / action chips).
-        let row_count = rows.len().div_ceil(COLS);
-        let ch = chip_h();
-        let max_h =
-            MAX_ROWS as f32 * ch + (MAX_ROWS.saturating_sub(1) as f32) * EqualCells::gap_pts();
-        let use_scroll = row_count > MAX_ROWS;
-        let grid_h = if use_scroll {
-            max_h
-        } else {
-            let n = row_count.max(1) as f32;
-            n * ch + (row_count.saturating_sub(1) as f32) * EqualCells::gap_pts()
-        };
-        let head_h = TypeRole::Body.line_height();
-        let pins_h = head_h + Space::Sm.pts() + grid_h;
-        let mut pins_body = FixedPadContent::new(pins_h, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+    let full_w = ui_width(ui);
+    let inner_w = (full_w - 2.0 * pad).max(1.0);
+    let row_h = ds.file.density.single_height();
+    let gap = ds.file.row_gap.pts();
+    let use_scroll = rows.len() > MAX_VISIBLE_ROWS;
+    let visible_n = rows.len().min(MAX_VISIBLE_ROWS);
+    let list_h = visible_n as f32 * row_h + visible_n.saturating_sub(1) as f32 * gap;
 
-            // Same type as Recents “Today” / Shared sharer section labels.
-            ui.label(
-                TypeRole::Body
-                    .rich("Pinned")
-                    .font(FontId::new(
-                        TypeRole::Body.size(),
-                        FontFamily::Name(std::sync::Arc::from("Bold")),
-                    ))
-                    .color(t.neutral_fg_secondary()),
-            );
-            ui.add(Spacer::new(Space::Sm));
-
-            let mut draw = |ui: &mut Ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                // Measure once per row; place cells at absolute x (no horizontal placer).
-                let row_w = crate::components::ui_width(ui);
-                let cells = EqualCells::measure(row_w, COLS);
-                let gap = EqualCells::gap_pts();
-                let chunks: Vec<_> = rows.chunks(COLS).collect();
-                let ch = chip_h();
-                for (i, chunk) in chunks.iter().enumerate() {
-                    if i > 0 {
-                        ui.add(EqualCells::gap_spacer());
-                    }
-                    let top_left = crate::components::origin(ui);
-                    let mut x = top_left.x;
-                    for (j, row) in chunk.iter().enumerate() {
-                        if j > 0 {
-                            Spacer::paint_at(
-                                ui,
-                                EqualCells::gap_token(),
-                                egui::Rect::from_min_size(pos2(x, top_left.y), vec2(gap, ch)),
-                            );
-                            x += gap;
-                        }
-                        let cell =
-                            egui::Rect::from_min_size(pos2(x, top_left.y), vec2(cells.cell_w, ch));
-                        let _ = crate::components::place_at(
-                            ui,
-                            cell,
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(cells.cell_w);
-                                pin_chip(ui, t, row, queue);
-                            },
-                        );
-                        x += cells.cell_w;
-                    }
-                    crate::components::claim(
-                        ui,
-                        egui::Rect::from_min_size(top_left, vec2(row_w, ch)),
-                    );
-                }
-            };
-
-            if use_scroll {
-                let scroll_id = Id::unique("pinned_scroll");
-                with_overlay_scroll(ui, scroll_id, |ui| {
-                    let out = egui::ScrollArea::vertical()
-                        .id_salt("pinned_scroll")
-                        .max_height(max_h)
-                        .auto_shrink([false, true])
-                        .show(ui, draw);
-                    ((), out.state.clamped_offset().y, out.id)
-                });
-            } else {
-                draw(ui);
+    let mut draw_rows = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 && gap > 0.0 {
+                ui.add_space(gap);
             }
-        });
-        with_h_pad(ui, LIST_PAD, &mut pins_body);
-        ui.add(Spacer::new(Space::Sm)); // bottom of band
-    });
+            let (outer, _) = ui.allocate_exact_size(vec2(full_w, row_h), Sense::hover());
+            let rect = Rect::from_min_size(pos2(outer.left() + pad, outer.top()), vec2(inner_w, row_h));
+            let selected = active_id == Some(row.id);
+            paint_pin_row(ui, ds, row, rect, selected, accent_sel, sidebar_focused, queue);
+        }
+    };
+
+    if use_scroll {
+        let scroll_id = ui.make_persistent_id("pinned_list_scroll");
+        ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
+            .extent(Extent::Fixed(list_h))
+            .cross(full_w)
+            .ground(ds.sidebar_fill())
+            .edges(Edge::Bare, Edge::Open)
+            .tail(false)
+            .row(row_h)
+            .show(ui, |ui, _| {
+                draw_rows(ui);
+            });
+    } else {
+        draw_rows(ui);
+    }
+
+    vgap(ui, Space::S8);
 }
 
-fn pin_chip(ui: &mut Ui, t: &Theme, row: &PinRow, queue: &mut Vec<Action>) {
-    let icon = file_row_icon(&row.name, row.is_folder);
-    let icon_ink = if row.is_folder { t.accent() } else { t.neutral_fg() };
-    let resp = quiet_chip(
-        ui,
-        t,
-        icon,
-        icon_ink,
-        Some(QuietChipLabel::FileName { name: &row.name, folder: row.folder.as_deref() }),
-        QuietChipAlign::Start,
-    );
+#[allow(clippy::too_many_arguments)]
+fn paint_pin_row(
+    ui: &mut Ui, ds: &DesktopDs, row: &PinRow, rect: Rect, selected: bool, accent_sel: bool,
+    sidebar_focused: &mut bool, queue: &mut Vec<Action>,
+) {
+    let row_id = ui.make_persistent_id(("shell_pin_row", row.id));
+    let menu_id = Id::unique(("shell_pin_menu", row.id));
+    let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
+    let any_menu = ds::is_any_popup_open(ui.ctx());
 
-    if resp.clicked() && !resp.double_clicked() {
-        if row.is_folder {
-            // Reveal/select in the tree; expand so contents are visible.
-            queue.push(A::SelectFile(row.id));
-            queue.push(A::ExpandSubtree(row.id));
-        } else {
-            queue.push(A::OpenFile(row.id));
-        }
+    let state = if selected {
+        if accent_sel { FileRowState::SelectedFocused } else { FileRowState::SelectedUnfocused }
+    } else if menu_open {
+        FileRowState::ContextTarget
+    } else {
+        FileRowState::Rest
+    };
+
+    let icon = ds::file_icon_for(&row.name, false, false);
+    let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &row.name)
+        .ground(ds.sidebar_ground())
+        .state(state)
+        .hover_actions(&[phosphor::PUSH_PIN, phosphor::DOTS_THREE])
+        .hover_action_tint(0, ds.cs.warning().text_low())
+        .suppress_hover(any_menu && !menu_open)
+        .id(row_id);
+    if let Some(folder) = &row.folder {
+        fr = fr.trailing_meta(folder);
     }
-    if resp.middle_clicked() && !row.is_folder {
+
+    let out = fr.paint_at(ui, rect, rect.intersect(ui.clip_rect()));
+
+    if let Some(act_idx) = out.hover_action_clicked {
+        *sidebar_focused = true;
+        match act_idx {
+            0 => queue.push(A::TogglePin(row.id)),
+            1 => {
+                let trigger = out.hover_action_rect.unwrap_or(rect);
+                let anchor = pos2(trigger.left(), trigger.bottom() + 4.0);
+                ds::toggle_popup(ui.ctx(), menu_id, anchor, trigger);
+            }
+            _ => {}
+        }
+    } else if out.resp.clicked() && !out.resp.double_clicked() {
+        *sidebar_focused = true;
+        queue.push(A::OpenFile(row.id));
+    }
+    if out.resp.middle_clicked() {
+        *sidebar_focused = true;
         queue.push(A::OpenFileNewTab(row.id));
     }
-    if resp.secondary_clicked() {
+    if out.resp.secondary_clicked() {
+        *sidebar_focused = true;
         queue.push(A::SelectFile(row.id));
+        let anchor = out
+            .resp
+            .interact_pointer_pos()
+            .unwrap_or_else(|| rect.center());
+        ds::open_popup(ui.ctx(), menu_id, anchor);
     }
 
-    if let Some(cmd) = context_menu::show(&resp, t, |e| {
-        if !row.is_folder {
-            e.item(phosphor::ARROW_SQUARE_OUT, "Open", PinCmd::Open);
-            e.item(phosphor::APP_WINDOW, "Open in New Tab", PinCmd::OpenNewTab);
-            e.separator();
-        }
-        e.item(phosphor::NOTE_PENCIL, "Create…", PinCmd::Create);
-        if row.is_folder {
-            e.separator();
-            e.item(phosphor::CARET_DOWN, "Expand All", PinCmd::ExpandAll);
-            e.item(phosphor::CARET_LEFT, "Collapse All", PinCmd::CollapseAll);
-        }
-        e.separator();
-        e.item(phosphor::PENCIL, "Rename…", PinCmd::Rename);
-        e.item(phosphor::PUSH_PIN, "Unpin", PinCmd::Unpin);
-        e.item(phosphor::FOLDERS, "Move…", PinCmd::Move);
-        if !row.is_folder {
-            e.item(phosphor::COPY, "Duplicate", PinCmd::Duplicate);
-        }
-        e.separator();
-        e.item(phosphor::USERS, "Share…", PinCmd::Share);
-        if !row.is_folder {
-            e.item(phosphor::LINK, "Copy Link", PinCmd::CopyLink);
-            e.item(phosphor::DOWNLOAD_SIMPLE, "Export…", PinCmd::Export);
-        }
-        e.separator();
-        if row.saved_share {
-            e.item(phosphor::FOLDER_MINUS, "Remove from Files…", PinCmd::Delete);
-        } else {
-            e.item_danger(phosphor::TRASH, "Delete…", PinCmd::Delete);
-        }
-    }) {
-        match cmd {
-            PinCmd::Open => queue.push(A::OpenFile(row.id)),
-            PinCmd::OpenNewTab => queue.push(A::OpenFileNewTab(row.id)),
-            PinCmd::Create => {
-                if row.is_folder {
-                    queue.push(A::OpenCreate {
-                        folder: Some(row.id),
-                        alongside: None,
-                        is_folder: false,
-                    })
-                } else {
-                    queue.push(A::OpenCreate {
-                        folder: None,
-                        alongside: Some(row.id),
-                        is_folder: false,
-                    })
-                }
+    if ds::is_popup_open(ui.ctx(), menu_id) {
+        let entries = build_pin_menu_entries(row.saved_share);
+        if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
+            match cmd {
+                "open" => queue.push(A::OpenFile(row.id)),
+                "open_tab" => queue.push(A::OpenFileNewTab(row.id)),
+                "create" => queue.push(A::OpenCreate {
+                    folder: None,
+                    alongside: Some(row.id),
+                    is_folder: false,
+                }),
+                "rename" => queue.push(A::OpenRename(row.id)),
+                "unpin" => queue.push(A::TogglePin(row.id)),
+                "move" => queue.push(A::OpenMove(vec![row.id])),
+                "duplicate" => queue.push(A::Duplicate(vec![row.id])),
+                "share" => queue.push(A::OpenShare(row.id)),
+                "copy_link" => queue.push(A::CopyLink(Place::new(Destination::File(row.id)))),
+                "export" => queue.push(A::Export(vec![row.id])),
+                "delete" => queue.push(A::OpenDelete(vec![row.id])),
+                _ => {}
             }
-            PinCmd::ExpandAll => queue.push(A::ExpandSubtree(row.id)),
-            PinCmd::CollapseAll => queue.push(A::CollapseSubtree(row.id)),
-            PinCmd::Rename => queue.push(A::OpenRename(row.id)),
-            PinCmd::Unpin => queue.push(A::TogglePin(row.id)),
-            PinCmd::Move => queue.push(A::OpenMove(vec![row.id])),
-            PinCmd::Duplicate => queue.push(A::Duplicate(vec![row.id])),
-            PinCmd::Share => queue.push(A::OpenShare(row.id)),
-            PinCmd::CopyLink => queue.push(A::CopyLink(Place::new(Destination::File(row.id)))),
-            PinCmd::Export => queue.push(A::Export(vec![row.id])),
-            PinCmd::Delete => queue.push(A::OpenDelete(vec![row.id])),
         }
     }
+}
+
+fn build_pin_menu_entries(saved_share: bool) -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::item("open", Some(phosphor::ARROW_SQUARE_OUT), true, "Open", None),
+        MenuEntry::item("open_tab", Some(phosphor::APP_WINDOW), false, "Open in New Tab", None),
+        MenuEntry::Separator,
+        MenuEntry::item("create", Some(phosphor::NOTE_PENCIL), true, "Create…", None),
+        MenuEntry::Separator,
+        MenuEntry::item("rename", Some(phosphor::PENCIL), true, "Rename…", None),
+        MenuEntry::item("unpin", Some(phosphor::PUSH_PIN), true, "Unpin", None),
+        MenuEntry::item("move", Some(phosphor::FOLDERS), false, "Move…", None),
+        MenuEntry::item("duplicate", Some(phosphor::COPY), false, "Duplicate", None),
+        MenuEntry::Separator,
+        MenuEntry::item("share", Some(phosphor::USERS), true, "Share…", None),
+        MenuEntry::item("copy_link", Some(phosphor::LINK), false, "Copy Link", None),
+        MenuEntry::item("export", Some(phosphor::DOWNLOAD_SIMPLE), false, "Export…", None),
+        MenuEntry::Separator,
+        if saved_share {
+            MenuEntry::item(
+                "delete",
+                Some(phosphor::FOLDER_MINUS),
+                true,
+                "Remove from Files…",
+                None,
+            )
+        } else {
+            MenuEntry::danger("delete", Some(phosphor::TRASH), "Delete…", None)
+        },
+    ]
 }
 
 /// A folder path's crumbs, outermost first; own-tree paths start at Home.

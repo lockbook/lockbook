@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex};
 
-use egui::{Context, Event, EventFilter, Id, ImeEvent, Key, Modifiers, Rect, Response, Sense, Ui};
+use egui::{
+    Color32, Context, Event, EventFilter, Id, ImeEvent, Key, Modifiers, Rect, Response, Sense, Ui,
+};
 use glyphon::{Attrs, Family, FontSystem, Metrics, Shaping};
 
 use crate::widgets::glyphon_cache::{GlyphonCache, GlyphonCacheKey, GlyphonFontFamily};
@@ -240,8 +242,17 @@ pub struct GlyphonTextEdit<'a> {
     hint_text: Option<String>,
     /// Muted suffix after the typed buffer (autocomplete ghost). Not editable.
     completion_suffix: Option<String>,
-    /// Paint `*` per character (real buffer unchanged). Cursor maps via char index.
+    /// Paint `mask_char` per character (real buffer unchanged). Cursor maps via char index.
     password: bool,
+    /// Mask character when `password` is true (default `'*'`).
+    mask_char: char,
+    /// Use the monospace voice instead of platform UI sans.
+    mono: bool,
+    /// Optional color overrides (fall back to egui visuals when `None`).
+    text_color: Option<Color32>,
+    hint_color: Option<Color32>,
+    selection_color: Option<Color32>,
+    caret_color: Option<Color32>,
     /// When true (default), non-empty buffer claims Tab (complete / stay).
     /// When false, Tab is left for focus navigation (multi-field grids).
     claim_tab_when_nonempty: bool,
@@ -259,6 +270,12 @@ impl<'a> GlyphonTextEdit<'a> {
             hint_text: None,
             completion_suffix: None,
             password: false,
+            mask_char: '*',
+            mono: false,
+            text_color: None,
+            hint_color: None,
+            selection_color: None,
+            caret_color: None,
             claim_tab_when_nonempty: true,
         }
     }
@@ -298,9 +315,39 @@ impl<'a> GlyphonTextEdit<'a> {
         Self { completion_suffix: if suffix.is_empty() { None } else { Some(suffix) }, ..self }
     }
 
-    /// Mask painted glyphs as `*` (one per Unicode scalar). Real `text` is unchanged.
+    /// Mask painted glyphs as `mask_char` (one per Unicode scalar). Real `text` is unchanged.
     pub fn password(self, on: bool) -> Self {
         Self { password: on, ..self }
+    }
+
+    /// Character painted per scalar when `password(true)` (default `'*'`).
+    pub fn mask_char(self, ch: char) -> Self {
+        Self { mask_char: ch, ..self }
+    }
+
+    /// Render the edit buffer and placeholder in monospace.
+    pub fn mono(self, on: bool) -> Self {
+        Self { mono: on, ..self }
+    }
+
+    /// Override the painted text ink color.
+    pub fn text_color(self, color: Color32) -> Self {
+        Self { text_color: Some(color), ..self }
+    }
+
+    /// Override the placeholder and ghost-completion ink color.
+    pub fn hint_color(self, color: Color32) -> Self {
+        Self { hint_color: Some(color), ..self }
+    }
+
+    /// Override the selection highlight fill.
+    pub fn selection_color(self, color: Color32) -> Self {
+        Self { selection_color: Some(color), ..self }
+    }
+
+    /// Override the caret ink color.
+    pub fn caret_color(self, color: Color32) -> Self {
+        Self { caret_color: Some(color), ..self }
     }
 
     /// When false, Tab is never claimed — egui focus can leave this widget
@@ -501,39 +548,46 @@ impl<'a> GlyphonTextEdit<'a> {
             .data(|d| d.get_temp::<Arc<Mutex<GlyphonCache>>>(egui::Id::NULL))
             .expect("glyphon cache used before registered");
 
-        // Shape display string (password = one `*` per char; real buffer is secret).
-        let paint_owned: Option<String> =
-            if self.password { Some("*".repeat(self.text.chars().count())) } else { None };
+        // Shape display string (password = one `mask_char` per char; real buffer is secret).
+        let paint_owned: Option<String> = if self.password {
+            Some(std::iter::repeat_n(self.mask_char, self.text.chars().count()).collect())
+        } else {
+            None
+        };
         let paint_str: &str = paint_owned.as_deref().unwrap_or(self.text.as_str());
-        // Cursor / selection in real-text byte offsets → mask byte offsets (`*` is 1 byte).
+        // Cursor / selection in real-text byte offsets → mask byte offsets.
         let to_paint_byte = |real_byte: usize| -> usize {
             if self.password {
-                self.text[..real_byte.min(self.text.len())].chars().count()
+                mask_real_to_paint_byte(self.text, real_byte, self.mask_char)
             } else {
                 real_byte.min(paint_str.len())
             }
         };
         let from_paint_byte = |paint_byte: usize| -> usize {
             if self.password {
-                self.text
-                    .char_indices()
-                    .nth(paint_byte)
-                    .map(|(i, _)| i)
-                    .unwrap_or(self.text.len())
+                mask_paint_to_real_byte(self.text, paint_byte, self.mask_char)
             } else {
                 paint_byte.min(self.text.len())
             }
         };
 
+        let mono_family = if self.mono { Some(crate::font::note_family(true)) } else { None };
+        let cache_family = match mono_family {
+            Some(name) => GlyphonFontFamily::Named(name),
+            None => GlyphonFontFamily::SansSerif,
+        };
+        let effective_size =
+            if self.mono { self.font_size * crate::font::size_adjust(true) } else { self.font_size };
+
         // Shape the full text on a single unbounded line; singleline_offset scrolls the view
         let buffer = glyphon_cache.lock().unwrap().get_or_shape(
             GlyphonCacheKey::single(
                 paint_str,
-                GlyphonFontFamily::SansSerif,
+                cache_family.clone(),
                 false,
                 false,
                 None,
-                (self.font_size * ppi).to_bits(),
+                (effective_size * ppi).to_bits(),
                 (line_height * ppi).to_bits(),
                 f32::MAX.to_bits(),
             ),
@@ -541,10 +595,10 @@ impl<'a> GlyphonTextEdit<'a> {
                 let mut fs = font_system.lock().unwrap();
                 let mut buf = glyphon::Buffer::new(
                     &mut fs,
-                    Metrics::new(self.font_size * ppi, line_height * ppi),
+                    Metrics::new(effective_size * ppi, line_height * ppi),
                 );
                 buf.set_size(Some(f32::MAX), None);
-                set_sans_text(&mut buf, paint_str, self.font_size);
+                set_edit_text(&mut buf, paint_str, mono_family, effective_size);
                 buf.shape_until_scroll(&mut fs, false);
                 buf
             },
@@ -626,6 +680,11 @@ impl<'a> GlyphonTextEdit<'a> {
         if ui.is_rect_visible(rect) {
             let visuals = ui.style().interact(&response);
 
+            let sel_color = self.selection_color.unwrap_or_else(|| ui.visuals().selection.bg_fill);
+            let text_col = self.text_color.unwrap_or_else(|| visuals.text_color());
+            let hint_col = self.hint_color.unwrap_or_else(|| ui.visuals().weak_text_color());
+            let caret_col = self.caret_color.unwrap_or(text_col);
+
             if state.has_selection() {
                 let (lo, hi) = state.selection();
                 let x0 = (cursor_x_from_buffer(&buf_read, to_paint_byte(lo), ppi)
@@ -634,7 +693,6 @@ impl<'a> GlyphonTextEdit<'a> {
                 let x1 = (cursor_x_from_buffer(&buf_read, to_paint_byte(hi), ppi)
                     - state.singleline_offset)
                     .clamp(0.0, visible_width);
-                let sel_color = ui.visuals().selection.bg_fill;
                 ui.painter().rect_filled(
                     Rect::from_min_max(
                         egui::pos2(rect.min.x + x0, rect.min.y + 2.0),
@@ -660,11 +718,11 @@ impl<'a> GlyphonTextEdit<'a> {
                     let hint_buf = glyphon_cache.lock().unwrap().get_or_shape(
                         GlyphonCacheKey::single(
                             hint.as_str(),
-                            GlyphonFontFamily::SansSerif,
+                            cache_family.clone(),
                             false,
                             false,
                             None,
-                            (self.font_size * ppi).to_bits(),
+                            (effective_size * ppi).to_bits(),
                             (line_height * ppi).to_bits(),
                             (visible_width * ppi).to_bits(),
                         ),
@@ -672,19 +730,18 @@ impl<'a> GlyphonTextEdit<'a> {
                             let mut fs = font_system.lock().unwrap();
                             let mut buf = glyphon::Buffer::new(
                                 &mut fs,
-                                Metrics::new(self.font_size * ppi, line_height * ppi),
+                                Metrics::new(effective_size * ppi, line_height * ppi),
                             );
                             buf.set_size(Some(visible_width * ppi), None);
-                            set_sans_text(&mut buf, hint, self.font_size);
+                            set_edit_text(&mut buf, hint, mono_family, effective_size);
                             buf.shape_until_scroll(&mut fs, false);
                             buf
                         },
                     );
-                    let c = ui.visuals().weak_text_color();
                     areas.push(crate::TextBufferArea::new(
                         hint_buf,
                         Rect::from_min_size(rect.min, egui::vec2(visible_width, line_height)),
-                        glyphon::Color::rgba(c.r(), c.g(), c.b(), c.a()),
+                        glyphon_color(hint_col),
                         ui.ctx(),
                         rect,
                     ));
@@ -692,11 +749,10 @@ impl<'a> GlyphonTextEdit<'a> {
             }
 
             drop(buf_read);
-            let c = visuals.text_color();
             areas.push(crate::TextBufferArea::new(
                 buffer,
                 draw_rect,
-                glyphon::Color::rgba(c.r(), c.g(), c.b(), c.a()),
+                glyphon_color(text_col),
                 ui.ctx(),
                 rect,
             ));
@@ -708,11 +764,11 @@ impl<'a> GlyphonTextEdit<'a> {
                     let ghost_buf = glyphon_cache.lock().unwrap().get_or_shape(
                         GlyphonCacheKey::single(
                             suffix.as_str(),
-                            GlyphonFontFamily::SansSerif,
+                            cache_family,
                             false,
                             false,
                             None,
-                            (self.font_size * ppi).to_bits(),
+                            (effective_size * ppi).to_bits(),
                             (line_height * ppi).to_bits(),
                             f32::MAX.to_bits(),
                         ),
@@ -720,10 +776,10 @@ impl<'a> GlyphonTextEdit<'a> {
                             let mut fs = font_system.lock().unwrap();
                             let mut buf = glyphon::Buffer::new(
                                 &mut fs,
-                                Metrics::new(self.font_size * ppi, line_height * ppi),
+                                Metrics::new(effective_size * ppi, line_height * ppi),
                             );
                             buf.set_size(Some(f32::MAX), None);
-                            set_sans_text(&mut buf, suffix, self.font_size);
+                            set_edit_text(&mut buf, suffix, mono_family, effective_size);
                             buf.shape_until_scroll(&mut fs, false);
                             buf
                         },
@@ -743,11 +799,10 @@ impl<'a> GlyphonTextEdit<'a> {
                         ghost_origin,
                         egui::vec2(ghost_w.max(1.0), line_height),
                     );
-                    let gc = ui.visuals().weak_text_color();
                     areas.push(crate::TextBufferArea::new(
                         ghost_buf,
                         ghost_rect,
-                        glyphon::Color::rgba(gc.r(), gc.g(), gc.b(), gc.a()),
+                        glyphon_color(hint_col),
                         ui.ctx(),
                         rect,
                     ));
@@ -773,7 +828,7 @@ impl<'a> GlyphonTextEdit<'a> {
                             ui,
                             cx,
                             egui::Rangef::new(rect.min.y + 2.0, rect.max.y - 2.0),
-                            visuals.text_color().gamma_multiply(alpha),
+                            caret_col.gamma_multiply(alpha),
                         );
                     },
                 );
@@ -884,11 +939,45 @@ fn hit_test_buffer(buffer: &glyphon::Buffer, x: f32, _y: f32) -> usize {
     0
 }
 
+/// glyphon blends straight alpha; egui's `Color32` stores premultiplied RGBA.
+fn glyphon_color(c: Color32) -> glyphon::Color {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    glyphon::Color::rgba(r, g, b, a)
+}
+
+/// Map a UTF-8 byte offset in `real_text` to the corresponding byte offset in a
+/// password-masked buffer where every scalar is replaced by `mask_char`.
+fn mask_real_to_paint_byte(real_text: &str, real_byte: usize, mask_char: char) -> usize {
+    let clamped = real_byte.min(real_text.len());
+    real_text[..clamped].chars().count() * mask_char.len_utf8()
+}
+
+/// Inverse of [`mask_real_to_paint_byte`]: map a byte offset in the masked
+/// buffer back to a char boundary byte offset in `real_text`.
+fn mask_paint_to_real_byte(real_text: &str, paint_byte: usize, mask_char: char) -> usize {
+    let mask_len = mask_char.len_utf8().max(1);
+    real_text
+        .char_indices()
+        .nth(paint_byte / mask_len)
+        .map(|(i, _)| i)
+        .unwrap_or(real_text.len())
+}
+
+fn set_edit_text(
+    buf: &mut glyphon::Buffer, text: &str, mono_family: Option<&'static str>, points: f32,
+) {
+    if let Some(family) = mono_family {
+        set_mono_text(buf, text, family);
+    } else {
+        set_sans_text(buf, text, points);
+    }
+}
+
 /// Sets `text` in the system sans, spaced as [`crate::font::track`] spaces it,
 /// with emoji in the color font as labels draw them.
 fn set_sans_text(buf: &mut glyphon::Buffer, text: &str, points: f32) {
     use unicode_segmentation::UnicodeSegmentation as _;
-    let attrs = Attrs::new().family(Family::SansSerif);
+    let attrs = crate::font::attrs().family(Family::SansSerif);
     let emoji = Attrs::new().family(Family::Name("Twemoji Mozilla"));
     let spans = text.graphemes(true).map(|g| {
         if crate::widgets::glyphon_label::is_emoji_grapheme(g) {
@@ -898,6 +987,12 @@ fn set_sans_text(buf: &mut glyphon::Buffer, text: &str, points: f32) {
         }
     });
     buf.set_rich_text(spans, &attrs, Shaping::Advanced, None);
+}
+
+/// Sets `text` in the active monospace family using Lockbook's Apple hinting policy.
+fn set_mono_text(buf: &mut glyphon::Buffer, text: &str, family: &'static str) {
+    let attrs = crate::font::attrs().family(Family::Name(family));
+    buf.set_rich_text([(text, attrs.clone())], &attrs, Shaping::Advanced, None);
 }
 
 #[cfg(test)]
@@ -999,5 +1094,21 @@ mod tests {
             run("", 0, &[Event::Paste("line1\r\nline2\nline3\rline4".into())]),
             ("line1 line2 line3 line4".into(), 23, 23)
         );
+    }
+
+    #[test]
+    fn multibyte_password_mask_maps_real_and_paint_offsets() {
+        let text = "aé🔐z";
+        for mask in ['*', '•', '●'] {
+            let mlen = mask.len_utf8();
+            for (char_idx, (real_byte, _)) in text.char_indices().enumerate() {
+                let paint_byte = mask_real_to_paint_byte(text, real_byte, mask);
+                assert_eq!(paint_byte, char_idx * mlen);
+                assert_eq!(mask_paint_to_real_byte(text, paint_byte, mask), real_byte);
+            }
+            let end_paint = mask_real_to_paint_byte(text, text.len(), mask);
+            assert_eq!(end_paint, text.chars().count() * mlen);
+            assert_eq!(mask_paint_to_real_byte(text, end_paint, mask), text.len());
+        }
     }
 }

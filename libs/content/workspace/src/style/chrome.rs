@@ -508,6 +508,7 @@ pub mod phosphor {
     /// Import / download.
     pub const DOWNLOAD_SIMPLE: &str = "\u{e20c}";
     /// Window chrome (borderless title bar).
+    pub const PLUS: &str = "\u{e3d4}";
     pub const MINUS: &str = "\u{e32a}";
     pub const SQUARE: &str = "\u{e45e}";
     /// Linux maximize / restore (two diagonal arrows).

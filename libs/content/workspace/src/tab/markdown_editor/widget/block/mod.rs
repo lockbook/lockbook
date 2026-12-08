@@ -911,7 +911,7 @@ impl MdRender {
         let fs = Arc::clone(&font_system);
         let mut cache = glyphon_cache.lock().unwrap();
         cache.get_or_shape(key, move || {
-            let attrs = glyphon::Attrs::new()
+            let attrs = crate::font::attrs()
                 .family(format.family.glyphon_family())
                 .weight(if format.bold { glyphon::Weight::BOLD } else { glyphon::Weight::NORMAL })
                 .style(if format.italic { glyphon::Style::Italic } else { glyphon::Style::Normal });

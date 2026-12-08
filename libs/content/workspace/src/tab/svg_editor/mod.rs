@@ -416,16 +416,22 @@ impl SVGEditor {
             self.handle_clip_input(ui);
         }
 
-        let has_click_outside_islands = ui.input(|r| {
-            r.events.iter().any(|e| match *e {
-                egui::Event::PointerButton { pos, button: _, pressed, modifiers: _ } => {
-                    pressed && !self.detect_islands_interaction(pos)
-                }
-                egui::Event::Touch { device_id: _, id: _, phase, pos, force: _ } => {
-                    phase == egui::TouchPhase::Start && !self.detect_islands_interaction(pos)
-                }
-                _ => false,
-            })
+        let own_layer = ui.layer_id();
+        let press_positions: Vec<egui::Pos2> = ui.input(|r| {
+            r.events
+                .iter()
+                .filter_map(|e| match *e {
+                    egui::Event::PointerButton { pos, pressed: true, .. } => Some(pos),
+                    egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. } => Some(pos),
+                    _ => None,
+                })
+                .collect()
+        });
+        let has_click_outside_islands = press_positions.into_iter().any(|pos| {
+            !ui.ctx()
+                .layer_id_at(pos)
+                .is_some_and(|top| top != own_layer)
+                && !self.detect_islands_interaction(pos)
         });
 
         let mut tool_context = ToolContext {

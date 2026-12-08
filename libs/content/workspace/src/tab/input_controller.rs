@@ -248,9 +248,21 @@ impl<A> InputController<A> {
             scroll_zoom_speed: o.input_options.scroll_zoom_speed,
         });
         let keyboard_enabled = self.keyboard_enabled(ui);
-        let mut controller_events = ui.input(|r| {
-            self.process_events(r.events.iter(), layout, scroll_units, keyboard_enabled)
-        });
+        let egui_ctx = ui.ctx().clone();
+        let own_layer = ui.layer_id();
+        let is_occluded = |pos: egui::Pos2| {
+            egui_ctx
+                .layer_id_at(pos)
+                .is_some_and(|top| top != own_layer)
+        };
+        let events = ui.input(|r| r.events.clone());
+        let mut controller_events = self.process_events_with_occlusion(
+            events.iter(),
+            layout,
+            scroll_units,
+            keyboard_enabled,
+            &is_occluded,
+        );
         let extended_controller_events =
             self.process_extended_events(ui.ctx().read_events(), layout);
         controller_events.extend(extended_controller_events);
@@ -331,17 +343,32 @@ impl<A> InputController<A> {
         }
     }
 
+    #[cfg(test)]
     fn process_events(
         &mut self, events: Iter<egui::Event>, layout: &LayoutContext, scroll_units: ScrollUnits,
         keyboard_enabled: bool,
+    ) -> Vec<InputControllerEvent<A>> {
+        self.process_events_with_occlusion(events, layout, scroll_units, keyboard_enabled, &|_| {
+            false
+        })
+    }
+
+    fn process_events_with_occlusion(
+        &mut self, events: Iter<egui::Event>, layout: &LayoutContext, scroll_units: ScrollUnits,
+        keyboard_enabled: bool, is_occluded: &dyn Fn(egui::Pos2) -> bool,
     ) -> Vec<InputControllerEvent<A>> {
         let events = dedupe_clipboard_events(events);
         self.is_touch_frame = false;
         let result: Vec<InputControllerEvent<A>> = events
             .into_iter()
             .filter_map(|event| {
-                let controller_event =
-                    self.ui_to_controller_event(event, layout, scroll_units, keyboard_enabled);
+                let controller_event = self.ui_to_controller_event(
+                    event,
+                    layout,
+                    scroll_units,
+                    keyboard_enabled,
+                    is_occluded,
+                );
 
                 if self.config.is_read_only
                     && !matches!(controller_event, Some(InputControllerEvent::ViewportChange(_)))
@@ -388,7 +415,7 @@ impl<A> InputController<A> {
 
     fn ui_to_controller_event(
         &mut self, event: &egui::Event, ctx: &LayoutContext, scroll_units: ScrollUnits,
-        keyboard_enabled: bool,
+        keyboard_enabled: bool, is_occluded: &dyn Fn(egui::Pos2) -> bool,
     ) -> Option<InputControllerEvent<A>> {
         let run_button =
             &MouseProps { button: ButtonType::Primary, modifiers: egui::Modifiers::NONE };
@@ -411,7 +438,11 @@ impl<A> InputController<A> {
 
                 let payload = ToolPayload { pos, force: None, id: None };
                 let button = MouseProps { button: button.into(), modifiers };
-                if pressed && !pos_collides_with_layout(pos, ctx) && ctx.draw_area.contains(pos) {
+                if pressed
+                    && !is_occluded(pos)
+                    && !pos_collides_with_layout(pos, ctx)
+                    && ctx.draw_area.contains(pos)
+                {
                     self.buttons.insert(button, (Instant::now(), pos));
 
                     if button == *run_button {
@@ -420,9 +451,12 @@ impl<A> InputController<A> {
 
                         return Some(InputControllerEvent::ToolStart(payload));
                     }
-                } else if button == *run_button {
+                } else if !pressed && button == *run_button && self.tool_running.is_some() {
+                    self.buttons.remove(&button);
                     self.tool_running = None;
                     return Some(InputControllerEvent::ToolEnd(payload));
+                } else if !pressed {
+                    self.buttons.remove(&button);
                 }
                 None
             }
@@ -444,6 +478,11 @@ impl<A> InputController<A> {
                     return Some(InputControllerEvent::ToolRun(payload));
                 }
 
+                if is_occluded(pos) {
+                    self.mouse_hover_pos = None;
+                    return None;
+                }
+
                 self.mouse_hover_pos = Some(pos);
                 self.update_hover_pos(ctx, pos, Instant::now());
 
@@ -457,7 +496,9 @@ impl<A> InputController<A> {
             }
             egui::Event::PointerGone => None,
             egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
-                if !self.can_viewport_change(self.mouse_hover_pos, ctx) {
+                if !self.can_viewport_change(self.mouse_hover_pos, ctx)
+                    || self.mouse_hover_pos.is_some_and(is_occluded)
+                {
                     return None;
                 }
                 // Convert the platform-reported delta into points. Windows precision

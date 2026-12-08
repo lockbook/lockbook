@@ -412,6 +412,20 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
     ui.add(Spacer::new(Space::Lg));
     section_label(ui, t, "Window");
     form_group(ui, t, |ui| {
+        let mut collapsed_idx = match app.settings.collapsed_sidebar {
+            crate::settings::CollapsedSidebarStyle::IconRail => 0,
+            crate::settings::CollapsedSidebarStyle::Hidden => 1,
+        };
+        if form_segmented(ui, t, "Collapsed sidebar", &["Icon rail", "Hidden"], &mut collapsed_idx)
+            .changed()
+        {
+            let style = if collapsed_idx == 0 {
+                crate::settings::CollapsedSidebarStyle::IconRail
+            } else {
+                crate::settings::CollapsedSidebarStyle::Hidden
+            };
+            queue.push(A::SetPrefCollapsedSidebar(style));
+        }
         let mut usage = app.settings.sidebar_usage;
         if form_toggle(ui, t, "Show usage in sidebar", &mut usage).changed() {
             queue.push(A::SetPrefSidebarUsage(usage));

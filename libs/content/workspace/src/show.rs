@@ -24,23 +24,70 @@ pub const SEARCH_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 
 impl Workspace {
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Response {
-        visuals::apply(ui.style_mut());
+    /// Advance per-frame workspace lifecycle (caches, background tasks, saves,
+    /// lb updates, tab persistence) without painting a tab body.
+    ///
+    /// Call this on frames where the host renders an alternate full-workspace
+    /// view (e.g. Recents or Shared) instead of [`Workspace::show`] so autosave,
+    /// close-save settlement, share invalidation, and cache rotation never stall.
+    pub fn tick(&mut self, ctx: &egui::Context) -> Response {
+        self.begin_frame_caches(ctx);
 
+        if self.ctx.input(|inp| !inp.raw.events.is_empty()) || self.ctx.has_events() {
+            self.core.app_foregrounded();
+        }
+
+        self.take_link_sheet_input();
+        self.process_bg_tasks();
+        self.process_lb_updates();
+        self.process_task_updates();
+        self.refit_to_names();
+        self.set_user_present();
+
+        self.update_window_title();
+        if self.take_sessions_changed() || self.out.tabs_changed || self.current_tab_changed {
+            self.cfg
+                .set_tabs(&self.tab_strip, &self.current_tab, &self.last_search);
+            self.current_tab_changed = false;
+        }
+
+        self.end_frame_caches(ctx);
+        mem::take(&mut self.out)
+    }
+
+    fn begin_frame_caches(&mut self, ctx: &egui::Context) {
         if let Some(cache) = self
             .ctx
             .data(|d| d.get_temp::<Arc<Mutex<GlyphonCache>>>(egui::Id::NULL))
         {
             cache.lock().unwrap().begin_frame();
         }
-        crate::font::poll(ui.ctx());
+        crate::font::poll(ctx);
         self.images.begin_frame();
-        crate::widgets::diagram_cache::DiagramCache::of(ui.ctx()).begin_frame();
-        crate::widgets::math::MathCache::of(ui.ctx()).begin_frame();
+        crate::widgets::diagram_cache::DiagramCache::of(ctx).begin_frame();
+        crate::widgets::math::MathCache::of(ctx).begin_frame();
         self.tabs.begin_frame();
         for slot in &self.tab_strip {
             self.tabs.promote(&slot.id);
         }
+    }
+
+    fn end_frame_caches(&mut self, ctx: &egui::Context) {
+        if let Some(cache) = self
+            .ctx
+            .data(|d| d.get_temp::<Arc<Mutex<GlyphonCache>>>(egui::Id::NULL))
+        {
+            cache.lock().unwrap().end_frame();
+        }
+        self.images.end_frame();
+        crate::widgets::diagram_cache::DiagramCache::of(ctx).end_frame();
+        crate::widgets::math::MathCache::of(ctx).end_frame();
+        self.tabs.end_frame();
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Response {
+        visuals::apply(ui.style_mut());
+        self.begin_frame_caches(ui.ctx());
 
         if self.ctx.input(|inp| !inp.raw.events.is_empty()) || self.ctx.has_events() {
             self.core.app_foregrounded();
@@ -89,16 +136,7 @@ impl Workspace {
             self.cfg.set_zoom_factor(zoom);
         }
 
-        if let Some(cache) = self
-            .ctx
-            .data(|d| d.get_temp::<Arc<Mutex<GlyphonCache>>>(egui::Id::NULL))
-        {
-            cache.lock().unwrap().end_frame();
-        }
-        self.images.end_frame();
-        crate::widgets::diagram_cache::DiagramCache::of(ui.ctx()).end_frame();
-        crate::widgets::math::MathCache::of(ui.ctx()).end_frame();
-        self.tabs.end_frame();
+        self.end_frame_caches(ui.ctx());
 
         mem::take(&mut self.out)
     }

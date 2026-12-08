@@ -3,32 +3,25 @@
 use lb::Uuid;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SidebarPane {
-    #[default]
-    Files,
+/// Smart destination opened in the main workspace (Model 1: sidebar tree stays anchored).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceSmartView {
     Recents,
     Shared,
 }
 
-impl SidebarPane {
-    pub const ALL: [Self; 3] = [Self::Files, Self::Recents, Self::Shared];
-
+impl WorkspaceSmartView {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Files => "Files",
             Self::Recents => "Recents",
-            // Titlebar tip + chrome: inbound pending shares only.
             Self::Shared => "Shared with me",
         }
     }
 
-    pub fn icon(self) -> &'static str {
-        use crate::components::phosphor;
+    pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Files => phosphor::FOLDER,
-            Self::Recents => phosphor::CLOCK,
-            Self::Shared => phosphor::USERS,
+            Self::Recents => "Recently edited documents across your vault",
+            Self::Shared => "Pending files and folders shared with you",
         }
     }
 }
@@ -289,7 +282,6 @@ pub enum CreateLoc {
 /// App-level intents. Widgets only enqueue; `apply` mutates.
 #[derive(Clone, Debug)]
 pub enum Action {
-    SelectPane(SidebarPane),
     ToggleSidebar,
     SelectFile(Uuid),
     /// Replace selection with ids (multi-select).
@@ -478,6 +470,7 @@ pub enum Action {
     SetPrefUpdateLinks(bool),
     SetPrefOpenInNewTab(bool),
     SetPrefSidebarUsage(bool),
+    SetPrefCollapsedSidebar(crate::settings::CollapsedSidebarStyle),
 
     /// Linux only — persisted; takes effect after restart.
     SetPrefAllowWayland(bool),
@@ -514,6 +507,12 @@ pub enum Action {
     ConfirmDeleteAccount,
     /// Sidebar Create chip / ⌘N — open create sheet (default Note).
     Create,
+    /// Sidebar `+` menu — open create sheet pre-selected to a specific file kind.
+    OpenCreateKind(CreateKind),
+    /// Open Recents / Shared in the workspace while keeping the sidebar tree anchored.
+    OpenWorkspaceView(WorkspaceSmartView),
+    /// Return from Recents / Shared workspace view back to open tabs.
+    CloseWorkspaceView,
     SaveAll,
 }
 
@@ -521,7 +520,6 @@ impl Action {
     /// Variant name only — safe for traces (no paths, secrets, or ids).
     pub fn name(&self) -> &'static str {
         match self {
-            Self::SelectPane(_) => "SelectPane",
             Self::ToggleSidebar => "ToggleSidebar",
             Self::SelectFile(_) => "SelectFile",
             Self::SetSelection(_) => "SetSelection",
@@ -629,6 +627,7 @@ impl Action {
             Self::SetPrefUpdateLinks(_) => "SetPrefUpdateLinks",
             Self::SetPrefOpenInNewTab(_) => "SetPrefOpenInNewTab",
             Self::SetPrefSidebarUsage(_) => "SetPrefSidebarUsage",
+            Self::SetPrefCollapsedSidebar(_) => "SetPrefCollapsedSidebar",
             Self::SetPrefAllowWayland(_) => "SetPrefAllowWayland",
             Self::NudgeAccept => "NudgeAccept",
             Self::RevealPhrase => "RevealPhrase",
@@ -652,6 +651,9 @@ impl Action {
             Self::OpenDeleteAccount => "OpenDeleteAccount",
             Self::ConfirmDeleteAccount => "ConfirmDeleteAccount",
             Self::Create => "Create",
+            Self::OpenCreateKind(_) => "OpenCreateKind",
+            Self::OpenWorkspaceView(_) => "OpenWorkspaceView",
+            Self::CloseWorkspaceView => "CloseWorkspaceView",
             Self::SaveAll => "SaveAll",
         }
     }

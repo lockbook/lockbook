@@ -1,40 +1,43 @@
-//! Recents sidebar pane.
+//! Recents workspace view (`Model 1`): two-line `kit::file_row::FileRow` rows
+//! grouped by time buckets inside a `kit::scroll::ScrollView`, with
+//! `MenuMotion::Paper` context menus.
 
-use egui::{Id, Rect, ScrollArea, Sense, Ui, pos2, vec2};
+use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 use lb::Uuid;
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::style::home_crumb;
 use workspace_rs::tab::{Destination, Place};
 
-use crate::components::domain::pins;
-use crate::components::{
-    FileRow, LIST_PAD, SECTION_GAP, SECTION_HEAD_GAP, Theme, TypeRole, context_menu,
-    paint_list_section, phosphor, with_overlay_scroll,
+use crate::components::ds::{
+    self, DesktopDs,
+    kit::button::SurfaceGround,
+    kit::controls::MenuEntry,
+    kit::file_row::{FileRow, FileRowState},
+    kit::scroll::{Edge, Extent, ScrollView},
+    kit::space::Space,
+    kit::sticky::RowGeom,
+    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
+use crate::components::{LIST_PAD, phosphor, remaining_height, ui_width};
 use crate::shell::ShellApp;
 use crate::shell::action::Action;
 use crate::shell::ops::is_saved_share;
-use crate::shell::prefs::recents_bucket;
+use crate::shell::prefs::{recents_bucket, relative_modified};
 
-use super::{FileCmd, RowGeom, TreeRowChrome, empty_state, paint_tree_file_row, row_type_icon};
+use super::empty_state;
 
-pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
+const SECTION_H_FIRST: f32 = 24.0;
+const SECTION_H_NEXT: f32 = 38.0;
+
+pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Action>) {
     app.ensure_recents_cache();
     if app.session.ready().is_none() {
         return;
     }
 
-    if let Some(ready) = app.session.ready() {
-        let pins = ready.pinned.clone();
-        let files = ready.workspace.files.read().unwrap();
-        pins::show(ui, t, &*files, &pins, &ready.workspace.account.username, queue);
-    }
-
-    // Clone row ids/meta once; paint path is virtualized (was full-list every frame).
     let docs = app.recents_cache.rows.clone();
-
     if docs.is_empty() {
-        empty_state(ui, t, "No recent documents");
+        empty_state(ui, ds, "No recent documents");
         return;
     }
 
@@ -44,184 +47,240 @@ pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<
         .map(|r| (r.selected.clone(), r.cursor))
         .unwrap_or_default();
 
-    // Layout strip: section headers + two-line docs. Heights declared up front
-    // (same contract as Shared / tree `RowGeom`) — not measured by painting.
-    let doc_h = FileRow::height_for(true);
+    let doc_h = ds.file.density.subtitle_height();
+    let row_gap = ds.file.row_gap.pts();
     let mut items: Vec<RecentItem> = Vec::with_capacity(docs.len() + 8);
     let mut last_bucket = "";
     for (i, (_, _, modified, _, _)) in docs.iter().enumerate() {
         let bucket = recents_bucket(*modified);
         if bucket != last_bucket {
             let had_prior = !last_bucket.is_empty();
-            items.push(RecentItem::Section { title: bucket, h: recents_section_h(had_prior) });
+            items.push(RecentItem::Section {
+                title: bucket,
+                h: if had_prior { SECTION_H_NEXT } else { SECTION_H_FIRST },
+            });
             last_bucket = bucket;
         }
         items.push(RecentItem::Doc { idx: i, h: doc_h });
     }
     let heights: Vec<f32> = items.iter().map(|it| it.h()).collect();
-    let geom = RowGeom::from_heights(&heights);
+    let geom = RowGeom::from_heights_with_gap(&heights, row_gap);
 
     let pad = LIST_PAD.pts();
-    let scroll_id = Id::unique("shell_recents_scroll");
-    with_overlay_scroll(ui, scroll_id, |ui| {
-        let out = ScrollArea::vertical()
-            .id_salt("shell_recents_scroll")
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, viewport| {
-                let content_min = ui.max_rect().min;
-                let view_screen =
-                    Rect::from_min_size(content_min + viewport.min.to_vec2(), viewport.size());
-                let view_clip = view_screen.intersect(ui.clip_rect());
-                ui.set_clip_rect(view_clip);
+    let full_w = ui_width(ui);
+    let view_h = remaining_height(ui).max(doc_h);
+    let scroll_id = ui.make_persistent_id("shell_recents_scroll");
 
-                let total_h = geom.total + pad * 2.0;
-                ui.allocate_exact_size(
-                    vec2(view_screen.width(), total_h.max(view_screen.height())),
-                    Sense::hover(),
-                );
+    ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
+        .extent(Extent::Fixed(view_h))
+        .cross(full_w)
+        .ground(ds.cs.neutral.app_bg())
+        .edges(Edge::Open, Edge::Open)
+        .tail(true)
+        .row(doc_h)
+        .show(ui, |ui, port| {
+            let viewport = port.viewport();
+            let content_min = ui.max_rect().min;
+            let view_screen = port.view;
+            let view_clip = view_screen.intersect(ui.clip_rect());
+            ui.set_clip_rect(view_clip);
 
-                let offset = viewport.min.y;
-                let view_bot = offset + viewport.height();
-                let inner_w = (view_screen.width() - pad * 2.0).max(1.0);
-                let text_left = view_screen.left() + pad;
+            let total_h = (geom.total + pad * 2.0).max(view_screen.height());
+            ui.allocate_exact_size(vec2(full_w, total_h), Sense::hover());
 
-                // Visible doc ids → saved-share (one lock, only rows we paint).
-                let mut visible_doc_ids: Vec<Uuid> = Vec::new();
-                for (i, item) in items.iter().enumerate() {
-                    let y0 = pad + geom.top(i);
-                    let y1 = y0 + item.h();
-                    if y1 < offset || y0 > view_bot {
-                        continue;
-                    }
-                    if let RecentItem::Doc { idx, .. } = item {
-                        visible_doc_ids.push(docs[*idx].0);
-                    }
+            let offset = viewport.min.y;
+            let view_bot = offset + viewport.height();
+            let inner_w = (full_w - pad * 2.0).max(1.0);
+            let text_left = view_screen.left() + pad;
+
+            let mut visible_doc_ids: Vec<Uuid> = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                let y0 = pad + geom.top(i);
+                let y1 = y0 + item.h();
+                if y1 < offset || y0 > view_bot {
+                    continue;
                 }
-                let saved_shares: std::collections::HashMap<Uuid, bool> = app
-                    .session
-                    .ready()
-                    .map(|r| {
-                        let me = r.workspace.account.username.as_str();
-                        let files = r.workspace.files.read().unwrap();
-                        visible_doc_ids
-                            .iter()
-                            .filter_map(|id| {
-                                files.get_by_id(*id).map(|f| {
-                                    (*id, is_saved_share(f, files.get_by_id(f.parent), me))
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                if let RecentItem::Doc { idx, .. } = item {
+                    visible_doc_ids.push(docs[*idx].0);
+                }
+            }
+            let saved_shares: std::collections::HashMap<Uuid, bool> = app
+                .session
+                .ready()
+                .map(|r| {
+                    let me = r.workspace.account.username.as_str();
+                    let files = r.workspace.files.read().unwrap();
+                    visible_doc_ids
+                        .iter()
+                        .filter_map(|id| {
+                            files
+                                .get_by_id(*id)
+                                .map(|f| (*id, is_saved_share(f, files.get_by_id(f.parent), me)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
-                for (i, item) in items.iter().enumerate() {
-                    let y0 = pad + geom.top(i);
-                    let y1 = y0 + item.h();
-                    if y1 < offset || y0 > view_bot {
-                        continue;
+            let any_menu = ds::is_any_popup_open(ui.ctx());
+            for (i, item) in items.iter().enumerate() {
+                let y0 = pad + geom.top(i);
+                let y1 = y0 + item.h();
+                if y1 < offset || y0 > view_bot {
+                    continue;
+                }
+                let top = content_min.y + y0;
+                match item {
+                    RecentItem::Section { title, h } => {
+                        paint_bucket_heading(ui, ds, title, text_left, top, *h, inner_w);
                     }
-                    let top = content_min.y + y0;
-                    match item {
-                        RecentItem::Section { title, h } => {
-                            let mut y = top;
-                            if *h > TypeRole::Body.line_height() + SECTION_HEAD_GAP.pts() + 0.5 {
-                                y += SECTION_GAP.pts();
-                            }
-                            paint_list_section(ui, t, title, pos2(text_left, y));
+                    RecentItem::Doc { idx, h } => {
+                        let (id, name, modified, crumbs, pinned) = &docs[*idx];
+                        let selected = selected_ids.contains(id) || cursor == Some(*id);
+                        let path = if crumbs.is_empty() { home_crumb() } else { crumbs.clone() };
+                        let rel = relative_modified(*modified);
+                        let rect = Rect::from_min_size(pos2(text_left, top), vec2(inner_w, *h));
+                        let row_id = ui.make_persistent_id(("shell_recents_row", *id));
+                        let menu_id = Id::unique(("shell_recents_menu", *id));
+                        let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
+
+                        let state = if selected {
+                            FileRowState::SelectedUnfocused
+                        } else if menu_open {
+                            FileRowState::ContextTarget
+                        } else {
+                            FileRowState::Rest
+                        };
+
+                        let icon = ds::file_icon_for(name, false, false);
+                        let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, name)
+                            .ground(SurfaceGround::Canvas)
+                            .subtitle(&path)
+                            .pinned(*pinned)
+                            .state(state)
+                            .hover_actions(&[phosphor::PUSH_PIN, phosphor::DOTS_THREE])
+                            .suppress_hover(any_menu && !menu_open)
+                            .id(row_id);
+                        if !rel.is_empty() {
+                            fr = fr.trailing_meta(&rel);
                         }
-                        RecentItem::Doc { idx, h } => {
-                            let (id, name, _mod, crumbs, pinned) = &docs[*idx];
-                            let selected = selected_ids.contains(id) || cursor == Some(*id);
-                            let path =
-                                if crumbs.is_empty() { home_crumb() } else { crumbs.clone() };
-                            let rect = Rect::from_min_size(pos2(text_left, top), vec2(inner_w, *h));
-                            let row_id = Id::unique("shell_recents_row").with(*id);
-                            // Docs only — always interactive (open).
-                            let chrome = TreeRowChrome::new(0).selected(selected);
-                            let resp = paint_tree_file_row(
-                                ui,
-                                t,
-                                name.clone(),
-                                row_type_icon(name, false, false),
-                                chrome,
-                                row_id,
-                                rect,
-                                rect,
-                                |r| r.subtitle(path),
-                            );
-                            if resp.clicked() && !resp.double_clicked() {
-                                queue.push(Action::OpenFile(*id));
-                            }
-                            if resp.middle_clicked() {
-                                queue.push(Action::OpenFileNewTab(*id));
-                            }
-                            let saved_share = saved_shares.get(id).copied().unwrap_or(false);
-                            let pinned = *pinned;
-                            if let Some(cmd) = context_menu::show(&resp, t, |e| {
-                                e.item(phosphor::ARROW_SQUARE_OUT, "Open", FileCmd::Open);
-                                e.item(
-                                    phosphor::APP_WINDOW,
-                                    "Open in New Tab",
-                                    FileCmd::OpenNewTab,
-                                );
-                                e.separator();
-                                e.item(phosphor::NOTE_PENCIL, "Create…", FileCmd::Create);
-                                e.separator();
-                                e.item(phosphor::PENCIL, "Rename…", FileCmd::Rename);
-                                e.item(
-                                    phosphor::PUSH_PIN,
-                                    if pinned { "Unpin" } else { "Pin" },
-                                    FileCmd::Pin,
-                                );
-                                e.item(phosphor::FOLDERS, "Move…", FileCmd::Move);
-                                e.item(phosphor::COPY, "Duplicate", FileCmd::Duplicate);
-                                e.separator();
-                                e.item(phosphor::USERS, "Share…", FileCmd::Share);
-                                e.item(phosphor::LINK, "Copy Link", FileCmd::CopyLink);
-                                e.item(phosphor::DOWNLOAD_SIMPLE, "Export…", FileCmd::Export);
-                                e.separator();
-                                if saved_share {
-                                    e.item(
-                                        phosphor::FOLDER_MINUS,
-                                        "Remove from Files…",
-                                        FileCmd::Delete,
-                                    );
-                                } else {
-                                    e.item_danger(phosphor::TRASH, "Delete…", FileCmd::Delete);
+                        if *pinned {
+                            fr = fr.hover_action_tint(0, ds.cs.warning().text_low());
+                        }
+
+                        let out = fr.paint_at(ui, rect, rect.intersect(view_clip));
+
+                        if let Some(act) = out.hover_action_clicked {
+                            match act {
+                                0 => queue.push(Action::TogglePin(*id)),
+                                1 => {
+                                    let trigger = out.hover_action_rect.unwrap_or(rect);
+                                    let anchor = pos2(trigger.left(), trigger.bottom() + 4.0);
+                                    ds::toggle_popup(ui.ctx(), menu_id, anchor, trigger);
                                 }
-                            }) {
+                                _ => {}
+                            }
+                        } else if out.resp.clicked() && !out.resp.double_clicked() {
+                            queue.push(Action::OpenFile(*id));
+                        }
+                        if out.resp.middle_clicked() {
+                            queue.push(Action::OpenFileNewTab(*id));
+                        }
+                        if out.resp.secondary_clicked() {
+                            let anchor = out
+                                .resp
+                                .interact_pointer_pos()
+                                .unwrap_or_else(|| rect.center());
+                            ds::open_popup(ui.ctx(), menu_id, anchor);
+                        }
+
+                        if ds::is_popup_open(ui.ctx(), menu_id) {
+                            let saved_share = saved_shares.get(id).copied().unwrap_or(false);
+                            let entries = build_recent_menu(*pinned, saved_share);
+                            if let Some(cmd) =
+                                ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries)
+                            {
                                 match cmd {
-                                    FileCmd::Open => queue.push(Action::OpenFile(*id)),
-                                    FileCmd::OpenNewTab => queue.push(Action::OpenFileNewTab(*id)),
-                                    FileCmd::Create => queue.push(Action::OpenCreate {
+                                    "open" => queue.push(Action::OpenFile(*id)),
+                                    "open_tab" => queue.push(Action::OpenFileNewTab(*id)),
+                                    "create" => queue.push(Action::OpenCreate {
                                         folder: None,
                                         alongside: Some(*id),
                                         is_folder: false,
                                     }),
-                                    FileCmd::Rename => queue.push(Action::OpenRename(*id)),
-                                    FileCmd::Pin => queue.push(Action::TogglePin(*id)),
-                                    FileCmd::Move => queue.push(Action::OpenMove(vec![*id])),
-                                    FileCmd::Duplicate => queue.push(Action::Duplicate(vec![*id])),
-                                    FileCmd::Share => queue.push(Action::OpenShare(*id)),
-                                    FileCmd::CopyLink => queue
-                                        .push(Action::CopyLink(Place::new(Destination::File(*id)))),
-                                    FileCmd::Export => queue.push(Action::Export(vec![*id])),
-                                    FileCmd::Delete => queue.push(Action::OpenDelete(vec![*id])),
+                                    "rename" => queue.push(Action::OpenRename(*id)),
+                                    "pin" => queue.push(Action::TogglePin(*id)),
+                                    "move" => queue.push(Action::OpenMove(vec![*id])),
+                                    "duplicate" => queue.push(Action::Duplicate(vec![*id])),
+                                    "share" => queue.push(Action::OpenShare(*id)),
+                                    "copy_link" => queue.push(Action::CopyLink(Place::new(
+                                        Destination::File(*id),
+                                    ))),
+                                    "export" => queue.push(Action::Export(vec![*id])),
+                                    "delete" => queue.push(Action::OpenDelete(vec![*id])),
                                     _ => {}
                                 }
                             }
                         }
                     }
                 }
-            });
-        ((), out.state.clamped_offset().y, out.id)
-    });
+            }
+        });
 }
 
-/// Pitch for a Recents section label (matches [`SECTION_GAP`] + header).
-fn recents_section_h(had_prior: bool) -> f32 {
-    let head = TypeRole::Body.line_height() + SECTION_HEAD_GAP.pts();
-    if had_prior { SECTION_GAP.pts() + head } else { head }
+fn paint_bucket_heading(
+    ui: &Ui, ds: &DesktopDs, title: &str, left: f32, top: f32, h: f32, max_w: f32,
+) {
+    let upper = title.to_ascii_uppercase();
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &upper,
+        10.5,
+        14.0,
+        Weight::Strong,
+        ds.cs.muted_text,
+        max_w,
+        1,
+        false,
+        false,
+    );
+    let baseline_y = top + h - Space::S8.pts();
+    paint_on_baseline(ui.painter(), sh, m, left + Space::S8.pts(), baseline_y);
+}
+
+fn build_recent_menu(pinned: bool, saved_share: bool) -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::item("open", Some(phosphor::ARROW_SQUARE_OUT), true, "Open", None),
+        MenuEntry::item("open_tab", Some(phosphor::APP_WINDOW), false, "Open in New Tab", None),
+        MenuEntry::Separator,
+        MenuEntry::item("create", Some(phosphor::NOTE_PENCIL), true, "Create…", None),
+        MenuEntry::Separator,
+        MenuEntry::item("rename", Some(phosphor::PENCIL), true, "Rename…", None),
+        MenuEntry::item(
+            "pin",
+            Some(phosphor::PUSH_PIN),
+            true,
+            if pinned { "Unpin" } else { "Pin" },
+            None,
+        ),
+        MenuEntry::item("move", Some(phosphor::FOLDERS), false, "Move…", None),
+        MenuEntry::item("duplicate", Some(phosphor::COPY), false, "Duplicate", None),
+        MenuEntry::Separator,
+        MenuEntry::item("share", Some(phosphor::USERS), true, "Share…", None),
+        MenuEntry::item("copy_link", Some(phosphor::LINK), false, "Copy Link", None),
+        MenuEntry::item("export", Some(phosphor::DOWNLOAD_SIMPLE), false, "Export…", None),
+        MenuEntry::Separator,
+        if saved_share {
+            MenuEntry::item(
+                "delete",
+                Some(phosphor::FOLDER_MINUS),
+                true,
+                "Remove from Files…",
+                None,
+            )
+        } else {
+            MenuEntry::danger("delete", Some(phosphor::TRASH), "Delete…", None)
+        },
+    ]
 }
 
 #[derive(Clone, Copy)]
