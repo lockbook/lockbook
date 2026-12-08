@@ -2910,9 +2910,10 @@
 .a-writing .a-feature-icon{display:grid;place-items:center;flex:0 0 40px;width:40px;height:40px;border-radius:50%;background:var(--a-surface);color:var(--a-primary);transition:background-color var(--a-motion-effects-time) var(--a-motion-effects),color var(--a-motion-effects-time) var(--a-motion-effects)}
 .a-writing [aria-selected="true"] .a-feature-icon{background:var(--a-primary);color:var(--a-on-primary)}
 .a-writing .a-feature-copy{flex:1;min-width:0}
-.a-writing .a-feature-label{display:block;font-size:20px;line-height:28px;font-weight:var(--a-weight-emphasized);color:inherit}
-.a-writing .a-tour-options small{display:block;max-height:0;margin:0;overflow:hidden;opacity:0;font-size:14px;line-height:20px;font-weight:var(--a-weight-regular);color:var(--a-muted);transition:max-height var(--a-motion-spatial-time) var(--a-motion-spatial),opacity var(--a-motion-effects-time) var(--a-motion-effects),margin var(--a-motion-spatial-time) var(--a-motion-spatial)}
-.a-writing .a-tour-options [aria-selected="true"] small{max-height:44px;margin-top:4px;opacity:1}
+.a-writing .a-tour-options .a-feature-label{display:block;font-size:20px;line-height:28px;font-weight:var(--a-weight-emphasized);color:inherit}
+.a-writing .a-tour-options small{display:block;height:20px;max-height:none;margin:4px 0 0;overflow:hidden;opacity:0;font-size:14px;line-height:20px;font-weight:var(--a-weight-regular);color:var(--a-muted);transition:opacity var(--a-motion-effects-time) var(--a-motion-effects)}
+/* Reserve supporting text space even when hidden, so pointer targets never move. */
+.a-writing .a-tour-options [aria-selected="true"] small{opacity:1}
 .a-feature-arrow{flex:none;opacity:0;transition:opacity var(--a-motion-effects-time) var(--a-motion-effects)}
 .a-writing [aria-selected="true"] .a-feature-arrow{opacity:1}
 .a-writing .a-note-preview{
@@ -2927,6 +2928,7 @@
 @media(max-width:1000px){
   .a-writing .a-editor-tour{grid-template-columns:320px minmax(0,1fr);gap:24px}
   .a-writing .a-note-preview{padding:24px;height:560px}
+  .a-writing .a-tour-options small{height:40px}
   .a-writing .a-section-head h2{font-size:32px;line-height:40px}
 }
 @media(max-width:700px){
@@ -2936,7 +2938,7 @@
   .a-writing .a-tour-options button{gap:10px;padding:12px;min-height:64px;border:0;border-radius:16px;background:var(--a-bg)}
   .a-writing .a-feature-icon{flex-basis:32px;width:32px;height:32px}
   .a-writing .a-feature-icon svg{width:20px;height:20px}
-  .a-writing .a-feature-label{font-size:15px;line-height:20px}
+  .a-writing .a-tour-options .a-feature-label{font-size:15px;line-height:20px}
   .a-writing .a-tour-options small,.a-feature-arrow{display:none}
   .a-writing .a-note-preview{height:auto;aspect-ratio:4/5;padding:20px;border-radius:24px}
   .a-writing .a-example{width:100%;height:100%}
