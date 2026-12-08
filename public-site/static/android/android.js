@@ -396,19 +396,19 @@
     });
   });
 
-  // One shared preview responds to hover, keyboard focus, and touch/click.
+  // One shared preview responds to hover and keyboard focus; list rows do not perform a click action.
   const tour = document.querySelector('[data-editor-tour]');
   if (tour) {
-    const buttons = Array.from(tour.querySelectorAll('[data-feature]'));
-    const panels = buttons.map(button => document.getElementById(button.getAttribute('aria-controls')));
+    const rows = Array.from(tour.querySelectorAll('[data-feature]'));
+    const panels = rows.map(row => document.getElementById(row.getAttribute('aria-controls')));
     let active = 0;
-    function select(index, replay = false) {
-      if (index === active && !replay) return;
+    function select(index) {
+      if (index === active) return;
       const changed = index !== active;
       active = index;
-      buttons.forEach((button, i) => {
-        button.setAttribute('aria-selected', String(i === index));
-        button.tabIndex = i === index ? 0 : -1;
+      rows.forEach((row, i) => {
+        if (i === index) row.setAttribute('aria-current', 'true');
+        else row.removeAttribute('aria-current');
         panels[i].hidden = i !== index;
         panels[i].classList.toggle('is-current', i === index);
         if (i !== index) {
@@ -425,21 +425,20 @@
         move(panels[index], 'fastEffects', 'opacity', p => ({ opacity: .8 + .2 * p }));
       }
     }
-    buttons.forEach((button, index) => {
-      button.addEventListener('pointerenter', event => {
+    rows.forEach((row, index) => {
+      row.addEventListener('pointerenter', event => {
         if (event.pointerType === 'mouse' || event.pointerType === 'pen') select(index);
       });
-      button.addEventListener('focus', () => select(index));
-      button.addEventListener('click', () => select(index, true));
-      button.addEventListener('keydown', event => {
+      row.addEventListener('focus', () => select(index));
+      row.addEventListener('keydown', event => {
         let next;
-        if (['ArrowDown', 'ArrowRight'].includes(event.key)) next = (index + 1) % buttons.length;
-        if (['ArrowUp', 'ArrowLeft'].includes(event.key)) next = (index - 1 + buttons.length) % buttons.length;
+        if (['ArrowDown', 'ArrowRight'].includes(event.key)) next = (index + 1) % rows.length;
+        if (['ArrowUp', 'ArrowLeft'].includes(event.key)) next = (index - 1 + rows.length) % rows.length;
         if (event.key === 'Home') next = 0;
-        if (event.key === 'End') next = buttons.length - 1;
+        if (event.key === 'End') next = rows.length - 1;
         if (next === undefined) return;
         event.preventDefault();
-        buttons[next].focus();
+        rows[next].focus();
       });
     });
   }
