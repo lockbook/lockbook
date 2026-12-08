@@ -1865,7 +1865,7 @@
   --a-outline: #383838;
   background: #000;
   color: var(--a-ink);
-  padding-block: 80px;
+  padding-block: 104px;
   border-radius: 40px
 }
 
@@ -1875,20 +1875,8 @@
 
 .a-crypto-heading {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 64px;
-  align-items: end
-}
-
-.a-crypto-heading p {
-  color: var(--a-muted);
-  font-size: 16px;
-  line-height: 24px;
-  max-width: 48ch
-}
-
-.a-crypto-heading .a-text-link {
-  margin-top: 16px
+  justify-items: center;
+  text-align: center
 }
 
 [data-crypto-text] {
@@ -1957,13 +1945,8 @@
 
 @media(max-width:700px) {
   .a-privacy {
-    padding-block: 56px;
+    padding-block: 72px;
     border-radius: 28px
-  }
-
-  .a-crypto-heading {
-    grid-template-columns: 1fr;
-    gap: 24px
   }
 
   .a-privacy-points {
