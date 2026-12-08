@@ -1863,11 +1863,10 @@
   --a-muted: #b8b8b8;
   --a-primary: #e0e0e0;
   --a-outline: #383838;
-  display: flex;
-  align-items: center;
   background: #000;
   color: var(--a-ink);
-  min-height: calc(100svh - var(--a-nav-height))
+  padding-block: 80px;
+  border-radius: 40px
 }
 
 .a-crypto-content {
@@ -1957,6 +1956,11 @@
 }
 
 @media(max-width:700px) {
+  .a-privacy {
+    padding-block: 56px;
+    border-radius: 28px
+  }
+
   .a-crypto-heading {
     grid-template-columns: 1fr;
     gap: 24px
