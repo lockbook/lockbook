@@ -98,7 +98,10 @@ impl Network {
         let body = body_for(serialized_request);
         let sent = self
             .client
-            .request(T::METHOD, format!("{}{}", url, T::ROUTE).as_str())
+            .request(
+                reqwest::Method::from_bytes(T::METHOD.as_str().as_bytes()).unwrap_or_default(),
+                format!("{}{}", url, T::ROUTE).as_str(),
+            )
             .body(body)
             .header("Accept-Version", client_version)
             .header(WIRE_FORMAT_HEADER, wire_format.as_str())
