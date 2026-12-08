@@ -1,262 +1,145 @@
-Hey welcome to lockbook's public site. 
+# Lockbook public site
 
-technologies used:
-- [zola](https://www.getzola.org/): a static website generator to power the blog 
-- [trunk](https://trunkrs.dev/): packages workspace into a wasm build 
-- [tailwind](https://trunkrs.dev/): css styling
+The site uses Zola for pages and the blog, Trunk for the WASM editor/canvas,
+and mdBook for documentation. The Android landing page has its own CSS and
+JavaScript; it adds no browser framework or animation dependency.
 
-## Build 
+## Build and preview
 
-to build the website, use trunk to package workspace into a wasm binary included in a html page. then this html page is used as a zola template to be leveraged in zola static site generation pipeline. 
-All of this can be done though `./build.sh` which will also start a development server on [http://localhost:5500/](http://localhost:5500/)
+Install Rust/Cargo, a C compiler, Zola, Trunk, and mdBook. Add the
+`wasm32-unknown-unknown` Rust target. `setup_macos.sh` installs the existing
+macOS build tools.
 
-ensure that you have `trunk`, `zola` and added `wasm` as rust compilation target. this can be done through `./setup_macos.sh`
+From `public-site/`:
 
-To build the HTML and docs without rebuilding WASM or starting a server, run
-`sh scripts/build-content.sh`. This requires Rust/Cargo, Zola, and mdBook.
-Both production and staging deployment scripts use the same content build. CI's
-existing Rust toolchain builds and tests the `lb-site-assets` helper; no Python,
-Pillow, external image commands, or system fonts are needed. The `webp` crate
-builds its bundled encoder with a C compiler (included in CI's Nix shell).
+```sh
+./build.sh
+```
 
-Every content build generates responsive WebPs and the Android social card before
-building HTML, then copies them into `public/android/`. Missing inputs or undersized
-captures fail the build instead of publishing stale images. Only original captures
-are tracked; generated images live in the ignored `public/` output.
+This builds WASM, HTML, responsive images, and documentation, then starts a
+local server at http://localhost:5500/.
 
-The helper uses `image` for Lanczos resizing, `webp` for quality-86 WebP encoding, and `resvg`
-with the repository's Nunito font for the social card. To generate images alone:
+For HTML, images, and documentation only, without rebuilding WASM or starting
+a server:
+
+```sh
+sh scripts/build-content.sh
+```
+
+This command requires no Node, npm, Python, system fonts, or external image
+programs. It temporarily copies documentation into `.docs/` for Zola's
+`load_data`, then removes that directory on exit.
+
+## Image generation
+
+Every content build runs the Rust `lb-site-assets` helper. It generates WebP
+variants and the Android social card into a temporary directory, builds Zola,
+then copies the generated assets into `public/android/`. Generated files are
+not tracked in Git.
+
+| Input | Output widths |
+| --- | --- |
+| `static/android/after-hours/hero-{light,dark}.png` | 320, 640, 960 px |
+| `static/android/after-hours/canvas-{light,dark}.png` | 400, 800, 1200 px |
+| `static/shots/mac-editor.png` | 640, 1280, 1600 px |
+
+Replacing an input regenerates its variants on the next build. Inputs must be
+at least as wide as their largest output; missing or undersized inputs fail
+the build. The social card uses the light hero capture and the repository's
+Nunito font, so rendering does not depend on CI's installed fonts.
+
+The helper uses `image` for resizing, `webp` for quality-86 encoding, and
+`resvg` for the social card. The WebP encoder needs a C compiler, provided by
+`stdenv.cc` in CI's Nix shell.
+
+From the repository root:
 
 ```sh
 cargo run --locked --release -p lb-site-assets
+cargo test --locked -p lb-site-assets
 ```
 
-Run its regression tests with `cargo test --locked -p lb-site-assets`.
+## Android page
+
+- URL: `/android/`
+- Page metadata and FAQ content: `content/android.md`
+- HTML and structured data: `templates/android.html` and `templates/android-seo.html`
+- Styles and interactions: `static/android/android.css` and `android.js`
+- Final videos, JPEG posters, and image build inputs: `static/android/after-hours/`
+- CLI transcript data: `static/android/cli-demo.json`
+
+The editor demos use final light/dark MP4s and matching JPEG posters. All five
+features need both themes. For example, `callouts-light.jpg` is the light-mode
+poster for the Callouts demo: it displays before playback, when autoplay is
+blocked, and for reduced-motion visitors. Keep each poster alongside its video.
+The script chooses the system theme before assigning either URL, so dark-mode
+visitors do not download the light version first. Only the current visible
+recording plays; hidden/backgrounded demos pause.
+
+Recording scripts, intermediate captures, campaign notes, and one-time shape
+or color-generation tools are not part of the site. Notebook content is synced
+in Lockbook. Shape SVGs and harmonized logo colors are final checked-in assets;
+builds do not extract colors or regenerate icons.
+
+Google Sans and Roboto are self-hosted Latin variable WOFF2 files in
+`static/fonts/`, using `font-display: swap`. Google Sans is about 36 KB. Keeping
+fonts on the site's origin avoids third-party font requests and extra host
+connections. Their SIL Open Font License notices accompany the files.
+
+The page uses Material 3 Expressive typography and sampled spring curves for
+CSS and Web Animations. Reduced-motion preferences disable spatial animation
+and video autoplay. Feature rows respond to hover and keyboard focus; inactive
+labels are centered, then move upward to reveal supporting copy. Row dimensions
+stay fixed during transitions. FAQs progressively enhance native `<details>`.
+
+The navbar stays visible in the hero, hides on downward scroll after the hero,
+and reappears on upward scroll or keyboard focus. Its download action becomes
+available 80 px past the hero and fades without changing layout. Navbar links
+use the current tab; other page links open new tabs with `noopener noreferrer`,
+and third-party links also use `nofollow`.
+
+Asset notices are consolidated in `static/android/third-party-notices.txt`,
+linked under Legal on the Android page. This keeps attribution and one copy of
+the Apache license available without long credit paragraphs beneath the footer.
 
 ## Search and sharing metadata
 
-Zola page titles and descriptions come from each content file's front matter.
-The homepage title and shared preview image are configured in `config.toml`.
-The base template uses these values for search descriptions, canonical URLs,
-Open Graph, and Twitter cards.
+Zola titles and descriptions come from content front matter. Global defaults
+are in `config.toml`; `templates/base.html` renders canonical, Open Graph, and
+Twitter metadata. Android application, organization, breadcrumb, and FAQ JSON-LD
+are in `templates/android-seo.html`. FAQ answers share one source with the visible
+page in `content/android.md`.
 
-Documentation uses mdBook's chapter titles and the shared description in
-`../docs/book.toml`. Its `theme/head.hbs` adds sharing metadata and gives the
-duplicate `docs/book.html` and docs index the canonical URL
-`https://lockbook.net/docs/`. Other chapters keep their existing URLs without
-custom canonical tags or per-chapter descriptions.
-
-Zola's `templates/sitemap.xml` includes the docs by reading the existing
-Markdown chapter links in `../docs/SUMMARY.md`. The build temporarily copies
-the docs into `.docs/` because Zola restricts file reads to its site directory.
-Empty chapters are skipped; print, table of contents, and error pages are not
-in that chapter list. No separate chapter registry or HTML postprocessing is
-needed.
+The sitemap includes documentation chapters from `docs/SUMMARY.md`. mdBook's
+`docs/theme/head.hbs` supplies documentation sharing metadata. Duplicate docs
+index/print pages use the docs root canonical URL.
 
 ## Deploy
 
-to deploy to gcp, run `./build.sh --deploy`
+```sh
+./build.sh --deploy
+```
 
-you might have to setup gcloud auth `gcloud auth login`
+Authenticate with Google Cloud first. Production and staging use the same
+content-build script. `.github/workflows/public-site.yml` runs image-generator
+tests before building and deploying to the existing Google Cloud Storage bucket.
 
-## Android landing page
+The Android GitHub Pages preview is a separately published built snapshot:
+https://ad-tra.github.io/lockbook-android-preview/android/
 
-The Android sales page is `/android/`, from `content/android.md` and
-`templates/android.html`. Its styles, feature examples, and theme previews are
-scoped to the page in `static/android/`. Build it with the content build command
-above; no WASM rebuild is required. Serve `public/` to preview it locally.
+Its assets use the `/lockbook-android-preview/` prefix, links to other Lockbook
+pages use `https://lockbook.net`, and preview metadata is `noindex`. Production
+canonical URLs remain on lockbook.net. Pushing source changes does not
+automatically update that preview.
 
-The current page uses After Hours editor recordings from Pixel 8 Pro and a
-portrait Pixel Tablet canvas capture. Media and regeneration instructions are
-listed below. Earlier Kyoto captures and unused campaign source artifacts have
-been removed.
+## Homepage mobile editor recording
 
-### Android visual language
-
-Follow Material 3 Expressive for this page's typography and motion. The page
-self-hosts Latin variable Google Sans, with Roboto as its fallback. Both SIL Open
-Font Licenses are alongside the webfonts in `static/fonts/`. The hero enlarges the
-highlight and budget table from the real note capture as decorative overlays. Use the Material display, title, body, and label
-roles in `android.css`: regular text at 400, emphasized display/headline text at
-500, and emphasized control labels at 700. Keep section eyebrows out of the page.
-Use a flower backplate behind the hero phone, on an isolated pseudo-element so
-the screenshot and its popouts stay unclipped. Vary silhouettes from the Material
-shape catalogue throughout the page.
-
-Shape backplates are static SVGs exported from the official
-[AndroidX MaterialShapes definitions](https://github.com/androidx/androidx/blob/androidx-main/compose/material3/material3/src/commonMain/kotlin/androidx/compose/material3/MaterialShapes.kt)
-using AndroidX Graphics Shapes 1.0.1. The SVG view boxes use the curves' actual
-bounds, so background plates fill their layout boxes. Apache-2.0 attribution and
-license are in `static/android/shapes/`. There is no browser geometry dependency.
-
-| Placement | Catalogue shape |
-| --- | --- |
-| Hero | Flower |
-| Drawing backdrop | Slanted |
-| File format badges | Circle, diamond, fan |
-| Color choices | Circle, four-leaf clover, flower |
-| Final download panel | Clamshell, with a very-sunny logo badge |
-
-Masks apply to background plates, so screenshots, text, focus rings, and hit
-areas retain their normal bounds. Pricing uses regular rounded panels to keep
-plan comparisons aligned.
-
-Motion uses the [AndroidX Expressive spring tokens](https://github.com/androidx/androidx/blob/androidx-main/compose/material3/material3/src/commonMain/kotlin/androidx/compose/material3/tokens/ExpressiveMotionTokens.kt),
-sampled for CSS timing curves and Web Animations. Spatial changes may settle
-with a small overshoot; color and opacity use critically damped effects springs.
-The reference for type is [Material's type scale](https://m3.material.io/styles/typography/type-scale-tokens).
-
-| Interaction | Starts | Motion and relationship |
-| --- | --- | --- |
-| Hero product stage | On load | One slow spatial spring from 96% to full size; the screenshot travels with its backdrop. |
-| Feature selection | On click or keyboard input | A fast spatial spring moves the selected surface; the new example starts at the same time with 12px of spatial travel and a fast opacity effect. |
-| Buttons and color choices | On press | Fast spatial press/shape feedback; effects springs handle color changes. |
-
-Copy, screenshots within their stages, and section headings do not animate
-independently. There are no scroll reveals or idle loops. Feature examples
-reserve the tallest panel's height, so tab changes do not move the page.
-Rapid selections cancel the previous transition from its current position.
-Reduced-motion users get immediate changes and no spatial motion. Judge the
-selection surface's settle in the browser; a still screenshot cannot show it.
-
-## Mobile editor recording
-
-Devices whose primary pointer supports both hover and fine input keep the
-interactive demo. Other devices show a 30-second recording of the real WASM
-editor typing a partitioned todo list, reordering a task, and folding a section.
-This choice uses `(hover: hover) and (pointer: fine)`, independent of screen size.
-The recording follows the page's light/dark theme and includes a pause button;
-reduced-motion users see the completed note as a still image.
-
-To regenerate it, serve a built site locally, install Playwright and Pillow in
-your tooling environment, then run from `public-site`:
+The homepage's separate WASM editor recording can be refreshed with the
+existing `scripts/capture-editor-demo.cjs` and `scripts/encode-editor-demo.py`.
+These require their own Playwright/Pillow capture environment and are not run
+by the content build:
 
 ```sh
 node scripts/capture-editor-demo.cjs http://127.0.0.1:5500 /tmp/editor-demo
 python3 scripts/encode-editor-demo.py /tmp/editor-demo static/demos
 ```
-
-Set `CHROME_EXECUTABLE` to use an installed Chrome, or install Playwright's
-Chromium. The capture uses the existing `/wasm/` files and real keyboard/mouse
-input, clears the initial demo text, and verifies the resulting Markdown.
-The recording uses 70 ms per ordinary character and 150 ms per Markdown syntax
-character. The link URL is inserted with a real clipboard paste event.
-A recording-only pointer overlay follows the actual mouse events and
-shows clicks and dragging. Change the typing sequence in
-`capture-editor-demo.cjs` to make a new take.
-
-The organization example uses a nested list and the same Material folder,
-document, drawing, and PDF paths as the Android app (`static/android/icons.svg`).
-Its three format cards reveal once when the section midpoint reaches the viewport
-midpoint: 0/80/140 ms offsets,
-24/18/12 px rises, with Material spatial and effects springs. The section and file
-list remain still; reduced motion and no-JavaScript render all cards immediately.
-
-Folder and file preview rows are keyboard-accessible buttons with Material state
-layers. Activating one shows an inverse-surface snackbar with a Google Play link.
-It closes after ten seconds, pauses while hovered or focused, and supports an
-explicit dismiss button and Escape without moving focus on arrival.
-
-The Android section groups offline access, biometric lock, and system colors
-under one native-Android heading. Its palette picker sits with the color feature.
-Feature icons use Material offline_pin, fingerprint, and palette; their Apache-2.0
-license is in `static/android/material-icons-LICENSE.txt`.
-
-The trust strip below the Android hero links to GitHub stars, the Unlicense,
-and the security documentation. The 400+ star milestone was verified against
-GitHub's 448 stars on 26 November 2026; it is static and makes no third-party
-requests from the page. Update it when a new milestone is verified.
-
-The native Android features use one connected Material list: 4 px row gaps and
-inner corners, 28 px outside corners, leading icon slots, 16/24 headline and 14/20
-supporting text. The introduction is unframed; the palette controls remain in the
-color row. Rows are semantic list items, with only the color controls interactive.
-
-The trust strip also displays the team-supplied server file/metadata count of
-196,683 (26 November 2026), as a static metric rather than a fabricated source
-link. Its three reference links open new tabs with noopener/noreferrer and
-accessible labels. Trust items have no hover treatment; keyboard focus remains.
-
-The privacy section inherits the page palette. Its
-headline scrambles once on entering view, then resolves to “A private notebook
-we can’t read.” within two seconds. Supporting copy and links stay readable. Hidden visual overlays reserve
-no layout space; the unchanged original copy stays available to screen readers.
-Reduced motion
-and no JavaScript show readable text immediately. Leaving the viewport,
-backgrounding the tab, focusing a link, or enabling reduced motion settles an
-active sequence and releases its animation frame. There is no sync diagram.
-
-The Android navbar uses Google's official flat Android robot SVG from
-https://developer.android.com/static/images/brand/android-head_flat.svg after
-“Lockbook for”. Its attribution and CC BY 3.0 link appear in the Android footer.
-The accessible home-link label includes Android; narrow-screen download copy is
-shortened to preserve the platform marker.
-
-### GitHub Pages preview
-
-A public snapshot of the Android page is hosted at
-https://ad-tra.github.io/lockbook-android-preview/android/ from the `gh-pages`
-branch of https://github.com/ad-tra/lockbook-android-preview. This is a built
-preview, not an automatic deployment of this source checkout. It includes only
-the Android HTML, its images/styles/scripts, fonts, favicons, and desktop capture.
-Preview asset paths are prefixed with `/lockbook-android-preview/`; links to
-other Lockbook pages use `https://lockbook.net`. A `.nojekyll` file enables plain
-static hosting. Preview HTML is marked noindex; production canonical URLs remain.
-
-The hero’s secondary action opens GitHub Releases to download an APK. On the
-Android page, external links open new tabs with noopener/noreferrer; local anchors
-and lockbook.net links remain in the current tab. Feature screenshots have no
-full-size action or enlargement overlay.
-
-### Android media
-
-`static/android/after-hours/` contains only the hero and canvas images used by
-the page/build, plus final light/dark MP4 demos and their JPEG posters. Recording
-scripts, intermediate captures, campaign notes, and other production artifacts
-are kept outside this repository; the notebook content is synced in Lockbook.
-Photography credits remain in the page footer.
-
-Demos autoplay muted while active and visible, pause when hidden or backgrounded,
-and follow the system theme. Reduced-motion visitors see a still poster.
-
-Android production metadata includes a canonical URL, Open Graph and Twitter cards, and a 1200×630 social image. `templates/android-seo.html` contains the application, page, organization, breadcrumb, and FAQ schemas. FAQ text is maintained once in `content/android.md`; native `<details>` disclosures work without JavaScript. The preview stays noindex while canonical links point to lockbook.net.
-
-After replacing hero, canvas, or desktop captures, run the normal content build; responsive screenshots and the social card regenerate automatically. Capture widths must meet the largest `srcset` candidate: hero 960px, canvas 1200px, desktop 1600px. This prevents upscaling or mismatched width descriptors. The page uses WebP width descriptors and accurate `sizes`, retaining PNG fallbacks, native dimensions, lazy loading below the hero, and asynchronous decoding. The hero remains eager/high priority.
-
-FAQ motion progressively enhances native `<details>` with the Web Animations API. Answer height, opacity, and a 6px translation use the existing sampled Material Expressive springs; closing keeps the disclosure open until its animation finishes. Rapid reversals use the current rendered state, and reduced-motion changes settle directly into the requested state. No animation library is added.
-
-The devices section shows one centered laptop with a responsive real app screenshot and Android, Apple, Windows, and Linux platform marks. The agents section uses locally hosted Claude Code, Codex, and OpenCode SVGs, with provenance in `static/android/brands/icons-credits.json`.
-
-The CLI demo is a keyboard-accessible set of three tabs, using genuine command output captured from the isolated local demo account in `static/android/cli-demo.json`. It does not execute commands in the visitor’s browser or call an AI service. Commands and output animate together using the existing Material motion helpers. Premium scoped accounts link to the public documentation.
-
-The agents section has a centered H2, a full-width terminal, and three official harness logos on exported Material shape masks. The logo group enters once via IntersectionObserver and the existing Material spring sampler, with a 70ms stagger; reduced motion shows them immediately. The scoped-account guide is a semantic three-step list. Its decorative vertical rail follows the reader’s scroll position via a passive scroll listener and requestAnimationFrame, with ResizeObserver keeping marker positions accurate after reflow. Highlighted steps indicate reading position, not completed account setup.
-
-The navbar download stays hidden while the hero is visible. After the hero has scrolled completely out of view, it becomes available in the existing scroll-up navigation. The agents terminal and scope timeline share a two-column grid; the terminal sticks below the navbar until their parent ends. Narrow screens stack the two for readability.
-
-The floating tool shapes use precomputed Material colors derived from their SVG logos.
-`npm ci --prefix scripts/material-colors` installs the optional authoring dependencies;
-`npm --prefix scripts/material-colors run generate` regenerates the marked CSS block
-and `scripts/material-colors/colors.json` (source colors, asset hashes, and all tones).
-`build-content.sh` also regenerates these colors when those dependencies are installed.
-Without them, the committed CSS works as-is. No color extraction library runs in the browser.
-
-Extraction rasterizes each logo on transparency, quantizes opaque pixels with Google's
-Material Color Utilities, and harmonizes the selected color toward each blue, green,
-or clay theme. Neutral logos borrow a low-chroma theme tint. Light surfaces use HCT
-tone 92 and dark-mode surfaces tone 80, keeping black logo details readable. Logo
-artwork itself is unchanged. Cursor tracking and trailing shape transforms are preserved.
-
-Scroll entrances on the native feature list, pricing cards, and laptop stage use
-`data-scroll-reveal`. They run once with the existing sampled M3 Expressive springs:
-spatial damping ratio 0.8 / stiffness 380, effects damping ratio 1 / stiffness 1600
-(mass 1). Lists overlap by 65/110ms; the pricing pair by 90ms. No parent and child
-animate their entrances together. Keyboard focus reveals pending content immediately;
-reduced motion and no-JS visitors receive the normal visible content.
-
-On desktop viewports at least 1001px wide and 700px tall, the Markdown tour stays
-sticky while normal scrolling selects the five features. Each feature receives
-0.8 viewport heights (at least 560px) of scroll distance. A 24px boundary dead band
-avoids replay on small direction changes. Button and keyboard selection jump to
-that feature's scroll interval; wheel/pointer input can interrupt the jump. The
-section releases normally after the last interval. Small viewports, reduced motion,
-and no-JS use the manual tab layout. Scene changes use the existing Material springs.

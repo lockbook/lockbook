@@ -402,6 +402,7 @@ code,kbd,samp{font-family:var(--mono);font-size:.85em}
           <li><a href="/privacy-policy"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Privacy</a></li>
           <li><a href="/tos"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Terms</a></li>
           <li><a href="/delete-account"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Delete account</a></li>
+          {% if current_path == "/android/" %}<li><a href="/android/third-party-notices.txt" target="_blank" rel="noopener noreferrer">Third-party notices</a></li>{% endif %}
         </ul>
       </div>
     </div>

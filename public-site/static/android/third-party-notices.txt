@@ -1,3 +1,49 @@
+Third-party assets used on the Lockbook Android page
+===================================================
+
+Android robot
+-------------
+The Android robot is reproduced or modified from work created and shared by
+Google and used according to terms described in the Creative Commons 3.0
+Attribution License. Android is a trademark of Google LLC.
+Source: https://developer.android.com/static/images/brand/android-head_flat.svg
+License: https://creativecommons.org/licenses/by/3.0/
+
+Material shapes and icons
+------------------------
+Material shapes are SVG exports of AndroidX MaterialShapes, using AndroidX
+Graphics Shapes 1.0.1. Material icon paths are from Google's Material icons and
+Android app drawable resources. Exports retain the original shape geometry;
+icon paths use the page's current text color.
+Sources:
+https://github.com/androidx/androidx/tree/androidx-main/compose/material3
+https://github.com/google/material-design-icons
+License: Apache License, Version 2.0 (full text below).
+
+Platform and tool marks
+-----------------------
+Product names and logos are trademarks of their respective owners.
+Apple, Claude Code, Codex, OpenCode and Windows marks were obtained from
+Gil Barbara's logos collection (CC0-1.0): https://github.com/gilbarbara/logos
+Tux was created by Larry Ewing: https://isc.tamu.edu/~lewing/linux/
+Antigravity: https://antigravity.google/favicon.svg (background removed and
+viewBox cropped; original mark paths and colors preserved).
+
+Demo photography
+----------------
+Photographs are embedded in the app demonstrations, not endorsements.
+Notebook people and stories are fictional.
+ricardo rojas, Pexels photo 5403020:
+https://www.pexels.com/photo/close-up-of-person-hand-kneading-a-dough-5403020/
+Brett Sayles, Pexels photo 2475272:
+https://www.pexels.com/photo/photo-of-a-grey-concrete-building-during-night-time-2475272/
+License: https://www.pexels.com/license/
+
+Fonts
+-----
+Google Sans and Roboto use the SIL Open Font License, Version 1.1.
+Their copyright and license notices accompany the fonts in /fonts/.
+
 
                                  Apache License
                            Version 2.0, January 2004
