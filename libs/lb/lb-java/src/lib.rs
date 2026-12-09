@@ -66,19 +66,6 @@ pub extern "system" fn Java_net_lockbook_Lb_init<'local>(
     }
 }
 
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_net_lockbook_Lb_initTls<'local>(
-    env: JNIEnv<'local>, _class: JClass<'local>, context: JObject<'local>,
-) {
-    let mut env = unsafe { jni_022::EnvUnowned::from_raw(env.get_raw().cast()) };
-    env.with_env(|env| {
-        let context = unsafe { jni_022::objects::JObject::from_raw(env, context.as_raw().cast()) };
-        rustls_platform_verifier::android::init_with_env(env, context)
-    })
-    .resolve::<jni_022::errors::ThrowRuntimeExAndDefault>()
-}
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_net_lockbook_Lb_getDebugInfo<'local>(
     mut env: JNIEnv<'local>, class: JClass<'local>,
