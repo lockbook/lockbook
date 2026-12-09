@@ -18,10 +18,8 @@ use super::events::Actor;
 
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
     #[instrument(level = "debug", skip(self), err(Debug))]
-    pub async fn read_document(
-        &self, id: Uuid, user_activity: bool,
-    ) -> LbResult<DecryptedDocument> {
-        let (_, doc) = self.read_document_with_hmac(id, user_activity).await?;
+    pub async fn read_document(&self, id: Uuid) -> LbResult<DecryptedDocument> {
+        let (_, doc) = self.read_document_with_hmac(id).await?;
         Ok(doc)
     }
 
@@ -64,7 +62,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
     #[instrument(level = "debug", skip(self), err(Debug))]
     pub async fn read_document_with_hmac(
-        &self, id: Uuid, user_activity: bool,
+        &self, id: Uuid,
     ) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
         // get info + on-disk bytes so we can decrypt without holding the lock
         let mut retried = false;
@@ -180,7 +178,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     ) -> LbResult<(Option<DocumentHmac>, bool)> {
         let name = self.get_file_by_id(id).await?.name;
         loop {
-            let (hmac, theirs) = self.read_document_with_hmac(id, false).await?;
+            let (hmac, theirs) = self.read_document_with_hmac(id).await?;
             if theirs == ours || ours == base {
                 return Ok((hmac, false));
             }

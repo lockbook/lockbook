@@ -114,7 +114,7 @@ async fn export_document_to_path(
         )));
     }
 
-    let content = lb.read_document(id, true).await?;
+    let content = lb.read_document(id).await?;
     fs::write(&dest, content)?;
     println!("wrote {}", dest.display());
     Ok(())

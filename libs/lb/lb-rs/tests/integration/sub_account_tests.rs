@@ -173,7 +173,7 @@ async fn a_grant_is_a_share() {
     sub_account.sync().await.unwrap();
     parent.sync().await.unwrap();
 
-    assert_eq!(parent.read_document(document.id, false).await.unwrap(), b"from the sub-account");
+    assert_eq!(parent.read_document(document.id).await.unwrap(), b"from the sub-account");
     let own_usage = sub_account.get_usage().await.unwrap().synced.exact;
     assert_eq!(own_usage, lb_rs::model::api::METADATA_FEE);
 }

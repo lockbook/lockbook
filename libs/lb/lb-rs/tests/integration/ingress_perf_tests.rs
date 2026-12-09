@@ -253,7 +253,7 @@ async fn ingress_one_gib_single_file() {
     print_rss("after core2.sync (pull metadata)");
 
     let read_start = Instant::now();
-    let downloaded = core2.read_document(doc_id, false).await.unwrap();
+    let downloaded = core2.read_document(doc_id).await.unwrap();
     let read_elapsed = read_start.elapsed();
     println!(
         "read_document:     {:?} ({:.1} MiB/s)",

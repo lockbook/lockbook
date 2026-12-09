@@ -144,7 +144,7 @@ impl NfsReadFileSystem for Drive {
         let offset = offset as usize;
         let count = count as usize;
 
-        let doc = self.lb.read_document(*id.as_uuid(), false).await.unwrap();
+        let doc = self.lb.read_document(*id.as_uuid()).await.unwrap();
 
         if offset >= doc.len() {
             info!("[] EOF");
@@ -209,7 +209,7 @@ impl NfsFileSystem for Drive {
         if let Nfs3Option::Some(new) = setattr.size
             && entry.fattr.size != new
         {
-            let mut doc = self.lb.read_document(*id.as_uuid(), false).await.unwrap();
+            let mut doc = self.lb.read_document(*id.as_uuid()).await.unwrap();
             doc.resize(new as usize, 0);
             self.lb.write_document(*id.as_uuid(), &doc).await.unwrap();
             entry.fattr.mtime = now;
@@ -266,7 +266,7 @@ impl NfsFileSystem for Drive {
         let mut data = self.data.lock().await;
         let entry = data.get_mut(id).unwrap();
 
-        let mut doc = self.lb.read_document(*id.as_uuid(), false).await.unwrap();
+        let mut doc = self.lb.read_document(*id.as_uuid()).await.unwrap();
         let mut expanded = false;
         if offset + buffer.len() > doc.len() {
             doc.resize(offset + buffer.len(), 0);
@@ -420,7 +420,7 @@ impl NfsFileSystem for Drive {
             // we are overwriting a file
             Some(id) => {
                 info!("overwrite {from_id} -> {id}");
-                let from_doc = self.lb.read_document(from_id, false).await.unwrap();
+                let from_doc = self.lb.read_document(from_id).await.unwrap();
                 info!("|{}|", from_doc.len());
                 let doc_len = from_doc.len() as u64;
                 self.lb.write_document(id, &from_doc).await.unwrap();

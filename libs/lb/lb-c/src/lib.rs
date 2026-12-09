@@ -508,7 +508,7 @@ pub extern "C" fn lb_read_doc(lb: *mut Lb, id: LbUuid) -> LbDocRes {
     let lb = rlb(lb);
 
     // todo: expose activity field when desired
-    match lb.read_document(id.into(), false) {
+    match lb.read_document(id.into()) {
         Ok(doc) => {
             let (doc, len) = carray(doc);
             LbDocRes { err: null_mut(), doc, len }

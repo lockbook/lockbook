@@ -50,7 +50,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                     DocumentType::from_file_name_using_extension(&file.name) == DocumentType::Text;
 
                 if is_text {
-                    tasks.push(async move { (file.id, self.read_document(file.id, false).await) });
+                    tasks.push(async move { (file.id, self.read_document(file.id).await) });
                 }
             }
         }

@@ -237,7 +237,7 @@ pub fn is_note(f: &lb_rs::model::file::File) -> bool {
 }
 
 fn read(lb: &Lb, id: Uuid) -> Option<NoteText> {
-    let bytes = lb.read_document(id, false).ok()?;
+    let bytes = lb.read_document(id).ok()?;
     Some(read_note(&String::from_utf8_lossy(&bytes)))
 }
 

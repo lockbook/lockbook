@@ -40,7 +40,7 @@ pub async fn stdin(target: String, append: bool, base: Option<PathBuf>) -> CliRe
 async fn write_streaming(lb: &Lb, id: Uuid, append: bool) -> CliResult<()> {
     let mut stdin = io::stdin().lock();
     let mut buffer = [0; 512];
-    let mut document = if append { lb.read_document(id, true).await? } else { vec![] };
+    let mut document = if append { lb.read_document(id).await? } else { vec![] };
 
     loop {
         let bytes = stdin.read(&mut buffer)?;
@@ -85,7 +85,7 @@ pub async fn stdout(target: String) -> CliResult<()> {
     ensure_account_and_root(lb).await?;
 
     let id = find_file(lb, &target).await?.id;
-    let content = lb.read_document(id, true).await?;
+    let content = lb.read_document(id).await?;
     // the bytes as stored, so a copy saved from here can be a --base
     let mut out = io::stdout().lock();
     match out.write_all(&content).and_then(|()| out.flush()) {

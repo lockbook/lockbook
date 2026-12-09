@@ -198,7 +198,7 @@ async fn any_file_can_be_rewritten_as_v2() {
         }
         drop(tx);
         let doc = device.get_by_path("/notes/idea.md").await.unwrap();
-        assert_eq!(device.read_document(doc.id, false).await.unwrap(), b"plan");
+        assert_eq!(device.read_document(doc.id).await.unwrap(), b"plan");
     }
 
     // and they are edited as before
@@ -208,7 +208,7 @@ async fn any_file_can_be_rewritten_as_v2() {
     other.sync().await.unwrap();
     core.sync().await.unwrap();
     let doc = core.get_by_path("/idea.md").await.unwrap();
-    assert_eq!(core.read_document(doc.id, false).await.unwrap(), b"idea");
+    assert_eq!(core.read_document(doc.id).await.unwrap(), b"idea");
 }
 
 #[tokio::test]
@@ -272,7 +272,7 @@ async fn a_note_shared_alone_brings_its_folder() {
 
     let pending = reader.get_pending_shares().await.unwrap();
     assert_eq!(pending.iter().map(|f| f.id).collect::<Vec<_>>(), [doc.id]);
-    assert_eq!(reader.read_document(image.id, false).await.unwrap(), b"pixels");
+    assert_eq!(reader.read_document(image.id).await.unwrap(), b"pixels");
     assert_eq!(
         reader
             .get_attachments_folder(&doc.id)
@@ -368,7 +368,7 @@ async fn the_folder_of_a_note_shared_alone_has_no_path() {
             .id,
         folder.id
     );
-    assert_eq!(reader.read_document(image.id, false).await.unwrap(), b"pixels");
+    assert_eq!(reader.read_document(image.id).await.unwrap(), b"pixels");
 
     // nowhere in the reader's tree
     assert!(reader.get_path_by_id(folder.id).await.is_err());
@@ -458,7 +458,7 @@ async fn a_deleted_folder_stops_reaching_a_reader_before_a_new_one_does() {
     );
     assert!(reader.get_file_by_id(old.id).await.is_err());
     assert!(reader.get_file_by_id(old_image.id).await.is_err());
-    assert_eq!(reader.read_document(new_image.id, false).await.unwrap(), b"pixels");
+    assert_eq!(reader.read_document(new_image.id).await.unwrap(), b"pixels");
 }
 
 #[tokio::test]
@@ -501,7 +501,7 @@ async fn a_writers_new_folder_follows_its_note_out_of_a_folder_that_leaves_the_s
         let found = core.get_attachments_folder(&doc.id).await.unwrap().unwrap();
         assert_eq!(found.id, folder.id);
         assert_eq!(core.get_file_by_id(folder.id).await.unwrap().parent, trip.id);
-        assert_eq!(core.read_document(image.id, false).await.unwrap(), b"pixels");
+        assert_eq!(core.read_document(image.id).await.unwrap(), b"pixels");
     }
 }
 
@@ -533,7 +533,7 @@ async fn a_writer_of_a_note_shared_alone_adds_images() {
     writer.write_document(image.id, b"pixels").await.unwrap();
     writer.sync().await.unwrap();
     owner.sync().await.unwrap();
-    assert_eq!(owner.read_document(image.id, false).await.unwrap(), b"pixels");
+    assert_eq!(owner.read_document(image.id).await.unwrap(), b"pixels");
 
     // the note's parent isn't the writer's, so neither is the folder's place
     let err = writer
@@ -571,7 +571,7 @@ async fn the_second_devices_folder_is_replaced_by_the_servers() {
     assert_eq!(from_b.parent, first.id);
     assert_eq!(from_b.name, "image 2.png");
     assert_eq!(b.get_file_by_id(from_a.id).await.unwrap().parent, first.id);
-    assert_eq!(a.read_document(from_b.id, false).await.unwrap(), b"b's");
+    assert_eq!(a.read_document(from_b.id).await.unwrap(), b"b's");
     assert_dbs_equal(&a, &b).await;
 }
 
