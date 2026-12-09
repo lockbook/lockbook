@@ -768,7 +768,7 @@ async fn write_back(lb: &Lb, path: &str, buf: &Buffer) -> Result<Synced, String>
     // capture. Loop in case disk moves again between read and write.
     loop {
         let (disk_hmac, disk_bytes) = lb
-            .read_document_with_hmac(id, false)
+            .read_document_with_hmac(id)
             .await
             .map_err(|e| e.to_string())?;
         let clean = disk_hmac == buf.base_hmac;
@@ -814,7 +814,7 @@ async fn capture_from_disk(
         return Err(NotADoc);
     }
     let (hmac, bytes) = lb
-        .read_document_with_hmac(file.id, true)
+        .read_document_with_hmac(file.id)
         .await
         .map_err(|_| Missing)?;
     let content = String::from_utf8(bytes).map_err(|_| NotUtf8)?;

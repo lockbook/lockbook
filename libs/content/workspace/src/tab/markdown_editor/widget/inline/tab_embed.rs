@@ -1407,6 +1407,6 @@ mod tests {
         let (_, texts) = shown(&mut t).unwrap();
         assert!(texts.iter().any(|(text, _)| text.contains("Ship")));
         assert!(!texts.iter().any(|(text, _)| text.contains("hidden")));
-        assert_eq!(t.ws.core.read_document(plan_id, false).unwrap(), plan.as_bytes());
+        assert_eq!(t.ws.core.read_document(plan_id).unwrap(), plan.as_bytes());
     }
 }

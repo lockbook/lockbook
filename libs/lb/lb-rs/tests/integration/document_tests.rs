@@ -176,7 +176,7 @@ async fn sync_ignores_foreign_files_in_documents_dir() {
     std::fs::write(docs_dir.join("not-a-document-body-but-a-very-long-name"), b"x").unwrap();
 
     core.sync().await.unwrap();
-    assert_eq!(core.read_document(doc.id, false).await.unwrap(), b"hello");
+    assert_eq!(core.read_document(doc.id).await.unwrap(), b"hello");
 }
 
 /// A tab's read and the background pull can download the same document at once.

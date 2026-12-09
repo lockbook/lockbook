@@ -2795,7 +2795,7 @@ mod media_tests {
         t.ws.save_all_tabs();
         t.idle(id);
 
-        assert!(t.ws.core.read_document(id, false).unwrap() == video, "video was overwritten");
+        assert!(t.ws.core.read_document(id).unwrap() == video, "video was overwritten");
         assert!(t.ws.current_tab().unwrap().markdown().is_none());
     }
 
@@ -2834,7 +2834,7 @@ mod image_embed_tests {
         let start = Instant::now();
         loop {
             t.frame();
-            if want(&t.ws.images.get_or_load(key, false).lock().unwrap()) {
+            if want(&t.ws.images.get_or_load(key).lock().unwrap()) {
                 return;
             }
             assert!(start.elapsed() < Duration::from_secs(10), "embed of {key:?} never changed");
@@ -2951,7 +2951,7 @@ mod close_tests {
         t.ws.save_all_tabs();
         t.idle(id);
 
-        let disk = String::from_utf8(t.ws.core.read_document(id, false).unwrap()).unwrap();
+        let disk = String::from_utf8(t.ws.core.read_document(id).unwrap()).unwrap();
         assert!(disk.contains("typed") && disk.contains("theirs"), "on disk: {disk:?}");
     }
 

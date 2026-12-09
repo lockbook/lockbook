@@ -569,7 +569,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                     .acquire()
                     .await
                     .expect("export semaphore is never closed");
-                let content = self.read_document(file.id, true).await?;
+                let content = self.read_document(file.id).await?;
 
                 // Do not hold an output file open while awaiting document I/O.
                 let mut disk_file = if edit {

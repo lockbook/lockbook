@@ -81,7 +81,7 @@ async fn pull_during_content_upload_still_gets_the_edit() {
     pushed.unwrap();
 
     reader.sync().await.unwrap();
-    assert_eq!(reader.read_document(doc, false).await.unwrap(), b"after");
+    assert_eq!(reader.read_document(doc).await.unwrap(), b"after");
 }
 
 /// Two devices that upload the same edit at once leave the note readable on a third device.
@@ -126,7 +126,7 @@ async fn same_edit_uploaded_twice_at_once_stays_readable() {
         .unwrap();
     third.import_account(&key, None).await.unwrap();
     third.sync().await.unwrap();
-    assert_eq!(third.read_document(doc, false).await.unwrap(), b"after");
+    assert_eq!(third.read_document(doc).await.unwrap(), b"after");
 }
 
 /// An edit undone while its upload is still in flight stays undone once the device syncs again.
@@ -159,7 +159,7 @@ async fn undo_during_content_upload_keeps_the_undo() {
     pushed.unwrap();
 
     writer.sync().await.unwrap();
-    assert_eq!(writer.read_document(doc, false).await.unwrap(), b"before");
+    assert_eq!(writer.read_document(doc).await.unwrap(), b"before");
 
     let reader = Lb::in_memory(test_config(), server.clone(), AsyncDocs::in_memory())
         .await
@@ -167,5 +167,5 @@ async fn undo_during_content_upload_keeps_the_undo() {
     let key = writer.export_account_private_key().unwrap();
     reader.import_account(&key, None).await.unwrap();
     reader.sync().await.unwrap();
-    assert_eq!(reader.read_document(doc, false).await.unwrap(), b"before");
+    assert_eq!(reader.read_document(doc).await.unwrap(), b"before");
 }

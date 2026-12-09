@@ -1556,7 +1556,7 @@ async fn leave_share_after_moving_folder_out_keeps_another_devices_edit() {
 
         for device in [&laptop, &phone] {
             assert::all_paths(device, &["/", "/flights/", "/flights/return.md"]).await;
-            let content = device.read_document(note.id, false).await.unwrap();
+            let content = device.read_document(note.id).await.unwrap();
             assert_eq!(content, b"BOS\nSFO", "phone_syncs_first: {phone_syncs_first}");
         }
     }
@@ -1598,7 +1598,7 @@ async fn unshare_after_moving_folder_out_keeps_another_devices_edit() {
 
     for device in [&laptop, &phone] {
         assert::all_paths(device, &["/", "/flights/", "/flights/return.md"]).await;
-        let content = device.read_document(note.id, false).await.unwrap();
+        let content = device.read_document(note.id).await.unwrap();
         assert_eq!(content, b"BOS\nSFO");
     }
 }
@@ -1673,7 +1673,7 @@ async fn unshare_above_a_read_share_keeps_the_edit_moved_into_it() {
 
     for device in [&laptop, &phone] {
         assert::all_paths(device, &["/", "/notes/", "/notes/return.md"]).await;
-        let content = device.read_document(note.id, false).await.unwrap();
+        let content = device.read_document(note.id).await.unwrap();
         assert_eq!(content, b"SFO");
     }
 }

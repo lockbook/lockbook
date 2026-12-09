@@ -60,7 +60,7 @@ impl ContentSearcher {
 
                         let id = meta.id;
                         let doc = lb
-                            .read_document(meta.id, false)
+                            .read_document(meta.id)
                             .ok()
                             .and_then(|bytes| String::from_utf8(bytes).ok());
 
