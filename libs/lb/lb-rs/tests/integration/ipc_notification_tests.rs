@@ -1,5 +1,7 @@
 use std::env;
+use std::fs;
 use std::io::{self, Read};
+use std::path::Path;
 use std::process::{self, Stdio};
 use std::time::Duration;
 
@@ -122,7 +124,6 @@ fn ipc_writer_process() {
 #[tokio::test]
 async fn only_local_commits_send_notifications() {
     use std::os::unix::net::UnixDatagram;
-    use std::path::Path;
 
     let core = test_core().await;
     let peer =
@@ -147,4 +148,22 @@ async fn only_local_commits_send_notifications() {
     core.begin_tx().await.end();
     assert_eq!(core.ro_tx().await.db().last_synced.as_ref(), Some(&456));
     assert_eq!(peer.recv(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[tokio::test]
+async fn init_succeeds_without_a_notification_socket() {
+    let mut config = test_config();
+    config.background_work = true;
+    let database = Path::new(&config.writeable_path).join("CoreV5");
+    fs::create_dir_all(&database).unwrap();
+    fs::write(database.join("ipc"), []).unwrap();
+
+    let writer = Lb::init(config.clone()).await.unwrap();
+    let reader = Lb::init(config).await.unwrap();
+    let mut tx = writer.begin_tx().await;
+    tx.db().last_synced.replace(123).unwrap();
+    tx.end();
+
+    reader.begin_tx().await.end();
+    assert_eq!(reader.ro_tx().await.db().last_synced.as_ref(), Some(&123));
 }
