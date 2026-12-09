@@ -45,6 +45,7 @@ class App : Application() {
         DynamicColors.applyToActivitiesIfAvailable(this)
         Timber.plant(Timber.DebugTree())
         Workspace.init()
+        Lb.initTls(this)
         Lb.init(filesDir.absolutePath)
         LbEvents.start()
 

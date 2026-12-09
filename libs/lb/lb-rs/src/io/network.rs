@@ -58,21 +58,10 @@ pub struct Network {
     pub client_type: ClientType,
 }
 
-pub fn client_builder() -> reqwest::ClientBuilder {
-    let builder = Client::builder();
-    #[cfg(target_os = "android")]
-    let builder = builder.tls_certs_only(
-        webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .filter_map(|cert| reqwest::Certificate::from_der(cert).ok()),
-    );
-    builder
-}
-
 impl Default for Network {
     fn default() -> Self {
         Self {
-            client: client_builder().build().unwrap_or_default(),
+            client: Default::default(),
             get_code_version,
             get_time,
             client_type: ClientType::Unknown,
