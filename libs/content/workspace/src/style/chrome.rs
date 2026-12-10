@@ -550,7 +550,6 @@ pub fn phosphor_for_doc_type(dt: crate::show::DocType) -> &'static str {
         DocType::Image | DocType::ImageUnsupported => phosphor::IMAGE_SQUARE,
         DocType::Code => phosphor::CODE,
         DocType::PDF => phosphor::FILE_PDF,
-        DocType::Chat => phosphor::CHAT,
         DocType::Thread => phosphor::CHATS,
         DocType::Unknown => phosphor::FILE,
     }

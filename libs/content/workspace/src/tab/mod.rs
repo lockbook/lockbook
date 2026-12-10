@@ -3,8 +3,6 @@ use crate::file_cache::{FileCache, FilesExt, link_id, split_fragment};
 use crate::mind_map::show::MindMap;
 use crate::search::{Search, SearchState, SearchType};
 use crate::space_inspector::show::SpaceInspector;
-#[cfg(not(target_family = "wasm"))]
-use crate::tab::chat::Chat;
 use crate::tab::image_viewer::ImageViewer;
 use crate::tab::markdown_editor::Editor as Markdown;
 use crate::tab::pdf_viewer::PdfViewer;
@@ -28,8 +26,6 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(not(target_family = "wasm"))]
-pub mod chat;
 pub mod image_viewer;
 pub mod input_controller;
 pub mod markdown_editor;
@@ -539,8 +535,6 @@ impl Tab {
         match &self.content {
             ContentState::Open(TabContent::Markdown(md)) => md.hmac(),
             ContentState::Open(TabContent::Svg(svg)) => svg.open_file_hmac,
-            #[cfg(not(target_family = "wasm"))]
-            ContentState::Open(TabContent::Chat(chat)) => chat.hmac,
             _ => None,
         }
     }
@@ -548,25 +542,7 @@ impl Tab {
     pub fn seq(&self) -> usize {
         match &self.content {
             ContentState::Open(TabContent::Markdown(md)) => md.edit.renderer.buffer.current.seq,
-            #[cfg(not(target_family = "wasm"))]
-            ContentState::Open(TabContent::Chat(chat)) => chat.seq,
             _ => 0,
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub fn chat(&self) -> Option<&Chat> {
-        match &self.content {
-            ContentState::Open(TabContent::Chat(chat)) => Some(chat),
-            _ => None,
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub fn chat_mut(&mut self) -> Option<&mut Chat> {
-        match &mut self.content {
-            ContentState::Open(TabContent::Chat(chat)) => Some(chat),
-            _ => None,
         }
     }
 
@@ -665,8 +641,6 @@ impl Tab {
             ContentState::Open(TabContent::Image(_)) => "image",
             ContentState::Open(TabContent::Pdf(_)) => "pdf",
             #[cfg(not(target_family = "wasm"))]
-            ContentState::Open(TabContent::Chat(_)) => "chat",
-            #[cfg(not(target_family = "wasm"))]
             ContentState::Open(TabContent::Thread(_)) => "thread",
             #[cfg(not(target_family = "wasm"))]
             ContentState::Open(TabContent::MindMap(_)) => "mind_map",
@@ -723,14 +697,6 @@ impl Tab {
                     _ => None,
                 };
                 pdf.region_height(page, width)
-            }
-            #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(chat) => {
-                let entry = match fragment {
-                    Some(Fragment::Entry(id)) => Some(*id),
-                    _ => None,
-                };
-                chat.region_height(entry, width)
             }
             TabContent::Image(img) => img.aspect().map(|aspect| width * aspect).or(fixed),
             _ => fixed,
@@ -800,26 +766,6 @@ impl Tab {
                 let mut resp = Response::default();
                 match content {
                     #[cfg(not(target_family = "wasm"))]
-                    TabContent::Chat(chat) => {
-                        let (sent, interaction_rect, composer_updated, composer_text_updated) =
-                            chat.show(ui);
-                        if sent {
-                            self.last_changed = Instant::now();
-                        }
-                        resp.left_fragment = sent || chat.user_scrolled;
-                        // App-driven composer edits (send-clear, prefill) must
-                        // re-sync the native text view. `text_updated` is the
-                        // document replacement; selection-only is the caret.
-                        resp.selection_updated = composer_updated;
-                        resp.text_updated = composer_text_updated;
-                        // `Rect::NOTHING` means "no text field this frame" —
-                        // report None like the markdown editor does. Forwarded
-                        // as Some it sets the native iOS text view's frame to
-                        // ±∞, where becomeFirstResponder is refused.
-                        resp.text_interaction_rect =
-                            interaction_rect.is_finite().then_some(interaction_rect);
-                    }
-                    #[cfg(not(target_family = "wasm"))]
                     TabContent::Thread(thread) => {
                         thread.show(ui);
                         resp.left_fragment = thread.user_scrolled;
@@ -886,8 +832,6 @@ pub enum ContentState {
 #[allow(clippy::large_enum_variant)]
 pub enum TabContent {
     #[cfg(not(target_family = "wasm"))]
-    Chat(Chat),
-    #[cfg(not(target_family = "wasm"))]
     Thread(Thread),
     Image(ImageViewer),
     Markdown(Markdown),
@@ -902,8 +846,6 @@ pub enum TabContent {
 impl std::fmt::Debug for TabContent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(_) => write!(f, "TabContent::Chat"),
             #[cfg(not(target_family = "wasm"))]
             TabContent::Thread(_) => write!(f, "TabContent::Thread"),
             TabContent::Image(_) => write!(f, "TabContent::Image"),
@@ -922,8 +864,6 @@ impl TabContent {
     pub fn id(&self) -> Option<Uuid> {
         match self {
             #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(chat) => Some(chat.id),
-            #[cfg(not(target_family = "wasm"))]
             TabContent::Thread(thread) => Some(thread.id),
             TabContent::Markdown(md) => Some(md.edit.file_id),
             TabContent::Svg(svg) => Some(svg.open_file),
@@ -938,8 +878,6 @@ impl TabContent {
 
     pub fn hmac(&self) -> Option<DocumentHmac> {
         match self {
-            #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(chat) => chat.hmac,
             TabContent::Markdown(md) => md.hmac(),
             TabContent::Svg(svg) => svg.open_file_hmac,
             _ => None,
@@ -963,8 +901,6 @@ impl TabContent {
             TabContent::Image(img) => img.embedded = embedded,
             TabContent::Pdf(pdf) => pdf.embedded = embedded,
             TabContent::Svg(svg) => svg.embedded = embedded,
-            #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(chat) => chat.embedded = embedded,
             #[cfg(not(target_family = "wasm"))]
             TabContent::Thread(thread) => thread.embedded = embedded,
             _ => {}
@@ -1004,14 +940,6 @@ impl TabContent {
                 pdf.region = page;
                 pdf.reveal_page(page.unwrap_or(0))
             }
-            #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(chat) if chat.embedded => {
-                if let Some(Fragment::Entry(id)) = reveal.fragment {
-                    chat.region = Some(id);
-                    chat.reveal_entry = Some(id);
-                }
-                chat.initialized
-            }
             TabContent::Markdown(md) => {
                 if !md.initialized {
                     return false;
@@ -1033,24 +961,12 @@ impl TabContent {
                 None => pdf.reveal_page(0),
                 _ => true,
             },
-            #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(chat) => {
-                if !chat.initialized {
-                    return false;
-                }
-                if let Some(Fragment::Entry(id)) = reveal.fragment {
-                    chat.reveal_entry = Some(id);
-                }
-                true
-            }
             _ => true,
         }
     }
 
     pub fn seq(&self) -> usize {
         match self {
-            #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(chat) => chat.seq,
             TabContent::Markdown(md) => md.edit.renderer.buffer.current.seq,
             _ => 0,
         }
@@ -1060,8 +976,6 @@ impl TabContent {
     /// content type is not editable.
     pub fn clone_content(&self) -> Option<TabSaveContent> {
         match self {
-            #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(chat) => Some(TabSaveContent::Bytes(chat.to_bytes())),
             TabContent::Markdown(md) => {
                 Some(TabSaveContent::String(md.edit.renderer.buffer.current.text.clone()))
             }
@@ -1075,7 +989,6 @@ impl TabContent {
 /// possible to assemble from an open tab on the UI thread.
 #[derive(Clone)]
 pub enum TabSaveContent {
-    Bytes(Vec<u8>),
     String(String),
     Svg(Box<svg::buffer::Buffer>),
 }
@@ -1083,7 +996,6 @@ pub enum TabSaveContent {
 impl TabSaveContent {
     pub fn bytes(&self) -> Cow<'_, [u8]> {
         match self {
-            TabSaveContent::Bytes(bytes) => Cow::Borrowed(bytes),
             TabSaveContent::String(string) => Cow::Borrowed(string.as_bytes()),
             TabSaveContent::Svg(buffer) => Cow::Owned(buffer.serialize().into_bytes()),
         }
