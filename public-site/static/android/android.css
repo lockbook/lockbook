@@ -391,7 +391,7 @@
 .a-hero-privacy-icon{display:flex;color:var(--a-primary);margin-bottom:10px}
 .a-hero-private-copy{margin:0;font-size:16px;line-height:25px;font-weight:500;min-height:75px;white-space:nowrap}
 .a-hero-private-copy span{display:block;font-size:14px;font-weight:400}
-.a-hero-private-copy mark{display:inline-block;background:#563c16;color:#fff3d6;padding:0 4px;margin-bottom:4px;border-radius:3px}
+.a-hero-private-copy mark{display:inline-block;background:var(--a-mark);color:var(--a-ink);padding:0 4px;margin-bottom:4px;border-radius:3px}
 .a-hero-file{position:absolute;z-index:1;isolation:isolate;width:92px;height:92px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;color:var(--a-primary);font-size:12px;line-height:16px;font-weight:500;pointer-events:none;filter:drop-shadow(0 6px 12px #14213c18);animation:a-hero-file-float 6s ease-in-out infinite}
 .a-hero-file::before{content:"";position:absolute;inset:0;z-index:-1;background:var(--a-paper);border-radius:24px;-webkit-mask:var(--a-catalogue-shape) center/contain no-repeat;mask:var(--a-catalogue-shape) center/contain no-repeat;transition:background-color var(--a-motion-effects-time) var(--a-motion-effects)}
 .a-hero-pdf{right:5%;top:14%;rotate:8deg;animation-delay:-1.8s}
