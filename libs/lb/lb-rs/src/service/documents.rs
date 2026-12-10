@@ -39,6 +39,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             if matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. }) {
                 let key = tree.decrypt_key(&id, &self.keychain)?;
                 drop(tx);
+                self.doc_events_worker();
                 return self.write_v3(id, &key, None, content, true, None).map(drop);
             }
             (id, tree.decrypt_key(&id, &self.keychain)?)
@@ -86,6 +87,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             if matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. }) {
                 let key = tree.decrypt_key(&id, &self.keychain)?;
                 drop(tx);
+                self.doc_events_worker();
                 return self.read_v3(id, &key);
             }
             let hmac = tree.find(&id)?.document_hmac().copied();
@@ -143,6 +145,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             if matches!(tree.find(&target_id)?.timestamped_value.value, Meta::V3 { .. }) {
                 let key = tree.decrypt_key(&target_id, &self.keychain)?;
                 drop(tx);
+                self.doc_events_worker();
                 return self.write_v3(target_id, &key, Some(old_hmac), content, true, origin);
             }
             if file.document_hmac() != old_hmac.as_ref() {
