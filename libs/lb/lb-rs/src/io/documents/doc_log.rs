@@ -123,7 +123,7 @@ impl DocLog {
     }
 }
 
-fn invalid(err: bincode::Error) -> Error {
+pub(super) fn invalid(err: bincode::Error) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
