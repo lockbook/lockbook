@@ -1486,6 +1486,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             self.clone().local_change_worker();
             self.clone().periodic_sync_worker();
             self.clone().post_sync_worker();
+            self.clone().doc_events_worker();
         }
     }
 
