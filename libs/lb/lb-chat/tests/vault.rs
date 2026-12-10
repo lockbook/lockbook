@@ -355,6 +355,24 @@ fn what_was_made_is_kept_beside_the_chat() {
     assert_eq!(lb.read_document(second.id).unwrap(), b"two");
 }
 
+/// A recording is read as the transcript note beside it; with none there
+/// and nobody set up to write one, the read says so.
+#[test]
+fn a_recording_is_read_as_its_transcript() {
+    let lb = account();
+    let own = lb.create_at_path("/home/talk.chat").unwrap();
+    let memo = lb.create_at_path("/home/memo.m4a").unwrap();
+    lb.write_document(memo.id, b"sound").unwrap();
+    let mut tools = VaultTools::new(lb.clone(), own.id);
+    tools.prepare(&Chat::default(), "u", "/home/");
+
+    let (text, ok) = done(call(&mut tools, "read", json!({"path": "/home/memo.m4a"})));
+    assert!(!ok && text.contains("no provider that transcribes"), "{text}");
+    write(&lb, "/home/memo.m4a.transcript.md", "buy milk");
+    let (text, ok) = done(call(&mut tools, "read", json!({"path": "/home/memo.m4a"})));
+    assert_eq!((text.as_str(), ok), ("buy milk", true));
+}
+
 /// A file from a given address is kept in the chat's imports folder under
 /// its own name, or at the path asked for, and reads back whole.
 #[test]

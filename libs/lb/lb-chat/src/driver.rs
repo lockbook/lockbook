@@ -23,7 +23,7 @@ use crate::store::Store;
 use crate::territory::Territory;
 use crate::tools::{ToolOutcome, Tools};
 use crate::web;
-use crate::wire::{self, Call, Piece, Request};
+use crate::wire::{self, Call, Piece, Request, images};
 
 /// Bytes of a tool result written to the chat.
 pub const TOOL_RESULT_CAP: usize = 16 * 1024;
@@ -138,6 +138,7 @@ impl Driver {
                     client,
                     rt,
                     made: Made::default(),
+                    artist: None,
                     squeeze: 1.0,
                 }
                 .run(cmd_rx);
@@ -171,6 +172,8 @@ struct Worker {
     client: reqwest::Client,
     rt: Runtime,
     made: Made,
+    /// The provider and model that make pictures for this round's model.
+    artist: Option<(Provider, &'static str)>,
     /// The share of the estimated budget used, lowered when a provider
     /// refuses a prompt as too long for its window.
     squeeze: f64,
@@ -461,9 +464,14 @@ impl Worker {
         true
     }
 
+    /// Runs `call`, the artist drawing when it asks for a picture.
     fn call(&mut self, call: &Call) -> ToolOutcome {
-        let Worker { made, tools, .. } = self;
-        made.call(call, |call| tools.call(call))
+        let Worker { made, tools, artist, client, rt, .. } = self;
+        let artist = artist.as_ref().filter(|_| call.name == images::NAME);
+        made.call(call, |call| match artist {
+            Some((provider, model)) => draw(client, rt, &mut **tools, provider, model, call),
+            None => tools.call(call),
+        })
     }
 
     /// The provider and request for the next completion.
@@ -486,6 +494,10 @@ impl Worker {
         let mut tools = self.tools.schemas();
         if provider.reaches_the_web() {
             tools.retain(|tool| tool.name != web::SEARCH && tool.name != web::FETCH);
+        }
+        self.artist = provider.draws().map(|model| (provider.clone(), model));
+        if self.artist.is_some() {
+            tools.push(images::schema());
         }
         // The conversation gets three quarters of the window, at four bytes
         // a token, less the prompt and the schemas; the rest is the reply's.
@@ -568,6 +580,21 @@ fn overflow(err: &str) -> Option<f64> {
     (sent > most && most > 0.0).then(|| most / sent)
 }
 
+/// Has the provider make the picture `call` asks for, and keeps it.
+fn draw(
+    client: &reqwest::Client, rt: &Runtime, tools: &mut dyn Tools, provider: &Provider,
+    model: &str, call: &Call,
+) -> ToolOutcome {
+    let prompt = call.args["prompt"].as_str().unwrap_or_default();
+    let kept = rt
+        .block_on(images::generate(client, provider, model, prompt))
+        .and_then(|(ext, bytes)| tools.keep(&picture_name(&ext), &bytes));
+    match kept {
+        Ok(path) => ToolOutcome::ok(path),
+        Err(e) => ToolOutcome::err(e),
+    }
+}
+
 /// The line for a message of the user's and what it attached.
 fn said(user: &str, text: String, mentions: Vec<Mention>) -> Entry {
     let mut entry = Entry::user(user, text);
@@ -609,6 +636,8 @@ fn reply(user: &str, provider: &Provider, said: &wire::Completion, cut_short: bo
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     #[test]
@@ -618,5 +647,614 @@ mod tests {
         let openai = "This model's maximum context length is 128000 tokens. However, your messages resulted in 160000 tokens.";
         assert!((overflow(openai).unwrap() - 0.8).abs() < 1e-9);
         assert_eq!(overflow("429 Too Many Requests"), None);
+    }
+    use crate::mock::{self, sse_call, sse_text};
+    use crate::provider::Kind;
+    use crate::store::MemStore;
+    use crate::tools::NoTools;
+    use crate::wire::ToolSchema;
+
+    fn driver(store: MemStore, tools: impl Tools + 'static, base_url: String) -> Driver {
+        let config = Config {
+            user: "u".into(),
+            working_dir: "/".into(),
+            provider: Box::new(move || {
+                Ok(Provider {
+                    name: "mock".into(),
+                    display_name: None,
+                    needs_key: false,
+                    kind: Kind::OpenAi,
+                    base_url: base_url.clone(),
+                    api_key: None,
+                    model: "m".into(),
+                    effort: None,
+                })
+            }),
+            window: |_| None,
+        };
+        Driver::spawn(store, tools, config, || {})
+    }
+
+    fn wait_for(driver: &Driver, done: impl Fn(&[Event]) -> bool) -> Vec<Event> {
+        let start = Instant::now();
+        let mut events = Vec::new();
+        while start.elapsed() < Duration::from_secs(10) {
+            events.extend(driver.poll());
+            if done(&events) {
+                return events;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out: {events:?}");
+    }
+
+    fn wait_for_run(driver: &Driver) -> Vec<Event> {
+        wait_for(driver, |events| events.contains(&Event::RunEnded))
+    }
+
+    fn kinds(chat: &Chat) -> Vec<&str> {
+        chat.entries
+            .iter()
+            .map(|e| match &e.body {
+                Body::User { .. } => "user",
+                Body::Assistant { .. } => "assistant",
+                Body::Tool { .. } => "tool",
+                Body::Error { .. } => "error",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    /// Says it is offline.
+    struct Cut;
+
+    impl Tools for Cut {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            Vec::new()
+        }
+
+        fn call(&mut self, _call: &Call) -> ToolOutcome {
+            ToolOutcome::err("unknown")
+        }
+
+        fn offline(&self) -> bool {
+            true
+        }
+    }
+
+    /// The model is told when the device is offline, so a model on the
+    /// device does not reach for the web.
+    #[test]
+    fn an_offline_device_is_said_in_the_prompt() {
+        let store = MemStore::default();
+        let (url, bodies) = mock::serve(vec![sse_text("ok")]);
+        let d = driver(store.clone(), Cut, url);
+        d.send(Cmd::Say { text: "hi".into(), mentions: vec![] });
+        wait_for_run(&d);
+        let sent: serde_json::Value = serde_json::from_str(&bodies.recv().unwrap()).unwrap();
+        let system = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system.ends_with(OFFLINE.trim_start()) || system.contains("offline right now"),
+            "{system}"
+        );
+    }
+
+    /// `echo` answers; `wall` aborts.
+    struct Mock;
+
+    impl Tools for Mock {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            ["echo", "wall"]
+                .iter()
+                .map(|name| ToolSchema {
+                    name: name.to_string(),
+                    description: name.to_string(),
+                    parameters: json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+                })
+                .collect()
+        }
+
+        fn call(&mut self, call: &Call) -> ToolOutcome {
+            match call.name.as_str() {
+                "echo" => {
+                    ToolOutcome::ok(format!("echo:{}", call.args["text"].as_str().unwrap_or("")))
+                }
+                "wall" => ToolOutcome::Abort { text: "blocked".into() },
+                _ => ToolOutcome::err("unknown"),
+            }
+        }
+    }
+
+    /// Keeps what it is handed and says where.
+    struct Shelves(Kept);
+    /// Names and bytes, in the order they were kept.
+    type Kept = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+    impl Tools for Shelves {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            Vec::new()
+        }
+
+        fn call(&mut self, _call: &Call) -> ToolOutcome {
+            ToolOutcome::err("unknown")
+        }
+
+        fn keep(&mut self, name: &str, bytes: &[u8]) -> Result<String, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((name.to_string(), bytes.to_vec()));
+            Ok(format!("/imports/{name}"))
+        }
+    }
+
+    /// A picture the provider made is kept as a file, named on its tool
+    /// line, and shown under the reply.
+    #[test]
+    fn a_picture_the_provider_made_is_kept_and_shown() {
+        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let made = wire::Served {
+            name: images::NAME.into(),
+            args: json!({ "prompt": "a red circle" }),
+            result: String::new(),
+            echo: None,
+            file: Some(("png".into(), vec![0, 1, 2])),
+        };
+        let mut said =
+            wire::Completion { text: "Here.".into(), served: vec![made], ..Default::default() };
+        keep_made(&mut Shelves(kept.clone()), &mut said);
+
+        let kept = kept.lock().unwrap();
+        let (name, bytes) = &kept[0];
+        assert!(name.starts_with("picture_") && name.ends_with(".png") && bytes == &[0, 1, 2]);
+        assert_eq!(said.served[0].result, format!("/imports/{name}"));
+        assert_eq!(said.text, format!("Here.\n\n![](/imports/{name})"));
+    }
+
+    /// Reads say how many reads there have been.
+    struct Shelf(usize);
+
+    impl Tools for Shelf {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            Vec::new()
+        }
+
+        fn call(&mut self, call: &Call) -> ToolOutcome {
+            self.0 += 1;
+            ToolOutcome::ok(format!("{} v{}", call.args["path"].as_str().unwrap_or(""), self.0))
+        }
+    }
+
+    fn attached() -> Vec<Mention> {
+        vec![Mention { path: "/a.md".into(), id: None }]
+    }
+
+    /// An attached note is read once, when its message is sent, and that
+    /// reading is what the model keeps: the next request starts as this one.
+    #[test]
+    fn an_attached_note_is_read_when_its_message_is_sent() {
+        let store = MemStore::default();
+        let (url, bodies) = mock::serve(vec![sse_text("seen"), sse_text("still")]);
+        let d = driver(store.clone(), Shelf(0), url);
+        d.send(Cmd::Say { text: "look".into(), mentions: attached() });
+        wait_for_run(&d);
+        d.send(Cmd::Say { text: "more".into(), mentions: vec![] });
+        wait_for_run(&d);
+
+        assert_eq!(kinds(&store.chat()), ["user", "tool", "assistant", "user", "assistant"]);
+        let sent: Vec<serde_json::Value> = bodies
+            .try_iter()
+            .map(|body| serde_json::from_str(&body).unwrap())
+            .collect();
+        let first = sent[0]["messages"].as_array().unwrap();
+        assert_eq!(first.last().unwrap()["content"], "/a.md v1");
+        assert_eq!(sent[1]["messages"].as_array().unwrap()[..first.len()], first[..]);
+    }
+
+    #[test]
+    fn a_message_run_again_reads_its_note_again() {
+        let store = MemStore::default();
+        let d = driver(store.clone(), Shelf(0), mock::serve(vec![sse_text("a"), sse_text("b")]).0);
+        d.send(Cmd::Say { text: "look".into(), mentions: attached() });
+        wait_for_run(&d);
+        d.send(Cmd::Regenerate);
+        wait_for_run(&d);
+
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "tool", "assistant"]);
+        assert!(matches!(&chat.entries[1].body, Body::Tool { result, .. } if result == "/a.md v2"));
+    }
+
+    #[test]
+    fn a_turn_settles_the_question_and_the_reply() {
+        let store = MemStore::default();
+        let d = driver(store.clone(), NoTools, mock::serve_once(&sse_text("hi there")));
+        d.send(Cmd::Say { text: "hello".into(), mentions: vec![] });
+        let events = wait_for_run(&d);
+        assert!(events.contains(&Event::Delta("hi there".into())));
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "assistant"]);
+        assert_eq!(chat.entries[1].text(), "hi there");
+        assert!(!d.busy());
+    }
+
+    #[test]
+    fn tool_calls_loop_until_the_model_stops_calling() {
+        let store = MemStore::default();
+        let (url, bodies) =
+            mock::serve(vec![sse_call("echo", "{\"text\":\"x\"}"), sse_text("done")]);
+        let d = driver(store.clone(), Mock, url);
+        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
+        let events = wait_for_run(&d);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ToolStarted(c) if c.name == "echo"))
+        );
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "assistant", "tool", "assistant"]);
+        assert_eq!(chat.entries[2].text(), "echo:x");
+
+        let second: serde_json::Value =
+            serde_json::from_str(&bodies.iter().nth(1).unwrap()).unwrap();
+        let roles: Vec<_> = second["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+        assert_eq!(second["messages"][3]["content"], "echo:x");
+    }
+
+    #[test]
+    fn an_abort_ends_the_run_with_an_error_and_no_further_completion() {
+        let store = MemStore::default();
+        let (url, bodies) = mock::serve(vec![sse_call("wall", "{}")]);
+        let d = driver(store.clone(), Mock, url);
+        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
+        wait_for_run(&d);
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "assistant", "error"]);
+        assert!(chat.entries[2].text().contains("blocked"));
+        assert_eq!(bodies.try_iter().count(), 1);
+    }
+
+    /// A call that answered the same twice is not run a third time; made a
+    /// fourth time, it ends the run.
+    #[test]
+    fn a_call_repeated_to_the_same_answer_is_refused_and_then_ends_the_run() {
+        let store = MemStore::default();
+        let call = || sse_call("echo", "{\"text\":\"x\"}");
+        let (url, bodies) = mock::serve(vec![call(), call(), call(), call(), sse_text("never")]);
+        let d = driver(store.clone(), Mock, url);
+        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
+        wait_for_run(&d);
+
+        let chat = store.chat();
+        let turns = ["assistant", "tool", "assistant", "tool", "assistant", "tool"];
+        assert_eq!(kinds(&chat)[1..7], turns);
+        assert_eq!(kinds(&chat)[7..], ["assistant", "error"]);
+        assert_eq!((chat.entries[2].text(), chat.entries[4].text()), ("echo:x", "echo:x"));
+        assert!(
+            matches!(&chat.entries[6].body, Body::Tool { result, ok: false, .. } if result == REPEATED)
+        );
+        assert!(chat.entries[8].text().starts_with("stopped: echo"));
+        assert_eq!(bodies.try_iter().count(), 4);
+    }
+
+    #[test]
+    fn a_call_made_again_that_answers_differently_is_not_a_repeat() {
+        let store = MemStore::default();
+        let read = || sse_call("read", "{\"path\":\"/a.md\"}");
+        let (url, _) = mock::serve(vec![read(), read(), read(), read(), sse_text("done")]);
+        let d = driver(store.clone(), Shelf(0), url);
+        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
+        wait_for_run(&d);
+
+        let chat = store.chat();
+        assert_eq!(chat.entries.last().unwrap().text(), "done");
+        assert!(
+            matches!(&chat.entries[8].body, Body::Tool { result, ok: true, .. } if result == "/a.md v4")
+        );
+    }
+
+    /// Nothing holds the driver any more: a tab navigated away, an app
+    /// closing. The call in flight finishes and the run ends there, before
+    /// the next call and before another request.
+    #[test]
+    fn a_dropped_driver_ends_its_run() {
+        struct Gated {
+            gate: std::sync::mpsc::Receiver<()>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Tools for Gated {
+            fn schemas(&self) -> Vec<ToolSchema> {
+                Mock.schemas()
+            }
+            fn call(&mut self, _: &Call) -> ToolOutcome {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = self.gate.recv_timeout(Duration::from_secs(10));
+                }
+                ToolOutcome::ok("did it")
+            }
+        }
+        let two_calls = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+            data: {\"choices\":[{\"delta\":{\"tool_calls\":[\
+            {\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}},\
+            {\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]}}]}\n\n\
+            data: [DONE]\n\n"
+            .to_string();
+        let store = MemStore::default();
+        let (url, bodies) = mock::serve(vec![two_calls, sse_text("never asked for")]);
+        let (release, gate) = std::sync::mpsc::channel();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d = driver(store.clone(), Gated { gate, calls: calls.clone() }, url);
+        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
+        wait_for(&d, |e| e.iter().any(|e| matches!(e, Event::ToolStarted(_))));
+        drop(d);
+        release.send(()).unwrap();
+
+        let start = Instant::now();
+        while kinds(&store.chat()).len() < 3 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the call in flight never settled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(kinds(&store.chat()), ["user", "assistant", "tool"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the second call never ran");
+        assert_eq!(bodies.try_iter().count(), 1, "and nothing more was asked of the provider");
+    }
+
+    /// What a provider attaches to a tool call (Gemini's thought signature)
+    /// stays on the tool line and goes back with the call on the next
+    /// request; another provider never sees it.
+    #[test]
+    fn what_a_provider_attaches_to_a_call_returns_with_it() {
+        let signed =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+            data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\
+            \"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}},\
+            \"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\\\"x\\\"}\"}}]}}]}\n\n\
+            data: [DONE]\n\n"
+                .to_string();
+        let store = MemStore::default();
+        let (url, bodies) = mock::serve(vec![signed, sse_text("ok")]);
+        let d = driver(store.clone(), Mock, url);
+        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
+        wait_for_run(&d);
+
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "assistant", "tool", "assistant"]);
+        let line = chat.entries[2].to_json_line();
+        assert!(line.contains("\"thought_signature\":\"SIG\""), "{line}");
+        let sent: Vec<String> = bodies.try_iter().collect();
+        assert!(!sent[0].contains("SIG"));
+        assert!(
+            sent[1].contains("\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}}"),
+            "{}",
+            sent[1]
+        );
+
+        // The same transcript, folded for a different provider.
+        let turns = context::turns(&chat, "u", None, &mut |_, _| None);
+        let req = Request { turns, ..Default::default() };
+        let other = Provider {
+            name: "other".into(),
+            display_name: None,
+            needs_key: false,
+            kind: Kind::OpenAi,
+            base_url: String::new(),
+            api_key: None,
+            model: "m".into(),
+            effort: None,
+        };
+        assert!(!wire::openai::body(&other, &req).to_string().contains("SIG"));
+    }
+
+    /// A provider resolved with an effort asks Claude to think, keeps what it
+    /// thought on the tool line, and hands it back in front of the call when
+    /// the result goes.
+    #[test]
+    fn a_thinking_run_hands_its_thinking_back() {
+        let thought = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+            data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}\n\n\
+            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG\"}}\n\n\
+            data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"echo\"}}\n\n\
+            data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\":\\\"x\\\"}\"}}\n\n\
+            data: {\"type\":\"message_stop\"}\n\n"
+            .to_string();
+        let done = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+            data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n\
+            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
+            data: {\"type\":\"message_stop\"}\n\n"
+            .to_string();
+        let store = MemStore::default();
+        let (url, bodies) = mock::serve(vec![thought, done]);
+        let config = Config {
+            user: "u".into(),
+            working_dir: "/".into(),
+            provider: Box::new(move || {
+                Ok(Provider {
+                    name: "claude".into(),
+                    display_name: None,
+                    needs_key: false,
+                    kind: Kind::Anthropic,
+                    base_url: url.clone(),
+                    api_key: Some("k".into()),
+                    model: "m".into(),
+                    effort: Some("on".into()),
+                })
+            }),
+            window: |_| None,
+        };
+        let d = Driver::spawn(store.clone(), Mock, config, || {});
+        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
+        assert!(wait_for_run(&d).contains(&Event::Thinking("hm".into())));
+
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "assistant", "tool", "assistant"]);
+        assert!(
+            chat.entries[2]
+                .to_json_line()
+                .contains("\"signature\":\"SIG\"")
+        );
+        // What it showed of its thinking is on the reply it led to.
+        assert!(
+            matches!(&chat.entries[1].body, Body::Assistant { thinking, .. } if thinking == "hm")
+        );
+        let sent: Vec<serde_json::Value> = bodies
+            .try_iter()
+            .map(|body| serde_json::from_str(&body).unwrap())
+            .collect();
+        assert_eq!(sent[0]["thinking"]["type"], "enabled");
+        assert_eq!(
+            sent[1]["messages"][1]["content"][0],
+            json!({ "type": "thinking", "thinking": "hm", "signature": "SIG" })
+        );
+        assert_eq!(sent[1]["messages"][1]["content"][1]["type"], "tool_use");
+    }
+
+    /// A reply that runs out of room says so, and its call, cut off
+    /// mid-argument, does not run. Unlisted, Claude gets the room thinking needs.
+    #[test]
+    fn a_reply_out_of_room_says_so() {
+        let cut = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+            data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"echo\"}}\n\n\
+            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\":\\\"x\"}}\n\n\
+            data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":64000}}\n\n\
+            data: {\"type\":\"message_stop\"}\n\n"
+            .to_string();
+        let store = MemStore::default();
+        let (url, bodies) = mock::serve(vec![cut]);
+        let config = Config {
+            user: "u".into(),
+            working_dir: "/".into(),
+            provider: Box::new(move || {
+                Ok(Provider {
+                    name: "claude".into(),
+                    display_name: None,
+                    needs_key: false,
+                    kind: Kind::Anthropic,
+                    base_url: url.clone(),
+                    api_key: Some("k".into()),
+                    model: "m".into(),
+                    effort: None,
+                })
+            }),
+            window: |_| None,
+        };
+        let d = Driver::spawn(store.clone(), Mock, config, || {});
+        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
+        wait_for_run(&d);
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "assistant", "error"]);
+        assert!(chat.entries[2].text().contains("ran out of room"));
+        let sent: serde_json::Value = serde_json::from_str(&bodies.recv().unwrap()).unwrap();
+        assert_eq!(sent["max_tokens"], 64_000);
+    }
+
+    /// Replies settle without the whitespace models pad them with; a reply
+    /// that was only padding around a tool call settles empty.
+    #[test]
+    fn replies_settle_trimmed() {
+        let store = MemStore::default();
+        let padded_call = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+            data: {\"choices\":[{\"delta\":{\"content\":\"  \"}}]}\n\n\
+            data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]}}]}\n\n\
+            data: [DONE]\n\n"
+            .to_string();
+        let (url, _) = mock::serve(vec![padded_call, sse_text("  42\n")]);
+        let d = driver(store.clone(), Mock, url);
+        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
+        wait_for_run(&d);
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "assistant", "tool", "assistant"]);
+        assert_eq!((chat.entries[1].text(), chat.entries[3].text()), ("", "42"));
+    }
+
+    #[test]
+    fn a_provider_error_settles_as_an_error_line() {
+        let store = MemStore::default();
+        let d = driver(
+            store.clone(),
+            NoTools,
+            mock::serve_once(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\nConnection: close\r\n\r\nno key",
+            ),
+        );
+        d.send(Cmd::Say { text: "hello".into(), mentions: vec![] });
+        wait_for_run(&d);
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "error"]);
+        assert!(chat.entries[1].text().contains("401"));
+    }
+
+    #[test]
+    fn edit_truncates_and_reruns_from_that_point() {
+        let store = MemStore::default();
+        let (url, _) = mock::serve(vec![sse_text("one"), sse_text("two")]);
+        let d = driver(store.clone(), NoTools, url);
+        d.send(Cmd::Say { text: "first".into(), mentions: vec![] });
+        wait_for_run(&d);
+        let first_id = store.chat().entries[0].id;
+        d.send(Cmd::Edit { id: first_id, text: "edited".into(), mentions: vec![] });
+        wait_for_run(&d);
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "assistant"]);
+        assert_eq!(chat.entries[0].text(), "edited");
+        assert_eq!(chat.entries[1].text(), "two");
+    }
+
+    /// A turn stopped mid-reply goes on from there when resumed: the note
+    /// it attached is not read again, and the model is asked with the
+    /// partial reply in place.
+    #[test]
+    fn a_resumed_turn_goes_on_from_where_it_stopped() {
+        let store = MemStore::default();
+        const PART: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+            data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n";
+        let (url, bodies, release) = mock::serve_held(PART, vec![sse_text("rest")]);
+        let d = driver(store.clone(), Shelf(0), url);
+        d.send(Cmd::Say { text: "look".into(), mentions: attached() });
+        wait_for(&d, |e| e.contains(&Event::Delta("part".into())));
+        d.send(Cmd::Stop);
+        wait_for_run(&d);
+        release.send(()).unwrap();
+        assert_eq!(kinds(&store.chat()), ["user", "tool", "assistant"]);
+
+        d.send(Cmd::Resume);
+        wait_for_run(&d);
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "tool", "assistant", "assistant"]);
+        assert!(
+            matches!(&chat.entries[2].body, Body::Assistant { text, interrupted: true, .. } if text == "part")
+        );
+        assert_eq!(chat.entries[3].text(), "rest");
+        let sent: Vec<serde_json::Value> = bodies
+            .try_iter()
+            .map(|body| serde_json::from_str(&body).unwrap())
+            .collect();
+        let last = sent[1]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!((&last["role"], &last["content"]), (&json!("assistant"), &json!("part")));
+    }
+
+    #[test]
+    fn stop_mid_stream_settles_the_partial_as_interrupted() {
+        let store = MemStore::default();
+        const SLOW: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+            data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n";
+        let url = mock::serve_split(SLOW, SLOW.len());
+        let d = driver(store.clone(), NoTools, url);
+        d.send(Cmd::Say { text: "hello".into(), mentions: vec![] });
+        wait_for(&d, |e| e.contains(&Event::Delta("part".into())));
+        d.send(Cmd::Stop);
+        wait_for_run(&d);
+        let chat = store.chat();
+        assert_eq!(kinds(&chat), ["user", "assistant"]);
+        assert!(
+            matches!(&chat.entries[1].body, Body::Assistant { text, interrupted: true, .. } if text == "part")
+        );
     }
 }
