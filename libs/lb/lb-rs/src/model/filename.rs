@@ -1,5 +1,5 @@
 use crate::model::file::File;
-use crate::model::{chat, json, svg, text};
+use crate::model::{json, svg, text};
 
 pub const MAX_FILENAME_LENGTH: usize = 230;
 pub const MAX_ENCRYPTED_FILENAME_LENGTH: usize = MAX_FILENAME_LENGTH + 24;
@@ -8,7 +8,6 @@ pub const MAX_ENCRYPTED_FILENAME_LENGTH: usize = MAX_FILENAME_LENGTH + 24;
 pub enum DocumentType {
     Text,
     Drawing,
-    Chat,
     Json,
     Other,
 }
@@ -19,7 +18,6 @@ impl DocumentType {
         match name.split('.').next_back() {
             Some("md") | Some("txt") => DocumentType::Text,
             Some("svg") => DocumentType::Drawing,
-            Some("chat") => DocumentType::Chat,
             Some("json") => DocumentType::Json,
             _ => DocumentType::Other,
         }
@@ -48,8 +46,6 @@ impl DocumentType {
                 );
                 Some(local_buffer.serialize().into_bytes())
             }
-            // line-union of append-only JSONL turns
-            DocumentType::Chat => Some(chat::Buffer::merge(base, local, remote)),
             DocumentType::Json => json::merge(base, local, remote),
             DocumentType::Other => None,
         }
