@@ -4725,6 +4725,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-thread"
+version = "26.12.4"
+dependencies = [
+ "lb-rs",
+ "serde_json",
+ "test_utils",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "lbdev"
 version = "26.12.11"
 dependencies = [
@@ -4880,6 +4891,7 @@ dependencies = [
  "is-terminal",
  "lb-fs",
  "lb-rs",
+ "lb-thread",
  "notify",
  "rpassword",
  "tokio",
@@ -11762,6 +11774,7 @@ dependencies = [
  "lazy_static",
  "lb-fonts",
  "lb-rs",
+ "lb-thread",
  "linkify",
  "lyon",
  "memmap2",
@@ -11783,6 +11796,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "resvg",
+ "rfd",
  "roxmltree 0.21.1",
  "saphyr-parser",
  "scraper",

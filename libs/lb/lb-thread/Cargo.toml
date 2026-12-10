@@ -1,0 +1,18 @@
+[package]
+name = "lb-thread"
+version = "26.12.4"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "Runs Claude Code turns on threads shared through lockbook.net."
+homepage = "https://lockbook.net"
+repository = "https://github.com/lockbook/lockbook/"
+
+[dependencies]
+lb-rs = { version = "26", path = "../lb-rs" }
+tokio = { version = "1.35.1", features = ["process", "io-util", "time", "sync", "macros", "rt"] }
+serde_json = "1.0.44"
+uuid = { version = "1.2.2", features = ["v4", "serde"] }
+
+[dev-dependencies]
+test_utils = { path = "../test_utils" }
+tokio = { version = "1.35.1", features = ["full"] }

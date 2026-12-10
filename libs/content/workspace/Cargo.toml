@@ -114,6 +114,7 @@ reqwest = { version = "0.13", default-features = false, features = [
     "stream",
 ] }
 tokio = { version = "1.0", features = ["full"] }
+lb-thread = { path = "../../lb/lb-thread" }
 num_cpus = "1.15"
 memmap2 = "0.9"
 tree-sitter = "0.27.1"
@@ -216,6 +217,10 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 spellbook = "0.4"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
+# the folder a thread's turns run in
+rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "async-std"] }
 
 [dev-dependencies]
 test_utils = { path = "../../lb/test_utils" }

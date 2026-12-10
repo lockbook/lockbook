@@ -10,6 +10,8 @@ use crate::tab::markdown_editor::Editor as Markdown;
 use crate::tab::pdf_viewer::PdfViewer;
 
 use crate::tab::svg_editor::SVGEditor;
+#[cfg(not(target_family = "wasm"))]
+use crate::tab::thread::Thread;
 use crate::task_manager::TaskManager;
 use crate::workspace::Workspace;
 
@@ -34,6 +36,8 @@ pub mod markdown_editor;
 pub mod open;
 pub mod pdf_viewer;
 pub mod svg_editor;
+#[cfg(not(target_family = "wasm"))]
+pub mod thread;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Destination {
@@ -663,6 +667,8 @@ impl Tab {
             #[cfg(not(target_family = "wasm"))]
             ContentState::Open(TabContent::Chat(_)) => "chat",
             #[cfg(not(target_family = "wasm"))]
+            ContentState::Open(TabContent::Thread(_)) => "thread",
+            #[cfg(not(target_family = "wasm"))]
             ContentState::Open(TabContent::MindMap(_)) => "mind_map",
             ContentState::Open(TabContent::SpaceInspector(_)) => "space_inspector",
             ContentState::Open(TabContent::Search(_)) => "search",
@@ -813,6 +819,11 @@ impl Tab {
                         resp.text_interaction_rect =
                             interaction_rect.is_finite().then_some(interaction_rect);
                     }
+                    #[cfg(not(target_family = "wasm"))]
+                    TabContent::Thread(thread) => {
+                        thread.show(ui);
+                        resp.left_fragment = thread.user_scrolled;
+                    }
                     TabContent::Markdown(md) => {
                         let initialized = md.initialized;
                         let md_resp = md.show(ui);
@@ -876,6 +887,8 @@ pub enum ContentState {
 pub enum TabContent {
     #[cfg(not(target_family = "wasm"))]
     Chat(Chat),
+    #[cfg(not(target_family = "wasm"))]
+    Thread(Thread),
     Image(ImageViewer),
     Markdown(Markdown),
     Pdf(PdfViewer),
@@ -891,6 +904,8 @@ impl std::fmt::Debug for TabContent {
         match self {
             #[cfg(not(target_family = "wasm"))]
             TabContent::Chat(_) => write!(f, "TabContent::Chat"),
+            #[cfg(not(target_family = "wasm"))]
+            TabContent::Thread(_) => write!(f, "TabContent::Thread"),
             TabContent::Image(_) => write!(f, "TabContent::Image"),
             TabContent::Markdown(_) => write!(f, "TabContent::Markdown"),
             TabContent::Pdf(_) => write!(f, "TabContent::Pdf"),
@@ -908,6 +923,8 @@ impl TabContent {
         match self {
             #[cfg(not(target_family = "wasm"))]
             TabContent::Chat(chat) => Some(chat.id),
+            #[cfg(not(target_family = "wasm"))]
+            TabContent::Thread(thread) => Some(thread.id),
             TabContent::Markdown(md) => Some(md.edit.file_id),
             TabContent::Svg(svg) => Some(svg.open_file),
             TabContent::Image(image_viewer) => image_viewer.file(),
@@ -948,6 +965,8 @@ impl TabContent {
             TabContent::Svg(svg) => svg.embedded = embedded,
             #[cfg(not(target_family = "wasm"))]
             TabContent::Chat(chat) => chat.embedded = embedded,
+            #[cfg(not(target_family = "wasm"))]
+            TabContent::Thread(thread) => thread.embedded = embedded,
             _ => {}
         }
     }

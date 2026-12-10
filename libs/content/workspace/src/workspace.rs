@@ -1487,6 +1487,10 @@ impl Workspace {
                         if let Some(chat) = tab.chat_mut() {
                             chat.initialized = true;
                         }
+                        #[cfg(not(target_family = "wasm"))]
+                        if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
+                            thread.initialized = true;
+                        }
                     } else {
                         self.out.tabs_changed = true;
                     }
@@ -2158,6 +2162,8 @@ fn content_reloads(
         ContentState::Open(TabContent::Svg(_)) => doc_type == DocType::SVG,
         #[cfg(not(target_family = "wasm"))]
         ContentState::Open(TabContent::Chat(_)) => doc_type == DocType::Chat,
+        #[cfg(not(target_family = "wasm"))]
+        ContentState::Open(TabContent::Thread(_)) => doc_type == DocType::Thread,
         _ => false,
     }
 }
@@ -2176,6 +2182,8 @@ fn content_fits_name(content: &ContentState, name: &str) -> bool {
         ContentState::Open(TabContent::Pdf(_)) => doc_type == DocType::PDF,
         #[cfg(not(target_family = "wasm"))]
         ContentState::Open(TabContent::Chat(_)) => doc_type == DocType::Chat,
+        #[cfg(not(target_family = "wasm"))]
+        ContentState::Open(TabContent::Thread(_)) => doc_type == DocType::Thread,
         ContentState::Failed(_) => false,
         _ => true,
     }
@@ -2251,6 +2259,21 @@ pub struct WsPresistentData {
     /// Pending share roots as of the last time Shared with me was shown.
     #[serde(default)]
     seen_pending_shares: Vec<Uuid>,
+    /// How each thread's turns run on this device; the nil id holds the last chosen, which a
+    /// thread without its own starts from.
+    #[serde(default)]
+    threads: HashMap<Uuid, ThreadPrefs>,
+}
+
+/// How a thread's turns run on this device.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadPrefs {
+    /// The folder turns work in: this device's checkout of the project.
+    pub dir: Option<PathBuf>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Claude Code's permission mode.
+    pub permission: Option<String>,
 }
 
 fn default_column_width() -> f32 {
@@ -2299,6 +2322,7 @@ impl Default for WsPresistentData {
             spell_check: true,
             column_width: default_column_width(),
             seen_pending_shares: Vec::default(),
+            threads: HashMap::default(),
         }
     }
 }
@@ -2518,6 +2542,23 @@ impl WsPersistentStore {
         }
         data_lock.seen_pending_shares = seen;
         drop(data_lock);
+        self.write_to_file();
+    }
+
+    pub fn get_thread_prefs(&self, thread: Uuid) -> ThreadPrefs {
+        let data = self.data.read().unwrap();
+        let prefs = data.threads.get(&thread).or(data.threads.get(&Uuid::nil()));
+        prefs.cloned().unwrap_or_default()
+    }
+
+    pub fn set_thread_prefs(&mut self, thread: Uuid, prefs: &ThreadPrefs) {
+        let mut data = self.data.write().unwrap();
+        if data.threads.get(&thread) == Some(prefs) {
+            return;
+        }
+        data.threads.insert(thread, prefs.clone());
+        data.threads.insert(Uuid::nil(), prefs.clone());
+        drop(data);
         self.write_to_file();
     }
 
