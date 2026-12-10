@@ -51,6 +51,15 @@ pub fn decompress(content: &[u8]) -> LbResult<Vec<u8>> {
     Ok(result)
 }
 
+pub fn decompress_into(content: &[u8], out: &mut [u8]) -> LbResult<()> {
+    let mut decoder = ZlibDecoder::new(content);
+    let filled = decoder.read_exact(out).is_ok();
+    if !filled || !matches!(decoder.read(&mut [0]), Ok(0)) {
+        return Err(LbErrKind::Unexpected("content is not its recorded length".into()).into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +87,20 @@ mod tests {
         let original = b"tiny";
         let round_tripped = decompress(&compress(original).unwrap()).unwrap();
         assert_eq!(round_tripped, original);
+    }
+
+    #[test]
+    fn decompress_into_needs_the_exact_length() {
+        let original = "hello world ".repeat(64);
+        let original = original.as_bytes();
+        let compressed = compress(original).unwrap();
+
+        let mut exact = vec![0; original.len()];
+        decompress_into(&compressed, &mut exact).unwrap();
+        assert_eq!(exact, original);
+
+        assert!(decompress_into(&compressed, &mut vec![0; original.len() - 1]).is_err());
+        assert!(decompress_into(&compressed, &mut vec![0; original.len() + 1]).is_err());
     }
 
     #[test]

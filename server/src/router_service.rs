@@ -10,8 +10,10 @@ use crate::utils::get_build_info;
 use crate::{
     RequestContext, ServerError, ServerState, handle_version_header, router_service, verify_auth,
 };
+use futures::StreamExt;
 use lazy_static::lazy_static;
 use lb_rs::model::api::{ErrorWrapper, Request, RequestWrapper, *};
+use lb_rs::model::clock::{Timestamp, get_time};
 use lb_rs::model::errors::{LbErrKind, SignError};
 use lb_rs::model::file_metadata::Owner;
 use lb_rs::model::wire::{CLIENT_HEADER, OS_HEADER, WIRE_FORMAT_HEADER, WireFormat};
@@ -327,6 +329,10 @@ where
         .or(core_req(server_state, ServerState::change_doc_v2))
         .or(core_req(server_state, ServerState::upsert_file_metadata_v2))
         .or(core_req(server_state, ServerState::get_document))
+        .or(core_req(server_state, ServerState::put_doc_chunk))
+        .or(core_req(server_state, ServerState::get_doc_chunk))
+        .or(core_req(server_state, ServerState::push_doc_entry))
+        .or(core_req(server_state, ServerState::get_doc_log))
         .or(core_req(server_state, ServerState::get_public_key))
         .or(core_req(server_state, ServerState::get_username))
         .or(core_req(server_state, ServerState::get_usage))
@@ -351,7 +357,35 @@ where
         .or(core_req(server_state, ServerState::admin_rebuild_index))
         .or(core_req(server_state, ServerState::admin_set_user_tier))
         .or(core_req(server_state, ServerState::admin_sync_stripe))
+        .or(doc_events(server_state.config.clone(), server_state.doc_events.clone()))
         .map(warp::Reply::into_response)
+        .boxed()
+}
+
+fn doc_events(
+    config: Config, hub: crate::doc_events::DocEvents,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
+    method(DocEventsRequest::METHOD)
+        .and(warp::path(&DocEventsRequest::ROUTE[1..]))
+        .and(warp::any().map(get_time))
+        .and(warp::body::bytes())
+        .and(warp::header::optional::<String>("Accept-Version"))
+        .and(warp::header::optional::<String>(WIRE_FORMAT_HEADER))
+        .map(move |time: Timestamp, body: Bytes, version: Option<String>, wire: Option<String>| {
+            let wire = WireFormat::from_header(wire.as_deref());
+            match deserialize_and_check::<DocEventsRequest>(&config, body, &version, wire, time) {
+                Ok(request) => {
+                    let events = hub.subscribe(Owner(request.signed_request.public_key));
+                    let events = events.map(|event| warp::sse::Event::default().json_data(event));
+                    let reply = warp::sse::reply(warp::sse::keep_alive().stream(events));
+                    warp::Reply::into_response(reply)
+                }
+                Err(err) => {
+                    warn!("doc events request rejected: {:?}", err);
+                    respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST)
+                }
+            }
+        })
         .boxed()
 }
 

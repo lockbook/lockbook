@@ -50,6 +50,17 @@ pub enum Meta {
         folder_access_key: EncryptedKey,
         attachment_of: Option<AttachmentAccessInfo>,
     },
+    V3 {
+        id: Uuid,
+        file_type: FileType,
+        parent: Uuid,
+        name: SecretFileName,
+        owner: Owner,
+        is_deleted: bool,
+        user_access_keys: Vec<UserAccessInfo>,
+        folder_access_key: EncryptedKey,
+        attachment_of: Option<AttachmentAccessInfo>,
+    },
 }
 
 /// The information required for this folder to follow the target note's lifecycle. The server
@@ -128,18 +139,21 @@ impl Meta {
     pub fn set_parent(&mut self, new_parent: Uuid) {
         match self {
             Meta::V1 { parent, .. } | Meta::V2 { parent, .. } => *parent = new_parent,
+            Meta::V3 { parent, .. } => *parent = new_parent,
         }
     }
 
     pub fn set_name(&mut self, new_name: SecretFileName) {
         match self {
             Meta::V1 { name, .. } | Meta::V2 { name, .. } => *name = new_name,
+            Meta::V3 { name, .. } => *name = new_name,
         }
     }
 
     pub fn set_owner(&mut self, new_owner: Owner) {
         match self {
             Meta::V1 { owner, .. } | Meta::V2 { owner, .. } => *owner = new_owner,
+            Meta::V3 { owner, .. } => *owner = new_owner,
         }
     }
 
@@ -148,6 +162,7 @@ impl Meta {
             Meta::V1 { is_deleted, .. } | Meta::V2 { is_deleted, .. } => {
                 *is_deleted = new_is_deleted
             }
+            Meta::V3 { is_deleted, .. } => *is_deleted = new_is_deleted,
         }
     }
 
@@ -156,6 +171,7 @@ impl Meta {
             Meta::V1 { folder_access_key, .. } | Meta::V2 { folder_access_key, .. } => {
                 *folder_access_key = new_keys
             }
+            Meta::V3 { folder_access_key, .. } => *folder_access_key = new_keys,
         }
     }
 
@@ -164,6 +180,7 @@ impl Meta {
             Meta::V1 { user_access_keys, .. } | Meta::V2 { user_access_keys, .. } => {
                 user_access_keys
             }
+            Meta::V3 { user_access_keys, .. } => user_access_keys,
         }
     }
 
@@ -173,18 +190,21 @@ impl Meta {
                 *doc_hmac = new_hmac;
                 *doc_size = new_size;
             }
+            Meta::V3 { .. } => {}
         }
     }
 
     pub fn set_type(&mut self, new_type: FileType) {
         match self {
             Meta::V1 { file_type, .. } | Meta::V2 { file_type, .. } => *file_type = new_type,
+            Meta::V3 { file_type, .. } => *file_type = new_type,
         }
     }
 
     pub fn set_id(&mut self, new_id: Uuid) {
         match self {
             Meta::V1 { id, .. } | Meta::V2 { id, .. } => *id = new_id,
+            Meta::V3 { id, .. } => *id = new_id,
         }
     }
 
@@ -192,6 +212,7 @@ impl Meta {
     pub fn doc_size(&self) -> &Option<usize> {
         match self {
             Meta::V1 { doc_size, .. } | Meta::V2 { doc_size, .. } => doc_size,
+            Meta::V3 { .. } => &None,
         }
     }
 
