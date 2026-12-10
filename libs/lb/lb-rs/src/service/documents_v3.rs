@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::Lb;
 use crate::io::docs::LocalDocuments;
 use crate::io::documents::doc_log::DocLog;
+use crate::io::documents::history::{self, DocHistory};
 use crate::io::documents::store::{chunk_path, read_chunk, write_chunk};
 use crate::io::server::Server;
 use crate::model::api::*;
@@ -18,7 +19,7 @@ use crate::model::crypto::{AESKey, DecryptedDocument};
 use crate::model::doc_entry::{DocEntry, after, head};
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_like::FileLike;
-use crate::model::file_metadata::{DocumentHmac, FileType};
+use crate::model::file_metadata::{DocumentHmac, FileType, Owner};
 use crate::model::filename::DocumentType;
 use crate::model::tree_like::TreeLike;
 use crate::model::validate;
@@ -124,6 +125,24 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 result => return result,
             }
         }
+    }
+
+    pub async fn doc_history(&self, id: Uuid) -> LbResult<DocHistory> {
+        let account = self.get_account()?;
+        let (id, key, _) = self.v3_doc(id).await?;
+        let mut history = history::replay(&self.doc_dir(id), &key)?;
+        let tx = self.ro_tx().await;
+        for replayed in &mut history.entries {
+            let author = Owner(replayed.entry.version.public_key);
+            let public = author.0.serialize_compressed();
+            let short = public[1..5].iter().map(|byte| format!("{byte:02x}"));
+            replayed.name = match tx.db().pub_key_lookup.get(&author) {
+                _ if author.0 == account.public_key() => account.username.clone(),
+                Some(name) => name.clone(),
+                None => short.collect(),
+            };
+        }
+        Ok(history)
     }
 
     pub async fn follow_doc_events(&self) -> LbResult<()> {
