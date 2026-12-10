@@ -19,6 +19,7 @@ mod migrate;
 mod share;
 mod stream;
 mod subaccount;
+mod thread;
 
 use std::env;
 use std::path::PathBuf;
@@ -279,6 +280,29 @@ fn run() -> CliResult<()> {
                     Command::name("bear").description("migrate your files from https://bear.app/ Export as md and using the 'export attachments' option.")
                         .input(Arg::<PathBuf>::name("disk-path").description("location of a bear export of files."))
                         .handler(|path| migrate::bear(path.get()))
+                )
+        )
+        .subcommand(
+            Command::name("thread").description("share a Claude Code session: each message runs on its sender's device")
+                .subcommand(
+                    Command::name("send").description("send a message to a thread and run the turn here, with your Claude Code; creates the thread if it does not exist")
+                        .input(Arg::str("target").description("lockbook file path or ID of a .thread document")
+                            .completor(|prompt| input::file_completor(prompt, None)))
+                        .input(Arg::str("message"))
+                        .input(Flag::<PathBuf>::new("dir").description("the folder Claude Code works in, e.g. --dir=~/code/project; the current folder if not given"))
+                        .input(Flag::<String>::new("model").description("the model to run this turn with; your Claude Code default if not given"))
+                        .input(Flag::<String>::new("effort").description("how hard the model thinks this turn, e.g. --effort=high; your Claude Code default if not given"))
+                        .input(Flag::<String>::new("permission-mode").description("Claude Code's permission mode for this turn, e.g. --permission-mode=acceptEdits; your Claude Code default if not given"))
+                        .handler(|target, message, dir, model, effort, permission_mode| {
+                            thread::send(target.get(), message.get(), dir.value.clone(), model.value.clone(), effort.value.clone(), permission_mode.value.clone())
+                        })
+                )
+                .subcommand(
+                    Command::name("show").description("print a thread")
+                        .input(Arg::str("target").description("lockbook file path or ID of a .thread document")
+                            .completor(|prompt| input::file_completor(prompt, None)))
+                        .input(Flag::bool("follow").description("keep printing as turns run, on any device"))
+                        .handler(|target, follow| thread::show(target.get(), follow.get()))
                 )
         )
         .subcommand(

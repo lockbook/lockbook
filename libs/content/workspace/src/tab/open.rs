@@ -25,6 +25,8 @@ use crate::tab::image_viewer::ImageViewer;
 use crate::tab::markdown_editor::{Editor as Markdown, MdConfig, MdResources};
 use crate::tab::pdf_viewer::PdfViewer;
 use crate::tab::svg_editor::SVGEditor;
+#[cfg(not(target_family = "wasm"))]
+use crate::tab::thread::Thread;
 use crate::tab::{Destination, Fragment, TabContent, TabFailure};
 use crate::widgets::image_cache::ImageCache;
 use crate::workspace::WsPersistentStore;
@@ -218,6 +220,12 @@ impl TabContent {
                 chat.salt = salt;
                 Ok(TabContent::Chat(chat))
             }
+            #[cfg(not(target_family = "wasm"))]
+            DocType::Thread => {
+                let mut thread = Thread::new(&bytes, id, res);
+                thread.salt = salt;
+                Ok(TabContent::Thread(thread))
+            }
             _ if is_text => {
                 let resolver = FileCacheLinkResolver::new(Arc::clone(&res.files), id)
                     .creating_notes(!read_only);
@@ -264,6 +272,11 @@ impl TabContent {
             #[cfg(not(target_family = "wasm"))]
             TabContent::Chat(chat) => {
                 chat.reload(bytes, hmac);
+                true
+            }
+            #[cfg(not(target_family = "wasm"))]
+            TabContent::Thread(thread) => {
+                thread.reload(bytes);
                 true
             }
             _ => false,

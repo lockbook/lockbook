@@ -349,6 +349,7 @@ pub mod phosphor {
 
     pub const MARKDOWN_LOGO: &str = "\u{e508}";
     pub const CHAT: &str = "\u{e15c}";
+    pub const CHATS: &str = "\u{e17c}";
     /// `ph-phone` (IcoMoon 2.1). Not U+E3D4.
     pub const PHONE: &str = "\u{e3b8}";
     /// `ph-phone-disconnect`.
@@ -550,6 +551,7 @@ pub fn phosphor_for_doc_type(dt: crate::show::DocType) -> &'static str {
         DocType::Code => phosphor::CODE,
         DocType::PDF => phosphor::FILE_PDF,
         DocType::Chat => phosphor::CHAT,
+        DocType::Thread => phosphor::CHATS,
         DocType::Unknown => phosphor::FILE,
     }
 }
