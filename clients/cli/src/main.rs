@@ -9,6 +9,7 @@ macro_rules! println {
 }
 
 mod account;
+mod chat;
 mod debug;
 mod edit;
 mod imex;
@@ -180,6 +181,18 @@ fn run() -> CliResult<()> {
                 .input(Arg::str("path").description("create a new file at the given path or do nothing if it exists")
                             .completor(|prompt| input::file_completor(prompt, Some(Filter::FoldersOnly))))
                 .handler(|target| create_file(target.get()))
+        )
+        .subcommand(
+            Command::name("chat")
+                .description("send a message to a chat and stream the reply, or print the chat")
+                .input(Arg::str("target").description("lockbook path or ID of a .chat document; created if missing")
+                    .completor(|prompt| input::file_completor(prompt, None)))
+                .input(Arg::str("message").default(String::new()).description("what to say; omit to print the chat"))
+                .input(Flag::<String>::new("model").description("provider/model for this chat from now on, e.g. anthropic/claude-haiku-4-5-20251001"))
+                .input(Flag::<String>::new("effort").description("how hard the model thinks from now on, where that is known to work: none, low, medium, high, ..., or default"))
+                .input(Flag::<String>::new("attach").description("path of a note to send with the message")
+                    .completor(|prompt| input::file_completor(prompt, None)))
+                .handler(|target, message, model, effort, attach| chat::chat(target.get(), message.get(), model.get(), effort.get(), attach.get()))
         )
         .subcommand(
             Command::name("cat")

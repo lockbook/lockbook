@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::context::truncate;
 use crate::territory::{Territory, normalize};
 use crate::tools::{ToolOutcome, Tools, pictured};
+use crate::transcribe::{SIDECAR, recorded, transcribe, transcriber};
 use crate::web;
 use crate::wire::{Call, Media, PDF, ToolSchema};
 
@@ -196,6 +197,12 @@ impl VaultTools {
 
     fn read(&mut self, args: &Value) -> ToolOutcome {
         let path = normalize(&str_arg(args, "path"));
+        if recorded(&path) {
+            return match self.heard(&path) {
+                Ok(said) => ToolOutcome::ok(said),
+                Err(e) => ToolOutcome::err(e),
+            };
+        }
         if path.to_lowercase().ends_with(".pdf") {
             return match self.pdf(&path) {
                 Ok(bytes) => {
@@ -248,6 +255,29 @@ impl VaultTools {
             ));
         }
         ToolOutcome::ok(text)
+    }
+
+    /// What is said in the recording at `path`: from the transcript note
+    /// beside it, written the first time it is asked for.
+    fn heard(&mut self, path: &str) -> Result<String, String> {
+        let file = self.visible_file(path)?;
+        let beside = format!("{path}{SIDECAR}");
+        if let Ok(Some(note)) = self.file_at(&beside) {
+            return self.text_of(&note, &beside);
+        }
+        let (provider, model) = transcriber(&self.lb)
+            .ok_or("no provider that transcribes recordings is set up; OpenAI does")?;
+        let bytes = self
+            .lb
+            .read_document(file.id, false)
+            .map_err(|e| e.to_string())?;
+        let said = transcribe(&provider, model, &file.name, bytes)?;
+        let note = self.lb.create_at_path(&beside).map_err(|e| e.to_string())?;
+        self.lb
+            .write_document(note.id, said.as_bytes())
+            .map_err(|e| e.to_string())?;
+        self.index = None;
+        Ok(said)
     }
 
     /// The PDF at `path`, if it is small enough to send whole.
@@ -898,7 +928,7 @@ pub fn schemas() -> Vec<ToolSchema> {
         ),
         schema(
             "read",
-            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A chat reads as a note with a heading per message. A picture, a drawing, or a PDF is shown to you.",
+            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A chat reads as a note with a heading per message. A picture, a drawing, or a PDF is shown to you; a recording is read as its transcript.",
             json!({
                 "path": { "type": "string", "description": "absolute path of the note" },
                 "section": { "type": "string", "description": "optional heading to read under; a distinct part of it is enough" },

@@ -4331,6 +4331,7 @@ version = "26.12.4"
 dependencies = [
  "base64 0.13.1",
  "chrono",
+ "futures",
  "image 0.25.10",
  "lb-rs",
  "reqwest",
@@ -4661,6 +4662,7 @@ dependencies = [
  "colored 3.1.1",
  "fs_extra",
  "is-terminal",
+ "lb-chat",
  "lb-fs",
  "lb-rs",
  "lb-thread",
