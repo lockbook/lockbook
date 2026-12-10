@@ -1,5 +1,5 @@
 use crate::model::file::File;
-use crate::model::{json, svg, text, thread};
+use crate::model::{chat, json, svg, text, thread};
 
 pub const MAX_FILENAME_LENGTH: usize = 230;
 pub const MAX_ENCRYPTED_FILENAME_LENGTH: usize = MAX_FILENAME_LENGTH + 24;
@@ -8,6 +8,7 @@ pub const MAX_ENCRYPTED_FILENAME_LENGTH: usize = MAX_FILENAME_LENGTH + 24;
 pub enum DocumentType {
     Text,
     Drawing,
+    Chat,
     Thread,
     Json,
     Other,
@@ -19,6 +20,7 @@ impl DocumentType {
         match name.split('.').next_back() {
             Some("md") | Some("txt") => DocumentType::Text,
             Some("svg") => DocumentType::Drawing,
+            Some("chat") => DocumentType::Chat,
             Some("thread") => DocumentType::Thread,
             Some("json") => DocumentType::Json,
             _ => DocumentType::Other,
@@ -48,6 +50,8 @@ impl DocumentType {
                 );
                 Some(local_buffer.serialize().into_bytes())
             }
+            // the union of both sides' lines by id, less what either deleted
+            DocumentType::Chat => Some(chat::merge(base, local, remote)),
             // remote's lines, then what local appended
             DocumentType::Thread => Some(thread::Buffer::merge(base, local, remote)),
             DocumentType::Json => json::merge(base, local, remote),
