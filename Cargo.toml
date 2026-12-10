@@ -4,6 +4,7 @@ resolver = "2"
 
 members = [
     "libs/lb/lb-rs",
+    "libs/lb/lb-chat",
     "libs/lb/test_utils",
     "libs/lb/lb-thread",
     "libs/content/workspace",

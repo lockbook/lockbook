@@ -364,6 +364,52 @@ async fn test_unmergable_conflict_progress_closure() {
 }
 
 #[tokio::test]
+async fn concurrent_chat_appends_union_cleanly() {
+    let c1 = test_core_with_account().await;
+    let doc = c1.create_at_path("convo.chat").await.unwrap();
+
+    let line = |n: u32, from: &str, text: &str| {
+        format!(
+            "{{\"id\":\"00000000-0000-4000-8000-00000000000{n}\",\"ts\":{n},\"from\":\"{from}\",\"kind\":\"user\",\"text\":\"{text}\"}}\n"
+        )
+    };
+    let base = line(1, "a", "hello");
+    c1.write_document(doc.id, base.as_bytes()).await.unwrap();
+    c1.sync().await.unwrap();
+
+    let c2 = test_core_from(&c1).await;
+
+    // each device appends its own turn on top of the shared base
+    let turn1 = format!("{base}{}", line(2, "a", "one"));
+    let turn2 = format!("{base}{}", line(3, "b", "two"));
+    c1.write_document(doc.id, turn1.as_bytes()).await.unwrap();
+    c2.write_document(doc.id, turn2.as_bytes()).await.unwrap();
+
+    c1.sync().await.unwrap();
+    c2.sync().await.unwrap();
+    c1.sync().await.unwrap();
+    c2.sync().await.unwrap();
+
+    // no conflict copy: the single .chat is still the only document
+    for c in [&c1, &c2] {
+        let chats = c
+            .list_metadatas()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.name.ends_with(".chat"))
+            .count();
+        assert_eq!(chats, 1, "expected line-union, found a conflict copy");
+
+        let merged = String::from_utf8(c.read_document(doc.id, false).await.unwrap()).unwrap();
+        assert_eq!(merged.matches("\"text\":\"one\"").count(), 1);
+        assert_eq!(merged.matches("\"text\":\"two\"").count(), 1);
+        assert_eq!(merged.matches("\"text\":\"hello\"").count(), 1);
+    }
+    assert::cores_equal(&c1, &c2).await;
+}
+
+#[tokio::test]
 async fn delete_note_move_its_folder_out_then_delete_the_old_parent() {
     // the merge replays files in hash order, so each round tries another order
     for _ in 0..20 {

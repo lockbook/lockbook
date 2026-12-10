@@ -4326,6 +4326,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-chat"
+version = "26.12.4"
+dependencies = [
+ "base64 0.13.1",
+ "chrono",
+ "image 0.25.10",
+ "lb-rs",
+ "reqwest",
+ "resvg",
+ "scraper",
+ "serde",
+ "serde_json",
+ "test_utils",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "lb-fonts"
 version = "0.2.0"
 source = "git+https://github.com/lockbook/lb-fonts#b0c78dd621be704aea25490078ebd1e741086da0"
