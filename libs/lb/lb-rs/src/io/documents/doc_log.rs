@@ -8,7 +8,7 @@ use db_rs::log::Log;
 use serde::{Deserialize, Serialize};
 
 use crate::model::doc_entry::{DocEntry, append, latest};
-use crate::model::errors::LbResult;
+use crate::model::errors::{LbErr, LbErrKind, LbResult};
 use crate::model::file_metadata::DocumentHmac;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -16,6 +16,15 @@ pub enum LogOp {
     Base(DocEntry),
     Local(DocEntry),
     Trim { through: u64 },
+    Requires(LbVersion),
+}
+
+pub type LbVersion = (u32, u32, u32);
+
+pub fn lb_version() -> LbVersion {
+    let part = |part: &str| part.parse().expect("crate version part");
+    let major = part(env!("CARGO_PKG_VERSION_MAJOR"));
+    (major, part(env!("CARGO_PKG_VERSION_MINOR")), part(env!("CARGO_PKG_VERSION_PATCH")))
 }
 
 #[derive(Default)]
@@ -23,6 +32,7 @@ pub struct DocLog {
     pub dir: PathBuf,
     pub base: Vec<DocEntry>,
     pub local: Vec<DocEntry>,
+    pub requires: Option<LbVersion>,
     pending: Vec<LogOp>,
     log: Option<Log>,
     last_modified: u64,
@@ -45,9 +55,14 @@ impl View for DocLog {
         self.last_modified
     }
 
-    fn handle_events(&mut self, seq_no: u64, events: &[u8]) -> DbResult<()> {
-        let ops: Vec<LogOp> = bincode::deserialize(events).map_err(invalid)?;
-        ops.into_iter().for_each(|op| self.apply(op));
+    fn handle_events(&mut self, seq_no: u64, mut events: &[u8]) -> DbResult<()> {
+        let count: u64 = bincode::deserialize_from(&mut events).map_err(invalid)?;
+        for _ in 0..count {
+            self.apply(bincode::deserialize_from(&mut events).map_err(invalid)?);
+            if self.requires > Some(lb_version()) {
+                return Err(Error::Io(io::ErrorKind::Unsupported.into()));
+            }
+        }
         self.last_modified = seq_no;
         Ok(())
     }
@@ -61,9 +76,10 @@ impl View for DocLog {
     }
 
     fn generate_snapshot(&mut self) -> DbResult<Vec<u8>> {
+        let requires = self.requires.map(LogOp::Requires).into_iter();
         let base = self.base.iter().cloned().map(LogOp::Base);
         let local = self.local.iter().cloned().map(LogOp::Local);
-        bincode::serialize(&base.chain(local).collect::<Vec<_>>()).map_err(invalid)
+        bincode::serialize(&requires.chain(base).chain(local).collect::<Vec<_>>()).map_err(invalid)
     }
 }
 
@@ -75,7 +91,13 @@ impl DocLog {
         } else if !fs::exists(dir.join("log"))? {
             return Ok(Self { dir, ..Default::default() });
         }
-        let mut log = <Self as View>::init(&config.log_location(dir.join("log")))?;
+        let log = <Self as View>::init(&config.log_location(dir.join("log")));
+        let mut log = log.map_err(|err| match err {
+            Error::Io(err) if err.kind() == io::ErrorKind::Unsupported => {
+                LbErrKind::ClientUpdateRequired.into()
+            }
+            err => LbErr::from(err),
+        })?;
         log.dir = dir;
         Ok(log)
     }
@@ -96,10 +118,36 @@ impl DocLog {
             LogOp::Base(entry) => append(&mut self.base, entry),
             LogOp::Local(entry) => append(&mut self.local, entry),
             LogOp::Trim { through } => self.local.retain(|entry| entry.seq > through),
+            LogOp::Requires(version) => self.requires = self.requires.max(Some(version)),
         }
     }
 }
 
 fn invalid(err: bincode::Error) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reopened_after_requiring(version: LbVersion) -> LbResult<DocLog> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = DocLog::init(dir.path().into(), Config::default(), true).unwrap();
+        let tx = log.write_tx().unwrap();
+        log.push([LogOp::Requires(version)]);
+        tx.end_tx(&mut log).unwrap();
+        drop(log);
+        DocLog::init(dir.path().into(), Config::default(), true)
+    }
+
+    #[test]
+    fn a_log_that_requires_a_newer_version_asks_for_an_update() {
+        let (major, minor, patch) = lb_version();
+        let current = reopened_after_requiring((major, minor, patch));
+        assert_eq!(current.unwrap().requires, Some(lb_version()));
+
+        let newer = reopened_after_requiring((major + 1, 0, 0));
+        assert_eq!(newer.err().unwrap().kind, LbErrKind::ClientUpdateRequired);
+    }
 }
