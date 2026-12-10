@@ -3,6 +3,7 @@ use std::fs;
 use std::future::Future;
 use std::path::Path;
 use std::pin::pin;
+use std::sync::atomic::Ordering;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use uuid::Uuid;
@@ -152,12 +153,18 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         }
     }
 
-    pub(crate) fn doc_events_worker(self) {
+    pub(crate) fn doc_events_worker(&self) {
+        let wanted = self.config.background_work && !self.config.read_only;
+        if !wanted || self.doc_events_started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let lb = self.clone();
         #[cfg(not(target_family = "wasm"))]
         tokio::spawn(async move {
             let mut failures = 0;
             loop {
-                failures = match self.follow_doc_events().await {
+                failures = match lb.follow_doc_events().await {
                     Ok(()) => 0,
                     Err(_) => (failures + 1).min(6),
                 };
