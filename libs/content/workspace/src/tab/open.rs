@@ -19,8 +19,6 @@ use crate::resolvers::image_embed::ImageEmbedResolver;
 use crate::search::Search;
 use crate::show::DocType;
 use crate::space_inspector::show::SpaceInspector;
-#[cfg(not(target_family = "wasm"))]
-use crate::tab::chat::Chat;
 use crate::tab::image_viewer::ImageViewer;
 use crate::tab::markdown_editor::{Editor as Markdown, MdConfig, MdResources};
 use crate::tab::pdf_viewer::PdfViewer;
@@ -207,20 +205,6 @@ impl TabContent {
                 read_only,
             ))),
             #[cfg(not(target_family = "wasm"))]
-            DocType::Chat => {
-                let mut chat = Chat::new(
-                    &bytes,
-                    id,
-                    hmac,
-                    res.account.clone(),
-                    res.ctx.clone(),
-                    Arc::clone(&res.files),
-                    &res.core,
-                );
-                chat.salt = salt;
-                Ok(TabContent::Chat(chat))
-            }
-            #[cfg(not(target_family = "wasm"))]
             DocType::Thread => {
                 let mut thread = Thread::new(&bytes, id, res);
                 thread.salt = salt;
@@ -267,11 +251,6 @@ impl TabContent {
             }
             TabContent::Svg(svg) => {
                 svg.reload_document(String::from_utf8_lossy(bytes).as_ref(), hmac);
-                true
-            }
-            #[cfg(not(target_family = "wasm"))]
-            TabContent::Chat(chat) => {
-                chat.reload(bytes, hmac);
                 true
             }
             #[cfg(not(target_family = "wasm"))]
