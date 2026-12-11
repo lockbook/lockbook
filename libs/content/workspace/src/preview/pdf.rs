@@ -637,14 +637,17 @@ mod tests {
             persistence.clone(),
         );
         let res = TabResources {
-            ctx,
-            core,
+            ctx: ctx.clone(),
+            core: core.clone(),
             files,
             images,
             previews,
-            persistence,
+            persistence: persistence.clone(),
             account: Account::new("alice".into(), String::new()),
             guard: Arc::new(OpenGuard::new(std::path::Path::new(""), false, None)),
+            threads: Arc::new(std::sync::Mutex::new(
+                crate::tab::thread::ThreadSupervisor::new(ctx, core, persistence),
+            )),
             watched: false,
         };
         (res, id)

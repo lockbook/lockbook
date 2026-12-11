@@ -61,9 +61,7 @@ enum Pick {
 
 impl Thread {
     pub fn show(&mut self, ui: &mut Ui) {
-        self.pump();
-        self.pump_folder();
-        if let Some(forked) = self.pump_fork() {
+        if let Some(forked) = self.pump_frame() {
             ui.ctx().open_file(forked, true);
         }
         let host = self.host();
@@ -216,6 +214,7 @@ impl Thread {
 
     /// What waits above the message box: what went wrong, and messages queued behind my turn.
     fn show_notes(&mut self, ui: &mut Ui, t: &Theme, rect: Rect) {
+        let salt = self.salt;
         let mut row = Rect::from_min_size(rect.min, vec2(rect.width(), WAITING_ROW));
         let mut note = |ui: &mut Ui, at: usize, text: &str, ink: Color32| -> bool {
             let close = Rect::from_min_size(
@@ -229,7 +228,7 @@ impl Thread {
                 .build(ui.ctx());
             let top = row.center().y - label.size.y / 2.0;
             label.paint(ui.painter(), pos2(row.left(), top));
-            let resp = ui.interact(close, self.salt.with(("thread_note", at)), sense_click());
+            let resp = ui.interact(close, salt.with(("thread_note", at)), sense_click());
             let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
             let x = ui
                 .painter()
@@ -241,7 +240,7 @@ impl Thread {
 
         if let Some(error) = self.error.clone() {
             if note(ui, 0, &error.replace('\n', " "), t.danger()) {
-                self.error = None;
+                self.clear_error();
             }
         }
         let mut removed = None;
@@ -252,7 +251,7 @@ impl Thread {
             }
         }
         if let Some(at) = removed {
-            self.queue.remove(at);
+            self.remove_queued(at);
         }
     }
 
@@ -292,7 +291,7 @@ impl Thread {
         let side = vec2(TOOLBAR, TOOLBAR);
         let send_rect = Rect::from_min_size(pos2(bar.right() - TOOLBAR, bar.top()), side);
         let stop_rect = send_rect.translate(vec2(-TOOLBAR - Space::Xs.pts(), 0.0));
-        let running = self.run.is_some();
+        let running = self.is_running;
         let dir = self.dir();
         let begun = self.buffer.session().is_some();
         let can_send = typed && dir.is_some();
@@ -427,7 +426,7 @@ impl Thread {
                 self.composer.set_text("");
                 self.send(text);
             } else if typed {
-                self.error = Some("Choose a folder for turns to run in.".into());
+                self.set_error("Choose a folder for turns to run in.".into());
             }
         }
     }
@@ -440,7 +439,7 @@ impl Thread {
         paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
         let inner = rect.shrink2(vec2(BOX_PAD, Space::Sm.pts()));
 
-        let label = if self.forking.is_some() { "Forking…" } else { "Fork to continue here" };
+        let label = if self.is_forking { "Forking…" } else { "Fork to continue here" };
         let ink = t.neutral_bg();
         let text = ui
             .painter()

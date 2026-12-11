@@ -149,20 +149,16 @@ fn draws_the_tab() {
         // as if this device were travis's, with the turn underway and a message behind it
         thread.me = "travis".into();
         thread.device = "travis-mac".into();
-        let (tx, rx) = channel();
-        thread.run = Some(Run {
-            turn: Some(mine),
-            rx,
-            _keep_alive: Some(tx),
-            stop: Arc::new(Notify::new()),
-        });
-        thread.writing = Some(Writing {
-            turn: mine,
-            thinking: true,
-            text: "A test needs two devices on one account, each sending at the same".into(),
-            done: false,
-        });
-        thread.queue.push_back("Then run the whole suite.".into());
+        thread.set_preview_running(
+            Some(mine),
+            Some(Writing {
+                turn: mine,
+                thinking: true,
+                text: "A test needs two devices on one account, each sending at the same".into(),
+                done: false,
+            }),
+            vec!["Then run the whole suite.".into()],
+        );
         thread.prefs = ThreadPrefs {
             dir: Some(DIR.into()),
             model: Some("sonnet".into()),
@@ -294,7 +290,7 @@ fn draws_the_tab() {
     thread.rows[0].fold.chosen = Some(true);
     thread.prefs = ThreadPrefs::default();
     thread.composer.set_text("Try it again with the lock held.");
-    thread.error = Some("Choose a folder for turns to run in.".into());
+    thread.set_error("Choose a folder for turns to run in.".into());
     for _ in 0..6 {
         headless.frame();
         std::thread::sleep(Duration::from_millis(30));
@@ -313,7 +309,7 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
         eprintln!("skipped: the stand-in for Claude Code needs python3");
         return None;
     }
-    let mut t = TestWs::new();
+    let mut t = TestWs::offline();
     let id = t.doc("pairing.thread", &String::from_utf8(lines.serialize()).unwrap());
     t.ws.open_file(id, true, true);
     t.idle(id);
@@ -357,17 +353,30 @@ fn ended(thread: &Thread) -> Vec<Option<Outcome>> {
     thread.rows.iter().map(outcome).collect()
 }
 
+/// Frames until `done` says so of the workspace (useful when the thread tab is hidden or closed).
+fn until_ws(t: &mut TestWs, what: &str, done: impl Fn(&mut TestWs) -> bool) {
+    let started = Instant::now();
+    loop {
+        t.frame();
+        if done(t) {
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn a_message_runs_a_turn_and_its_answer_arrives() {
     let Some((mut t, id)) = open(&Buffer::default()) else { return };
     thread(&mut t).send("hello".into());
-    until(&mut t, "the turn ends", |thread| thread.run.is_none());
+    until(&mut t, "the turn ends", |thread| !thread.is_running());
     t.idle(id);
 
     // what the turn wrote and what the document holds are the same lines, each once
     let saved = Buffer::new(&t.ws.core.read_document(id).unwrap());
     let thread = thread(&mut t);
-    assert_eq!(thread.error, None);
+    assert_eq!(thread.error(), None);
     assert_eq!(ended(thread), [Some(Outcome::Done)]);
     assert!(thread.rows[0].view.answer.starts_with("heard 0 earlier"));
     assert_eq!(thread.buffer.len(), saved.len());
@@ -378,8 +387,8 @@ fn a_message_sent_during_my_turn_waits_for_it() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     thread(&mut t).send("sleep:300 first".into());
     thread(&mut t).send("second".into());
-    assert_eq!(thread(&mut t).queue.len(), 1);
-    until(&mut t, "both turns end", |thread| thread.run.is_none() && thread.rows.len() == 2);
+    assert_eq!(thread(&mut t).queue().len(), 1);
+    until(&mut t, "both turns end", |thread| !thread.is_running() && thread.rows.len() == 2);
 
     let thread = thread(&mut t);
     assert_eq!(ended(thread), [Some(Outcome::Done), Some(Outcome::Done)]);
@@ -392,11 +401,9 @@ fn stop_ends_my_turn_and_drops_what_waited_behind_it() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     thread(&mut t).send("sleep:20000".into());
     thread(&mut t).send("never sent".into());
-    until(&mut t, "the turn begins", |thread| {
-        thread.run.as_ref().is_some_and(|run| run.turn.is_some())
-    });
+    until(&mut t, "the turn begins", |thread| thread.running_turn().is_some());
     thread(&mut t).stop();
-    until(&mut t, "the turn ends", |thread| thread.run.is_none());
+    until(&mut t, "the turn ends", |thread| !thread.is_running());
 
     assert_eq!(ended(thread(&mut t)), [Some(Outcome::Stopped)]);
 }
@@ -447,11 +454,10 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
 
     // a message can't be sent to someone else's session, even by a caller that tries
     thread(&mut t).send("me too".into());
-    until(&mut t, "the send is refused", |thread| thread.run.is_none());
+    until(&mut t, "the send is refused", |thread| !thread.is_running());
     assert!(
         thread(&mut t)
-            .error
-            .as_ref()
+            .error()
             .is_some_and(|why| why.contains("Fork"))
     );
     assert_eq!(thread(&mut t).rows.len(), 2);
@@ -470,9 +476,81 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
     forked.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     forked.send("go on".into());
-    until(&mut t, "the fork's turn ends", |thread| thread.run.is_none() && !thread.rows.is_empty());
+    until(&mut t, "the fork's turn ends", |thread| !thread.is_running() && !thread.rows.is_empty());
     let forked = thread(&mut t);
-    assert_eq!(forked.error, None);
+    assert_eq!(forked.error(), None);
     assert_eq!(forked.host(), Host::Here);
     assert_eq!(forked.rows[0].view.answer, "heard 0 earlier with a record: go on");
+}
+
+#[test]
+fn supervisor_keeps_turn_running_across_navigation_and_close_and_tracks_unseen() {
+    use crate::workspace::ThreadBadge;
+
+    let Some((mut t, thread_id)) = open(&Buffer::default()) else { return };
+    let note_id = t.doc("other.md", "# Other\n");
+
+    thread(&mut t).send("sleep:250 background".into());
+    until(&mut t, "turn starts", |th| th.running_turn().is_some());
+    assert_eq!(t.ws.thread_badge(thread_id), ThreadBadge::Running);
+
+    // Navigate in-place away from the thread tab (drops `TabContent::Thread`).
+    t.ws.navigate_to(Destination::File(note_id));
+    t.idle(note_id);
+    assert_eq!(t.ws.current_tab_id(), Some(note_id));
+    assert_eq!(
+        t.ws.thread_badge(thread_id),
+        ThreadBadge::Running,
+        "navigating away must not stop a running turn"
+    );
+
+    // Wait for the turn to complete while hidden -> becomes Unseen.
+    until_ws(&mut t, "background turn finishes as unseen", |t| {
+        t.ws.thread_badge(thread_id) == ThreadBadge::Unseen
+    });
+
+    // Reopen/view the thread -> clears Unseen and shows the completed answer.
+    t.ws.open_file(thread_id, true, false);
+    t.idle(thread_id);
+    t.frame();
+    assert_eq!(t.ws.thread_badge(thread_id), ThreadBadge::None);
+    let th = thread(&mut t);
+    assert_eq!(th.error(), None);
+    assert_eq!(ended(th), [Some(Outcome::Done)]);
+    assert!(th.rows[0].view.answer.contains("background"));
+
+    // Start another turn, then close all tabs completely (dropping the thread tab).
+    th.claude =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    th.send("sleep:250 closed".into());
+    until(&mut t, "second turn starts", |th| th.is_running());
+    t.ws.close_all_tabs();
+    t.frame();
+    assert_eq!(t.ws.current_tab_id(), None);
+    assert_eq!(
+        t.ws.thread_badge(thread_id),
+        ThreadBadge::Running,
+        "closing a thread tab must not cancel its running turn"
+    );
+
+    until_ws(&mut t, "closed thread turn finishes as unseen", |t| {
+        t.ws.thread_badge(thread_id) == ThreadBadge::Unseen
+    });
+
+    // Explicit stop cancels an active run and drops queued follow-ups.
+    t.ws.open_file(thread_id, true, true);
+    t.idle(thread_id);
+    t.frame();
+    assert_eq!(t.ws.thread_badge(thread_id), ThreadBadge::None);
+    let th = thread(&mut t);
+    th.claude =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    th.send("sleep:20000 cancel-me".into());
+    th.send("queued-never-sent".into());
+    until(&mut t, "third turn starts", |th| th.running_turn().is_some());
+    assert_eq!(t.ws.thread_badge(thread_id), ThreadBadge::Running);
+    thread(&mut t).stop();
+    until(&mut t, "explicit stop ends turn", |th| !th.is_running());
+    assert_eq!(t.ws.thread_badge(thread_id), ThreadBadge::None);
+    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Done), Some(Outcome::Done), Some(Outcome::Stopped)]);
 }

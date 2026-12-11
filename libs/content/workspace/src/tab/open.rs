@@ -2,6 +2,8 @@
 //! workspace, so a tab can exist without one.
 
 use std::sync::{Arc, RwLock};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::Mutex;
 
 use egui::{Context, Id};
 use lb_rs::Uuid;
@@ -24,7 +26,7 @@ use crate::tab::markdown_editor::{Editor as Markdown, MdConfig, MdResources};
 use crate::tab::pdf_viewer::PdfViewer;
 use crate::tab::svg_editor::SVGEditor;
 #[cfg(not(target_family = "wasm"))]
-use crate::tab::thread::Thread;
+use crate::tab::thread::{Thread, ThreadSupervisor};
 use crate::tab::{Destination, Fragment, TabContent, TabFailure};
 use crate::widgets::image_cache::ImageCache;
 use crate::workspace::WsPersistentStore;
@@ -42,6 +44,8 @@ pub struct TabResources {
     pub persistence: WsPersistentStore,
     pub account: Account,
     pub guard: Arc<OpenGuard>,
+    #[cfg(not(target_family = "wasm"))]
+    pub threads: Arc<Mutex<ThreadSupervisor>>,
     /// Opens mark the guard's marker: off on a preview's own thread, where a
     /// hang can't freeze the app and a kill mustn't refuse the document.
     pub watched: bool,

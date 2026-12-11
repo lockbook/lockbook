@@ -4,17 +4,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use egui::{Id, Rect};
 use lb_rs::Uuid;
 pub use lb_rs::model::thread::Outcome;
-use lb_rs::model::thread::{Body, Buffer};
+use lb_rs::model::thread::Buffer;
 pub use lb_thread::Writing;
 pub use lb_thread::render::{Step, Tool, TurnView, duration, model_name};
 use lb_thread::render;
-use lb_thread::{Event, Options};
-use tokio::sync::Notify;
 
 pub const MODELS: [(&str, Option<&str>); 5] = [
     ("Default", None),
@@ -43,6 +41,10 @@ use crate::tab::TabResources;
 use crate::tab::markdown_editor::{MdEdit, MdLabel};
 use crate::workspace::{ThreadPrefs, WsPersistentStore};
 
+pub mod supervisor;
+pub use supervisor::ThreadSupervisor;
+use supervisor::RunConfig;
+
 #[cfg(test)]
 mod tests;
 mod view;
@@ -55,13 +57,14 @@ pub struct Thread {
     pub id: Uuid,
     pub salt: Id,
     pub embedded: bool,
+    pub in_preview: bool,
     pub initialized: bool,
     pub user_scrolled: bool,
 
     ctx: egui::Context,
-    core: lb_rs::blocking::Lb,
     files: Arc<RwLock<FileCache>>,
     persistence: WsPersistentStore,
+    supervisor: Arc<Mutex<ThreadSupervisor>>,
     /// Who and where this is, as the thread's lines name them.
     me: String,
     device: String,
@@ -72,17 +75,18 @@ pub struct Thread {
     rows: Vec<Row>,
     composer: MdEdit,
     prefs: ThreadPrefs,
-    /// Messages sent while a turn of mine runs, each sent as the one before it ends.
+    /// Cached snapshot of this thread's live session inside [`ThreadSupervisor`].
     queue: VecDeque<String>,
-    run: Option<Run>,
+    is_running: bool,
+    running_turn: Option<Uuid>,
+    is_forking: bool,
     /// The part of the reply being written now.
     writing: Option<Writing>,
     /// What went wrong last, until dismissed or the next send.
     error: Option<String>,
+    synced_lines_version: u64,
     /// The folder dialog, while it's up.
     picking: Option<Receiver<Option<PathBuf>>>,
-    /// A fork of this thread being made, to open once it is.
-    forking: Option<Receiver<Result<Uuid, String>>>,
     /// The thread this one was forked from, by name where this device has it.
     forked_from: Option<(Uuid, Option<String>)>,
     /// The view sat at the newest line last frame.
@@ -123,21 +127,6 @@ struct Fold {
     lingering: bool,
 }
 
-/// A turn running on this device.
-struct Run {
-    /// Known once its first line is written.
-    turn: Option<Uuid>,
-    rx: Receiver<Ran>,
-    /// Kept alive only by synthetic preview states so `rx` doesn't disconnect.
-    _keep_alive: Option<std::sync::mpsc::Sender<Ran>>,
-    stop: Arc<Notify>,
-}
-
-enum Ran {
-    Event(Event),
-    Done(Result<Outcome, String>),
-}
-
 impl Thread {
     pub fn new(bytes: &[u8], id: Uuid, res: &TabResources) -> Self {
         let mut composer = MdEdit::empty(res.ctx.clone());
@@ -150,12 +139,13 @@ impl Thread {
             id,
             salt: Id::unique(id),
             embedded: false,
+            in_preview: false,
             initialized: false,
             user_scrolled: false,
             ctx: res.ctx.clone(),
-            core: res.core.clone(),
             files: Arc::clone(&res.files),
             persistence: res.persistence.clone(),
+            supervisor: Arc::clone(&res.threads),
             me: res.account.username.clone(),
             device: lb_thread::device_name(),
             claude: lb_thread::find_claude(),
@@ -164,11 +154,13 @@ impl Thread {
             composer,
             prefs: res.persistence.get_thread_prefs(id),
             queue: VecDeque::new(),
-            run: None,
+            is_running: false,
+            running_turn: None,
+            is_forking: false,
             writing: None,
             error: None,
+            synced_lines_version: 0,
             picking: None,
-            forking: None,
             forked_from: None,
             following: true,
         };
@@ -179,8 +171,39 @@ impl Thread {
             });
             (fork.thread, name)
         });
+        thread.sync_from_supervisor();
         thread.rebuild();
         thread
+    }
+
+    /// Pull the latest runtime snapshot and any live lines from [`ThreadSupervisor`].
+    pub fn sync_from_supervisor(&mut self) {
+        let (snap, new_lines) = {
+            let sup = self.supervisor.lock().unwrap();
+            let snap = sup.snapshot(self.id);
+            let lines = sup.live_lines_since(self.id, self.synced_lines_version);
+            (snap, lines)
+        };
+        self.is_running = snap.is_running;
+        self.running_turn = snap.running_turn;
+        self.is_forking = snap.is_forking;
+        self.writing = snap.writing;
+        self.error = snap.error;
+        self.queue = snap.queue;
+
+        if let Some((ver, lines)) = new_lines {
+            let mut changed = false;
+            for line in lines {
+                if !self.buffer.lines().any(|known| known.id == line.id) {
+                    self.buffer.push(line);
+                    changed = true;
+                }
+            }
+            self.synced_lines_version = ver;
+            if changed {
+                self.rebuild();
+            }
+        }
     }
 
     /// Takes a newer version of the document, keeping lines of this device's that it lacks yet.
@@ -208,11 +231,17 @@ impl Thread {
 
     /// Sends `text`, or queues it behind the turn of mine that's running.
     pub fn send(&mut self, text: String) {
-        self.error = None;
-        match self.run {
-            Some(_) => self.queue.push_back(text),
-            None => self.start(text),
-        }
+        let config = self.dir().map(|dir| RunConfig {
+            dir,
+            claude: self.claude.clone(),
+            device: self.device.clone(),
+            prefs: self.prefs.clone(),
+        });
+        self.supervisor
+            .lock()
+            .unwrap()
+            .send(self.id, text, config);
+        self.sync_from_supervisor();
     }
 
     /// Whose the thread's session is.
@@ -235,9 +264,20 @@ impl Thread {
     /// Pump background runner, folder picker, and fork task for this frame.
     /// Returns a newly forked thread id if one just completed.
     pub fn pump_frame(&mut self) -> Option<Uuid> {
-        self.pump();
+        let is_active = !self.embedded && !self.in_preview;
+        let (forked, cleared_unseen) = {
+            let mut sup = self.supervisor.lock().unwrap();
+            sup.pump_one(self.id, is_active);
+            let cleared = is_active && sup.mark_seen(self.id);
+            let forked = sup.take_completed_fork(self.id);
+            (forked, cleared)
+        };
+        if cleared_unseen {
+            self.ctx.request_repaint();
+        }
+        self.sync_from_supervisor();
         self.pump_folder();
-        self.pump_fork()
+        forked
     }
 
     pub fn has_session(&self) -> bool {
@@ -245,11 +285,15 @@ impl Thread {
     }
 
     pub fn is_running(&self) -> bool {
-        self.run.is_some()
+        self.is_running
+    }
+
+    pub fn running_turn(&self) -> Option<Uuid> {
+        self.running_turn
     }
 
     pub fn is_forking(&self) -> bool {
-        self.forking.is_some()
+        self.is_forking
     }
 
     pub fn prefs(&self) -> &ThreadPrefs {
@@ -265,11 +309,13 @@ impl Thread {
     }
 
     pub fn set_error(&mut self, err: String) {
-        self.error = Some(err);
+        self.supervisor.lock().unwrap().set_error(self.id, err);
+        self.sync_from_supervisor();
     }
 
     pub fn clear_error(&mut self) {
-        self.error = None;
+        self.supervisor.lock().unwrap().clear_error(self.id);
+        self.sync_from_supervisor();
     }
 
     pub fn queue(&self) -> &VecDeque<String> {
@@ -277,7 +323,8 @@ impl Thread {
     }
 
     pub fn remove_queued(&mut self, index: usize) {
-        self.queue.remove(index);
+        self.supervisor.lock().unwrap().remove_queued(self.id, index);
+        self.sync_from_supervisor();
     }
 
     pub fn writing(&self) -> Option<&Writing> {
@@ -333,167 +380,33 @@ impl Thread {
         self.device = device.into();
     }
 
-    pub fn set_preview_running(&mut self, turn: Option<Uuid>, writing: Option<Writing>, queued: Vec<String>) {
-        self.writing = writing;
-        self.queue = queued.into();
-        if let Some(turn) = turn {
-            let (tx, rx) = channel();
-            self.run = Some(Run {
-                turn: Some(turn),
-                rx,
-                _keep_alive: Some(tx),
-                stop: Arc::new(Notify::new()),
-            });
-        } else {
-            self.run = None;
-        }
-    }
-
-    fn start(&mut self, prompt: String) {
-        let Some(dir) = self.dir() else {
-            self.error = Some("Choose a folder for turns to run in.".into());
-            return;
-        };
-        let mut opts = Options::new(dir);
-        opts.claude = self.claude.clone();
-        opts.device = self.device.clone();
-        opts.model = self.prefs.model.clone();
-        opts.effort = self.prefs.effort.clone();
-        opts.permission_mode = self.prefs.permission.clone();
-
-        let (tx, rx) = channel();
-        let stop = Arc::new(Notify::new());
-        let (lb, id, ctx, stopped) =
-            (self.core.async_lb().clone(), self.id, self.ctx.clone(), Arc::clone(&stop));
-        std::thread::spawn(move || {
-            let said = |ran: Ran| {
-                let _ = tx.send(ran);
-                ctx.request_repaint();
-            };
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build();
-            let result = match runtime {
-                Ok(runtime) => runtime
-                    .block_on(lb_thread::send(
-                        &lb,
-                        id,
-                        &prompt,
-                        &opts,
-                        |event| said(Ran::Event(event)),
-                        stopped.notified(),
-                    ))
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(err.to_string()),
-            };
-            said(Ran::Done(result));
-        });
-        self.run = Some(Run { turn: None, rx, _keep_alive: None, stop });
+    pub fn set_preview_running(
+        &mut self, turn: Option<Uuid>, writing: Option<Writing>, queued: Vec<String>,
+    ) {
+        self.supervisor
+            .lock()
+            .unwrap()
+            .set_preview_running(self.id, turn, writing, queued);
+        self.sync_from_supervisor();
     }
 
     pub fn stop(&mut self) {
-        self.queue.clear();
-        if let Some(run) = &self.run {
-            // a permit, so a stop that comes before the turn listens for one still lands
-            run.stop.notify_one();
-        }
+        self.supervisor.lock().unwrap().stop(self.id);
+        self.sync_from_supervisor();
     }
 
     /// Begins a thread from this one's record, for continuing it on this device.
     pub fn fork(&mut self) {
-        if self.forking.is_some() {
-            return;
-        }
-        self.error = None;
-        let (tx, rx) = channel();
-        let (lb, id, ctx, device) =
-            (self.core.async_lb().clone(), self.id, self.ctx.clone(), self.device.clone());
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let result = match runtime {
-                Ok(runtime) => runtime
-                    .block_on(lb_thread::fork(&lb, id, &device))
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(err.to_string()),
-            };
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
-        self.forking = Some(rx);
-    }
-
-    /// The fork just made, once, for the tab to open.
-    fn pump_fork(&mut self) -> Option<Uuid> {
-        let forked = match self.forking.as_ref()?.try_recv() {
-            Ok(forked) => forked,
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("The fork stopped without saying why.".into()),
-        };
-        self.forking = None;
-        match forked {
-            Ok(id) => Some(id),
-            Err(err) => {
-                self.error = Some(err);
-                None
-            }
-        }
-    }
-
-    /// Takes in what the running turn has reported since last frame.
-    fn pump(&mut self) {
-        let Some(run) = &mut self.run else { return };
-        let mut changed = false;
-        let mut done = None;
-        loop {
-            match run.rx.try_recv() {
-                Ok(Ran::Event(Event::Line(line))) => {
-                    if let Body::Start { turn, .. } = &line.body {
-                        run.turn = Some(*turn);
-                    }
-                    // the part being written is in the line that follows its end
-                    if self.writing.as_ref().is_some_and(|writing| writing.done) {
-                        self.writing = None;
-                    }
-                    // a reload may have brought the line in already
-                    if !self.buffer.lines().any(|known| known.id == line.id) {
-                        self.buffer.push(line);
-                        changed = true;
-                    }
-                }
-                Ok(Ran::Event(Event::Writing(writing))) => self.writing = Some(writing),
-                Ok(Ran::Done(result)) => {
-                    done = Some(result);
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    done = Some(Err("The turn stopped without saying why.".into()));
-                    break;
-                }
-            }
-        }
-        if changed {
-            self.rebuild();
-        }
-        if let Some(result) = done {
-            self.run = None;
-            self.writing = None;
-            match (result, self.queue.pop_front()) {
-                (Err(err), _) => {
-                    self.error = Some(err);
-                    self.queue.clear();
-                }
-                (Ok(_), Some(next)) => self.start(next),
-                (Ok(_), None) => {}
-            }
-        }
+        self.supervisor
+            .lock()
+            .unwrap()
+            .fork(self.id, self.device.clone());
+        self.sync_from_supervisor();
     }
 
     pub fn set_prefs(&mut self, prefs: ThreadPrefs) {
         self.persistence.set_thread_prefs(self.id, &prefs);
+        self.supervisor.lock().unwrap().update_prefs(self.id, &prefs);
         self.prefs = prefs;
     }
 
@@ -536,8 +449,8 @@ impl Thread {
             return State::Ended(ended.outcome);
         }
         let here = view.by == self.me && view.device == self.device;
-        match &self.run {
-            Some(run) if run.turn == Some(view.id) => State::Running,
+        match self.running_turn {
+            Some(turn) if turn == view.id => State::Running,
             // this device ran it and no longer is: the app closed under it
             _ if here => State::Quiet,
             _ if now - view.last_activity > QUIET_MS => State::Quiet,
@@ -563,13 +476,4 @@ pub enum State {
     /// Never ended, and nothing is heard from it.
     Quiet,
     Ended(Outcome),
-}
-
-impl Drop for Thread {
-    fn drop(&mut self) {
-        // a closed tab's turn would run on unseen
-        if let Some(run) = &self.run {
-            run.stop.notify_one();
-        }
-    }
 }

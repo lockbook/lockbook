@@ -71,6 +71,14 @@ struct CardPreviewEntry {
     state: CardPreviewState,
 }
 
+/// Live notification status for a `.thread` file in this workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadBadge {
+    None,
+    Running,
+    Unseen,
+}
+
 pub struct Workspace {
     // User activity
     pub tabs: TabCache,
@@ -111,6 +119,8 @@ pub struct Workspace {
     pub files: Arc<RwLock<FileCache>>,
     pub images: ImageCache,
     pub previews: LinkPreviews,
+    #[cfg(not(target_family = "wasm"))]
+    pub threads: Arc<std::sync::Mutex<crate::tab::thread::ThreadSupervisor>>,
     pub last_save_all: Option<Instant>,
     pub last_sync_completed: Option<Instant>,
 
@@ -191,6 +201,10 @@ impl Workspace {
         let previews = LinkPreviews::new(ctx.clone(), http.clone(), cfg.clone());
         let images =
             ImageCache::new(ctx.clone(), http, core.clone(), Arc::clone(&files), cfg.clone());
+        #[cfg(not(target_family = "wasm"))]
+        let threads = Arc::new(std::sync::Mutex::new(
+            crate::tab::thread::ThreadSupervisor::new(ctx.clone(), core.clone(), cfg.clone()),
+        ));
         ctx.set_zoom_factor(cfg.get_zoom_factor());
 
         #[cfg(not(target_family = "wasm"))]
@@ -208,6 +222,8 @@ impl Workspace {
             files,
             images,
             previews,
+            #[cfg(not(target_family = "wasm"))]
+            threads,
             last_sync_completed: Default::default(),
             last_save_all: Default::default(),
 
@@ -690,7 +706,36 @@ impl Workspace {
             }
         }
         self.current_tab = tab_id;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(tab) = self.current_tab() {
+            if let ContentState::Open(TabContent::Thread(thread)) = &tab.content {
+                if !thread.embedded && !thread.in_preview {
+                    self.threads.lock().unwrap().mark_seen(thread.id);
+                }
+            }
+        }
         self.mark_current_tab_changed();
+    }
+
+    /// Notification badge for `.thread` file `id` (`Running` takes precedence over `Unseen`).
+    pub fn thread_badge(&self, id: Uuid) -> ThreadBadge {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.threads.lock().unwrap().badge(id)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = id;
+            ThreadBadge::None
+        }
+    }
+
+    /// Stop any active agent run and clear unseen status for `.thread` file `id`.
+    pub fn stop_thread(&mut self, id: Uuid) {
+        #[cfg(not(target_family = "wasm"))]
+        self.threads.lock().unwrap().stop_and_clear(id);
+        #[cfg(target_family = "wasm")]
+        let _ = id;
     }
 
     pub fn current_tab_title(&self) -> Option<String> {
@@ -834,6 +879,7 @@ impl Workspace {
 
     /// Close every session whose dest is this file id (e.g. the file was deleted).
     pub fn close_tabs_for_dest(&mut self, dest_id: Uuid) {
+        self.stop_thread(dest_id);
         let idxs: Vec<usize> = self
             .tab_strip
             .iter()
@@ -918,6 +964,8 @@ impl Workspace {
             persistence: self.cfg.clone(),
             account: self.account.clone(),
             guard: Arc::clone(&self.open_guard),
+            #[cfg(not(target_family = "wasm"))]
+            threads: Arc::clone(&self.threads),
             watched: true,
         }
     }
@@ -1176,6 +1224,8 @@ impl Workspace {
             self.open_place_with(Place::new(dest), true, TabAction::Create);
         } else if matches!(self.current_dest(), Some(Destination::Search(_))) {
             // Navigate the currently active folder/search tab so Back steps cleanly.
+            self.navigate_to(dest);
+        } else if !self.cfg.get_open_in_new_tab() {
             self.navigate_to(dest);
         } else if let Some(existing) = self
             .tab_strip
@@ -1458,9 +1508,35 @@ impl Workspace {
         self.closed_tabs.iter().rev().map(|c| &c.slot).collect()
     }
 
-    /// Catches up with a file cache swapped in since the last frame:
-    /// recents, link previews, and tabs whose files are gone.
+    #[cfg(not(target_family = "wasm"))]
+    fn pump_threads(&mut self) {
+        let active_file_id = self.current_tab_id();
+        let outcome = self.threads.lock().unwrap().pump_all(active_file_id);
+        for (_, tab) in self.tabs.iter_mut() {
+            if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
+                thread.sync_from_supervisor();
+            }
+        }
+        if let Some(tab) = self.current_tab() {
+            if let ContentState::Open(TabContent::Thread(thread)) = &tab.content {
+                if !thread.embedded && !thread.in_preview {
+                    if self.threads.lock().unwrap().mark_seen(thread.id) {
+                        self.ctx.request_repaint();
+                    }
+                }
+            }
+        }
+        for forked_id in outcome.background_forks {
+            self.open_file(forked_id, true, true);
+        }
+    }
+
+    /// Catches up with active background threads and a file cache swapped in
+    /// since the last frame: recents, link previews, and tabs whose files are gone.
     pub fn process_bg_tasks(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        self.pump_threads();
+
         let files = self.files.read().unwrap();
         if files.generation == self.files_generation {
             return;
@@ -1483,6 +1559,11 @@ impl Workspace {
                 }
             }
         }
+        #[cfg(not(target_family = "wasm"))]
+        self.threads
+            .lock()
+            .unwrap()
+            .prune_missing(|id| files.get_by_id(id).is_some() || self.core.get_file_by_id(id).is_ok());
         drop(files);
 
         for tab_id in ids_to_delete {
@@ -1709,6 +1790,7 @@ impl Workspace {
                         #[cfg(not(target_family = "wasm"))]
                         if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
                             thread.initialized = true;
+                            thread.in_preview = true;
                         }
                     } else {
                         self.out.tabs_changed = true;
@@ -2156,8 +2238,26 @@ impl Workspace {
     }
 
     pub fn delete_file(&mut self, id: Uuid) -> bool {
+        let doomed: Vec<Uuid> = {
+            let files = self.files.read().unwrap();
+            let mut doomed = vec![id];
+            let mut idx = 0;
+            while idx < doomed.len() {
+                let cur = doomed[idx];
+                idx += 1;
+                for child in files.children(cur) {
+                    if child.id != cur {
+                        doomed.push(child.id);
+                    }
+                }
+            }
+            doomed
+        };
         match self.core.delete_file(&id) {
             Ok(()) => {
+                for dead in doomed {
+                    self.stop_thread(dead);
+                }
                 self.out.file_deleted = Some(id);
                 self.ctx.request_repaint();
                 true
@@ -2337,6 +2437,13 @@ impl Workspace {
     }
 }
 
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        self.threads.lock().unwrap().stop_all();
+    }
+}
+
 #[derive(Clone)]
 pub struct WsPersistentStore {
     pub path: PathBuf,
@@ -2471,6 +2578,9 @@ pub struct WsPresistentData {
     /// thread without its own starts from.
     #[serde(default)]
     threads: HashMap<Uuid, ThreadPrefs>,
+    /// `.thread` files whose turn finished or errored while not the active tab.
+    #[serde(default)]
+    unseen_threads: Vec<Uuid>,
 }
 
 /// How a thread's turns run on this device.
@@ -2531,6 +2641,7 @@ impl Default for WsPresistentData {
             column_width: default_column_width(),
             seen_pending_shares: Vec::default(),
             threads: HashMap::default(),
+            unseen_threads: Vec::default(),
         }
     }
 }
@@ -2767,6 +2878,28 @@ impl WsPersistentStore {
         data.threads.insert(thread, prefs.clone());
         data.threads.insert(Uuid::nil(), prefs.clone());
         drop(data);
+        self.write_to_file();
+    }
+
+    pub fn get_unseen_threads(&self) -> std::collections::HashSet<Uuid> {
+        self.data
+            .read()
+            .unwrap()
+            .unseen_threads
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    pub fn set_unseen_threads(&mut self, unseen: &std::collections::HashSet<Uuid>) {
+        let mut sorted: Vec<Uuid> = unseen.iter().copied().collect();
+        sorted.sort();
+        let mut data_lock = self.data.write().unwrap();
+        if data_lock.unseen_threads == sorted {
+            return;
+        }
+        data_lock.unseen_threads = sorted;
+        drop(data_lock);
         self.write_to_file();
     }
 
@@ -3224,5 +3357,95 @@ mod close_tests {
             t.ws.save_all_tabs();
             t.frame();
         }
+    }
+}
+
+#[cfg(test)]
+mod tab_policy_tests {
+    use crate::search::BrowseMode;
+    use crate::tab::{Destination, Fragment, Place};
+    use crate::test_utils::ws::TestWs;
+
+    #[test]
+    fn open_browse_tab_honors_open_in_new_tab_preference() {
+        let mut t = TestWs::offline();
+        t.ws.desktop_tab_policy = true;
+        let note = t.doc("note.md", "# Note\n");
+
+        // open_in_new_tab == true: leaving a file tab opens a new browse tab, and
+        // reopening the same idle browse tab activates it rather than duplicating.
+        t.ws.cfg.set_open_in_new_tab(true);
+        t.ws.open_file(note, true, false);
+        assert_eq!(t.ws.tab_strip.len(), 1);
+
+        t.ws.open_browse_tab(BrowseMode::Folder, "/Projects".into(), false);
+        assert_eq!(t.ws.tab_strip.len(), 2);
+        assert!(matches!(
+            t.ws.current_dest(),
+            Some(Destination::Search(st)) if st.browse == BrowseMode::Folder && st.scope_path == "/Projects"
+        ));
+
+        // While already on a browse tab, opening another folder navigates in-place so Back works.
+        t.ws.open_browse_tab(BrowseMode::Recents, String::new(), false);
+        assert_eq!(t.ws.tab_strip.len(), 2);
+        assert!(t.ws.can_back());
+
+        // Switching back to the file tab, then opening Recents activates the existing Recents tab.
+        t.ws.make_current(0);
+        t.ws.open_browse_tab(BrowseMode::Recents, String::new(), false);
+        assert_eq!(t.ws.tab_strip.len(), 2);
+        assert_eq!(t.ws.current_slot_index(), Some(1));
+
+        // open_in_new_tab == false: leaving a file tab navigates in-place so Back returns to the file.
+        t.ws.cfg.set_open_in_new_tab(false);
+        t.ws.make_current(0);
+        assert_eq!(t.ws.current_tab_id(), Some(note));
+        t.ws.open_browse_tab(BrowseMode::Shared, String::new(), false);
+        assert_eq!(t.ws.tab_strip.len(), 2, "must navigate in place, not create a 3rd tab");
+        assert_eq!(t.ws.current_slot_index(), Some(0));
+        assert!(matches!(
+            t.ws.current_dest(),
+            Some(Destination::Search(st)) if st.browse == BrowseMode::Shared
+        ));
+        assert!(t.ws.can_back());
+        t.ws.back();
+        assert_eq!(t.ws.current_tab_id(), Some(note));
+
+        // Explicit new_tab == true always creates a new tab even when open_in_new_tab == false.
+        t.ws.open_browse_tab(BrowseMode::Folder, String::new(), true);
+        assert_eq!(t.ws.tab_strip.len(), 3);
+    }
+
+    #[test]
+    fn open_place_with_text_fragment_honors_open_in_new_tab() {
+        let mut t = TestWs::offline();
+        t.ws.desktop_tab_policy = true;
+        let a = t.doc("a.md", "hello world\n");
+        let b = t.doc("b.md", "target snippet here\n");
+
+        // Start on a search tab, then open a content-snippet hit with open_in_new_tab == true.
+        t.ws.cfg.set_open_in_new_tab(true);
+        t.ws.open_browse_tab(BrowseMode::Folder, String::new(), true);
+        assert_eq!(t.ws.tab_strip.len(), 1);
+
+        t.ws.open_place(Place::at(Destination::File(b), Some(Fragment::Text(7..14))), true, false);
+        assert_eq!(t.ws.tab_strip.len(), 2, "open_in_new_tab == true creates a new tab");
+        assert_eq!(t.ws.current_tab_id(), Some(b));
+        assert_eq!(t.ws.tab_strip[1].place.fragment, Some(Fragment::Text(7..14)));
+
+        // With open_in_new_tab == false, opening an unopen file with Fragment::Text navigates in-place.
+        t.ws.cfg.set_open_in_new_tab(false);
+        t.ws.make_current(0);
+        t.ws.open_place(Place::at(Destination::File(a), Some(Fragment::Text(0..5))), true, false);
+        assert_eq!(t.ws.tab_strip.len(), 2, "open_in_new_tab == false navigates in place");
+        assert_eq!(t.ws.current_slot_index(), Some(0));
+        assert_eq!(t.ws.current_tab_id(), Some(a));
+        assert_eq!(t.ws.tab_strip[0].place.fragment, Some(Fragment::Text(0..5)));
+        assert!(t.ws.can_back());
+
+        // Explicit in_new_tab == true always creates a new tab.
+        t.ws.open_place(Place::at(Destination::File(a), Some(Fragment::Text(6..11))), true, true);
+        assert_eq!(t.ws.tab_strip.len(), 3);
+        assert_eq!(t.ws.tab_strip[2].place.fragment, Some(Fragment::Text(6..11)));
     }
 }

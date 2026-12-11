@@ -1012,13 +1012,17 @@ mod tests {
         );
         r.tab_embeds.res = Some(TabResources {
             ctx: r.ctx.clone(),
-            core,
+            core: core.clone(),
             files,
             images,
             previews: r.previews.clone(),
-            persistence,
+            persistence: persistence.clone(),
             account: Account::new("alice".into(), String::new()),
             guard: Arc::new(OpenGuard::new(std::path::Path::new(""), false, None)),
+            #[cfg(not(target_family = "wasm"))]
+            threads: Arc::new(std::sync::Mutex::new(
+                crate::tab::thread::ThreadSupervisor::new(r.ctx.clone(), core, persistence),
+            )),
             watched: false,
         });
         r.tab_embeds.path = vec![id];

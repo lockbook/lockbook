@@ -104,6 +104,13 @@ impl Headless {
                 live.persistence.clone(),
             ),
             previews: LinkPreviews::new(ctx.clone(), http, live.persistence.clone()),
+            threads: Arc::new(std::sync::Mutex::new(
+                crate::tab::thread::ThreadSupervisor::new(
+                    ctx.clone(),
+                    live.core.clone(),
+                    crate::workspace::WsPersistentStore::in_memory(),
+                ),
+            )),
             watched: false,
             ..live.clone()
         };

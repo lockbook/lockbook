@@ -31,6 +31,47 @@ pub fn test_lb() -> Lb {
     core
 }
 
+/// An in-memory `Lb` account created against a 1-request local TCP stub so unit
+/// tests that don't need server sync can always run without a live server.
+pub fn offline_lb() -> Lb {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    use lb_rs::model::api::{ErrorWrapper, NewAccountError, NewAccountResponse};
+    use lb_rs::model::wire::WireFormat;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
+    let addr = listener.local_addr().unwrap();
+    let stub = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp_bytes = WireFormat::CLIENT_DEFAULT
+                .serialize(&Ok::<NewAccountResponse, ErrorWrapper<NewAccountError>>(
+                    NewAccountResponse { last_synced: 1 },
+                ))
+                .unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_bytes.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&resp_bytes);
+            let _ = stream.flush();
+        }
+    });
+
+    let core = crate::test_utils::in_memory_core();
+    let name = format!("ws{}", Uuid::new_v4().simple())
+        .chars()
+        .take(30)
+        .collect::<String>();
+    core.create_account(&name, &format!("http://{addr}"), false)
+        .unwrap();
+    let _ = stub.join();
+    core
+}
+
 fn api_url() -> String {
     std::env::var("API_URL").unwrap_or_else(|_| "http://localhost:8000".into())
 }
@@ -48,6 +89,11 @@ pub fn test_ctx() -> Context {
 impl TestWs {
     pub fn new() -> Self {
         Self::on(&test_lb())
+    }
+
+    /// A workspace backed by an offline in-memory account (no external server needed).
+    pub fn offline() -> Self {
+        Self::on(&offline_lb())
     }
 
     /// A workspace on `core`'s account.
