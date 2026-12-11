@@ -4,8 +4,8 @@
 //! natively in Lockbook's Design System (`DesktopDs` + `design_lab::kit`):
 //! - Editorial centered reading column (`680–720pt`) inside a DS `ScrollView`
 //! - Layered `FileIcon::Thread` empty state & `AccentRail` forked-from / error callouts
-//! - Right-aligned compact human prompt bubbles (`subtle_bg` + `border_subtle`,
-//!   asymmetric tail corner, zero shadow) with compact attribution above and
+//! - Right-aligned compact human prompt plates (the surface's shadow, fill and
+//!   edge, as the composer has) with compact attribution above and
 //!   turn-metadata hover tooltip
 //! - Collapsible agent work trace with vertical rail, step summary badge,
 //!   differential intra-trace rhythm, structured tool-call verb chips, `Code`
@@ -50,7 +50,6 @@ const PROMPT_MAX_W_FRAC: f32 = 0.80;
 const PROMPT_PAD_X: f32 = 14.0;
 const PROMPT_PAD_TOP: f32 = 10.0;
 const PROMPT_PAD_BOTTOM: f32 = 7.0;
-const PROMPT_CORNERS: CornerRadius = CornerRadius { nw: 12, ne: 12, sw: 12, se: 4 };
 const SPEAKER_HANDOFF_GAP: f32 = 18.0;
 const TRACE_HEADER_GAP: f32 = 8.0;
 const TRACE_INDENT: f32 = 16.0;
@@ -483,14 +482,17 @@ fn paint_turn(
     let bubble_r = Rect::from_min_max(pos2(row_r.right() - bubble_w, row_r.top()), row_r.max);
     let bubble_resp = ui.interact(bubble_r, salt.with("ds_prompt_bubble"), Sense::hover());
 
+    // a plate, as the message box is: the surface's own shadow, fill and edge
+    let radius = el.corner.surface_radius();
+    let corners = CornerRadius::same(radius.round() as u8);
+    el.surface.paint_shadow(ui.painter(), bubble_r, radius, &ds.cs);
     ui.painter()
-        .rect_filled(bubble_r, PROMPT_CORNERS, ds.cs.neutral.subtle_bg());
-    ui.painter().rect_stroke(
-        bubble_r,
-        PROMPT_CORNERS,
-        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
-        StrokeKind::Inside,
-    );
+        .rect_filled(bubble_r, corners, el.surface.card_fill(&ds.cs));
+    let stroke = el.surface.stroke(ds.cs.neutral.border_subtle());
+    if stroke.width > 0.0 {
+        ui.painter()
+            .rect_stroke(bubble_r, corners, stroke, StrokeKind::Inside);
+    }
 
     p_sh.paint(ui.painter(), pos2(bubble_r.left() + PROMPT_PAD_X, bubble_r.top() + PROMPT_PAD_TOP));
 
