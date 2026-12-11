@@ -73,6 +73,7 @@ struct ObjectMeta {
     location: String,
     modified: String,
     people: Vec<SharePerson>,
+    live_peers: Vec<lb::model::api::PeerPresence>,
     crumbs: Vec<CrumbSeg>,
     explicit_color: Option<FileColor>,
     resolved_color: Option<ds::ResolvedFileColor>,
@@ -291,12 +292,49 @@ pub fn show(
         }
     }
 
-    // 6) Collaborator Avatar Stack / Share button + Info Popover (files & non-root folders).
+    // 6) Collaborator Avatar Stack (`O1 · Live Ring Stack` when live peers are active) / Share button + Info Popover.
     let mut popover_anchor: Option<Pos2> = None;
     let mut popover_trigger: Option<Rect> = None;
     if let Some(id) = meta.id.filter(|_| !meta.is_root) {
         let open = is_info_popover_open(ui.ctx(), id);
-        let (slot, resp) = if meta.people.is_empty() {
+        let (slot, resp) = if !meta.live_peers.is_empty() {
+            let live_refs: Vec<&lb::model::api::PeerPresence> = meta.live_peers.iter().collect();
+            let avatars = ds::presence_avatars(&live_refs);
+            let stack_w = (ds::presence_ring_stack_width(9.5, avatars.len()) + 12.0).max(BAR_BTN_H);
+            let slot = Rect::from_center_size(
+                pos2(right_x - stack_w * 0.5, cy),
+                vec2(stack_w, BAR_BTN_H),
+            );
+            let resp = ui.interact(slot, ui.make_persistent_id("obj_live_ring_stack"), Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let bg_active = open || resp.hovered();
+            if bg_active {
+                let r = ds.el().corner.control_radius(slot.height()).round() as u8;
+                ui.painter()
+                    .rect_filled(slot, CornerRadius::same(r), ds.cs.neutral.ui_bg_hover());
+            }
+            let ground = if bg_active { ds.cs.neutral.ui_bg_hover() } else { ds.cs.neutral.app_bg() };
+            let _ = ds::paint_presence_ring_stack(
+                ui,
+                ds,
+                slot.right() - 6.0,
+                slot.center().y,
+                9.5,
+                &avatars,
+                ground,
+                None,
+            );
+            let tip = avatars
+                .iter()
+                .map(|p| format!("{} · {}", p.username, if p.editing { "Editing" } else { "Viewing" }))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
+            right_x = slot.left() - gap;
+            (slot, resp)
+        } else if meta.people.is_empty() {
             show_bar_button(
                 ui,
                 ds,
@@ -617,13 +655,7 @@ fn show_bar_button(
 }
 
 fn avatar_color(ds: &DesktopDs, name: &str) -> Color32 {
-    let h = name.bytes().fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-    match h % 4 {
-        0 => ds.cs.accent().solid(),
-        1 => Color32::from_rgb(132, 98, 198),
-        2 => Color32::from_rgb(66, 152, 128),
-        _ => Color32::from_rgb(196, 124, 72),
-    }
+    ds.cs.scale(ds::peer_hue(name)).solid()
 }
 
 fn paint_avatar_circle(
@@ -766,7 +798,9 @@ fn show_info_popover(
                         1,
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let status = if meta.people.is_empty() {
+                        let status = if !meta.live_peers.is_empty() {
+                            format!("{} live", meta.live_peers.len())
+                        } else if meta.people.is_empty() {
                             "Private".to_string()
                         } else if meta.people.len() == 1 {
                             "1 person".to_string()
@@ -786,11 +820,82 @@ fn show_info_popover(
                     });
                 });
 
-                // Collaborators list
-                if !meta.people.is_empty() {
-                    for person in &meta.people {
+                // Collaborators list: live peers first with live rings & status, then offline shares.
+                let card_fill = el.surface.card_fill(&ds.cs);
+                if !meta.live_peers.is_empty() || !meta.people.is_empty() {
+                    for peer in &meta.live_peers {
+                        let editing =
+                            peer.activity == lb::model::api::PresenceActivity::Editing;
                         ui.horizontal(|ui| {
-                            let (av_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                            let (av_r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                            ds::paint_presence_ring_avatar(
+                                ui,
+                                ds,
+                                av_r.center(),
+                                9.0,
+                                ds::kit::file_row::PresenceAvatar {
+                                    username: &peer.username,
+                                    editing,
+                                },
+                                card_fill,
+                            );
+                            ui.add_space(6.0);
+                            paint_role(
+                                ui,
+                                &ds.cs,
+                                TextRole::Ui,
+                                Ink::Primary,
+                                Some(Weight::Strong),
+                                &peer.username,
+                                126.0,
+                                1,
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let status_str = if editing { "Editing now" } else { "Viewing now" };
+                                    let status_col = if editing {
+                                        ds.cs.scale(ds::peer_hue(&peer.username)).text_low()
+                                    } else {
+                                        ds.cs.neutral.text_low()
+                                    };
+                                    let (sh, m) = prepare_custom(
+                                        ui.ctx(),
+                                        status_str,
+                                        11.0,
+                                        14.0,
+                                        if editing { Weight::Strong } else { Weight::Regular },
+                                        status_col,
+                                        76.0,
+                                        1,
+                                        false,
+                                        false,
+                                    );
+                                    let (sr, _) = ui.allocate_exact_size(
+                                        vec2(m.box_rect.width(), 16.0),
+                                        Sense::hover(),
+                                    );
+                                    paint_on_baseline(
+                                        ui.painter(),
+                                        sh,
+                                        m,
+                                        sr.left(),
+                                        sr.center().y + m.ascender_h * 0.5,
+                                    );
+                                },
+                            );
+                        });
+                    }
+                    for person in &meta.people {
+                        if meta
+                            .live_peers
+                            .iter()
+                            .any(|lp| lp.username == person.username)
+                        {
+                            continue;
+                        }
+                        ui.horizontal(|ui| {
+                            let (av_r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                             paint_avatar_circle(ui, ds, av_r.center(), 9.0, &person.username);
                             ui.add_space(6.0);
                             paint_role(
@@ -1020,6 +1125,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             location: "Home".into(),
             modified: String::new(),
             people: Vec::new(),
+            live_peers: Vec::new(),
             crumbs: vec![
                 CrumbSeg {
                     id: Some(root_id),
@@ -1051,6 +1157,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             location: "Home".into(),
             modified: String::new(),
             people: Vec::new(),
+            live_peers: Vec::new(),
             crumbs: vec![
                 CrumbSeg {
                     id: Some(root_id),
@@ -1157,6 +1264,13 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 if parts.is_empty() { "Home".into() } else { parts.join(" / ") }
             };
 
+            let live_peers: Vec<lb::model::api::PeerPresence> = app
+                .presence
+                .peers_on_file(&*files, id)
+                .into_iter()
+                .cloned()
+                .collect();
+
             Some(ObjectMeta {
                 id: Some(f.id),
                 name: f.name.clone(),
@@ -1168,6 +1282,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 location,
                 modified: relative_modified(f.last_modified as i64),
                 people,
+                live_peers,
                 crumbs,
                 explicit_color,
                 resolved_color,

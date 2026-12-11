@@ -40,6 +40,9 @@ pub struct Settings {
     /// installed family names; unset draws in the platform's
     pub text_font: Option<String>,
     pub code_font: Option<String>,
+    /// Optional dev sidecar URL for live presence & temporary meta overlay sync
+    /// (e.g. `http://pop-os:8787`). Overridden by `LB_DEV_SIDECAR_URL` when set.
+    pub dev_sidecar_url: Option<String>,
     #[cfg(target_os = "linux")]
     pub allow_wayland: bool,
     #[serde(skip_serializing, skip_deserializing)]
@@ -96,6 +99,24 @@ impl Settings {
         let content = serde_json::to_string(self).ok().unwrap();
         fs::write(&self.path, content)
     }
+
+    /// Non-empty `LB_DEV_SIDECAR_URL` environment variable override, if configured.
+    pub fn dev_sidecar_url_from_env() -> Option<String> {
+        std::env::var("LB_DEV_SIDECAR_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Effective dev sidecar URL: `LB_DEV_SIDECAR_URL` env var wins over persisted setting.
+    pub fn effective_dev_sidecar_url(&self) -> Option<String> {
+        Self::dev_sidecar_url_from_env().or_else(|| {
+            self.dev_sidecar_url
+                .as_deref()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+        })
+    }
 }
 
 impl Default for Settings {
@@ -115,6 +136,7 @@ impl Default for Settings {
             zen_mode: false,
             text_font: None,
             code_font: None,
+            dev_sidecar_url: None,
             #[cfg(target_os = "linux")]
             allow_wayland: false,
         }
@@ -198,5 +220,19 @@ mod tests {
         let json = serde_json::to_string(&saved).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.local_file_colors, colors);
+    }
+
+    #[test]
+    fn dev_sidecar_url_defaults_none_and_round_trips() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.dev_sidecar_url, None);
+
+        let saved = Settings {
+            dev_sidecar_url: Some("http://pop-os:8787".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.dev_sidecar_url.as_deref(), Some("http://pop-os:8787"));
     }
 }

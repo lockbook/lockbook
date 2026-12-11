@@ -26,6 +26,7 @@ use crate::components::{LIST_PAD, phosphor, ui_width};
 
 use crate::shell::action::Action;
 use crate::shell::action::Action as A;
+use crate::shell::dev_sidecar::PresenceStore;
 use crate::shell::ops::is_saved_share;
 
 const MAX_VISIBLE_ROWS: usize = 6;
@@ -39,6 +40,7 @@ struct PinRow {
     folder: Option<String>,
     saved_share: bool,
     thread_badge: ThreadBadge,
+    presence_peers: Vec<(String, bool)>,
     effective_color: Option<FileColor>,
     explicit_color: Option<FileColor>,
     inherited_from: Option<String>,
@@ -47,7 +49,7 @@ struct PinRow {
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui, ds: &DesktopDs, files: &impl FilesExt, local_colors: &BTreeMap<Uuid, FileColor>,
-    pinned: &[Uuid], active_id: Option<Uuid>, accent_sel: bool, me: &str,
+    presence: &PresenceStore, pinned: &[Uuid], active_id: Option<Uuid>, accent_sel: bool, me: &str,
     badge_for: impl Fn(Uuid) -> ThreadBadge,
     sidebar_focused: &mut bool, queue: &mut Vec<Action>,
 ) {
@@ -58,6 +60,20 @@ pub fn show(
             if f.is_root() {
                 return None;
             }
+            let live = if f.is_folder() {
+                presence.peers_under_folder(files, *id)
+            } else {
+                presence.peers_on_file(files, *id)
+            };
+            let presence_peers = live
+                .into_iter()
+                .map(|p| {
+                    (
+                        p.username.clone(),
+                        p.activity == lb::model::api::PresenceActivity::Editing,
+                    )
+                })
+                .collect();
             Some(PinRow {
                 id: *id,
                 parent: f.parent,
@@ -66,6 +82,7 @@ pub fn show(
                 folder: None,
                 saved_share: is_saved_share(f, files.get_by_id(f.parent), me),
                 thread_badge: badge_for(*id),
+                presence_peers,
                 effective_color: ds::effective_file_color(files, local_colors, *id),
                 explicit_color: ds::own_file_color(f, local_colors),
                 inherited_from: ds::inherited_color_source_name(files, local_colors, *id),
@@ -158,9 +175,16 @@ fn paint_pin_row(
 
     let row_ds = ds.with_file_color(row.effective_color);
     let icon = ds::file_icon_for(&row.name, row.is_folder, false);
+    let avatars: Vec<ds::kit::file_row::PresenceAvatar<'_>> = row
+        .presence_peers
+        .iter()
+        .map(|(u, editing)| ds::kit::file_row::PresenceAvatar { username: u.as_str(), editing: *editing })
+        .collect();
     let mut fr = FileRow::new(&row_ds.cs, ds.btn, ds.file, icon, &row.name)
         .ground(ds.sidebar_ground())
         .thread_badge(row.thread_badge)
+        .presence_peers(&avatars)
+        .overlays(ds.overlays)
         .state(state)
         .hover_actions(&[phosphor::PUSH_PIN, phosphor::DOTS_THREE])
         .hover_action_tint(0, ds.cs.warning().text_low())

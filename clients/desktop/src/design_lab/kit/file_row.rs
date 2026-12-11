@@ -17,15 +17,154 @@ use workspace_rs::theme::palette_v2::Mode;
 use workspace_rs::workspace::ThreadBadge;
 
 use super::button::{AnimChannel, ButtonStyle, SurfaceGround, lerp_color, solid_press_fill};
-use super::color::ColorSystem;
+use super::color::{ColorSystem, Hue};
 use super::elements::{
     DesignElements, FolderIconStyle, PressFeel, SelectionBorder, SelectionSurface,
     paint_icon_centered,
 };
 use super::file_icons::{FileIcon, FileIconVariant, paint_file_icon, paint_thread_badge_dot};
 use super::feedback::StatusTone;
+use super::overlays::{OverlayStyle, show_floating_tooltip};
 use super::space::Space;
 use super::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
+
+/// Lightweight live collaborator entry painted in Lockbook's unified `O1` Live Ring Stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresenceAvatar<'a> {
+    pub username: &'a str,
+    pub editing: bool,
+}
+
+/// Deterministic OKLCH hue for `username`, matching workspace's `peer_palette` identically.
+pub fn peer_hue(username: &str) -> Hue {
+    Hue::from_palette(workspace_rs::theme::palette_v2::peer_palette(username))
+}
+
+/// Horizontal width in points consumed by a Live Ring Stack of `count` peers at `radius`.
+pub fn presence_ring_stack_width(radius: f32, count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let shown = count.min(3);
+    let overflow = count > 3;
+    let total_circles = shown + usize::from(overflow);
+    let step = radius * 1.45;
+    radius * 2.0 + 3.0 + step * total_circles.saturating_sub(1) as f32
+}
+
+/// Paint a single live-ring collaborator avatar centered at `center`.
+pub fn paint_presence_ring_avatar(
+    ui: &Ui, cs: &ColorSystem, center: Pos2, radius: f32, peer: PresenceAvatar<'_>,
+    ground: Color32,
+) {
+    let scale = cs.scale(peer_hue(peer.username));
+    // Crisp 1.5px cutout halo in `ground` so overlapping rings separate cleanly on any surface.
+    ui.painter().circle_filled(center, radius + 1.5, ground);
+    ui.painter().circle_filled(center, radius, scale.ui_bg_hover());
+    let ring_col = if peer.editing { scale.solid() } else { scale.border_hover() };
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(1.5, ring_col));
+
+    let initial: String = peer
+        .username
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into());
+    let font_sz = (radius * 1.15).max(8.5);
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &initial,
+        font_sz,
+        font_sz * 1.2,
+        Weight::Strong,
+        scale.text_high(),
+        radius * 2.0,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        sh,
+        m,
+        center.x - m.box_rect.width() * 0.5,
+        center.y + m.ascender_h * 0.5,
+    );
+}
+
+/// Paint Lockbook's unified `O1` Live Ring Stack right-aligned to `right_x`, centered on `cy`.
+///
+/// Shows `1–3` overlapping ring avatars plus a `+N` overflow circle when more peers are active,
+/// and optionally attaches a non-click-stealing hover tooltip listing every live peer's status.
+/// Returns the horizontal width consumed (`0.0` when `peers` is empty).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_presence_ring_stack(
+    ui: &Ui, cs: &ColorSystem, el: DesignElements, overlays: OverlayStyle, right_x: f32, cy: f32,
+    radius: f32, peers: &[PresenceAvatar<'_>], ground: Color32, tooltip_id: Option<Id>,
+) -> f32 {
+    if peers.is_empty() {
+        return 0.0;
+    }
+    let width = presence_ring_stack_width(radius, peers.len());
+    let step = radius * 1.45;
+    let left_x = right_x - width;
+    let mut cx = left_x + radius + 1.5;
+
+    for peer in peers.iter().take(3) {
+        paint_presence_ring_avatar(ui, cs, pos2(cx, cy), radius, *peer, ground);
+        cx += step;
+    }
+
+    if peers.len() > 3 {
+        let extra = peers.len() - 3;
+        let center = pos2(cx, cy);
+        ui.painter().circle_filled(center, radius + 1.5, ground);
+        ui.painter()
+            .circle_filled(center, radius, cs.neutral.ui_bg_hover());
+        ui.painter()
+            .circle_stroke(center, radius, Stroke::new(1.25, cs.neutral.border()));
+        let label = format!("+{extra}");
+        let font_sz = (radius * 0.95).max(8.0);
+        let (sh, m) = prepare_custom(
+            ui.ctx(),
+            &label,
+            font_sz,
+            font_sz * 1.2,
+            Weight::Strong,
+            cs.neutral.text_low(),
+            radius * 2.4,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            sh,
+            m,
+            center.x - m.box_rect.width() * 0.5,
+            center.y + m.ascender_h * 0.5,
+        );
+    }
+
+    if let Some(tip_id) = tooltip_id {
+        let stack_rect =
+            Rect::from_min_size(pos2(left_x, cy - radius - 2.0), vec2(width, radius * 2.0 + 4.0));
+        if ui.rect_contains_pointer(stack_rect) {
+            let tip = peers
+                .iter()
+                .map(|p| {
+                    let st = if p.editing { "Editing" } else { "Viewing" };
+                    format!("{} · {st}", p.username)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            show_floating_tooltip(ui.ctx(), cs, el, overlays, stack_rect, tip_id, &tip, None);
+        }
+    }
+
+    width
+}
 
 /// How file extensions (`.md`, `.pdf`, `.rs`, `.png`) display in file names.
 #[derive(
@@ -664,6 +803,8 @@ pub struct FileRow<'a> {
     shared: bool,
     sync_dot: Option<Color32>,
     thread_badge: ThreadBadge,
+    presence_peers: &'a [PresenceAvatar<'a>],
+    overlays: OverlayStyle,
     /// `Some(expanded)` draws an interactive disclosure chevron; `None` omits it.
     chevron: Option<bool>,
     /// Reserve horizontal chevron gutter even when `chevron` is `None`, keeping
@@ -714,6 +855,8 @@ impl<'a> FileRow<'a> {
             shared: false,
             sync_dot: None,
             thread_badge: ThreadBadge::None,
+            presence_peers: &[],
+            overlays: OverlayStyle::default(),
             chevron: None,
             reserve_chevron: false,
             indent_px: 0.0,
@@ -775,6 +918,16 @@ impl<'a> FileRow<'a> {
 
     pub fn thread_badge(mut self, badge: ThreadBadge) -> Self {
         self.thread_badge = badge;
+        self
+    }
+
+    pub fn presence_peers(mut self, peers: &'a [PresenceAvatar<'a>]) -> Self {
+        self.presence_peers = peers;
+        self
+    }
+
+    pub fn overlays(mut self, overlays: OverlayStyle) -> Self {
+        self.overlays = overlays;
         self
     }
 
@@ -1280,10 +1433,46 @@ impl<'a> FileRow<'a> {
                 right_edge = right_edge.min(ar.left() - 6.0);
             }
         } else {
+            let base_ground = match self.ground {
+                SurfaceGround::Canvas => neu.app_bg(),
+                SurfaceGround::Chrome => neu.subtle_bg(),
+                SurfaceGround::Tinted => acc.subtle_bg(),
+            };
+            let row_ground = match self.state {
+                FileRowState::Rest if eng > 0.001 => {
+                    base_ground.lerp_to_gamma(lerp_color(hov_neutral, act_neutral, press_t), eng)
+                }
+                FileRowState::ContextTarget if eng > 0.001 => {
+                    base_ground.lerp_to_gamma(hov_neutral, eng)
+                }
+                FileRowState::SelectedFocused
+                | FileRowState::SelectedUnfocused
+                | FileRowState::DropTarget
+                    if fill != Color32::TRANSPARENT =>
+                {
+                    fill
+                }
+                _ => base_ground,
+            };
             if let Some(dot_col) = self.sync_dot {
                 ui.painter()
                     .circle_filled(pos2(right_edge - 3.0, cy), 2.75, dot_col);
                 right_edge -= 11.0;
+            }
+            if !self.presence_peers.is_empty() {
+                let pw = paint_presence_ring_stack(
+                    ui,
+                    cs,
+                    el,
+                    self.overlays,
+                    right_edge,
+                    cy,
+                    7.0,
+                    self.presence_peers,
+                    row_ground,
+                    Some(id.with("presence_tip")),
+                );
+                right_edge -= pw + Space::S8.pts();
             }
             if let Some((badge_txt, badge_tone)) = self.trailing_badge {
                 let (b_sh, b_m) = prepare_custom(
@@ -1334,7 +1523,7 @@ impl<'a> FileRow<'a> {
                 );
                 right_edge -= mw + Space::S8.pts();
             }
-            if self.shared {
+            if self.shared && self.presence_peers.is_empty() {
                 let sh_x = right_edge - 6.0;
                 paint_icon_centered(
                     ui.painter(),

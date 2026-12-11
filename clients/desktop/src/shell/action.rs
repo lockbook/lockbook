@@ -372,6 +372,8 @@ pub enum Action {
     UnarchiveFiles(Vec<Uuid>),
     /// Set (`Some`) or clear/inherit (`None`) explicit file/folder color.
     SetFileColor(Vec<Uuid>, Option<lb::model::file::FileColor>),
+    /// Update the optional `dev_sidecar` URL in Settings (empty / `None` disables it).
+    SetDevSidecarUrl(Option<String>),
     OpenShare(Uuid),
     /// Field text already on `Modal::Share.query`; stage commas + local-known stamp.
     ShareQuery,
@@ -640,6 +642,7 @@ impl Action {
             Self::ArchiveFiles(_) => "ArchiveFiles",
             Self::UnarchiveFiles(_) => "UnarchiveFiles",
             Self::SetFileColor(_, _) => "SetFileColor",
+            Self::SetDevSidecarUrl(_) => "SetDevSidecarUrl",
             Self::OpenShare(_) => "OpenShare",
             Self::ShareQuery => "ShareQuery",
             Self::ShareMode(_) => "ShareMode",

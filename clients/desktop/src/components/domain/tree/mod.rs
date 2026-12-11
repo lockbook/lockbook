@@ -508,6 +508,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             ds,
             &*files,
             &app.settings.local_file_colors,
+            &app.presence,
             &pins,
             active_id,
             app.sidebar_focused,
@@ -891,6 +892,7 @@ fn paint_row(
         menu_explicit_color,
         menu_can_clear,
         menu_inherited_from,
+        row_presence,
     ) = {
         let files = ready.workspace.files.read().unwrap();
         let Some(f) = files.get_by_id(row.id) else {
@@ -917,7 +919,33 @@ fn paint_row(
             let any_set = owns.iter().any(Option::is_some);
             (uniform, any_set, None)
         };
-        (f.name.clone(), parent, shared, links, eff, explicit, can_clear, inherited_from)
+        // Collapsed folders roll up descendants; expanded folders only show peers directly on
+        // the folder itself so each collaborator appears once on their active child row.
+        let live = if row.is_folder && !expanded {
+            app.presence.peers_under_folder(&*files, row.id)
+        } else {
+            app.presence.peers_on_file(&*files, row.id)
+        };
+        let row_presence: Vec<(String, bool)> = live
+            .into_iter()
+            .map(|p| {
+                (
+                    p.username.clone(),
+                    p.activity == lb::model::api::PresenceActivity::Editing,
+                )
+            })
+            .collect();
+        (
+            f.name.clone(),
+            parent,
+            shared,
+            links,
+            eff,
+            explicit,
+            can_clear,
+            inherited_from,
+            row_presence,
+        )
     };
     let sync_dot = app.sync_dots.color_for(row.id, t);
     let thread_badge = ready.workspace.thread_badge(row.id);
@@ -943,6 +971,10 @@ fn paint_row(
     let multi_sel = multi.len() > 1;
     let row_ds = ds.with_file_color(effective_color);
 
+    let avatars: Vec<ds::kit::file_row::PresenceAvatar<'_>> = row_presence
+        .iter()
+        .map(|(u, editing)| ds::kit::file_row::PresenceAvatar { username: u.as_str(), editing: *editing })
+        .collect();
     let mut fr = FileRow::new(&row_ds.cs, ds.btn, ds.file, icon, &name)
         .ground(ds.sidebar_ground())
         .indent(indent_px)
@@ -951,6 +983,8 @@ fn paint_row(
         .shared(is_shared)
         .sync_dot(sync_dot)
         .thread_badge(thread_badge)
+        .presence_peers(&avatars)
+        .overlays(ds.overlays)
         .state(row_state)
         .draggable(true)
         .dimmed(is_dragged)

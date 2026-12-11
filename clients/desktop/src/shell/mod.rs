@@ -11,6 +11,7 @@ mod apply_account;
 mod apply_onboard;
 mod apply_share;
 pub mod commands;
+pub mod dev_sidecar;
 mod editor;
 pub mod nudge;
 pub mod onboard;
@@ -200,6 +201,14 @@ pub struct ShellApp {
     pub(crate) storage: settings_storage::StorageView,
     /// Deadline to wipe a copied account secret key from the clipboard (60s after copy).
     pub(crate) clipboard_clear_at: Option<std::time::Instant>,
+    /// Live collaborator presence store (excluding self, strictly 1 entry per peer).
+    pub presence: dev_sidecar::PresenceStore,
+    /// Optional background `dev_sidecar` client for presence + temporary meta overlay sync.
+    pub dev_sidecar: Option<dev_sidecar::DevSidecarClient>,
+    /// Last instant local text edits were observed in the active Markdown note (for `Editing` state).
+    dev_sidecar_edit_at: Option<std::time::Instant>,
+    /// Last `(file_id, text_seq)` observed for detecting active typing.
+    dev_sidecar_last_doc_seq: Option<(Uuid, u64)>,
 }
 
 /// Dev harness: bounce Ready ↔ SignedOut without clicking UI.
@@ -283,6 +292,10 @@ impl Default for ShellApp {
             billing: apply_account::BillingState::default(),
             storage: Default::default(),
             clipboard_clear_at: None,
+            presence: dev_sidecar::PresenceStore::default(),
+            dev_sidecar: None,
+            dev_sidecar_edit_at: None,
+            dev_sidecar_last_doc_seq: None,
         }
     }
 }
@@ -422,13 +435,15 @@ impl ShellApp {
             }
         }
         self.drain_events();
+        self.tick_dev_sidecar(ctx);
         self.process_keys(ctx);
         if self.product_open() {
             self.process_drops(ctx);
         }
 
-        // Close window: save workspace tabs
+        // Close window: save workspace tabs and clear live presence cleanly.
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.dev_sidecar = None;
             if let Some(r) = self.session.ready_mut() {
                 r.workspace.save_all_tabs();
             }
@@ -723,6 +738,184 @@ impl ShellApp {
     /// True if `file` is archived in v3 metadata or in the local v1/v2 dogfood fallback.
     pub(crate) fn is_archived_file(&self, file: &lb::model::file::File) -> bool {
         file.is_archived || self.settings.local_archived.contains(&file.id)
+    }
+
+    /// Drive the background `dev_sidecar` client: manage connection lifecycle,
+    /// drain incoming presence / meta-overlay SSE events, and publish privacy-gated
+    /// heartbeats for the active shared file or folder.
+    fn tick_dev_sidecar(&mut self, ctx: &egui::Context) {
+        let Some(ready) = self.session.ready() else {
+            if self.dev_sidecar.is_some() {
+                self.dev_sidecar = None;
+                self.presence.clear();
+            }
+            return;
+        };
+
+        let account = ready.workspace.account.clone();
+        self.presence.set_self_username(account.username.clone());
+
+        let desired_url = self.settings.effective_dev_sidecar_url();
+        match desired_url {
+            None => {
+                if self.dev_sidecar.is_some() {
+                    self.dev_sidecar = None;
+                    self.presence.clear();
+                }
+                return;
+            }
+            Some(url) => {
+                let needs_start = self
+                    .dev_sidecar
+                    .as_ref()
+                    .is_none_or(|c| c.url() != url.as_str());
+                if needs_start {
+                    self.presence.clear();
+                    self.dev_sidecar =
+                        Some(dev_sidecar::DevSidecarClient::start(url, account, ctx.clone()));
+                }
+            }
+        }
+
+        // Drain incoming SSE events (presence + temporary meta overlay).
+        let events = self
+            .dev_sidecar
+            .as_mut()
+            .map(dev_sidecar::DevSidecarClient::drain_events)
+            .unwrap_or_default();
+
+        let mut settings_changed = false;
+        let mut files_epoch_bump = false;
+
+        let apply_overlay = |settings: &mut Settings,
+                             file_id: Uuid,
+                             ov: &dev_sidecar::DevMetaOverlay,
+                             changed: &mut bool| {
+            match ov.color {
+                Some(c) => {
+                    if settings.local_file_colors.insert(file_id, c) != Some(c) {
+                        *changed = true;
+                    }
+                }
+                None => {
+                    if settings.local_file_colors.remove(&file_id).is_some() {
+                        *changed = true;
+                    }
+                }
+            }
+            if let Some(archived) = ov.is_archived {
+                if archived {
+                    if settings.local_archived.insert(file_id) {
+                        *changed = true;
+                    }
+                } else if settings.local_archived.remove(&file_id) {
+                    *changed = true;
+                }
+            }
+        };
+
+        for ev in events {
+            match ev {
+                dev_sidecar::SidecarEvent::Status(_) => {}
+                dev_sidecar::SidecarEvent::Presence(pev) => {
+                    self.presence.apply_event(pev);
+                }
+                dev_sidecar::SidecarEvent::OverlaySnapshot(map) => {
+                    for (file_id, ov) in &map {
+                        apply_overlay(&mut self.settings, *file_id, ov, &mut settings_changed);
+                    }
+                }
+                dev_sidecar::SidecarEvent::OverlayUpdated { file_id, overlay } => {
+                    apply_overlay(&mut self.settings, file_id, &overlay, &mut settings_changed);
+                }
+            }
+        }
+
+        if settings_changed {
+            let _ = self.settings.to_file();
+            files_epoch_bump = true;
+        }
+        if files_epoch_bump {
+            if let Some(r) = self.session.ready_mut() {
+                r.files_epoch = r.files_epoch.wrapping_add(1);
+            }
+        }
+
+        // Compute current privacy-gated presence sample from active tab / folder.
+        let now = std::time::Instant::now();
+        let sample = self.session.ready().and_then(|r| {
+            let files = r.workspace.files.read().unwrap();
+            let active_id = match r.workspace.current_dest()? {
+                workspace_rs::tab::Destination::File(id) => Some(*id),
+                workspace_rs::tab::Destination::Search(st)
+                    if st.browse == workspace_rs::search::BrowseMode::Folder =>
+                {
+                    if st.scope_path.is_empty() {
+                        Some(files.root().id)
+                    } else {
+                        files.by_path(&st.scope_path).map(|f| f.id)
+                    }
+                }
+                _ => None,
+            }?;
+
+            // Privacy gate: private unshared notes NEVER emit heartbeats.
+            if !dev_sidecar::PresenceStore::is_file_shared(&*files, active_id) {
+                return None;
+            }
+
+            let mut cursor_offset = None;
+            let mut selection_end = None;
+            if let Some(md) = r.workspace.current_tab_markdown() {
+                if md.edit.file_id == active_id {
+                    let sel = md.edit.renderer.buffer.current.selection;
+                    cursor_offset = Some(sel.1.0);
+                    selection_end = (sel.0 != sel.1).then_some(sel.0.0);
+
+                    let seq = md.edit.renderer.text_seq;
+                    match self.dev_sidecar_last_doc_seq {
+                        Some((prev_id, prev_seq)) if prev_id == active_id => {
+                            if prev_seq != seq || md.edit.renderer.typing {
+                                self.dev_sidecar_edit_at = Some(now);
+                                self.dev_sidecar_last_doc_seq = Some((active_id, seq));
+                            }
+                        }
+                        _ => {
+                            self.dev_sidecar_last_doc_seq = Some((active_id, seq));
+                        }
+                    }
+                }
+            }
+
+            let editing = self
+                .dev_sidecar_edit_at
+                .is_some_and(|t| now.saturating_duration_since(t) < dev_sidecar::EDITING_HOLD);
+            let activity = if editing {
+                lb::model::api::PresenceActivity::Editing
+            } else {
+                lb::model::api::PresenceActivity::Viewing
+            };
+
+            Some(dev_sidecar::LocalPresenceSample {
+                file_id: active_id,
+                activity,
+                cursor_offset,
+                selection_end,
+            })
+        });
+
+        if let Some(client) = self.dev_sidecar.as_mut() {
+            if let Some(wake) = client.tick_heartbeat(sample, now) {
+                ctx.request_repaint_after(wake);
+            }
+        }
+        // Wake once editing hold expires so Editing -> Viewing transitions promptly.
+        if let Some(edit_t) = self.dev_sidecar_edit_at {
+            let elapsed = now.saturating_duration_since(edit_t);
+            if elapsed < dev_sidecar::EDITING_HOLD {
+                ctx.request_repaint_after(dev_sidecar::EDITING_HOLD - elapsed);
+            }
+        }
     }
 
     /// Rebuild Recents rows only when the file cache epoch advanced.

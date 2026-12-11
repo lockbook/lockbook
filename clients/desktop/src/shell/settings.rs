@@ -491,6 +491,52 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             }
         }
     });
+
+    ui.add(Spacer::new(Space::Lg));
+    section_label(ui, t, "Collaboration");
+    form_group(ui, t, |ui| {
+        let env_override = crate::settings::Settings::dev_sidecar_url_from_env();
+        let status_txt = match (&env_override, app.dev_sidecar.as_ref()) {
+            (Some(url), Some(c)) => format!("{} · env ({url})", c.status.label()),
+            (Some(url), None) => format!("Env ({url})"),
+            (None, Some(c)) => c.status.label(),
+            (None, None) => "Off".to_string(),
+        };
+        let draft_id = Id::unique("settings_dev_sidecar_url_draft");
+        let saved_val = app.settings.dev_sidecar_url.clone().unwrap_or_default();
+        let mut draft = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(draft_id))
+            .unwrap_or_else(|| saved_val.clone());
+
+        form_row(ui, t, "Dev sidecar URL", |ui| {
+            let field_w = 240.0;
+            ui.allocate_ui_with_layout(
+                vec2(field_w, control_height()),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let resp = crate::components::Field::new(t, &mut draft)
+                        .hint("http://pop-os:8787")
+                        .clearable(true)
+                        .id(Id::unique("settings_dev_sidecar_url_field"))
+                        .show(ui);
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let cleared = resp.changed() && draft.trim().is_empty() && !saved_val.is_empty();
+                    if enter || resp.lost_focus() || cleared {
+                        let next = {
+                            let trimmed = draft.trim().trim_end_matches('/');
+                            (!trimmed.is_empty()).then(|| trimmed.to_string())
+                        };
+                        if next != app.settings.dev_sidecar_url {
+                            queue.push(A::SetDevSidecarUrl(next));
+                        }
+                    }
+                },
+            );
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
+        form_value(ui, t, "Sidecar status", &status_txt);
+    });
 }
 
 /// Every family `system::families` lists, monospaced ones only for `mono`,

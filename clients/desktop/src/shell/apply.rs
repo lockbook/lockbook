@@ -353,6 +353,15 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if local_changed {
                 let _ = app.settings.to_file();
             }
+            if let Some(sidecar) = &app.dev_sidecar {
+                for &id in &ids {
+                    sidecar.send_overlay_update(super::dev_sidecar::DevMetaOverlayUpdateRequest {
+                        file_id: id,
+                        color: None,
+                        is_archived: Some(true),
+                    });
+                }
+            }
             app.toasts
                 .info_action(summary, "Undo", A::UnarchiveFiles(ids));
         }
@@ -376,6 +385,15 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             if local_changed {
                 let _ = app.settings.to_file();
+            }
+            if let Some(sidecar) = &app.dev_sidecar {
+                for &id in &ids {
+                    sidecar.send_overlay_update(super::dev_sidecar::DevMetaOverlayUpdateRequest {
+                        file_id: id,
+                        color: None,
+                        is_archived: Some(false),
+                    });
+                }
             }
             app.toasts.info(summary);
         }
@@ -417,6 +435,28 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             if local_changed {
                 let _ = app.settings.to_file();
+            }
+            if let Some(sidecar) = &app.dev_sidecar {
+                for &id in &ids {
+                    sidecar.send_overlay_update(super::dev_sidecar::DevMetaOverlayUpdateRequest {
+                        file_id: id,
+                        color: Some(color),
+                        is_archived: None,
+                    });
+                }
+            }
+            ctx.request_repaint();
+        }
+        A::SetDevSidecarUrl(url) => {
+            let normalized = url
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty());
+            if app.settings.dev_sidecar_url != normalized {
+                app.settings.dev_sidecar_url = normalized;
+                let _ = app.settings.to_file();
+                // Drop current worker so `tick_dev_sidecar` cleanly reconnects or stays off.
+                app.dev_sidecar = None;
+                app.presence.clear();
             }
             ctx.request_repaint();
         }
@@ -1276,6 +1316,8 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if !ok {
                 return;
             }
+            app.dev_sidecar = None;
+            app.presence.clear();
             do_logout(app, ctx);
         }
         A::OpenDeleteAccount => {

@@ -219,10 +219,35 @@ pub fn show(
     let show_formatting_bar = app.settings.show_formatting_bar;
     let overlay_blocks_keyboard =
         app.modal.is_some() || app.command_palette.open || app.inline_rename.is_some();
+    // Collect live remote collaborator cursors for the active Markdown document (`C2` gutter + carets).
+    let remote_md_peers: Vec<workspace_rs::tab::markdown_editor::RemotePeerCursor> =
+        match (&active_dest, app.session.ready()) {
+            (Some(Destination::File(file_id)), Some(r)) => {
+                let files = r.workspace.files.read().unwrap();
+                app.presence
+                    .peers_on_file(&*files, *file_id)
+                    .into_iter()
+                    .filter_map(|p| {
+                        let offset = p.cursor_offset?;
+                        Some(workspace_rs::tab::markdown_editor::RemotePeerCursor {
+                            username: p.username.clone(),
+                            offset,
+                            selection_end: p.selection_end,
+                            editing: p.activity == lb::model::api::PresenceActivity::Editing,
+                        })
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
     let failures = {
         let Some(ready) = app.session.ready_mut() else {
             return;
         };
+
+        if let Some(md) = ready.workspace.current_tab_markdown_mut() {
+            md.edit.remote_peers = remote_md_peers;
+        }
 
         ready.workspace.desktop_tab_policy = true;
         ready.workspace.empty_vault_welcome = true;

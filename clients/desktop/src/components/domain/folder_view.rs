@@ -1173,6 +1173,25 @@ fn paint_folder_chips(
         );
         right_edge -= cm.box_rect.width() + 8.0;
 
+        if let Some(ready) = app.session.ready() {
+            let files = ready.workspace.files.read().unwrap();
+            let live = app.presence.peers_under_folder(&*files, f.id);
+            if !live.is_empty() {
+                let avatars = ds::presence_avatars(&live);
+                let pw = ds::paint_presence_ring_stack(
+                    ui,
+                    ds,
+                    right_edge,
+                    cy,
+                    7.0,
+                    &avatars,
+                    fill,
+                    Some(ui.scope_id().with(("fchip_presence", f.id))),
+                );
+                right_edge -= pw + 8.0;
+            }
+        }
+
         if f.pinned {
             let pg = ui.painter().layout_no_wrap(
                 phosphor::PUSH_PIN.into(),
@@ -1572,6 +1591,25 @@ fn paint_card_grid(
             right_edge = mx - 8.0;
         }
 
+        if let Some(ready) = app.session.ready() {
+            let files = ready.workspace.files.read().unwrap();
+            let live = app.presence.peers_on_file(&*files, item.id);
+            if !live.is_empty() {
+                let avatars = ds::presence_avatars(&live);
+                let pw = ds::paint_presence_ring_stack(
+                    ui,
+                    ds,
+                    right_edge,
+                    cy,
+                    7.0,
+                    &avatars,
+                    ds.cs.neutral.subtle_bg(),
+                    Some(ui.scope_id().with(("fcard_presence", item.id))),
+                );
+                right_edge -= pw + 8.0;
+            }
+        }
+
         let name_x = cap_r.left() + 34.0;
         let name_w = (right_edge - name_x).max(24.0);
         let (nsh, nm) = prepare_custom(
@@ -1658,16 +1696,43 @@ fn paint_file_list(
         let icon = ds::file_icon_for(&item.name, item.is_folder, false);
         let item_ds = global_ds.with_file_color(item.effective_color);
 
-        let thread_badge = app
+        let (thread_badge, row_presence) = app
             .session
             .ready()
-            .map_or(ThreadBadge::None, |r| r.workspace.thread_badge(item.id));
+            .map(|r| {
+                let files = r.workspace.files.read().unwrap();
+                let live = if item.is_folder {
+                    app.presence.peers_under_folder(&*files, item.id)
+                } else {
+                    app.presence.peers_on_file(&*files, item.id)
+                };
+                let peers: Vec<(String, bool)> = live
+                    .into_iter()
+                    .map(|p| {
+                        (
+                            p.username.clone(),
+                            p.activity == lb::model::api::PresenceActivity::Editing,
+                        )
+                    })
+                    .collect();
+                (r.workspace.thread_badge(item.id), peers)
+            })
+            .unwrap_or((ThreadBadge::None, Vec::new()));
+        let avatars: Vec<ds::kit::file_row::PresenceAvatar<'_>> = row_presence
+            .iter()
+            .map(|(u, editing)| ds::kit::file_row::PresenceAvatar {
+                username: u.as_str(),
+                editing: *editing,
+            })
+            .collect();
 
         let mut fr = FileRow::new(&item_ds.cs, ds.btn, ds.file, icon, &item.name)
             .ground(SurfaceGround::Canvas)
             .pinned(item.pinned)
             .shared(item.shared)
             .thread_badge(thread_badge)
+            .presence_peers(&avatars)
+            .overlays(ds.overlays)
             .state(if menu_open { FileRowState::ContextTarget } else { FileRowState::Rest })
             .hover_actions(&[phosphor::DOTS_THREE])
             .id(ui.make_persistent_id(("flist_row", item.id)));

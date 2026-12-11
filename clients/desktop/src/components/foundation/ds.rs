@@ -31,7 +31,10 @@ use kit::elements::{
 use kit::feedback::{CalloutStyle, FeedbackStyle, ProgressShape};
 use kit::file_icons::FileIcon;
 use kit::file_row::{
-    FileStyle, IndentGuides, StickySeparator, StickySurface, SubtitleGap,
+    FileStyle, IndentGuides, PresenceAvatar, StickySeparator, StickySurface, SubtitleGap,
+    paint_presence_ring_avatar as kit_paint_presence_ring_avatar,
+    paint_presence_ring_stack as kit_paint_presence_ring_stack, peer_hue as kit_peer_hue,
+    presence_ring_stack_width as kit_presence_ring_stack_width,
 };
 use kit::input::{FocusEntry, InputFocus, InputFrame, InputStyle, MaskGlyph};
 use kit::overlays::{ModalFooter, OverlayStyle, ScrimStyle, TooltipSurface, show_floating_tooltip};
@@ -273,6 +276,56 @@ pub const fn palette_from_file_color(color: FileColor) -> Palette {
         FileColor::Magenta => Palette::Magenta,
         FileColor::Cyan => Palette::Cyan,
     }
+}
+
+/// Deterministic per-user OKLCH hue shared across every presence surface.
+pub fn peer_hue(username: &str) -> Hue {
+    kit_peer_hue(username)
+}
+
+/// Horizontal width in points for a Live Ring Stack of `count` peers at `radius`.
+pub fn presence_ring_stack_width(radius: f32, count: usize) -> f32 {
+    kit_presence_ring_stack_width(radius, count)
+}
+
+/// Convert live [`lb::model::api::PeerPresence`] references into [`PresenceAvatar`] entries.
+pub fn presence_avatars<'a>(
+    peers: &[&'a lb::model::api::PeerPresence],
+) -> Vec<PresenceAvatar<'a>> {
+    peers
+        .iter()
+        .map(|p| PresenceAvatar {
+            username: p.username.as_str(),
+            editing: p.activity == lb::model::api::PresenceActivity::Editing,
+        })
+        .collect()
+}
+
+/// Paint a single live-ring collaborator avatar centered at `center`.
+pub fn paint_presence_ring_avatar(
+    ui: &Ui, ds: &DesktopDs, center: Pos2, radius: f32, peer: PresenceAvatar<'_>, ground: Color32,
+) {
+    kit_paint_presence_ring_avatar(ui, &ds.cs, center, radius, peer, ground);
+}
+
+/// Paint Lockbook's unified `O1` Live Ring Stack right-aligned to `right_x` on `cy`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_presence_ring_stack(
+    ui: &Ui, ds: &DesktopDs, right_x: f32, cy: f32, radius: f32, peers: &[PresenceAvatar<'_>],
+    ground: Color32, tooltip_id: Option<Id>,
+) -> f32 {
+    kit_paint_presence_ring_stack(
+        ui,
+        &ds.cs,
+        ds.el(),
+        ds.overlays,
+        right_x,
+        cy,
+        radius,
+        peers,
+        ground,
+        tooltip_id,
+    )
 }
 
 /// Effective color resolved for a file/folder together with the id that sets it.
