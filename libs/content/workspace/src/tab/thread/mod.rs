@@ -179,6 +179,26 @@ impl Thread {
         let draft = res.persistence.get_thread_draft(id);
         fill(&mut composer, &draft);
 
+        let buffer = Buffer::new(bytes);
+        let initial_prefs = match res.persistence.get_saved_thread_prefs(id) {
+            Some(saved) => saved,
+            None => {
+                let sticky = res.persistence.get_thread_prefs(Uuid::nil());
+                if let Some(session) = buffer.session() {
+                    let last_turn = buffer.turns().into_iter().last();
+                    ThreadPrefs {
+                        dir: sticky.dir,
+                        permission: sticky.permission,
+                        harness: Some(session.harness.to_string()),
+                        model: last_turn.as_ref().and_then(|t| t.model.map(str::to_string)),
+                        effort: last_turn.as_ref().and_then(|t| t.effort.map(str::to_string)),
+                    }
+                } else {
+                    sticky
+                }
+            }
+        };
+
         let mut thread = Self {
             id,
             salt: Id::unique(id),
@@ -196,10 +216,10 @@ impl Thread {
             antigravity: Harness::Antigravity.find(),
             grok: Harness::GrokBuild.find(),
             pi: Harness::Pi.find(),
-            buffer: Buffer::new(bytes),
+            buffer,
             rows: Vec::new(),
             composer,
-            prefs: res.persistence.get_thread_prefs(id),
+            prefs: initial_prefs,
             queue: VecDeque::new(),
             is_running: false,
             running_turn: None,
@@ -213,6 +233,7 @@ impl Thread {
             draft_kept: draft,
             draft_changed: None,
         };
+        thread.reconcile_prefs();
         thread.forked_from = thread.buffer.fork().map(|fork| {
             let name = res.core.get_file_by_id(fork.thread).ok().map(|file| {
                 let name = file.name.strip_suffix(".thread").unwrap_or(&file.name);
@@ -251,6 +272,7 @@ impl Thread {
             }
             self.synced_lines_version = ver;
             if changed {
+                self.reconcile_prefs();
                 self.rebuild();
             }
         }
@@ -259,6 +281,7 @@ impl Thread {
     /// Takes a newer version of the document, keeping lines of this device's that it lacks yet.
     pub fn reload(&mut self, bytes: &[u8]) {
         self.buffer = Buffer::new(&Buffer::merge(b"", &self.buffer.serialize(), bytes));
+        self.reconcile_prefs();
         self.rebuild();
     }
 
@@ -281,6 +304,8 @@ impl Thread {
 
     /// Sends `text`, or queues it behind the turn of mine that's running.
     pub fn send(&mut self, text: String) {
+        self.reconcile_prefs();
+        self.persistence.set_thread_prefs(self.id, &self.prefs);
         let harness = self.harness();
         let program = match harness {
             Harness::ClaudeCode => self.claude.clone(),
@@ -541,7 +566,44 @@ impl Thread {
         self.sync_from_supervisor();
     }
 
-    pub fn set_prefs(&mut self, prefs: ThreadPrefs) {
+    fn model_belongs_to_harness(harness: Harness, model: &str) -> bool {
+        match harness {
+            Harness::ClaudeCode => MODELS.iter().any(|(_, v)| *v == Some(model)),
+            Harness::Antigravity => ANTIGRAVITY_MODELS.iter().any(|(_, v)| *v == Some(model)),
+            Harness::GrokBuild => GROK_MODELS.iter().any(|(_, v)| *v == Some(model)),
+            Harness::Pi => model.contains('/'),
+        }
+    }
+
+    fn sanitize_prefs_for_harness(harness: Harness, session_locked: bool, prefs: &mut ThreadPrefs) {
+        if session_locked {
+            prefs.harness = Some(harness.name().to_string());
+        }
+        if let Some(model) = prefs.model.as_deref() {
+            if !Self::model_belongs_to_harness(harness, model) {
+                prefs.model = None;
+            }
+        }
+    }
+
+    fn reconcile_prefs(&mut self) {
+        let harness = self.harness();
+        let session_locked = self.buffer.session().is_some();
+        Self::sanitize_prefs_for_harness(harness, session_locked, &mut self.prefs);
+    }
+
+    pub fn set_prefs(&mut self, mut prefs: ThreadPrefs) {
+        let session_locked = self.buffer.session().is_some();
+        let harness = if session_locked {
+            self.harness()
+        } else {
+            prefs
+                .harness
+                .as_deref()
+                .and_then(Harness::named)
+                .unwrap_or_default()
+        };
+        Self::sanitize_prefs_for_harness(harness, session_locked, &mut prefs);
         self.persistence.set_thread_prefs(self.id, &prefs);
         self.supervisor
             .lock()

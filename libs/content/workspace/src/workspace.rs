@@ -3071,6 +3071,11 @@ impl WsPersistentStore {
         self.write_to_file();
     }
 
+    pub fn get_saved_thread_prefs(&self, thread: Uuid) -> Option<ThreadPrefs> {
+        let data = self.data.read().unwrap();
+        data.threads.get(&thread).cloned()
+    }
+
     pub fn get_thread_prefs(&self, thread: Uuid) -> ThreadPrefs {
         let data = self.data.read().unwrap();
         let prefs = data.threads.get(&thread).or(data.threads.get(&Uuid::nil()));
