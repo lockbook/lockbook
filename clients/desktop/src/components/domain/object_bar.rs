@@ -356,6 +356,46 @@ pub fn show(
         }
     }
 
+    // 5b) Version History toggle (`IconStyle::Duotone` with accent tint while
+    //     inspecting `Destination::FileHistory`, matching `DH3`).
+    if let Some(id) = meta.id.filter(|_| !meta.is_folder && !meta.is_root && !meta.is_archived) {
+        let is_file_history = app.session.ready().is_some_and(|r| {
+            matches!(
+                r.workspace.current_dest(),
+                Some(workspace_rs::tab::Destination::FileHistory { id: cur, .. }) if *cur == id
+            )
+        });
+        let mut hist_style = ds.btn;
+        if is_file_history {
+            hist_style.elements.icon_active = ds::kit::elements::IconActiveStyle::Duotone;
+            hist_style.elements.selection_border = ds::kit::elements::SelectionBorder::Subtle;
+        }
+        let btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::CLOCK_COUNTER_CLOCKWISE)
+            .style(hist_style)
+            .size(ButtonSize::Compact)
+            .ground(SurfaceGround::Canvas)
+            .selected(is_file_history)
+            .icon_morph(true)
+            .id(ui.make_persistent_id(("obj_history_btn", id)));
+        let (_, resp) = show_bar_button(
+            ui,
+            ds,
+            &mut right_x,
+            cy,
+            gap,
+            btn,
+            if is_file_history { "Close version history" } else { "Version history" },
+            None,
+        );
+        if activated(&resp) {
+            if is_file_history {
+                queue.push(A::OpenFile(id));
+            } else {
+                queue.push(A::OpenFileHistory { id, from: None, to: None });
+            }
+        }
+    }
+
     // 6) Collaborator Avatar Stack (`O1 · Live Ring Stack` when live peers are active) / Share button + Info Popover.
     let mut popover_anchor: Option<Pos2> = None;
     let mut popover_trigger: Option<Rect> = None;

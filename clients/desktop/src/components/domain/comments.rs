@@ -580,6 +580,13 @@ impl CommentsState {
         self.sidecar_open && self.active_tab == SidecarTab::Comments
     }
 
+    pub fn close(&mut self) {
+        self.sidecar_open = false;
+        self.focused_thread = None;
+        self.drafting_new = None;
+        self.composer_focus_requested = false;
+    }
+
     pub fn toggle_outline(&mut self) {
         if self.sidecar_open && self.active_tab == SidecarTab::Outline {
             self.sidecar_open = false;
@@ -778,7 +785,13 @@ pub fn show_object_bar_control(
 ) -> bool {
     app.comments.cache.ensure_loaded(app, ui.ctx(), doc_id);
     let count = app.comments.cache.open_count(doc_id);
-    let open = app.comments.is_comments_open();
+    let in_file_history = app.session.ready().is_some_and(|r| {
+        matches!(
+            r.workspace.current_dest(),
+            Some(workspace_rs::tab::Destination::FileHistory { .. })
+        )
+    });
+    let open = !in_file_history && app.comments.is_comments_open();
 
     let count_str = count.to_string();
     let btn = if count > 0 {
