@@ -932,18 +932,32 @@ pub fn paint_tooltip_inline(
 }
 
 const TOOLTIP_PAD_X: f32 = 9.0;
+const TOOLTIP_PAD_Y: f32 = 6.0;
+const TOOLTIP_MAX_LINES: usize = 8;
 /// The room a tooltip drawn in place, outside any window's bounds, shapes
 /// to. A floating one has its window's width, and is cut only at its edge.
 const TOOLTIP_INLINE_ROOM: f32 = 640.0;
 
-struct TooltipShape {
-    text: (ShapedLabel, MeasuredText),
-    kbd: Option<(ShapedLabel, MeasuredText)>,
-    /// The whole tooltip's width.
-    w: f32,
+/// Preferred anchor side for floating chrome tooltips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TooltipPlacement {
+    /// Center horizontally above `host`, flipping below when near the top edge.
+    #[default]
+    AutoVertical,
+    /// Anchor to the right of `host` vertically centered (for collapsed icon rails).
+    Right,
 }
 
-/// A tooltip's text and shortcut cap, shaped to fit `room` points across.
+struct TooltipShape {
+    lines: Vec<(ShapedLabel, MeasuredText)>,
+    kbd: Option<(ShapedLabel, MeasuredText)>,
+    /// The whole tooltip's width and height.
+    w: f32,
+    h: f32,
+    line_h: f32,
+}
+
+/// A tooltip's text (single- or multi-line) and shortcut cap, shaped to fit `room` points across.
 fn shape_tooltip(
     ctx: &egui::Context, text: &str, shortcut: Option<&str>, ink: Color32, kbd_ink: Color32,
     room: f32,
@@ -966,21 +980,40 @@ fn shape_tooltip(
         .as_ref()
         .map(|(_, m)| 8.0 + m.box_rect.width() + 10.0)
         .unwrap_or(0.0);
-    let text_room = (room - TOOLTIP_PAD_X * 2.0 - kbd_w).max(48.0);
-    let text = prepare_custom(
-        ctx,
-        text,
-        TextRole::Caption.size(),
-        TextRole::Caption.line_height(),
-        Weight::Regular,
-        ink,
-        text_room,
-        1,
-        false,
-        false,
-    );
-    let w = (TOOLTIP_PAD_X * 2.0 + text.1.box_rect.width() + kbd_w).ceil();
-    TooltipShape { text, kbd, w }
+    let line_h = TextRole::Caption.line_height();
+    let raw_lines: Vec<&str> = if text.contains('\n') {
+        text.lines().take(TOOLTIP_MAX_LINES).collect()
+    } else {
+        vec![text]
+    };
+    let line_count = raw_lines.len().max(1);
+    let mut lines = Vec::with_capacity(line_count);
+    let mut max_line_w = 0.0_f32;
+    for (idx, line) in raw_lines.into_iter().enumerate() {
+        let row_kbd_w = if idx == 0 { kbd_w } else { 0.0 };
+        let text_room = (room - TOOLTIP_PAD_X * 2.0 - row_kbd_w).max(48.0);
+        let shaped = prepare_custom(
+            ctx,
+            line,
+            TextRole::Caption.size(),
+            line_h,
+            Weight::Regular,
+            ink,
+            text_room,
+            1,
+            false,
+            false,
+        );
+        max_line_w = max_line_w.max(shaped.1.box_rect.width() + row_kbd_w);
+        lines.push(shaped);
+    }
+    let w = (TOOLTIP_PAD_X * 2.0 + max_line_w).ceil();
+    let h = if lines.len() <= 1 {
+        28.0
+    } else {
+        (TOOLTIP_PAD_Y * 2.0 + lines.len() as f32 * line_h).ceil().max(28.0)
+    };
+    TooltipShape { lines, kbd, w, h, line_h }
 }
 
 fn paint_tooltip_inline_alpha(
@@ -1025,11 +1058,10 @@ fn paint_tooltip_inline_alpha(
     let kbd_bg = kbd_bg.gamma_multiply(alpha);
     let kbd_ink = kbd_ink.gamma_multiply(alpha);
 
-    let TooltipShape { text: (t_sh, t_m), kbd, w } =
+    let TooltipShape { lines, kbd, w, h, line_h } =
         shape_tooltip(ui.ctx(), text, shortcut, ink, kbd_ink, room);
     let pad_x = TOOLTIP_PAD_X;
-    let h = 28.0;
-    let rad = el.corner.control_radius(h).min(7.0);
+    let rad = el.corner.control_radius(28.0).min(7.0);
 
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let painter = ui.painter();
@@ -1046,13 +1078,29 @@ fn paint_tooltip_inline_alpha(
         );
     }
 
-    let cy = rect.center().y;
-    paint_on_baseline(painter, t_sh, t_m, rect.left() + pad_x, cy + t_m.ascender_h * 0.5);
+    let is_multi = lines.len() > 1;
+    let first_line_cy = if is_multi {
+        rect.top() + TOOLTIP_PAD_Y + line_h * 0.5
+    } else {
+        rect.center().y
+    };
+    let mut first_line_w = 0.0_f32;
+    for (idx, (t_sh, t_m)) in lines.into_iter().enumerate() {
+        if idx == 0 {
+            first_line_w = t_m.box_rect.width();
+        }
+        let row_cy = if is_multi {
+            rect.top() + TOOLTIP_PAD_Y + (idx as f32 + 0.5) * line_h
+        } else {
+            rect.center().y
+        };
+        paint_on_baseline(painter, t_sh, t_m, rect.left() + pad_x, row_cy + t_m.ascender_h * 0.5);
+    }
 
     if let Some((k_sh, k_m)) = kbd {
-        let kx = rect.left() + pad_x + t_m.box_rect.width() + 8.0;
+        let kx = rect.left() + pad_x + first_line_w + 8.0;
         let kw = (k_m.box_rect.width() + 10.0).ceil();
-        let kr = Rect::from_center_size(pos2(kx + kw * 0.5, cy), vec2(kw, 18.0));
+        let kr = Rect::from_center_size(pos2(kx + kw * 0.5, first_line_cy), vec2(kw, 18.0));
         painter.rect_filled(kr, CornerRadius::same(4), kbd_bg);
         paint_on_baseline(
             painter,
@@ -1084,6 +1132,25 @@ const TOOLTIP_WARM_WINDOW_SECS: f64 = 0.30;
 pub fn show_floating_tooltip(
     ctx: &egui::Context, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle, host: Rect,
     id: Id, text: &str, shortcut: Option<&str>,
+) {
+    show_floating_tooltip_placed(
+        ctx,
+        cs,
+        el,
+        ov,
+        host,
+        id,
+        text,
+        shortcut,
+        TooltipPlacement::AutoVertical,
+    );
+}
+
+/// Show a floating chrome tooltip with explicit [`TooltipPlacement`].
+#[allow(clippy::too_many_arguments)]
+pub fn show_floating_tooltip_placed(
+    ctx: &egui::Context, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle, host: Rect,
+    id: Id, text: &str, shortcut: Option<&str>, placement: TooltipPlacement,
 ) {
     let now = ctx.input(|i| i.time);
     let pass = ctx.cumulative_pass_nr();
@@ -1131,19 +1198,46 @@ pub fn show_floating_tooltip(
         };
         (enter_t, dy)
     };
-    // Placed by the width it will draw at, and cut only where the window is
+    // Placed by the size it will draw at, and cut only where the window is
     // narrower than what it says.
     let screen = ctx.content_rect();
     let room = (screen.width() - 16.0).max(64.0);
-    let w = shape_tooltip(ctx, text, shortcut, Color32::PLACEHOLDER, Color32::PLACEHOLDER, room).w;
-    let x = (host.center().x - w * 0.5)
-        .min(screen.right() - w - 8.0)
-        .max(screen.left() + 8.0);
-    // Flip below `host` when there isn't room above (e.g. titlebar buttons).
-    let y = if host.top() - 36.0 >= screen.top() + 4.0 {
-        host.top() - 34.0 + dy
-    } else {
-        (host.bottom() + 6.0 - dy).min(screen.bottom() - 32.0)
+    let shape = shape_tooltip(ctx, text, shortcut, Color32::PLACEHOLDER, Color32::PLACEHOLDER, room);
+    let (w, h) = (shape.w, shape.h);
+    let (x, y) = match placement {
+        TooltipPlacement::AutoVertical => {
+            let x = (host.center().x - w * 0.5)
+                .min(screen.right() - w - 8.0)
+                .max(screen.left() + 8.0);
+            // Flip below `host` when there isn't room above (e.g. titlebar buttons).
+            let y = if host.top() - (h + 8.0) >= screen.top() + 4.0 {
+                host.top() - h - 6.0 + dy
+            } else {
+                (host.bottom() + 6.0 - dy).min((screen.bottom() - h - 4.0).max(screen.top() + 4.0))
+            };
+            (x, y)
+        }
+        TooltipPlacement::Right => {
+            let dx = if dur <= 0.001 {
+                0.0
+            } else {
+                match ov.motion {
+                    OverlayMotion::Paper | OverlayMotion::Lift => {
+                        -(1.0 - enter_t) * ov.motion.tooltip_offset_pts()
+                    }
+                    OverlayMotion::Fade | OverlayMotion::Instant => 0.0,
+                }
+            };
+            let right_x = host.right() + 8.0;
+            let x = if right_x + w <= screen.right() - 8.0 {
+                right_x + dx
+            } else {
+                (host.left() - w - 8.0 - dx).max(screen.left() + 8.0)
+            };
+            let y = (host.center().y - h * 0.5)
+                .clamp(screen.top() + 4.0, (screen.bottom() - h - 4.0).max(screen.top() + 4.0));
+            (x, y)
+        }
     };
     // Always salt the Area id so passing a widget's `resp.id` never collides
     // with the widget itself in egui's `WidgetRects` / `Ui::new`.

@@ -37,7 +37,10 @@ use kit::file_row::{
     presence_ring_stack_width as kit_presence_ring_stack_width,
 };
 use kit::input::{FocusEntry, InputFocus, InputFrame, InputStyle, MaskGlyph};
-use kit::overlays::{ModalFooter, OverlayStyle, ScrimStyle, TooltipSurface, show_floating_tooltip};
+use kit::overlays::{
+    ModalFooter, OverlayStyle, ScrimStyle, TooltipPlacement, TooltipSurface,
+    show_floating_tooltip_placed,
+};
 use kit::scroll::{ScrollStyle, Scrollbar};
 use kit::sidebar::{CollapsedAccess, SidebarGround, SidebarStyle};
 use kit::space::Space;
@@ -544,13 +547,40 @@ pub fn cmd_shortcut(key: &str) -> String {
     }
 }
 
+fn is_open_popover_layer(ctx: &Context, layer: egui::LayerId) -> bool {
+    if layer.order != Order::Foreground {
+        return false;
+    }
+    let id = layer.id;
+    (crate::components::domain::attachments::is_any_popover_open(ctx)
+        && id == Id::unique("shell_attachments_popover_area"))
+        || (crate::components::domain::object_bar::is_any_info_popover_open(ctx)
+            && id == Id::unique("shell_object_info_popover_area"))
+        || (ctx
+            .data(|d| d.get_temp::<bool>(sync_popover_open_key()).unwrap_or(false))
+            && id == Id::unique("shell_sync_popover"))
+}
+
+fn should_show_tooltip_for_layer(ctx: &Context, layer: egui::LayerId) -> bool {
+    // Always suppress tooltips while a kit dropdown/context menu is open.
+    if ctx.data(|d| d.get_temp::<ActivePopup>(active_popup_key()).is_some()) {
+        return false;
+    }
+    // When a popover (Attachments / Info / Sync) is open, allow tooltips for
+    // controls inside that open popover while keeping background chrome quiet.
+    if is_any_popup_open(ctx) {
+        return is_open_popover_layer(ctx, layer);
+    }
+    true
+}
+
 /// Show a Design System matched floating tooltip while `resp` is hovered
-/// (suppressed while any popup menu is open so tooltips never float over menus).
+/// (suppressed behind open popups/menus, but enabled for controls inside open popovers).
 pub fn show_tooltip(
     ctx: &Context, ds: &DesktopDs, resp: &Response, text: &str, shortcut: Option<&str>,
 ) {
-    if resp.hovered() && !is_any_popup_open(ctx) {
-        show_floating_tooltip(
+    if resp.hovered() && should_show_tooltip_for_layer(ctx, resp.layer_id) {
+        show_floating_tooltip_placed(
             ctx,
             &ds.cs,
             ds.el(),
@@ -559,6 +589,27 @@ pub fn show_tooltip(
             resp.id.with("ds_tip"),
             text,
             shortcut,
+            TooltipPlacement::AutoVertical,
+        );
+    }
+}
+
+/// Show a Design System matched floating tooltip anchored to the right of `resp`
+/// (used for the collapsed `46pt` Icon Rail so tooltips never cover neighboring rail icons or the titlebar).
+pub fn show_tooltip_right(
+    ctx: &Context, ds: &DesktopDs, resp: &Response, text: &str, shortcut: Option<&str>,
+) {
+    if resp.hovered() && should_show_tooltip_for_layer(ctx, resp.layer_id) {
+        show_floating_tooltip_placed(
+            ctx,
+            &ds.cs,
+            ds.el(),
+            ds.overlays,
+            resp.rect,
+            resp.id.with("ds_tip"),
+            text,
+            shortcut,
+            TooltipPlacement::Right,
         );
     }
 }
@@ -684,6 +735,51 @@ pub fn is_any_popup_open(ctx: &Context) -> bool {
         || crate::components::domain::attachments::is_any_popover_open(ctx)
 }
 
+/// Compute the screen-clamped top-left origin for a popup menu so that:
+/// 1. When it does not fit below `anchor.y`, it shifts up only as far as needed
+///    (`(bounds.bottom() - est_h).max(bounds.top())`) rather than blindly flipping
+///    to `anchor.y - est_h`.
+/// 2. Whenever shifting up puts `anchor.y` (or `trigger_rect`) inside the menu's
+///    vertical span, X nudges just outside the pointer/trigger horizontally so
+///    destructive rows (`Archive` / `Delete`) never land directly under the pointer.
+fn compute_popup_origin(
+    anchor: Pos2, trigger_rect: Option<Rect>, est_w: f32, est_h: f32, bounds: Rect,
+) -> Pos2 {
+    const POINTER_CLEARANCE: f32 = 6.0;
+    let mut clamped_x = anchor
+        .x
+        .min(bounds.right() - est_w)
+        .max(bounds.left());
+    let clamped_y = if anchor.y + est_h <= bounds.bottom() {
+        anchor.y.max(bounds.top())
+    } else {
+        (bounds.bottom() - est_h).max(bounds.top())
+    };
+
+    let overlaps_y = if let Some(tr) = trigger_rect {
+        clamped_y < tr.bottom() && clamped_y + est_h > tr.top()
+    } else {
+        clamped_y <= anchor.y && anchor.y <= clamped_y + est_h
+    };
+    if overlaps_y && clamped_y < anchor.y {
+        let (avoid_l, avoid_r) = match trigger_rect {
+            Some(tr) => (tr.left(), tr.right()),
+            None => (anchor.x, anchor.x),
+        };
+        let overlaps_x = clamped_x <= avoid_r && clamped_x + est_w >= avoid_l;
+        if overlaps_x {
+            let right_x = avoid_r + POINTER_CLEARANCE;
+            let left_x = avoid_l - est_w - POINTER_CLEARANCE;
+            if right_x + est_w <= bounds.right() {
+                clamped_x = right_x;
+            } else if left_x >= bounds.left() {
+                clamped_x = left_x;
+            }
+        }
+    }
+    pos2(clamped_x, clamped_y)
+}
+
 /// Render the popup menu for `id` if it is the currently active popup, returning
 /// the clicked [`MenuEntry`] id if an item was chosen this frame.
 pub fn show_popup_menu(
@@ -717,17 +813,8 @@ pub fn show_popup_menu(
 
     let est_h = measure_menu_height(&norm, ds.controls.menu_density);
     let est_w = active.measured_w.max(min_width);
-    let clamped_x = active
-        .anchor
-        .x
-        .min(bounds.right() - est_w)
-        .max(bounds.left());
-    let clamped_y = if active.anchor.y + est_h <= bounds.bottom() {
-        active.anchor.y
-    } else {
-        (active.anchor.y - est_h).max(bounds.top())
-    };
-    let origin = pos2(clamped_x, clamped_y + dy);
+    let base_origin = compute_popup_origin(active.anchor, active.trigger_rect, est_w, est_h, bounds);
+    let origin = pos2(base_origin.x, base_origin.y + dy);
 
     let mut clicked = None;
     let mut root_rect = Rect::NOTHING;
@@ -1172,5 +1259,75 @@ mod tests {
         );
         set_sync_popover_open(&ctx, false);
         assert!(!is_any_popup_open(&ctx));
+    }
+
+    #[test]
+    fn popup_origin_shifts_up_only_as_needed_and_avoids_pointer() {
+        let bounds = Rect::from_min_max(pos2(6.0, 6.0), pos2(1274.0, 754.0));
+        let est_w = 220.0;
+        let est_h = 462.0;
+
+        // Mid-screen right-click that overflows bottom: shifts up just to bounds.bottom() - est_h
+        // and nudges X right of the pointer so Archive/Delete never land under the cursor.
+        let ptr = pos2(400.0, 420.0);
+        let origin = compute_popup_origin(ptr, None, est_w, est_h, bounds);
+        assert_eq!(origin.y, bounds.bottom() - est_h);
+        let menu_rect = Rect::from_min_size(origin, vec2(est_w, est_h));
+        assert!(
+            !menu_rect.contains(ptr),
+            "shifted context menu {menu_rect:?} must not cover pointer {ptr:?}"
+        );
+
+        // Near right edge: nudges left of the pointer instead of going off-screen.
+        let right_ptr = pos2(1180.0, 420.0);
+        let origin_r = compute_popup_origin(right_ptr, None, est_w, est_h, bounds);
+        let menu_rect_r = Rect::from_min_size(origin_r, vec2(est_w, est_h));
+        assert!(menu_rect_r.right() <= bounds.right());
+        assert!(!menu_rect_r.contains(right_ptr));
+
+        // Plenty of room below: opens directly at anchor.
+        let top_ptr = pos2(300.0, 120.0);
+        let origin_top = compute_popup_origin(top_ptr, None, est_w, 200.0, bounds);
+        assert_eq!(origin_top, top_ptr);
+    }
+
+    #[test]
+    fn tooltips_allowed_inside_open_popover_but_suppressed_behind() {
+        let ctx = Context::default();
+        let file_id = Uuid::new_v4();
+        let bg_layer = egui::LayerId::new(Order::Background, Id::unique("bg"));
+        let titlebar_fg = egui::LayerId::new(Order::Foreground, Id::unique("titlebar_fg"));
+        let attach_layer =
+            egui::LayerId::new(Order::Foreground, Id::unique("shell_attachments_popover_area"));
+        let info_layer =
+            egui::LayerId::new(Order::Foreground, Id::unique("shell_object_info_popover_area"));
+        let sync_layer = egui::LayerId::new(Order::Foreground, Id::unique("shell_sync_popover"));
+
+        assert!(should_show_tooltip_for_layer(&ctx, bg_layer));
+
+        // Attachments popover open: tooltips allowed inside it, suppressed behind and on titlebar.
+        crate::components::domain::attachments::toggle_popover(&ctx, file_id);
+        assert!(should_show_tooltip_for_layer(&ctx, attach_layer));
+        assert!(!should_show_tooltip_for_layer(&ctx, bg_layer));
+        assert!(!should_show_tooltip_for_layer(&ctx, titlebar_fg));
+        assert!(!should_show_tooltip_for_layer(&ctx, info_layer));
+
+        // Opening a kit popup menu suppresses tooltips everywhere, even inside the popover.
+        open_popup(&ctx, Id::unique("test_menu"), pos2(10.0, 10.0));
+        assert!(!should_show_tooltip_for_layer(&ctx, attach_layer));
+        close_popup(&ctx);
+        crate::components::domain::attachments::close_popover(&ctx);
+
+        // Info popover open.
+        crate::components::domain::object_bar::toggle_info_popover(&ctx, file_id);
+        assert!(should_show_tooltip_for_layer(&ctx, info_layer));
+        assert!(!should_show_tooltip_for_layer(&ctx, bg_layer));
+        crate::components::domain::object_bar::close_info_popover(&ctx);
+
+        // Sync popover open.
+        set_sync_popover_open(&ctx, true);
+        assert!(should_show_tooltip_for_layer(&ctx, sync_layer));
+        assert!(!should_show_tooltip_for_layer(&ctx, bg_layer));
+        set_sync_popover_open(&ctx, false);
     }
 }

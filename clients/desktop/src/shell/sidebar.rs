@@ -35,6 +35,7 @@ use crate::settings::CollapsedSidebarStyle;
 use super::ShellApp;
 use super::action::Action as A;
 use super::action::{Action, CreateKind, WorkspaceSmartView};
+use super::commands::{CommandId, Keymap};
 use super::titlebar::HEADER_H;
 
 pub use crate::components::domain::sidebar_resize::{
@@ -218,7 +219,7 @@ pub fn show_content(
             ui.painter().rect_filled(clear_rect, 0.0, side_fill);
 
             // 1) N4 Action Pair: borderless Plate `Search ⌘O` + square `+` button.
-            paint_n4_action_row(ui, ds, search_active, id_tag, queue);
+            paint_n4_action_row(app, ui, ds, search_active, id_tag, queue);
             vgap(ui, Space::S4);
 
             // 2) Smart Rows: `Recents` & `Shared` (`Model 1`: open in Workspace).
@@ -336,7 +337,8 @@ pub fn show_content(
 /// paired with quiet `30×30` Ghost `Search` (`⌘O`) and `New…` icon buttons on
 /// the right, replacing the input-like search button.
 fn paint_n4_action_row(
-    ui: &mut Ui, ds: &DesktopDs, search_active: bool, id_tag: &'static str, queue: &mut Vec<Action>,
+    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, search_active: bool, id_tag: &'static str,
+    queue: &mut Vec<Action>,
 ) {
     let pad = LIST_PAD.pts();
     let full_w = ui_width(ui);
@@ -426,18 +428,27 @@ fn paint_n4_action_row(
         );
     }
 
-    show_new_menu(ui.ctx(), ds, menu_id, queue);
+    show_new_menu(app, ui.ctx(), ds, menu_id, queue);
 }
 
-fn show_new_menu(ctx: &egui::Context, ds: &DesktopDs, menu_id: Id, queue: &mut Vec<Action>) {
+fn show_new_menu(
+    app: &ShellApp, ctx: &egui::Context, ds: &DesktopDs, menu_id: Id, queue: &mut Vec<Action>,
+) {
     if !ds::is_popup_open(ctx, menu_id) {
         return;
     }
-    let note_kbd = if cfg!(target_os = "macos") { "⌘N" } else { "Ctrl+N" };
-    let thread_kbd = if cfg!(target_os = "macos") { "⌘⇧N" } else { "Ctrl+Shift+N" };
+    let keymap = Keymap::with_overrides(&app.settings.keymap);
+    let note_kbd = keymap.label(CommandId::AppNewNote);
+    let thread_kbd = keymap.label(CommandId::AppNewThread);
     let entries = [
-        MenuEntry::item("note", Some(phosphor::NOTE_PENCIL), true, "New Note", Some(note_kbd)),
-        MenuEntry::item("thread", Some(phosphor::CHATS), true, "New Thread", Some(thread_kbd)),
+        MenuEntry::item("note", Some(phosphor::NOTE_PENCIL), true, "New Note", note_kbd.as_deref()),
+        MenuEntry::item(
+            "thread",
+            Some(phosphor::CHATS),
+            true,
+            "New Thread",
+            thread_kbd.as_deref(),
+        ),
         MenuEntry::item("folder", Some(phosphor::FOLDER_PLUS), true, "New Folder", None),
         MenuEntry::item("drawing", Some(phosphor::PAINT_BRUSH), true, "New Drawing", None),
         MenuEntry::Separator,
@@ -565,7 +576,7 @@ pub fn show_collapsed_rail(
             r_plus,
         );
     }
-    show_new_menu(ui.ctx(), ds, plus_menu_id, queue);
+    show_new_menu(app, ui.ctx(), ds, plus_menu_id, queue);
     y += btn_sz + Space::S8.pts();
 
     // Subtle 20pt divider.
@@ -616,7 +627,7 @@ pub fn show_collapsed_rail(
             );
         }
         ds::paint_lockbook_mark(ui, ds, r_root.center(), 18.0, false);
-        ds::show_tooltip(ui.ctx(), ds, &root_resp, "Home", None);
+        ds::show_tooltip_right(ui.ctx(), ds, &root_resp, "Home", None);
         if root_resp.clicked() {
             app.blur_sidebar(ui.ctx());
             queue.push(A::OpenFolder(root_id));
@@ -748,7 +759,8 @@ pub fn show_collapsed_rail(
         }
     }
     if !footer::is_popover_open(app) {
-        ds::show_tooltip(ui.ctx(), ds, &dot_resp, footer::status_tooltip(app), None);
+        let tip = footer::status_tooltip(app);
+        ds::show_tooltip_right(ui.ctx(), ds, &dot_resp, &tip, None);
     }
     if dot_resp.clicked() {
         footer::toggle_popover(app, ui.ctx());
@@ -775,7 +787,7 @@ fn paint_rail_button(
                 .icon_morph(icon_morph)
                 .id(ui.make_persistent_id(id_salt))
                 .show(ui);
-            ds::show_tooltip(ui.ctx(), ds, &r, tip, shortcut);
+            ds::show_tooltip_right(ui.ctx(), ds, &r, tip, shortcut);
             out = Some(r);
         },
     );
