@@ -667,8 +667,20 @@ pub enum Action {
     ToggleAttachmentsPopover(Uuid),
     /// Toggle the `U1` right sidecar directly to the `Comments` tab.
     ToggleComments,
-    /// Start a new document comment anchored to the current Markdown selection (or doc-level).
+    /// Start a new document or thread comment anchored to the current selection (or doc-level).
     AddComment,
+    /// Copy a permanent `lb://<thread_id>#msg=<turn_id>` deep-link and show a quiet toast.
+    CopyThreadMessageLink {
+        thread_id: Uuid,
+        turn_id: Uuid,
+    },
+    /// Smoothly scroll a `.thread` tab to `turn_id` with a warm-amber arrival wash.
+    JumpToThreadTurn {
+        thread_id: Uuid,
+        turn_id: Uuid,
+    },
+    /// Dismiss the active `#msg=<N>` deep-link chip in the Object Bar.
+    ClearActiveMessageLink,
     SaveAll,
 }
 
@@ -851,6 +863,9 @@ impl Action {
             Self::ToggleAttachmentsPopover(_) => "ToggleAttachmentsPopover",
             Self::ToggleComments => "ToggleComments",
             Self::AddComment => "AddComment",
+            Self::CopyThreadMessageLink { .. } => "CopyThreadMessageLink",
+            Self::JumpToThreadTurn { .. } => "JumpToThreadTurn",
+            Self::ClearActiveMessageLink => "ClearActiveMessageLink",
             Self::SaveAll => "SaveAll",
         }
     }

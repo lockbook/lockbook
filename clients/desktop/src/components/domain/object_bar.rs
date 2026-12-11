@@ -82,6 +82,7 @@ struct ObjectMeta {
     is_root: bool,
     in_files: bool,
     is_markdown: bool,
+    is_thread: bool,
     is_archived: bool,
     is_archive_hub: bool,
     archived_ancestor: Option<(Uuid, String)>,
@@ -208,8 +209,10 @@ pub fn show(
         has_canvas_group = true;
     }
 
-    // 2) Document Comments `[ 💬 N ]` ghost trigger (Markdown documents).
-    if let Some(id) = meta.id.filter(|_| meta.is_markdown && !meta.is_folder && !meta.is_root) {
+    // 2) Document & Thread Comments `[ 💬 N ]` ghost trigger (Markdown & `.thread` documents).
+    if let Some(id) =
+        meta.id.filter(|_| (meta.is_markdown || meta.is_thread) && !meta.is_folder && !meta.is_root)
+    {
         if crate::components::domain::comments::show_object_bar_control(
             app,
             ui,
@@ -477,12 +480,26 @@ pub fn show(
         }
     }
 
-    // ── Left cluster: interactive breadcrumbs (with `C1`/`R1` inline leaf title edit) ──
+    // ── Left cluster: interactive breadcrumbs (with `C1`/`R1` inline leaf title edit) + `#msg=N` chip ──
+    let active_msg_chip = if meta.is_thread {
+        meta.id.and_then(|thread_id| {
+            app.session
+                .ready()
+                .and_then(|r| r.workspace.current_tab_thread())
+                .filter(|t| t.id == thread_id)
+                .and_then(|t| t.active_msg_link())
+                .map(|(turn_id, num)| (thread_id, turn_id, num))
+        })
+    } else {
+        None
+    };
+    let msg_chip_reserve = if active_msg_chip.is_some() { 96.0 } else { 0.0 };
+    let crumbs_right = (right_x - 8.0).max(rect.left() + h_pad + 40.0);
     let crumbs_rect = Rect::from_min_max(
         pos2(rect.left() + h_pad, rect.top()),
-        pos2((right_x - 8.0).max(rect.left() + h_pad + 40.0), rect.bottom()),
+        pos2((crumbs_right - msg_chip_reserve).max(rect.left() + h_pad + 40.0), rect.bottom()),
     );
-    paint_breadcrumbs(
+    let crumbs_end_x = paint_breadcrumbs(
         &mut app.inline_rename,
         ui,
         global_ds,
@@ -493,6 +510,19 @@ pub fn show(
         meta.is_archived,
         queue,
     );
+    if let Some((thread_id, turn_id, msg_num)) = active_msg_chip {
+        paint_active_msg_chip(
+            ui,
+            ds,
+            crumbs_end_x + 8.0,
+            crumbs_right,
+            cy,
+            thread_id,
+            turn_id,
+            msg_num,
+            queue,
+        );
+    }
 
     // ── Render Collaborator & Info Popover if open ──
     if let (Some(id), Some(anchor), Some(trigger)) = (meta.id, popover_anchor, popover_trigger) {
@@ -507,7 +537,7 @@ fn paint_breadcrumbs(
     inline_rename: &mut Option<crate::shell::InlineRenameState>, ui: &mut Ui,
     global_ds: &DesktopDs, ds: &DesktopDs, keymap: &Keymap<'_>, bounds: Rect, crumbs: &[CrumbSeg],
     read_only_leaf: bool, queue: &mut Vec<Action>,
-) {
+) -> f32 {
     let mut x = bounds.left();
     let cy = bounds.center().y;
     let sep_w = 15.0;
@@ -767,6 +797,97 @@ fn paint_breadcrumbs(
         }
 
         x += pill_w;
+    }
+    x
+}
+
+/// Paint the quiet dismissible `#msg=<N>` deep-link arrival chip beside the leaf breadcrumb (`TC4`).
+#[allow(clippy::too_many_arguments)]
+fn paint_active_msg_chip(
+    ui: &mut Ui, ds: &DesktopDs, start_x: f32, max_x: f32, cy: f32, thread_id: Uuid,
+    turn_id: Uuid, msg_num: usize, queue: &mut Vec<Action>,
+) {
+    let avail = max_x - start_x;
+    if avail < 52.0 {
+        return;
+    }
+    let amber = ds.cs.scale(ds::kit::color::Hue::Yellow);
+    let label = format!("#msg={msg_num}");
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &label,
+        12.0,
+        16.0,
+        Weight::Strong,
+        amber.text_low(),
+        (avail - 28.0).max(24.0),
+        1,
+        false,
+        false,
+    );
+    let pad_l = 8.0;
+    let close_w = 18.0;
+    let pad_r = 4.0;
+    let pill_w = (pad_l + m.box_rect.width() + 4.0 + close_w + pad_r).min(avail);
+    let pill_h = 22.0;
+    let pill_r = Rect::from_center_size(pos2(start_x + pill_w * 0.5, cy), vec2(pill_w, pill_h));
+    let close_r = Rect::from_min_max(
+        pos2(pill_r.right() - close_w - pad_r, pill_r.top()),
+        pill_r.max,
+    );
+    let jump_r = Rect::from_min_max(pill_r.min, pos2(close_r.left(), pill_r.bottom()));
+
+    let jump_resp = ui.interact(jump_r, ui.make_persistent_id(("obj_msg_chip_jump", thread_id)), Sense::click());
+    let close_resp = ui.interact(close_r, ui.make_persistent_id(("obj_msg_chip_close", thread_id)), Sense::click());
+    if jump_resp.hovered() || close_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if jump_resp.hovered() {
+        amber.ui_bg()
+    } else {
+        amber.subtle_bg()
+    };
+    let cr = CornerRadius::same(11);
+    ui.painter().rect_filled(pill_r, cr, bg);
+    ui.painter().rect_stroke(
+        pill_r,
+        cr,
+        Stroke::new(STROKE_HAIRLINE, amber.border_subtle()),
+        egui::StrokeKind::Inside,
+    );
+
+    paint_on_baseline(
+        ui.painter(),
+        sh,
+        m,
+        pill_r.left() + pad_l,
+        cy + m.ascender_h * 0.5,
+    );
+
+    let close_center = pos2(close_r.center().x - 1.0, cy);
+    ds::kit::elements::paint_icon_centered(
+        ui.painter(),
+        close_center,
+        phosphor::X,
+        10.0,
+        ds.el().icon_style,
+        if close_resp.hovered() { amber.text_high() } else { amber.text_low() },
+    );
+
+    ds::show_tooltip(
+        ui.ctx(),
+        ds,
+        &jump_resp,
+        &format!("Jump to message #{msg_num}"),
+        None,
+    );
+    ds::show_tooltip(ui.ctx(), ds, &close_resp, "Dismiss message link", None);
+
+    if close_resp.clicked() {
+        queue.push(A::ClearActiveMessageLink);
+    } else if jump_resp.clicked() {
+        queue.push(A::JumpToThreadTurn { thread_id, turn_id });
     }
 }
 
@@ -2174,6 +2295,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             is_root: false,
             in_files: false,
             is_markdown: false,
+            is_thread: false,
             is_archived: false,
             is_archive_hub: false,
             archived_ancestor: None,
@@ -2213,6 +2335,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             is_root: false,
             in_files: false,
             is_markdown: false,
+            is_thread: false,
             is_archived: false,
             is_archive_hub: false,
             archived_ancestor: None,
@@ -2252,6 +2375,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             is_root: false,
             in_files: false,
             is_markdown: false,
+            is_thread: false,
             is_archived: true,
             is_archive_hub: true,
             archived_ancestor: None,
@@ -2310,6 +2434,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 is_root: false,
                 in_files: false,
                 is_markdown: false,
+                is_thread: false,
                 is_archived: true,
                 is_archive_hub: false,
                 archived_ancestor: anc,
@@ -2330,6 +2455,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             let is_folder = f.is_folder();
             let in_files = is_root || files.ancestors(id).last() == Some(&root_id);
             let is_markdown = !is_folder && DocType::from_name(&f.name) == DocType::Markdown;
+            let is_thread = !is_folder && DocType::from_name(&f.name) == DocType::Thread;
             let is_archived = app.is_effectively_archived(&*files, id);
             let archived_ancestor = app
                 .archived_ancestor(&*files, id)
@@ -2514,6 +2640,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 is_root,
                 in_files,
                 is_markdown,
+                is_thread,
                 is_archived,
                 is_archive_hub: false,
                 archived_ancestor,
@@ -2715,7 +2842,7 @@ fn build_object_commands(
             A::ToggleAttachmentsPopover(id),
         ));
     }
-    if meta.is_markdown {
+    if meta.is_markdown || meta.is_thread {
         let mut add_c = Command::new(
             CommandId::AddComment,
             "Add Comment",
@@ -2737,6 +2864,8 @@ fn build_object_commands(
             "comments threads sidecar discussion",
             A::ToggleComments,
         ));
+    }
+    if meta.is_markdown {
         let mut cmd = Command::new(
             CommandId::ViewToggleFormattingBar,
             if app.settings.show_formatting_bar {

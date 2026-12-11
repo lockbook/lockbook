@@ -317,15 +317,79 @@ pub fn show(
             .ready()
             .map(|r| r.workspace.cfg.get_column_width())
             .unwrap_or(720.0);
-        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
+        let current_user = app
+            .session
+            .ready()
+            .map(|r| r.workspace.account.username.clone())
+            .unwrap_or_default();
+        let wide_sidecar_capable =
+            body_rect.width() >= crate::components::domain::comments::THREAD_SIDECAR_MIN_W;
+        let thread_sidecar_layout = crate::components::domain::comments::prepare_thread_frame(
+            app, ui, file_id, body_rect,
+        );
+        let thread_rect = thread_sidecar_layout.editor_rect;
+
+        // Only withhold keys from the thread canvas if a shell overlay OR the wide/inline
+        // comment composer holds focus (on narrow inline mode, the inline composer renders
+        // inside `thread_view::show` and needs keyboard events directly!).
+        let withhold_for_thread = app.modal.is_some()
+            || app.command_palette.open
+            || app.inline_rename.is_some()
+            || app.sidebar_focused
+            || (wide_sidecar_capable && app.comments.composer_has_focus(ui.ctx()));
+        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_for_thread);
+        let mut turn_numbers: std::collections::HashMap<Uuid, usize> =
+            std::collections::HashMap::new();
+        let mut thread_view_out = thread_view::ThreadViewOutput::default();
+        let mut thread_user_scrolled = false;
         if let Some(ready) = app.session.ready_mut() {
             if let Some(tab) = ready.workspace.current_tab_mut() {
+                tab.apply_reveal();
                 if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
-                    thread_view::show(ui, &content_ds, thread, body_rect, col_pref, queue);
+                    thread_view_out = thread_view::show(
+                        ui,
+                        &content_ds,
+                        thread,
+                        &mut app.comments,
+                        &current_user,
+                        wide_sidecar_capable,
+                        thread_rect,
+                        col_pref,
+                        queue,
+                    );
+                    thread_user_scrolled = thread.user_scrolled;
+                    for (idx, row) in thread.rows().iter().enumerate() {
+                        turn_numbers.insert(row.view.id, idx + 1);
+                    }
                 }
+            }
+            if thread_user_scrolled {
+                ready.workspace.note_fragment_left(true);
             }
         }
         restore_keyboard_events(ui.ctx(), saved_events);
+
+        for (op, optimistic) in thread_view_out.comment_writes {
+            crate::components::domain::comments::submit_comment_op(
+                app,
+                ui.ctx(),
+                file_id,
+                op,
+                optimistic,
+            );
+        }
+
+        if thread_sidecar_layout.sidecar_rect.is_some() {
+            crate::components::domain::comments::show_for_thread(
+                app,
+                ui,
+                &content_ds,
+                file_id,
+                thread_sidecar_layout,
+                &turn_numbers,
+                queue,
+            );
+        }
 
         let failures = if let Some(ready) = app.session.ready_mut() {
             let out = ready.workspace.end_host_frame(ui.ctx());

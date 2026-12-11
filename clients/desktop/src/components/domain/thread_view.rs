@@ -13,11 +13,12 @@
 //! - `SoftGlow`-ringed composer card with `MenuMotion::Paper` folder/permissions,
 //!   model, and thinking-effort menus, or a clean DS Fork dock on non-host devices
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Id, Layout, Rect, Response, Sense, Stroke,
+    Align, Color32, CornerRadius, CursorIcon, Id, Layout, Rect, Response, Sense, Shape, Stroke,
     StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use lb::Uuid;
@@ -27,6 +28,9 @@ use workspace_rs::tab::thread::{
     Writing, duration, model_name,
 };
 
+use crate::components::domain::comments::{
+    self, CommentMessage, CommentThread, CommentWriteOp, CommentsState, StagedCommentQuote,
+};
 use crate::components::ds::{
     self, DesktopDs,
     kit::button::{Button, ButtonSize, SurfaceGround},
@@ -35,11 +39,11 @@ use crate::components::ds::{
     kit::elements::{paint_focus_halo, paint_icon_centered},
     kit::feedback::{Callout, StatusTone, paint_spinner},
     kit::file_icons::{FileIcon, FileIconVariant, paint_file_icon},
-    kit::scroll::{Edge, Extent, ScrollView},
+    kit::scroll::{Edge, Extent, RevealPlacement, ScrollView},
     kit::space::Space,
     kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
-use crate::components::phosphor;
+use crate::components::{STROKE_HAIRLINE, phosphor};
 use crate::shell::action::Action;
 
 const MAX_COLUMN_W: f32 = 720.0;
@@ -73,6 +77,20 @@ const QUEUED_DOCK_GAP: f32 = 6.0;
 const TURNS_BOTTOM_CUSHION: f32 = 14.0;
 const ERR_STRIP_H: f32 = 44.0;
 const QUEUE_STRIP_H: f32 = 30.0;
+const STAGED_CHIP_H: f32 = 30.0;
+const STAGED_CHIP_GAP: f32 = 8.0;
+
+/// Pending comment persistence jobs emitted during a `.thread` frame (dispatched by `editor.rs`
+/// once the mutable borrow on `Session::Ready` is released).
+#[derive(Default)]
+pub struct ThreadViewOutput {
+    pub comment_writes: Vec<(CommentWriteOp, CommentThread)>,
+}
+
+enum TurnHoverAction {
+    Comment { turn_id: Uuid, quote: String, quote_offset: Option<usize> },
+    CopyLink { turn_id: Uuid },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct StripsLayout {
@@ -129,36 +147,100 @@ enum PickerAction {
 }
 
 /// Render a live `.thread` document inside `rect` using Lockbook's Design System.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
-    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: Rect, column_pref: f32,
+    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, comments_state: &mut CommentsState,
+    current_user: &str, wide_sidecar_capable: bool, rect: Rect, column_pref: f32,
     queue: &mut Vec<Action>,
-) {
+) -> ThreadViewOutput {
+    let mut output = ThreadViewOutput::default();
     if let Some(forked_id) = thread.pump_frame() {
         queue.push(Action::OpenFileNewTab(forked_id));
     }
-
-    let host = thread.host();
-    let elsewhere = matches!(host, Host::Elsewhere { .. });
-    let now_ms = Local::now().timestamp_millis();
-    let now_s = ui.input(|i| i.time);
 
     let max_col = column_pref.clamp(560.0, MAX_COLUMN_W);
     let col_w = (rect.width() - EDGE_PAD * 2.0).clamp(240.0, max_col);
     let col_left = rect.left() + (rect.width() - col_w) * 0.5;
 
+    // Standalone comment `.thread` safety: if a `.comment-*.thread` file is ever opened
+    // directly as a tab, render its anchor + human messages cleanly read-only.
+    if thread.is_comment_thread() && thread.rows_len() == 0 {
+        paint_standalone_comment_thread(ui, ds, thread, rect, col_left, col_w, current_user);
+        return output;
+    }
+
+    let thread_id = thread.id;
+    let host = thread.host();
+    let elsewhere = matches!(host, Host::Elsewhere { .. });
+    let now_ms = Local::now().timestamp_millis();
+    let now_s = ui.input(|i| i.time);
+
+    // Snapshot open comments anchored to each turn (zero IO — purely in-memory cache).
+    let all_doc_comments = comments_state.cache.threads_for(thread_id);
+    let mut comments_by_turn: HashMap<Uuid, Vec<CommentThread>> = HashMap::new();
+    for ct in &all_doc_comments {
+        if !ct.resolved {
+            if let Some(tid) = ct.anchor.as_ref().and_then(|a| a.turn_id()) {
+                comments_by_turn.entry(tid).or_default().push(ct.clone());
+            }
+        }
+    }
+    let active_comment_turn: Option<Uuid> = comments_state
+        .hovered_turn_thread
+        .or_else(|| {
+            if !wide_sidecar_capable {
+                comments_state.inline_expanded_turn
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if comments_state.is_comments_open() {
+                comments_state
+                    .focused_thread
+                    .and_then(|fid| all_doc_comments.iter().find(|t| t.id == fid))
+                    .and_then(|t| t.anchor.as_ref().and_then(|a| a.turn_id()))
+                    .or_else(|| {
+                        comments_state
+                            .drafting_new
+                            .as_ref()
+                            .and_then(|a| a.as_ref())
+                            .and_then(|a| a.turn_id())
+                    })
+            } else {
+                None
+            }
+        });
+    // Reset hover tracker each frame; populated below when hovering a reply strip.
+    comments_state.hovered_turn_thread = None;
+
     // 1. Handle composer keyboard input BEFORE measuring height so the composer
-    //    grows smoothly in the same frame.
+    //    grows smoothly in the same frame (never stealing focus from a comment composer).
     let composer_id = thread.salt.with("ds_thread_composer");
+    let comment_owns_focus = comments_state.composer_has_focus(ui.ctx())
+        || comments_state.composer_focus_requested;
     let mut send_pressed = false;
     if !thread.embedded && !elsewhere {
-        if !thread.initialized || ui.memory(|m| m.focused().is_none()) {
+        if std::mem::take(&mut comments_state.thread_composer_focus_requested) {
+            ui.memory_mut(|m| m.request_focus(composer_id));
+        } else if !comment_owns_focus
+            && (!thread.initialized || ui.memory(|m| m.focused().is_none()))
+        {
             ui.memory_mut(|m| m.request_focus(composer_id));
         }
-        send_pressed = thread.handle_composer_input(ui.ctx(), composer_id);
+        if !comment_owns_focus {
+            send_pressed = thread.handle_composer_input(ui.ctx(), composer_id);
+        }
     }
     thread.initialized = true;
 
-    // 2. Compute bottom dock geometry (composer or read-only fork bar + queued/error strips).
+    // 2. Compute bottom dock geometry (composer with optional `TC3` staged quote chip or fork bar).
+    let staged_quote = comments_state.staged_quote(thread_id).cloned();
+    let staged_extra_h = if !elsewhere && staged_quote.is_some() {
+        STAGED_CHIP_H + STAGED_CHIP_GAP
+    } else {
+        0.0
+    };
     let text_w = (col_w - COMPOSER_PAD_X * 2.0).max(80.0);
     let text_h = {
         let composer = thread.composer_mut();
@@ -169,7 +251,12 @@ pub fn show(
     let dock_h = if elsewhere {
         56.0
     } else {
-        COMPOSER_PAD_TOP + text_h + COMPOSER_TEXT_GAP + TOOLBAR_H + COMPOSER_PAD_BOTTOM
+        COMPOSER_PAD_TOP
+            + staged_extra_h
+            + text_h
+            + COMPOSER_TEXT_GAP
+            + TOOLBAR_H
+            + COMPOSER_PAD_BOTTOM
     };
     let dock_rect = Rect::from_min_size(
         pos2(col_left, rect.bottom() - 16.0 - dock_h),
@@ -192,6 +279,7 @@ pub fn show(
     let mut pick_folder_from_empty = false;
     let mut any_running = false;
     let following = thread.following();
+    let reveal_target = thread.peek_reveal_turn();
 
     thread.user_scrolled = ui.rect_contains_pointer(turns_rect)
         && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
@@ -200,7 +288,11 @@ pub fn show(
         .ctx()
         .data_mut(|d| d.remove_temp::<bool>(thread.salt.with("ds_thread_to_newest")));
 
+    let mut hover_action: Option<TurnHoverAction> = None;
+    let mut clicked_reply_strip: Option<(Uuid, Uuid)> = None;
+    let mut revealed_now = false;
     let mut scroll_out_at_bottom = following;
+
     ui.scope_builder(UiBuilder::new().max_rect(turns_rect), |ui| {
         ui.set_clip_rect(turns_rect.intersect(ui.clip_rect()));
         let sv = ScrollView::vertical(&ds.cs, ds.el(), thread.salt.with("ds_thread_scroll"))
@@ -210,9 +302,9 @@ pub fn show(
             .edges(Edge::Open, Edge::Open)
             .tail(false)
             .keyboard_nav(false)
-            .stick_end(true)
+            .stick_end(reveal_target.is_none() && following)
             .scroll_to(to_newest.map(|_| f32::INFINITY))
-            .show(ui, |ui, _| {
+            .show(ui, |ui, port| {
                 ui.add_space(20.0);
 
                 // Center inner column inside ScrollView.
@@ -240,8 +332,7 @@ pub fn show(
                             }
                             ui.add_space(20.0);
                         } else if thread.rows_len() == 0 {
-                            pick_folder_from_empty =
-                                paint_empty_state(
+                            pick_folder_from_empty = paint_empty_state(
                                 ui,
                                 ds,
                                 col_w,
@@ -254,31 +345,97 @@ pub fn show(
                         // Render each turn
                         let n_rows = thread.rows_len();
                         for idx in 0..n_rows {
+                            let turn_num = idx + 1;
                             let state = thread.row_state(idx, now_ms);
                             if state == State::Running {
                                 any_running = true;
                             }
                             let row_id = thread.row_mut(idx).view.id;
+                            let arrival_alpha = thread.arrival_highlight_alpha(row_id);
                             let writing = thread
                                 .writing()
                                 .filter(|w| w.turn == row_id)
                                 .cloned();
                             let salt = thread.salt.with(row_id);
                             let agent = thread.harness().label();
-                            let row = thread.row_mut(idx);
-                            paint_turn(
-                                ui,
-                                ds,
-                                row,
-                                state,
-                                writing.as_ref(),
-                                following,
-                                now_ms,
-                                now_s,
-                                col_w,
-                                salt,
-                                agent,
-                            );
+                            let is_comment_active = active_comment_turn == Some(row_id);
+
+                            let turn_top = ui.cursor().min.y;
+                            {
+                                let row = thread.row_mut(idx);
+                                if let Some(act) = paint_turn(
+                                    ui,
+                                    ds,
+                                    row,
+                                    state,
+                                    writing.as_ref(),
+                                    following,
+                                    now_ms,
+                                    now_s,
+                                    col_w,
+                                    salt,
+                                    agent,
+                                    is_comment_active,
+                                    arrival_alpha,
+                                ) {
+                                    hover_action = Some(act);
+                                }
+                            }
+
+                            // Narrow inline collapsible drawer (`TC4`) OR compact reply strip (`TC2`).
+                            let turn_threads = comments_by_turn
+                                .get(&row_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let show_inline = !wide_sidecar_capable
+                                && comments_state.inline_expanded_turn == Some(row_id);
+                            if show_inline {
+                                let inline_out = comments::paint_inline_turn_comments(
+                                    comments_state,
+                                    ui,
+                                    ds,
+                                    thread_id,
+                                    row_id,
+                                    turn_num,
+                                    col_w,
+                                    current_user,
+                                );
+                                if let Some(w) = inline_out.write {
+                                    output.comment_writes.push(w);
+                                }
+                                if let Some(q) = inline_out.stage_quote {
+                                    comments_state.stage_quote(thread_id, q);
+                                }
+                            } else if !turn_threads.is_empty() {
+                                let (clicked, hovered) = paint_turn_reply_strip(
+                                    ui,
+                                    ds,
+                                    col_w,
+                                    row_id,
+                                    turn_threads,
+                                    is_comment_active,
+                                    now_ms,
+                                );
+                                if hovered {
+                                    comments_state.hovered_turn_thread = Some(row_id);
+                                }
+                                if clicked {
+                                    if let Some(first_ct) = turn_threads.first() {
+                                        clicked_reply_strip = Some((row_id, first_ct.id));
+                                    }
+                                }
+                            }
+
+                            let turn_bottom = ui.cursor().min.y;
+                            if reveal_target == Some(row_id) {
+                                let target_rect = Rect::from_min_max(
+                                    pos2(col_left, turn_top),
+                                    pos2(col_left + col_w, turn_bottom),
+                                );
+                                port.reveal_with(target_rect, Some(RevealPlacement::Center));
+                                revealed_now = true;
+                            }
+
                             if idx + 1 < n_rows {
                                 ui.add_space(TURN_GAP);
                             }
@@ -287,12 +444,44 @@ pub fn show(
                         ui.add_space(18.0);
                     });
                 });
-
             });
 
         scroll_out_at_bottom = sv.offset >= sv.limit - 4.0;
     });
-    thread.set_following(scroll_out_at_bottom);
+
+    if revealed_now {
+        thread.take_reveal_turn();
+        thread.set_following(false);
+    } else if reveal_target.is_none() {
+        thread.set_following(scroll_out_at_bottom);
+    }
+
+    if let Some(act) = hover_action {
+        match act {
+            TurnHoverAction::Comment { turn_id, quote, quote_offset } => {
+                comments_state.open_or_start_turn_comment(
+                    thread_id,
+                    turn_id,
+                    &quote,
+                    quote_offset,
+                    wide_sidecar_capable,
+                );
+                ui.ctx().request_repaint();
+            }
+            TurnHoverAction::CopyLink { turn_id } => {
+                queue.push(Action::CopyThreadMessageLink { thread_id, turn_id });
+            }
+        }
+    }
+    if let Some((turn_id, comment_thread_id)) = clicked_reply_strip {
+        if wide_sidecar_capable {
+            comments_state.open_thread(thread_id, comment_thread_id);
+        } else {
+            comments_state.open_thread(thread_id, comment_thread_id);
+            comments_state.inline_expanded_turn = Some(turn_id);
+        }
+        ui.ctx().request_repaint();
+    }
 
     if any_running {
         ui.ctx().request_repaint_after(Duration::from_millis(40));
@@ -321,10 +510,126 @@ pub fn show(
             paint_fork_dock(ui, ds, thread, dock_rect, &by);
         }
         Host::Nobody | Host::Here => {
-            paint_composer_dock(ui, ds, thread, dock_rect, text_h, composer_id, send_pressed);
+            paint_composer_dock(
+                ui,
+                ds,
+                thread,
+                comments_state,
+                dock_rect,
+                text_h,
+                composer_id,
+                send_pressed,
+            );
             thread.composer_mut().show_completions(ui);
         }
     }
+
+    output
+}
+
+/// Safe read-only rendering when a `.comment-<uuid>.thread` file is opened directly as a tab.
+fn paint_standalone_comment_thread(
+    ui: &mut Ui, ds: &DesktopDs, thread: &Thread, rect: Rect, col_left: f32, col_w: f32,
+    current_user: &str,
+) {
+    let buf = thread.buffer();
+    let amber = comments::warm_amber(ds);
+    let now_ms = Local::now().timestamp_millis();
+
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        ScrollView::vertical(&ds.cs, ds.el(), thread.salt.with("ds_comment_thread_scroll"))
+            .extent(Extent::Fill)
+            .cross(rect.width())
+            .ground(ds.cs.neutral.app_bg())
+            .edges(Edge::Open, Edge::Open)
+            .tail(false)
+            .show(ui, |ui, _| {
+                ui.add_space(24.0);
+                let pad_left = (col_left - rect.left()).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    if pad_left > 0.0 {
+                        ui.add_space(pad_left);
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                        let status = if buf.is_resolved() {
+                            "Comment thread · Resolved"
+                        } else {
+                            "Comment thread · Human-only"
+                        };
+                        paint_role(
+                            ui,
+                            &ds.cs,
+                            TextRole::Kicker,
+                            Ink::Secondary,
+                            Some(Weight::Strong),
+                            status,
+                            col_w,
+                            1,
+                        );
+                        ui.add_space(10.0);
+
+                        if let Some(anchor) = buf.anchor() {
+                            if !anchor.quote.is_empty() {
+                                let (qr, _) =
+                                    ui.allocate_exact_size(vec2(col_w, 22.0), Sense::hover());
+                                ui.painter().vline(
+                                    qr.left() + 1.0,
+                                    (qr.top() + 2.0)..=(qr.bottom() - 2.0),
+                                    Stroke::new(2.0, amber),
+                                );
+                                let q = format!("\"{}\"", anchor.quote);
+                                let (sh, m) = prepare_custom(
+                                    ui.ctx(),
+                                    &q,
+                                    13.0,
+                                    18.0,
+                                    Weight::Regular,
+                                    ds.cs.neutral.text_low(),
+                                    (col_w - 14.0).max(60.0),
+                                    1,
+                                    false,
+                                    false,
+                                );
+                                paint_on_baseline(
+                                    ui.painter(),
+                                    sh,
+                                    m,
+                                    qr.left() + 10.0,
+                                    qr.center().y + m.ascender_h * 0.5,
+                                );
+                                ui.add_space(16.0);
+                            }
+                        }
+
+                        for (idx, msg) in buf.messages().into_iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(14.0);
+                            }
+                            let cm = CommentMessage {
+                                id: msg.line.id,
+                                author: msg.line.by.clone(),
+                                timestamp_ms: msg.line.ts,
+                                body: msg.text.to_string(),
+                            };
+                            comments::paint_comment_bubble(
+                                ui,
+                                ds,
+                                col_w,
+                                &cm,
+                                current_user,
+                                now_ms,
+                            );
+                        }
+                        ui.add_space(24.0);
+                    });
+                });
+            });
+    });
 }
 
 fn paint_empty_state(
@@ -388,11 +693,21 @@ fn paint_empty_state(
 #[allow(clippy::too_many_arguments)]
 fn paint_turn(
     ui: &mut Ui, ds: &DesktopDs, row: &mut Row, state: State, writing: Option<&Writing>,
-    following: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id,
-    agent: &str,
-) {
+    following: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id, agent: &str,
+    is_comment_active: bool, arrival_alpha: f32,
+) -> Option<TurnHoverAction> {
     let el = ds.el();
     let running = state == State::Running;
+    let turn_id = row.view.id;
+    let mut hover_action: Option<TurnHoverAction> = None;
+
+    // Pre-allocate a background shape slot so `TC4`'s warm-amber deep-link arrival wash
+    // renders cleanly BEHIND the turn's answer (or prompt if unanswered).
+    let wash_slot = if arrival_alpha > 0.001 {
+        Some(ui.painter().add(Shape::Noop))
+    } else {
+        None
+    };
 
     // --- 1. Human Prompt Attribution + Right-Aligned Compact Bubble (S3) ---
     let meta_h = 16.0;
@@ -514,6 +829,31 @@ fn paint_turn(
     } else if meta_resp.hovered() {
         let meta_tip = turn_meta_tooltip(&row.view, agent);
         ds::show_tooltip(ui.ctx(), ds, &meta_resp, &meta_tip, None);
+    }
+
+    // Quiet 2-icon hover pill (`💬 | 🔗`) to the left of the right-aligned prompt bubble (`TC2`),
+    // zero overlap with `@author · time` or the bubble itself.
+    let prompt_pill_w = 56.0;
+    let prompt_pill_h = 26.0;
+    if bubble_r.left() - row_r.left() >= prompt_pill_w + 8.0 {
+        let pill_r = Rect::from_min_size(
+            pos2(bubble_r.left() - prompt_pill_w - 8.0, bubble_r.top() + 4.0),
+            vec2(prompt_pill_w, prompt_pill_h),
+        );
+        let hover_zone = bubble_r.union(pill_r).expand(4.0);
+        if ui.rect_contains_pointer(hover_zone) {
+            if let Some(clicked) = paint_turn_hover_pill(
+                ui,
+                ds,
+                pill_r,
+                salt.with("prompt_hover_pill"),
+                turn_id,
+                &row.view.prompt,
+                None,
+            ) {
+                hover_action = Some(clicked);
+            }
+        }
     }
 
     ui.add_space(SPEAKER_HANDOFF_GAP);
@@ -746,17 +1086,82 @@ fn paint_turn(
         Some(w) => w.text.as_str(),
         None => row.view.answer.as_str(),
     };
+    let mut answer_rect_opt: Option<Rect> = None;
     if !answer.trim().is_empty() {
         ui.add_space(answer_transition_gap(trace_expanded));
         let ans_h = row.answer.height(answer, col_w);
         let (ans_r, _) = ui.allocate_exact_size(vec2(col_w, ans_h), Sense::hover());
+        answer_rect_opt = Some(ans_r);
         if ui.is_rect_visible(ans_r) {
             // Painted inside a detached child Ui so nothing it lays out rewinds our
             // vertical layout cursor. Its text can be selected and copied.
             let mut md_ui = ui.new_child(UiBuilder::new().max_rect(ans_r));
             row.answer
                 .show(&mut md_ui, salt.with("ds_answer"), answer, ans_r.min, col_w);
+
+            // Quiet 2-icon hover pill (`💬 | 🔗`) floating cleanly above top-right of answer (`TC1`).
+            let pill_w = 56.0;
+            let pill_h = 26.0;
+            let pill_r = Rect::from_min_size(
+                pos2(ans_r.right() - pill_w, ans_r.top() - pill_h - 4.0),
+                vec2(pill_w, pill_h),
+            );
+            let hover_zone = ans_r.union(pill_r).expand(6.0);
+            if ui.rect_contains_pointer(hover_zone) {
+                let selected = row.answer.selected().trim();
+                let (quote_str, quote_offset) = if !selected.is_empty() {
+                    (selected, answer.find(selected))
+                } else {
+                    (answer, None)
+                };
+                if let Some(clicked) = paint_turn_hover_pill(
+                    ui,
+                    ds,
+                    pill_r,
+                    salt.with("answer_hover_pill"),
+                    turn_id,
+                    quote_str,
+                    quote_offset,
+                ) {
+                    hover_action = Some(clicked);
+                }
+            }
         }
+    }
+
+    // Active / hovered comment thread: crisp `2px` warm-amber left rail alongside the turn (`TC2`).
+    let focus_rect = answer_rect_opt.unwrap_or(bubble_r);
+    if is_comment_active {
+        let amber = comments::warm_amber(ds);
+        let rail_x = (row_r.left() - 8.0).max(ui.clip_rect().left() + 2.0);
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                pos2(rail_x, focus_rect.top()),
+                pos2(rail_x + 2.0, focus_rect.bottom()),
+            ),
+            CornerRadius::same(1),
+            amber,
+        );
+    }
+
+    // Deep-link `#msg=<turn_id>` arrival wash cradling the turn, fading smoothly over ~2.5s (`TC4`).
+    if let Some(slot) = wash_slot {
+        let amber_scale = ds.cs.scale(Hue::Yellow);
+        let amber = amber_scale.solid();
+        let cradle = focus_rect.expand2(vec2(10.0, 8.0));
+        let cr = CornerRadius::same(8);
+        ui.painter().set(
+            slot,
+            Shape::Vec(vec![
+                Shape::rect_filled(cradle, cr, amber.gamma_multiply(0.11 * arrival_alpha)),
+                Shape::rect_stroke(
+                    cradle,
+                    cr,
+                    Stroke::new(1.0, amber.gamma_multiply(0.65 * arrival_alpha)),
+                    StrokeKind::Inside,
+                ),
+            ]),
+        );
     }
 
     // --- 5. Failure detail (DS AccentRail danger callout) ---
@@ -767,6 +1172,229 @@ fn paint_turn(
             .body(detail)
             .show(ui, &ds.cs, ds.btn, ds.feedback, col_w);
     }
+
+    hover_action
+}
+
+/// Quiet 2-icon hover pill (`💬 Comment | 🔗 Copy link`) using DS surface styling (`TC1`/`TC2`).
+fn paint_turn_hover_pill(
+    ui: &mut Ui, ds: &DesktopDs, pill_r: Rect, id: Id, turn_id: Uuid, quote: &str,
+    quote_offset: Option<usize>,
+) -> Option<TurnHoverAction> {
+    let el = ds.el();
+    let cr = CornerRadius::same(7);
+    let fill = el.surface.card_fill(&ds.cs);
+    ui.painter().rect_filled(pill_r, cr, fill);
+    ui.painter().rect_stroke(
+        pill_r,
+        cr,
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        StrokeKind::Inside,
+    );
+
+    let mid_x = pill_r.center().x;
+    let left_r = Rect::from_min_max(pill_r.min, pos2(mid_x, pill_r.bottom()));
+    let right_r = Rect::from_min_max(pos2(mid_x, pill_r.top()), pill_r.max);
+
+    let comment_resp = ui.interact(left_r, id.with("comment"), Sense::click());
+    let link_resp = ui.interact(right_r, id.with("link"), Sense::click());
+    if comment_resp.hovered() || link_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if comment_resp.hovered() {
+        ui.painter().rect_filled(
+            left_r.shrink(2.0),
+            CornerRadius::same(5),
+            ds.cs.neutral.ui_bg_hover(),
+        );
+    }
+    if link_resp.hovered() {
+        ui.painter().rect_filled(
+            right_r.shrink(2.0),
+            CornerRadius::same(5),
+            ds.cs.neutral.ui_bg_hover(),
+        );
+    }
+
+    // Subtle hairline divider between icons.
+    ui.painter().vline(
+        mid_x,
+        (pill_r.top() + 5.0)..=(pill_r.bottom() - 5.0),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+    );
+
+    paint_icon_centered(
+        ui.painter(),
+        left_r.center(),
+        phosphor::CHAT,
+        13.0,
+        el.icon_style,
+        if comment_resp.hovered() { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
+    );
+    paint_icon_centered(
+        ui.painter(),
+        right_r.center(),
+        phosphor::LINK,
+        13.0,
+        el.icon_style,
+        if link_resp.hovered() { ds.cs.accent().text_low() } else { ds.cs.neutral.text_low() },
+    );
+
+    ds::show_tooltip(ui.ctx(), ds, &comment_resp, "Comment (human-only)", None);
+    ds::show_tooltip(ui.ctx(), ds, &link_resp, "Copy link to message", None);
+
+    if comment_resp.clicked() {
+        Some(TurnHoverAction::Comment {
+            turn_id,
+            quote: quote.to_string(),
+            quote_offset,
+        })
+    } else if link_resp.clicked() {
+        Some(TurnHoverAction::CopyLink { turn_id })
+    } else {
+        None
+    }
+}
+
+/// Slack-style compact avatar reply strip beneath a commented turn (`TC2`):
+/// overlapping canonical `username_color` `O1` mini-avatars + `N comments · @last_author · 2m ago ›`.
+fn paint_turn_reply_strip(
+    ui: &mut Ui, ds: &DesktopDs, col_w: f32, turn_id: Uuid, threads: &[CommentThread],
+    active: bool, now_ms: i64,
+) -> (bool, bool) {
+    let mut participants: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_messages = 0usize;
+    let mut latest_author = String::new();
+    let mut latest_ts = 0i64;
+
+    for t in threads {
+        for m in &t.messages {
+            total_messages += 1;
+            let key = m.author.to_ascii_lowercase();
+            if seen.insert(key) {
+                participants.push(m.author.clone());
+            }
+            if m.timestamp_ms >= latest_ts {
+                latest_ts = m.timestamp_ms;
+                latest_author = m.author.clone();
+            }
+        }
+    }
+    if total_messages == 0 {
+        total_messages = threads.len();
+    }
+
+    let count_lbl = if total_messages == 1 {
+        "1 comment".to_string()
+    } else {
+        format!("{total_messages} comments")
+    };
+    let ago = if latest_ts > 0 {
+        let short = comments::relative_time_short(latest_ts, now_ms);
+        if short == "now" { "just now".to_string() } else { format!("{short} ago") }
+    } else {
+        String::new()
+    };
+    let tail_lbl = match (!latest_author.is_empty(), !ago.is_empty()) {
+        (true, true) => format!(" · {latest_author} · {ago}"),
+        (true, false) => format!(" · {latest_author}"),
+        (false, true) => format!(" · {ago}"),
+        (false, false) => String::new(),
+    };
+
+    let (c_sh, c_m) = prepare_custom(
+        ui.ctx(),
+        &count_lbl,
+        12.0,
+        16.0,
+        Weight::Strong,
+        ds.cs.accent().text_low(),
+        140.0,
+        1,
+        false,
+        false,
+    );
+    let t_shaped = (!tail_lbl.is_empty()).then(|| {
+        prepare_custom(
+            ui.ctx(),
+            &tail_lbl,
+            12.0,
+            16.0,
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            (col_w - 200.0).max(80.0),
+            1,
+            false,
+            false,
+        )
+    });
+
+    let avatar_count = participants.len().min(3);
+    let avatar_r = 8.0;
+    let avatar_step = 13.0;
+    let avatars_w = if avatar_count > 0 {
+        avatar_r * 2.0 + (avatar_count - 1) as f32 * avatar_step + 8.0
+    } else {
+        0.0
+    };
+    let tail_w = t_shaped.as_ref().map_or(0.0, |(_, m)| m.box_rect.width());
+    let pad_l = 8.0;
+    let pad_r = 10.0;
+    let chevron_w = 14.0;
+    let pill_w = (pad_l + avatars_w + c_m.box_rect.width() + tail_w + 6.0 + chevron_w + pad_r)
+        .min(col_w);
+    let pill_h = 28.0;
+
+    ui.add_space(10.0);
+    let (row_r, _) = ui.allocate_exact_size(vec2(col_w, pill_h), Sense::hover());
+    let pill_r = Rect::from_min_size(row_r.min, vec2(pill_w, pill_h));
+    let resp = ui.interact(pill_r, Id::unique(("tc2_reply_strip", turn_id)), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let cr = CornerRadius::same(12);
+    let bg = if active || resp.hovered() {
+        ds.cs.accent().subtle_bg()
+    } else {
+        ds.cs.neutral.subtle_bg().gamma_multiply(0.65)
+    };
+    let border = if active || resp.hovered() {
+        ds.cs.accent().border_subtle()
+    } else {
+        ds.cs.neutral.border_subtle()
+    };
+    ui.painter().rect_filled(pill_r, cr, bg);
+    ui.painter()
+        .rect_stroke(pill_r, cr, Stroke::new(STROKE_HAIRLINE, border), StrokeKind::Inside);
+
+    let cy = pill_r.center().y;
+    let mut x = pill_r.left() + pad_l;
+    for (i, user) in participants.iter().take(3).enumerate() {
+        let cx = x + avatar_r + i as f32 * avatar_step;
+        comments::paint_user_ring_avatar(ui, ds, pos2(cx, cy), avatar_r, user);
+    }
+    x += avatars_w;
+
+    paint_on_baseline(ui.painter(), c_sh, c_m, x, cy + c_m.ascender_h * 0.5);
+    x += c_m.box_rect.width();
+
+    if let Some((t_sh, t_m)) = t_shaped {
+        paint_on_baseline(ui.painter(), t_sh, t_m, x, cy + t_m.ascender_h * 0.5);
+    }
+
+    paint_icon_centered(
+        ui.painter(),
+        pos2(pill_r.right() - pad_r - 2.0, cy),
+        phosphor::CARET_RIGHT,
+        11.0,
+        ds.el().icon_style,
+        if active || resp.hovered() { ds.cs.accent().text_low() } else { ds.cs.muted_text },
+    );
+
+    (resp.clicked(), resp.hovered())
 }
 
 fn paint_trace_prose(ui: &mut Ui, ds: &DesktopDs, text: &str, width: f32) {
@@ -985,13 +1613,14 @@ fn paint_status_strips(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: R
 
 #[allow(clippy::too_many_arguments)]
 fn paint_composer_dock(
-    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: Rect, text_h: f32, composer_id: Id,
-    send_key: bool,
+    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, comments_state: &mut CommentsState,
+    rect: Rect, text_h: f32, composer_id: Id, send_key: bool,
 ) {
     let el = ds.el();
     let radius = el.corner.surface_radius();
     let corners = CornerRadius::same(radius.round() as u8);
     let focused = ui.memory(|m| m.has_focus(composer_id));
+    let thread_id = thread.id;
 
     // Elevated DS surface + `SoftGlow` accent halo when focused
     el.surface.paint_shadow(ui.painter(), rect, radius, &ds.cs);
@@ -1014,11 +1643,26 @@ fn paint_composer_dock(
         );
     }
 
+    // Optional `TC3` dismissible amber-railed staged quote chip inside the `S3` composer card.
+    let staged_quote = comments_state.staged_quote(thread_id).cloned();
+    let staged_offset_y = if let Some(ref quote) = staged_quote {
+        let chip_r = Rect::from_min_size(
+            pos2(rect.left() + COMPOSER_PAD_X, rect.top() + COMPOSER_PAD_TOP - 2.0),
+            vec2((rect.width() - COMPOSER_PAD_X * 2.0).max(80.0), STAGED_CHIP_H),
+        );
+        if paint_staged_quote_chip(ui, ds, thread_id, chip_r, quote) {
+            comments_state.clear_staged_quote(thread_id);
+        }
+        STAGED_CHIP_H + STAGED_CHIP_GAP
+    } else {
+        0.0
+    };
+
     // Multi-line Markdown composer. The rect it is shown in is also its clip, so that runs on
     // through the gap above the toolbar: ending at the last line's box, it cut that line's
     // descenders.
     let text_rect = Rect::from_min_size(
-        pos2(rect.left() + COMPOSER_PAD_X, rect.top() + COMPOSER_PAD_TOP),
+        pos2(rect.left() + COMPOSER_PAD_X, rect.top() + COMPOSER_PAD_TOP + staged_offset_y),
         vec2((rect.width() - COMPOSER_PAD_X * 2.0).max(80.0), text_h),
     );
     // (Text taller than the composer gets scrolls within its own rect, and is cut at its edge.)
@@ -1068,7 +1712,8 @@ fn paint_composer_dock(
     let running = thread.is_running();
     let dir = thread.dir();
     let begun = thread.has_session();
-    let can_send = typed && dir.is_some();
+    let has_staged = comments_state.staged_quote(thread_id).is_some();
+    let can_send = (typed || has_staged) && dir.is_some();
 
     // Right actions: Send button (28×28) + Stop button when running (28×28)
     let btn_sz = 28.0;
@@ -1395,14 +2040,104 @@ fn paint_composer_dock(
 
     if send_key || send_resp.clicked() {
         if can_send {
-            let text = thread.take_message();
-            thread.send(text);
+            let user_text = thread.take_message();
+            let final_text = if let Some(staged) = comments_state.take_staged_quote(thread_id) {
+                if user_text.is_empty() {
+                    staged.format_prompt_prefix().trim_end().to_string()
+                } else {
+                    format!("{}{}", staged.format_prompt_prefix(), user_text)
+                }
+            } else {
+                user_text
+            };
+            thread.send(final_text);
             ui.ctx()
                 .data_mut(|d| d.insert_temp(thread.salt.with("ds_thread_to_newest"), true));
-        } else if typed {
+        } else if typed || has_staged {
             thread.set_error("Choose a working folder before sending.".into());
         }
     }
+}
+
+/// `TC3` dismissible amber-railed staged quote chip inside the `S3` composer card.
+/// Returns `true` if the user clicked `×` to dismiss it.
+fn paint_staged_quote_chip(
+    ui: &mut Ui, ds: &DesktopDs, thread_id: Uuid, chip_r: Rect, quote: &StagedCommentQuote,
+) -> bool {
+    let amber = comments::warm_amber(ds);
+    let amber_scale = ds.cs.scale(Hue::Yellow);
+    let cr = CornerRadius::same(6);
+    ui.painter()
+        .rect_filled(chip_r, cr, amber_scale.subtle_bg().gamma_multiply(0.55));
+    // `2px` warm-amber left rail.
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            pos2(chip_r.left(), chip_r.top() + 3.0),
+            pos2(chip_r.left() + 2.0, chip_r.bottom() - 3.0),
+        ),
+        CornerRadius::same(1),
+        amber,
+    );
+
+    let cy = chip_r.center().y;
+    let close_sz = 22.0;
+    let close_center = pos2(chip_r.right() - close_sz * 0.5 - 2.0, cy);
+    let close_r = Rect::from_center_size(close_center, vec2(close_sz, close_sz));
+    let close_resp = ui.interact(
+        close_r,
+        Id::unique(("tc3_staged_quote_dismiss", thread_id)),
+        Sense::click(),
+    );
+    if close_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(close_r, CornerRadius::same(4), ds.cs.neutral.ui_bg_hover());
+    }
+    paint_icon_centered(
+        ui.painter(),
+        close_center,
+        phosphor::X,
+        11.0,
+        ds.el().icon_style,
+        if close_resp.hovered() { ds.cs.neutral.text_high() } else { ds.cs.muted_text },
+    );
+    ds::show_tooltip(ui.ctx(), ds, &close_resp, "Remove quoted comment", None);
+
+    let mut x = chip_r.left() + 10.0;
+    let right_limit = close_r.left() - 6.0;
+    let lead = format!("{}: ", quote.header_label());
+    let (l_sh, l_m) = prepare_custom(
+        ui.ctx(),
+        &lead,
+        12.0,
+        16.0,
+        Weight::Strong,
+        amber,
+        ((right_limit - x) * 0.45).max(48.0),
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), l_sh, l_m, x, cy + l_m.ascender_h * 0.5);
+    x += l_m.box_rect.width();
+
+    let rem_w = (right_limit - x).max(24.0);
+    let excerpt = format!("\"{}\"", quote.excerpt);
+    let (e_sh, e_m) = prepare_custom(
+        ui.ctx(),
+        &excerpt,
+        12.0,
+        16.0,
+        Weight::Regular,
+        ds.cs.neutral.text_low(),
+        rem_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), e_sh, e_m, x, cy + e_m.ascender_h * 0.5);
+
+    close_resp.clicked()
 }
 
 fn fork_dock_title(by: &str) -> String {

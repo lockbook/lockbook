@@ -1870,14 +1870,39 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             } else if app
                 .session
                 .ready()
-                .and_then(|r| r.workspace.current_tab_markdown())
-                .is_some()
+                .is_some_and(|r| {
+                    r.workspace.current_tab_markdown().is_some()
+                        || r.workspace.current_tab_thread().is_some()
+                })
             {
                 app.comments.toggle_comments();
+                // On narrow `.thread` windows, opening comments expands the first open turn inline.
+                if app.comments.is_comments_open() {
+                    if let Some(thread_id) = app
+                        .session
+                        .ready()
+                        .and_then(|r| r.workspace.current_tab_thread().map(|t| t.id))
+                    {
+                        if app.comments.inline_expanded_turn.is_none() {
+                            if let Some(first_turn) = app
+                                .comments
+                                .cache
+                                .threads_for(thread_id)
+                                .into_iter()
+                                .filter(|t| !t.resolved)
+                                .find_map(|t| t.anchor.as_ref().and_then(|a| a.turn_id()))
+                            {
+                                app.comments.inline_expanded_turn = Some(first_turn);
+                            }
+                        }
+                    }
+                } else {
+                    app.comments.inline_expanded_turn = None;
+                }
             }
         }
         A::AddComment => {
-            let target = app.session.ready().and_then(|r| {
+            let md_target = app.session.ready().and_then(|r| {
                 let md = r.workspace.current_tab_markdown()?;
                 let doc_id = md.edit.file_id;
                 let anchor = md.selected_byte_range().and_then(|range| {
@@ -1888,8 +1913,62 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 });
                 Some((doc_id, anchor))
             });
-            if let Some((doc_id, anchor)) = target {
+            if let Some((doc_id, anchor)) = md_target {
                 app.comments.start_new_comment(doc_id, anchor);
+            } else {
+                let thread_target = app.session.ready().and_then(|r| {
+                    let t = r.workspace.current_tab_thread()?;
+                    let doc_id = t.id;
+                    let selected_turn = t.rows().iter().find_map(|row| {
+                        let sel = row.answer.selected().trim();
+                        (!sel.is_empty()).then(|| {
+                            super::comments::CommentAnchor::for_thread_turn(row.view.id, sel, None)
+                        })
+                    });
+                    let fallback_turn = t.rows().last().map(|row| {
+                        let excerpt = if !row.view.answer.trim().is_empty() {
+                            row.view.answer.as_str()
+                        } else {
+                            row.view.prompt.as_str()
+                        };
+                        super::comments::CommentAnchor::for_thread_turn(row.view.id, excerpt, None)
+                    });
+                    Some((doc_id, selected_turn.or(fallback_turn)))
+                });
+                if let Some((doc_id, anchor)) = thread_target {
+                    let turn_id = anchor.as_ref().and_then(|a| a.turn_id());
+                    app.comments.start_new_comment(doc_id, anchor);
+                    app.comments.inline_expanded_turn = turn_id;
+                }
+            }
+        }
+        A::CopyThreadMessageLink { thread_id, turn_id } => {
+            let place = Place::at(
+                Destination::File(thread_id),
+                Some(workspace_rs::tab::Fragment::Message {
+                    id: turn_id.to_string(),
+                    quote: None,
+                }),
+            );
+            if let Some(url) = place.to_url() {
+                ctx.copy_text(url);
+                app.toasts.info("Link copied");
+            }
+        }
+        A::JumpToThreadTurn { thread_id, turn_id } => {
+            if let Some(r) = app.session.ready_mut() {
+                if let Some(t) = r.workspace.current_tab_thread_mut() {
+                    if t.id == thread_id {
+                        t.jump_to_turn(turn_id, true);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+        A::ClearActiveMessageLink => {
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.clear_current_fragment();
+                ctx.request_repaint();
             }
         }
         A::SaveAll => {

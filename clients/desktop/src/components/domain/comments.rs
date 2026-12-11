@@ -50,6 +50,9 @@ use crate::shell::shadow_history::ShadowHistoryStore;
 pub const COMMENT_FILE_PREFIX: &str = ".comment-";
 pub const COMMENT_FILE_EXT: &str = ".thread";
 pub const LEGACY_COMMENT_FILE_EXT: &str = ".lbcomment";
+/// Minimum canvas width (in logical pts) for showing the `U1` right sidecar beside a `.thread`.
+/// Below this width, comments render inline under each turn (`TC4`).
+pub const THREAD_SIDECAR_MIN_W: f32 = 840.0;
 
 const SIDECAR_TARGET_W: f32 = 312.0;
 const SIDECAR_MIN_W: f32 = 256.0;
@@ -514,7 +517,7 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn relative_time_short(ts_ms: i64, now_ms: i64) -> String {
+pub(crate) fn relative_time_short(ts_ms: i64, now_ms: i64) -> String {
     let diff_s = ((now_ms - ts_ms) / 1000).max(0);
     if diff_s < 60 {
         "now".to_string()
@@ -934,6 +937,38 @@ pub enum CommentsFilter {
     Resolved,
 }
 
+/// A human comment staged inside a `.thread` `S3` composer via `Send to agent ↗` (`TC3`).
+/// Never auto-sent — the user can edit their prompt, dismiss the chip with `×`, or press Send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedCommentQuote {
+    pub comment_thread_id: Uuid,
+    pub turn_id: Option<Uuid>,
+    pub turn_num: Option<usize>,
+    pub author: String,
+    pub excerpt: String,
+}
+
+impl StagedCommentQuote {
+    /// Header label rendered in warm amber inside the staged chip (e.g. `@parth on #4`).
+    pub fn header_label(&self) -> String {
+        let who = if self.author.is_empty() {
+            "team".to_string()
+        } else {
+            format!("@{}", self.author)
+        };
+        match self.turn_num {
+            Some(n) => format!("{who} on #{n}"),
+            None => who,
+        }
+    }
+
+    /// Clean Markdown blockquote prefix prepended to the outgoing prompt when the user sends.
+    pub fn format_prompt_prefix(&self) -> String {
+        let quote_body = compact_quote(&self.excerpt, 280);
+        format!("> Context from team comment ({}): \"{}\"\n\n", self.header_label(), quote_body)
+    }
+}
+
 #[derive(Default)]
 pub struct CommentsState {
     pub cache: CommentsCache,
@@ -954,11 +989,23 @@ pub struct CommentsState {
     pub scroll_to_bottom: bool,
     /// In-flight off-thread comment persistence workers.
     pub write_workers: Vec<mpsc::Receiver<CommentWriteResult>>,
+    /// Staged quote chips keyed by `.thread` document ID (`TC3` safe `Send to agent ↗`).
+    pub staged_quotes: HashMap<Uuid, StagedCommentQuote>,
+    /// Expanded turn ID for narrow-window (`< 840pt`) inline collapsible comments (`TC4`).
+    pub inline_expanded_turn: Option<Uuid>,
+    /// Turn ID whose comment reply strip or sidecar thread is currently hovered/active.
+    pub hovered_turn_thread: Option<Uuid>,
+    /// Focus the thread's main `S3` composer on the next draw pass (e.g. after `Send to agent ↗`).
+    pub thread_composer_focus_requested: bool,
 }
 
 impl CommentsState {
     pub fn composer_id() -> Id {
         Id::unique("u1_comments_composer")
+    }
+
+    pub fn inline_composer_id() -> Id {
+        Id::unique("tc4_inline_comments_composer")
     }
 
     pub fn is_outline_open(&self) -> bool {
@@ -973,6 +1020,7 @@ impl CommentsState {
         self.sidecar_open = false;
         self.focused_thread = None;
         self.drafting_new = None;
+        self.inline_expanded_turn = None;
         self.composer_focus_requested = false;
     }
 
@@ -1016,21 +1064,66 @@ impl CommentsState {
         self.composer_focus_requested = true;
     }
 
+    /// Open an existing open comment thread for `turn_id`, or start a new draft anchored to it.
+    pub fn open_or_start_turn_comment(
+        &mut self, doc_id: Uuid, turn_id: Uuid, quote: &str, quote_offset: Option<usize>,
+        wide: bool,
+    ) {
+        self.sync_doc(doc_id);
+        let existing = self
+            .cache
+            .threads_for(doc_id)
+            .into_iter()
+            .find(|t| !t.resolved && t.anchor.as_ref().and_then(|a| a.turn_id()) == Some(turn_id));
+        if let Some(t) = existing {
+            self.open_thread(doc_id, t.id);
+            self.composer_focus_requested = true;
+        } else {
+            let anchor = CommentAnchor::for_thread_turn(turn_id, quote, quote_offset);
+            self.start_new_comment(doc_id, Some(anchor));
+        }
+        if !wide {
+            self.inline_expanded_turn = Some(turn_id);
+        }
+    }
+
+    pub fn stage_quote(&mut self, doc_id: Uuid, quote: StagedCommentQuote) {
+        self.staged_quotes.insert(doc_id, quote);
+        self.thread_composer_focus_requested = true;
+    }
+
+    pub fn staged_quote(&self, doc_id: Uuid) -> Option<&StagedCommentQuote> {
+        self.staged_quotes.get(&doc_id)
+    }
+
+    pub fn take_staged_quote(&mut self, doc_id: Uuid) -> Option<StagedCommentQuote> {
+        self.staged_quotes.remove(&doc_id)
+    }
+
+    pub fn clear_staged_quote(&mut self, doc_id: Uuid) {
+        self.staged_quotes.remove(&doc_id);
+    }
+
     pub fn sync_doc(&mut self, doc_id: Uuid) {
         if self.active_doc != Some(doc_id) {
             self.active_doc = Some(doc_id);
             self.focused_thread = None;
             self.drafting_new = None;
+            self.inline_expanded_turn = None;
+            self.hovered_turn_thread = None;
             self.composer_text.clear();
             self.composer_focus_requested = false;
         }
     }
 
     pub fn composer_has_focus(&self, ctx: &egui::Context) -> bool {
-        self.sidecar_open
+        let sidecar_focused = self.sidecar_open
             && self.active_tab == SidecarTab::Comments
             && (self.focused_thread.is_some() || self.drafting_new.is_some())
-            && ctx.memory(|m| m.has_focus(Self::composer_id()))
+            && ctx.memory(|m| m.has_focus(Self::composer_id()));
+        let inline_focused = self.inline_expanded_turn.is_some()
+            && ctx.memory(|m| m.has_focus(Self::inline_composer_id()));
+        sidecar_focused || inline_focused
     }
 }
 
@@ -2736,7 +2829,7 @@ fn paint_focused_thread_or_draft(
 }
 
 /// Paint one message bubble using mirrored ~80% `S3` chat bubbles.
-fn paint_comment_bubble(
+pub(crate) fn paint_comment_bubble(
     ui: &mut Ui, ds: &DesktopDs, col_w: f32, msg: &CommentMessage, current_user: &str, now_ms: i64,
 ) {
     let is_self = !current_user.is_empty() && msg.author == current_user;
@@ -2957,12 +3050,12 @@ fn paint_bottom_composer(
 // Shared Visual Primitives (`O1` Canonical Ring Avatar & Warm Amber)
 // ---------------------------------------------------------------------------
 
-fn warm_amber(ds: &DesktopDs) -> Color32 {
+pub(crate) fn warm_amber(ds: &DesktopDs) -> Color32 {
     ds.cs.scale(Hue::Yellow).solid()
 }
 
 /// Paint a canonical `O1` ring avatar using `workspace_rs::theme::palette_v2::username_color`.
-fn paint_user_ring_avatar(
+pub(crate) fn paint_user_ring_avatar(
     ui: &Ui, ds: &DesktopDs, center: Pos2, radius: f32, username: &str,
 ) {
     let _canonical_pal = username_color(username);
@@ -2974,6 +3067,1469 @@ fn paint_user_ring_avatar(
         PresenceAvatar { username, editing: true },
         ds.cs.neutral.app_bg(),
     );
+}
+
+// ---------------------------------------------------------------------------
+// `.thread` Comments Sidecar (`U1` Wide ≥ 840pt) & Inline Drawer (`TC4` Narrow)
+// ---------------------------------------------------------------------------
+
+/// Prepare the `U1` right sidecar geometry for an active `.thread` tab BEFORE `thread_view::show`.
+/// Uses the `840pt` canvas threshold: wide windows carve out the exact `U1` pure-whitespace sidecar
+/// (`48pt` gutter on `app_bg`, zero divider wall); narrow windows keep full width and expand inline.
+pub fn prepare_thread_frame(
+    app: &mut ShellApp, ui: &Ui, doc_id: Uuid, body_rect: Rect,
+) -> MarkdownSidecarLayout {
+    app.comments.sync_doc(doc_id);
+    app.comments.cache.ensure_loaded(app, ui.ctx(), doc_id);
+    let show_wide_sidecar =
+        app.comments.is_comments_open() && body_rect.width() >= THREAD_SIDECAR_MIN_W;
+    compute_sidecar_layout(body_rect, show_wide_sidecar)
+}
+
+/// Sort comment threads on a `.thread` document cleanly:
+/// 1. General thread-level comments first (chronological),
+/// 2. Turn-anchored threads ordered by 1-based turn number ascending,
+/// 3. Unresolved / detached turn anchors last (chronological).
+pub fn sort_thread_comments<'a>(
+    threads: &'a [CommentThread], turn_numbers: &HashMap<Uuid, usize>,
+) -> Vec<(&'a CommentThread, Option<(Uuid, usize)>)> {
+    let mut items: Vec<(&'a CommentThread, Option<(Uuid, usize)>)> = threads
+        .iter()
+        .map(|t| {
+            let turn_info = t
+                .anchor
+                .as_ref()
+                .and_then(|a| a.turn_id())
+                .and_then(|tid| turn_numbers.get(&tid).map(|&num| (tid, num)));
+            (t, turn_info)
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        let key = |item: &(&CommentThread, Option<(Uuid, usize)>)| match (&item.0.anchor, item.1) {
+            (None, _) => (0u8, 0usize, item.0.created_at_ms, item.0.id),
+            (Some(_), Some((_, num))) => (1u8, num, item.0.created_at_ms, item.0.id),
+            (Some(_), None) => (2u8, usize::MAX, item.0.created_at_ms, item.0.id),
+        };
+        key(a).cmp(&key(b))
+    });
+    items
+}
+
+/// Render the `U1` pure-whitespace right sidecar for an active `.thread` file (`≥ 840pt` canvas).
+/// Features `#msg=<N> · "<excerpt>"` + `Jump ↗`, mirrored `S3` human chat bubbles, and the explicit
+/// `TC2` composer footer (`👥 Human-only` | `Send to agent ↗` | `Reply ↑`).
+pub fn show_for_thread(
+    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid,
+    layout: MarkdownSidecarLayout, turn_numbers: &HashMap<Uuid, usize>, queue: &mut Vec<Action>,
+) {
+    let Some(sidecar_rect) = layout.sidecar_rect else {
+        return;
+    };
+    let current_user = app
+        .session
+        .ready()
+        .map(|r| r.workspace.account.username.clone())
+        .unwrap_or_default();
+
+    let threads = app.comments.cache.threads_for(doc_id);
+    let open_count = threads.iter().filter(|t| !t.resolved).count();
+
+    // Paint `app_bg` over gutter + aside (pure whitespace, zero divider wall unless narrow fallback).
+    let aside_cover = Rect::from_min_max(
+        pos2(layout.editor_rect.right(), layout.full_rect.top()),
+        layout.full_rect.max,
+    );
+    ui.painter().rect_filled(aside_cover, 0.0, ds.cs.neutral.app_bg());
+    if let Some(rule_x) = layout.breath_rule_x {
+        let top = (layout.full_rect.top() + BREATH_RULE_INSET_Y).min(layout.full_rect.center().y);
+        let bot =
+            (layout.full_rect.bottom() - BREATH_RULE_INSET_Y).max(layout.full_rect.center().y);
+        ui.painter().vline(
+            rule_x,
+            top..=bot,
+            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        );
+    }
+
+    let mut pending_write: Option<(CommentWriteOp, CommentThread)> = None;
+
+    ui.scope_builder(UiBuilder::new().max_rect(sidecar_rect), |ui| {
+        ui.set_clip_rect(sidecar_rect.intersect(ui.clip_rect()));
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+        let focused_or_draft =
+            app.comments.focused_thread.is_some() || app.comments.drafting_new.is_some();
+
+        if focused_or_draft {
+            paint_thread_sidecar_focused(
+                app,
+                ui,
+                ds,
+                doc_id,
+                sidecar_rect,
+                &threads,
+                turn_numbers,
+                &current_user,
+                &mut pending_write,
+                queue,
+            );
+        } else {
+            paint_thread_sidecar_header(app, ui, ds, doc_id, sidecar_rect.width(), open_count);
+            let body_top = ui.cursor().min.y;
+            let body_rect =
+                Rect::from_min_max(pos2(sidecar_rect.left(), body_top), sidecar_rect.max);
+            paint_thread_sidecar_list(
+                app,
+                ui,
+                ds,
+                doc_id,
+                body_rect,
+                &threads,
+                turn_numbers,
+                &current_user,
+                queue,
+            );
+        }
+    });
+
+    if let Some((op, optimistic)) = pending_write {
+        submit_comment_op(app, ui.ctx(), doc_id, op, optimistic);
+    }
+}
+
+fn paint_thread_sidecar_header(
+    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, width: f32, open_count: usize,
+) {
+    ui.add_space(16.0);
+    let header_h = 34.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
+    let cy = rect.center().y - 2.0;
+
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.bottom() - 0.5,
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+    );
+
+    let btn_sz = 26.0;
+    let mut rx = rect.right();
+
+    let close_slot = Rect::from_center_size(pos2(rx - btn_sz * 0.5, cy), vec2(btn_sz, btn_sz));
+    let close_resp = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(SurfaceGround::Canvas)
+        .id(ui.make_persistent_id("u1_thread_sidecar_close"))
+        .show_in(ui, close_slot);
+    ds::show_tooltip(ui.ctx(), ds, &close_resp, "Close comments", None);
+    if activated(&close_resp) {
+        app.comments.sidecar_open = false;
+    }
+    rx = close_slot.left() - 2.0;
+
+    let plus_slot = Rect::from_center_size(pos2(rx - btn_sz * 0.5, cy), vec2(btn_sz, btn_sz));
+    let plus_resp = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PLUS)
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(SurfaceGround::Canvas)
+        .id(ui.make_persistent_id("u1_thread_sidecar_new_comment"))
+        .show_in(ui, plus_slot);
+    ds::show_tooltip(ui.ctx(), ds, &plus_resp, "New comment on this thread", None);
+    if activated(&plus_resp) {
+        app.comments.start_new_comment(doc_id, None);
+    }
+
+    let count_badge = (open_count > 0).then(|| open_count.to_string());
+    let _ = paint_inline_tab(
+        ui,
+        ds,
+        rect.min,
+        header_h,
+        "Comments",
+        count_badge.as_deref(),
+        true,
+        Id::unique("u1_thread_tab_comments"),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_thread_sidecar_list(
+    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, rect: Rect,
+    threads: &[CommentThread], turn_numbers: &HashMap<Uuid, usize>, current_user: &str,
+    queue: &mut Vec<Action>,
+) {
+    let ordered = sort_thread_comments(threads, turn_numbers);
+    let open_count = ordered.iter().filter(|(t, _)| !t.resolved).count();
+    let resolved_count = ordered.len() - open_count;
+
+    let filter = app.comments.filter;
+    let filtered: Vec<&(&CommentThread, Option<(Uuid, usize)>)> = ordered
+        .iter()
+        .filter(|(t, _)| match filter {
+            CommentsFilter::Open => !t.resolved,
+            CommentsFilter::Resolved => t.resolved,
+        })
+        .collect();
+
+    let now_ms = now_unix_ms();
+    let scroll_id = Id::unique(("u1_thread_comments_list_scroll", doc_id));
+    let mut clicked_thread: Option<(Uuid, Option<Uuid>)> = None;
+
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
+            .extent(Extent::Fill)
+            .cross(rect.width())
+            .ground(ds.cs.neutral.app_bg())
+            .edges(Edge::Bare, Edge::Open)
+            .tail(false)
+            .show(ui, |ui, _| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(14.0);
+
+                // Quiet inline `Open` | `Resolved N` filter links.
+                let (filt_r, _) = ui.allocate_exact_size(vec2(rect.width(), 22.0), Sense::hover());
+                let fcy = filt_r.center().y;
+                let mut fx = filt_r.left();
+
+                let open_active = app.comments.filter == CommentsFilter::Open;
+                let open_lbl = if open_count > 0 && !open_active {
+                    format!("Open {open_count}")
+                } else {
+                    "Open".to_string()
+                };
+                let (o_w, o_clicked) = paint_filter_link(
+                    ui,
+                    ds,
+                    pos2(fx, filt_r.top()),
+                    22.0,
+                    fcy,
+                    &open_lbl,
+                    open_active,
+                    Id::unique("u1_t_filter_open"),
+                );
+                if o_clicked {
+                    app.comments.filter = CommentsFilter::Open;
+                }
+                fx += o_w + 14.0;
+
+                let res_active = app.comments.filter == CommentsFilter::Resolved;
+                let res_lbl = if resolved_count > 0 {
+                    format!("Resolved {resolved_count}")
+                } else {
+                    "Resolved".to_string()
+                };
+                let (_, r_clicked) = paint_filter_link(
+                    ui,
+                    ds,
+                    pos2(fx, filt_r.top()),
+                    22.0,
+                    fcy,
+                    &res_lbl,
+                    res_active,
+                    Id::unique("u1_t_filter_resolved"),
+                );
+                if r_clicked {
+                    app.comments.filter = CommentsFilter::Resolved;
+                }
+
+                ui.add_space(14.0);
+
+                if filtered.is_empty() {
+                    let msg = match app.comments.filter {
+                        CommentsFilter::Open => {
+                            "No open team comments yet. Hover any message and click 💬 to start a human-only note."
+                        }
+                        CommentsFilter::Resolved => "No resolved comments yet.",
+                    };
+                    let (er, _) =
+                        ui.allocate_exact_size(vec2(rect.width(), 44.0), Sense::hover());
+                    let (sh, _) = prepare_custom(
+                        ui.ctx(),
+                        msg,
+                        12.5,
+                        18.0,
+                        Weight::Regular,
+                        ds.cs.neutral.text_low(),
+                        rect.width(),
+                        3,
+                        false,
+                        false,
+                    );
+                    sh.paint(ui.painter(), er.min);
+                    return;
+                }
+
+                for (idx, &&(thread, turn_info)) in filtered.iter().enumerate() {
+                    if idx > 0 {
+                        let (hr, _) =
+                            ui.allocate_exact_size(vec2(rect.width(), 1.0), Sense::hover());
+                        ui.painter().hline(
+                            hr.left()..=hr.right(),
+                            hr.center().y,
+                            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                        );
+                        ui.add_space(16.0);
+                    }
+                    let (clicked, hovered) = paint_thread_comment_list_row(
+                        ui,
+                        ds,
+                        rect.width(),
+                        thread,
+                        turn_info,
+                        current_user,
+                        now_ms,
+                    );
+                    if hovered {
+                        if let Some((tid, _)) = turn_info {
+                            app.comments.hovered_turn_thread = Some(tid);
+                        }
+                    }
+                    if clicked {
+                        clicked_thread = Some((thread.id, turn_info.map(|(tid, _)| tid)));
+                    }
+                    ui.add_space(16.0);
+                }
+            });
+    });
+
+    if let Some((thread_id, jump_turn)) = clicked_thread {
+        app.comments.open_thread(doc_id, thread_id);
+        if let Some(turn_id) = jump_turn {
+            queue.push(A::JumpToThreadTurn { thread_id: doc_id, turn_id });
+        }
+    }
+}
+
+fn paint_thread_comment_list_row(
+    ui: &mut Ui, ds: &DesktopDs, width: f32, thread: &CommentThread,
+    turn_info: Option<(Uuid, usize)>, current_user: &str, now_ms: i64,
+) -> (bool, bool) {
+    let amber = warm_amber(ds);
+    let start_pos = ui.cursor().min;
+
+    // 1. Anchor strip: `2px` warm-amber rail + `#msg=N · "<excerpt>"` (or `General comment`).
+    let (quote_r, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    let qcy = quote_r.center().y;
+    ui.painter().vline(
+        quote_r.left() + 1.0,
+        (quote_r.top() + 2.0)..=(quote_r.bottom() - 2.0),
+        Stroke::new(2.0, amber),
+    );
+    let mut qx = quote_r.left() + 10.0;
+    if let Some((_, num)) = turn_info {
+        let tag = format!("#msg={num}");
+        let (t_sh, t_m) = prepare_custom(
+            ui.ctx(),
+            &tag,
+            12.0,
+            16.0,
+            Weight::Strong,
+            amber,
+            80.0,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), t_sh, t_m, qx, qcy + t_m.ascender_h * 0.5);
+        qx += t_m.box_rect.width();
+    }
+    let quote_suffix = match (&thread.anchor, turn_info) {
+        (Some(a), Some(_)) if !a.display_quote().is_empty() => {
+            format!(" · \"{}\"", a.display_quote())
+        }
+        (Some(a), None) if !a.display_quote().is_empty() => format!("\"{}\"", a.display_quote()),
+        (None, _) => "General comment".to_string(),
+        _ => String::new(),
+    };
+    if !quote_suffix.is_empty() {
+        let max_w = (quote_r.right() - 18.0 - qx).max(40.0);
+        let (q_sh, q_m) = prepare_custom(
+            ui.ctx(),
+            &quote_suffix,
+            12.5,
+            16.0,
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            max_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), q_sh, q_m, qx, qcy + q_m.ascender_h * 0.5);
+    }
+
+    // 2. Author header + 2-line preview.
+    if let Some(first) = thread.messages.first() {
+        ui.add_space(9.0);
+        let (auth_r, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+        let acy = auth_r.center().y;
+        paint_user_ring_avatar(ui, ds, pos2(auth_r.left() + 8.0, acy), 7.5, &first.author);
+
+        let handle = format!("@{}", first.author);
+        let (h_sh, h_m) = prepare_custom(
+            ui.ctx(),
+            &handle,
+            12.5,
+            16.0,
+            Weight::Strong,
+            ds.cs.neutral.text_high(),
+            width * 0.6,
+            1,
+            false,
+            false,
+        );
+        let hx = auth_r.left() + 22.0;
+        paint_on_baseline(ui.painter(), h_sh, h_m, hx, acy + h_m.ascender_h * 0.5);
+
+        let ago = format!(" · {}", relative_time_short(first.timestamp_ms, now_ms));
+        let (t_sh, t_m) = prepare_custom(
+            ui.ctx(),
+            &ago,
+            11.5,
+            16.0,
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            width * 0.35,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            t_sh,
+            t_m,
+            hx + h_m.box_rect.width(),
+            acy + t_m.ascender_h * 0.5,
+        );
+
+        ui.add_space(6.0);
+        let (b_sh, b_m) = prepare_custom(
+            ui.ctx(),
+            &first.body,
+            13.0,
+            19.0,
+            Weight::Regular,
+            ds.cs.neutral.text_high().gamma_multiply(0.92),
+            width,
+            2,
+            false,
+            false,
+        );
+        let (body_r, _) =
+            ui.allocate_exact_size(vec2(width, b_m.box_rect.height().max(19.0)), Sense::hover());
+        b_sh.paint(ui.painter(), body_r.min);
+    }
+
+    // 3. Reply count + participants.
+    let reply_count = thread.messages.len().saturating_sub(1);
+    if reply_count > 0 {
+        ui.add_space(8.0);
+        let (rep_r, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+        let rcy = rep_r.center().y;
+        let reply_str = if reply_count == 1 {
+            "1 reply".to_string()
+        } else {
+            format!("{reply_count} replies")
+        };
+        let (r_sh, r_m) = prepare_custom(
+            ui.ctx(),
+            &reply_str,
+            12.0,
+            16.0,
+            Weight::Strong,
+            ds.cs.accent().text_low(),
+            width * 0.4,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), r_sh, r_m, rep_r.left(), rcy + r_m.ascender_h * 0.5);
+
+        let who = format!(" · {}", format_participants_summary(&thread.messages, current_user));
+        let (w_sh, w_m) = prepare_custom(
+            ui.ctx(),
+            &who,
+            12.0,
+            16.0,
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            (width - r_m.box_rect.width()).max(40.0),
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            w_sh,
+            w_m,
+            rep_r.left() + r_m.box_rect.width(),
+            rcy + w_m.ascender_h * 0.5,
+        );
+    }
+
+    let end_y = ui.cursor().min.y;
+    let row_rect = Rect::from_min_max(start_pos, pos2(start_pos.x + width, end_y));
+    let row_resp =
+        ui.interact(row_rect, Id::unique(("u1_t_thread_row", thread.id)), Sense::click());
+    if row_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        paint_icon_centered(
+            ui.painter(),
+            pos2(quote_r.right() - 6.0, qcy),
+            phosphor::CARET_RIGHT,
+            11.0,
+            ds.el().icon_style,
+            ds.cs.accent().solid(),
+        );
+    }
+
+    (row_resp.clicked(), row_resp.hovered())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_thread_sidecar_focused(
+    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, rect: Rect,
+    threads: &[CommentThread], turn_numbers: &HashMap<Uuid, usize>, current_user: &str,
+    pending_write: &mut Option<(CommentWriteOp, CommentThread)>, queue: &mut Vec<Action>,
+) {
+    let width = rect.width();
+    let ordered = sort_thread_comments(threads, turn_numbers);
+    let open_ordered: Vec<(&CommentThread, Option<(Uuid, usize)>)> =
+        ordered.iter().copied().filter(|(t, _)| !t.resolved).collect();
+
+    let is_draft = app.comments.drafting_new.is_some();
+    let active_item = app
+        .comments
+        .focused_thread
+        .and_then(|id| ordered.iter().copied().find(|(t, _)| t.id == id));
+
+    if !is_draft && active_item.is_none() {
+        app.comments.focused_thread = None;
+        return;
+    }
+
+    if ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        app.comments.drafting_new = None;
+        app.comments.focused_thread = None;
+        app.comments.composer_text.clear();
+        return;
+    }
+
+    // 1. Header (`← Comments` + `‹ ›` steppers | `✓ Resolve` / `Reopen`).
+    ui.add_space(16.0);
+    let header_h = 34.0;
+    let (hdr_r, _) = ui.allocate_exact_size(vec2(width, header_h), Sense::hover());
+    let hcy = hdr_r.center().y - 2.0;
+
+    ui.painter().hline(
+        hdr_r.left()..=hdr_r.right(),
+        hdr_r.bottom() - 0.5,
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+    );
+
+    let back_btn = Button::ghost(&ds.cs, "Comments")
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(SurfaceGround::Canvas)
+        .icon(phosphor::ARROW_LEFT)
+        .id(ui.make_persistent_id("u1_t_thread_back"));
+    let back_sz = back_btn.measure_size(ui);
+    let back_slot = Rect::from_min_size(
+        pos2(hdr_r.left() - 6.0, hcy - ButtonSize::Compact.height() * 0.5),
+        vec2(back_sz.x, ButtonSize::Compact.height()),
+    );
+    let back_resp = back_btn.show_in(ui, back_slot);
+    if activated(&back_resp) {
+        app.comments.drafting_new = None;
+        app.comments.focused_thread = None;
+        app.comments.composer_text.clear();
+        return;
+    }
+
+    if let Some((cur, _)) = active_item {
+        if open_ordered.len() > 1 {
+            if let Some(pos) = open_ordered.iter().position(|(t, _)| t.id == cur.id) {
+                let mut sx = back_slot.right() + 4.0;
+                let step_sz = 24.0;
+
+                let prev_slot =
+                    Rect::from_center_size(pos2(sx + step_sz * 0.5, hcy), vec2(step_sz, step_sz));
+                let prev_resp = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::CARET_LEFT)
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Canvas)
+                    .id(ui.make_persistent_id("u1_t_thread_prev"))
+                    .show_in(ui, prev_slot);
+                ds::show_tooltip(ui.ctx(), ds, &prev_resp, "Previous open comment", None);
+                if activated(&prev_resp) {
+                    let prev_idx = if pos == 0 { open_ordered.len() - 1 } else { pos - 1 };
+                    let (target, tinfo) = open_ordered[prev_idx];
+                    app.comments.open_thread(doc_id, target.id);
+                    if let Some((tid, _)) = tinfo {
+                        queue.push(A::JumpToThreadTurn { thread_id: doc_id, turn_id: tid });
+                    }
+                    return;
+                }
+                sx = prev_slot.right() + 1.0;
+
+                let next_slot =
+                    Rect::from_center_size(pos2(sx + step_sz * 0.5, hcy), vec2(step_sz, step_sz));
+                let next_resp = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::CARET_RIGHT)
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Canvas)
+                    .id(ui.make_persistent_id("u1_t_thread_next"))
+                    .show_in(ui, next_slot);
+                ds::show_tooltip(ui.ctx(), ds, &next_resp, "Next open comment", None);
+                if activated(&next_resp) {
+                    let next_idx = (pos + 1) % open_ordered.len();
+                    let (target, tinfo) = open_ordered[next_idx];
+                    app.comments.open_thread(doc_id, target.id);
+                    if let Some((tid, _)) = tinfo {
+                        queue.push(A::JumpToThreadTurn { thread_id: doc_id, turn_id: tid });
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    if let Some((cur, _)) = active_item {
+        let is_resolved = cur.resolved;
+        let lbl = if is_resolved { "Reopen" } else { "Resolve" };
+        let icon = if is_resolved {
+            phosphor::ARROW_COUNTER_CLOCKWISE
+        } else {
+            phosphor::CHECK_CIRCLE
+        };
+        let res_btn = Button::ghost(&ds.cs, lbl)
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(SurfaceGround::Canvas)
+            .icon(icon)
+            .id(ui.make_persistent_id(("u1_t_thread_resolve", cur.id)));
+        let rsz = res_btn.measure_size(ui);
+        let rslot = Rect::from_min_size(
+            pos2(hdr_r.right() - rsz.x, hcy - ButtonSize::Compact.height() * 0.5),
+            vec2(rsz.x, ButtonSize::Compact.height()),
+        );
+        let rresp = res_btn.show_in(ui, rslot);
+        if activated(&rresp) {
+            let mut updated = cur.clone();
+            updated.resolved = !updated.resolved;
+            let author = if current_user.is_empty() {
+                "you".to_string()
+            } else {
+                current_user.to_string()
+            };
+            let op = CommentWriteOp::SetResolved {
+                thread_id: updated.id,
+                resolved: updated.resolved,
+                author,
+                device: local_device_name(),
+            };
+            *pending_write = Some((op, updated));
+            if !is_resolved {
+                app.comments.focused_thread = None;
+                app.comments.composer_text.clear();
+            }
+            return;
+        }
+    } else {
+        let (sh, m) = prepare_custom(
+            ui.ctx(),
+            "New note",
+            12.0,
+            16.0,
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            96.0,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            sh,
+            m,
+            hdr_r.right() - m.box_rect.width(),
+            hcy + m.ascender_h * 0.5,
+        );
+    }
+
+    // 2. Pinned Anchor Strip (`2px` warm-amber rail + `#msg=4 · "excerpt"` + `Jump ↗`).
+    let (anchor_opt, turn_info) = if let Some((cur, tinfo)) = active_item {
+        (cur.anchor.as_ref(), tinfo)
+    } else {
+        let draft_a = app.comments.drafting_new.as_ref().and_then(|a| a.as_ref());
+        let tinfo = draft_a
+            .and_then(|a| a.turn_id())
+            .and_then(|tid| turn_numbers.get(&tid).map(|&num| (tid, num)));
+        (draft_a, tinfo)
+    };
+
+    ui.add_space(12.0);
+    let (qstrip_r, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+    let qcy = qstrip_r.center().y;
+    let amber = warm_amber(ds);
+
+    let mut quote_right = qstrip_r.right();
+    if let Some((turn_id, _)) = turn_info {
+        let (j_sh, j_m) = prepare_custom(
+            ui.ctx(),
+            "Jump ↗",
+            12.5,
+            16.0,
+            Weight::Strong,
+            ds.cs.accent().text_low(),
+            72.0,
+            1,
+            false,
+            false,
+        );
+        let jr = Rect::from_min_size(
+            pos2(qstrip_r.right() - j_m.box_rect.width() - 4.0, qstrip_r.top()),
+            vec2(j_m.box_rect.width() + 4.0, 24.0),
+        );
+        let jresp = ui.interact(jr, Id::unique("u1_t_quote_jump"), Sense::click());
+        if jresp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        paint_on_baseline(ui.painter(), j_sh, j_m, jr.left() + 2.0, qcy + j_m.ascender_h * 0.5);
+        if jresp.clicked() {
+            queue.push(A::JumpToThreadTurn { thread_id: doc_id, turn_id });
+        }
+        quote_right = jr.left() - 8.0;
+    }
+
+    ui.painter().vline(
+        qstrip_r.left() + 1.0,
+        (qstrip_r.top() + 3.0)..=(qstrip_r.bottom() - 3.0),
+        Stroke::new(2.0, amber),
+    );
+    let mut qx = qstrip_r.left() + 10.0;
+    if let Some((_, num)) = turn_info {
+        let tag = format!("#msg={num}");
+        let (t_sh, t_m) = prepare_custom(
+            ui.ctx(),
+            &tag,
+            12.5,
+            16.0,
+            Weight::Strong,
+            amber,
+            84.0,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), t_sh, t_m, qx, qcy + t_m.ascender_h * 0.5);
+        qx += t_m.box_rect.width();
+    }
+    let q_str = match (anchor_opt, turn_info) {
+        (Some(a), Some(_)) if !a.display_quote().is_empty() => {
+            format!(" · \"{}\"", a.display_quote())
+        }
+        (Some(a), None) if !a.display_quote().is_empty() => format!("\"{}\"", a.display_quote()),
+        (None, _) => "General comment".to_string(),
+        _ => String::new(),
+    };
+    if !q_str.is_empty() {
+        let q_max_w = (quote_right - qx).max(40.0);
+        let (q_sh, q_m) = prepare_custom(
+            ui.ctx(),
+            &q_str,
+            12.5,
+            16.0,
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            q_max_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), q_sh, q_m, qx, qcy + q_m.ascender_h * 0.5);
+    }
+
+    ui.add_space(12.0);
+    let (qhr, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+    ui.painter().hline(
+        qhr.left()..=qhr.right(),
+        qhr.center().y,
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+    );
+
+    // 3. Reserve Bottom `TC2` Split-Footer Composer & Scrollable Conversation Above.
+    let composer_lines = app.comments.composer_text.lines().count().clamp(1, 5);
+    let footer_h = 34.0;
+    let composer_h = (22.0 + composer_lines as f32 * 20.0 + footer_h).clamp(84.0, 174.0);
+    let composer_top = (rect.bottom() - composer_h - 10.0).max(qhr.bottom() + 60.0);
+    let conv_rect =
+        Rect::from_min_max(pos2(rect.left(), qhr.bottom() + 1.0), pos2(rect.right(), composer_top));
+    let composer_rect = Rect::from_min_max(
+        pos2(rect.left(), composer_top),
+        pos2(rect.right(), rect.bottom() - 8.0),
+    );
+
+    let now_ms = now_unix_ms();
+    let to_bottom = std::mem::take(&mut app.comments.scroll_to_bottom);
+    let conv_scroll_id = Id::unique((
+        "u1_t_thread_conv_scroll",
+        active_item.map(|(t, _)| t.id).unwrap_or_else(Uuid::nil),
+    ));
+
+    ui.scope_builder(UiBuilder::new().max_rect(conv_rect), |ui| {
+        ui.set_clip_rect(conv_rect.intersect(ui.clip_rect()));
+        ScrollView::vertical(&ds.cs, ds.el(), conv_scroll_id)
+            .extent(Extent::Fill)
+            .cross(conv_rect.width())
+            .ground(ds.cs.neutral.app_bg())
+            .edges(Edge::Bare, Edge::Open)
+            .tail(false)
+            .stick_end(true)
+            .scroll_to(to_bottom.then_some(f32::INFINITY))
+            .show(ui, |ui, _| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(16.0);
+
+                if let Some((cur, _)) = active_item {
+                    for (idx, msg) in cur.messages.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(16.0);
+                        }
+                        paint_comment_bubble(ui, ds, conv_rect.width(), msg, current_user, now_ms);
+                    }
+                } else {
+                    let prompt = match turn_info {
+                        Some((_, n)) => {
+                            format!("Start a human-only comment on message #{n}. Not sent to the agent.")
+                        }
+                        None => "Add a human-only comment on this thread. Not sent to the agent."
+                            .to_string(),
+                    };
+                    let (er, _) =
+                        ui.allocate_exact_size(vec2(conv_rect.width(), 36.0), Sense::hover());
+                    let (sh, _) = prepare_custom(
+                        ui.ctx(),
+                        &prompt,
+                        12.5,
+                        18.0,
+                        Weight::Regular,
+                        ds.cs.neutral.text_low(),
+                        conv_rect.width(),
+                        2,
+                        false,
+                        false,
+                    );
+                    sh.paint(ui.painter(), er.min);
+                }
+
+                ui.add_space(16.0);
+            });
+    });
+
+    // 4. `TC2` Split-Footer Composer (`👥 Human-only` | `Send to agent ↗` | `Reply ↑`).
+    let hint = if is_draft { "Add a human-only comment…" } else { "Reply to team…" };
+    let can_stage = active_item.is_some_and(|(t, _)| !t.messages.is_empty())
+        || !app.comments.composer_text.trim().is_empty();
+    let is_already_staged = active_item.is_some_and(|(t, _)| {
+        app.comments
+            .staged_quote(doc_id)
+            .is_some_and(|q| q.comment_thread_id == t.id)
+    });
+    let (submitted, send_to_agent_clicked) = paint_thread_bottom_composer(
+        app,
+        ui,
+        ds,
+        composer_rect,
+        hint,
+        is_draft,
+        can_stage,
+        is_already_staged,
+    );
+
+    if send_to_agent_clicked && can_stage {
+        if let Some(staged) = build_staged_quote_for_context(
+            active_item,
+            turn_info,
+            &app.comments.composer_text,
+            current_user,
+        ) {
+            app.comments.stage_quote(doc_id, staged);
+        }
+    }
+
+    if submitted {
+        let body = app.comments.composer_text.trim().to_string();
+        if !body.is_empty() {
+            let author = if current_user.is_empty() {
+                "you".to_string()
+            } else {
+                current_user.to_string()
+            };
+            let ts = now_unix_ms();
+            let msg = CommentMessage { id: Uuid::new_v4(), author: author.clone(), timestamp_ms: ts, body };
+
+            if let Some((cur, _)) = active_item {
+                let mut updated = cur.clone();
+                updated.messages.push(msg.clone());
+                let op = CommentWriteOp::AppendMessage {
+                    thread_id: updated.id,
+                    message: msg,
+                    device: local_device_name(),
+                };
+                *pending_write = Some((op, updated));
+                app.comments.composer_text.clear();
+                app.comments.scroll_to_bottom = true;
+            } else if let Some(draft_anchor) = app.comments.drafting_new.take() {
+                let new_id = Uuid::new_v4();
+                let new_thread = CommentThread {
+                    id: new_id,
+                    doc_id,
+                    anchor: draft_anchor,
+                    created_at_seq: None,
+                    created_at_ms: ts,
+                    resolved: false,
+                    messages: vec![msg],
+                };
+                let op = CommentWriteOp::Create {
+                    thread: new_thread.clone(),
+                    author,
+                    device: local_device_name(),
+                    capture_seq: false,
+                };
+                *pending_write = Some((op, new_thread));
+                app.comments.focused_thread = Some(new_id);
+                app.comments.composer_text.clear();
+                app.comments.scroll_to_bottom = true;
+            }
+        }
+    }
+}
+
+fn build_staged_quote_for_context(
+    active_item: Option<(&CommentThread, Option<(Uuid, usize)>)>,
+    turn_info: Option<(Uuid, usize)>, draft_text: &str, current_user: &str,
+) -> Option<StagedCommentQuote> {
+    if let Some((thread, tinfo)) = active_item {
+        // Prefer the first collaborator message (or latest message) so the agent gets clear human intent.
+        let chosen = thread
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !m.body.trim().is_empty())?;
+        let excerpt = if !draft_text.trim().is_empty() {
+            compact_quote(draft_text, 160)
+        } else {
+            compact_quote(&chosen.body, 160)
+        };
+        let author = if !draft_text.trim().is_empty() && !current_user.is_empty() {
+            current_user.to_string()
+        } else {
+            chosen.author.clone()
+        };
+        Some(StagedCommentQuote {
+            comment_thread_id: thread.id,
+            turn_id: tinfo.map(|(tid, _)| tid),
+            turn_num: tinfo.map(|(_, num)| num),
+            author,
+            excerpt,
+        })
+    } else if !draft_text.trim().is_empty() {
+        Some(StagedCommentQuote {
+            comment_thread_id: Uuid::nil(),
+            turn_id: turn_info.map(|(tid, _)| tid),
+            turn_num: turn_info.map(|(_, num)| num),
+            author: if current_user.is_empty() {
+                "you".to_string()
+            } else {
+                current_user.to_string()
+            },
+            excerpt: compact_quote(draft_text, 160),
+        })
+    } else {
+        None
+    }
+}
+
+/// `TC2` bottom composer on `.thread` files: hairline-top input + explicit split footer
+/// (`👥 Human-only` on the left, `Send to agent ↗` + primary `Reply ↑` on the right).
+#[allow(clippy::too_many_arguments)]
+fn paint_thread_bottom_composer(
+    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, hint: &str, is_draft: bool,
+    can_stage: bool, is_already_staged: bool,
+) -> (bool, bool) {
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.top() + 0.5,
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+    );
+
+    let composer_id = CommentsState::composer_id();
+    let has_focus = ui.memory(|m| m.has_focus(composer_id));
+    let mut submit = false;
+    let mut stage_clicked = false;
+
+    if has_focus {
+        let enter_without_shift = ui.ctx().input_mut(|i| {
+            if !i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt {
+                i.consume_key(Modifiers::NONE, Key::Enter)
+            } else {
+                false
+            }
+        });
+        if enter_without_shift {
+            submit = true;
+        }
+    }
+
+    let footer_h = 30.0;
+    let footer_rect = Rect::from_min_max(
+        pos2(rect.left(), (rect.bottom() - footer_h).max(rect.top() + 30.0)),
+        rect.max,
+    );
+    let text_rect = Rect::from_min_max(
+        pos2(rect.left(), rect.top() + 8.0),
+        pos2(rect.right(), (footer_rect.top() - 6.0).max(rect.top() + 28.0)),
+    );
+
+    ui.scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
+        let resp = ui.add_sized(
+            text_rect.size(),
+            TextEdit::multiline(&mut app.comments.composer_text)
+                .id(composer_id)
+                .frame(egui::Frame::NONE)
+                .desired_width(text_rect.width())
+                .desired_rows(1)
+                .hint_text(hint)
+                .font(egui::FontId::proportional(13.5))
+                .text_color(ds.cs.neutral.text_high()),
+        );
+        if std::mem::take(&mut app.comments.composer_focus_requested) {
+            resp.request_focus();
+        }
+    });
+
+    // Footer row: left `👥 Human-only` cue, right `Send to agent ↗` + `Reply ↑`.
+    let fcy = footer_rect.center().y;
+    let can_send = !app.comments.composer_text.trim().is_empty();
+    let btn_h = 26.0;
+    let mut rx = footer_rect.right();
+
+    let reply_lbl = if is_draft { "Post" } else { "Reply" };
+    let reply_btn = Button::primary(&ds.cs, reply_lbl)
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(SurfaceGround::Canvas)
+        .trailing_icon(phosphor::ARROW_UP)
+        .disabled(!can_send)
+        .id(ui.make_persistent_id("tc2_composer_reply"));
+    let rsz = reply_btn.measure_size(ui);
+    let rslot = Rect::from_center_size(pos2(rx - rsz.x * 0.5, fcy), vec2(rsz.x, btn_h));
+    let rresp = reply_btn.show_in(ui, rslot);
+    ds::show_tooltip(
+        ui.ctx(),
+        ds,
+        &rresp,
+        "Post human-only reply · Enter",
+        None,
+    );
+    if can_send && activated(&rresp) {
+        submit = true;
+    }
+    rx = rslot.left() - 6.0;
+
+    let stage_lbl = if is_already_staged { "Quoted ↗" } else { "Send to agent ↗" };
+    let stage_btn = Button::secondary(&ds.cs, stage_lbl)
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(SurfaceGround::Canvas)
+        .selected(is_already_staged)
+        .disabled(!can_stage)
+        .id(ui.make_persistent_id("tc2_send_to_agent"));
+    let ssz = stage_btn.measure_size(ui);
+    let sslot = Rect::from_center_size(pos2(rx - ssz.x * 0.5, fcy), vec2(ssz.x, btn_h));
+    let sresp = stage_btn.show_in(ui, sslot);
+    ds::show_tooltip(
+        ui.ctx(),
+        ds,
+        &sresp,
+        "Quote this comment in the thread composer (does not auto-send)",
+        None,
+    );
+    if can_stage && activated(&sresp) {
+        stage_clicked = true;
+    }
+    rx = sslot.left() - 8.0;
+
+    // Quiet `👥 Human-only` indicator on the left of the footer (if room).
+    let left_avail = rx - footer_rect.left();
+    if left_avail >= 48.0 {
+        paint_icon_centered(
+            ui.painter(),
+            pos2(footer_rect.left() + 7.0, fcy),
+            phosphor::USERS,
+            13.0,
+            ds.el().icon_style,
+            ds.cs.neutral.text_low(),
+        );
+        let (h_sh, h_m) = prepare_custom(
+            ui.ctx(),
+            "Human-only",
+            11.5,
+            15.0,
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            (left_avail - 18.0).max(24.0),
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            h_sh,
+            h_m,
+            footer_rect.left() + 18.0,
+            fcy + h_m.ascender_h * 0.5,
+        );
+    }
+
+    (submit, stage_clicked)
+}
+
+/// Output from rendering a `TC4` narrow-window inline collapsible comment drawer under a turn.
+pub struct InlineCommentAction {
+    pub write: Option<(CommentWriteOp, CommentThread)>,
+    pub stage_quote: Option<StagedCommentQuote>,
+}
+
+/// Render `TC4`'s inline collapsible comment block directly under a turn on narrow windows (`< 840pt`):
+/// `2px` warm-amber left rail, `👥 Team comment · Not sent to agent`, `Send to agent ↗`,
+/// `✓ Resolve`, `Collapse ^`, mirrored `S3` human chat bubbles, and inline reply composer.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_inline_turn_comments(
+    comments: &mut CommentsState, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, turn_id: Uuid,
+    turn_num: usize, col_w: f32, current_user: &str,
+) -> InlineCommentAction {
+    let mut out = InlineCommentAction { write: None, stage_quote: None };
+    let threads = comments.cache.threads_for(doc_id);
+    let existing = threads
+        .iter()
+        .find(|t| !t.resolved && t.anchor.as_ref().and_then(|a| a.turn_id()) == Some(turn_id))
+        .or_else(|| {
+            comments
+                .focused_thread
+                .and_then(|fid| threads.iter().find(|t| t.id == fid))
+        });
+
+    let amber = warm_amber(ds);
+    let indent = 14.0;
+    let inner_w = (col_w - indent).max(160.0);
+    let now_ms = now_unix_ms();
+
+    ui.add_space(12.0);
+    let block_top = ui.cursor().min.y;
+    let block_left = ui.cursor().min.x;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ui.add_space(indent);
+        ui.vertical(|ui| {
+            ui.set_width(inner_w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+            // 1. Header row (`👥 Team comment · Not sent to agent` | `Send to agent ↗` `Resolve` `Collapse ^`).
+            let hdr_h = 26.0;
+            let (hdr_r, _) = ui.allocate_exact_size(vec2(inner_w, hdr_h), Sense::hover());
+            let hcy = hdr_r.center().y;
+            let mut rx = hdr_r.right();
+
+            // Collapse ^
+            let col_btn = Button::ghost(&ds.cs, "Collapse")
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(SurfaceGround::Canvas)
+                .trailing_icon(phosphor::CARET_UP)
+                .id(ui.make_persistent_id(("tc4_inline_collapse", turn_id)));
+            let csz = col_btn.measure_size(ui);
+            let cslot = Rect::from_center_size(pos2(rx - csz.x * 0.5, hcy), vec2(csz.x, 24.0));
+            let cresp = col_btn.show_in(ui, cslot);
+            if activated(&cresp) {
+                comments.inline_expanded_turn = None;
+                comments.drafting_new = None;
+                comments.focused_thread = None;
+            }
+            rx = cslot.left() - 2.0;
+
+            // ✓ Resolve (when an existing thread exists)
+            if let Some(cur) = existing {
+                let res_btn = Button::ghost(&ds.cs, "Resolve")
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Canvas)
+                    .icon(phosphor::CHECK_CIRCLE)
+                    .id(ui.make_persistent_id(("tc4_inline_resolve", cur.id)));
+                let rsz = res_btn.measure_size(ui);
+                let rslot = Rect::from_center_size(pos2(rx - rsz.x * 0.5, hcy), vec2(rsz.x, 24.0));
+                let rresp = res_btn.show_in(ui, rslot);
+                if activated(&rresp) {
+                    let mut updated = cur.clone();
+                    updated.resolved = true;
+                    let author = if current_user.is_empty() {
+                        "you".to_string()
+                    } else {
+                        current_user.to_string()
+                    };
+                    let op = CommentWriteOp::SetResolved {
+                        thread_id: updated.id,
+                        resolved: true,
+                        author,
+                        device: local_device_name(),
+                    };
+                    out.write = Some((op, updated));
+                    comments.inline_expanded_turn = None;
+                    comments.focused_thread = None;
+                    comments.composer_text.clear();
+                }
+                rx = rslot.left() - 4.0;
+            }
+
+            // Send to agent ↗
+            let can_stage = existing.is_some_and(|t| !t.messages.is_empty())
+                || !comments.composer_text.trim().is_empty();
+            let stage_btn = Button::secondary(&ds.cs, "Send to agent ↗")
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(SurfaceGround::Canvas)
+                .disabled(!can_stage)
+                .id(ui.make_persistent_id(("tc4_inline_send_agent", turn_id)));
+            let ssz = stage_btn.measure_size(ui);
+            let sslot = Rect::from_center_size(pos2(rx - ssz.x * 0.5, hcy), vec2(ssz.x, 24.0));
+            let sresp = stage_btn.show_in(ui, sslot);
+            ds::show_tooltip(
+                ui.ctx(),
+                ds,
+                &sresp,
+                "Quote this comment in the thread composer (does not auto-send)",
+                None,
+            );
+            if can_stage && activated(&sresp) {
+                out.stage_quote = build_staged_quote_for_context(
+                    existing.map(|t| (t, Some((turn_id, turn_num)))),
+                    Some((turn_id, turn_num)),
+                    &comments.composer_text,
+                    current_user,
+                );
+            }
+            rx = sslot.left() - 8.0;
+
+            // Left label: `👥 Team comment · Not sent to agent`
+            let left_avail = (rx - hdr_r.left()).max(0.0);
+            if left_avail >= 40.0 {
+                paint_icon_centered(
+                    ui.painter(),
+                    pos2(hdr_r.left() + 7.0, hcy),
+                    phosphor::USERS,
+                    13.0,
+                    ds.el().icon_style,
+                    amber,
+                );
+                let (tc_sh, tc_m) = prepare_custom(
+                    ui.ctx(),
+                    "Team comment",
+                    12.5,
+                    16.0,
+                    Weight::Strong,
+                    amber,
+                    (left_avail - 18.0).max(24.0),
+                    1,
+                    false,
+                    false,
+                );
+                let tx = hdr_r.left() + 18.0;
+                paint_on_baseline(ui.painter(), tc_sh, tc_m, tx, hcy + tc_m.ascender_h * 0.5);
+
+                let rem_sub = rx - (tx + tc_m.box_rect.width());
+                if rem_sub >= 56.0 {
+                    let (sub_sh, sub_m) = prepare_custom(
+                        ui.ctx(),
+                        " · Not sent to agent",
+                        12.0,
+                        16.0,
+                        Weight::Regular,
+                        ds.cs.neutral.text_low(),
+                        rem_sub,
+                        1,
+                        false,
+                        false,
+                    );
+                    paint_on_baseline(
+                        ui.painter(),
+                        sub_sh,
+                        sub_m,
+                        tx + tc_m.box_rect.width(),
+                        hcy + sub_m.ascender_h * 0.5,
+                    );
+                }
+            }
+
+            // 2. Existing human messages.
+            if let Some(cur) = existing {
+                ui.add_space(12.0);
+                for (idx, msg) in cur.messages.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(12.0);
+                    }
+                    paint_comment_bubble(ui, ds, inner_w, msg, current_user, now_ms);
+                }
+            }
+
+            // 3. Inline reply input (`Reply to team… (won't wake agent)` + circular `↑` send).
+            ui.add_space(12.0);
+            let lines = comments.composer_text.lines().count().clamp(1, 4);
+            let input_h = (16.0 + lines as f32 * 20.0).clamp(36.0, 96.0);
+            let (comp_r, _) = ui.allocate_exact_size(vec2(inner_w, input_h), Sense::hover());
+
+            let inline_id = CommentsState::inline_composer_id();
+            let has_focus = ui.memory(|m| m.has_focus(inline_id));
+            let mut submit = false;
+            if has_focus {
+                let enter = ui.ctx().input_mut(|i| {
+                    if !i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt {
+                        i.consume_key(Modifiers::NONE, Key::Enter)
+                    } else {
+                        false
+                    }
+                });
+                if enter {
+                    submit = true;
+                }
+            }
+
+            ui.painter().hline(
+                comp_r.left()..=comp_r.right(),
+                comp_r.top() + 0.5,
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+            );
+
+            let send_d = 26.0;
+            let text_r = Rect::from_min_max(
+                pos2(comp_r.left(), comp_r.top() + 8.0),
+                pos2((comp_r.right() - send_d - 8.0).max(comp_r.left() + 80.0), comp_r.bottom()),
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(text_r), |ui| {
+                let resp = ui.add_sized(
+                    text_r.size(),
+                    TextEdit::multiline(&mut comments.composer_text)
+                        .id(inline_id)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(text_r.width())
+                        .desired_rows(1)
+                        .hint_text("Reply to team… (won't wake agent)")
+                        .font(egui::FontId::proportional(13.0))
+                        .text_color(ds.cs.neutral.text_high()),
+                );
+                if std::mem::take(&mut comments.composer_focus_requested) {
+                    resp.request_focus();
+                }
+            });
+
+            let can_send = !comments.composer_text.trim().is_empty();
+            let send_center = pos2(comp_r.right() - send_d * 0.5, comp_r.top() + 8.0 + send_d * 0.5);
+            let send_r = Rect::from_center_size(send_center, vec2(send_d, send_d));
+            let send_resp = ui.interact(send_r, Id::unique(("tc4_inline_send", turn_id)), Sense::click());
+            if can_send && send_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let fill = if can_send {
+                if send_resp.hovered() {
+                    ds.cs.accent().solid_hover()
+                } else {
+                    ds.cs.accent().solid()
+                }
+            } else {
+                ds.cs.neutral.ui_bg()
+            };
+            let ink = if can_send { ds.cs.accent().on_solid } else { ds.cs.neutral.text_low() };
+            ui.painter().circle_filled(send_center, send_d * 0.5, fill);
+            paint_icon_centered(
+                ui.painter(),
+                send_center,
+                phosphor::ARROW_UP,
+                13.0,
+                ds.el().icon_style,
+                ink,
+            );
+            if can_send && send_resp.clicked() {
+                submit = true;
+            }
+
+            if submit {
+                let body = comments.composer_text.trim().to_string();
+                if !body.is_empty() {
+                    let author = if current_user.is_empty() {
+                        "you".to_string()
+                    } else {
+                        current_user.to_string()
+                    };
+                    let ts = now_unix_ms();
+                    let msg = CommentMessage {
+                        id: Uuid::new_v4(),
+                        author: author.clone(),
+                        timestamp_ms: ts,
+                        body,
+                    };
+                    if let Some(cur) = existing {
+                        let mut updated = cur.clone();
+                        updated.messages.push(msg.clone());
+                        let op = CommentWriteOp::AppendMessage {
+                            thread_id: updated.id,
+                            message: msg,
+                            device: local_device_name(),
+                        };
+                        out.write = Some((op, updated));
+                        comments.composer_text.clear();
+                    } else {
+                        let new_id = Uuid::new_v4();
+                        let anchor = comments
+                            .drafting_new
+                            .take()
+                            .flatten()
+                            .unwrap_or_else(|| CommentAnchor::for_thread_turn(turn_id, "", None));
+                        let new_thread = CommentThread {
+                            id: new_id,
+                            doc_id,
+                            anchor: Some(anchor),
+                            created_at_seq: None,
+                            created_at_ms: ts,
+                            resolved: false,
+                            messages: vec![msg],
+                        };
+                        let op = CommentWriteOp::Create {
+                            thread: new_thread.clone(),
+                            author,
+                            device: local_device_name(),
+                            capture_seq: false,
+                        };
+                        out.write = Some((op, new_thread));
+                        comments.focused_thread = Some(new_id);
+                        comments.composer_text.clear();
+                    }
+                }
+            }
+        });
+    });
+
+    // `2px` warm-amber left rail spanning the entire inline comment block.
+    let block_bottom = ui.cursor().min.y;
+    if block_bottom > block_top + 4.0 {
+        ui.painter().rect_filled(
+            Rect::from_min_max(pos2(block_left, block_top + 2.0), pos2(block_left + 2.0, block_bottom - 2.0)),
+            CornerRadius::same(1),
+            amber,
+        );
+    }
+
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -3241,5 +4797,64 @@ mod tests {
         assert!(is_comment_attachment_name(&format!(".comment-{legacy_id}.lbcomment")));
         assert!(!is_comment_attachment_name("regular-session.thread"));
         assert!(!is_comment_attachment_name("hero.png"));
+    }
+
+    #[test]
+    fn thread_comment_sorting_and_staged_quote_formatting() {
+        let doc_id = Uuid::new_v4();
+        let turn1 = Uuid::from_u128(101);
+        let turn4 = Uuid::from_u128(104);
+        let mut nums = HashMap::new();
+        nums.insert(turn1, 1);
+        nums.insert(turn4, 4);
+
+        let t_turn4 = CommentThread {
+            id: Uuid::from_u128(1),
+            doc_id,
+            anchor: Some(CommentAnchor::for_thread_turn(turn4, "server epoch watermark", None)),
+            created_at_seq: None,
+            created_at_ms: 100,
+            resolved: false,
+            messages: vec![],
+        };
+        let t_general = CommentThread {
+            id: Uuid::from_u128(2),
+            doc_id,
+            anchor: None,
+            created_at_seq: None,
+            created_at_ms: 200,
+            resolved: false,
+            messages: vec![],
+        };
+        let t_turn1 = CommentThread {
+            id: Uuid::from_u128(3),
+            doc_id,
+            anchor: Some(CommentAnchor::for_thread_turn(turn1, "merge.rs", None)),
+            created_at_seq: None,
+            created_at_ms: 300,
+            resolved: false,
+            messages: vec![],
+        };
+
+        let threads = vec![t_turn4, t_general, t_turn1];
+        let ordered = sort_thread_comments(&threads, &nums);
+        assert_eq!(ordered[0].0.id, Uuid::from_u128(2)); // General first
+        assert_eq!(ordered[1].0.id, Uuid::from_u128(3)); // Turn #1
+        assert_eq!(ordered[1].1, Some((turn1, 1)));
+        assert_eq!(ordered[2].0.id, Uuid::from_u128(1)); // Turn #4
+        assert_eq!(ordered[2].1, Some((turn4, 4)));
+
+        let staged = StagedCommentQuote {
+            comment_thread_id: Uuid::from_u128(1),
+            turn_id: Some(turn4),
+            turn_num: Some(4),
+            author: "parth".into(),
+            excerpt: "Cap watermark lag at 30 days so tombstones stay bounded?".into(),
+        };
+        assert_eq!(staged.header_label(), "@parth on #4");
+        assert_eq!(
+            staged.format_prompt_prefix(),
+            "> Context from team comment (@parth on #4): \"Cap watermark lag at 30 days so tombstones stay bounded?\"\n\n"
+        );
     }
 }

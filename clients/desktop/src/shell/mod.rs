@@ -1682,13 +1682,12 @@ impl ShellApp {
             if keymap.consume(ctx, commands::CommandId::ToggleComments) {
                 self.queue.push(A::ToggleComments);
             }
-            let on_markdown_editor = !self.sidebar_focused
-                && self
-                    .session
-                    .ready()
-                    .and_then(|r| r.workspace.current_tab_markdown())
-                    .is_some();
-            if on_markdown_editor && keymap.consume(ctx, commands::CommandId::AddComment) {
+            let on_commentable_doc = !self.sidebar_focused
+                && self.session.ready().is_some_and(|r| {
+                    r.workspace.current_tab_markdown().is_some()
+                        || r.workspace.current_tab_thread().is_some()
+                });
+            if on_commentable_doc && keymap.consume(ctx, commands::CommandId::AddComment) {
                 self.queue.push(A::AddComment);
             }
             if keymap.consume(ctx, commands::CommandId::FolderOpenParent) {
