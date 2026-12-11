@@ -82,7 +82,7 @@ pub enum Body {
         /// session: a call's arguments, a result past where it's cut. Its harness's to read;
         /// a session that lives with its harness writes none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        whole: Option<Value>,
+        whole: Option<Box<Value>>,
     },
     End {
         turn: Uuid,

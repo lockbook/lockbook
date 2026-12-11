@@ -244,7 +244,7 @@ impl Turn {
             turn,
             agent: None,
             item,
-            whole: (!whole.is_empty()).then_some(Value::Object(whole)),
+            whole: (!whole.is_empty()).then(|| Box::new(Value::Object(whole))),
         };
         let bodies = match &entry.body {
             chat::Body::User { text, .. } => {
@@ -360,6 +360,10 @@ pub fn chat(buffer: &Buffer) -> Chat {
     // calls wait here for their results: the line that began each, and what was asked
     let mut calls: HashMap<&str, (&Line, &str, Option<&Value>)> = HashMap::new();
     for line in buffer.lines() {
+        let whole = match &line.body {
+            Body::Item { whole, .. } => whole.as_deref(),
+            _ => None,
+        };
         let body = match &line.body {
             Body::Fork { seed, .. } => {
                 chat::Body::User { text: seed.clone(), mentions: Vec::new() }
@@ -367,7 +371,7 @@ pub fn chat(buffer: &Buffer) -> Chat {
             Body::Start { prompt, .. } => {
                 chat::Body::User { text: prompt.clone(), mentions: Vec::new() }
             }
-            Body::Item { agent: None, item, whole, .. } => match item {
+            Body::Item { agent: None, item, .. } => match item {
                 Item::Said { text, model } => chat::Body::Assistant {
                     text: text.clone(),
                     thinking: String::new(),
@@ -376,7 +380,7 @@ pub fn chat(buffer: &Buffer) -> Chat {
                     interrupted: false,
                 },
                 Item::Call { call, name, .. } => {
-                    calls.insert(call, (line, name, whole.as_ref()));
+                    calls.insert(call, (line, name, whole));
                     continue;
                 }
                 Item::Result { call, ok, detail } => {
@@ -393,7 +397,7 @@ pub fn chat(buffer: &Buffer) -> Chat {
                     if let Some(echo) = asking.and_then(|asking| asking.get("echo")) {
                         extra.insert("echo".into(), echo.clone());
                     }
-                    if let Some(file) = whole.as_ref().and_then(|whole| whole.get("file")) {
+                    if let Some(file) = whole.and_then(|whole| whole.get("file")) {
                         extra.insert("file".into(), file.clone());
                     }
                     // the call's line names the entry, as its id is the call's on the wire
@@ -409,7 +413,7 @@ pub fn chat(buffer: &Buffer) -> Chat {
                                 .unwrap_or_else(|| json!({})),
                             result,
                             ok: *ok,
-                            server: kept(&asking.cloned(), "server").unwrap_or(false),
+                            server: kept(asking, "server").unwrap_or(false),
                         },
                         extra,
                     });
@@ -429,8 +433,8 @@ pub fn chat(buffer: &Buffer) -> Chat {
 }
 
 /// Something an item's `whole` kept.
-fn kept<T: serde::de::DeserializeOwned>(whole: &Option<Value>, key: &str) -> Option<T> {
-    let value = whole.as_ref()?.get(key)?;
+fn kept<T: serde::de::DeserializeOwned>(whole: Option<&Value>, key: &str) -> Option<T> {
+    let value = whole?.get(key)?;
     serde_json::from_value(value.clone()).ok()
 }
 
