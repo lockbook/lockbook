@@ -131,7 +131,10 @@ async fn only_the_host_sends() {
 
     let refused = say(&lb, id, "me too", &other).await;
     let Err(Error::Thread(why)) = refused else { panic!("another device sent: {refused:?}") };
-    assert!(why.contains("device mac") && why.contains("Fork"), "{why}");
+    assert!(
+        why.contains("another device") && why.contains("Fork") && !why.contains("mac"),
+        "{why}"
+    );
     assert_eq!(read(&lb, id).await.unwrap(), before, "a refused message leaves no trace");
 }
 

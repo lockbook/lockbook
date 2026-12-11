@@ -315,8 +315,8 @@ pub fn show(
 
     // 5. Bottom dock: DS Composer (host / unstarted) or DS Fork Bar (other device).
     match host {
-        Host::Elsewhere { by, device } => {
-            paint_fork_dock(ui, ds, thread, dock_rect, &by, &device);
+        Host::Elsewhere { by, .. } => {
+            paint_fork_dock(ui, ds, thread, dock_rect, &by);
         }
         Host::Nobody | Host::Here => {
             paint_composer_dock(ui, ds, thread, dock_rect, text_h, composer_id, send_pressed);
@@ -494,7 +494,7 @@ fn paint_turn(
 
     p_sh.paint(ui.painter(), pos2(bubble_r.left() + PROMPT_PAD_X, bubble_r.top() + PROMPT_PAD_TOP));
 
-    // Matched DS hover tooltip with full turn metadata (including device & model)
+    // Matched DS hover tooltip with turn metadata (time, agent, model & thinking)
     if bubble_resp.hovered() {
         let meta_tip = turn_meta_tooltip(&row.view, agent);
         ds::show_tooltip(ui.ctx(), ds, &bubble_resp, &meta_tip, None);
@@ -1388,8 +1388,16 @@ fn paint_composer_dock(
     }
 }
 
+fn fork_dock_title(by: &str) -> String {
+    if by.is_empty() {
+        "Session hosted on another device".to_string()
+    } else {
+        format!("Session hosted by @{by} on another device")
+    }
+}
+
 fn paint_fork_dock(
-    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: Rect, by: &str, device: &str,
+    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: Rect, by: &str,
 ) {
     let el = ds.el();
     let radius = el.corner.surface_radius();
@@ -1439,7 +1447,7 @@ fn paint_fork_dock(
     // Left host info
     let text_left = rect.left() + 14.0;
     let text_w = (btn_r.left() - 12.0 - text_left).max(80.0);
-    let title = format!("Session hosted on @{by}'s {device}");
+    let title = fork_dock_title(by);
     let (t_sh, t_m) = prepare_custom(
         ui.ctx(),
         &title,
@@ -1559,9 +1567,7 @@ fn turn_meta_tooltip(view: &TurnView, agent: &str) -> String {
         .model
         .as_deref()
         .map_or_else(|| "Default".to_string(), model_name);
-    let device =
-        if view.device.is_empty() { String::new() } else { format!(" from {}", view.device) };
-    format!("Sent {}{device} · {agent} · {model} · Thinking: {effort}", clock(view.started))
+    format!("Sent {} · {agent} · {model} · Thinking: {effort}", clock(view.started))
 }
 
 fn clock(ms: i64) -> String {
@@ -1633,6 +1639,30 @@ mod tests {
         assert_eq!(both.strips_top, 578.0);
         assert_eq!(700.0 - (both.strips_top + both.strips_h), 6.0);
         assert_eq!(both.strips_top - both.turns_bottom, 14.0);
+    }
+
+    #[test]
+    fn thread_ui_omits_machine_hostname() {
+        let view = TurnView {
+            id: Uuid::new_v4(),
+            by: "travis".into(),
+            device: "Traviss-MacBook-Pro".into(),
+            prompt: "hello".into(),
+            started: 1_700_000_000_000,
+            ended: None,
+            last_activity: 1_700_000_000_000,
+            model: Some("claude-sonnet-5-5".into()),
+            effort: Some("high".into()),
+            steps: vec![],
+            answer: String::new(),
+        };
+        let tip = turn_meta_tooltip(&view, "Claude Code");
+        assert!(!tip.contains("Traviss-MacBook-Pro"), "tooltip leaked hostname: {tip}");
+        assert!(tip.contains("Claude Code") && tip.contains("Sonnet 5.5") && tip.contains("High"));
+
+        let title = fork_dock_title("travis");
+        assert_eq!(title, "Session hosted by @travis on another device");
+        assert_eq!(fork_dock_title(""), "Session hosted on another device");
     }
 
     #[test]

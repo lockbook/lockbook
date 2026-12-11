@@ -151,8 +151,8 @@ pub async fn send<S: Server, D: LocalDocuments>(
         && (s.by != me.by || s.device != me.device)
     {
         return Err(Error::Thread(format!(
-            "This thread's session is on {}'s device {}. Fork it to continue here.",
-            s.by, s.device
+            "This thread's session is hosted by {} on another device. Fork it to continue here.",
+            s.by
         )));
     }
     // a session stays with the harness that began it

@@ -135,9 +135,9 @@ pub fn seed(buffer: &Buffer) -> String {
     let mut seed = String::from("<thread-history>\n");
     match buffer.session() {
         Some(s) => seed.push_str(&format!(
-            "This conversation continues a thread that ran as a session on {}'s device {}, in \
+            "This conversation continues a thread that ran as a session for {} in \
              {}. That session isn't available here, so this is its record",
-            s.by, s.device, s.cwd
+            s.by, s.cwd
         )),
         None => seed.push_str("This conversation continues an earlier thread. This is its record"),
     }
@@ -232,7 +232,8 @@ mod tests {
 
         let seed = seed(&buffer);
         assert!(seed.starts_with("<thread-history>\n") && seed.ends_with("</thread-history>"));
-        assert!(seed.contains("parth's device parth-mac, in /work/repo"));
+        assert!(seed.contains("session for parth in /work/repo"));
+        assert!(!seed.contains("parth-mac"));
         assert!(seed.contains("## parth asked\n\nFix the race.\n"));
         assert!(seed.contains("Ran `cargo test` (it failed):\n1 failed\n"));
         assert!(seed.contains("Changed src/lib.rs (+4 −1)"));

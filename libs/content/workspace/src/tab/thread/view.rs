@@ -116,7 +116,7 @@ impl Thread {
                 Rect::from_min_size(pos2(lay.left, turns.bottom()), vec2(lay.width, notes_height));
             self.show_notes(ui, &t, notes);
             match host {
-                Host::Elsewhere { by, device } => self.show_fork(ui, &t, box_rect, &by, &device),
+                Host::Elsewhere { by, .. } => self.show_fork(ui, &t, box_rect, &by),
                 _ => {
                     self.show_box(ui, &t, box_rect, text_height, composer_id, send);
                     self.composer.show_completions(ui);
@@ -455,7 +455,7 @@ impl Thread {
 impl Thread {
     /// What stands in for the message box where the session is another device's: whose it is,
     /// and the way to continue from here.
-    fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
+    fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str) {
         paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
         let inner = rect.shrink2(vec2(BOX_PAD, Space::Sm.pts()));
 
@@ -481,7 +481,11 @@ impl Thread {
             self.fork();
         }
 
-        let whose = format!("This session is on {by}'s {device}.");
+        let whose = if by.is_empty() {
+            "This session is on another device.".to_string()
+        } else {
+            format!("This session is hosted by {by} on another device.")
+        };
         let whose = GlyphonLabel::new(&whose, t.neutral_fg_secondary())
             .font_size(TRACE_SIZE)
             .max_width(button.left() - Space::Sm.pts() - inner.left())
