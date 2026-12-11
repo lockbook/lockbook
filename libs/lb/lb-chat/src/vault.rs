@@ -2,7 +2,7 @@
 //! the vault, every one of them behind the territory and none of them asking.
 //! A walled path reads as nonexistent; creating or moving onto one ends the
 //! run instead of answering, so a name collision cannot leak a name. The
-//! chat's own file reads as nonexistent too, and its path is refused.
+//! thread's own file reads as nonexistent too, and its path is refused.
 
 use std::time::{Duration, Instant};
 
@@ -10,18 +10,17 @@ use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat};
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
-use lb_rs::model::chat::{Body, Chat, Mention};
 use lb_rs::model::errors::LbErrKind;
 use lb_rs::model::file::File;
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::path_ops::Filter;
+use lb_rs::model::thread::{Body, Buffer, Item};
 use resvg::{tiny_skia, usvg};
 use serde_json::{Value, json};
 
 use crate::context::truncate;
 use crate::territory::{Territory, normalize};
 use crate::tools::{ToolOutcome, Tools, pictured};
-use crate::transcribe::{SIDECAR, recorded, transcribe, transcriber};
 use crate::web;
 use crate::wire::{Call, Media, PDF, ToolSchema};
 
@@ -36,30 +35,26 @@ const PAGE: usize = 12 * 1024;
 const PDF_MAX: usize = 8 * 1024 * 1024;
 /// The size a picture is brought down to for a model: about a megapixel.
 const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
-/// Characters of a message's first line that name its section of a chat.
-const CHAT_HEADING: usize = 60;
+/// Characters of a message's first line that name its section of a thread.
+const THREAD_HEADING: usize = 60;
 const INDEX_TTL: Duration = Duration::from_secs(30);
 
 /// The note a folder keeps its standing instructions in.
 pub const INSTRUCTIONS: &str = "AGENTS.md";
 /// Bytes of one such note that reach the prompt.
 const INSTRUCTIONS_CAP: usize = 16 * 1024;
-/// What a web tool answers while the device is offline.
-const OFFLINE: &str = "the device is offline: the web cannot be reached until it is back";
+
+type Answer = Result<String, ToolOutcome>;
 
 pub struct VaultTools {
     lb: Lb,
-    /// The document holding the chat these tools serve.
-    chat: Uuid,
+    /// The document holding the thread these tools serve.
+    thread: Uuid,
     territory: Territory,
     index: Option<(Instant, Vec<Doc>)>,
-    /// Where a web search goes, if the user has set an engine up.
-    engine: Option<web::Engine>,
-    /// What people said and tools returned in this chat: where an address
-    /// has to have come from to be fetched.
+    /// What people said and tools returned in this thread: where an address
+    /// has to have come from to be downloaded.
     given: Vec<String>,
-    /// The app's own word that the network is out of reach.
-    offline: bool,
 }
 
 struct Doc {
@@ -68,13 +63,9 @@ struct Doc {
 }
 
 impl VaultTools {
-    pub fn new(lb: Lb, chat: Uuid) -> Self {
+    pub fn new(lb: Lb, thread: Uuid) -> Self {
         let (territory, given) = (Territory::default(), Vec::new());
-        Self { lb, chat, territory, index: None, engine: None, given, offline: false }
-    }
-
-    pub fn territory(&self) -> &Territory {
-        &self.territory
+        Self { lb, thread, territory, index: None, given }
     }
 
     fn file_at(&self, path: &str) -> Result<Option<File>, String> {
@@ -87,22 +78,31 @@ impl VaultTools {
 
     /// A file the model may touch. Walled and missing read the same.
     fn visible_file(&self, path: &str) -> Result<File, String> {
-        let missing = format!("{path} does not exist");
         if !self.territory.visible(path) {
-            return Err(if self.territory.walled(path) || !self.territory.allowed(path) {
-                outside_or_missing(&self.territory, path)
-            } else {
-                missing
-            });
+            return Err(outside_or_missing(&self.territory, path));
         }
-        self.file_at(path)?.ok_or(missing)
+        self.file_at(path)?.ok_or(format!("{path} does not exist"))
+    }
+
+    fn loose_file(&self, path: &str) -> Result<File, String> {
+        let file = self.visible_file(path)?;
+        if file.is_document() {
+            return Ok(file);
+        }
+        let inside = format!("{}/", path.trim_end_matches('/'));
+        let paths = self.lb.list_paths(None).map_err(|e| e.to_string())?;
+        let kept = |held: &String| held.starts_with(&inside) && !self.territory.visible(held);
+        match paths.iter().any(kept) {
+            true => Err(format!("{path} can't be moved or deleted whole; do it note by note")),
+            false => Ok(file),
+        }
     }
 
     /// What a file says, when it is text of any kind: a note, a CSV, JSON.
     fn text_of(&self, file: &File, path: &str) -> Result<String, String> {
         let bytes = self.lb.read_document(file.id).map_err(|e| e.to_string())?;
-        if path.ends_with(".chat") {
-            return Ok(chat_text(&Chat::parse(&bytes)));
+        if path.ends_with(".thread") {
+            return Ok(thread_text(&Buffer::new(&bytes)));
         }
         String::from_utf8(bytes).map_err(|_| format!("{path} is not text"))
     }
@@ -123,8 +123,8 @@ impl VaultTools {
                     continue;
                 }
                 let Ok(bytes) = self.lb.read_document(id) else { continue };
-                let text = if path.ends_with(".chat") {
-                    Chat::parse(&bytes).text()
+                let text = if path.ends_with(".thread") {
+                    thread_text(&Buffer::new(&bytes))
                 } else {
                     String::from_utf8_lossy(&bytes).into_owned()
                 };
@@ -135,13 +135,13 @@ impl VaultTools {
         &self.index.as_ref().expect("built").1
     }
 
-    fn search(&mut self, args: &Value) -> ToolOutcome {
+    fn search(&mut self, args: &Value) -> Answer {
         let query = str_arg(args, "query").trim().to_lowercase();
         let folder = str_arg(args, "folder");
         let folder = (!folder.is_empty()).then(|| normalize(&format!("{folder}/")));
         let words: Vec<&str> = query.split_whitespace().collect();
         if words.is_empty() {
-            return ToolOutcome::err("search needs a query");
+            return Err(ToolOutcome::err("search needs a query"));
         }
         let mut hits: Vec<(i32, String, String)> = Vec::new();
         for doc in self.index() {
@@ -174,7 +174,7 @@ impl VaultTools {
         }
         hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         if hits.is_empty() {
-            return ToolOutcome::ok("no matches");
+            return Ok("no matches".into());
         }
         let total = hits.len();
         let mut out: Vec<String> = hits
@@ -189,89 +189,48 @@ impl VaultTools {
         if total > SEARCH_HITS {
             out.push(format!("({} more; narrow the query or pass a folder)", total - SEARCH_HITS));
         }
-        ToolOutcome::ok(out.join("\n"))
+        Ok(out.join("\n"))
     }
 
-    fn read(&mut self, args: &Value) -> ToolOutcome {
+    fn read(&mut self, args: &Value) -> Answer {
         let path = normalize(&str_arg(args, "path"));
-        if recorded(&path) {
-            return match self.heard(&path) {
-                Ok(said) => ToolOutcome::ok(said),
-                Err(e) => ToolOutcome::err(e),
-            };
-        }
         if path.to_lowercase().ends_with(".pdf") {
-            return match self.pdf(&path) {
-                Ok(bytes) => {
-                    let kb = bytes.len().div_ceil(1024);
-                    ToolOutcome::ok(format!("{path} is a PDF, {kb} KB."))
-                }
-                Err(e) => ToolOutcome::err(e),
-            };
+            let kb = self.pdf(&path)?.len().div_ceil(1024);
+            return Ok(format!("{path} is a PDF, {kb} KB."));
         }
         if pictured(&path) {
-            return match self.pixels(&path) {
-                Ok(picture) => {
-                    let (w, h) = (picture.width(), picture.height());
-                    ToolOutcome::ok(format!("{path} is a picture, {w} by {h}."))
-                }
-                Err(e) => ToolOutcome::err(e),
-            };
+            let picture = self.pixels(&path)?;
+            let (w, h) = (picture.width(), picture.height());
+            return Ok(format!("{path} is a picture, {w} by {h}."));
         }
-        let file = match self.visible_file(&path) {
-            Ok(f) => f,
-            Err(e) => return ToolOutcome::err(e),
-        };
-        let text = match self.text_of(&file, &path) {
-            Ok(t) => t,
-            Err(e) => return ToolOutcome::err(e),
-        };
+        let file = self.visible_file(&path)?;
+        let text = self.text_of(&file, &path)?;
         let section = str_arg(args, "section");
         if !section.is_empty() {
             return match section_of(&text, &section) {
-                Some(s) => ToolOutcome::ok(s),
+                Some(s) => Ok(s),
                 None if headings(&text).is_empty() => {
-                    ToolOutcome::err(format!("{path} has no headings; read it without section"))
+                    Err(format!("{path} has no headings; read it without section").into())
                 }
-                None => ToolOutcome::err(format!(
-                    "no heading matching {section:?}; headings:\n{}",
-                    outline(&text)
-                )),
+                None => {
+                    let outline = outline(&text);
+                    Err(format!("no heading matching {section:?}; headings:\n{outline}").into())
+                }
             };
         }
         // With no headings to read by, a long file is read a page at a time.
         let line = args.get("line").and_then(Value::as_u64).unwrap_or(0) as usize;
         if line > 1 || (text.len() > LONG_NOTE && headings(&text).is_empty()) {
-            return ToolOutcome::ok(page(&path, &text, line.max(1)));
+            return Ok(page(&path, &text, line.max(1)));
         }
         if text.len() > LONG_NOTE {
-            return ToolOutcome::ok(format!(
+            return Ok(format!(
                 "{path} is long ({} chars). Headings:\n{}\nRead one with the section argument.",
                 text.chars().count(),
                 outline(&text)
             ));
         }
-        ToolOutcome::ok(text)
-    }
-
-    /// What is said in the recording at `path`: from the transcript note
-    /// beside it, written the first time it is asked for.
-    fn heard(&mut self, path: &str) -> Result<String, String> {
-        let file = self.visible_file(path)?;
-        let beside = format!("{path}{SIDECAR}");
-        if let Ok(Some(note)) = self.file_at(&beside) {
-            return self.text_of(&note, &beside);
-        }
-        let (provider, model) = transcriber(&self.lb)
-            .ok_or("no provider that transcribes recordings is set up; OpenAI does")?;
-        let bytes = self.lb.read_document(file.id).map_err(|e| e.to_string())?;
-        let said = transcribe(&provider, model, &file.name, bytes)?;
-        let note = self.lb.create_at_path(&beside).map_err(|e| e.to_string())?;
-        self.lb
-            .write_document(note.id, said.as_bytes())
-            .map_err(|e| e.to_string())?;
-        self.index = None;
-        Ok(said)
+        Ok(text)
     }
 
     /// The PDF at `path`, if it is small enough to send whole.
@@ -306,25 +265,9 @@ impl VaultTools {
         image::load_from_memory(&png).map_err(|_| unreadable())
     }
 
-    fn web_search(&mut self, args: &Value) -> ToolOutcome {
-        if self.offline {
-            return ToolOutcome::err(OFFLINE);
-        }
-        let Some(engine) = &self.engine else {
-            return ToolOutcome::err(format!("no search engine is set up in {}", web::ENGINES));
-        };
-        match engine.search(&str_arg(args, "query")) {
-            Ok(found) => ToolOutcome::ok(found),
-            Err(e) => ToolOutcome::err(e),
-        }
-    }
-
     /// An address the model composed could carry what it has read out with
     /// it, so only one that was given to it is reached.
     fn given_url(&self, args: &Value) -> Result<String, ToolOutcome> {
-        if self.offline {
-            return Err(ToolOutcome::err(OFFLINE));
-        }
         let url = str_arg(args, "url");
         let bare = url.trim_end_matches('/');
         if bare.is_empty() || !self.given.iter().any(|text| text.contains(bare)) {
@@ -335,75 +278,36 @@ impl VaultTools {
         Ok(url)
     }
 
-    fn fetch(&mut self, args: &Value) -> ToolOutcome {
-        let url = match self.given_url(args) {
-            Ok(url) => url,
-            Err(refused) => return refused,
-        };
-        let start = args.get("start").and_then(Value::as_u64).unwrap_or(0);
-        match web::fetch(&url, start as usize) {
-            Ok(text) => ToolOutcome::ok(text),
-            Err(e) => ToolOutcome::err(e),
-        }
-    }
-
     /// Keeps the file at a web address: at `to` when asked, else in the
-    /// chat's imports folder under the name it came with.
-    fn download(&mut self, args: &Value) -> ToolOutcome {
-        let url = match self.given_url(args) {
-            Ok(url) => url,
-            Err(refused) => return refused,
-        };
-        let (name, bytes) = match web::download(&url) {
-            Ok(got) => got,
-            Err(e) => return ToolOutcome::err(e),
-        };
+    /// thread's imports folder under the name it came with.
+    fn download(&mut self, args: &Value) -> Answer {
+        let url = self.given_url(args)?;
+        let (name, bytes) = web::download(&url)?;
         let to = str_arg(args, "to");
-        let kept = if to.is_empty() {
-            self.keep(&name, &bytes)
+        let path = if to.is_empty() {
+            self.keep(&name, &bytes)?
         } else {
-            let to = normalize(&to);
-            if to.ends_with('/') {
-                return ToolOutcome::err(
-                    "to must be the full destination path, including the name",
-                );
-            }
-            if let Some(blocked) = self.target_blocked(&to) {
-                return blocked;
-            }
-            self.lb
-                .create_at_path(&to)
-                .and_then(|file| self.lb.write_document(file.id, &bytes))
-                .map(|()| to)
-                .map_err(|e| e.to_string())
+            let to = self.free(&to)?;
+            let file = self.lb.create_at_path(&to)?;
+            self.lb.write_document(file.id, &bytes)?;
+            to
         };
         self.index = None;
-        match kept {
-            Ok(path) => {
-                ToolOutcome::ok(format!("saved {path} ({} KB)", bytes.len().div_ceil(1024)))
-            }
-            Err(e) => ToolOutcome::err(e),
-        }
+        Ok(format!("saved {path} ({} KB)", bytes.len().div_ceil(1024)))
     }
 
-    fn list(&mut self, args: &Value) -> ToolOutcome {
+    fn list(&mut self, args: &Value) -> Answer {
         let path = str_arg(args, "path");
         let path = if path.is_empty() {
             self.territory.working_dir.clone()
         } else {
             normalize(&format!("{path}/"))
         };
-        let file = match self.visible_file(&path) {
-            Ok(f) => f,
-            Err(e) => return ToolOutcome::err(e),
-        };
+        let file = self.visible_file(&path)?;
         if file.file_type != FileType::Folder {
-            return ToolOutcome::err(format!("{path} is a document; read it instead"));
+            return Err(format!("{path} is a document; read it instead").into());
         }
-        let mut children = match self.lb.get_children(&file.id) {
-            Ok(c) => c,
-            Err(e) => return ToolOutcome::err(e.to_string()),
-        };
+        let mut children = self.lb.get_children(&file.id)?;
         children.retain(|c| self.territory.visible(&format!("{path}{}", c.name)));
         children.sort_by(|a, b| {
             (b.file_type == FileType::Folder)
@@ -426,184 +330,147 @@ impl VaultTools {
             lines.push(format!("({} more; search instead)", total - LIST_CAP));
         }
         if lines.is_empty() {
-            return ToolOutcome::ok("(empty)");
+            return Ok("(empty)".into());
         }
-        ToolOutcome::ok(lines.join("\n"))
+        Ok(lines.join("\n"))
     }
 
-    fn edit(&mut self, args: &Value) -> ToolOutcome {
+    fn edit(&mut self, args: &Value) -> Answer {
         let path = normalize(&str_arg(args, "path"));
         let old = str_arg(args, "old");
         let new = str_arg(args, "new");
         let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
         if old.is_empty() {
-            return ToolOutcome::err("old must not be empty; use create for a new note");
+            return Err(ToolOutcome::err("old must not be empty; use create for a new note"));
         }
-        let file = match self.visible_file(&path) {
-            Ok(f) => f,
-            Err(e) => return ToolOutcome::err(e),
-        };
-        if path.ends_with(".chat") {
-            return ToolOutcome::err(format!("{path} is not an editable note"));
+        let file = self.visible_file(&path)?;
+        if path.ends_with(".thread") {
+            return Err(format!("{path} is not an editable note").into());
         }
         for _ in 0..8 {
-            let (hmac, bytes) = match self.lb.read_document_with_hmac(file.id) {
-                Ok(r) => r,
-                Err(e) => return ToolOutcome::err(e.to_string()),
-            };
-            let Ok(text) = String::from_utf8(bytes) else {
-                return ToolOutcome::err(format!("{path} is not text"));
-            };
+            let (hmac, bytes) = self.lb.read_document_with_hmac(file.id)?;
+            let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not text"))?;
             let count = text.matches(&old).count();
             if count == 0 {
-                return ToolOutcome::err("old text not found; read the note and copy it exactly");
+                let missing = "old text not found; read the note and copy it exactly";
+                return Err(ToolOutcome::err(missing));
             }
             if count > 1 && !all {
-                return ToolOutcome::err(format!(
-                    "old text appears {count} times; include more context or pass all"
-                ));
+                let many = "include more context or pass all";
+                return Err(format!("old text appears {count} times; {many}").into());
             }
             let edited = if all { text.replace(&old, &new) } else { text.replacen(&old, &new, 1) };
             match self.lb.safe_write(file.id, hmac, edited.as_bytes(), None) {
                 Ok(_) => {
                     self.index = None;
-                    return ToolOutcome::ok(format!(
-                        "edited {path} ({count} replacement{})",
-                        if count == 1 { "" } else { "s" }
-                    ));
+                    let plural = if count == 1 { "" } else { "s" };
+                    return Ok(format!("edited {path} ({count} replacement{plural})"));
                 }
                 Err(e) if e.kind == LbErrKind::ReReadRequired => continue,
-                Err(e) => return ToolOutcome::err(e.to_string()),
+                Err(e) => return Err(e.into()),
             }
         }
-        ToolOutcome::err("the note kept changing; try again")
+        Err(ToolOutcome::err("the note kept changing; try again"))
     }
 
-    fn create(&mut self, args: &Value) -> ToolOutcome {
-        let path = normalize(&str_arg(args, "path"));
-        let text = str_arg(args, "text");
-        if path.ends_with('/') {
-            return ToolOutcome::err(
-                "create makes notes; folders appear when a note is created inside them",
-            );
-        }
-        if let Some(blocked) = self.target_blocked(&path) {
-            return blocked;
-        }
-        let file = match self.lb.create_at_path(&path) {
-            Ok(f) => f,
-            Err(e) => return ToolOutcome::err(e.to_string()),
-        };
-        if let Err(e) = self.lb.write_document(file.id, text.as_bytes()) {
-            return ToolOutcome::err(e.to_string());
-        }
+    fn create(&mut self, args: &Value) -> Answer {
+        let path = self.free(&str_arg(args, "path"))?;
+        let file = self.lb.create_at_path(&path)?;
+        self.lb
+            .write_document(file.id, str_arg(args, "text").as_bytes())?;
         self.index = None;
-        ToolOutcome::ok(format!("created {path}"))
+        Ok(format!("created {path}"))
     }
 
-    fn mv(&mut self, args: &Value) -> ToolOutcome {
+    fn mv(&mut self, args: &Value) -> Answer {
         let path = normalize(&str_arg(args, "path"));
-        let to = normalize(&str_arg(args, "to"));
-        let file = match self.visible_file(&path) {
-            Ok(f) => f,
-            Err(e) => return ToolOutcome::err(e),
-        };
-        if to.ends_with('/') {
-            return ToolOutcome::err("to must be the full destination path, including the name");
-        }
-        if let Some(blocked) = self.target_blocked(&to) {
-            return blocked;
-        }
-        let (dir, name) = to
-            .rsplit_once('/')
-            .map(|(d, n)| (format!("{d}/"), n.to_string()))
-            .unwrap_or(("/".into(), to.clone()));
+        let file = self.loose_file(&path)?;
+        let to = self.free(&str_arg(args, "to"))?;
+        let (dir, name) = to.rsplit_once('/').unwrap_or_default();
+        let dir = format!("{dir}/");
         let parent = match self.lb.get_by_path(&dir) {
-            Ok(f) => f,
-            Err(_) => match self.lb.create_at_path(&dir) {
-                Ok(f) => f,
-                Err(e) => return ToolOutcome::err(e.to_string()),
-            },
+            Ok(parent) => parent,
+            Err(_) => self.lb.create_at_path(&dir)?,
         };
         if parent.id != file.parent {
-            if let Err(e) = self.lb.move_file(&file.id, &parent.id) {
-                return ToolOutcome::err(e.to_string());
-            }
+            self.lb.move_file(&file.id, &parent.id)?;
         }
         if name != file.name {
-            if let Err(e) = self.lb.rename_file(&file.id, &name) {
-                return ToolOutcome::err(e.to_string());
-            }
+            self.lb.rename_file(&file.id, name)?;
         }
         self.index = None;
-        ToolOutcome::ok(format!("moved {path} to {to}"))
+        Ok(format!("moved {path} to {to}"))
     }
 
-    /// Nothing for a free, in-territory path; otherwise what stops it. A
-    /// walled target aborts the run so a collision cannot reveal a name.
-    fn target_blocked(&self, path: &str) -> Option<ToolOutcome> {
-        if self.territory.walled(path) {
-            return Some(ToolOutcome::Abort {
+    /// The path to write a new file at, where it is free and in territory;
+    /// otherwise what stops it. A walled target aborts the run so a collision
+    /// cannot reveal a name.
+    fn free(&self, path: &str) -> Result<String, ToolOutcome> {
+        let path = normalize(path);
+        if path.ends_with('/') {
+            return Err(ToolOutcome::err("the path must name the note, not a folder"));
+        }
+        if self.territory.walled(&path) {
+            return Err(ToolOutcome::Abort {
                 text: format!("the agent tried to write to {path}, which is kept away from agents"),
             });
         }
-        if !self.territory.allowed(path) {
-            return Some(ToolOutcome::err(outside_or_missing(&self.territory, path)));
+        if !self.territory.allowed(&path) {
+            return Err(outside_or_missing(&self.territory, &path).into());
         }
-        if self.territory.own(path) {
-            return Some(ToolOutcome::err(format!("{path} is taken; choose another path")));
+        if self.territory.own(&path) {
+            return Err(format!("{path} is taken; choose another path").into());
         }
-        match self.file_at(path) {
-            Ok(Some(_)) => Some(ToolOutcome::err(format!("{path} already exists"))),
-            Ok(None) => None,
-            Err(e) => Some(ToolOutcome::err(e)),
+        match self.file_at(&path)? {
+            Some(_) => Err(format!("{path} already exists").into()),
+            None => Ok(path),
         }
     }
 
-    fn delete(&mut self, args: &Value) -> ToolOutcome {
+    fn delete(&mut self, args: &Value) -> Answer {
         let path = normalize(&str_arg(args, "path"));
-        let file = match self.visible_file(&path) {
-            Ok(f) => f,
-            Err(e) => return ToolOutcome::err(e),
-        };
-        match self.lb.delete_file(&file.id) {
-            Ok(()) => {
-                self.index = None;
-                ToolOutcome::ok(format!("deleted {path}"))
-            }
-            Err(e) => ToolOutcome::err(e.to_string()),
-        }
+        let file = self.loose_file(&path)?;
+        self.lb.delete_file(&file.id)?;
+        self.index = None;
+        Ok(format!("deleted {path}"))
+    }
+
+    /// Beside the thread, where a pasted picture goes; a taken name gets a
+    /// number.
+    fn keep(&mut self, name: &str, bytes: &[u8]) -> Result<String, String> {
+        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, "bin"));
+        let folder = format!("{}imports/", self.territory.working_dir);
+        let taken = |path: &str| self.lb.get_by_path(path).is_ok();
+        let numbered = (2..).map(|n| format!("{folder}{stem}-{n}.{ext}"));
+        let mut paths = std::iter::once(format!("{folder}{name}")).chain(numbered);
+        let path = paths.find(|path| !taken(path)).unwrap_or_default();
+        let file = self.lb.create_at_path(&path).map_err(|e| e.to_string())?;
+        self.lb
+            .write_document(file.id, bytes)
+            .map_err(|e| e.to_string())?;
+        self.index = None;
+        Ok(path)
     }
 }
 
 impl Tools for VaultTools {
     fn schemas(&self) -> Vec<ToolSchema> {
-        let web = web::schemas(self.engine.is_some());
-        let download = web::download_schema();
-        schemas().into_iter().chain(web).chain([download]).collect()
+        schemas()
     }
 
-    fn prepare(&mut self, chat: &Chat, user: &str, working_dir: &str) {
-        let settings = chat.settings_for(user);
-        let mut territory = Territory::load(&self.lb, working_dir, &settings);
-        territory.own = self.lb.get_path_by_id(self.chat).ok();
+    fn prepare(&mut self, working_dir: &str, given: Vec<String>) {
+        let mut territory = Territory::load(&self.lb, working_dir);
+        territory.own = self.lb.get_path_by_id(self.thread).ok();
         if territory != self.territory {
             self.index = None;
         }
         self.territory = territory;
-        self.engine = web::Engine::load(&self.lb);
-        self.offline = self.lb.status().offline;
-        let given = chat.entries.iter().filter_map(|e| match &e.body {
-            Body::User { text, .. } => Some(text.clone()),
-            Body::Tool { result, .. } => Some(result.clone()),
-            _ => None,
-        });
-        self.given = given.collect();
+        self.given = given;
     }
 
     fn call(&mut self, call: &Call) -> ToolOutcome {
         let args = &call.args;
-        match call.name.as_str() {
+        let answer = match call.name.as_str() {
             "search" => self.search(args),
             "read" => self.read(args),
             "list" => self.list(args),
@@ -611,11 +478,10 @@ impl Tools for VaultTools {
             "create" => self.create(args),
             "move" => self.mv(args),
             "delete" => self.delete(args),
-            web::SEARCH => self.web_search(args),
-            web::FETCH => self.fetch(args),
-            web::DOWNLOAD => self.download(args),
-            other => ToolOutcome::err(format!("no tool named {other}")),
-        }
+            "download" => self.download(args),
+            other => Err(format!("no tool named {other}").into()),
+        };
+        answer.map_or_else(|refused| refused, ToolOutcome::ok)
     }
 
     /// Read whatever the territory is: these are the user's words to the
@@ -633,14 +499,6 @@ impl Tools for VaultTools {
                 (!text.trim().is_empty()).then(|| (path, truncate(text.trim(), INSTRUCTIONS_CAP)))
             })
             .collect()
-    }
-
-    fn file_of(&mut self, path: &str) -> Option<Uuid> {
-        self.visible_file(&normalize(path)).ok().map(|f| f.id)
-    }
-
-    fn path_of(&mut self, file: Uuid) -> Option<String> {
-        self.lb.get_path_by_id(file).ok()
     }
 
     /// At most about a megapixel: as JPEG, or PNG where it has an alpha.
@@ -668,39 +526,13 @@ impl Tools for VaultTools {
         };
         Some(Media { mime: mime.into(), data: base64::encode(bytes.into_inner()) })
     }
-
-    /// Beside the chat, where a pasted picture goes; a taken name gets a
-    /// number.
-    fn keep(&mut self, name: &str, bytes: &[u8]) -> Result<String, String> {
-        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, "bin"));
-        let folder = format!("{}imports/", self.territory.working_dir);
-        let taken = |path: &str| self.lb.get_by_path(path).is_ok();
-        let numbered = (2..).map(|n| format!("{folder}{stem}-{n}.{ext}"));
-        let mut paths = std::iter::once(format!("{folder}{name}")).chain(numbered);
-        let path = paths.find(|path| !taken(path)).unwrap_or_default();
-        let file = self.lb.create_at_path(&path).map_err(|e| e.to_string())?;
-        self.lb
-            .write_document(file.id, bytes)
-            .map_err(|e| e.to_string())?;
-        self.index = None;
-        Ok(path)
-    }
-
-    fn offline(&self) -> bool {
-        self.offline
-    }
-
-    fn locate(&mut self, mention: &Mention) -> String {
-        let moved = mention.id.and_then(|id| self.lb.get_path_by_id(id).ok());
-        moved.unwrap_or_else(|| mention.path.clone())
-    }
 }
 
 fn outside_or_missing(territory: &Territory, path: &str) -> String {
     if territory.walled(path) || territory.allowed(path) {
         format!("{path} does not exist")
     } else {
-        format!("{path} is outside this chat's folders ({})", territory.roots().join(", "))
+        format!("{path} is outside this thread's folder ({})", territory.working_dir)
     }
 }
 
@@ -742,10 +574,10 @@ fn page(path: &str, text: &str, line: usize) -> String {
     format!("{out}({where_})")
 }
 
-/// What search reads through: notes, text files, and chats. Read and edit
+/// What search reads through: notes, text files, and threads. Read and edit
 /// take any file that is text.
 fn is_text(path: &str) -> bool {
-    path.ends_with(".md") || path.ends_with(".txt") || path.ends_with(".chat")
+    path.ends_with(".md") || path.ends_with(".txt") || path.ends_with(".thread")
 }
 
 /// Byte offset of the first case-insensitive occurrence of `needle`.
@@ -790,11 +622,11 @@ fn snippet(text: &str, at: usize) -> String {
     s
 }
 
-/// Markdown headings outside fenced code, as `(level, text)`.
-fn headings(text: &str) -> Vec<(usize, &str)> {
+/// Markdown headings outside fenced code, as `(line, level, text)`.
+fn headings(text: &str) -> Vec<(usize, usize, &str)> {
     let mut out = Vec::new();
     let mut fenced = false;
-    for line in text.lines() {
+    for (at, line) in text.lines().enumerate() {
         if line.trim_start().starts_with("```") {
             fenced = !fenced;
             continue;
@@ -804,35 +636,38 @@ fn headings(text: &str) -> Vec<(usize, &str)> {
         }
         let level = line.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&level) && line[level..].starts_with(' ') {
-            out.push((level, line[level..].trim()));
+            out.push((at, level, line[level..].trim()));
         }
     }
     out
 }
 
-/// A chat as a note the tools can read by section: each message of a
+/// A thread as a note the tools can read by section: each message of a
 /// person's is a heading, dated and named for how it starts, over the
 /// replies and calls it led to.
-fn chat_text(chat: &Chat) -> String {
+fn thread_text(thread: &Buffer) -> String {
     let mut out = String::new();
-    for e in &chat.entries {
-        let when = chrono::DateTime::from_timestamp_millis(e.ts)
+    for turn in thread.turns() {
+        let when = chrono::DateTime::from_timestamp_millis(turn.start.ts)
             .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_default();
-        match &e.body {
-            Body::User { text, .. } => {
-                let line = text.lines().next().unwrap_or_default();
-                let opening: String = line.chars().take(CHAT_HEADING).collect();
-                out.push_str(&format!("## {when} {}: {opening}\n\n{text}\n\n", e.from));
+        let line = turn.prompt.lines().next().unwrap_or_default();
+        let opening: String = line.chars().take(THREAD_HEADING).collect();
+        let (by, text) = (&turn.start.by, turn.prompt);
+        out.push_str(&format!("## {when} {by}: {opening}\n\n{text}\n\n"));
+        for line in thread.lines() {
+            match &line.body {
+                Body::Item { turn: of, agent: None, item } if *of == turn.id => match item {
+                    Item::Said { text, .. } if !text.is_empty() => {
+                        out.push_str(&format!("{text}\n\n"))
+                    }
+                    Item::Call { name, title, .. } => {
+                        out.push_str(&format!("- `{name}` {title}\n\n"))
+                    }
+                    _ => {}
+                },
+                _ => {}
             }
-            Body::Assistant { text, .. } if !text.is_empty() => {
-                out.push_str(&format!("{text}\n\n"))
-            }
-            Body::Tool { name, args, ok, .. } => {
-                let status = if *ok { "ok" } else { "failed" };
-                out.push_str(&format!("- `{name}` {args} · {status}\n\n"));
-            }
-            _ => {}
         }
     }
     out
@@ -842,7 +677,7 @@ fn chat_text(chat: &Chat) -> String {
 fn outline(text: &str) -> String {
     let lines: Vec<String> = headings(text)
         .into_iter()
-        .map(|(level, h)| {
+        .map(|(_, level, h)| {
             let size = section_of(text, h).map_or(0, |s| s.len());
             format!("{}{h} ({size} bytes)", "  ".repeat(level - 1))
         })
@@ -850,50 +685,27 @@ fn outline(text: &str) -> String {
     if lines.is_empty() { "(no headings)".into() } else { lines.join("\n") }
 }
 
-/// The heading matching `section` and its body, up to the next heading of
-/// the same or a higher level.
-/// The section under the heading `section` names: the one that reads the
-/// same, else the only one that contains it.
+/// The section under the heading `section` names, up to the next heading of
+/// the same or a higher level: the one that reads the same, else the only
+/// one that contains it.
 fn section_of(text: &str, section: &str) -> Option<String> {
     let wanted = section.trim().trim_start_matches('#').trim().to_lowercase();
     let all = headings(text);
-    let named = |h: &&(usize, &str)| h.1.to_lowercase() == wanted;
-    let mut holding = all.iter().filter(|h| h.1.to_lowercase().contains(&wanted));
-    let wanted = match (all.iter().find(named), holding.next(), holding.next()) {
-        (Some(_), ..) => wanted,
-        (None, Some(only), None) if !wanted.is_empty() => only.1.to_lowercase(),
+    let named = |h: &&(usize, usize, &str)| h.2.to_lowercase() == wanted;
+    let mut holding = all.iter().filter(|h| h.2.to_lowercase().contains(&wanted));
+    let &(from, level, _) = match (all.iter().find(named), holding.next(), holding.next()) {
+        (Some(named), ..) => named,
+        (None, Some(only), None) if !wanted.is_empty() => only,
         _ => return None,
     };
-    let mut out: Vec<&str> = Vec::new();
-    let mut level = None;
-    let mut fenced = false;
-    for line in text.lines() {
-        let fence = line.trim_start().starts_with("```");
-        if fence {
-            fenced = !fenced;
-        }
-        let this =
-            if fenced || fence { 0 } else { line.bytes().take_while(|&b| b == b'#').count() };
-        let is_heading = (1..=6).contains(&this) && line[this..].starts_with(' ');
-        match level {
-            None => {
-                if is_heading && line[this..].trim().to_lowercase() == wanted {
-                    level = Some(this);
-                    out.push(line);
-                }
-            }
-            Some(l) => {
-                if is_heading && this <= l {
-                    break;
-                }
-                out.push(line);
-            }
-        }
-    }
-    level.map(|_| out.join("\n"))
+    let next = all
+        .iter()
+        .find(|&&(at, other, _)| at > from && other <= level);
+    let lines: Vec<&str> = text.lines().collect();
+    Some(lines[from..next.map_or(lines.len(), |&(at, ..)| at)].join("\n"))
 }
 
-pub fn schemas() -> Vec<ToolSchema> {
+fn schemas() -> Vec<ToolSchema> {
     let schema = |name: &str, description: &str, props: Value, required: &[&str]| ToolSchema {
         name: name.into(),
         description: description.into(),
@@ -916,7 +728,7 @@ pub fn schemas() -> Vec<ToolSchema> {
         ),
         schema(
             "read",
-            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A chat reads as a note with a heading per message. A picture, a drawing, or a PDF is shown to you; a recording is read as its transcript.",
+            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A thread reads as a note with a heading per message. A picture, a drawing, or a PDF is shown to you.",
             json!({
                 "path": { "type": "string", "description": "absolute path of the note" },
                 "section": { "type": "string", "description": "optional heading to read under; a distinct part of it is enough" },
@@ -959,6 +771,15 @@ pub fn schemas() -> Vec<ToolSchema> {
             json!({ "path": { "type": "string" } }),
             &["path"],
         ),
+        schema(
+            "download",
+            "Save a file from the web, such as a PDF, into the vault and answer with its path. Only an address the user gave, or one a search, a page, or a note contained.",
+            json!({
+                "url": { "type": "string", "description": "the file's address, starting with http" },
+                "to": { "type": "string", "description": "optional full path to save at, name included; the thread's imports folder otherwise" },
+            }),
+            &["url"],
+        ),
     ]
 }
 
@@ -968,20 +789,37 @@ mod tests {
 
     const NOTE: &str = "intro\n\n# Plan\n\nstep one\n\n## Details\n\nfine print\n\n```\n# not a heading\n```\n\n# Other\n\nend\n";
 
-    /// A chat reads as a note with a section per message, and a section
+    /// A thread reads as a note with a section per message, and a section
     /// answers to any part of its heading that no other heading has.
     #[test]
-    fn a_chat_has_a_section_for_each_message() {
-        use lb_rs::model::chat::{Entry, Usage};
-        let mut chat = Chat::default();
-        chat.push(Entry::user("u", "plan the Hartford trip\nwith the dog"));
-        chat.push(Entry::assistant("u", "Booked the sitter.", "m", Usage::default()));
-        chat.push(Entry::user("u", "now the Seattle talk"));
-        chat.push(Entry::assistant("u", "Rehearse twice.", "m", Usage::default()));
-        let text = chat_text(&chat);
+    fn a_thread_has_a_section_for_each_message() {
+        use lb_rs::model::thread::Line;
+        let mut thread = Buffer::default();
+        let mut push = |body| {
+            let line = Line { id: Uuid::new_v4(), ts: 0, by: "u".into(), device: "d".into(), body };
+            thread.push(line);
+        };
+        for (prompt, answer) in [
+            ("plan the Hartford trip\nwith the dog", "Booked the sitter."),
+            ("now the Seattle talk", "Rehearse twice."),
+        ] {
+            let turn = Uuid::new_v4();
+            push(Body::Start {
+                turn,
+                prompt: prompt.into(),
+                checkout: None,
+                model: None,
+                effort: None,
+                permission: None,
+                from: None,
+            });
+            let item = Item::Said { text: answer.into(), model: "m".into() };
+            push(Body::Item { turn, agent: None, item });
+        }
+        let text = thread_text(&thread);
         let found = headings(&text);
         assert_eq!(found.len(), 2);
-        assert!(found[0].1.ends_with("u: plan the Hartford trip"), "{}", found[0].1);
+        assert!(found[0].2.ends_with("u: plan the Hartford trip"), "{}", found[0].2);
         let hartford = section_of(&text, "hartford").unwrap();
         assert!(hartford.contains("with the dog") && hartford.contains("Booked the sitter."));
         assert!(!hartford.contains("Seattle"));
@@ -1030,7 +868,8 @@ mod tests {
     #[test]
     fn the_tools_on_offer() {
         let names: Vec<String> = schemas().into_iter().map(|s| s.name).collect();
-        assert_eq!(names, ["search", "read", "list", "edit", "create", "move", "delete"]);
+        let offered = ["search", "read", "list", "edit", "create", "move", "delete", "download"];
+        assert_eq!(names, offered);
     }
 
     #[test]

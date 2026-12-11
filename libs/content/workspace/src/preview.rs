@@ -105,7 +105,6 @@ impl Headless {
             ),
             previews: LinkPreviews::new(ctx.clone(), http, live.persistence.clone()),
             watched: false,
-            threads: Default::default(),
             ..live.clone()
         };
 

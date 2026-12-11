@@ -79,7 +79,7 @@ async fn a_first_message_begins_a_session_and_the_next_resumes_it() {
         items(&buffer),
         [
             &Item::Thought { text: "hm".into() },
-            &Item::Call { call: "toolu_1".into(), name: "Bash".into(), title: "ls".into() },
+            &Item::call("toolu_1", "Bash", "ls"),
             &Item::Result { call: "toolu_1".into(), ok: true, detail: command },
             &Item::Said { text: "heard 0 earlier: hello".into(), model: "claude-fake-1".into() },
         ]

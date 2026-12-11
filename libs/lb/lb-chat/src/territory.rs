@@ -1,40 +1,30 @@
-//! Where a chat's agent may roam: an include list minus an exclude list,
-//! exclude winning at any depth. Dotted names are always out, and so is
-//! anything a `.agentignore` file walls off below the folder it sits in. A
-//! walled path does not exist as far as the model is concerned, and neither
-//! does the chat's own file.
+//! Where a thread's agent may roam: the folder the thread is in. Dotted
+//! names are always out, and so is anything a `.agentignore` file walls off
+//! below the folder it sits in. A walled path does not exist as far as the
+//! model is concerned, and neither does the thread's own file.
 
 use lb_rs::blocking::Lb;
-use lb_rs::model::chat::Settings;
 
 pub const IGNORE_FILE: &str = ".agentignore";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Territory {
-    /// The chat's folder, with a trailing slash. Always included.
+    /// The thread's folder, with a trailing slash.
     pub working_dir: String,
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
     /// `(folder with a trailing slash, patterns relative to it)`.
     pub ignores: Vec<(String, Vec<String>)>,
-    /// The chat's own file, which its tools never see.
+    /// The thread's own file, which its tools never see.
     pub own: Option<String>,
 }
 
 impl Territory {
-    pub fn new(working_dir: &str, settings: &Settings) -> Self {
-        Self {
-            working_dir: folder(working_dir),
-            include: settings.include.iter().map(|p| normalize(p)).collect(),
-            exclude: settings.exclude.iter().map(|p| normalize(p)).collect(),
-            ignores: Vec::new(),
-            own: None,
-        }
+    pub fn new(working_dir: &str) -> Self {
+        Self { working_dir: folder(working_dir), ignores: Vec::new(), own: None }
     }
 
     /// Reads every `.agentignore` in the vault.
-    pub fn load(lb: &Lb, working_dir: &str, settings: &Settings) -> Self {
-        let mut territory = Self::new(working_dir, settings);
+    pub fn load(lb: &Lb, working_dir: &str) -> Self {
+        let mut territory = Self::new(working_dir);
         for file in lb.list_metadatas().unwrap_or_default() {
             if file.name != IGNORE_FILE || !file.is_document() {
                 continue;
@@ -56,43 +46,29 @@ impl Territory {
         self.allowed(path) && !self.walled(path) && !self.own(path)
     }
 
-    /// `path` is the chat's own file.
+    /// `path` is the thread's own file.
     pub fn own(&self, path: &str) -> bool {
         let path = normalize(path);
         self.own.as_deref() == Some(path.trim_end_matches('/'))
     }
 
-    /// `path` is inside the include set.
+    /// `path` is inside the thread's folder.
     pub fn allowed(&self, path: &str) -> bool {
         let path = normalize(path);
-        under(&path, &self.working_dir) || self.include.iter().any(|root| under(&path, root))
+        let dir = self.working_dir.trim_end_matches('/');
+        path == dir || path.starts_with(&self.working_dir)
     }
 
-    /// `path` is behind a wall no chat can lift: dotted, excluded, or ignored.
+    /// `path` is behind a wall no thread can lift: dotted or ignored.
     pub fn walled(&self, path: &str) -> bool {
         let path = normalize(path);
         if path.split('/').any(|seg| seg.starts_with('.')) {
-            return true;
-        }
-        if self.exclude.iter().any(|root| under(&path, root)) {
             return true;
         }
         self.ignores.iter().any(|(dir, patterns)| {
             path.strip_prefix(dir.as_str())
                 .is_some_and(|rest| patterns.iter().any(|p| pattern_matches(p, rest)))
         })
-    }
-
-    /// The roots the prompt names, working directory first.
-    pub fn roots(&self) -> Vec<String> {
-        let mut roots = vec![self.working_dir.clone()];
-        roots.extend(
-            self.include
-                .iter()
-                .filter(|r| !under(r, &self.working_dir))
-                .cloned(),
-        );
-        roots
     }
 }
 
@@ -121,16 +97,6 @@ fn folder(path: &str) -> String {
         s.push('/');
     }
     s
-}
-
-/// `root` ending in `/` covers itself and everything below; otherwise it
-/// names one file.
-fn under(path: &str, root: &str) -> bool {
-    if let Some(dir) = root.strip_suffix('/') {
-        path == dir || path == root || path.starts_with(root)
-    } else {
-        path == root || path.strip_suffix('/') == Some(root)
-    }
 }
 
 fn parse_ignore(text: &str) -> Vec<String> {
@@ -165,13 +131,7 @@ mod tests {
     use super::*;
 
     fn territory() -> Territory {
-        let settings = Settings {
-            model: None,
-            include: vec!["/team/".into(), "/single.md".into()],
-            exclude: vec!["/team/drafts/".into()],
-            effort: None,
-        };
-        let mut t = Territory::new("/home/", &settings);
+        let mut t = Territory::new("/team/");
         t.ignores.push((
             "/team/".into(),
             parse_ignore("# secrets\nprod-secrets/\n*.key\nnotes/private*.md\n"),
@@ -180,53 +140,54 @@ mod tests {
     }
 
     #[test]
-    fn working_dir_and_includes_are_allowed_everything_else_is_not() {
+    fn the_working_dir_is_allowed_everything_else_is_not() {
         let t = territory();
-        assert!(t.visible("/home/todo.md"));
-        assert!(t.visible("/home/deep/er/note.md"));
-        assert!(t.visible("/team/plan.md"));
-        assert!(t.visible("/single.md"));
+        assert!(t.visible("/team/todo.md"));
+        assert!(t.visible("/team/deep/er/note.md"));
+        assert!(t.visible("/team"));
         assert!(!t.visible("/elsewhere/note.md"));
+        assert!(!t.visible("/teammate/note.md"));
         assert!(!t.visible("/"));
         assert!(!t.walled("/elsewhere/note.md"));
+        assert!(Territory::new("/").visible("/elsewhere/note.md"));
     }
 
     #[test]
     fn walls_beat_grants_at_any_depth() {
         let t = territory();
-        assert!(t.walled("/team/drafts/x.md"));
         assert!(t.walled("/team/prod-secrets/keys.md"));
         assert!(t.walled("/team/prod-secrets/"));
         assert!(t.walled("/team/api.key"));
         assert!(t.walled("/team/notes/private-journal.md"));
         assert!(!t.walled("/team/notes/public.md"));
-        assert!(t.walled("/home/.agent/providers/x.json"));
-        assert!(t.walled("/home/.agentignore"));
-        assert!(!t.visible("/team/drafts/x.md"));
+        assert!(t.walled("/team/.agent/providers/x.json"));
+        assert!(t.walled("/team/.agentignore"));
+        assert!(!t.visible("/team/api.key"));
     }
 
     #[test]
-    fn the_chats_own_file_is_out_and_other_chats_are_not() {
+    fn the_threads_own_file_is_out_and_other_threads_are_not() {
         let mut t = territory();
-        t.own = Some("/home/talk.chat".into());
-        assert!(!t.visible("/home/talk.chat"));
-        assert!(!t.visible("/home//talk.chat/"));
-        assert!(!t.walled("/home/talk.chat"));
-        assert!(t.visible("/home/other.chat"));
-        assert!(t.visible("/team/talk.chat"));
+        t.own = Some("/team/talk.thread".into());
+        assert!(!t.visible("/team/talk.thread"));
+        assert!(!t.visible("/team//talk.thread/"));
+        assert!(!t.walled("/team/talk.thread"));
+        assert!(t.visible("/team/other.thread"));
+        assert!(t.visible("/team/deep/talk.thread"));
     }
 
     #[test]
     fn ignore_files_only_cover_their_own_folder() {
-        let t = territory();
+        let mut t = Territory::new("/");
+        t.ignores = territory().ignores;
         assert!(!t.walled("/home/prod-secrets/keys.md"));
     }
 
     #[test]
     fn paths_normalize_before_checks() {
         let t = territory();
-        assert!(t.visible("/home//todo.md"));
-        assert!(!t.visible("/home/../elsewhere/note.md"));
+        assert!(t.visible("/team//todo.md"));
+        assert!(!t.visible("/team/../elsewhere/note.md"));
         assert!(t.walled("/team/x/../prod-secrets/k.md"));
         assert_eq!(normalize("/a/b/../c/"), "/a/c/");
         assert_eq!(normalize("a//b"), "/a/b");
@@ -239,10 +200,5 @@ mod tests {
         assert!(!glob("*.key", "api.keys"));
         assert!(glob("a*b*c", "axxbyyc"));
         assert!(!glob("a*b", "ab/c"));
-    }
-
-    #[test]
-    fn roots_name_the_working_dir_first() {
-        assert_eq!(territory().roots(), ["/home/", "/team/", "/single.md"]);
     }
 }

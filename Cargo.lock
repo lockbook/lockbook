@@ -4624,17 +4624,17 @@ version = "26.12.4"
 dependencies = [
  "base64 0.13.1",
  "chrono",
- "futures",
  "image 0.25.10",
  "lb-rs",
+ "lb-thread",
  "reqwest 0.13.5",
  "resvg",
- "scraper",
  "serde",
  "serde_json",
  "test_utils",
  "tokio",
  "tracing",
+ "urlencoding",
 ]
 
 [[package]]
@@ -4753,6 +4753,7 @@ dependencies = [
  "serde_json",
  "test_utils",
  "tokio",
+ "urlencoding",
  "uuid",
 ]
 
@@ -7621,7 +7622,6 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
- "mime_guess",
  "percent-encoding 2.3.2",
  "pin-project-lite",
  "quinn",
@@ -11794,6 +11794,7 @@ dependencies = [
  "krilla",
  "krilla-svg",
  "lazy_static",
+ "lb-chat",
  "lb-fonts",
  "lb-rs",
  "lb-thread",

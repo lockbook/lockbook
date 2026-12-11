@@ -10,6 +10,7 @@ use egui::{
     Align, Color32, FontId, Key, Layout, Modifiers, Pos2, Response, ScrollArea, Sense, Shape,
     Stroke, Ui, UiBuilder, pos2, vec2,
 };
+use lb_chat::ModelInfo;
 use lb_rs::model::thread::TaskKind;
 use lb_thread::render::{Step, Tool, duration, model_name};
 
@@ -47,6 +48,7 @@ const BOX_PAD: f32 = 14.0;
 const BOX_TEXT_MAX: f32 = 220.0;
 const TOOLBAR: f32 = 28.0;
 const WAITING_ROW: f32 = 24.0;
+const BARS: f32 = if cfg!(target_os = "android") { 60.0 } else { EDGE };
 
 const MODELS: [(&str, Option<&str>); 5] = [
     ("Default", None),
@@ -63,6 +65,8 @@ const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Extra high", Some("xhigh")),
     ("Max", Some("max")),
 ];
+const HARNESSES: [(&str, Option<&str>); 2] =
+    [("Claude Code", None), ("Lockbook", Some(lb_chat::HARNESS))];
 const PERMISSIONS: [(&str, Option<&str>); 3] = [
     ("Default permissions", None),
     ("Accept edits", Some("acceptEdits")),
@@ -86,20 +90,34 @@ struct Lay {
 
 #[derive(Clone)]
 enum Pick {
+    Harness(Option<String>),
     Folder,
-    Permission(Option<&'static str>),
-    Model(Option<&'static str>),
-    Effort(Option<&'static str>),
+    Permission(Option<String>),
+    Model(Option<String>),
+    Effort(Option<String>),
+}
+
+type Options = Vec<(String, Option<String>)>;
+
+fn options(options: &[(&str, Option<&str>)]) -> Options {
+    let owned =
+        |(label, value): &(&str, Option<&str>)| (label.to_string(), value.map(str::to_string));
+    options.iter().map(owned).collect()
 }
 
 impl Thread {
-    pub fn show(&mut self, ui: &mut Ui) {
+    pub fn show(&mut self, ui: &mut Ui) -> (Rect, bool, bool) {
         self.pump();
+        self.pump_offer();
         if !self.embedded {
-            self.threads.lock().unwrap().mark_seen(self.id);
+            self.persistence.set_thread_unseen(self.id, false);
         }
-        self.pump_recovery();
-        self.pump_folder();
+        if let Some(lines) = arrived(&mut self.recovering) {
+            self.take(lines);
+        }
+        if let Some(dir) = arrived(&mut self.picking).flatten() {
+            self.set_prefs(ThreadPrefs { dir: Some(dir), ..self.prefs.clone() });
+        }
         if let Some(forked) = self.pump_fork() {
             ui.ctx().open_file(forked, true);
         }
@@ -108,8 +126,7 @@ impl Thread {
 
         let t = ui.ctx().get_lb_theme();
         let now = Local::now().timestamp_millis();
-        let whole = ui.available_rect_before_wrap();
-        let full = whole;
+        let full = ui.available_rect_before_wrap();
         let narrow = full.width() < NARROW;
         let margin = if narrow { 0.0 } else { GUTTER + GAP };
         let width = (full.width() - 2.0 * EDGE - margin).clamp(120.0, COLUMN);
@@ -144,7 +161,7 @@ impl Thread {
                 if pressed(Key::Escape) && (self.editing.is_some() || running) {
                     match self.editing {
                         Some(_) => self.keep(),
-                        None => self.stop(),
+                        None => self.tell(Command::Stop),
                     }
                     took = Some(Key::Escape);
                 } else if pressed(Key::ArrowUp) && self.recall(true) {
@@ -179,8 +196,10 @@ impl Thread {
             true => Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
             false => BOX_PAD + text_height + Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
         };
+        let keyboard = ui.memory(|m| m.data.get_temp::<f32>(Id::unique("ws_keyboard_height")));
+        let below = if keyboard.unwrap_or(0.0) > 0.0 { EDGE } else { BARS };
         let box_rect = Rect::from_min_size(
-            pos2(lay.left, full.bottom() - EDGE - box_height),
+            pos2(lay.left, full.bottom() - below - box_height),
             vec2(lay.width, box_height),
         );
         let behind = self
@@ -200,6 +219,7 @@ impl Thread {
         };
 
         self.show_turns(ui, &t, &lay, turns, now);
+        self.text_rect = Rect::NOTHING;
         if !self.embedded {
             let notes =
                 Rect::from_min_size(pos2(lay.left, turns.bottom()), vec2(lay.width, notes_height));
@@ -212,6 +232,9 @@ impl Thread {
                 }
             }
         }
+        let seqs = (self.composer.renderer.buffer.current.seq, self.composer.renderer.text_seq);
+        let reported = std::mem::replace(&mut self.reported, seqs);
+        (self.text_rect, seqs.0 != reported.0, seqs.1 != reported.1)
     }
 
     fn show_turns(&mut self, ui: &mut Ui, t: &Theme, lay: &Lay, rect: Rect, now: i64) {
@@ -228,7 +251,7 @@ impl Thread {
                     .show(ui, |ui| {
                         let origin = ui.cursor().min;
                         let mut areas = Vec::new();
-                        let mut y = origin.y + TURN_GAP;
+                        let mut y = origin.y + TURN_GAP.max(BARS);
                         if let Some((from, name)) = &self.forked_from {
                             let name = name.as_deref().unwrap_or("another thread");
                             let text = format!(
@@ -239,94 +262,84 @@ impl Thread {
                                 .max_width(lay.width)
                                 .build(ui.ctx());
                             let rect = Rect::from_min_size(pos2(lay.left, y), note.size);
-                            let resp = ui.interact(
-                                rect,
-                                self.salt.with("thread_forked_from"),
-                                sense_click(),
-                            );
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() {
+                            if hand(ui, rect, self.salt.with("thread_forked_from")).clicked() {
                                 ui.ctx().open_file(*from, true);
                             }
                             note.paint(ui.painter(), rect.min);
                             y = rect.bottom() + TURN_GAP;
                         } else if self.rows.is_empty() {
-                            let hint = "Send a message to start a session on this device. \
-                                        Anyone with the thread can follow it, and fork it to \
-                                        continue on theirs.";
+                            let hint = match (self.lockbook(), self.keyless) {
+                                (false, _) => {
+                                    "Send a message to start a session on this device. Anyone \
+                                     with the thread can follow it, and fork it to continue on \
+                                     theirs."
+                                }
+                                (true, false) => {
+                                    "Ask Lockbook's agent about the notes in this folder. It \
+                                     reads, searches and edits them, and looks things up on the \
+                                     web."
+                                }
+                                (true, true) => {
+                                    "Lockbook's agent answers with Claude, through an Anthropic \
+                                     API key of yours. Paste one below: it's kept in your notes \
+                                     under /.agent/providers, and reaches your other devices with \
+                                     them."
+                                }
+                            };
                             let hint = GlyphonLabel::new(hint, t.neutral_fg_secondary())
                                 .role(TypeRole::Body)
                                 .max_width(lay.width)
                                 .build(ui.ctx());
+                            let top = y;
                             y += hint.size.y;
-                            hint.paint(ui.painter(), pos2(lay.left, origin.y + TURN_GAP));
+                            hint.paint(ui.painter(), pos2(lay.left, top));
                         }
                         let mut running = self.working();
                         let latest = self.rows.iter().rposition(|row| !row.view.from_task);
+                        let sending = self.sending.iter().map(|_| State::Sending);
                         let states: Vec<State> = self
                             .rows
                             .iter()
                             .map(|row| self.state(&row.view, now))
+                            .chain(sending)
                             .collect();
                         let busy = states.contains(&State::Running);
                         let asked = Cell::new(None);
+                        let lockbook = self.lockbook();
                         let settled = !busy
                             && self.sending.is_empty()
                             && !matches!(self.host(), Host::Elsewhere { .. })
                             && states.iter().all(|state| matches!(state, State::Ended(_)));
                         for (at, state) in states.into_iter().enumerate() {
-                            running |= matches!(state, State::Running | State::Sent);
-                            let id = self.rows[at].view.id;
-                            let writing = self.writing.as_ref().filter(|w| w.turn == id);
-                            let salt = self.salt.with(id);
-                            let latest = latest == Some(at);
-                            let queued = busy
-                                && state == State::Sent
-                                && self.run.as_ref().is_some_and(|run| run.open.contains(&id));
-                            let asked = &asked;
+                            running |= !matches!(state, State::Quiet | State::Ended(_));
+                            let row = match at.checked_sub(self.rows.len()) {
+                                Some(at) => &mut self.sending[at],
+                                None => &mut self.rows[at],
+                            };
+                            let id = row.view.id;
+                            let mine = row.view.by == self.me && row.view.device == self.device;
                             let cx = Turn {
                                 t,
                                 lay,
                                 state,
-                                writing,
-                                following,
-                                now,
-                                salt,
-                                latest,
-                                queued,
-                                editable: settled && {
-                                    let view = &self.rows[at].view;
-                                    view.by == self.me && view.device == self.device
-                                },
-                                editing: self.editing == Some(id),
-                                asked,
-                            };
-                            y = cx.show(ui, &mut self.rows[at], y, &mut areas) + TURN_GAP;
-                        }
-                        for at in 0..self.sending.len() {
-                            running = true;
-                            let id = self.sending[at].view.id;
-                            let cx = Turn {
-                                t,
-                                lay,
-                                state: State::Sending,
-                                writing: None,
+                                writing: self.writing.as_ref().filter(|w| w.turn == id),
                                 following,
                                 now,
                                 salt: self.salt.with(id),
-                                latest: false,
-                                queued: false,
-                                editable: false,
-                                editing: false,
+                                lockbook,
+                                latest: latest == Some(at),
+                                queued: busy
+                                    && state == State::Sent
+                                    && self.run.as_ref().is_some_and(|run| run.open.contains(&id)),
+                                editable: settled && mine,
+                                editing: self.editing == Some(id),
                                 asked: &asked,
                             };
-                            y = cx.show(ui, &mut self.sending[at], y, &mut areas) + TURN_GAP;
+                            y = cx.show(ui, row, y, &mut areas) + TURN_GAP;
                         }
                         match asked.get() {
-                            Some(Ask::SendNow) => self.send_now(),
-                            Some(Ask::Unsend(turn)) => self.unsend(turn),
+                            Some(Ask::SendNow) => self.tell(Command::SendNow),
+                            Some(Ask::Unsend(turn)) => self.tell(Command::Unsend(turn)),
                             Some(Ask::Edit(turn)) => self.edit(turn),
                             None => {}
                         }
@@ -356,53 +369,16 @@ impl Thread {
     fn show_notes(&mut self, ui: &mut Ui, t: &Theme, rect: Rect) {
         let mut row = Rect::from_min_size(rect.min, vec2(rect.width(), WAITING_ROW));
         if let Some(error) = self.error.clone() {
-            let close = Rect::from_min_size(
-                pos2(row.right() - WAITING_ROW, row.top()),
-                vec2(WAITING_ROW, WAITING_ROW),
-            );
-            let label = GlyphonLabel::new(&error.replace('\n', " "), t.danger())
-                .font_size(TRACE_SIZE)
-                .max_width(row.width() - WAITING_ROW - Space::Xs.pts())
-                .text_overflow(TextOverflow::EndEllipsis)
-                .build(ui.ctx());
-            let top = row.center().y - label.size.y / 2.0;
-            let said = Rect::from_min_size(pos2(row.left(), top), label.size);
-            let whole = ui.interact(said, self.salt.with("thread_error_text"), Sense::hover());
-            tip_text(ui.ctx(), &whole, error.as_str());
-            label.paint(ui.painter(), pos2(row.left(), top));
-            let resp = ui.interact(close, self.salt.with("thread_error"), sense_click());
-            let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
-            let x = ui
-                .painter()
-                .layout_no_wrap(phosphor::X.into(), phosphor_font_id(12.0), ink);
-            ui.painter().galley(close.center() - x.size() / 2.0, x, ink);
-            if resp.clicked() {
+            if self.note(ui, t, row, &error, t.danger(), "Dismiss") {
                 self.error = None;
             }
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
 
         if self.editing.is_some() {
-            let close = Rect::from_min_size(
-                pos2(row.right() - WAITING_ROW, row.top()),
-                vec2(WAITING_ROW, WAITING_ROW),
-            );
             let text = "Editing an earlier message: sending replaces it and everything after it";
-            let label = GlyphonLabel::new(text, t.neutral_fg_secondary())
-                .font_size(TRACE_SIZE)
-                .max_width(row.width() - WAITING_ROW - Space::Xs.pts())
-                .text_overflow(TextOverflow::EndEllipsis)
-                .build(ui.ctx());
-            let top = row.center().y - label.size.y / 2.0;
-            label.paint(ui.painter(), pos2(row.left(), top));
-            let resp = ui.interact(close, self.salt.with("thread_editing"), sense_click());
-            let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
-            let x = ui
-                .painter()
-                .layout_no_wrap(phosphor::X.into(), phosphor_font_id(12.0), ink);
-            ui.painter().galley(close.center() - x.size() / 2.0, x, ink);
-            tip_text(ui.ctx(), &resp, "Keep the thread as it is (Esc)");
-            if resp.clicked() {
+            let keep = "Keep the thread as it is (Esc)";
+            if self.note(ui, t, row, text, t.neutral_fg_secondary(), keep) {
                 self.keep();
             }
             row = row.translate(vec2(0.0, WAITING_ROW));
@@ -449,21 +425,42 @@ impl Thread {
         if can_stop {
             let at = pos2(row.left() + INDENT + wide + Space::Sm.pts() + 9.0, row.center().y);
             let button = Rect::from_center_size(at, vec2(18.0, 18.0));
-            let resp = ui.interact(button, self.salt.with("thread_behind_stop"), sense_click());
+            let resp = hand(ui, button, self.salt.with("thread_behind_stop"));
             if resp.hovered() {
                 ui.painter()
                     .rect_filled(button, Radius::Control.corner(), t.neutral_bg_tertiary());
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let square = Rect::from_center_size(button.center(), vec2(7.0, 7.0));
             ui.painter().rect_filled(square, 2, t.danger());
             tip_text(ui.ctx(), &resp, "Stop what's running in the background");
             if resp.clicked() {
-                for id in &ids {
-                    self.stop_task(id);
+                for id in ids {
+                    self.tell(Command::StopTask(id));
                 }
             }
         }
+    }
+
+    fn note(&self, ui: &Ui, t: &Theme, row: Rect, text: &str, ink: Color32, tip: &str) -> bool {
+        let label = GlyphonLabel::new(&text.replace('\n', " "), ink)
+            .font_size(TRACE_SIZE)
+            .max_width(row.width() - WAITING_ROW - Space::Xs.pts())
+            .text_overflow(TextOverflow::EndEllipsis)
+            .build(ui.ctx());
+        let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
+        let said = Rect::from_min_size(at, label.size);
+        let whole = ui.interact(said, self.salt.with((tip, "said")), Sense::hover());
+        tip_text(ui.ctx(), &whole, text);
+        label.paint(ui.painter(), at);
+        let close = Rect::from_min_max(pos2(row.right() - WAITING_ROW, row.top()), row.max);
+        let resp = ui.interact(close, self.salt.with(tip), sense_click());
+        let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
+        let x = ui
+            .painter()
+            .layout_no_wrap(phosphor::X.into(), phosphor_font_id(12.0), ink);
+        ui.painter().galley(close.center() - x.size() / 2.0, x, ink);
+        tip_text(ui.ctx(), &resp, tip);
+        resp.clicked()
     }
 
     fn show_box(
@@ -477,11 +474,15 @@ impl Thread {
             vec2(rect.width() - 2.0 * BOX_PAD, text_height),
         );
         self.composer.show(ui, text_rect, composer_id);
+        self.text_rect = text_rect;
+        let lockbook = self.lockbook();
+        let keying = lockbook && self.keyless;
         let typed = !self.draft().trim().is_empty();
         if self.draft().is_empty() {
             let row = self.composer.row_height();
+            let hint = if keying { "Paste your Anthropic API key" } else { "Message this thread" };
             let hint = ui.painter().layout_no_wrap(
-                "Message this thread".into(),
+                hint.into(),
                 FontId::proportional(row * 0.85),
                 t.neutral(),
             );
@@ -505,7 +506,7 @@ impl Thread {
         let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
         let dir = self.dir();
         let begun = self.buffer.session().is_some();
-        let can_send = typed && dir.is_some();
+        let can_send = typed && (lockbook || dir.is_some());
 
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
@@ -519,8 +520,9 @@ impl Thread {
                 .layout_no_wrap(phosphor::ARROW_UP.into(), phosphor_font_id(15.0), ink);
         ui.painter()
             .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
-        let tip = match (dir.is_some(), running) {
+        let tip = match (lockbook || dir.is_some(), running) {
             (false, _) => "Choose a folder for turns to run in first",
+            (true, true) if lockbook => "Queue this: it's taken up when this turn ends",
             (true, true) => "Queue this: Claude Code reads it after its current step",
             (true, false) => "Send",
         };
@@ -538,111 +540,112 @@ impl Thread {
             ui.painter().rect_filled(square, 2, t.danger());
             tip_text(ui.ctx(), &stop, "Stop (Esc)");
             if stop.clicked() {
-                self.stop();
+                self.tell(Command::Stop);
             }
         }
 
         // where turns run and with what, at the left
         let pickers =
             Rect::from_min_max(bar.min, pos2(stop_rect.left() - Space::Sm.pts(), bar.max.y));
-        let prefs = self.prefs.clone();
+        let prefs = self.settings();
         let waits = self.working();
         let folder = dir.as_ref().map(|dir| {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
+        let choosing = !begun && self.claude.is_file();
+        let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
+        let models = match lockbook {
+            true => self.models.iter().map(offered).collect(),
+            false => options(&MODELS),
+        };
+        let own = self.models.first().filter(|_| lockbook);
+        let model = prefs.model.clone().or(own.map(|own| own.id.clone()));
+        let takes = |(_, effort): &&(&str, Option<&str>)| {
+            let running = self.models.iter().find(|m| Some(&m.id) == model.as_ref());
+            let taken = |m: &ModelInfo| m.efforts.iter().any(|e| Some(e.as_str()) == *effort);
+            !lockbook || effort.is_none() || running.is_some_and(taken)
+        };
+        let efforts = options(&EFFORTS.iter().filter(takes).copied().collect::<Vec<_>>());
         let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
             let mut picked = None;
 
-            let ink = if folder.is_some() { t.neutral_fg_secondary() } else { t.accent() };
-            let label = folder.as_deref().unwrap_or("Choose folder");
-            let resp = chip(ui, t, Some(phosphor::FOLDER), label, ink);
-            let tip = match &dir {
-                Some(dir) if begun => format!("This thread's session works in {}", dir.display()),
-                Some(dir) => format!("The session will work in {}", dir.display()),
-                None => "The folder on this device that the session works in".to_string(),
-            };
-            tip_text(ui.ctx(), &resp, tip);
-            // a session stays in the folder it began in
-            if !begun && resp.clicked() {
-                picked = Some(Pick::Folder);
+            if choosing {
+                let now = prefs.harness.as_deref();
+                let (resp, choice) = choose(ui, t, "Claude Code", &options(&HARNESSES), now);
+                tip_text(ui.ctx(), &resp, "The agent that answers in this thread");
+                picked = picked.or(choice.map(Pick::Harness));
             }
 
-            let chosen = |options: &[(&'static str, Option<&'static str>)],
-                          now: &Option<String>| {
-                let found = options.iter().find(|(_, value)| *value == now.as_deref());
-                found
-                    .filter(|(_, value)| value.is_some())
-                    .map(|(label, _)| *label)
-            };
-            let label = chosen(&MODELS, &prefs.model).unwrap_or("Model");
-            let resp = chip(ui, t, None, label, t.neutral_fg_secondary());
-            let choice = context_menu::show_click(&resp, t, |entries| {
-                for (label, value) in MODELS {
-                    match prefs.model.as_deref() == value {
-                        true => entries.item(phosphor::CHECK, label, Pick::Model(value)),
-                        false => entries.item_plain(label, Pick::Model(value)),
+            if !lockbook {
+                let ink = if folder.is_some() { t.neutral_fg_secondary() } else { t.accent() };
+                let label = folder.as_deref().unwrap_or("Choose folder");
+                let resp = chip(ui, t, Some(phosphor::FOLDER), label, ink);
+                let tip = match &dir {
+                    Some(dir) if begun => {
+                        format!("This thread's session works in {}", dir.display())
                     }
+                    Some(dir) => format!("The session will work in {}", dir.display()),
+                    None => "The folder on this device that the session works in".to_string(),
+                };
+                tip_text(ui.ctx(), &resp, tip);
+                // a session stays in the folder it began in
+                if !begun && resp.clicked() {
+                    picked = Some(Pick::Folder);
                 }
-            });
-            picked = picked.or(choice);
+            }
 
-            let label = chosen(&EFFORTS, &prefs.effort).unwrap_or("Thinking");
-            let resp = chip(ui, t, None, label, t.neutral_fg_secondary());
-            let choice = context_menu::show_click(&resp, t, |entries| {
-                for (label, value) in EFFORTS {
-                    match prefs.effort.as_deref() == value {
-                        true => entries.item(phosphor::CHECK, label, Pick::Effort(value)),
-                        false => entries.item_plain(label, Pick::Effort(value)),
-                    }
-                }
-            });
-            picked = picked.or(choice);
-
-            let label = chosen(&PERMISSIONS, &prefs.permission).unwrap_or("Permissions");
-            let resp = chip(ui, t, None, label, t.neutral_fg_secondary());
-            let tip = PERMISSION_TIPS
-                .iter()
-                .find(|(value, _)| *value == prefs.permission.as_deref())
-                .map_or("", |(_, tip)| *tip);
-            let tip = match waits {
-                true => format!("{tip}. A change takes hold once nothing is running"),
-                false => tip.to_string(),
-            };
-            tip_text(ui.ctx(), &resp, tip);
-            let choice = context_menu::show_click(&resp, t, |entries| {
-                for (label, value) in PERMISSIONS {
-                    let pick = Pick::Permission(value);
-                    match prefs.permission.as_deref() == value {
-                        true => entries.item(phosphor::CHECK, label, pick),
-                        false => entries.item_plain(label, pick),
-                    }
-                }
-            });
-            picked.or(choice)
+            if models.len() > 1 {
+                let (_, choice) = choose(ui, t, "Model", &models, model.as_deref());
+                picked = picked.or(choice.map(Pick::Model));
+            }
+            if efforts.len() > 1 {
+                let (_, choice) = choose(ui, t, "Thinking", &efforts, prefs.effort.as_deref());
+                picked = picked.or(choice.map(Pick::Effort));
+            }
+            if !lockbook {
+                let now = prefs.permission.as_deref();
+                let (resp, choice) = choose(ui, t, "Permissions", &options(&PERMISSIONS), now);
+                let tip = PERMISSION_TIPS
+                    .iter()
+                    .find(|(value, _)| *value == now)
+                    .map_or("", |(_, tip)| *tip);
+                let tip = match waits {
+                    true => format!("{tip}. A change takes hold once nothing is running"),
+                    false => tip.to_string(),
+                };
+                tip_text(ui.ctx(), &resp, tip);
+                picked = picked.or(choice.map(Pick::Permission));
+            }
+            picked
         });
-        let owned = |value: Option<&str>| value.map(str::to_string);
         match picked {
+            Some(Pick::Harness(harness)) => {
+                self.set_prefs(ThreadPrefs { harness, model: None, effort: None, ..prefs });
+            }
             Some(Pick::Folder) => self.pick_folder(),
-            Some(Pick::Permission(value)) => {
-                self.set_prefs(ThreadPrefs { permission: owned(value), ..prefs })
+            Some(Pick::Permission(permission)) => {
+                self.set_prefs(ThreadPrefs { permission, ..prefs })
             }
-            Some(Pick::Model(value)) => {
-                self.set_prefs(ThreadPrefs { model: owned(value), ..prefs })
-            }
-            Some(Pick::Effort(value)) => {
-                self.set_prefs(ThreadPrefs { effort: owned(value), ..prefs })
-            }
+            Some(Pick::Model(model)) => self.set_prefs(ThreadPrefs { model, ..prefs }),
+            Some(Pick::Effort(effort)) => self.set_prefs(ThreadPrefs { effort, ..prefs }),
             None => {}
         }
 
         if send_key || send_resp.clicked() {
             if can_send {
+                self.error = None;
                 let text = message(self.draft());
-                if self.editing.is_none() {
+                if keying || self.editing.is_none() {
                     self.composer.set_text("");
                 }
-                self.send(text);
+                match keying {
+                    true => {
+                        self.keyless = false;
+                        self.offer(Some(text));
+                    }
+                    false => self.send(text),
+                }
             } else if typed {
                 self.error = Some("Choose a folder for turns to run in.".into());
             }
@@ -690,6 +693,29 @@ impl Thread {
     }
 }
 
+fn choose(
+    ui: &mut Ui, t: &Theme, title: &str, options: &Options, now: Option<&str>,
+) -> (Response, Option<Option<String>>) {
+    let chosen = options.iter().find(|(_, value)| value.as_deref() == now);
+    let chosen = chosen.filter(|(_, value)| value.is_some());
+    let label = chosen.map_or(title, |(label, _)| label);
+    let resp = chip(ui, t, None, label, t.neutral_fg_secondary());
+    let choice = context_menu::show_click(&resp, t, |entries| {
+        for (label, value) in options {
+            match value.as_deref() == now {
+                true => entries.item(phosphor::CHECK, label, value.clone()),
+                false => entries.item_plain(label, value.clone()),
+            }
+        }
+    });
+    (resp, choice)
+}
+
+fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
+    ui.interact(rect, id, sense_click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// A picker in the message box: what's chosen, and a caret.
 fn chip(ui: &mut Ui, t: &Theme, icon: Option<&'static str>, label: &str, ink: Color32) -> Response {
     let pad = Space::Sm.pts();
@@ -735,6 +761,7 @@ struct Turn<'a> {
     following: bool,
     now: i64,
     salt: Id,
+    lockbook: bool,
     latest: bool,
     queued: bool,
     editable: bool,
@@ -841,11 +868,7 @@ impl Turn<'_> {
         );
         let header_at = pos2(lay.left + INDENT, header_rect.center().y - header.size.y / 2.0);
         if has_work {
-            let resp = ui.interact(header_rect, self.salt.with("fold"), sense_click());
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
+            if hand(ui, header_rect, self.salt.with("fold")).clicked() {
                 row.fold.chosen = Some(!open);
             }
             let glyph = if open { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
@@ -859,7 +882,7 @@ impl Turn<'_> {
         if view.ended.is_some() && !view.answer.trim().is_empty() {
             let center = pos2(lay.left + lay.width - 11.0, header_rect.center().y);
             let button = Rect::from_center_size(center, vec2(22.0, 22.0));
-            let resp = ui.interact(button, self.salt.with("copy"), sense_click());
+            let resp = hand(ui, button, self.salt.with("copy"));
             let at = ui.input(|i| i.time);
             let copied = at < row.copied;
             if copied || ui.rect_contains_pointer(row.area) {
@@ -870,9 +893,6 @@ impl Turn<'_> {
                     .layout_no_wrap(glyph.into(), phosphor_font_id(14.0), ink);
                 ui.painter()
                     .galley(button.center() - glyph.size() / 2.0, glyph, ink);
-            }
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             tip_text(ui.ctx(), &resp, if copied { "Copied" } else { "Copy the answer" });
             if resp.clicked() {
@@ -1070,7 +1090,7 @@ impl Turn<'_> {
         );
         let near = plate.union(name_rect).union(pencil);
         if self.editable && plate.right() + 36.0 < lay.left + lay.width + 40.0 {
-            let resp = ui.interact(pencil, self.salt.with("edit"), sense_click());
+            let resp = hand(ui, pencil, self.salt.with("edit"));
             if ui.rect_contains_pointer(near) {
                 let ink = if resp.hovered() { t.neutral_fg() } else { dim };
                 let glyph = ui.painter().layout_no_wrap(
@@ -1080,9 +1100,6 @@ impl Turn<'_> {
                 );
                 ui.painter()
                     .galley(pencil.center() - glyph.size() / 2.0, glyph, ink);
-            }
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             tip_text(ui.ctx(), &resp, "Edit this message and go on from here");
             if resp.clicked() {
@@ -1148,15 +1165,12 @@ impl Turn<'_> {
                     .font_size(STAMP_SIZE)
                     .build(ui.ctx());
                 let rect = Rect::from_min_size(pos2(x, y + Space::Xxs.pts()), measure.size);
-                let resp = ui.interact(rect, self.salt.with(("ask", at)), sense_click());
+                let resp = hand(ui, rect, self.salt.with(("ask", at)));
                 let ink = if resp.hovered() { t.neutral_fg() } else { t.accent() };
                 GlyphonLabel::new(text, ink)
                     .font_size(STAMP_SIZE)
                     .build(ui.ctx())
                     .paint(ui.painter(), rect.min);
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
                 tip_text(ui.ctx(), &resp, tip);
                 if resp.clicked() {
                     self.asked.set(Some(ask));
@@ -1258,10 +1272,7 @@ impl Turn<'_> {
             return (height, None);
         }
         let line = Rect::from_min_size(at, vec2(width, height));
-        let resp = ui.interact(line, self.salt.with(("tool", &tool.id)), sense_click());
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
+        let resp = hand(ui, line, self.salt.with(("tool", &tool.id)));
         let glyph = if opened { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
         let caret = ui
             .painter()
@@ -1327,11 +1338,7 @@ impl Turn<'_> {
         }
         if let Some(link) = link {
             let rect = Rect::from_min_size(pos2(plate.left() + pad, y), link.size);
-            let resp = ui.interact(rect, self.salt.with(("tool_all", &tool.id)), sense_click());
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
+            if hand(ui, rect, self.salt.with(("tool_all", &tool.id))).clicked() {
                 click = Some(Click::All);
             }
             link.paint(ui.painter(), rect.min);
@@ -1355,15 +1362,13 @@ impl Turn<'_> {
             .as_deref()
             .map_or("Default".to_string(), model_name);
         let delivered = view.delivered.map(|at| ("Delivered", clock(at)));
+        let agent = if self.lockbook { "Lockbook" } else { "Claude Code" };
+        let permission = permission_label(view.permission.as_deref());
         let rows = [("Sent", clock(view.started))]
             .into_iter()
             .chain(delivered)
-            .chain([
-                ("Agent", "Claude Code".to_string()),
-                ("Model", model),
-                ("Thinking", effort),
-                ("Permissions", permission_label(view.permission.as_deref())),
-            ]);
+            .chain([("Agent", agent.to_string()), ("Model", model), ("Thinking", effort)])
+            .chain((!self.lockbook).then_some(("Permissions", permission)));
         tip_card_placed(ui.ctx(), hit, place, 280.0, TIP_MARGIN, |ui| {
             egui::Grid::new("thread_message_card")
                 .num_columns(2)

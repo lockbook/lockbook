@@ -546,6 +546,22 @@ impl Tab {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread(&self) -> Option<&Thread> {
+        match &self.content {
+            ContentState::Open(TabContent::Thread(thread)) => Some(thread),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread_mut(&mut self) -> Option<&mut Thread> {
+        match &mut self.content {
+            ContentState::Open(TabContent::Thread(thread)) => Some(thread),
+            _ => None,
+        }
+    }
+
     pub fn markdown(&self) -> Option<&Markdown> {
         match &self.content {
             ContentState::Open(TabContent::Markdown(md)) => Some(md),
@@ -556,22 +572,6 @@ impl Tab {
     pub fn markdown_mut(&mut self) -> Option<&mut Markdown> {
         match &mut self.content {
             ContentState::Open(TabContent::Markdown(md)) => Some(md),
-            _ => None,
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub fn thread(&self) -> Option<&thread::Thread> {
-        match &self.content {
-            ContentState::Open(TabContent::Thread(thread)) => Some(thread),
-            _ => None,
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub fn thread_mut(&mut self) -> Option<&mut thread::Thread> {
-        match &mut self.content {
-            ContentState::Open(TabContent::Thread(thread)) => Some(thread),
             _ => None,
         }
     }
@@ -783,8 +783,20 @@ impl Tab {
                 match content {
                     #[cfg(not(target_family = "wasm"))]
                     TabContent::Thread(thread) => {
-                        thread.show(ui);
+                        let (interaction_rect, composer_updated, composer_text_updated) =
+                            thread.show(ui);
                         resp.left_fragment = thread.user_scrolled;
+                        // App-driven composer edits (send-clear, prefill) must
+                        // re-sync the native text view. `text_updated` is the
+                        // document replacement; selection-only is the caret.
+                        resp.selection_updated = composer_updated;
+                        resp.text_updated = composer_text_updated;
+                        // `Rect::NOTHING` means "no text field this frame" —
+                        // report None like the markdown editor does. Forwarded
+                        // as Some it sets the native iOS text view's frame to
+                        // ±∞, where becomeFirstResponder is refused.
+                        resp.text_interaction_rect =
+                            interaction_rect.is_finite().then_some(interaction_rect);
                     }
                     TabContent::Markdown(md) => {
                         let initialized = md.initialized;
@@ -918,7 +930,7 @@ impl TabContent {
             TabContent::Pdf(pdf) => pdf.embedded = embedded,
             TabContent::Svg(svg) => svg.embedded = embedded,
             #[cfg(not(target_family = "wasm"))]
-            TabContent::Thread(thread) => thread.embedded = embedded,
+            TabContent::Thread(thread) => thread.embedded |= embedded,
             _ => {}
         }
     }

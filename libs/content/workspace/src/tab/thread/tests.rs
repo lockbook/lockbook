@@ -1,15 +1,11 @@
 use std::time::{Duration, Instant};
 
-use egui::{Vec2, pos2};
-use egui_wgpu_renderer::wgpu;
-use futures::executor::block_on;
-use lb_rs::model::thread::{Body, Detail, Item, Line, Origin, TaskKind};
+use egui::pos2;
+use lb_rs::model::thread::{Body, Detail, Item, Line, TaskKind};
 
 use super::*;
-use crate::preview::{Headless, Look, PreviewGpu, PreviewRequest, encode_png};
-use crate::tab::{ContentState, Destination, Place, Presentation, TabContent};
+use crate::tab::{ContentState, TabContent};
 use crate::test_utils::ws::TestWs;
-use crate::theme::palette_v2::{Mode, Theme};
 
 const DIR: &str = "/Users/dev/lockbook";
 
@@ -41,20 +37,12 @@ fn task(turn: Uuid, call: &str, runs: TaskKind, title: &str, status: TaskStatus)
     }
 }
 
-fn pretend_hosting(thread: &mut Thread, open: &[Uuid]) {
-    let (_tx, rx) = channel();
-    let (commands, _taken) = unbounded_channel();
-    std::mem::forget(_tx);
-    std::mem::forget(_taken);
-    thread.run = Some(Run { commands, rx, open: open.iter().copied().collect(), hosting: None });
-}
-
 fn said(text: &str) -> Item {
     Item::Said { text: text.into(), model: "claude-sonnet-5-5".into() }
 }
 
 fn call(id: &str, name: &str, title: &str) -> Item {
-    Item::Call { call: id.into(), name: name.into(), title: title.into() }
+    Item::call(id, name, title)
 }
 
 fn result(id: &str, detail: Detail) -> Item {
@@ -137,247 +125,6 @@ fn sample(now: i64) -> (Buffer, Uuid) {
     (buffer, second)
 }
 
-fn gpu(t: &TestWs) -> PreviewGpu {
-    let instance = wgpu::Instance::default();
-    let adapter = block_on(wgpu::util::initialize_adapter_from_env_or_default(&instance, None))
-        .expect("a GPU to draw with");
-    let (device, queue) =
-        block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("a device");
-    PreviewGpu { device, queue, font_system: crate::register_font_system(&t.ctx) }
-}
-
-/// Draws the tab to PNGs in `THREAD_RENDER_DIR`, for a look at it without opening the app.
-#[test]
-#[ignore = "draws pictures: needs a GPU and THREAD_RENDER_DIR"]
-fn draws_the_tab() {
-    let Ok(out) = std::env::var("THREAD_RENDER_DIR") else { return };
-    let mut t = TestWs::new();
-    let now = chrono::Local::now().timestamp_millis();
-    let (buffer, mine) = sample(now);
-    let id = t.doc("claims.thread", &String::from_utf8(buffer.serialize()).unwrap());
-    let gpu = gpu(&t);
-
-    let shots = [
-        ("light", Mode::Light, Vec2::new(1040.0, 860.0)),
-        ("dark", Mode::Dark, Vec2::new(1040.0, 860.0)),
-        ("narrow", Mode::Light, Vec2::new(480.0, 860.0)),
-    ];
-    for (name, mode, size) in shots {
-        let look = Look { theme: Theme::default(mode), ..Look::of(&t.ctx) };
-        let req = PreviewRequest {
-            place: Place::new(Destination::File(id)),
-            size,
-            scale: 2.0,
-            padding: 0.0,
-            text: None,
-        };
-        let mut headless = Headless::open(&t.ws.resources(), look, &req);
-        headless.tab.presentation = Presentation::Full;
-        let ContentState::Open(TabContent::Thread(thread)) = &mut headless.tab.content else {
-            panic!("a thread opens as a thread");
-        };
-        // as if this device were travis's, with the turn underway, a build left running behind
-        // it, and a message sent into it that Claude Code hasn't taken up yet
-        thread.me = "travis".into();
-        thread.device = "travis-mac".into();
-        let sent = Uuid::new_v4();
-        let item = |item| line(now - 3_000, "travis", Body::Item { turn: mine, agent: None, item });
-        let watching = "cargo watch -x 'test -p lb-thread'";
-        for line in [
-            item(call("f", "Bash", watching)),
-            line(
-                now - 3_000,
-                "travis",
-                task(mine, "f", TaskKind::Command, watching, TaskStatus::Running),
-            ),
-            item(result("f", Detail::None)),
-            line(now - 2_000, "travis", ask(sent, "Then run the whole suite.")),
-        ] {
-            thread.buffer.push(line);
-        }
-        thread.rebuild();
-        pretend_hosting(thread, &[mine, sent]);
-        thread.writing = Some(Writing {
-            turn: mine,
-            thinking: true,
-            text: "A test needs two devices on one account, each sending at the same".into(),
-            done: false,
-        });
-        thread.prefs = ThreadPrefs {
-            dir: Some(DIR.into()),
-            model: Some("sonnet".into()),
-            effort: Some("high".into()),
-            permission: None,
-        };
-
-        for _ in 0..6 {
-            headless.frame();
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        let (pixels, dims) = gpu.render(headless.take_frame()).unwrap();
-        std::fs::write(format!("{out}/thread-{name}.png"), encode_png(pixels, dims).unwrap())
-            .unwrap();
-
-        if name == "light" {
-            // rest on the first message for its card
-            let rest = egui::Event::PointerMoved(pos2(400.0, 52.0));
-            headless.frame_with(vec![rest.clone()]);
-            for _ in 0..30 {
-                std::thread::sleep(Duration::from_millis(40));
-                headless.frame_with(vec![rest.clone()]);
-            }
-            let (pixels, dims) = gpu.render(headless.take_frame()).unwrap();
-            std::fs::write(format!("{out}/thread-card.png"), encode_png(pixels, dims).unwrap())
-                .unwrap();
-        }
-    }
-
-    // the same thread on a teammate's device, which can read it and fork it
-    let req = PreviewRequest {
-        place: Place::new(Destination::File(id)),
-        size: Vec2::new(1040.0, 860.0),
-        scale: 2.0,
-        padding: 0.0,
-        text: None,
-    };
-    let mut headless = Headless::open(&t.ws.resources(), Look::of(&t.ctx), &req);
-    headless.tab.presentation = Presentation::Full;
-    let ContentState::Open(TabContent::Thread(thread)) = &mut headless.tab.content else {
-        panic!("a thread opens as a thread");
-    };
-    thread.me = "parth".into();
-    thread.device = "parth-mac".into();
-    for _ in 0..6 {
-        headless.frame();
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    let (pixels, dims) = gpu.render(headless.take_frame()).unwrap();
-    std::fs::write(format!("{out}/thread-elsewhere.png"), encode_png(pixels, dims).unwrap())
-        .unwrap();
-
-    // the states a thread is in less often: a fork, work unfolded, and turns that failed, were
-    // stopped, or went quiet; no folder chosen yet, and something gone wrong
-    let (sample, _) = sample(now);
-    let mut lines = Buffer::default();
-    let seed = lb_thread::seed(&sample);
-    lines.push(line(
-        now - 2 * 60 * 60 * 1000,
-        "parth",
-        Body::Fork { thread: id, through: None, seed },
-    ));
-    let (worked, failed, stopped, quiet) =
-        (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let (steered, into, own, lost) =
-        (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let end = |turn, outcome, detail: Option<&str>| Body::End {
-        turn,
-        outcome,
-        detail: detail.map(str::to_string),
-    };
-    let item = |turn, item| Body::Item { turn, agent: None, item };
-    let hour = 60 * 60 * 1000;
-    let edit = Detail::Diff {
-        path: "clients/android/SyncModel.kt".into(),
-        added: 12,
-        removed: 0,
-        patch: "+@Test\n+fun twoDevicesClaimAtOnce() {\n+    val (mac, phone) = devices()\n+    assertEquals(1, winners(mac.claim(), phone.claim()))\n+}".into(),
-        clipped: false,
-    };
-    for line in [
-        line(now - 2 * hour, "parth", ask(worked, "Add the test on Android.")),
-        line(now - 2 * hour, "parth", item(worked, Item::Thought { text: "The record says the fix compares positions. The Android test should send from two devices at once.".into() })),
-        line(now - 2 * hour, "parth", item(worked, call("a", "Write", "clients/android/SyncModel.kt"))),
-        line(now - 2 * hour, "parth", item(worked, result("a", edit))),
-        line(now - 2 * hour, "parth", item(worked, Item::Subagent { agent: "b".into(), title: "Check the iOS client for the same race".into(), prompt: String::new() })),
-        line(now - 2 * hour, "parth", item(worked, Item::Compacted { before: None })),
-        line(now - 2 * hour, "parth", item(worked, call("c", "Bash", "./gradlew test"))),
-        line(now - 2 * hour, "parth", item(worked, Item::Result { call: "c".into(), ok: false, detail: Detail::None })),
-        line(now - 2 * hour, "parth", item(worked, said("The test is in, and it fails on the emulator for now."))),
-        line(now - 2 * hour + 95_000, "parth", end(worked, Outcome::Done, None)),
-        line(now - hour, "parth", ask(failed, "Run the Android tests.")),
-        line(
-            now - hour + 2_000,
-            "parth",
-            end(
-                failed,
-                Outcome::Failed,
-                Some("couldn't start claude: no such file or directory"),
-            ),
-        ),
-        line(now - hour / 2, "parth", ask(stopped, "Rewrite the sync loop around a queue.")),
-        line(
-            now - hour / 2 + 8_000,
-            "parth",
-            item(
-                stopped,
-                said("Starting with the timer path, since the foreground path calls into it."),
-            ),
-        ),
-        line(now - hour / 2 + 9_000, "parth", end(stopped, Outcome::Stopped, None)),
-        line(now - hour / 3, "parth", ask(steered, "Look at how iOS schedules its sync.")),
-        line(now - hour / 3, "parth", Body::Delivered { turn: steered }),
-        line(now - hour / 3, "parth", item(steered, Item::Subagent { agent: "d".into(), title: "Read the iOS sync scheduler".into(), prompt: String::new() })),
-        line(now - hour / 3, "parth", task(steered, "d", TaskKind::Agent, "Read the iOS sync scheduler", TaskStatus::Running)),
-        line(now - hour / 3 + 4_000, "parth", item(steered, said("I've sent an agent to read the scheduler."))),
-        line(now - hour / 3 + 5_000, "parth", ask(into, "Only the background path matters.")),
-        line(now - hour / 3 + 9_000, "parth", end(steered, Outcome::Steered, None)),
-        line(now - hour / 3 + 9_000, "parth", Body::Delivered { turn: into }),
-        line(now - hour / 3 + 20_000, "parth", item(into, said("Understood. I'll report on the background path once the agent is back."))),
-        line(now - hour / 3 + 21_000, "parth", end(into, Outcome::Done, None)),
-        line(now - hour / 3 + 80_000, "parth", item(steered, Item::Result { call: "d".into(), ok: true, detail: Detail::None })),
-        line(now - hour / 3 + 80_000, "parth", task(steered, "d", TaskKind::Agent, "Read the iOS sync scheduler", TaskStatus::Done)),
-        line(
-            now - hour / 3 + 80_000,
-            "parth",
-            Body::Start {
-                turn: own,
-                prompt: "Agent \"Read the iOS sync scheduler\" finished".into(),
-                checkout: None,
-                model: None,
-                effort: None,
-                permission: None,
-                from: Some(Origin::Task),
-            },
-        ),
-        line(now - hour / 3 + 95_000, "parth", item(own, said("The background path claims nothing before it pulls, so iOS has the same race."))),
-        line(now - hour / 3 + 96_000, "parth", end(own, Outcome::Done, None)),
-        line(now - hour / 4, "parth", ask(lost, "Fix it there too.")),
-        line(now - hour / 4, "parth", Body::Delivered { turn: lost }),
-        line(now - hour / 4 + 30_000, "parth", item(lost, call("e", "Read", "clients/apple/Sync.swift"))),
-        line(now - hour / 5, "parth", end(lost, Outcome::Lost, None)),
-        line(now - hour / 6, "travis", ask(quiet, "And the Windows client?")),
-    ] {
-        lines.push(line);
-    }
-    let id = t.doc("claims fork.thread", &String::from_utf8(lines.serialize()).unwrap());
-    let req = PreviewRequest {
-        place: Place::new(Destination::File(id)),
-        size: Vec2::new(1040.0, 1500.0),
-        scale: 2.0,
-        padding: 0.0,
-        text: None,
-    };
-    let mut headless = Headless::open(&t.ws.resources(), Look::of(&t.ctx), &req);
-    headless.tab.presentation = Presentation::Full;
-    let ContentState::Open(TabContent::Thread(thread)) = &mut headless.tab.content else {
-        panic!("a thread opens as a thread");
-    };
-    thread.me = "parth".into();
-    thread.device = "parth-mac".into();
-    thread.rows[0].fold.chosen = Some(true);
-    thread.rows[3].fold.chosen = Some(true);
-    thread.rows[0].opened.insert("a".into());
-    thread.prefs = ThreadPrefs::default();
-    thread.composer.set_text("Try it again with the lock held.");
-    thread.error = Some("Choose a folder for turns to run in.".into());
-    for _ in 0..6 {
-        headless.frame();
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    let (pixels, dims) = gpu.render(headless.take_frame()).unwrap();
-    std::fs::write(format!("{out}/thread-states.png"), encode_png(pixels, dims).unwrap()).unwrap();
-}
-
 /// A workspace with a thread of `lines` open, its turns run by the stand-in for Claude Code
 /// that lb-thread's tests use. `None`, having said so, where there's no python for it.
 fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
@@ -451,7 +198,7 @@ fn a_message_runs_a_turn_and_its_answer_arrives() {
     assert_eq!(ended(thread), [Some(Outcome::Done)]);
     assert!(thread.rows[0].view.answer.starts_with("heard 0 earlier"));
     assert!(thread.rows[0].view.delivered.is_some());
-    assert_eq!(thread.buffer.len(), saved.len());
+    assert_eq!(thread.buffer.lines().count(), saved.lines().count());
     assert!(thread.run.is_some(), "the session stays up");
     assert!(!thread.working());
 }
@@ -510,6 +257,18 @@ fn a_message_no_session_took_returns_to_the_box() {
     assert!(thread.error.is_some());
     assert!(thread.rows.is_empty() && thread.sending.is_empty());
     assert_eq!(thread.draft(), "hello");
+}
+
+#[test]
+fn a_turn_that_began_no_session_leaves_the_folder_to_choose() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let dir = thread(&mut t).prefs.dir.replace("/nowhere".into());
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the session gives up", |thread| thread.run.is_none());
+    thread(&mut t).prefs.dir = dir;
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 2));
+    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Failed), Some(Outcome::Done)]);
 }
 
 #[test]
@@ -607,9 +366,9 @@ fn a_queued_message_can_be_sent_now_or_removed() {
     thread(&mut t).send("third".into());
     until(&mut t, "both are written", |thread| thread.rows.len() == 3);
     let third = thread(&mut t).rows[2].view.id;
-    thread(&mut t).unsend(third);
+    thread(&mut t).tell(Command::Unsend(third));
     until(&mut t, "the third is taken back", |thread| thread.rows[2].view.ended.is_some());
-    thread(&mut t).send_now();
+    thread(&mut t).tell(Command::SendNow);
     until(&mut t, "all end", |thread| all_ended(thread, 3));
 
     let thread = thread(&mut t);
@@ -676,7 +435,7 @@ fn stop_ends_my_turn_and_what_waited_behind_it() {
     until(&mut t, "the turn is underway", |thread| {
         thread.rows.len() == 2 && thread.rows[0].view.delivered.is_some()
     });
-    thread(&mut t).stop();
+    thread(&mut t).tell(Command::Stop);
     until(&mut t, "the turns end", |thread| all_ended(thread, 2));
 
     assert_eq!(ended(thread(&mut t)), [Some(Outcome::Stopped), Some(Outcome::Stopped)]);
@@ -698,7 +457,7 @@ fn work_left_running_shows_until_it_ends_and_can_be_stopped() {
     assert!(tool.behind());
 
     let task = thread.tasks[0].id.clone();
-    thread.stop_task(&task);
+    thread.tell(Command::StopTask(task));
     until(&mut t, "the task stops", |thread| thread.tasks[0].status == TaskStatus::Stopped);
     assert!(!self::thread(&mut t).working());
 }
@@ -822,6 +581,137 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
     assert_eq!(forked.rows[0].view.answer, "heard 0 earlier with a record: go on");
 }
 
+fn anthropic(said: &str) -> String {
+    use serde_json::json;
+    use std::io::{Read, Write};
+    const LISTING: &str = r#"{"data":[
+        {"id":"claude-test-2","capabilities":{"effort":{"low":{"supported":true}}}},
+        {"id":"claude-test-1"},{"id":"claude-other-1"}]}"#;
+    let sse = |events: &[serde_json::Value]| -> String {
+        let events = events.iter().map(|event| format!("data: {event}\n\n"));
+        events
+            .chain(["data: {\"type\":\"message_stop\"}\n\n".to_string()])
+            .collect()
+    };
+    let block = |block: serde_json::Value, delta: serde_json::Value| {
+        [
+            json!({ "type": "content_block_start", "index": 0, "content_block": block }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
+        ]
+    };
+    let call = sse(&block(
+        json!({ "type": "tool_use", "id": "c1", "name": "list" }),
+        json!({ "type": "input_json_delta", "partial_json": "{}" }),
+    ));
+    let reply =
+        sse(&block(json!({ "type": "text" }), json!({ "type": "text_delta", "text": said })));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let (mut asked, mut chunk) = (Vec::new(), [0u8; 4096]);
+            let whole = |asked: &[u8]| {
+                let Some(head) = asked.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    return false;
+                };
+                let headers = String::from_utf8_lossy(&asked[..head]).to_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"));
+                let length = length.map_or(0, |l| l.trim().parse::<usize>().unwrap());
+                asked.len() >= head + 4 + length
+            };
+            while !whole(&asked) {
+                match sock.read(&mut chunk) {
+                    Ok(read @ 1..) => asked.extend_from_slice(&chunk[..read]),
+                    _ => break,
+                }
+            }
+            let asked = String::from_utf8_lossy(&asked);
+            let answered = asked.contains("\"tool_result\"");
+            let status = if asked.contains("sk-wrong") { "401 Unauthorized" } else { "200 OK" };
+            let (kind, body) = match (asked.starts_with("GET"), answered) {
+                (true, _) => ("application/json", LISTING),
+                (false, false) => ("text/event-stream", call.as_str()),
+                (false, true) => ("text/event-stream", reply.as_str()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nConnection: close");
+            let _ = sock.write_all(format!("{head}\r\n\r\n{body}").as_bytes());
+        }
+    });
+    base_url
+}
+
+#[test]
+fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
+    let base_url = anthropic("the notes say so");
+    let mut t = TestWs::new();
+    let file = serde_json::json!({ "kind": "anthropic", "base_url": base_url, "model": "claude-test-2", "api_key": "" });
+    let provider = "/.agent/providers/anthropic.json";
+    let provider = t.ws.core.create_at_path(provider).unwrap().id;
+    let file = file.to_string();
+    t.ws.core.write_document(provider, file.as_bytes()).unwrap();
+    let id = t.doc("research.thread", "");
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    thread(&mut t).claude = "nowhere".into();
+
+    until(&mut t, "a key is asked for", |thread| thread.keyless);
+    t.frame_with(vec![egui::Event::Text("sk-wrong".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    until(&mut t, "the key is refused", |thread| thread.error.is_some());
+    assert!(thread(&mut t).keyless);
+    let typed = t.frame_with(vec![egui::Event::Text("sk-test".into())]);
+    assert!(typed.text_interaction_rect.is_some() && typed.markdown_editor_text_updated);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    assert_eq!(thread(&mut t).draft(), "");
+    until(&mut t, "the key is taken", |thread| !thread.models.is_empty());
+    let keyed = thread(&mut t);
+    assert_eq!(keyed.error, None);
+    assert!(keyed.rows.is_empty() && keyed.sending.is_empty());
+    let offered: Vec<&str> = keyed.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(offered, ["claude-test-2", "claude-other-1"]);
+    let kept = String::from_utf8(t.ws.core.read_document(provider).unwrap()).unwrap();
+    assert!(kept.contains("sk-test") && kept.contains(&base_url));
+
+    t.frame_with(vec![egui::Event::Text("what do the notes say?".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert_eq!(thread.error, None);
+    assert_eq!(ended(thread), [Some(Outcome::Done)]);
+    assert_eq!(thread.rows[0].view.answer, "the notes say so");
+    let listed = |step: &render::Step| matches!(step, render::Step::Tool(tool) if !tool.failed);
+    assert!(thread.rows[0].view.steps.iter().any(listed), "the call it made shows");
+    let session = thread.buffer.session();
+    assert!(session.is_some_and(|session| session.harness == lb_chat::HARNESS));
+    assert_eq!(thread.host(), Host::Here);
+    assert!(thread.focused_field().is_some());
+}
+
+#[test]
+fn a_thread_lockbooks_agent_runs_takes_messages_on_any_device() {
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let session =
+        Body::Session { harness: lb_chat::HARNESS.into(), native: String::new(), cwd: "/".into() };
+    let mut lines = Buffer::default();
+    lines.push(line(now, "travis", session));
+    lines.push(line(now, "travis", ask(turn, "what's due?")));
+    lines.push(line(now, "travis", Body::End { turn, outcome: Outcome::Done, detail: None }));
+    let Some((mut t, _)) = open(&lines) else { return };
+    let thread = thread(&mut t);
+    assert!(thread.lockbook());
+    assert_eq!(thread.host(), Host::Here);
+
+    thread.prefs = ThreadPrefs { model: Some("opus".into()), ..Default::default() };
+    assert!(thread.settings().model.is_none(), "a model chosen for Claude Code isn't asked for");
+    let harness = Some(lb_chat::HARNESS.to_string());
+    let chosen = ThreadPrefs { harness, model: Some("claude-test-2".into()), ..Default::default() };
+    thread.prefs = chosen.clone();
+    assert!(thread.settings() == chosen);
+}
+
 #[test]
 fn a_link_in_an_answer_opens_when_clicked() {
     let now = chrono::Local::now().timestamp_millis();
@@ -924,6 +814,7 @@ fn a_turn_goes_on_when_its_tab_closes() {
         ended(thread) == [Some(Outcome::Done)]
     });
     assert!(thread(&mut t).rows[0].view.answer.ends_with("first"));
+    until(&mut t, "the session left behind settles", |thread| thread.run.is_none());
 }
 
 #[test]
@@ -941,6 +832,7 @@ fn a_closed_thread_is_badged_while_it_works_and_until_its_seen() {
     assert_eq!(t.ws.thread_badge(id), ThreadBadge::Running);
     t.ws.close_tab(0);
     t.frame();
+    let _looking = Thread::new(b"", id, &t.ws.resources(), true);
     assert_eq!(t.ws.thread_badge(id), ThreadBadge::Running);
 
     let started = Instant::now();

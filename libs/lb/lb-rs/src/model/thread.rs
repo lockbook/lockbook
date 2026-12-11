@@ -1,8 +1,7 @@
-//! A thread: one coding agent's session, kept as a record others can follow and fork.
+//! A thread: one agent's session, kept as a record others can follow and fork.
 //!
-//! The session itself lives with the harness that runs it (Claude Code), on one device: the
-//! thread's host. A `.thread` document is what Lockbook keeps of it, as JSON lines only ever
-//! appended to:
+//! A harness such as Claude Code keeps the session itself, on one device: the thread's host. A
+//! `.thread` document is what Lockbook keeps of it, as JSON lines only ever appended to:
 //!
 //! - `session` names the harness's session and, by who wrote it, the host,
 //! - `start` opens a turn and carries the prompt,
@@ -17,9 +16,14 @@
 //! forking: a new thread on their device whose agent starts from a summary of this one. Nothing
 //! here is the harness's own format, and nothing is ever fed back to it as its history.
 //!
+//! Lockbook's own agent keeps no session but the thread. Each of its turns reads the lines and
+//! goes on from them, so its calls say what they were asked and its results are kept whole, and
+//! anyone the thread is shared with sends from any device.
+//!
 //! Sync keeps the lines in the order the server received them (see [`Buffer::merge`]).
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -156,6 +160,12 @@ pub enum Item {
         name: String,
         /// What the call was about, on one line: a path, a command, a pattern.
         title: String,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        args: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        served: bool,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        echo: Value,
     },
     /// How a call or a subagent came out.
     Result {
@@ -183,11 +193,12 @@ pub enum Item {
     Unknown,
 }
 
-/// What a result is worth keeping of. Text is cut to size when written, since nothing resumes
-/// from it: `clipped` says some was left out.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+/// What a result is worth keeping of. A harness's is cut to size when written, since nothing
+/// resumes from it: `clipped` says some was left out.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Detail {
+    #[default]
     None,
     Text {
         text: String,
@@ -231,6 +242,21 @@ pub struct Checkout {
     pub commit: String,
     /// There were uncommitted changes.
     pub dirty: bool,
+}
+
+impl Item {
+    pub fn call(
+        call: impl Into<String>, name: impl Into<String>, title: impl Into<String>,
+    ) -> Self {
+        Item::Call {
+            call: call.into(),
+            name: name.into(),
+            title: title.into(),
+            args: Value::Null,
+            served: false,
+            echo: Value::Null,
+        }
+    }
 }
 
 impl Body {
@@ -395,14 +421,6 @@ impl Buffer {
     /// Lines of the kinds this build knows, in order.
     pub fn lines(&self) -> impl Iterator<Item = &Line> {
         self.rows.iter().filter_map(|row| row.line.as_ref())
-    }
-
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
     }
 
     /// Every turn, in the order they began.
@@ -589,7 +607,7 @@ mod tests {
             start("a", turn),
             said("a", turn, "hello"),
             item(Item::Thought { text: "hm".into() }),
-            item(Item::Call { call: "c".into(), name: "Bash".into(), title: "ls".into() }),
+            item(Item::call("c", "Bash", "ls")),
             item(Item::Result { call: "c".into(), ok: true, detail: Detail::None }),
             item(Item::Result {
                 call: "c".into(),

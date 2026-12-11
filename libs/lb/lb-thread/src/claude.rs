@@ -266,7 +266,7 @@ impl Running {
         .await
     }
 
-    pub(crate) async fn finish(mut self, grace: Duration) -> (bool, String) {
+    pub(crate) async fn finish(mut self, grace: Duration) -> String {
         self.stdin = None;
         let mut status = match tokio::time::timeout(grace, self.child.wait()).await {
             Ok(status) => status.ok(),
@@ -284,14 +284,13 @@ impl Running {
             let _ = self.child.kill().await;
         }
         self.unwatch().await;
-        let stderr = match tokio::time::timeout(Duration::from_secs(1), &mut self.stderr).await {
+        match tokio::time::timeout(Duration::from_secs(1), &mut self.stderr).await {
             Ok(text) => text.unwrap_or_default(),
             Err(_) => {
                 self.stderr.abort();
                 String::new()
             }
-        };
-        (status.is_some_and(|status| status.success()), stderr)
+        }
     }
 
     fn signal_group(&self, signal: Signal) {
@@ -354,9 +353,7 @@ pub(crate) struct Turned {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Lifecycle {
-    Queued,
     Started,
-    Completed,
     Cancelled,
 }
 
@@ -465,9 +462,7 @@ impl Import {
             (Some("command_lifecycle"), _) => {
                 let message = text("/command_uuid").and_then(|id| Uuid::parse_str(id).ok());
                 let state = match text("/state") {
-                    Some("queued") => Some(Lifecycle::Queued),
                     Some("started") => Some(Lifecycle::Started),
-                    Some("completed") => Some(Lifecycle::Completed),
                     Some("cancelled") => Some(Lifecycle::Cancelled),
                     _ => None,
                 };
@@ -546,11 +541,7 @@ impl Import {
                 title: one_line(text("description")),
                 prompt: text("prompt").to_string(),
             },
-            _ => Item::Call {
-                call: id.clone(),
-                name: name.clone(),
-                title: self.inside(&title(&input)),
-            },
+            _ => Item::call(&id, &name, self.inside(&title(&input))),
         };
         self.calls.insert(id, Called { name, input });
         Some(item)
@@ -597,10 +588,6 @@ impl Import {
             let value = called.input.get(key).and_then(Value::as_str);
             value.unwrap_or_default()
         };
-        let text = |max: usize| {
-            let (text, clipped) = head(said, max);
-            Detail::Text { text, clipped }
-        };
         match called.name.as_str() {
             "Bash" => {
                 let (output, clipped) = tail(said, OUTPUT_MAX);
@@ -621,12 +608,10 @@ impl Import {
             "Task" | "Agent" => {
                 // what the session is handed wraps the report in notes of Claude Code's own;
                 // its own account of the result has the subagent's words alone
-                let report = self::said(own.get("content").unwrap_or(&Value::Null));
-                let report = if report.trim().is_empty() { said } else { report.as_str() };
-                let (text, clipped) = head(report, REPORT_MAX);
-                Detail::Text { text, clipped }
+                let own = self::said(own.get("content").unwrap_or(&Value::Null));
+                text(if own.trim().is_empty() { said } else { &own }, REPORT_MAX)
             }
-            _ if !ok => text(TEXT_MAX),
+            _ if !ok => text(said, TEXT_MAX),
             _ => Detail::None,
         }
     }
@@ -665,7 +650,11 @@ pub(crate) fn ending(path: &Path) -> String {
 }
 
 pub(crate) fn report(summary: &str) -> Detail {
-    let (text, clipped) = head(summary, REPORT_MAX);
+    text(summary, REPORT_MAX)
+}
+
+fn text(text: &str, max: usize) -> Detail {
+    let (text, clipped) = head(text, max);
     Detail::Text { text, clipped }
 }
 
@@ -894,8 +883,7 @@ mod tests {
             ),
         );
         let said = Item::Said { text: "I'll look.".into(), model: "claude-haiku-5-5".into() };
-        let call =
-            Item::Call { call: "t1".into(), name: "Read".into(), title: "src/lib.rs".into() };
+        let call = Item::call("t1", "Read", "src/lib.rs");
         assert_eq!(
             read,
             vec![(None, Item::Thought { text: "hm".into() }), (None, said), (None, call)]
@@ -912,8 +900,7 @@ mod tests {
         let call = json!([{"type": "tool_use", "id": "t1", "name": "Bash",
             "input": {"command": "cargo test\necho done"}}]);
         let called = items(&mut import, assistant(None, call));
-        let title =
-            Item::Call { call: "t1".into(), name: "Bash".into(), title: "cargo test…".into() };
+        let title = Item::call("t1", "Bash", "cargo test…");
         assert_eq!(called, vec![(None, title)]);
 
         let long = format!("{}the verdict", "x".repeat(OUTPUT_MAX));

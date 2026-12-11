@@ -1,82 +1,11 @@
 //! What a thread's lines show a reader. One line renders on its own, so a turn in progress and a
 //! thread followed from another device read the same.
 
-use lb_rs::model::thread::{
-    self, Body, Buffer, Checkout, Detail, Line, Outcome, TaskKind, TaskStatus,
-};
+use lb_rs::model::thread::{self, Body, Buffer, Detail, Outcome, TaskKind, TaskStatus};
 use uuid::Uuid;
 
-#[derive(Clone, PartialEq, Debug)]
-pub enum Item {
-    /// Someone sent a message.
-    Prompt {
-        by: String,
-        device: String,
-        text: String,
-        checkout: Option<Checkout>,
-    },
-    /// The agent's words.
-    Text(String),
-    /// A tool the agent called.
-    Tool {
-        name: String,
-        summary: String,
-    },
-    /// A turn ended. `by` is who wrote the ending.
-    End {
-        by: String,
-        outcome: Outcome,
-        detail: Option<String>,
-    },
-    Note(String),
-}
-
-pub fn items(line: &Line) -> Vec<Item> {
-    match &line.body {
-        Body::Start { prompt, from: Some(_), .. } => vec![Item::Note(prompt.clone())],
-        Body::Start { prompt, checkout, .. } => vec![Item::Prompt {
-            by: line.by.clone(),
-            device: line.device.clone(),
-            text: prompt.clone(),
-            checkout: checkout.clone(),
-        }],
-        // a subagent's work is its own conversation; the session shows its result
-        Body::Item { agent: Some(_), .. } => vec![],
-        Body::Item { item, .. } => match item {
-            thread::Item::Said { text, .. } => vec![Item::Text(text.clone())],
-            thread::Item::Call { name, title, .. } => {
-                vec![Item::Tool { name: name.clone(), summary: title.clone() }]
-            }
-            thread::Item::Subagent { title, .. } => {
-                vec![Item::Tool { name: "Task".into(), summary: title.clone() }]
-            }
-            _ => vec![],
-        },
-        Body::End { outcome, detail, .. } => {
-            vec![Item::End { by: line.by.clone(), outcome: *outcome, detail: detail.clone() }]
-        }
-        Body::Task { title, status, runs, .. } => {
-            let what = match runs {
-                TaskKind::Agent => "Background agent",
-                _ => "Background task",
-            };
-            let how = match status {
-                TaskStatus::Running => "is running",
-                TaskStatus::Done => "finished",
-                TaskStatus::Failed => "failed",
-                TaskStatus::Stopped => "was stopped",
-                TaskStatus::Lost => "was lost with its session",
-                TaskStatus::Unknown => "ended",
-            };
-            vec![Item::Note(format!("{what} \"{title}\" {how}"))]
-        }
-        Body::Rewind { .. } => vec![Item::Note("Went back to an earlier message".into())],
-        Body::Fork { .. } | Body::Session { .. } | Body::Delivered { .. } => vec![],
-    }
-}
-
 /// A turn as a reader follows it: the message, what the agent did, and what it answered.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct TurnView {
     pub id: Uuid,
     pub by: String,
@@ -115,7 +44,7 @@ pub enum Step {
     Note(String),
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Tool {
     pub id: String,
     pub name: String,
@@ -232,20 +161,24 @@ impl Tool {
 
     fn word(&self, done: bool) -> String {
         let (done_word, doing, to) = match self.name.as_str() {
-            "Read" => ("Read", "Reading", "read"),
-            "Edit" | "MultiEdit" | "NotebookEdit" => ("Edited", "Editing", "edit"),
+            "Read" | "read" => ("Read", "Reading", "read"),
+            "Edit" | "MultiEdit" | "NotebookEdit" | "edit" => ("Edited", "Editing", "edit"),
             "Write" => ("Wrote", "Writing", "write"),
-            "Bash" => ("Ran", "Running", "run"),
-            "Grep" | "WebSearch" => ("Searched", "Searching", "search"),
-            "Glob" => ("Listed", "Listing", "list"),
-            "WebFetch" => ("Fetched", "Fetching", "fetch"),
+            "Bash" | "code" => ("Ran", "Running", "run"),
+            "Grep" | "WebSearch" | "search" | "web_search" => ("Searched", "Searching", "search"),
+            "Glob" | "list" => ("Listed", "Listing", "list"),
+            "WebFetch" | "fetch" => ("Fetched", "Fetching", "fetch"),
             "Agent" | "Task" => ("Delegated", "Delegating", "delegate"),
+            "create" => ("Created", "Creating", "create"),
+            "move" => ("Moved", "Moving", "move"),
+            "delete" => ("Deleted", "Deleting", "delete"),
+            "download" => ("Downloaded", "Downloading", "download"),
             "Skill" => ("Used", "Using", "use"),
             "TodoWrite" => return "Updated todos".into(),
             "ToolSearch" => return "Looked up tools".into(),
             name => return plain(name),
         };
-        let ran = matches!(self.name.as_str(), "Bash" | "Agent" | "Task");
+        let ran = matches!(self.name.as_str(), "Bash" | "Agent" | "Task" | "code");
         match (done && !self.behind(), self.failed) {
             (false, _) => doing.into(),
             (true, true) if self.refused() => format!("Not allowed to {to}"),
@@ -358,20 +291,7 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
 
 fn within(view: &mut TurnView, agent: &str, item: &thread::Item) {
     let thread::Item::Call { name, title, .. } = item else { return };
-    let call = Tool {
-        id: String::new(),
-        name: name.clone(),
-        target: title.clone(),
-        added: None,
-        removed: None,
-        done: true,
-        failed: false,
-        background: None,
-        prompt: None,
-        inner: Vec::new(),
-        pictures: Vec::new(),
-        detail: Detail::None,
-    };
+    let call = Tool { name: name.clone(), target: title.clone(), done: true, ..Default::default() };
     for step in &mut view.steps {
         if let Step::Tool(tool) = step
             && tool.id == agent
@@ -384,20 +304,8 @@ fn within(view: &mut TurnView, agent: &str, item: &thread::Item) {
 /// Adds what `item` shows to `view`. Returns whether the item named the model that answered.
 fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
     let tool = |id: &str, name: &str, target: &str| {
-        Step::Tool(Box::new(Tool {
-            id: id.to_string(),
-            name: name.to_string(),
-            target: target.to_string(),
-            added: None,
-            removed: None,
-            done: false,
-            failed: false,
-            background: None,
-            prompt: None,
-            inner: Vec::new(),
-            pictures: Vec::new(),
-            detail: Detail::None,
-        }))
+        let (id, name, target) = (id.to_string(), name.to_string(), target.to_string());
+        Step::Tool(Box::new(Tool { id, name, target, ..Default::default() }))
     };
     match item {
         thread::Item::Said { text, model } => {
@@ -408,7 +316,7 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
             return !model.is_empty();
         }
         thread::Item::Thought { text } => view.steps.push(Step::Thought(text.clone())),
-        thread::Item::Call { call, name, title } => view.steps.push(tool(call, name, title)),
+        thread::Item::Call { call, name, title, .. } => view.steps.push(tool(call, name, title)),
         thread::Item::Subagent { agent, title, prompt } => {
             let mut step = tool(agent, "Task", title);
             if let Step::Tool(tool) = &mut step {
@@ -489,32 +397,18 @@ pub fn duration(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lb_rs::model::thread::Line;
 
     fn line(body: Body) -> Line {
         Line { id: Uuid::new_v4(), ts: 0, by: "a".into(), device: "d".into(), body }
     }
 
     fn call(id: &str, name: &str, title: &str) -> thread::Item {
-        thread::Item::Call { call: id.into(), name: name.into(), title: title.into() }
+        thread::Item::call(id, name, title)
     }
 
     fn said(text: &str) -> thread::Item {
         thread::Item::Said { text: text.into(), model: "claude-sonnet-5-5".into() }
-    }
-
-    #[test]
-    fn a_line_shows_text_and_tools_and_skips_the_rest() {
-        let turn = Uuid::new_v4();
-        let shown = |agent: Option<&str>, item| {
-            items(&line(Body::Item { turn, agent: agent.map(str::to_string), item }))
-        };
-        assert_eq!(shown(None, said("hello")), vec![Item::Text("hello".into())]);
-        assert_eq!(
-            shown(None, call("t", "Bash", "ls")),
-            vec![Item::Tool { name: "Bash".into(), summary: "ls".into() }]
-        );
-        assert!(shown(None, thread::Item::Thought { text: "hm".into() }).is_empty());
-        assert!(shown(Some("t"), said("subagent chatter")).is_empty());
     }
 
     #[test]
@@ -570,20 +464,10 @@ mod tests {
         assert_eq!(view.ended.as_ref().map(|e| e.at - view.started), Some(72_000));
         let tool = |id: &str, name: &str, target: &str, added, removed, done| {
             let detail = if id == "t2" { diff.clone() } else { Detail::None };
-            Step::Tool(Box::new(Tool {
-                id: id.into(),
-                name: name.into(),
-                target: target.into(),
-                added,
-                removed,
-                done,
-                failed: false,
-                background: None,
-                prompt: None,
-                inner: Vec::new(),
-                pictures: Vec::new(),
-                detail,
-            }))
+            let (id, name, target) = (id.into(), name.into(), target.into());
+            let tool =
+                Tool { id, name, target, added, removed, done, detail, ..Default::default() };
+            Step::Tool(Box::new(tool))
         };
         assert_eq!(
             view.steps,
@@ -650,10 +534,6 @@ mod tests {
         let done = turns(&buffer);
         let Step::Tool(tool) = &done[0].steps[0] else { panic!("not a tool") };
         assert_eq!((tool.verb().as_str(), tool.behind()), ("Ran", false));
-        assert_eq!(
-            items(&line(task(TaskStatus::Done))),
-            vec![Item::Note("Background task \"cargo watch\" finished".into())]
-        );
     }
 
     #[test]
@@ -695,6 +575,10 @@ mod tests {
             Body::Item { turn, agent: None, item: result("t2", false, Detail::None) },
             Body::Item { turn, agent: None, item: call("t3", "mcp__notes__add_page", "") },
             Body::Item { turn, agent: None, item: call("t4", "ExitPlanMode", "") },
+            Body::Item { turn, agent: None, item: call("t5", "web_search", "rust") },
+            Body::Item { turn, agent: None, item: result("t5", true, Detail::None) },
+            Body::Item { turn, agent: None, item: call("t6", "create", "/a.md") },
+            Body::Item { turn, agent: None, item: result("t6", false, Detail::None) },
         ] {
             buffer.push(line(body));
         }
@@ -710,7 +594,15 @@ mod tests {
         let verbs: Vec<String> = tools.iter().map(|tool| tool.verb()).collect();
         assert_eq!(
             verbs,
-            ["Delegated", "Not allowed to write", "Couldn't read", "Add page", "Exit plan mode"]
+            [
+                "Delegated",
+                "Not allowed to write",
+                "Couldn't read",
+                "Add page",
+                "Exit plan mode",
+                "Searched",
+                "Couldn't create"
+            ]
         );
         let part = |label, text: &str, prose| Part { label, text: text.into(), prose };
         assert_eq!(

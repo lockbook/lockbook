@@ -50,8 +50,8 @@ impl DocumentType {
                 );
                 Some(local_buffer.serialize().into_bytes())
             }
-            // the union of both sides' lines by id, less what either deleted
-            DocumentType::Chat => Some(chat::merge(base, local, remote)),
+            // line-union of append-only JSONL turns
+            DocumentType::Chat => Some(chat::Buffer::merge(base, local, remote)),
             // remote's lines, then what local appended
             DocumentType::Thread => Some(thread::Buffer::merge(base, local, remote)),
             DocumentType::Json => json::merge(base, local, remote),

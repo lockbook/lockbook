@@ -1,25 +1,28 @@
-//! A thread: one Claude Code session, kept as a document others can follow. Its messages run on
-//! the device that began it; on any other, the tab reads it and offers a fork to continue from.
+//! A thread: an agent's session, kept as a document others can follow. Claude Code's messages run
+//! on the device that began it; on any other, the tab reads it and offers a fork to continue from.
+//! Lockbook's own agent runs wherever a message is sent from.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use egui::{Id, Rect};
+use egui::{Id, Pos2, Rect};
+use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
-use lb_thread::{Command, Event, Options, Writing};
+use lb_thread::{Command, Event, Me, Options, Writing};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
 use crate::resolvers::FileCacheLinkResolver;
 use crate::resolvers::image_embed::ImageEmbedResolver;
 use crate::tab::TabResources;
-use crate::tab::markdown_editor::{MdEdit, MdLabel};
+use crate::tab::markdown_editor::{MdEdit, MdLabel, MdRender};
 use crate::widgets::image_cache::ImageCache;
 use crate::workspace::{ThreadPrefs, WsPersistentStore};
 
@@ -28,7 +31,7 @@ pub mod supervisor;
 mod tests;
 mod view;
 
-use supervisor::Threads;
+use supervisor::{Supervisor, Threads};
 
 /// How long a turn on another device can go without a word before it reads as gone quiet. A
 /// long build passes without one, so this is a guess at when to stop saying "working".
@@ -56,11 +59,17 @@ pub struct Thread {
     /// The Claude Code this device runs turns with.
     claude: PathBuf,
     sessions: Option<PathBuf>,
+    models: Vec<ModelInfo>,
+    keyless: bool,
+    asked: bool,
+    offering: Option<Receiver<Offered>>,
 
     buffer: Buffer,
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
-    composer: MdEdit,
+    pub composer: MdEdit,
+    text_rect: Rect,
+    reported: (usize, u64),
     editing: Option<Uuid>,
     sending: Vec<Row>,
     recalled: Option<usize>,
@@ -69,7 +78,6 @@ pub struct Thread {
     prefs: ThreadPrefs,
     run: Option<Run>,
     threads: Threads,
-    backlog: VecDeque<Ran>,
     recovering: Option<Receiver<Vec<Line>>>,
     /// The part of the reply being written now.
     writing: Option<Writing>,
@@ -113,6 +121,8 @@ pub(crate) struct Run {
     rx: Receiver<Ran>,
     open: HashSet<Uuid>,
     hosting: Option<JoinHandle<()>>,
+    heard: Vec<Ran>,
+    done: bool,
 }
 
 pub(crate) enum Ran {
@@ -120,25 +130,100 @@ pub(crate) enum Ran {
     Done(Result<(), String>),
 }
 
+impl Run {
+    fn listen(&mut self) -> bool {
+        let writing =
+            |ran: &Ran| matches!(ran, Ran::Event(event) if matches!(**event, Event::Writing(_)));
+        let mut finished = false;
+        while !self.done {
+            let ran = match self.rx.try_recv() {
+                Ok(ran) => ran,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    Ran::Done(Err("The session stopped without saying why.".into()))
+                }
+            };
+            if writing(&ran) {
+                self.heard.retain(|earlier| !writing(earlier));
+            }
+            finished |= match &ran {
+                Ran::Event(event) => match &**event {
+                    Event::Line(Line { body: Body::Start { turn, .. }, .. }) => {
+                        self.open.insert(*turn);
+                        false
+                    }
+                    Event::Line(Line { body: Body::End { turn, .. }, .. }) => {
+                        self.open.remove(turn);
+                        self.open.is_empty()
+                    }
+                    _ => false,
+                },
+                Ran::Done(result) => {
+                    self.done = true;
+                    result.is_err()
+                }
+            };
+            self.heard.push(ran);
+        }
+        finished
+    }
+}
+
+fn block_on<T>(work: impl Future<Output = Result<T, lb_thread::Error>>) -> Result<T, String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build();
+    let done = runtime.map_err(|err| err.to_string())?.block_on(work);
+    done.map_err(|err| err.to_string())
+}
+
+fn spawn<T: Send + 'static>(
+    ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static,
+) -> Receiver<T> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        ctx.request_repaint();
+    });
+    rx
+}
+
+fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {
+    let got = waiting.as_ref()?.try_recv();
+    if !matches!(got, Err(TryRecvError::Empty)) {
+        *waiting = None;
+    }
+    got.ok()
+}
+
+fn wire(
+    renderer: &mut MdRender, files: &Arc<RwLock<FileCache>>, images: &ImageCache, id: Uuid,
+    cap: f32,
+) {
+    renderer.files = Arc::clone(files);
+    renderer.link_resolver = Box::new(FileCacheLinkResolver::new(Arc::clone(files), id));
+    renderer.embeds = Box::new(ImageEmbedResolver::new(images.clone(), id));
+    renderer.image_cap = Some(cap);
+}
+
+type Offered = (Option<Vec<ModelInfo>>, Option<String>);
+
 impl Thread {
-    pub fn new(bytes: &[u8], id: Uuid, res: &TabResources) -> Self {
+    pub fn new(bytes: &[u8], id: Uuid, res: &TabResources, embedded: bool) -> Self {
         let mut composer = MdEdit::empty(res.ctx.clone());
-        composer.renderer.files = Arc::clone(&res.files);
-        composer.renderer.link_resolver =
-            Box::new(FileCacheLinkResolver::new(Arc::clone(&res.files), id));
-        composer.renderer.embeds = Box::new(ImageEmbedResolver::new(res.images.clone(), id));
-        composer.renderer.image_cap = Some(COMPOSER_IMAGE);
+        wire(&mut composer.renderer, &res.files, &res.images, id, COMPOSER_IMAGE);
         composer.file_id = id;
 
-        let parked = res.threads.lock().unwrap().claim(id);
-        let (run, backlog) = match parked {
-            Some(parked) => (Some(parked.run), parked.backlog),
-            None => (None, VecDeque::new()),
-        };
+        let threads = Supervisor::of(&res.ctx);
+        let run = (!embedded)
+            .then(|| threads.lock().unwrap().claim(id))
+            .flatten();
         let mut thread = Self {
             id,
             salt: Id::unique(id),
-            embedded: false,
+            embedded,
             initialized: false,
             user_scrolled: false,
             ctx: res.ctx.clone(),
@@ -147,13 +232,22 @@ impl Thread {
             images: res.images.clone(),
             persistence: res.persistence.clone(),
             me: res.account.username.clone(),
-            device: lb_thread::device_name(),
+            device: match cfg!(any(target_os = "ios", target_os = "android")) {
+                true => res.persistence.clone().get_device(),
+                false => lb_thread::device_name(),
+            },
             claude: lb_thread::find_claude(),
             sessions: None,
+            models: Vec::new(),
+            keyless: false,
+            asked: false,
+            offering: None,
             buffer: Buffer::new(bytes),
             rows: Vec::new(),
             tasks: Vec::new(),
             composer,
+            text_rect: Rect::NOTHING,
+            reported: (0, 0),
             editing: None,
             sending: Vec::new(),
             recalled: None,
@@ -161,8 +255,7 @@ impl Thread {
             jump: false,
             prefs: res.persistence.get_thread_prefs(id),
             run,
-            threads: Arc::clone(&res.threads),
-            backlog,
+            threads,
             recovering: None,
             writing: None,
             error: None,
@@ -210,22 +303,14 @@ impl Thread {
 
     fn label(&self, image: f32) -> MdLabel {
         let mut label = MdLabel::new(self.ctx.clone());
-        label.renderer.files = Arc::clone(&self.files);
-        label.renderer.link_resolver =
-            Box::new(FileCacheLinkResolver::new(Arc::clone(&self.files), self.id));
-        label.renderer.embeds = Box::new(ImageEmbedResolver::new(self.images.clone(), self.id));
-        label.renderer.image_cap = Some(image);
+        wire(&mut label.renderer, &self.files, &self.images, self.id, image);
         label
     }
 
     fn reader(&self) -> MdEdit {
         let mut reader = MdEdit::empty(self.ctx.clone());
         reader.renderer.readonly = true;
-        reader.renderer.files = Arc::clone(&self.files);
-        reader.renderer.link_resolver =
-            Box::new(FileCacheLinkResolver::new(Arc::clone(&self.files), self.id));
-        reader.renderer.embeds = Box::new(ImageEmbedResolver::new(self.images.clone(), self.id));
-        reader.renderer.image_cap = Some(ANSWER_IMAGE);
+        wire(&mut reader.renderer, &self.files, &self.images, self.id, ANSWER_IMAGE);
         reader.file_id = self.id;
         reader
     }
@@ -292,26 +377,22 @@ impl Thread {
 
     fn send(&mut self, text: String) {
         self.error = None;
-        let Some(dir) = self.dir() else {
+        if !self.lockbook() && self.dir().is_none() {
             self.error = Some("Choose a folder for turns to run in.".into());
             return;
-        };
+        }
+        let prefs = self.settings();
         let now = chrono::Local::now().timestamp_millis();
         let echo = self.row(TurnView {
             id: Uuid::new_v4(),
             by: self.me.clone(),
             device: self.device.clone(),
             prompt: text.clone(),
-            from_task: false,
-            delivered: None,
             started: now,
-            ended: None,
             last_activity: now,
-            model: None,
-            effort: self.prefs.effort.clone(),
-            permission: self.prefs.permission.clone(),
-            steps: Vec::new(),
-            answer: String::new(),
+            effort: prefs.effort.clone(),
+            permission: prefs.permission.clone(),
+            ..Default::default()
         });
         self.sending.push(echo);
         self.recalled = None;
@@ -322,9 +403,9 @@ impl Thread {
         }
         let command = Command::Send {
             prompt: text,
-            model: self.prefs.model.clone(),
-            effort: self.prefs.effort.clone(),
-            permission_mode: self.prefs.permission.clone(),
+            model: prefs.model,
+            effort: prefs.effort,
+            permission_mode: prefs.permission,
         };
         let commands: Vec<Command> = self
             .editing
@@ -339,7 +420,7 @@ impl Thread {
                 .all(|command| run.commands.send(command.clone()).is_ok())
         };
         if !self.run.as_ref().is_some_and(all) {
-            let run = self.begin(dir);
+            let run = self.begin();
             all(&run);
             self.run = Some(run);
         }
@@ -365,45 +446,14 @@ impl Thread {
     }
 
     fn recover(&mut self) {
-        let mine = |by: &str, device: &str| by == self.me && device == self.device;
-        let turns = self.buffer.turns();
-        let left_open = turns
-            .iter()
-            .any(|turn| turn.is_open() && mine(&turn.start.by, &turn.start.device));
-        let tasks = self.buffer.tasks();
-        let left_running = tasks
-            .iter()
-            .any(|task| task.status == TaskStatus::Running && mine(task.by, task.device));
-        if !(left_open || left_running) || self.run.is_some() || self.recovering.is_some() {
+        let me = Me { by: self.me.clone(), device: self.device.clone() };
+        let lost = lb_thread::lost(&self.buffer, &me);
+        if lost.is_empty() || self.embedded || self.run.is_some() || self.recovering.is_some() {
             return;
         }
-        let (tx, rx) = channel();
-        let (lb, id, ctx, device) =
-            (self.core.async_lb().clone(), self.id, self.ctx.clone(), self.device.clone());
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let lines = match runtime {
-                Ok(runtime) => runtime.block_on(lb_thread::recover(&lb, id, &device)),
-                Err(err) => Err(lb_thread::Error::Io(err)),
-            };
-            let _ = tx.send(lines.unwrap_or_default());
-            ctx.request_repaint();
-        });
-        self.recovering = Some(rx);
-    }
-
-    fn pump_recovery(&mut self) {
-        let Some(recovering) = &self.recovering else { return };
-        match recovering.try_recv() {
-            Ok(lines) => {
-                self.recovering = None;
-                self.take(lines);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.recovering = None,
-        }
+        let (lb, id) = (self.core.async_lb().clone(), self.id);
+        let recover = move || block_on(lb_thread::recover(&lb, id, &me.device)).unwrap_or_default();
+        self.recovering = Some(spawn(&self.ctx, recover));
     }
 
     fn take(&mut self, lines: Vec<Line>) {
@@ -419,10 +469,71 @@ impl Thread {
         }
     }
 
+    fn lockbook(&self) -> bool {
+        match self.buffer.session() {
+            Some(session) => session.harness == lb_chat::HARNESS,
+            None => {
+                !self.claude.is_file() || self.prefs.harness.as_deref() == Some(lb_chat::HARNESS)
+            }
+        }
+    }
+
+    fn settings(&self) -> ThreadPrefs {
+        let harness = self.lockbook().then(|| lb_chat::HARNESS.to_string());
+        match harness == self.prefs.harness {
+            true => self.prefs.clone(),
+            false => ThreadPrefs { harness, model: None, effort: None, ..self.prefs.clone() },
+        }
+    }
+
+    pub fn kick_config_load(&mut self) {
+        self.asked = false;
+    }
+
+    fn offer(&mut self, key: Option<String>) {
+        let lb = self.core.clone();
+        let offer = move || {
+            let kept = key.map(|key| Provider::keep_key(&lb, &key));
+            let offered = Provider::offered(&lb);
+            let error = match (kept, &offered) {
+                (Some(Err(err)), _) => Some(err),
+                (Some(Ok(())), None) => Some("Anthropic didn't accept that key.".to_string()),
+                _ => None,
+            };
+            (offered, error)
+        };
+        self.offering = Some(spawn(&self.ctx, offer));
+    }
+
+    fn pump_offer(&mut self) {
+        let free = self.lockbook() && self.offering.is_none();
+        if free && !std::mem::replace(&mut self.asked, true) {
+            self.offer(None);
+        }
+        if let Some((offered, error)) = arrived(&mut self.offering) {
+            self.keyless = offered.is_none();
+            self.models = offered.unwrap_or_default();
+            self.error = error.or(self.error.take());
+        }
+    }
+
+    pub fn composing(&self) -> bool {
+        self.text_rect.is_finite()
+    }
+
+    pub fn focused_field(&mut self) -> Option<&mut MdEdit> {
+        self.composing().then_some(&mut self.composer)
+    }
+
+    pub fn will_consume_touch(&self, pos: Pos2) -> bool {
+        !self.text_rect.contains(pos)
+    }
+
     /// Whose the thread's session is.
     fn host(&self) -> Host {
         match self.buffer.session() {
             None => Host::Nobody,
+            Some(_) if self.lockbook() => Host::Here,
             Some(s) if s.by == self.me && s.device == self.device => Host::Here,
             Some(s) => Host::Elsewhere { by: s.by.to_string(), device: s.device.to_string() },
         }
@@ -436,60 +547,40 @@ impl Thread {
         }
     }
 
-    fn begin(&self, dir: PathBuf) -> Run {
-        let mut opts = Options::new(dir);
-        opts.claude = self.claude.clone();
-        if let Some(sessions) = &self.sessions {
-            opts.sessions = sessions.clone();
-        }
-        opts.device = self.device.clone();
+    fn begin(&self) -> Run {
+        let opts = self.dir().filter(|_| !self.lockbook()).map(|dir| {
+            let mut opts = Options::new(dir);
+            opts.claude = self.claude.clone();
+            if let Some(sessions) = &self.sessions {
+                opts.sessions = sessions.clone();
+            }
+            opts.device = self.device.clone();
+            opts
+        });
 
         let (tx, rx) = channel();
         let (commands, taken) = unbounded_channel();
-        let (lb, id, ctx) = (self.core.async_lb().clone(), self.id, self.ctx.clone());
+        let (lb, id, ctx, device) =
+            (self.core.clone(), self.id, self.ctx.clone(), self.device.clone());
         let hosting = std::thread::spawn(move || {
             let said = |ran: Ran| {
                 let _ = tx.send(ran);
                 ctx.request_repaint();
             };
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build();
-            let result = match runtime {
-                Ok(runtime) => runtime
-                    .block_on(lb_thread::host(&lb, id, &opts, taken, |event| {
-                        said(Ran::Event(Box::new(event)))
-                    }))
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(err.to_string()),
+            let on_event = |event| said(Ran::Event(Box::new(event)));
+            let result = match opts {
+                None => lb_chat::host(&lb, id, &device, taken, on_event),
+                Some(opts) => block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event)),
             };
             said(Ran::Done(result));
         });
-        Run { commands, rx, open: HashSet::new(), hosting: Some(hosting) }
+        let (open, heard) = (HashSet::new(), Vec::new());
+        Run { commands, rx, open, hosting: Some(hosting), heard, done: false }
     }
 
-    fn stop(&mut self) {
+    fn tell(&self, command: Command) {
         if let Some(run) = &self.run {
-            let _ = run.commands.send(Command::Stop);
-        }
-    }
-
-    fn send_now(&mut self) {
-        if let Some(run) = &self.run {
-            let _ = run.commands.send(Command::SendNow);
-        }
-    }
-
-    fn unsend(&mut self, turn: Uuid) {
-        if let Some(run) = &self.run {
-            let _ = run.commands.send(Command::Unsend(turn));
-        }
-    }
-
-    fn stop_task(&mut self, task: &str) {
-        if let Some(run) = &self.run {
-            let _ = run.commands.send(Command::StopTask(task.to_string()));
+            let _ = run.commands.send(command);
         }
     }
 
@@ -512,23 +603,9 @@ impl Thread {
             return;
         }
         self.error = None;
-        let (tx, rx) = channel();
-        let (lb, id, ctx, device) =
-            (self.core.async_lb().clone(), self.id, self.ctx.clone(), self.device.clone());
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let result = match runtime {
-                Ok(runtime) => runtime
-                    .block_on(lb_thread::fork(&lb, id, &device))
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(err.to_string()),
-            };
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
-        self.forking = Some(rx);
+        let (lb, id, device) = (self.core.async_lb().clone(), self.id, self.device.clone());
+        let fork = move || block_on(lb_thread::fork(&lb, id, &device));
+        self.forking = Some(spawn(&self.ctx, fork));
     }
 
     /// The fork just made, once, for the tab to open.
@@ -550,66 +627,41 @@ impl Thread {
 
     pub fn background(&mut self) {
         if self.pump() {
-            self.threads.lock().unwrap().mark_unseen(self.id);
+            self.persistence.set_thread_unseen(self.id, true);
         }
     }
 
     fn pump(&mut self) -> bool {
         let Some(run) = &mut self.run else { return false };
-        let mut finished = false;
+        let finished = run.listen();
         let mut lines = Vec::new();
         let mut done = None;
-        loop {
-            let next = match self.backlog.pop_front() {
-                Some(ran) => Ok(ran),
-                None => run.rx.try_recv(),
-            };
-            match next {
-                Ok(Ran::Event(event)) => match *event {
+        for ran in run.heard.drain(..) {
+            match ran {
+                Ran::Event(event) => match *event {
                     Event::Line(line) => {
-                        match &line.body {
-                            Body::Start { turn, from, .. } => {
-                                run.open.insert(*turn);
-                                if from.is_none() && !self.sending.is_empty() {
-                                    self.sending.remove(0);
-                                }
-                            }
-                            Body::End { turn, .. } => {
-                                run.open.remove(turn);
-                                finished |= run.open.is_empty();
-                                if self.writing.as_ref().is_some_and(|w| w.turn == *turn) {
-                                    self.writing = None;
-                                }
-                            }
-                            _ => {}
+                        let sent = matches!(line.body, Body::Start { from: None, .. });
+                        if sent && !self.sending.is_empty() {
+                            self.sending.remove(0);
                         }
-                        if self.writing.as_ref().is_some_and(|writing| writing.done) {
-                            self.writing = None;
-                        }
+                        let ended = |writing: &Writing| match &line.body {
+                            Body::End { turn, .. } => *turn == writing.turn,
+                            _ => writing.done,
+                        };
+                        self.writing = self.writing.take().filter(|writing| !ended(writing));
                         lines.push(line);
                     }
                     Event::Writing(writing) => self.writing = Some(writing),
                     Event::Process(_) => {}
                 },
-                Ok(Ran::Done(result)) => {
-                    done = Some(result);
-                    break;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    done = Some(Err("The session stopped without saying why.".into()));
-                    break;
-                }
+                Ran::Done(result) => done = Some(result),
             }
         }
         self.take(lines);
         if let Some(result) = done {
             self.run = None;
             self.writing = None;
-            if let Err(err) = result {
-                self.error = Some(err);
-                finished = true;
-            }
+            self.error = result.err().or(self.error.take());
             let unsent: Vec<String> = self.sending.drain(..).map(|row| row.view.prompt).collect();
             if !unsent.is_empty() && self.draft().is_empty() {
                 self.write(&unsent.join("\n\n"));
@@ -628,32 +680,15 @@ impl Thread {
     fn pick_folder(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self.picking.is_none() {
-            let (tx, rx) = channel();
-            let ctx = self.ctx.clone();
             let from = self.prefs.dir.clone();
-            std::thread::spawn(move || {
+            let pick = move || {
                 let mut dialog = rfd::FileDialog::new().set_title("Folder for this thread's turns");
                 if let Some(from) = from {
                     dialog = dialog.set_directory(from);
                 }
-                let _ = tx.send(dialog.pick_folder());
-                ctx.request_repaint();
-            });
-            self.picking = Some(rx);
-        }
-    }
-
-    fn pump_folder(&mut self) {
-        let Some(picking) = &self.picking else { return };
-        match picking.try_recv() {
-            Ok(dir) => {
-                self.picking = None;
-                if let Some(dir) = dir {
-                    self.set_prefs(ThreadPrefs { dir: Some(dir), ..self.prefs.clone() });
-                }
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.picking = None,
+                dialog.pick_folder()
+            };
+            self.picking = Some(spawn(&self.ctx, pick));
         }
     }
 
@@ -671,7 +706,7 @@ impl Thread {
         match (mine, taken) {
             (true, true) => State::Running,
             (true, false) => State::Sent,
-            (false, _) if here && self.recovering.is_none() => State::Quiet,
+            (false, _) if here && !self.embedded && self.recovering.is_none() => State::Quiet,
             (false, _) if now - view.last_activity > QUIET_MS => State::Quiet,
             (false, true) => State::Running,
             (false, false) => State::Sent,
@@ -718,8 +753,8 @@ pub fn settle(hosting: Vec<JoinHandle<()>>, within: Duration) {
 impl Drop for Thread {
     fn drop(&mut self) {
         if let Some(run) = self.run.take() {
-            let backlog = std::mem::take(&mut self.backlog);
-            self.threads.lock().unwrap().park(self.id, run, backlog);
+            let _ = run.commands.send(Command::Settle);
+            self.threads.lock().unwrap().park(self.id, run);
         }
     }
 }

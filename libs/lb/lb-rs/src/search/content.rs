@@ -35,7 +35,7 @@ impl ContentSearcher {
 
         let md_files: Vec<File> = metas
             .iter()
-            .filter(|m| m.is_document() && (m.name.ends_with(".md") || m.name.ends_with(".chat")))
+            .filter(|m| m.is_document() && m.name.ends_with(".md"))
             .cloned()
             .collect();
 
@@ -55,14 +55,10 @@ impl ContentSearcher {
                             return;
                         };
 
-                        let is_chat = meta.name.ends_with(".chat");
-                        let doc = lb.read_document(meta.id).ok().and_then(|bytes| {
-                            if is_chat {
-                                Some(crate::model::chat::Chat::parse(&bytes).text())
-                            } else {
-                                String::from_utf8(bytes).ok()
-                            }
-                        });
+                        let doc = lb
+                            .read_document(meta.id)
+                            .ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok());
 
                         if let Some(content) = doc {
                             contents.lock().unwrap().push((meta.id, content));

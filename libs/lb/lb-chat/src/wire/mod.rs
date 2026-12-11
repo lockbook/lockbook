@@ -1,27 +1,21 @@
-//! Provider-neutral request and completion types, and the wire dialects
-//! that carry them: OpenAI-compatible chat completions, the Responses API,
-//! and Anthropic messages.
+//! Request and completion types, and the wire that carries them: Anthropic
+//! messages.
 
 pub mod anthropic;
-pub mod images;
-pub mod openai;
-pub mod responses;
 
 use std::time::Duration;
 
-use lb_rs::model::chat::Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::provider::{Kind, Provider};
+pub use anthropic::complete;
 
 #[derive(Default)]
 pub struct Request {
     pub system: String,
     pub turns: Vec<Turn>,
     pub tools: Vec<ToolSchema>,
-    /// The chat's `Settings::effort`; each dialect says it its own way.
+    /// The effort the turn asked for.
     pub effort: Option<String>,
 }
 
@@ -40,8 +34,8 @@ pub struct Call {
     pub echo: Option<Echo>,
 }
 
-/// Something a provider attached to a call and expects back with it: Google
-/// signs each function call. It means nothing to any other provider.
+/// Something a provider attached to a call and expects back with it. It
+/// means nothing to any other provider.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Echo {
     pub provider: String,
@@ -66,10 +60,6 @@ pub struct Media {
 }
 
 impl Media {
-    pub(crate) fn url(&self) -> String {
-        format!("data:{};base64,{}", self.mime, self.data)
-    }
-
     pub fn is_pdf(&self) -> bool {
         self.mime == PDF
     }
@@ -102,9 +92,6 @@ pub struct Served {
     pub result: String,
     /// What the provider wants back to stand by what it then said.
     pub echo: Option<Echo>,
-    /// A file it made, as its extension and bytes; kept beside the chat,
-    /// its path then being the result.
-    pub file: Option<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Default)]
@@ -114,27 +101,13 @@ pub struct Completion {
     /// In the order the provider made them, all before `text`.
     pub served: Vec<Served>,
     pub calls: Vec<Call>,
-    pub usage: Usage,
-    /// The reply reached the most it may hold and was cut off there.
-    pub cut: bool,
+    /// Why the reply stopped short, where it did: out of room, paused, or
+    /// declined.
+    pub cut: Option<&'static str>,
 }
 
 pub const STREAM_IDLE: Duration = Duration::from_secs(120);
 const MAX_ATTEMPTS: u32 = 3;
-
-/// Run one completion, sending its pieces as they arrive. Dropping the
-/// future cancels the request; the caller keeps the pieces it has seen.
-pub async fn complete(
-    client: &reqwest::Client, provider: &Provider, req: &Request, deltas: &UnboundedSender<Piece>,
-) -> Result<Completion, String> {
-    match provider.kind {
-        Kind::OpenAi if provider.responses() => {
-            responses::complete(client, provider, req, deltas).await
-        }
-        Kind::OpenAi => openai::complete(client, provider, req, deltas).await,
-        Kind::Anthropic => anthropic::complete(client, provider, req, deltas).await,
-    }
-}
 
 /// A source as a line of a markdown list; one with no title of its own is
 /// named for its address.
@@ -222,26 +195,11 @@ pub(crate) fn unsent(err: reqwest::Error) -> String {
 }
 
 /// A failed response as a sentence: the status and the message inside the
-/// provider's JSON, whichever of the usual envelopes it came in.
+/// provider's JSON.
 pub(crate) fn explain(status: reqwest::StatusCode, body: &str) -> String {
-    let message = serde_json::from_str::<Value>(body).ok().and_then(|v| {
-        let v = match v {
-            Value::Array(mut items) if !items.is_empty() => items.swap_remove(0),
-            v => v,
-        };
-        let error = v.get("error").unwrap_or(&v);
-        error
-            .get("message")
-            .or_else(|| v.get("message"))
-            .or(Some(error))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
-    let detail: String = message
-        .unwrap_or_else(|| body.trim().to_string())
-        .chars()
-        .take(500)
-        .collect();
+    let said = serde_json::from_str::<Value>(body).ok();
+    let message = said.as_ref().and_then(|v| v["error"]["message"].as_str());
+    let detail: String = message.unwrap_or(body.trim()).chars().take(500).collect();
     if detail.is_empty() { status.to_string() } else { format!("{status}: {detail}") }
 }
 
@@ -300,24 +258,13 @@ mod tests {
         assert_eq!(rt.block_on(resp.unwrap().text()).unwrap(), "ok");
     }
 
-    /// Providers wrap what went wrong in JSON of a few shapes; the user
-    /// reads the sentence, not the envelope.
+    /// The user reads the sentence, not the envelope.
     #[test]
     fn errors_read_as_their_message() {
         let status = reqwest::StatusCode::NOT_FOUND;
-        for (body, message) in [
-            (
-                "{\n  \"error\": {\n    \"message\": \"Use the v1/responses endpoint.\",\n    \"type\": \"x\"\n  }\n}",
-                "Use the v1/responses endpoint.",
-            ),
-            ("[{\"error\": {\"code\": 404, \"message\": \"High demand.\"}}]", "High demand."),
-            (
-                "{\"message\":\"Model is archived.\",\"type\":\"model_archived_error\"}",
-                "Model is archived.",
-            ),
-            ("{\"error\":\"invalid api key\"}", "invalid api key"),
-            ("no key", "no key"),
-        ] {
+        let wrapped =
+            "{\"type\":\"error\",\"error\":{\"type\":\"x\",\"message\":\"No such model.\"}}";
+        for (body, message) in [(wrapped, "No such model."), ("no key", "no key")] {
             assert_eq!(explain(status, body), format!("404 Not Found: {message}"), "{body}");
         }
         assert_eq!(explain(status, "  "), "404 Not Found");
@@ -334,17 +281,16 @@ mod tests {
         assert_eq!(got, ["{\"a\":\"é\"}", "[DONE]"]);
     }
 
-    /// A picture a call read goes where each dialect takes one: inside the
-    /// result for Anthropic, and after the results as the user's elsewhere.
+    /// A picture a call read goes inside its result, and a PDF as a document.
     #[test]
-    fn a_picture_goes_where_each_dialect_takes_one() {
-        use crate::provider::{Kind, Provider};
+    fn a_picture_goes_inside_its_result() {
+        use crate::provider::Provider;
         let call =
             Call { id: "c".into(), name: "read".into(), args: serde_json::json!({}), echo: None };
         let picture = Media { mime: "image/png".into(), data: "AAAA".into() };
         let result =
             ToolResult { id: "c".into(), text: "a picture".into(), ok: true, media: vec![picture] };
-        let req = Request {
+        let mut req = Request {
             turns: vec![
                 Turn::User("look".into()),
                 Turn::Assistant { text: String::new(), calls: vec![call] },
@@ -352,53 +298,17 @@ mod tests {
             ],
             ..Default::default()
         };
-        let at = |kind: Kind, base_url: &str| Provider {
-            name: "p".into(),
-            display_name: None,
-            needs_key: false,
-            kind,
-            base_url: base_url.into(),
-            api_key: Some("k".into()),
-            model: "m".into(),
-            effort: None,
-        };
-        let url = "data:image/png;base64,AAAA";
+        let provider = Provider::at("http://a", "m");
 
-        let sent = anthropic::body(&at(Kind::Anthropic, "http://a"), &req, 1024);
+        let sent = anthropic::body(&provider, &req, 1024);
         let block = &sent["messages"][2]["content"][0];
         assert_eq!(block["content"][0]["text"], "a picture");
         assert_eq!(block["content"][1]["source"]["data"], "AAAA");
 
-        let sent = openai::body(&at(Kind::OpenAi, "http://o"), &req);
-        let messages = sent["messages"].as_array().unwrap();
-        let last = messages.last().unwrap();
-        assert_eq!(
-            (&last["role"], &last["content"][0]["image_url"]["url"]),
-            (&json!("user"), &json!(url))
-        );
-        assert_eq!(messages[messages.len() - 2]["role"], "tool");
-
-        let sent = responses::body(&at(Kind::OpenAi, "https://api.openai.com/v1"), &req);
-        let input = sent["input"].as_array().unwrap();
-        assert_eq!(input.last().unwrap()["content"][0]["image_url"], url);
-        assert_eq!(input[input.len() - 2]["type"], "function_call_output");
-
-        // A PDF goes the same ways, as each dialect's document.
-        let mut req = req;
         let Turn::ToolResults(results) = &mut req.turns[2] else { panic!() };
         results[0].media[0].mime = PDF.into();
-        let sent = anthropic::body(&at(Kind::Anthropic, "http://a"), &req, 1024);
+        let sent = anthropic::body(&provider, &req, 1024);
         assert_eq!(sent["messages"][2]["content"][0]["content"][1]["type"], "document");
-        let sent = openai::body(&at(Kind::OpenAi, "http://o"), &req);
-        assert_eq!(
-            sent["messages"].as_array().unwrap().last().unwrap()["content"][0]["type"],
-            "file"
-        );
-        let sent = responses::body(&at(Kind::OpenAi, "https://api.openai.com/v1"), &req);
-        assert_eq!(
-            sent["input"].as_array().unwrap().last().unwrap()["content"][0]["type"],
-            "input_file"
-        );
     }
 
     #[test]

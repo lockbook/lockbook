@@ -45,7 +45,6 @@ pub struct TabResources {
     /// Opens mark the guard's marker: off on a preview's own thread, where a
     /// hang can't freeze the app and a kill mustn't refuse the document.
     pub watched: bool,
-    pub threads: crate::tab::thread::supervisor::Threads,
 }
 
 /// A document as loaded: what it's called, its version, and its bytes.
@@ -207,7 +206,7 @@ impl TabContent {
             ))),
             #[cfg(not(target_family = "wasm"))]
             DocType::Thread => {
-                let mut thread = Thread::new(&bytes, id, res);
+                let mut thread = Thread::new(&bytes, id, res, read_only);
                 thread.salt = salt;
                 Ok(TabContent::Thread(thread))
             }

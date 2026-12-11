@@ -19,7 +19,7 @@ use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
 pub use claude::find as find_claude;
 pub use fork::{fork, seed};
-pub use host::{Command, host, recover};
+pub use host::{Command, Lease, host, lost, recover};
 use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
@@ -72,22 +72,11 @@ pub struct Options {
     /// What this device is called in the thread.
     pub device: String,
     pub sessions: PathBuf,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub permission_mode: Option<String>,
 }
 
 impl Options {
     pub fn new(dir: PathBuf) -> Self {
-        Self {
-            claude: claude::find(),
-            dir,
-            device: device_name(),
-            sessions: claude::sessions(),
-            model: None,
-            effort: None,
-            permission_mode: None,
-        }
+        Self { claude: claude::find(), dir, device: device_name(), sessions: claude::sessions() }
     }
 }
 
@@ -107,6 +96,7 @@ pub fn device_name() -> String {
 
 /// What [`host`] and [`send`] report as they go.
 #[derive(Clone, PartialEq, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     /// A line this device added to the thread.
     Line(Line),
@@ -134,12 +124,8 @@ pub async fn send<S: Server, D: LocalDocuments>(
     stop: impl Future<Output = ()>,
 ) -> Result<Outcome, Error> {
     let (tx, rx) = unbounded_channel();
-    let _ = tx.send(Command::Send {
-        prompt: prompt.to_string(),
-        model: opts.model.clone(),
-        effort: opts.effort.clone(),
-        permission_mode: opts.permission_mode.clone(),
-    });
+    let prompt = prompt.to_string();
+    let _ = tx.send(Command::Send { prompt, model: None, effort: None, permission_mode: None });
     let _ = tx.send(Command::Settle);
 
     let (mine, outcome) = (Cell::new(None), Cell::new(None));
@@ -195,9 +181,7 @@ pub(crate) async fn append<S: Server, D: LocalDocuments>(
 }
 
 /// Syncs until the server has this device's version of the thread.
-pub(crate) async fn push<S: Server, D: LocalDocuments>(
-    lb: &Lb<S, D>, thread: Uuid,
-) -> Result<(), Error> {
+pub async fn push<S: Server, D: LocalDocuments>(lb: &Lb<S, D>, thread: Uuid) -> Result<(), Error> {
     for _ in 0..5 {
         sync(lb).await?;
         if !lb.local_changes().await.contains(&thread) {
@@ -222,13 +206,26 @@ pub(crate) async fn sync<S: Server, D: LocalDocuments>(lb: &Lb<S, D>) -> Result<
     }
 }
 
-pub(crate) struct Me {
-    pub(crate) by: String,
-    pub(crate) device: String,
+pub fn embeds(prompt: &str) -> Vec<&str> {
+    let mut links = Vec::new();
+    let mut rest = prompt;
+    while let Some(at) = rest.find("![") {
+        rest = &rest[at + 2..];
+        let Some(open) = rest.find("](") else { break };
+        let Some(close) = rest[open + 2..].find(')') else { break };
+        links.push(&rest[open + 2..open + 2 + close]);
+        rest = &rest[open + 2 + close..];
+    }
+    links
+}
+
+pub struct Me {
+    pub by: String,
+    pub device: String,
 }
 
 impl Me {
-    pub(crate) fn line(&self, body: Body) -> Line {
+    pub fn line(&self, body: Body) -> Line {
         Line {
             id: Uuid::new_v4(),
             ts: now(),

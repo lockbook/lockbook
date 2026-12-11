@@ -38,6 +38,7 @@ impl Workspace {
         crate::widgets::diagram_cache::DiagramCache::of(ui.ctx()).begin_frame();
         crate::widgets::math::MathCache::of(ui.ctx()).begin_frame();
         self.tabs.begin_frame();
+        #[cfg(not(target_family = "wasm"))]
         self.pump_threads();
         for slot in &self.tab_strip {
             self.tabs.promote(&slot.id);
@@ -248,6 +249,10 @@ impl Workspace {
             // attaching or detaching a hardware keyboard toggles this while a doc is open
             if let Some(md) = tab.markdown_mut() {
                 md.edit.phone_mode = md.edit.renderer.touch_mode && software_keyboard;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(thread) = tab.thread_mut() {
+                thread.composer.renderer.spell_check = self.cfg.get_spell_check();
             }
 
             let resp = self.open_guard.show(tab, |tab| tab.show(ui));

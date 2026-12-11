@@ -1,7 +1,7 @@
 use crate::claude::{
     self, Frame, Lifecycle, Picture, Running, Shot, Stream, TaskBegan, TaskEnded, Turned,
 };
-use crate::{Error, Event, Me, Options, Writing, append, checkout, push, read, sync};
+use crate::{Error, Event, Me, Options, Writing, append, checkout, embeds, push, read, sync};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
@@ -109,18 +109,19 @@ pub async fn recover<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, device: &str,
 ) -> Result<Vec<Line>, Error> {
     let me = Me { by: lb.get_account()?.username.clone(), device: device.to_string() };
-    let Ok(_lease) = Lease::take(lb, thread).await else { return Ok(Vec::new()) };
+    let Ok(lease) = Lease::take(lb, thread).await else { return Ok(Vec::new()) };
     let lines = lost(&read(lb, thread).await?, &me);
     for line in &lines {
         append(lb, thread, line).await?;
     }
+    drop(lease);
     if !lines.is_empty() {
         let _ = push(lb, thread).await;
     }
     Ok(lines)
 }
 
-fn lost(buffer: &Buffer, me: &Me) -> Vec<Line> {
+pub fn lost(buffer: &Buffer, me: &Me) -> Vec<Line> {
     let mine = |by: &str, device: &str| by == me.by && device == me.device;
     let turns = buffer.turns();
     let ends = turns
@@ -143,10 +144,10 @@ fn lost(buffer: &Buffer, me: &Me) -> Vec<Line> {
     ends.chain(tasks).map(|body| me.line(body)).collect()
 }
 
-struct Lease(#[allow(dead_code)] File);
+pub struct Lease(#[allow(dead_code)] File);
 
 impl Lease {
-    async fn take<S: Server, D: LocalDocuments>(
+    pub async fn take<S: Server, D: LocalDocuments>(
         lb: &Lb<S, D>, thread: Uuid,
     ) -> Result<Self, Error> {
         let dir = match lb.config.writeable_path.as_str() {
@@ -251,7 +252,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             if !quiet || self.news_due.is_some_and(|due| now >= due) {
                 self.news_due = None;
             }
-            if (self.closing && idle) || (self.settling && quiet && self.news_due.is_none()) {
+            let unbegun = self.checked && self.native.is_none();
+            let settled = self.settling && quiet && self.news_due.is_none();
+            if (idle && (self.closing || unbegun)) || settled {
                 return Ok(());
             }
             let deadline = match (&self.stopping, self.news_due, self.quiet_since) {
@@ -341,6 +344,11 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let buffer = read(self.lb, self.thread).await?;
         let session = buffer.session();
         if let Some(s) = &session
+            && s.harness != claude::HARNESS
+        {
+            return Err(Error::Thread("This thread is run by Lockbook's own agent.".into()));
+        }
+        if let Some(s) = &session
             && (s.by != self.me.by || s.device != self.me.device)
         {
             return Err(Error::Thread(format!(
@@ -351,9 +359,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         if let Some(s) = &session {
             self.dir = PathBuf::from(s.cwd);
             self.native = Some(s.native.to_string());
-        } else {
-            self.seed = buffer.fork().map(|fork| fork.seed.to_string());
         }
+        self.seed = buffer.fork().map(|fork| fork.seed.to_string());
         for line in lost(&buffer, &self.me) {
             append(self.lb, self.thread, &line).await?;
             self.wrote = true;
@@ -399,8 +406,6 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                     self.write(Body::Rewind { turn: to }).await?;
                     if at.is_none() {
                         self.native = None;
-                        let buffer = read(self.lb, self.thread).await?;
-                        self.seed = buffer.fork().map(|fork| fork.seed.to_string());
                     }
                     fork = at;
                 }
@@ -425,6 +430,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             return self.end(turn, Outcome::Failed, Some(why.into())).await;
         }
 
+        let seeded = self.running.is_none() && self.native.is_none();
         if self.running.is_none() {
             let fresh = Uuid::new_v4().to_string();
             let spawned = claude::spawn(claude::Spawn {
@@ -454,8 +460,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
 
         let told = match &self.seed {
-            Some(seed) => format!("{seed}\n\n{prompt}"),
-            None => prompt,
+            Some(seed) if seeded => format!("{seed}\n\n{prompt}"),
+            _ => prompt,
         };
         let pictures = self.pictures(&told).await;
         let said = match &mut self.running {
@@ -464,7 +470,6 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         };
         match said {
             Ok(()) => {
-                self.seed = None;
                 self.waiting.push(turn);
                 Ok(())
             }
@@ -492,13 +497,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
 
     async fn pictures(&self, prompt: &str) -> Vec<Picture> {
         let mut found = Vec::new();
-        let mut rest = prompt;
-        while let Some(at) = rest.find("![") {
-            rest = &rest[at + 2..];
-            let Some(open) = rest.find("](") else { break };
-            let Some(close) = rest[open + 2..].find(')') else { break };
-            let link = &rest[open + 2..open + 2 + close];
-            rest = &rest[open + 2 + close..];
+        for link in embeds(prompt) {
             if let Some(picture) = self.picture(link).await {
                 found.push(picture);
             }
@@ -517,11 +516,15 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             "webp" => "image/webp",
             _ => return None,
         };
-        let mut at = self.lb.get_file_by_id(self.thread).await.ok()?.parent;
-        let parts: Vec<String> = link.split('/').map(unescape).collect();
+        let link = urlencoding::decode(link).map_or(link.into(), |link| link.into_owned());
+        let mut at = match link.starts_with('/') {
+            true => self.lb.root().await.ok()?.id,
+            false => self.lb.get_file_by_id(self.thread).await.ok()?.parent,
+        };
+        let parts: Vec<&str> = link.split('/').collect();
         let (name, folders) = parts.split_last()?;
         for folder in folders {
-            at = match folder.as_str() {
+            at = match *folder {
                 "" | "." => at,
                 ".." => self.lb.get_file_by_id(at).await.ok()?.parent,
                 name => self.child(at, name).await?,
@@ -616,13 +619,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
 
     async fn shut(&mut self, failed: bool) {
         let _ = self.tasks_gone(TaskStatus::Stopped).await;
-        if let Some(running) = self.running.take() {
-            running.finish(EXIT_GRACE).await;
-            (self.on_event)(Event::Process(None));
-        }
+        self.rest().await;
         if failed {
-            let open = self.open();
-            for turn in open {
+            for turn in self.open() {
                 let _ = self.end(turn, Outcome::Failed, None).await;
             }
         }
@@ -630,7 +629,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
 
     async fn exited(&mut self) -> Result<(), Error> {
         let stderr = match self.running.take() {
-            Some(running) => running.finish(EXIT_GRACE).await.1,
+            Some(running) => running.finish(EXIT_GRACE).await,
             None => String::new(),
         };
         (self.on_event)(Event::Process(None));
@@ -772,7 +771,6 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 self.waiting.remove(at);
                 self.end(message, Outcome::Stopped, None).await
             }
-            Lifecycle::Queued | Lifecycle::Completed => Ok(()),
         }
     }
 
@@ -976,27 +974,4 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         })
         .await
     }
-}
-
-fn unescape(part: &str) -> String {
-    let bytes = part.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let hex = (bytes[at] == b'%')
-            .then(|| part.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match hex {
-            Some(byte) => {
-                out.push(byte);
-                at += 3;
-            }
-            None => {
-                out.push(bytes[at]);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
