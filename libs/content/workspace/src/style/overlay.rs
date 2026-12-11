@@ -22,8 +22,12 @@ pub fn toggle(ctx: &Context) {
 }
 
 /// Call once per frame from product chrome.
+/// Bound to `Cmd/Ctrl+Shift+F2` in debug builds so bare `F2` remains free for inline rename.
 pub fn handle_toggle_shortcut(ctx: &Context) {
-    if ctx.input(|i| i.key_pressed(Key::F2)) {
+    #[cfg(debug_assertions)]
+    if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::F2)) {
         toggle(ctx);
     }
+    #[cfg(not(debug_assertions))]
+    let _ = ctx;
 }

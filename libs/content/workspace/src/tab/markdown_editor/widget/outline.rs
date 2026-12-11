@@ -435,8 +435,7 @@ impl Outline {
                 }
 
                 let (left, mut top) = (card.left() + pad, card.top() + pad);
-                let heading_title = if rail_mode { "On this page" } else { "Outline" };
-                paint_title(ui, heading_title, left, top);
+                paint_title(ui, "Outline", left, top);
 
                 // Pin / Unpin toggle on the right of the outline header (always shown in floating
                 // flyout, revealed quietly on hover when docked in the borderless margin rail).

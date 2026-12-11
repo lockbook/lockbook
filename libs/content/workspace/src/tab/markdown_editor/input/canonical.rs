@@ -435,7 +435,9 @@ impl<'ast> MdEdit {
                     style: NodeValue::Superscript,
                 })
             }
-            egui::Event::Key { key: Key::K, pressed: true, modifiers, .. } if modifiers.command => {
+            egui::Event::Key { key: Key::K, pressed: true, modifiers, .. }
+                if modifiers.command && modifiers.shift =>
+            {
                 if self.renderer.readonly {
                     return None;
                 }

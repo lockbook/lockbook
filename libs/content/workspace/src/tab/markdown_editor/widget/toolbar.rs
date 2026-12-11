@@ -1967,6 +1967,10 @@ impl Editor {
         }
 
         if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.toolbar.sel_menu_popup != SelectionPopup::None {
+                ui.ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            }
             self.toolbar.sel_menu_popup = SelectionPopup::None;
             return;
         }
@@ -2093,7 +2097,8 @@ impl Editor {
                         let italic_tip = format!("Italic · {cmd_sym}I");
                         let under_tip = format!("Underline · {cmd_sym}U");
                         let code_tip = format!("Inline code · {cmd_sym}E");
-                        let link_tip = format!("Link · {cmd_sym}K");
+                        let shift_sym = if cfg!(target_os = "macos") { "⇧" } else { "Shift+" };
+                        let link_tip = format!("Link · {cmd_sym}{shift_sym}K");
 
                         let core_styles: [(&str, MarkdownToolbarAction, NodeValue, &str); 5] = [
                             (phosphor::TEXT_B, MarkdownToolbarAction::Bold, NodeValue::Strong, &bold_tip),

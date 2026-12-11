@@ -1115,7 +1115,21 @@ impl Workspace {
                 #[cfg(not(target_family = "wasm"))]
                 ContentState::Open(TabContent::MindMap(_)) => "Mind Map".into(),
                 ContentState::Open(TabContent::SpaceInspector(_)) => "Space Inspector".into(),
-                ContentState::Open(TabContent::Search(_)) => "Search".into(),
+                ContentState::Open(TabContent::Search(search)) => {
+                    let st = search.state();
+                    match st.browse {
+                        crate::search::BrowseMode::Recents => "Recents".into(),
+                        crate::search::BrowseMode::Shared => "Shared".into(),
+                        crate::search::BrowseMode::Folder => {
+                            let trimmed = st.scope_path.trim_matches('/');
+                            if trimmed.is_empty() {
+                                "Home".into()
+                            } else {
+                                trimmed.rsplit('/').next().unwrap_or("Home").into()
+                            }
+                        }
+                    }
+                }
                 ContentState::Open(TabContent::Image(viewer)) => viewer.title().into(),
                 _ => "Unknown".into(),
             },
