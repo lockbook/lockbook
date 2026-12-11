@@ -1932,6 +1932,7 @@ fn paint_card_grid(
     let total_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * row_gap;
     let (grid_r, _) = ui.allocate_exact_size(vec2(max_w, total_h), Sense::hover());
     let clip = ui.clip_rect();
+    let any_popup = ds::is_any_popup_open(ui.ctx());
 
     for (idx, item) in items.iter().enumerate() {
         let col = idx % cols;
@@ -1974,7 +1975,7 @@ fn paint_card_grid(
             pos2(more_r.left() - act_gap - act_sz, more_r.top()),
             vec2(act_sz, act_sz),
         );
-        let hovered = ui.rect_contains_pointer(card_r) || menu_open;
+        let hovered = (!any_popup && ui.rect_contains_pointer(card_r)) || menu_open;
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }

@@ -123,22 +123,46 @@ pub fn show(
     );
 
     // Read document-level view state (Source / Outline) when viewing a file tab.
-    let (source_offered, source_on, outline_offered, outline_on) = if !meta.is_folder {
-        app.session
-            .ready()
-            .map(|r| {
-                let s_off = r.workspace.source_offered();
-                let s_on = r.workspace.source_on();
-                let (o_off, o_on) = r
-                    .workspace
-                    .current_tab_markdown()
-                    .map(|md| (md.outline_offered, app.comments.is_outline_open()))
-                    .unwrap_or_default();
-                (s_off, s_on, o_off, o_on)
-            })
-            .unwrap_or_default()
+    let (source_offered, source_on, outline_offered, outline_on, in_file_history) =
+        if !meta.is_folder {
+            app.session
+                .ready()
+                .map(|r| {
+                    let s_off = r.workspace.source_offered();
+                    let s_on = r.workspace.source_on();
+                    let (o_off, o_on) = r
+                        .workspace
+                        .current_tab_markdown()
+                        .map(|md| (md.outline_offered, app.comments.is_outline_open()))
+                        .unwrap_or_default();
+                    let in_hist = meta.id.is_some_and(|id| {
+                        matches!(
+                            r.workspace.current_dest(),
+                            Some(workspace_rs::tab::Destination::FileHistory { id: cur, .. })
+                                if *cur == id
+                        )
+                    });
+                    (s_off, s_on, o_off, o_on, in_hist)
+                })
+                .unwrap_or_default()
+        } else {
+            (false, false, false, false, false)
+        };
+
+    // Remember whether this Markdown document offered an Outline button while
+    // viewing the live doc, so entering Version History reserves its slot and
+    // keeps the History toggle position-stable under the pointer (`M6`).
+    let outline_reserved = if let Some(id) = meta.id.filter(|_| meta.is_markdown && !meta.is_folder)
+    {
+        let key = Id::unique(("obj_outline_was_offered", id));
+        if !in_file_history {
+            ui.ctx().data_mut(|d| d.insert_temp(key, outline_offered));
+            false
+        } else {
+            ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(true)
+        }
     } else {
-        (false, false, false, false)
+        false
     };
 
     // Emit command scope for the unified `•••` / `⌘K` contextual Action Panel.
@@ -185,8 +209,8 @@ pub fn show(
                 .ground(SurfaceGround::Canvas)
                 .selected(actions_open)
                 .id(ui.make_persistent_id("obj_actions_btn")),
-            "Actions",
-            Some(&cmdk_kbd),
+            if actions_open { "" } else { "Actions" },
+            if actions_open { None } else { Some(cmdk_kbd.as_str()) },
         );
         if activated(&resp) {
             queue.push(A::ToggleActionsMenu(slot));
@@ -227,8 +251,9 @@ pub fn show(
         }
     }
 
-    // 2b) Outline toggle (only when the document has headings).
-    if outline_offered {
+    // 2b) Outline toggle (shown when the document has headings; reserved disabled
+    //     in Version History so the History toggle stays position-stable).
+    if outline_offered || outline_reserved {
         let kbd = keymap.label(CommandId::ViewToggleOutline);
         let (_, resp) = show_bar_button(
             ui,
@@ -240,12 +265,13 @@ pub fn show(
                 .style(ds.btn)
                 .size(ButtonSize::Compact)
                 .ground(SurfaceGround::Canvas)
-                .selected(outline_on)
+                .selected(outline_offered && outline_on)
+                .disabled(!outline_offered)
                 .id(ui.make_persistent_id("obj_outline_btn")),
-            "Outline",
-            kbd.as_deref(),
+            if outline_offered { "Outline" } else { "Outline (unavailable in history)" },
+            if outline_offered { kbd.as_deref() } else { None },
         );
-        if activated(&resp) {
+        if outline_offered && activated(&resp) {
             queue.push(A::ToggleSidecar);
         }
         has_canvas_group = true;
@@ -902,7 +928,9 @@ fn show_bar_button(
     let sz = btn.measure_size(ui);
     let slot = Rect::from_center_size(pos2(*right_x - sz.x * 0.5, cy), vec2(sz.x, BAR_BTN_H));
     let resp = btn.show_in(ui, slot);
-    ds::show_tooltip(ui.ctx(), ds, &resp, tip, shortcut);
+    if !tip.is_empty() {
+        ds::show_tooltip(ui.ctx(), ds, &resp, tip, shortcut);
+    }
     *right_x = slot.left() - gap;
     (slot, resp)
 }
@@ -1494,7 +1522,13 @@ fn paint_popover_identity(
     let icon_col_w = 23.0;
     let gap = 10.0;
     let text_w = (inner_w - icon_col_w - gap).max(80.0);
-    let title_str = if meta.is_root { "Home" } else { meta.name.as_str() };
+    let title_str = if meta.is_root {
+        "Home"
+    } else if meta.is_folder {
+        meta.name.as_str()
+    } else {
+        display_file_name(&meta.name)
+    };
 
     let (title_sh, title_m) = prepare_custom(
         ui.ctx(),
@@ -1609,7 +1643,7 @@ fn paint_wrapped_breadcrumbs(
             false,
             false,
         );
-        let seg_w = (dot_reserve + m.box_rect.width()).min(max_w);
+        let seg_w = (dot_reserve + m.box_rect.width().ceil()).min(max_w);
         let need_sep = i > 0;
         let prefix = if need_sep { sep_w } else { 0.0 };
 
@@ -1673,7 +1707,11 @@ fn paint_wrapped_breadcrumbs(
             tx += dot_w;
         }
         let ink = if hovered { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() };
-        let label_max_w = (seg_rect.right() - tx).max(16.0);
+        let label_max_w = if p.w < max_w {
+            (seg_rect.right() - tx + 2.0).max(16.0)
+        } else {
+            (max_w - (tx - seg_rect.left())).max(16.0)
+        };
         let (sh, m) = prepare_custom(
             ui.ctx(),
             &seg.label,
