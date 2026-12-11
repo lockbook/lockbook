@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::Lb;
 use crate::io::docs::LocalDocuments;
+use crate::io::documents::doc_journal::DocJournal;
 use crate::io::documents::doc_log::DocLog;
 use crate::io::documents::history::{self, DocHistory};
 use crate::io::documents::store::{chunk_path, read_chunk, write_chunk};
@@ -134,7 +135,12 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     pub async fn doc_history(&self, id: Uuid) -> LbResult<DocHistory> {
         let account = self.get_account()?;
         let (id, key, _) = self.v3_doc(id).await?;
-        let mut history = history::replay(&self.doc_dir(id), &key)?;
+        let dir = self.doc_dir(id);
+        let journal = DocJournal::open(&dir)?;
+        if let Err(err) = self.fetch_chunks(id, &journal.pushed()).await {
+            debug!("v3 history of {id} is missing chunks: {err:?}");
+        }
+        let mut history = history::replay(&dir, &key, journal)?;
         let tx = self.ro_tx().await;
         for replayed in &mut history.entries {
             let author = Owner(replayed.entry.version.public_key);
