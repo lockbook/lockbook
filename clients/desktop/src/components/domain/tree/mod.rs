@@ -625,14 +625,15 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             });
         }
 
+        let home_plus_menu_id = Id::unique("shell_tree_root_plus_menu");
         if let Some(act_idx) = out.hover_action_clicked {
             app.focus_sidebar(ui.ctx());
             match act_idx {
-                0 => queue.push(Action::OpenCreate {
-                    folder: Some(root_id),
-                    alongside: None,
-                    is_folder: false,
-                }),
+                0 => {
+                    let trigger = out.hover_action_rect.unwrap_or(r);
+                    let anchor = pos2(trigger.left(), trigger.bottom() + 4.0);
+                    ds::toggle_popup(ui.ctx(), home_plus_menu_id, anchor, trigger);
+                }
                 1 => {
                     if !home_selected {
                         queue.push(Action::SelectFile(root_id));
@@ -666,6 +667,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                 .unwrap_or_else(|| r.center());
             ds::open_popup(ui.ctx(), home_menu_id, anchor);
         }
+        show_folder_create_popup(ui.ctx(), ds, home_plus_menu_id, root_id, queue);
         if ds::is_popup_open(ui.ctx(), home_menu_id) {
             let entries = [
                 MenuEntry::item(
@@ -683,11 +685,20 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                     None,
                 ),
                 MenuEntry::Separator,
+                MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
+                MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
                 MenuEntry::item(
-                    "create",
-                    Some(phosphor::NOTE_PENCIL),
-                    true,
-                    "Create…",
+                    "new_folder",
+                    Some(phosphor::FOLDER_PLUS),
+                    false,
+                    "New Folder",
+                    None,
+                ),
+                MenuEntry::item(
+                    "new_drawing",
+                    Some(phosphor::PAINT_BRUSH),
+                    false,
+                    "New Drawing",
                     None,
                 ),
                 MenuEntry::Separator,
@@ -710,10 +721,25 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                 match cmd {
                     "open_home" => queue.push(Action::OpenFolder(root_id)),
                     "open_home_tab" => queue.push(Action::OpenFolderNewTab(root_id)),
-                    "create" => queue.push(Action::OpenCreate {
+                    "new_note" => queue.push(Action::CreateAt {
                         folder: Some(root_id),
                         alongside: None,
-                        is_folder: false,
+                        kind: crate::shell::action::CreateKind::Note,
+                    }),
+                    "new_thread" => queue.push(Action::CreateAt {
+                        folder: Some(root_id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Thread,
+                    }),
+                    "new_folder" => queue.push(Action::CreateAt {
+                        folder: Some(root_id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Folder,
+                    }),
+                    "new_drawing" => queue.push(Action::CreateAt {
+                        folder: Some(root_id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Drawing,
                     }),
                     "expand_all" => queue.push(Action::ExpandSubtree(root_id)),
                     "collapse_all" => queue.push(Action::CollapseSubtree(root_id)),
@@ -973,13 +999,12 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         ds::open_popup(ui.ctx(), bg_menu_id, anchor);
     }
     if ds::is_popup_open(ui.ctx(), bg_menu_id) {
-        let mut bg_entries = vec![MenuEntry::item(
-            "create",
-            Some(phosphor::NOTE_PENCIL),
-            true,
-            "Create…",
-            None,
-        )];
+        let mut bg_entries = vec![
+            MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
+            MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+            MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), false, "New Folder", None),
+            MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), false, "New Drawing", None),
+        ];
         if flat.iter().any(|r| r.is_folder) {
             bg_entries.push(MenuEntry::Separator);
             bg_entries.push(MenuEntry::item(
@@ -999,15 +1024,56 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         }
         if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, bg_menu_id, 176.0, &bg_entries) {
             match cmd {
-                "create" => queue.push(Action::OpenCreate {
+                "new_note" => queue.push(Action::CreateAt {
                     folder: Some(root),
                     alongside: None,
-                    is_folder: false,
+                    kind: crate::shell::action::CreateKind::Note,
+                }),
+                "new_thread" => queue.push(Action::CreateAt {
+                    folder: Some(root),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Thread,
+                }),
+                "new_folder" => queue.push(Action::CreateAt {
+                    folder: Some(root),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Folder,
+                }),
+                "new_drawing" => queue.push(Action::CreateAt {
+                    folder: Some(root),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Drawing,
                 }),
                 "expand_all" => queue.push(Action::ExpandSubtree(root)),
                 "collapse_all" => queue.push(Action::CollapseSubtree(root)),
                 _ => {}
             }
+        }
+    }
+}
+
+fn show_folder_create_popup(
+    ctx: &egui::Context, ds: &DesktopDs, popup_id: Id, folder_id: Uuid, queue: &mut Vec<Action>,
+) {
+    if !ds::is_popup_open(ctx, popup_id) {
+        return;
+    }
+    let entries = [
+        MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
+        MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+        MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), false, "New Folder", None),
+        MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), false, "New Drawing", None),
+    ];
+    if let Some(cmd) = ds::show_popup_menu(ctx, ds, popup_id, 172.0, &entries) {
+        let kind = match cmd {
+            "new_note" => Some(crate::shell::action::CreateKind::Note),
+            "new_thread" => Some(crate::shell::action::CreateKind::Thread),
+            "new_folder" => Some(crate::shell::action::CreateKind::Folder),
+            "new_drawing" => Some(crate::shell::action::CreateKind::Drawing),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            queue.push(Action::CreateAt { folder: Some(folder_id), alongside: None, kind });
         }
     }
 }
@@ -1190,6 +1256,7 @@ fn paint_row(
         });
     }
 
+    let plus_menu_id = Id::unique(("shell_tree_plus_menu", row.id));
     // Interactions: drag start, hover action buttons, chevron, click, middle-click, right-click.
     if out.resp.drag_started_by(PointerButton::Primary) && out.hover_action_clicked.is_none() {
         let ids =
@@ -1198,11 +1265,16 @@ fn paint_row(
     } else if let Some(act_idx) = out.hover_action_clicked {
         app.focus_sidebar(ui.ctx());
         match (row.is_folder, act_idx) {
-            (true, 0) => queue.push(Action::OpenCreate {
-                folder: Some(row.id),
-                alongside: None,
-                is_folder: false,
-            }),
+            (true, 0) => {
+                let trigger = out.hover_action_rect.unwrap_or(rctx.paint_rect);
+                let anchor = out
+                    .hover_action_rect
+                    .map(|ar| pos2(ar.left(), ar.bottom() + 4.0))
+                    .unwrap_or_else(|| {
+                        pos2(rctx.paint_rect.right() - 8.0, rctx.paint_rect.bottom() + 4.0)
+                    });
+                ds::toggle_popup(ui.ctx(), plus_menu_id, anchor, trigger);
+            }
             (false, 0) => queue.push(Action::TogglePin(row.id)),
             (_, 1) => {
                 if !selected {
@@ -1261,6 +1333,10 @@ fn paint_row(
         ds::open_popup(ui.ctx(), menu_id, anchor);
     }
 
+    if row.is_folder {
+        show_folder_create_popup(ui.ctx(), ds, plus_menu_id, row.id, queue);
+    }
+
     if ds::is_popup_open(ui.ctx(), menu_id) {
         let targets =
             if multi.len() > 1 && multi.contains(&row.id) { multi.clone() } else { vec![row.id] };
@@ -1288,18 +1364,24 @@ fn paint_row(
                     "open_tab" => {
                         queue.push(Action::OpenDocuments { ids: targets.clone(), new_tab: true })
                     }
-                    "create" => {
+                    "new_note" | "new_thread" | "new_folder" | "new_drawing" => {
+                        let kind = match cmd {
+                            "new_thread" => crate::shell::action::CreateKind::Thread,
+                            "new_folder" => crate::shell::action::CreateKind::Folder,
+                            "new_drawing" => crate::shell::action::CreateKind::Drawing,
+                            _ => crate::shell::action::CreateKind::Note,
+                        };
                         if row.is_folder {
-                            queue.push(Action::OpenCreate {
+                            queue.push(Action::CreateAt {
                                 folder: Some(row.id),
                                 alongside: None,
-                                is_folder: false,
+                                kind,
                             });
                         } else {
-                            queue.push(Action::OpenCreate {
+                            queue.push(Action::CreateAt {
                                 folder: None,
                                 alongside: Some(row.id),
-                                is_folder: false,
+                                kind,
                             });
                         }
                     }
@@ -1370,13 +1452,24 @@ fn build_tree_row_menu(
         }
         entries.push(MenuEntry::Separator);
     }
-    entries.push(MenuEntry::item(
-        "create",
-        Some(phosphor::NOTE_PENCIL),
-        true,
-        "Create…",
-        None,
-    ));
+    entries.push(MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None));
+    entries.push(MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None));
+    if is_folder {
+        entries.push(MenuEntry::item(
+            "new_folder",
+            Some(phosphor::FOLDER_PLUS),
+            false,
+            "New Folder",
+            None,
+        ));
+        entries.push(MenuEntry::item(
+            "new_drawing",
+            Some(phosphor::PAINT_BRUSH),
+            false,
+            "New Drawing",
+            None,
+        ));
+    }
     if is_folder && !kids_empty {
         entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::item(

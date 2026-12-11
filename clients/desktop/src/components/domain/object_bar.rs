@@ -2571,7 +2571,23 @@ fn build_object_commands(
                 Some(phosphor::NOTE_PENCIL),
                 true,
                 "create note document",
-                A::OpenCreate { folder: Some(id), alongside: None, is_folder: false },
+                A::CreateAt {
+                    folder: Some(id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Note,
+                },
+            ),
+            Command::new(
+                CommandId::FolderNewThread,
+                "New Thread",
+                Some(phosphor::CHATS),
+                true,
+                "create thread agent chat session",
+                A::CreateAt {
+                    folder: Some(id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Thread,
+                },
             ),
             Command::new(
                 CommandId::FolderNewFolder,
@@ -2579,7 +2595,23 @@ fn build_object_commands(
                 Some(phosphor::FOLDER_PLUS),
                 false,
                 "create folder directory",
-                A::OpenCreate { folder: Some(id), alongside: None, is_folder: true },
+                A::CreateAt {
+                    folder: Some(id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Folder,
+                },
+            ),
+            Command::new(
+                CommandId::FolderNewDrawing,
+                "New Drawing",
+                Some(phosphor::PAINT_BRUSH),
+                false,
+                "create drawing sketch svg",
+                A::CreateAt {
+                    folder: Some(id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Drawing,
+                },
             ),
             Command::new(
                 CommandId::FolderImport,

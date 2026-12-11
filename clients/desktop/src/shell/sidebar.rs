@@ -408,7 +408,13 @@ fn paint_n4_action_row(
                 .show(ui)
         },
     );
-    ds::show_tooltip(ui.ctx(), ds, &plus_resp, "New note, folder, drawing, or import", None);
+    ds::show_tooltip(
+        ui.ctx(),
+        ds,
+        &plus_resp,
+        "New note, thread, folder, drawing, or import",
+        None,
+    );
     if activated(&plus_resp) {
         ds::toggle_popup(
             ui.ctx(),
@@ -426,9 +432,10 @@ fn show_new_menu(ctx: &egui::Context, ds: &DesktopDs, menu_id: Id, queue: &mut V
         return;
     }
     let note_kbd = if cfg!(target_os = "macos") { "⌘N" } else { "Ctrl+N" };
+    let thread_kbd = if cfg!(target_os = "macos") { "⌘⇧N" } else { "Ctrl+Shift+N" };
     let entries = [
         MenuEntry::item("note", Some(phosphor::NOTE_PENCIL), true, "New Note", Some(note_kbd)),
-        MenuEntry::item("thread", Some(phosphor::CHATS), true, "New Thread", None),
+        MenuEntry::item("thread", Some(phosphor::CHATS), true, "New Thread", Some(thread_kbd)),
         MenuEntry::item("folder", Some(phosphor::FOLDER_PLUS), true, "New Folder", None),
         MenuEntry::item("drawing", Some(phosphor::PAINT_BRUSH), true, "New Drawing", None),
         MenuEntry::Separator,

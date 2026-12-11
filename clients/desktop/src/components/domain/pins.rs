@@ -257,11 +257,19 @@ fn paint_pin_row(
                             queue.push(A::OpenFileNewTab(row.id));
                         }
                     }
-                    "create" => queue.push(A::OpenCreate {
-                        folder: None,
-                        alongside: Some(row.id),
-                        is_folder: false,
-                    }),
+                    "new_note" | "new_thread" | "new_folder" | "new_drawing" => {
+                        let kind = match cmd {
+                            "new_thread" => crate::shell::action::CreateKind::Thread,
+                            "new_folder" => crate::shell::action::CreateKind::Folder,
+                            "new_drawing" => crate::shell::action::CreateKind::Drawing,
+                            _ => crate::shell::action::CreateKind::Note,
+                        };
+                        if row.is_folder {
+                            queue.push(A::CreateAt { folder: Some(row.id), alongside: None, kind });
+                        } else {
+                            queue.push(A::CreateAt { folder: None, alongside: Some(row.id), kind });
+                        }
+                    }
                     "rename" => queue.push(A::OpenRename(row.id)),
                     "unpin" => queue.push(A::TogglePin(row.id)),
                     "move" => queue.push(A::OpenMove(vec![row.id])),
@@ -278,11 +286,30 @@ fn paint_pin_row(
 }
 
 fn build_pin_menu_entries(ds: &DesktopDs, row: &PinRow) -> Vec<MenuEntry> {
-    vec![
+    let mut entries = vec![
         MenuEntry::item("open", Some(phosphor::ARROW_SQUARE_OUT), true, "Open", None),
         MenuEntry::item("open_tab", Some(phosphor::APP_WINDOW), false, "Open in New Tab", None),
         MenuEntry::Separator,
-        MenuEntry::item("create", Some(phosphor::NOTE_PENCIL), true, "Create…", None),
+        MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
+        MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+    ];
+    if row.is_folder {
+        entries.push(MenuEntry::item(
+            "new_folder",
+            Some(phosphor::FOLDER_PLUS),
+            false,
+            "New Folder",
+            None,
+        ));
+        entries.push(MenuEntry::item(
+            "new_drawing",
+            Some(phosphor::PAINT_BRUSH),
+            false,
+            "New Drawing",
+            None,
+        ));
+    }
+    entries.extend([
         MenuEntry::Separator,
         MenuEntry::item("rename", Some(phosphor::PENCIL), true, "Rename…", None),
         MenuEntry::item("unpin", Some(phosphor::PUSH_PIN), true, "Unpin", None),
@@ -311,7 +338,8 @@ fn build_pin_menu_entries(ds: &DesktopDs, row: &PinRow) -> Vec<MenuEntry> {
         } else {
             MenuEntry::danger("delete", Some(phosphor::TRASH), "Delete…", None)
         },
-    ]
+    ]);
+    entries
 }
 
 /// A folder path's crumbs, outermost first; own-tree paths start at Home.

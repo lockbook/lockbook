@@ -46,6 +46,7 @@ pub enum CommandId {
     // ── Folder View ──
     FolderOpenParent,
     FolderNewNote,
+    FolderNewThread,
     FolderNewFolder,
     FolderNewDrawing,
     FolderImport,
@@ -70,6 +71,9 @@ pub enum CommandId {
     TabClose,
     TabReopenClosed,
     AppNewNote,
+    AppNewThread,
+    AppNewFolder,
+    AppNewDrawing,
     AppSaveAll,
     AppSyncNow,
     AppSettings,
@@ -78,10 +82,13 @@ pub enum CommandId {
 
 impl CommandId {
     /// Ordered list of commands shown in Settings → Shortcuts (`K1`).
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 47] = [
         Self::NavCommandPalette,
         Self::NavSearch,
         Self::AppNewNote,
+        Self::AppNewThread,
+        Self::AppNewFolder,
+        Self::AppNewDrawing,
         Self::FileOpen,
         Self::FileOpenNewTab,
         Self::FilePin,
@@ -101,6 +108,7 @@ impl CommandId {
         Self::ManageAttachments,
         Self::FolderOpenParent,
         Self::FolderNewNote,
+        Self::FolderNewThread,
         Self::FolderNewFolder,
         Self::FolderNewDrawing,
         Self::FolderImport,
@@ -146,6 +154,7 @@ impl CommandId {
             | Self::ManageAttachments => "Files",
             Self::FolderOpenParent
             | Self::FolderNewNote
+            | Self::FolderNewThread
             | Self::FolderNewFolder
             | Self::FolderNewDrawing
             | Self::FolderImport
@@ -166,6 +175,9 @@ impl CommandId {
             | Self::TabClose
             | Self::TabReopenClosed
             | Self::AppNewNote
+            | Self::AppNewThread
+            | Self::AppNewFolder
+            | Self::AppNewDrawing
             | Self::AppSaveAll
             | Self::AppSyncNow
             | Self::AppSettings
@@ -195,6 +207,7 @@ impl CommandId {
             Self::ManageAttachments => "Attachments…",
             Self::FolderOpenParent => "Open parent folder",
             Self::FolderNewNote => "New note in folder",
+            Self::FolderNewThread => "New thread in folder",
             Self::FolderNewFolder => "New folder",
             Self::FolderNewDrawing => "New drawing",
             Self::FolderImport => "Import files…",
@@ -215,6 +228,9 @@ impl CommandId {
             Self::TabClose => "Close tab",
             Self::TabReopenClosed => "Reopen closed tab",
             Self::AppNewNote => "New note",
+            Self::AppNewThread => "New thread",
+            Self::AppNewFolder => "New folder",
+            Self::AppNewDrawing => "New drawing",
             Self::AppSaveAll => "Save all",
             Self::AppSyncNow => "Sync now",
             Self::AppSettings => "Settings",
@@ -245,6 +261,7 @@ impl CommandId {
             Self::ManageAttachments => "file.manage_attachments",
             Self::FolderOpenParent => "folder.open_parent",
             Self::FolderNewNote => "folder.new_note",
+            Self::FolderNewThread => "folder.new_thread",
             Self::FolderNewFolder => "folder.new_folder",
             Self::FolderNewDrawing => "folder.new_drawing",
             Self::FolderImport => "folder.import",
@@ -265,6 +282,9 @@ impl CommandId {
             Self::TabClose => "tab.close",
             Self::TabReopenClosed => "tab.reopen_closed",
             Self::AppNewNote => "app.new_note",
+            Self::AppNewThread => "app.new_thread",
+            Self::AppNewFolder => "app.new_folder",
+            Self::AppNewDrawing => "app.new_drawing",
             Self::AppSaveAll => "app.save_all",
             Self::AppSyncNow => "app.sync_now",
             Self::AppSettings => "app.settings",
@@ -303,6 +323,7 @@ impl CommandId {
             }
             Self::TabClose => Some(KeyChord::cmd("W")),
             Self::AppNewNote => Some(KeyChord::cmd("N")),
+            Self::AppNewThread => Some(KeyChord::cmd_shift("N")),
             Self::AppSaveAll => Some(KeyChord::cmd("S")),
             Self::AppSettings => Some(KeyChord::cmd("Comma")),
             Self::AppHelp => Some(KeyChord::cmd("Slash")),
@@ -678,28 +699,64 @@ pub fn file_lifecycle_commands(
     if is_folder {
         cmds.push(Command::new(
             CommandId::FolderNewNote,
-            "New Note Here…",
+            "New Note Here",
             Some(phosphor::NOTE_PENCIL),
             true,
             "create document markdown",
-            Action::OpenCreate { folder: Some(id), alongside: None, is_folder: false },
+            Action::CreateAt {
+                folder: Some(id),
+                alongside: None,
+                kind: crate::shell::action::CreateKind::Note,
+            },
+        ));
+        cmds.push(Command::new(
+            CommandId::FolderNewThread,
+            "New Thread Here",
+            Some(phosphor::CHATS),
+            true,
+            "create agent chat thread session",
+            Action::CreateAt {
+                folder: Some(id),
+                alongside: None,
+                kind: crate::shell::action::CreateKind::Thread,
+            },
         ));
         cmds.push(Command::new(
             CommandId::FolderNewFolder,
-            "New Folder Here…",
+            "New Folder Here",
             Some(phosphor::FOLDER_PLUS),
             false,
             "create subfolder directory",
-            Action::OpenCreate { folder: Some(id), alongside: None, is_folder: true },
+            Action::CreateAt {
+                folder: Some(id),
+                alongside: None,
+                kind: crate::shell::action::CreateKind::Folder,
+            },
+        ));
+        cmds.push(Command::new(
+            CommandId::FolderNewDrawing,
+            "New Drawing Here",
+            Some(phosphor::PAINT_BRUSH),
+            false,
+            "create sketch canvas svg drawing",
+            Action::CreateAt {
+                folder: Some(id),
+                alongside: None,
+                kind: crate::shell::action::CreateKind::Drawing,
+            },
         ));
     } else if in_files {
         cmds.push(Command::new(
             CommandId::FileNewAlongside,
-            "New Note Alongside…",
+            "New Note Alongside",
             Some(phosphor::NOTE_PENCIL),
             true,
             "create sibling document",
-            Action::OpenCreate { folder: None, alongside: Some(id), is_folder: false },
+            Action::CreateAt {
+                folder: None,
+                alongside: Some(id),
+                kind: crate::shell::action::CreateKind::Note,
+            },
         ));
     }
 

@@ -751,6 +751,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             let kind = if is_folder { CreateKind::Folder } else { CreateKind::Note };
             instant_create(app, ctx, folder, alongside, kind);
         }
+        A::CreateAt { folder, alongside, kind } => {
+            instant_create(app, ctx, folder, alongside, kind);
+        }
         A::CreateSetKind(kind) => {
             let (parent, dirty) = match &app.modal {
                 Some(Modal::Create { parent, name_dirty, .. }) => (*parent, *name_dirty),
@@ -1988,12 +1991,23 @@ fn instant_create(
 
         let active_folder_tab: Option<Uuid> = match r.workspace.current_dest() {
             Some(Destination::Search(st))
-                if st.browse == workspace_rs::search::BrowseMode::Folder =>
+                if matches!(
+                    st.browse,
+                    workspace_rs::search::BrowseMode::Folder
+                        | workspace_rs::search::BrowseMode::FolderActivity
+                ) =>
             {
                 if st.scope_path.is_empty() {
                     Some(root)
                 } else {
                     files.by_path(&st.scope_path).map(|f| f.id).or(Some(root))
+                }
+            }
+            Some(Destination::MindMap(id)) => {
+                if files.get_by_id(*id).is_some_and(|f| f.is_folder()) {
+                    Some(*id)
+                } else {
+                    None
                 }
             }
             _ => None,

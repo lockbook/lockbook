@@ -213,10 +213,15 @@ pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut
                                 match cmd {
                                     "open" => queue.push(Action::OpenFile(*id)),
                                     "open_tab" => queue.push(Action::OpenFileNewTab(*id)),
-                                    "create" => queue.push(Action::OpenCreate {
+                                    "new_note" => queue.push(Action::CreateAt {
                                         folder: None,
                                         alongside: Some(*id),
-                                        is_folder: false,
+                                        kind: crate::shell::action::CreateKind::Note,
+                                    }),
+                                    "new_thread" => queue.push(Action::CreateAt {
+                                        folder: None,
+                                        alongside: Some(*id),
+                                        kind: crate::shell::action::CreateKind::Thread,
                                     }),
                                     "rename" => queue.push(Action::OpenRename(*id)),
                                     "pin" => queue.push(Action::TogglePin(*id)),
@@ -263,7 +268,8 @@ fn build_recent_menu(pinned: bool, saved_share: bool) -> Vec<MenuEntry> {
         MenuEntry::item("open", Some(phosphor::ARROW_SQUARE_OUT), true, "Open", None),
         MenuEntry::item("open_tab", Some(phosphor::APP_WINDOW), false, "Open in New Tab", None),
         MenuEntry::Separator,
-        MenuEntry::item("create", Some(phosphor::NOTE_PENCIL), true, "Create…", None),
+        MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
+        MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
         MenuEntry::Separator,
         MenuEntry::item("rename", Some(phosphor::PENCIL), true, "Rename…", None),
         MenuEntry::item(

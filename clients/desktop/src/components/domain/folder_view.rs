@@ -557,26 +557,38 @@ fn paint_split_new_button(
         );
     }
     if ds::is_popup_open(ui.ctx(), menu_id) {
+        let thread_kbd =
+            Keymap::with_overrides(&app.settings.keymap).label(CommandId::AppNewThread);
         let entries = vec![
-            MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread…", None),
-            MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), true, "New Folder…", None),
-            MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), true, "New Drawing…", None),
+            MenuEntry::item(
+                "new_thread",
+                Some(phosphor::CHATS),
+                true,
+                "New Thread",
+                thread_kbd.as_deref(),
+            ),
+            MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), true, "New Folder", None),
+            MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), true, "New Drawing", None),
             MenuEntry::Separator,
             MenuEntry::item("import", Some(phosphor::DOWNLOAD_SIMPLE), false, "Import…", None),
         ];
-        if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 184.0, &entries) {
+        if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
             match cmd {
-                "new_thread" => {
-                    queue.push(A::OpenCreateKind(crate::shell::action::CreateKind::Thread));
-                }
-                "new_folder" => queue.push(A::OpenCreate {
+                "new_thread" => queue.push(A::CreateAt {
                     folder: Some(folder_id),
                     alongside: None,
-                    is_folder: true,
+                    kind: crate::shell::action::CreateKind::Thread,
                 }),
-                "new_drawing" => {
-                    queue.push(A::OpenCreateKind(crate::shell::action::CreateKind::Drawing));
-                }
+                "new_folder" => queue.push(A::CreateAt {
+                    folder: Some(folder_id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Folder,
+                }),
+                "new_drawing" => queue.push(A::CreateAt {
+                    folder: Some(folder_id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Drawing,
+                }),
                 "import" => queue.push(A::Import),
                 _ => {}
             }
