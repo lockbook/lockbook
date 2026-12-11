@@ -46,6 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         recent_new_account_ips: Default::default(),
         clock: Default::default(),
         doc_events: Default::default(),
+        doc_live: Default::default(),
     });
 
     let routes = core_routes(&server_state)

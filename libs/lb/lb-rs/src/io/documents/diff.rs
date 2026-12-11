@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffTag, capture_diff_slices};
 
+use crate::model::text::buffer::ByteReplace;
+
 const BLOCK: usize = 4096;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -49,6 +51,16 @@ impl DiffOp {
             Self::Delete { at, len } => (*at, *len, &[]),
             Self::Insert { at, bytes } => (*at, 0, bytes),
             Self::Replace { at, len, bytes } => (*at, *len, bytes),
+        }
+    }
+}
+
+impl From<ByteReplace> for DiffOp {
+    fn from(ByteReplace { at, len, text }: ByteReplace) -> Self {
+        match (len, text.is_empty()) {
+            (0, _) => Self::Insert { at, bytes: text.into_bytes() },
+            (_, true) => Self::Delete { at, len },
+            _ => Self::Replace { at, len, bytes: text.into_bytes() },
         }
     }
 }

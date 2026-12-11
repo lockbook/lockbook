@@ -489,6 +489,13 @@ fn applied(text: &str, frame: &[Replace]) -> Buffer {
     buffer
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ByteReplace {
+    pub at: usize,
+    pub len: usize,
+    pub text: String,
+}
+
 #[derive(Default)]
 pub struct Response {
     pub text_updated: bool,
@@ -603,6 +610,44 @@ impl Buffer {
     pub fn saved(&mut self, external_text: String) {
         self.external.flushed.clear();
         self.external.text = external_text;
+    }
+
+    pub fn flush_edits(&mut self) -> Vec<ByteReplace> {
+        self.flush();
+        let mut text = self.external_snapshot();
+        self.external
+            .flushed
+            .iter()
+            .map(|replace| {
+                let range = text.segs.range_to_byte(replace.range);
+                text.apply_replace(replace);
+                ByteReplace {
+                    at: range.start().0,
+                    len: range.end().0 - range.start().0,
+                    text: replace.text.clone(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn saved_flushed(&mut self) {
+        let mut text = self.external_snapshot();
+        for replace in std::mem::take(&mut self.external.flushed) {
+            text.apply_replace(&replace);
+        }
+        self.external.text = text.text;
+    }
+
+    pub fn has_local_edits(&self) -> bool {
+        !self.external.flushed.is_empty() || !self.external.pending.is_empty()
+    }
+
+    fn external_snapshot(&self) -> Snapshot {
+        Snapshot {
+            text: self.external.text.clone(),
+            segs: unicode_segs::calc(&self.external.text),
+            ..Default::default()
+        }
     }
 
     /// Three-way merge of two versions of the buffer's external text, with `external_text_a` winning conflicts.
@@ -1054,7 +1099,7 @@ impl Index<(Grapheme, Grapheme)> for Buffer {
 
 #[cfg(test)]
 mod test {
-    use super::Buffer;
+    use super::{Buffer, ByteReplace};
     use crate::model::text::offset_types::{Grapheme, RangeExt as _};
     use crate::model::text::operation_types::{Operation, Replace};
     use std::time::Duration;
@@ -1070,6 +1115,38 @@ mod test {
             Duration::ZERO,
         );
         buffer.update();
+    }
+
+    fn apply_edits(text: &str, edits: &[ByteReplace]) -> String {
+        let mut bytes = text.as_bytes().to_vec();
+        for edit in edits {
+            bytes.splice(edit.at..edit.at + edit.len, edit.text.bytes());
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn flushed_edits_take_the_saved_text_to_the_buffer() {
+        let saved = "h\u{e9}llo w\u{f6}rld\n";
+        let mut buffer = Buffer::from(saved);
+        let word = Replace { range: (Grapheme(6), Grapheme(11)), text: "there \u{2713}".into() };
+        buffer.queue(vec![Operation::Replace(word)], Duration::ZERO);
+        buffer.update();
+        let start = Replace { range: (Grapheme(0), Grapheme(0)), text: "\u{e9}".into() };
+        buffer.queue(vec![Operation::Replace(start)], Duration::from_secs(5));
+        buffer.update();
+        assert_eq!(buffer.current.text, "\u{e9}h\u{e9}llo there \u{2713}\n");
+        assert_eq!(apply_edits(saved, &buffer.flush_edits()), buffer.current.text);
+
+        buffer.undo();
+        assert_eq!(buffer.current.text, "h\u{e9}llo there \u{2713}\n");
+        assert_eq!(apply_edits(saved, &buffer.flush_edits()), buffer.current.text);
+
+        buffer.saved_flushed();
+        assert!(!buffer.has_local_edits());
+        assert!(buffer.flush_edits().is_empty());
+        buffer.reload("h\u{e9}llo there \u{2713}\n!".into());
+        assert_eq!(buffer.current.text, "h\u{e9}llo there \u{2713}\n!");
     }
 
     #[test]

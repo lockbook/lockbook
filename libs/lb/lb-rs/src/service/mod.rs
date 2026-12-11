@@ -17,6 +17,7 @@ pub mod import_export;
 pub mod integrity;
 pub mod keychain;
 pub mod lb_id;
+pub mod live_doc;
 pub(crate) mod lock_shame;
 pub mod logging;
 pub mod path;

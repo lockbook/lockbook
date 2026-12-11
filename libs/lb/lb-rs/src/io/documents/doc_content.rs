@@ -93,7 +93,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             DocEntry { seq: head(&doc.base) + 1, version, change: Change::Snapshot(chunks?) }
         } else {
             let seq = head(&doc.base).max(head(&doc.local)) + 1;
-            self.diff_entry(id, key, seq, doc.latest(), &doc.read(key)?, content)?
+            let ops = DiffOp::diff(&doc.read(key)?, content);
+            self.diff_entry(id, key, seq, doc.latest(), &ops, content)?
         };
         let hmac = entry.hmac();
         doc.push([LogOp::Local(entry)]);
@@ -102,11 +103,30 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         Ok(hmac)
     }
 
+    pub(crate) fn write_ops_v3(
+        &self, id: Uuid, key: &AESKey, expected: Option<DocumentHmac>, ops: &[DiffOp],
+        content: &[u8], origin: Option<Uuid>,
+    ) -> LbResult<DocumentHmac> {
+        let mut doc = self.open_doc(id, true)?;
+        let tx = doc.write_tx()?;
+        if expected != doc.latest() {
+            return Err(LbErrKind::ReReadRequired.into());
+        }
+        let seq = head(&doc.base).max(head(&doc.local)) + 1;
+        let entry = self.diff_entry(id, key, seq, expected, ops, content)?;
+        let hmac = entry.hmac();
+        doc.push([LogOp::Local(entry)]);
+        tx.end_tx(&mut doc)?;
+        self.events.doc_written(id, Actor::User(origin));
+        Ok(hmac)
+    }
+
     fn diff_entry(
-        &self, id: Uuid, key: &AESKey, seq: u64, base: Option<DocumentHmac>, old: &[u8], new: &[u8],
+        &self, id: Uuid, key: &AESKey, seq: u64, base: Option<DocumentHmac>, ops: &[DiffOp],
+        new: &[u8],
     ) -> LbResult<DocEntry> {
         let version = self.sign_version(base, document_hmac(key, new)?)?;
-        let ops = symkey::encrypt(key, &DiffOp::diff(old, new))?;
+        let ops = symkey::encrypt(key, &ops.to_vec())?;
         Ok(DocEntry { seq, version, change: Change::Diff { doc_id: id, ops } })
     }
 
@@ -145,7 +165,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 doc.push([LogOp::Trim { through: u64::MAX }]);
                 if merged != theirs {
                     let (seq, base) = (head(&doc.base) + 1, latest(&doc.base));
-                    let entry = self.diff_entry(id, key, seq, base, &theirs, &merged)?;
+                    let ops = DiffOp::diff(&theirs, &merged);
+                    let entry = self.diff_entry(id, key, seq, base, &ops, &merged)?;
                     doc.push([LogOp::Local(entry)]);
                 }
             }

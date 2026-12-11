@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::*;
 use warp::http::{HeaderValue, Method, StatusCode};
 use warp::hyper::body::Bytes;
@@ -57,6 +58,8 @@ lazy_static! {
     )
     .unwrap();
 }
+
+const LIVE_KEEP_ALIVE: Duration = Duration::from_secs(2);
 
 pub fn normalize_os(os: Option<&str>) -> &'static str {
     match os {
@@ -364,7 +367,9 @@ where
         .or(core_req(server_state, ServerState::admin_rebuild_index))
         .or(core_req(server_state, ServerState::admin_set_user_tier))
         .or(core_req(server_state, ServerState::admin_sync_stripe))
+        .or(core_req(server_state, ServerState::doc_signal))
         .or(doc_events(server_state.config.clone(), server_state.doc_events.clone()))
+        .or(doc_live(server_state))
         .map(warp::Reply::into_response)
         .boxed()
 }
@@ -390,6 +395,63 @@ fn doc_events(
                 Err(err) => {
                     warn!("doc events request rejected: {:?}", err);
                     respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST)
+                }
+            }
+        })
+        .boxed()
+}
+
+fn doc_live<S, A, G, D>(
+    server_state: &Arc<ServerState<S, A, G, D>>,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
+    let state = server_state.clone();
+    method(DocLiveRequest::METHOD)
+        .and(warp::path(&DocLiveRequest::ROUTE[1..]))
+        .and(warp::any().map(get_time))
+        .and(warp::body::bytes())
+        .and(warp::header::optional::<String>("Accept-Version"))
+        .and(warp::header::optional::<String>(WIRE_FORMAT_HEADER))
+        .then(move |time: Timestamp, body: Bytes, version: Option<String>, wire: Option<String>| {
+            let state = state.clone();
+            async move {
+                let wire = WireFormat::from_header(wire.as_deref());
+                let request = deserialize_and_check::<DocLiveRequest>(
+                    &state.config,
+                    body,
+                    &version,
+                    wire,
+                    time,
+                );
+                let joined = match request {
+                    Ok(request) => {
+                        let context = RequestContext {
+                            public_key: request.signed_request.public_key,
+                            request: request.signed_request.timestamped_value.value,
+                            ip: None,
+                            client_version: semver::Version::new(0, 0, 0),
+                        };
+                        let joined = state.doc_live(context).await;
+                        joined.map_err(|err| format!("{err:?}"))
+                    }
+                    Err(err) => Err(format!("{err:?}")),
+                };
+                match joined {
+                    Ok(messages) => {
+                        let messages =
+                            messages.map(|message| warp::sse::Event::default().json_data(message));
+                        let keep_alive = warp::sse::keep_alive().interval(LIVE_KEEP_ALIVE);
+                        warp::Reply::into_response(warp::sse::reply(keep_alive.stream(messages)))
+                    }
+                    Err(err) => {
+                        warn!("doc live request rejected: {err}");
+                        build_response(vec![], StatusCode::BAD_REQUEST)
+                    }
                 }
             }
         })

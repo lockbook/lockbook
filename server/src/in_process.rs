@@ -62,6 +62,7 @@ impl<D: DocumentService> ServerState<Nop, Nop, Nop, D> {
             recent_new_account_ips: Default::default(),
             clock: Default::default(),
             doc_events: Default::default(),
+            doc_live: Default::default(),
         }
     }
 }
@@ -85,6 +86,7 @@ impl<D: DocumentService> ServerState<Nop, Nop, Nop, D> {
             recent_new_account_ips: Arc::new(tokio::sync::Mutex::new(ips)),
             clock: Arc::new((*self.clock).clone()),
             doc_events: Default::default(),
+            doc_live: Default::default(),
         }
     }
 }
@@ -347,6 +349,22 @@ where
         &self, account: &Account,
     ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>> {
         Ok(self.doc_events.subscribe(Owner(account.public_key())))
+    }
+
+    async fn doc_live(
+        &self, account: &Account, request: DocLiveRequest,
+    ) -> Result<impl Stream<Item = LiveMessage> + MaybeSend, ApiError<DocLogError>> {
+        ServerState::doc_live(self, context(account, request))
+            .await
+            .map_err(api_error)
+    }
+
+    async fn doc_signal(
+        &self, account: &Account, request: DocSignalRequest,
+    ) -> ApiResult<DocSignalRequest> {
+        ServerState::doc_signal(self, context(account, request))
+            .await
+            .map_err(api_error)
     }
 
     async fn get_public_key(
