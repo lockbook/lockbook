@@ -1675,7 +1675,7 @@ impl MdEdit {
 
         for peer in &self.remote_peers {
             let offset_g = Grapheme(peer.offset.min(max_pos));
-            let pal = crate::theme::palette_v2::peer_palette(&peer.username);
+            let pal = crate::theme::palette_v2::username_color(&peer.username);
             let peer_color = theme.fg().get_color(pal);
 
             // Optional selection wash painted behind text via the reserved pre-render slot.

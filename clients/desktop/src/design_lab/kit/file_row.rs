@@ -35,9 +35,9 @@ pub struct PresenceAvatar<'a> {
     pub editing: bool,
 }
 
-/// Deterministic OKLCH hue for `username`, matching workspace's `peer_palette` identically.
+/// Deterministic OKLCH hue for `username`, matching workspace's canonical `username_color` identically.
 pub fn peer_hue(username: &str) -> Hue {
-    Hue::from_palette(workspace_rs::theme::palette_v2::peer_palette(username))
+    Hue::from_palette(workspace_rs::theme::palette_v2::username_color(username))
 }
 
 /// Horizontal width in points consumed by a Live Ring Stack of `count` peers at `radius`.

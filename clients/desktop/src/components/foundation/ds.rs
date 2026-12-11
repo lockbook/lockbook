@@ -1107,4 +1107,17 @@ mod tests {
         .clear();
         assert!(!is_any_popup_open(&ctx), "popup must dismiss when window loses focus");
     }
+
+    #[test]
+    fn peer_hue_matches_canonical_username_color() {
+        for name in ["travis", "parth", "smail", "adam", "alice", "bob", "", "日本語", "user-42"] {
+            let expected = Hue::from_palette(workspace_rs::theme::palette_v2::username_color(name));
+            assert_eq!(peer_hue(name), expected, "ds::peer_hue must match username_color for {name:?}");
+            assert_eq!(
+                kit::file_row::peer_hue(name),
+                expected,
+                "kit::file_row::peer_hue must match username_color for {name:?}"
+            );
+        }
+    }
 }
