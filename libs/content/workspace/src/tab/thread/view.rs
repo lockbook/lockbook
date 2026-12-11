@@ -95,6 +95,9 @@ enum Pick {
 impl Thread {
     pub fn show(&mut self, ui: &mut Ui) {
         self.pump();
+        if !self.embedded {
+            self.threads.lock().unwrap().mark_seen(self.id);
+        }
         self.pump_recovery();
         self.pump_folder();
         if let Some(forked) = self.pump_fork() {
@@ -152,6 +155,14 @@ impl Thread {
                 if let Some(key) = took {
                     ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, key));
                 }
+            }
+            let reading = self
+                .rows
+                .iter()
+                .any(|row| ui.memory(|m| m.has_focus(self.salt.with(row.view.id).with("answer"))));
+            let typed = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
+            if reading && typed {
+                ui.memory_mut(|m| m.request_focus(composer_id));
             }
             let events = self.composer.drain_workspace_events(ui.ctx());
             self.composer.event.internal_events.extend(events);
@@ -322,7 +333,6 @@ impl Thread {
                         crate::paint_text(ui.painter(), ui.clip_rect(), areas);
                         for row in self.rows.iter_mut().chain(&mut self.sending) {
                             row.prompt.paint_over(ui);
-                            row.answer.paint_over(ui);
                         }
                         ui.allocate_rect(
                             Rect::from_min_max(origin, pos2(origin.x + ui.available_width(), y)),
@@ -944,13 +954,28 @@ impl Turn<'_> {
             None => view.answer.as_str(),
         };
         if !answer.trim().is_empty() {
-            let height = row.answer.height(answer, lay.width);
+            let id = self.salt.with("answer");
+            let reader = &mut row.answer;
+            if reader.renderer.buffer.current.text != answer {
+                let selection = reader.renderer.buffer.current.selection;
+                let grown = answer.starts_with(reader.renderer.buffer.current.text.as_str());
+                reader.set_text(answer);
+                if grown {
+                    reader.renderer.buffer.current.selection = selection;
+                }
+            }
+            let focused = ui.memory(|m| m.has_focus(id));
+            let idle =
+                reader.in_progress_selection.is_none() && reader.event.internal_events.is_empty();
+            if !focused && idle {
+                let (_, end) = reader.renderer.buffer.current.selection;
+                reader.renderer.buffer.current.selection = (end, end);
+            }
+            let height = reader.measure_height(lay.width);
             let rect = Rect::from_min_size(pos2(lay.left, y), vec2(lay.width, height));
-            if ui.is_rect_visible(rect) {
-                let (text, _) =
-                    row.answer
-                        .paint_at(ui, self.salt.with("answer"), answer, rect.min, lay.width);
-                areas.extend(text);
+            if focused || ui.is_rect_visible(rect) {
+                let _ = reader.handle_input(ui.ctx(), id);
+                reader.show(ui, rect, id);
             }
             y = rect.bottom();
         }

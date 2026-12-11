@@ -38,6 +38,7 @@ impl Workspace {
         crate::widgets::diagram_cache::DiagramCache::of(ui.ctx()).begin_frame();
         crate::widgets::math::MathCache::of(ui.ctx()).begin_frame();
         self.tabs.begin_frame();
+        self.pump_threads();
         for slot in &self.tab_strip {
             self.tabs.promote(&slot.id);
         }

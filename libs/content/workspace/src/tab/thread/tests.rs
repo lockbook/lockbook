@@ -857,3 +857,102 @@ fn a_link_in_an_answer_opens_when_clicked() {
     t.frame();
     assert_eq!(t.opened_urls, ["https://example.com/pull/1"]);
 }
+
+#[test]
+fn an_answer_can_be_selected() {
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut lines = Buffer::default();
+    lines.push(line(now - 2000, "travis", ask(turn, "what did you find?")));
+    let item = said("The claim was written twice.");
+    lines.push(line(now - 1000, "travis", Body::Item { turn, agent: None, item }));
+    let end = Body::End { turn, outcome: Outcome::Done, detail: None };
+    lines.push(line(now, "travis", end));
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+
+    let fragments = &thread(&mut t).rows[0].answer.renderer.fragments;
+    let first = fragments.first().expect("the answer draws").rect;
+    let last = fragments.last().unwrap().rect;
+    let (from, to) = (first.left_center(), last.right_center() + egui::vec2(4.0, 0.0));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    t.frame_with(vec![egui::Event::PointerMoved(from)]);
+    t.frame_with(vec![button(from, true)]);
+    t.frame_with(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+    t.frame_with(vec![egui::Event::PointerMoved(to)]);
+    t.frame_with(vec![button(to, false)]);
+    t.frame();
+    t.frame();
+
+    let reader = &thread(&mut t).rows[0].answer;
+    let selection = reader.renderer.buffer.current.selection;
+    assert_eq!(&reader.renderer.buffer[selection], "The claim was written twice.");
+    assert_eq!(reader.renderer.buffer.current.text, "The claim was written twice.");
+
+    t.frame_with(vec![egui::Event::Text("x".into())]);
+    t.frame();
+    let thread = thread(&mut t);
+    assert_eq!(thread.rows[0].answer.renderer.buffer.current.text, "The claim was written twice.");
+    assert_eq!(thread.draft(), "x");
+}
+
+#[test]
+fn a_turn_goes_on_when_its_tab_closes() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("sleep:600 first".into());
+    until(&mut t, "the turn is underway", |thread| {
+        thread
+            .rows
+            .first()
+            .is_some_and(|row| row.view.delivered.is_some())
+    });
+    t.ws.close_tab(0);
+    assert!(opened(&mut t).is_none());
+    for _ in 0..10 {
+        t.frame();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    t.ws.open_file(id, true, true);
+    until(&mut t, "the turn ends as it would have", |thread| {
+        ended(thread) == [Some(Outcome::Done)]
+    });
+    assert!(thread(&mut t).rows[0].view.answer.ends_with("first"));
+}
+
+#[test]
+fn a_closed_thread_is_badged_while_it_works_and_until_its_seen() {
+    use crate::workspace::ThreadBadge;
+
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("sleep:600 first".into());
+    until(&mut t, "the turn is underway", |thread| {
+        thread
+            .rows
+            .first()
+            .is_some_and(|row| row.view.delivered.is_some())
+    });
+    assert_eq!(t.ws.thread_badge(id), ThreadBadge::Running);
+    t.ws.close_tab(0);
+    t.frame();
+    assert_eq!(t.ws.thread_badge(id), ThreadBadge::Running);
+
+    let started = Instant::now();
+    while t.ws.thread_badge(id) != ThreadBadge::Unseen {
+        assert!(started.elapsed() < Duration::from_secs(30), "the badge never turned");
+        t.frame();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    t.ws.open_file(id, true, true);
+    until(&mut t, "the thread shows its turn ended", |thread| {
+        ended(thread) == [Some(Outcome::Done)]
+    });
+    assert_eq!(t.ws.thread_badge(id), ThreadBadge::None);
+}

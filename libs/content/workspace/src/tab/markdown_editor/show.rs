@@ -1396,7 +1396,7 @@ impl MdEdit {
         }
 
         // cursor / selection — iOS draws natively
-        if ui.ctx().os() != OperatingSystem::IOS && !self.renderer.readonly {
+        if ui.ctx().os() != OperatingSystem::IOS {
             let selection = self
                 .renderer
                 .in_progress_selection
@@ -1436,7 +1436,7 @@ impl MdEdit {
             } else {
                 theme.bright.get_color(theme.accent_hue)
             };
-            if focused {
+            if focused && !self.renderer.readonly {
                 let blink = now - self.cursor_last_interact.unwrap_or(now);
                 self.show_offset(ui, selection.1, caret, blink);
                 // egui-winit disallows the IME without this, discarding a

@@ -646,6 +646,7 @@ mod tests {
             account: Account::new("alice".into(), String::new()),
             guard: Arc::new(OpenGuard::new(std::path::Path::new(""), false, None)),
             watched: false,
+            threads: Default::default(),
         };
         (res, id)
     }

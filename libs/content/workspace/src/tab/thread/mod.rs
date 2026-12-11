@@ -1,7 +1,7 @@
 //! A thread: one Claude Code session, kept as a document others can follow. Its messages run on
 //! the device that began it; on any other, the tab reads it and offers a fork to continue from.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, RwLock};
@@ -23,9 +23,12 @@ use crate::tab::markdown_editor::{MdEdit, MdLabel};
 use crate::widgets::image_cache::ImageCache;
 use crate::workspace::{ThreadPrefs, WsPersistentStore};
 
+pub mod supervisor;
 #[cfg(test)]
 mod tests;
 mod view;
+
+use supervisor::Threads;
 
 /// How long a turn on another device can go without a word before it reads as gone quiet. A
 /// long build passes without one, so this is a guess at when to stop saying "working".
@@ -65,6 +68,8 @@ pub struct Thread {
     jump: bool,
     prefs: ThreadPrefs,
     run: Option<Run>,
+    threads: Threads,
+    backlog: VecDeque<Ran>,
     recovering: Option<Receiver<Vec<Line>>>,
     /// The part of the reply being written now.
     writing: Option<Writing>,
@@ -83,7 +88,7 @@ pub struct Thread {
 struct Row {
     view: TurnView,
     prompt: MdLabel,
-    answer: MdLabel,
+    answer: MdEdit,
     shots: HashMap<String, MdLabel>,
     fold: Fold,
     opened: HashSet<String>,
@@ -103,14 +108,14 @@ struct Fold {
     lingering: bool,
 }
 
-struct Run {
+pub(crate) struct Run {
     commands: UnboundedSender<Command>,
     rx: Receiver<Ran>,
     open: HashSet<Uuid>,
     hosting: Option<JoinHandle<()>>,
 }
 
-enum Ran {
+pub(crate) enum Ran {
     Event(Box<Event>),
     Done(Result<(), String>),
 }
@@ -125,6 +130,11 @@ impl Thread {
         composer.renderer.image_cap = Some(COMPOSER_IMAGE);
         composer.file_id = id;
 
+        let parked = res.threads.lock().unwrap().claim(id);
+        let (run, backlog) = match parked {
+            Some(parked) => (Some(parked.run), parked.backlog),
+            None => (None, VecDeque::new()),
+        };
         let mut thread = Self {
             id,
             salt: Id::unique(id),
@@ -150,7 +160,9 @@ impl Thread {
             aside: None,
             jump: false,
             prefs: res.persistence.get_thread_prefs(id),
-            run: None,
+            run,
+            threads: Arc::clone(&res.threads),
+            backlog,
             recovering: None,
             writing: None,
             error: None,
@@ -206,11 +218,23 @@ impl Thread {
         label
     }
 
+    fn reader(&self) -> MdEdit {
+        let mut reader = MdEdit::empty(self.ctx.clone());
+        reader.renderer.readonly = true;
+        reader.renderer.files = Arc::clone(&self.files);
+        reader.renderer.link_resolver =
+            Box::new(FileCacheLinkResolver::new(Arc::clone(&self.files), self.id));
+        reader.renderer.embeds = Box::new(ImageEmbedResolver::new(self.images.clone(), self.id));
+        reader.renderer.image_cap = Some(ANSWER_IMAGE);
+        reader.file_id = self.id;
+        reader
+    }
+
     fn row(&self, view: TurnView) -> Row {
         Row {
             view,
             prompt: self.label(PROMPT_IMAGE),
-            answer: self.label(ANSWER_IMAGE),
+            answer: self.reader(),
             shots: HashMap::new(),
             fold: Fold::default(),
             opened: HashSet::new(),
@@ -524,12 +548,23 @@ impl Thread {
         }
     }
 
-    fn pump(&mut self) {
-        let Some(run) = &mut self.run else { return };
+    pub fn background(&mut self) {
+        if self.pump() {
+            self.threads.lock().unwrap().mark_unseen(self.id);
+        }
+    }
+
+    fn pump(&mut self) -> bool {
+        let Some(run) = &mut self.run else { return false };
+        let mut finished = false;
         let mut lines = Vec::new();
         let mut done = None;
         loop {
-            match run.rx.try_recv() {
+            let next = match self.backlog.pop_front() {
+                Some(ran) => Ok(ran),
+                None => run.rx.try_recv(),
+            };
+            match next {
                 Ok(Ran::Event(event)) => match *event {
                     Event::Line(line) => {
                         match &line.body {
@@ -541,6 +576,7 @@ impl Thread {
                             }
                             Body::End { turn, .. } => {
                                 run.open.remove(turn);
+                                finished |= run.open.is_empty();
                                 if self.writing.as_ref().is_some_and(|w| w.turn == *turn) {
                                     self.writing = None;
                                 }
@@ -572,6 +608,7 @@ impl Thread {
             self.writing = None;
             if let Err(err) = result {
                 self.error = Some(err);
+                finished = true;
             }
             let unsent: Vec<String> = self.sending.drain(..).map(|row| row.view.prompt).collect();
             if !unsent.is_empty() && self.draft().is_empty() {
@@ -579,6 +616,7 @@ impl Thread {
             }
             self.recover();
         }
+        finished
     }
 
     fn set_prefs(&mut self, prefs: ThreadPrefs) {
@@ -679,9 +717,9 @@ pub fn settle(hosting: Vec<JoinHandle<()>>, within: Duration) {
 
 impl Drop for Thread {
     fn drop(&mut self) {
-        // a closed tab's session would run on unseen
-        if let Some(run) = &self.run {
-            let _ = run.commands.send(Command::Close);
+        if let Some(run) = self.run.take() {
+            let backlog = std::mem::take(&mut self.backlog);
+            self.threads.lock().unwrap().park(self.id, run, backlog);
         }
     }
 }

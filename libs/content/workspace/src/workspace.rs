@@ -105,6 +105,7 @@ pub struct Workspace {
     pub cfg: WsPersistentStore,
     pub ctx: Context,
     pub(crate) open_guard: Arc<OpenGuard>,
+    pub(crate) threads: crate::tab::thread::supervisor::Threads,
 
     pub core: Lb,
     pub lb_rx: events::Receiver<Event>,
@@ -168,6 +169,9 @@ impl Workspace {
             Err(_) => (true, None),
         };
         let cfg = WsPersistentStore::new(recent_crash, writeable_path, persist);
+        let threads = Arc::new(std::sync::Mutex::new(
+            crate::tab::thread::supervisor::Supervisor::new(cfg.clone()),
+        ));
         let open_guard = Arc::new(OpenGuard::new(writeable_dir, persist, last_panic));
         let http = crate::egress::http_client();
         let previews = LinkPreviews::new(ctx.clone(), http.clone(), cfg.clone());
@@ -198,6 +202,7 @@ impl Workspace {
             cfg,
             ctx: ctx.clone(),
             open_guard,
+            threads,
             core: core.clone(),
             files_generation: 0,
 
@@ -481,13 +486,37 @@ impl Workspace {
         self.current_tab_mut()?.markdown_mut()
     }
 
+    pub fn thread_badge(&self, id: Uuid) -> ThreadBadge {
+        let working = |tab: &Tab| tab.thread().is_some_and(|t| t.id == id && t.working());
+        if self.tabs.values().any(working) {
+            return ThreadBadge::Running;
+        }
+        self.threads.lock().unwrap().badge(id)
+    }
+
+    pub(crate) fn pump_threads(&mut self) {
+        self.threads.lock().unwrap().pump();
+        let current = self
+            .current_tab()
+            .and_then(|tab| tab.thread())
+            .map(|t| t.id);
+        for tab in self.tabs.values_mut() {
+            if let Some(thread) = tab.thread_mut() {
+                if Some(thread.id) != current {
+                    thread.background();
+                }
+            }
+        }
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub fn shut_down_threads(&mut self, within: std::time::Duration) {
-        let hosting = self
+        let mut hosting: Vec<_> = self
             .tabs
             .values_mut()
             .filter_map(|tab| tab.thread_mut()?.shut_down())
             .collect();
+        hosting.extend(self.threads.lock().unwrap().shut_down());
         crate::tab::thread::settle(hosting, within);
     }
 
@@ -702,6 +731,7 @@ impl Workspace {
             account: self.account.clone(),
             guard: Arc::clone(&self.open_guard),
             watched: true,
+            threads: Arc::clone(&self.threads),
         }
     }
 
@@ -2218,6 +2248,16 @@ pub struct WsPresistentData {
     /// thread without its own starts from.
     #[serde(default)]
     threads: HashMap<Uuid, ThreadPrefs>,
+    #[serde(default)]
+    unseen_threads: Vec<Uuid>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum ThreadBadge {
+    #[default]
+    None,
+    Running,
+    Unseen,
 }
 
 /// How a thread's turns run on this device.
@@ -2278,6 +2318,7 @@ impl Default for WsPresistentData {
             column_width: default_column_width(),
             seen_pending_shares: Vec::default(),
             threads: HashMap::default(),
+            unseen_threads: Vec::new(),
         }
     }
 }
@@ -2497,6 +2538,20 @@ impl WsPersistentStore {
         }
         data_lock.seen_pending_shares = seen;
         drop(data_lock);
+        self.write_to_file();
+    }
+
+    pub fn get_unseen_threads(&self) -> Vec<Uuid> {
+        self.data.read().unwrap().unseen_threads.clone()
+    }
+
+    pub fn set_unseen_threads(&mut self, unseen: Vec<Uuid>) {
+        let mut data = self.data.write().unwrap();
+        if data.unseen_threads == unseen {
+            return;
+        }
+        data.unseen_threads = unseen;
+        drop(data);
         self.write_to_file();
     }
 
