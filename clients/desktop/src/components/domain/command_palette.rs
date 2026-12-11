@@ -25,6 +25,9 @@ const ANCHORED_W: f32 = 284.0;
 const PALETTE_MAX_LIST_H: f32 = 300.0;
 const ANCHORED_MAX_LIST_H: f32 = 340.0;
 const ROW_H: f32 = 30.0;
+const ROW_GAP: f32 = 2.0;
+const GROUP_HEADER_H: f32 = 22.0;
+const SEP_H: f32 = 7.0;
 
 #[derive(Default)]
 pub struct CommandPaletteState {
@@ -39,6 +42,15 @@ pub struct CommandPaletteState {
     opened_at: f64,
     opened_pass: u64,
     need_focus: bool,
+    reset_scroll: bool,
+    #[cfg(test)]
+    last_scroll_offset: f32,
+    #[cfg(test)]
+    last_scroll_limit: f32,
+    #[cfg(test)]
+    last_scroll_view: Option<Rect>,
+    #[cfg(test)]
+    last_card_rect: Option<Rect>,
 }
 
 impl CommandPaletteState {
@@ -55,6 +67,7 @@ impl CommandPaletteState {
         self.opened_at = ctx.input(|i| i.time);
         self.opened_pass = ctx.cumulative_pass_nr();
         self.need_focus = true;
+        self.reset_scroll = true;
         ctx.request_repaint();
     }
 
@@ -67,6 +80,7 @@ impl CommandPaletteState {
         self.opened_at = ctx.input(|i| i.time);
         self.opened_pass = ctx.cumulative_pass_nr();
         self.need_focus = true;
+        self.reset_scroll = true;
         ctx.request_repaint();
     }
 
@@ -77,7 +91,52 @@ impl CommandPaletteState {
         self.selected_idx = 0;
         self.snapshot.clear();
         self.need_focus = false;
+        self.reset_scroll = false;
     }
+}
+
+struct ListGeometry {
+    /// Content-space `(top, bottom)` of each command row in `matches`.
+    row_ranges: Vec<(f32, f32)>,
+    /// Total content height matching the vertical layout inside `ScrollView`.
+    total_height: f32,
+}
+
+fn measure_list_geometry(
+    matches: &[RankedCommand], show_groups: bool, show_seps: bool,
+) -> ListGeometry {
+    let mut y = 0.0_f32;
+    let mut has_prev = false;
+    let mut last_scope: Option<&str> = None;
+    let mut row_ranges = Vec::with_capacity(matches.len());
+
+    for (idx, item) in matches.iter().enumerate() {
+        if show_groups && last_scope != Some(item.scope_title.as_str()) {
+            if has_prev {
+                y += ROW_GAP;
+            }
+            y += GROUP_HEADER_H;
+            has_prev = true;
+            last_scope = Some(item.scope_title.as_str());
+        }
+        if show_seps && idx > 0 && item.command.separator_before {
+            if has_prev {
+                y += ROW_GAP;
+            }
+            y += SEP_H;
+            has_prev = true;
+        }
+        if has_prev {
+            y += ROW_GAP;
+        }
+        let top = y;
+        let bottom = top + ROW_H;
+        row_ranges.push((top, bottom));
+        y = bottom;
+        has_prev = true;
+    }
+
+    ListGeometry { row_ranges, total_height: y }
 }
 
 /// Render the unified contextual Actions / `⌘K` palette when open. Returns `true` if open.
@@ -120,17 +179,42 @@ pub fn show(
         state.selected_idx = matches.len() - 1;
     }
 
-    // Keyboard navigation while palette is open.
+    let max_list_h = if anchored.is_some() { ANCHORED_MAX_LIST_H } else { PALETTE_MAX_LIST_H };
+
+    // Keyboard navigation while palette is open (resolved before input & scroll
+    // layout so the selected row's reveal offset settles in the same frame).
+    let mut reveal_selected = false;
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         state.close();
         return false;
     }
     if !matches.is_empty() {
+        let page_step = (max_list_h / (ROW_H + ROW_GAP)).floor().max(1.0) as usize;
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
             state.selected_idx = (state.selected_idx + 1) % matches.len();
+            reveal_selected = true;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
             state.selected_idx = (state.selected_idx + matches.len() - 1) % matches.len();
+            reveal_selected = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::PageDown)) {
+            state.selected_idx = (state.selected_idx + page_step).min(matches.len() - 1);
+            reveal_selected = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::PageUp)) {
+            state.selected_idx = state.selected_idx.saturating_sub(page_step);
+            reveal_selected = true;
+        }
+        if query_empty {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Home)) {
+                state.selected_idx = 0;
+                reveal_selected = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::End)) {
+                state.selected_idx = matches.len() - 1;
+                reveal_selected = true;
+            }
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
             let action = matches[state.selected_idx].command.action.clone();
@@ -140,9 +224,23 @@ pub fn show(
         }
     }
 
+    let show_groups = anchored.is_none() && query_empty;
+    let show_seps = anchored.is_some() && query_empty;
+    let geometry = measure_list_geometry(&matches, show_groups, show_seps);
+    let reveal_range = if reveal_selected {
+        geometry
+            .row_ranges
+            .get(state.selected_idx)
+            .copied()
+            .map(|(lo, hi)| if state.selected_idx == 0 { (0.0, hi) } else { (lo, hi) })
+    } else {
+        None
+    };
+
     let el = ds.el();
     let now = ctx.input(|i| i.time);
     let pass = ctx.cumulative_pass_nr();
+    let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     let dur = ds.overlays.motion.duration_secs(el);
     let u = if dur <= 0.001 {
         1.0
@@ -158,33 +256,45 @@ pub fn show(
     let mut dismiss = false;
     let mut chosen: Option<Action> = None;
 
-    // Centered `⌘K` modal gets a quiet backdrop scrim; anchored `•••` popover does not.
+    let card_id = Id::unique("shell_cmdk_card");
+    let card_layer = egui::LayerId::new(Order::Foreground, card_id);
+
+    // Centered `⌘K` modal gets a quiet backdrop scrim on `Order::Middle` so it
+    // can never jump above `shell_cmdk_card` (`Order::Foreground`) after a scrim
+    // click or across `•••` / `⌘K` open sequences.
     if anchored.is_none() {
         let scrim_alpha = (f32::from(ds.overlays.scrim.alpha(ds.cs.mode)) * alpha).round() as u8;
         Area::new(Id::unique("shell_cmdk_scrim"))
-            .order(Order::Foreground)
+            .order(Order::Middle)
             .fixed_pos(screen.min)
+            .default_size(screen.size())
             .fade_in(false)
+            .sense(Sense::click_and_drag())
             .show(ctx, |ui| {
-                let resp = ui.allocate_rect(screen, Sense::click_and_drag());
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
                 ui.painter()
-                    .rect_filled(screen, 0.0, Color32::from_black_alpha(scrim_alpha));
-                if resp.clicked() {
-                    dismiss = true;
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(scrim_alpha));
+                if pass > state.opened_pass && resp.clicked() {
+                    let on_card = ctx
+                        .pointer_interact_pos()
+                        .is_some_and(|pos| ctx.layer_id_at(pos) == Some(card_layer));
+                    if !on_card {
+                        dismiss = true;
+                    }
                 }
             });
     }
 
-    let (card_w, card_x, card_y, max_list_h) = if let Some(trigger) = anchored {
+    let (card_w, card_x, card_y) = if let Some(trigger) = anchored {
         let w = ANCHORED_W.min((screen.width() - 16.0).max(220.0));
         let x = (trigger.right() - w).clamp(screen.left() + 8.0, (screen.right() - w - 8.0).max(8.0));
         let y = (trigger.bottom() + 4.0 + dy).clamp(screen.top() + 8.0, (screen.bottom() - 160.0).max(8.0));
-        (w, x, y, ANCHORED_MAX_LIST_H)
+        (w, x, y)
     } else {
         let w = PALETTE_W.min((screen.width() - 32.0).max(260.0));
         let x = screen.center().x - w * 0.5;
         let y = screen.top() + (screen.height() * 0.14).clamp(52.0, 112.0) + dy;
-        (w, x, y, PALETTE_MAX_LIST_H)
+        (w, x, y)
     };
     let radius = if anchored.is_some() {
         crate::components::ds::kit::controls::overlay_radius(el)
@@ -202,11 +312,15 @@ pub fn show(
         .unwrap_or_else(|| crate::components::ds::cmd_shortcut("K"));
 
     let mut card_rect_out = Rect::NOTHING;
+    if pass <= state.opened_pass + 1 {
+        ctx.move_to_top(card_layer);
+    }
 
-    Area::new(Id::unique("shell_cmdk_card"))
+    Area::new(card_id)
         .order(Order::Foreground)
         .fixed_pos(pos2(card_x, card_y))
         .fade_in(false)
+        .sense(Sense::click_and_drag())
         .show(ctx, |ui| {
             if alpha < 0.999 {
                 ui.multiply_opacity(alpha);
@@ -224,8 +338,15 @@ pub fn show(
                     // baseline, leading search icon, clear ×, and trailing ⌘K keycap).
                     let input_id = Id::unique("shell_cmdk_input");
                     let prev_query = state.query.clone();
-                    let req_focus = state.need_focus;
-                    state.need_focus = false;
+                    // Wait until the opening click has finished before claiming focus so egui
+                    // does not drop focus on the same pass as the mouse click on `•••`.
+                    let req_focus = state.need_focus
+                        && !ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
+                    if req_focus {
+                        state.need_focus = false;
+                    } else if state.need_focus {
+                        ctx.request_repaint();
+                    }
 
                     #[cfg(target_os = "macos")]
                     const DEFAULT_CMDK_CHORD: &[&str] = &["⌘", "K"];
@@ -276,6 +397,8 @@ pub fn show(
                     }
                     if state.query != prev_query {
                         state.selected_idx = 0;
+                        state.reset_scroll = true;
+                        ctx.request_repaint();
                     }
 
                     // Hairline divider below search input.
@@ -287,6 +410,7 @@ pub fn show(
                     );
 
                     // Scrollable ranked action list (`kit::scroll::ScrollView`).
+                    let reset_scroll = std::mem::take(&mut state.reset_scroll);
                     egui::Frame::new()
                         .inner_margin(Margin::symmetric(6, 6))
                         .show(ui, |ui| {
@@ -316,53 +440,76 @@ pub fn show(
                                 );
                             } else {
                                 let card_fill = el.surface.card_fill(&ds.cs);
-                                ScrollView::vertical(&ds.cs, el, Id::unique("shell_cmdk_scroll"))
-                                    .extent(Extent::UpTo(max_list_h))
-                                    .cross(list_w)
-                                    .ground(card_fill)
-                                    .edges(Edge::ChromeRuled, Edge::Open)
-                                    .row(ROW_H)
-                                    .tail(false)
-                                    .keyboard_nav(false)
-                                    .show(ui, |ui, _| {
-                                        ui.set_width(list_w);
-                                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                                        let show_groups = anchored.is_none() && query_empty;
-                                        let show_seps = anchored.is_some() && query_empty;
-                                        let mut last_scope: Option<&str> = None;
-                                        for (idx, item) in matches.iter().enumerate() {
-                                            if show_groups
-                                                && last_scope != Some(item.scope_title.as_str())
-                                            {
-                                                paint_group_header(ui, ds, list_w, &item.scope_title);
-                                                last_scope = Some(item.scope_title.as_str());
-                                            }
-                                            if show_seps && idx > 0 && item.command.separator_before {
-                                                let (sr, _) = ui.allocate_exact_size(
-                                                    vec2(list_w, 7.0),
-                                                    Sense::hover(),
+                                let scroll_out =
+                                    ScrollView::vertical(&ds.cs, el, Id::unique("shell_cmdk_scroll"))
+                                        .extent(Extent::UpTo(max_list_h))
+                                        .cross(list_w)
+                                        .content_hint(geometry.total_height)
+                                        .scroll_to(reset_scroll.then_some(0.0))
+                                        .reveal(reveal_range)
+                                        .ground(card_fill)
+                                        .edges(Edge::ChromeRuled, Edge::Open)
+                                        .row(ROW_H)
+                                        .tail(false)
+                                        .keyboard_nav(false)
+                                        .show(ui, |ui, _| {
+                                            ui.set_width(list_w);
+                                            ui.spacing_mut().item_spacing = vec2(0.0, ROW_GAP);
+                                            let mut last_scope: Option<&str> = None;
+                                            for (idx, item) in matches.iter().enumerate() {
+                                                if show_groups
+                                                    && last_scope != Some(item.scope_title.as_str())
+                                                {
+                                                    paint_group_header(
+                                                        ui,
+                                                        ds,
+                                                        list_w,
+                                                        &item.scope_title,
+                                                    );
+                                                    last_scope = Some(item.scope_title.as_str());
+                                                }
+                                                if show_seps
+                                                    && idx > 0
+                                                    && item.command.separator_before
+                                                {
+                                                    let (sr, _) = ui.allocate_exact_size(
+                                                        vec2(list_w, SEP_H),
+                                                        Sense::hover(),
+                                                    );
+                                                    ui.painter().hline(
+                                                        (sr.left() + 8.0)..=(sr.right() - 8.0),
+                                                        sr.center().y,
+                                                        Stroke::new(
+                                                            1.0,
+                                                            ds.cs.neutral.border_subtle(),
+                                                        ),
+                                                    );
+                                                }
+                                                let selected = idx == state.selected_idx;
+                                                let (clicked, hovered) = paint_command_row(
+                                                    ui,
+                                                    ds,
+                                                    list_w,
+                                                    item,
+                                                    selected,
+                                                    !query_empty,
+                                                    keymap,
                                                 );
-                                                ui.painter().hline(
-                                                    (sr.left() + 8.0)..=(sr.right() - 8.0),
-                                                    sr.center().y,
-                                                    Stroke::new(1.0, ds.cs.neutral.border_subtle()),
-                                                );
+                                                if hovered && pointer_moved {
+                                                    state.selected_idx = idx;
+                                                }
+                                                if clicked {
+                                                    chosen = Some(item.command.action.clone());
+                                                }
                                             }
-                                            let selected = idx == state.selected_idx;
-                                            let clicked = paint_command_row(
-                                                ui,
-                                                ds,
-                                                list_w,
-                                                item,
-                                                selected,
-                                                !query_empty,
-                                                keymap,
-                                            );
-                                            if clicked {
-                                                chosen = Some(item.command.action.clone());
-                                            }
-                                        }
-                                    });
+                                        });
+                                #[cfg(test)]
+                                {
+                                    state.last_scroll_offset = scroll_out.offset;
+                                    state.last_scroll_limit = scroll_out.limit;
+                                    state.last_scroll_view = Some(scroll_out.view);
+                                }
+                                let _ = scroll_out;
                             }
                         });
 
@@ -405,8 +552,10 @@ pub fn show(
 
             let card_rect = inner.response.rect;
             card_rect_out = card_rect;
-            // Block click-through on card padding/headers.
-            ui.allocate_rect(card_rect, Sense::click_and_drag());
+            #[cfg(test)]
+            {
+                state.last_card_rect = Some(card_rect);
+            }
             let corners = CornerRadius::same(radius.round() as u8);
             let card_fill = el.surface.card_fill(&ds.cs);
             let card_stroke = el.overlay_stroke(&ds.cs);
@@ -425,18 +574,19 @@ pub fn show(
             ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
         });
 
-    // Anchored popover absorbs scroll and dismisses on outside click (exempting `•••` trigger).
-    if let Some(trigger) = anchored {
-        if let Some(ptr) = ctx.pointer_hover_pos() {
-            if card_rect_out.contains(ptr) {
-                ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
-            }
+    // Absorb any leftover wheel scroll inside the card so underlying views stay put.
+    if let Some(ptr) = ctx.pointer_hover_pos() {
+        if card_rect_out.contains(ptr) {
+            ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
         }
-        if pass > state.opened_pass && ctx.input(|i| i.pointer.any_pressed()) {
-            if let Some(pos) = ctx.pointer_interact_pos() {
-                if !card_rect_out.contains(pos) && !trigger.contains(pos) {
-                    dismiss = true;
-                }
+    }
+    // Dismiss on outside pointer press after the opening pass (exempting the `•••`
+    // trigger when anchored so clicking `•••` again toggles the menu cleanly).
+    if pass > state.opened_pass && ctx.input(|i| i.pointer.any_pressed()) {
+        if let Some(pos) = ctx.pointer_interact_pos() {
+            let on_trigger = anchored.is_some_and(|trigger| trigger.contains(pos));
+            if !card_rect_out.contains(pos) && !on_trigger {
+                dismiss = true;
             }
         }
     }
@@ -482,7 +632,7 @@ fn paint_scope_pill(ui: &mut Ui, ds: &DesktopDs, label: &str) -> f32 {
 }
 
 fn paint_group_header(ui: &mut Ui, ds: &DesktopDs, width: f32, title: &str) {
-    let (r, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(width, GROUP_HEADER_H), Sense::hover());
     let upper = title.to_ascii_uppercase();
     let (sh, m) = prepare_custom(
         ui.ctx(),
@@ -508,7 +658,7 @@ fn paint_group_header(ui: &mut Ui, ds: &DesktopDs, width: f32, title: &str) {
 fn paint_command_row(
     ui: &mut Ui, ds: &DesktopDs, width: f32, item: &RankedCommand, selected: bool,
     show_scope_tag: bool, keymap: &Keymap<'_>,
-) -> bool {
+) -> (bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -651,13 +801,77 @@ fn paint_command_row(
         rect.center().y + lm.ascender_h * 0.5,
     );
 
-    resp.clicked()
+    (resp.clicked(), resp.hovered())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shell::commands::{Command, CommandId, CommandScope};
+    use std::collections::BTreeMap;
+
+    fn test_ctx() -> Context {
+        let ctx = Context::default();
+        crate::components::install(&ctx);
+        let _ = workspace_rs::register_font_system(&ctx);
+        ctx
+    }
+
+    fn many_command_scopes(count: usize) -> CommandScopeStack {
+        let mut scopes = CommandScopeStack::default();
+        let mut cmds = Vec::with_capacity(count);
+        for i in 0..count {
+            let action = match i % 4 {
+                0 => Action::SaveAll,
+                1 => Action::ToggleSidebar,
+                2 => Action::RequestSync,
+                _ => Action::OpenSettings,
+            };
+            cmds.push(Command::new(
+                CommandId::AppSaveAll,
+                format!("Action {i:02}"),
+                Some(crate::components::phosphor::FLOPPY_DISK),
+                true,
+                "action",
+                action,
+            ));
+        }
+        scopes.push_inner(CommandScope {
+            title: "Note: Test.md".into(),
+            tag: "File".into(),
+            commands: cmds,
+        });
+        scopes
+    }
+
+    fn step_frame(
+        ctx: &Context, st: &mut CommandPaletteState, queue: &mut Vec<Action>, time: f64,
+        events: Vec<egui::Event>,
+    ) {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let overrides = BTreeMap::new();
+        let keymap = Keymap::with_overrides(&overrides);
+        let mut out = ctx.run_ui(raw, |ui| {
+            let ds = DesktopDs::resolve(ui.ctx());
+            show(ui.ctx(), &ds, st, &keymap, queue);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn key_event(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
 
     #[test]
     fn palette_snapshots_scopes_and_resets_on_close() {
@@ -693,5 +907,401 @@ mod tests {
         assert!(!st.is_modal());
         assert!(st.anchor.is_none());
         assert!(st.snapshot.scopes.is_empty());
+    }
+
+    #[test]
+    fn arrow_key_navigation_scrolls_selected_item_into_view_including_wrap_around() {
+        let ctx = test_ctx();
+        let mut st = CommandPaletteState::default();
+        let mut queue = Vec::new();
+        let scopes = many_command_scopes(20);
+        let matches = scopes.ranked_matches("");
+        let geom = measure_list_geometry(&matches, true, false);
+
+        // Initial render frames to settle layout.
+        st.open_with(&ctx, scopes);
+        let mut t = 0.0;
+        for _ in 0..3 {
+            t += 0.2;
+            step_frame(&ctx, &mut st, &mut queue, t, vec![]);
+        }
+        assert!(st.last_scroll_limit > 100.0, "expected overflowing list");
+        assert_eq!(st.last_scroll_offset, 0.0);
+
+        // Arrow down through 16 items; each time settle the reveal animation and
+        // assert the selected row sits cleanly inside the visible viewport.
+        for expected in 1..=16 {
+            t += 0.05;
+            step_frame(&ctx, &mut st, &mut queue, t, vec![key_event(Key::ArrowDown)]);
+            assert_eq!(st.selected_idx, expected);
+            t += 0.4;
+            step_frame(&ctx, &mut st, &mut queue, t, vec![]);
+
+            let (lo, hi) = geom.row_ranges[expected];
+            let view_h = st.last_scroll_view.unwrap().height();
+            assert!(
+                lo >= st.last_scroll_offset - 1.0 && hi <= st.last_scroll_offset + view_h + 1.0,
+                "row {expected} ({lo}..{hi}) outside visible viewport {}..{}",
+                st.last_scroll_offset,
+                st.last_scroll_offset + view_h,
+            );
+        }
+        assert!(
+            st.last_scroll_offset > 0.0,
+            "arrowing past the viewport should advance scroll offset"
+        );
+
+        // Continue to the last item (19) then wrap around to 0 via ArrowDown.
+        for _ in 17..=19 {
+            t += 0.05;
+            step_frame(&ctx, &mut st, &mut queue, t, vec![key_event(Key::ArrowDown)]);
+        }
+        t += 0.4;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![]);
+        assert_eq!(st.selected_idx, 19);
+        assert!(st.last_scroll_offset > 100.0);
+
+        t += 0.05;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![key_event(Key::ArrowDown)]);
+        assert_eq!(st.selected_idx, 0);
+        t += 0.4;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![]);
+        assert!(
+            st.last_scroll_offset <= 1.0,
+            "wrapping from bottom to top should scroll back to top, got {}",
+            st.last_scroll_offset
+        );
+
+        // Wrap around from top (0) to bottom (19) via ArrowUp.
+        t += 0.05;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![key_event(Key::ArrowUp)]);
+        assert_eq!(st.selected_idx, 19);
+        t += 0.4;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![]);
+        let (lo, hi) = geom.row_ranges[19];
+        let view_h = st.last_scroll_view.unwrap().height();
+        assert!(
+            lo >= st.last_scroll_offset - 1.0 && hi <= st.last_scroll_offset + view_h + 1.0,
+            "wrapping top->bottom should reveal last row ({lo}..{hi}), viewport {}..{}",
+            st.last_scroll_offset,
+            st.last_scroll_offset + view_h,
+        );
+
+        // Home jumps back to 0, End jumps to last, PageUp/PageDown jump by page, Esc closes.
+        t += 0.05;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![key_event(Key::Home)]);
+        assert_eq!(st.selected_idx, 0);
+        t += 0.4;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![]);
+        assert!(st.last_scroll_offset <= 1.0);
+
+        t += 0.05;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![key_event(Key::PageDown)]);
+        assert!(st.selected_idx >= 5);
+        t += 0.05;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![key_event(Key::End)]);
+        assert_eq!(st.selected_idx, 19);
+        t += 0.05;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![key_event(Key::PageUp)]);
+        assert!(st.selected_idx < 19);
+        t += 0.05;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![key_event(Key::Escape)]);
+        assert!(!st.open);
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_command_palette_even_after_scrim_dismiss_and_reopen() {
+        let ctx = test_ctx();
+        let mut st = CommandPaletteState::default();
+        let mut queue = Vec::new();
+        let scopes = many_command_scopes(20);
+
+        st.open_with(&ctx, scopes.clone());
+        let mut t = 0.0;
+        for _ in 0..3 {
+            t += 0.2;
+            step_frame(&ctx, &mut st, &mut queue, t, vec![]);
+        }
+
+        // Dismiss by clicking the backdrop scrim outside the card, then reopen.
+        let outside = pos2(20.0, 20.0);
+        t += 0.1;
+        step_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        t += 0.05;
+        step_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!st.open, "clicking scrim should dismiss modal palette");
+
+        // Reopen and verify mouse wheel still scrolls the list (scrim stays behind card).
+        st.open_with(&ctx, scopes);
+        for _ in 0..3 {
+            t += 0.2;
+            step_frame(&ctx, &mut st, &mut queue, t, vec![]);
+        }
+        assert_eq!(st.last_scroll_offset, 0.0);
+
+        let list_center = st.last_scroll_view.unwrap().center();
+        t += 0.05;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![egui::Event::PointerMoved(list_center)]);
+        t += 0.05;
+        step_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![
+                egui::Event::PointerMoved(list_center),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -90.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        // Step one more frame to let egui smooth_scroll_delta drain if smoothed.
+        t += 0.05;
+        step_frame(&ctx, &mut st, &mut queue, t, vec![egui::Event::PointerMoved(list_center)]);
+
+        assert!(
+            st.last_scroll_offset > 10.0,
+            "mouse wheel over command list must advance scroll offset, got {}",
+            st.last_scroll_offset
+        );
+    }
+
+    #[test]
+    fn mouse_click_opens_anchored_actions_menu_and_executes_clicked_row() {
+        let ctx = test_ctx();
+        let mut st = CommandPaletteState::default();
+        let mut queue = Vec::new();
+        let scopes = many_command_scopes(18);
+        let trigger = Rect::from_min_size(pos2(920.0, 44.0), vec2(28.0, 28.0));
+
+        // Simulate clicking `•••` with the mouse: press + release, then open_anchored
+        // (matching `object_bar::show` -> `apply::apply(A::ToggleActionsMenu)`).
+        let mut t = 0.0;
+        let click_pos = trigger.center();
+        let run_trigger_frame = |ctx: &Context,
+                                 st: &mut CommandPaletteState,
+                                 queue: &mut Vec<Action>,
+                                 time: f64,
+                                 events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let overrides = BTreeMap::new();
+            let keymap = Keymap::with_overrides(&overrides);
+            let mut toggled = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ds = DesktopDs::resolve(ui.ctx());
+                let resp = ui.interact(trigger, Id::unique("test_dots_btn"), Sense::click());
+                if resp.clicked() {
+                    toggled = true;
+                }
+                if st.open {
+                    show(ui.ctx(), &ds, st, &keymap, queue);
+                }
+            });
+            out.textures_delta.clear();
+            toggled
+        };
+
+        // Prime trigger widget rect.
+        t += 0.1;
+        assert!(!run_trigger_frame(&ctx, &mut st, &mut queue, t, vec![]));
+
+        // Click `•••` to open anchored Actions menu.
+        t += 0.05;
+        assert!(!run_trigger_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        t += 0.05;
+        let toggled = run_trigger_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(toggled, "clicking ••• should fire trigger");
+        st.open_anchored(&ctx, trigger, scopes.clone());
+
+        // Settle opening animation.
+        for _ in 0..3 {
+            t += 0.2;
+            assert!(!run_trigger_frame(&ctx, &mut st, &mut queue, t, vec![]));
+        }
+        assert!(st.open);
+        let view_rect = st.last_scroll_view.unwrap();
+        assert!(view_rect.height() > 100.0);
+
+        // Hover row index 1 (`Action 01` -> Action::ToggleSidebar) and click it with the mouse!
+        let row1_center = pos2(
+            view_rect.center().x,
+            view_rect.top() + ROW_H + ROW_GAP + ROW_H * 0.5,
+        );
+        t += 0.05;
+        assert!(!run_trigger_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![egui::Event::PointerMoved(row1_center)],
+        ));
+        assert_eq!(st.selected_idx, 1, "hovering row 1 in anchored menu should highlight it");
+
+        t += 0.05;
+        assert!(!run_trigger_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![
+                egui::Event::PointerMoved(row1_center),
+                egui::Event::PointerButton {
+                    pos: row1_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        assert!(st.open, "pressing inside menu card must not dismiss before click resolves");
+
+        t += 0.05;
+        assert!(!run_trigger_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![
+                egui::Event::PointerMoved(row1_center),
+                egui::Event::PointerButton {
+                    pos: row1_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        assert!(!st.open, "clicking an action row must close the menu");
+        assert_eq!(queue.len(), 1);
+        assert!(
+            matches!(queue[0], Action::ToggleSidebar),
+            "expected Action::ToggleSidebar from row 1, got {:?}",
+            queue[0].name()
+        );
+
+        // Reopen anchored menu, then click `•••` again to verify clean toggle-close.
+        st.open_anchored(&ctx, trigger, scopes.clone());
+        for _ in 0..3 {
+            t += 0.2;
+            assert!(!run_trigger_frame(&ctx, &mut st, &mut queue, t, vec![]));
+        }
+        assert!(st.open);
+        t += 0.05;
+        assert!(!run_trigger_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        assert!(st.open, "pressing ••• trigger must wait for click toggle");
+        t += 0.05;
+        let toggled_closed = run_trigger_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(toggled_closed, "clicking ••• while open should trigger toggle-close");
+        st.close();
+
+        // Reopen anchored menu, then click outside to verify clean dismissal.
+        st.open_anchored(&ctx, trigger, scopes);
+        for _ in 0..3 {
+            t += 0.2;
+            assert!(!run_trigger_frame(&ctx, &mut st, &mut queue, t, vec![]));
+        }
+        assert!(st.open);
+        let outside = pos2(40.0, 40.0);
+        t += 0.05;
+        assert!(!run_trigger_frame(
+            &ctx,
+            &mut st,
+            &mut queue,
+            t,
+            vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        assert!(!st.open, "clicking outside anchored menu must close it");
     }
 }

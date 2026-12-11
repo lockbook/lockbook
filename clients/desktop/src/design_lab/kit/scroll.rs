@@ -1037,6 +1037,17 @@ impl<'a> ScrollView<'a> {
                 _ => st.grab = None,
             }
 
+            // Advance any in-flight reveal animation to `now` before handling a
+            // new reveal request so rapid key-repeat retargeting starts from the
+            // live interpolated position rather than stalling at the old `from`.
+            if let Some(a) = st.anim {
+                let t = ((now - a.t0) as f32 / a.secs).clamp(0.0, 1.0);
+                st.offset = (a.from + (a.to - a.from) * reveal_ease(t)).clamp(0.0, limit);
+                if t >= 1.0 {
+                    st.anim = None;
+                }
+            }
+
             // Reveals: a range known up front lands this frame.
             let request = self
                 .reveal
@@ -1054,14 +1065,8 @@ impl<'a> ScrollView<'a> {
                 );
                 st.travel_to(to, now, style.reveal_motion);
             }
-            if let Some(a) = st.anim {
-                let t = ((now - a.t0) as f32 / a.secs).clamp(0.0, 1.0);
-                st.offset = (a.from + (a.to - a.from) * reveal_ease(t)).clamp(0.0, limit);
-                if t >= 1.0 {
-                    st.anim = None;
-                } else {
-                    ctx.request_repaint();
-                }
+            if st.anim.is_some() {
+                ctx.request_repaint();
             }
         }
 
