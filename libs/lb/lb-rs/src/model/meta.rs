@@ -116,11 +116,25 @@ impl Meta {
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         id: Uuid, key: AESKey, owner: &PublicKey, parent: Uuid, parent_key: &AESKey, name: &str,
-        file_type: FileType, attachment_of: Option<AttachmentAccessInfo>,
+        file_type: FileType, attachment_of: Option<AttachmentAccessInfo>, v3: bool,
     ) -> LbResult<Self> {
         let name = SecretFileName::from_str(name, &key, parent_key)?;
         let owner = Owner(*owner);
         let folder_access_key = symkey::encrypt(parent_key, &key)?;
+        if v3 {
+            return Ok(Meta::V3 {
+                id,
+                file_type,
+                parent,
+                name,
+                owner,
+                is_deleted: false,
+                user_access_keys: Default::default(),
+                folder_access_key,
+                attachment_of,
+                color: None,
+            });
+        }
         Ok(match attachment_of {
             None => Meta::V1 {
                 id,
