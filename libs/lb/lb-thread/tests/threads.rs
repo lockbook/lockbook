@@ -551,8 +551,10 @@ async fn a_grok_build_subagents_work_is_kept_out_of_the_answer() {
                 Item::Thought { .. } => "thought",
                 Item::Call { .. } => "call",
                 Item::Result { .. } => "result",
+                Item::Picture { .. } => "picture",
                 Item::Said { .. } => "said",
                 Item::Compacted { .. } => "compacted",
+                Item::Unknown => "unknown",
             };
             (*agent, kind)
         })

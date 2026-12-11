@@ -9,18 +9,355 @@
 //! leaves out. That flag isn't in `--help`; the rest are. `claude 2.1.341` is the version this
 //! was last checked against.
 
+use crate::Error;
 use crate::harness::{
     Frame, OUTPUT_MAX, PATCH_MAX, Session, Spawn, Stream, TEXT_MAX, head, on_this_device, one_line,
     tail,
 };
-use lb_rs::model::thread::{Detail, Item};
-use serde_json::Value;
+use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
+use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use tokio::process::Command;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
 
+/// What the thread calls this harness.
+pub(crate) const HARNESS: &str = "claude_code";
+
+/// Maximum pictures extracted per tool result.
+const SHOTS_MAX: usize = 4;
 /// A subagent's report is its whole answer.
 const REPORT_MAX: usize = 4_000;
+const TERM_GRACE: Duration = Duration::from_secs(2);
+
+pub(crate) struct Picture {
+    pub media: &'static str,
+    pub data: String,
+}
+
+#[derive(PartialEq, Debug)]
+pub(crate) struct Shot {
+    pub call: String,
+    pub extension: &'static str,
+    pub data: String,
+}
+
+/// Which session a persistent Claude Code run is of.
+pub(crate) enum LiveSession<'a> {
+    New(&'a str),
+    Resume(&'a str),
+    Fork { from: &'a str, at: &'a str, id: &'a str },
+}
+
+pub(crate) fn sessions() -> PathBuf {
+    let home = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
+        .unwrap_or_default();
+    home.join("projects")
+}
+
+/// Finds the parent UUID of `message` in Claude Code's session log so `--fork-session`
+/// can rewind cleanly to the point right before `message`.
+pub(crate) fn before(sessions: &Path, session: &str, message: Uuid) -> Option<Option<String>> {
+    let name = format!("{session}.jsonl");
+    let file = std::fs::read_dir(sessions)
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(&name))
+        .find(|file| file.exists())?;
+    let wanted = message.to_string();
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines()
+        .filter(|line| line.contains(&wanted))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry.get("uuid").and_then(Value::as_str) == Some(&wanted))
+        .map(|entry| {
+            entry
+                .get("parentUuid")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
+pub(crate) struct LiveSpawn<'a> {
+    pub claude: &'a Path,
+    pub dir: &'a Path,
+    pub session: LiveSession<'a>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub permission_mode: Option<&'a str>,
+}
+
+pub(crate) struct LiveRunning {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    pub stdout: Lines<BufReader<ChildStdout>>,
+    stderr: JoinHandle<String>,
+    watchdog: Option<Child>,
+}
+
+#[cfg(unix)]
+const WATCHDOG: &str = "trap '' INT TERM HUP; read -r _; kill -TERM -\"$0\" 2>/dev/null; \
+                        sleep 5; kill -KILL -\"$0\" 2>/dev/null";
+
+pub(crate) async fn spawn_live(spawn: LiveSpawn<'_>) -> Result<LiveRunning, Error> {
+    if !spawn.dir.is_dir() {
+        return Err(Error::Harness(format!(
+            "the folder the session works in isn't on this device: {}",
+            spawn.dir.display()
+        )));
+    }
+    let mut command = Command::new(spawn.claude);
+    command.current_dir(spawn.dir).args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--thinking-display",
+        "summarized",
+    ]);
+    match spawn.session {
+        LiveSession::New(id) => command.args(["--session-id", id]),
+        LiveSession::Resume(id) => command.args(["--resume", id]),
+        LiveSession::Fork { from, at, id } => command.args([
+            "--resume",
+            from,
+            "--fork-session",
+            "--session-id",
+            id,
+            "--resume-session-at",
+            at,
+        ]),
+    };
+    if let Some(model) = spawn.model {
+        command.args(["--model", model]);
+    }
+    if let Some(effort) = spawn.effort {
+        command.args(["--effort", effort]);
+    }
+    if let Some(mode) = spawn.permission_mode {
+        command.args(["--permission-mode", mode]);
+    }
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| {
+            Error::Harness(format!("couldn't start {}: {err}", spawn.claude.display()))
+        })?;
+
+    let stdin = child.stdin.take();
+    let stdout = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let stderr = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text).await;
+        text
+    });
+    let watchdog = watch(&child);
+    Ok(LiveRunning { child, stdin, stdout, stderr, watchdog })
+}
+
+#[cfg(unix)]
+fn watch(child: &Child) -> Option<Child> {
+    let pid = child.id()?;
+    Command::new("/bin/sh")
+        .args(["-c", WATCHDOG, &pid.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .ok()
+}
+
+#[cfg(not(unix))]
+fn watch(_: &Child) -> Option<Child> {
+    None
+}
+
+impl LiveRunning {
+    async fn write(&mut self, frame: Value) -> Result<(), Error> {
+        let Some(stdin) = &mut self.stdin else {
+            return Err(Error::Harness("Claude Code is no longer listening".into()));
+        };
+        let mut line = frame.to_string();
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn say(
+        &mut self, message: Uuid, text: &str, pictures: &[Picture],
+    ) -> Result<(), Error> {
+        let content = match pictures.is_empty() {
+            true => json!(text),
+            false => {
+                let mut blocks = vec![json!({"type": "text", "text": text})];
+                blocks.extend(pictures.iter().map(|picture| {
+                    json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": picture.media,
+                            "data": picture.data,
+                        },
+                    })
+                }));
+                json!(blocks)
+            }
+        };
+        self.write(json!({
+            "type": "user",
+            "uuid": message,
+            "priority": "next",
+            "parent_tool_use_id": null,
+            "message": {"role": "user", "content": content},
+        }))
+        .await
+    }
+
+    pub(crate) async fn interrupt(&mut self, cancel_queued: bool) -> Result<(), Error> {
+        self.control(json!({"subtype": "interrupt", "cancel_queued": cancel_queued}))
+            .await
+    }
+
+    pub(crate) async fn unsend(&mut self, message: Uuid) -> Result<(), Error> {
+        self.control(json!({"subtype": "cancel_async_message", "message_uuid": message}))
+            .await
+    }
+
+    pub(crate) async fn stop_task(&mut self, task: &str) -> Result<(), Error> {
+        self.control(json!({"subtype": "stop_task", "task_id": task}))
+            .await
+    }
+
+    async fn control(&mut self, request: Value) -> Result<(), Error> {
+        self.write(json!({
+            "type": "control_request",
+            "request_id": Uuid::new_v4(),
+            "request": request,
+        }))
+        .await
+    }
+
+    pub(crate) async fn finish(mut self, grace: Duration) -> (bool, String) {
+        self.stdin = None;
+        let mut status = match tokio::time::timeout(grace, self.child.wait()).await {
+            Ok(status) => status.ok(),
+            Err(_) => None,
+        };
+        if status.is_none() && !grace.is_zero() {
+            self.signal_group(Signal::Terminate);
+            status = match tokio::time::timeout(TERM_GRACE, self.child.wait()).await {
+                Ok(status) => status.ok(),
+                Err(_) => None,
+            };
+        }
+        if status.is_none() {
+            self.signal_group(Signal::Kill);
+            let _ = self.child.kill().await;
+        }
+        self.unwatch().await;
+        let stderr = match tokio::time::timeout(Duration::from_secs(1), &mut self.stderr).await {
+            Ok(text) => text.unwrap_or_default(),
+            Err(_) => {
+                self.stderr.abort();
+                String::new()
+            }
+        };
+        (status.is_some_and(|status| status.success()), stderr)
+    }
+
+    fn signal_group(&self, signal: Signal) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            let signal = match signal {
+                Signal::Terminate => libc::SIGTERM,
+                Signal::Kill => libc::SIGKILL,
+            };
+            // SAFETY: signals the group of a child this process started and hasn't waited for,
+            // so the id is still that child's
+            unsafe { libc::kill(-(pid as libc::pid_t), signal) };
+        }
+        #[cfg(not(unix))]
+        let _ = signal;
+    }
+
+    async fn unwatch(&mut self) {
+        if let Some(mut watchdog) = self.watchdog.take() {
+            let _ = watchdog.kill().await;
+        }
+    }
+}
+
+enum Signal {
+    Terminate,
+    Kill,
+}
+
+#[derive(PartialEq, Debug)]
+pub(crate) enum LiveFrame {
+    Init { session: String, cwd: String },
+    Items(Vec<(Option<String>, Item)>),
+    Stream(Stream),
+    Result(Turned),
+    Message { message: Uuid, state: Lifecycle },
+    TaskBegan(TaskBegan),
+    TaskEnded(TaskEnded),
+    Tasks(Vec<TaskBegan>),
+    Other,
+}
+
+#[derive(PartialEq, Debug)]
+pub(crate) struct Turned {
+    pub is_error: bool,
+    pub text: Option<String>,
+    pub aborted: bool,
+    pub messages: Vec<Uuid>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Lifecycle {
+    Queued,
+    Started,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct TaskBegan {
+    pub task: String,
+    pub call: Option<String>,
+    pub runs: TaskKind,
+    pub title: String,
+    pub background: bool,
+}
+
+#[derive(PartialEq, Debug)]
+pub(crate) struct TaskEnded {
+    pub task: String,
+    pub call: Option<String>,
+    pub status: TaskStatus,
+    pub summary: String,
+    pub report: bool,
+    pub output: Option<PathBuf>,
+}
 
 /// The command a turn runs, and the prompt for its stdin, where its text can't be taken for a
 /// flag.
@@ -57,6 +394,7 @@ pub(crate) struct Import {
     /// The folder the session works in, which paths are shown from.
     cwd: String,
     calls: HashMap<String, Called>,
+    shots: Vec<Shot>,
 }
 
 struct Called {
@@ -66,30 +404,110 @@ struct Called {
 
 impl Import {
     pub(crate) fn frame(&mut self, line: &str) -> Frame {
+        match self.live_frame(line) {
+            LiveFrame::Init { session, cwd } => Frame::Init { session, cwd },
+            LiveFrame::Items(items) => Frame::Items(items),
+            LiveFrame::Stream(part) => Frame::Stream(part),
+            LiveFrame::Result(turned) => Frame::Result {
+                is_error: turned.is_error,
+                text: turned.text,
+            },
+            LiveFrame::Message { .. }
+            | LiveFrame::TaskBegan(_)
+            | LiveFrame::TaskEnded(_)
+            | LiveFrame::Tasks(_)
+            | LiveFrame::Other => Frame::Other,
+        }
+    }
+
+    pub(crate) fn live_frame(&mut self, line: &str) -> LiveFrame {
         let Ok(frame) = serde_json::from_str::<Value>(line) else {
-            return Frame::Other;
+            return LiveFrame::Other;
         };
         let text = |at: &str| frame.pointer(at).and_then(Value::as_str);
         match (text("/type"), text("/subtype")) {
             (Some("system"), Some("init")) => {
                 let (Some(session), Some(cwd)) = (text("/session_id"), text("/cwd")) else {
-                    return Frame::Other;
+                    return LiveFrame::Other;
                 };
                 self.cwd = cwd.to_string();
-                Frame::Init { session: session.to_string(), cwd: cwd.to_string() }
+                LiveFrame::Init { session: session.to_string(), cwd: cwd.to_string() }
             }
             (Some("system"), Some("compact_boundary")) => {
                 let before = frame
                     .pointer("/compact_metadata/pre_tokens")
                     .and_then(Value::as_u64);
-                Frame::Items(vec![(None, Item::Compacted { before })])
+                LiveFrame::Items(vec![(None, Item::Compacted { before })])
             }
-            (Some("assistant"), _) => self.assistant(&frame).map_or(Frame::Other, Frame::Items),
-            (Some("user"), _) => self.user(&frame).map_or(Frame::Other, Frame::Items),
-            (Some("result"), _) => result(&frame),
-            (Some("stream_event"), _) => stream(&frame).map_or(Frame::Other, Frame::Stream),
-            _ => Frame::Other,
+            (Some("system"), Some("task_started")) => {
+                let owned = frame.get("owned_by_subagent").and_then(Value::as_bool);
+                match task(&frame) {
+                    Some(began) if owned != Some(true) => LiveFrame::TaskBegan(began),
+                    _ => LiveFrame::Other,
+                }
+            }
+            (Some("system"), Some("background_tasks_changed")) => {
+                let listed = frame.get("tasks").and_then(Value::as_array);
+                let background = |task: TaskBegan| TaskBegan { background: true, ..task };
+                LiveFrame::Tasks(
+                    listed
+                        .into_iter()
+                        .flatten()
+                        .filter_map(task)
+                        .map(background)
+                        .collect(),
+                )
+            }
+            (Some("system"), Some("task_notification")) => {
+                let Some(task) = text("/task_id") else { return LiveFrame::Other };
+                let status = match text("/status") {
+                    Some("completed") => TaskStatus::Done,
+                    Some("failed") => TaskStatus::Failed,
+                    Some("stopped") => TaskStatus::Stopped,
+                    _ => TaskStatus::Unknown,
+                };
+                LiveFrame::TaskEnded(TaskEnded {
+                    task: task.to_string(),
+                    call: text("/tool_use_id").map(str::to_string),
+                    status,
+                    summary: text("/summary").unwrap_or_default().to_string(),
+                    report: frame.get("summary_is_report").and_then(Value::as_bool) == Some(true),
+                    output: text("/output_file")
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from),
+                })
+            }
+            (Some("command_lifecycle"), _) => {
+                let message = text("/command_uuid").and_then(|id| Uuid::parse_str(id).ok());
+                let state = match text("/state") {
+                    Some("queued") => Some(Lifecycle::Queued),
+                    Some("started") => Some(Lifecycle::Started),
+                    Some("completed") => Some(Lifecycle::Completed),
+                    Some("cancelled") => Some(Lifecycle::Cancelled),
+                    _ => None,
+                };
+                match (message, state) {
+                    (Some(message), Some(state)) => LiveFrame::Message { message, state },
+                    _ => LiveFrame::Other,
+                }
+            }
+            (Some("assistant"), _) => self.assistant(&frame).map_or(LiveFrame::Other, LiveFrame::Items),
+            (Some("user"), _) => self.user(&frame).map_or(LiveFrame::Other, LiveFrame::Items),
+            (Some("result"), _) => LiveFrame::Result(turned(&frame)),
+            (Some("stream_event"), _) => stream(&frame).map_or(LiveFrame::Other, LiveFrame::Stream),
+            _ => LiveFrame::Other,
         }
+    }
+
+    pub(crate) fn shots(&mut self) -> Vec<Shot> {
+        std::mem::take(&mut self.shots)
+    }
+
+    pub(crate) fn finished(&mut self, call: &str, output: &str) -> Option<Detail> {
+        let called = self.calls.remove(call)?;
+        let command = called.input.get("command").and_then(Value::as_str);
+        let (output, clipped) = tail(output, OUTPUT_MAX);
+        Some(Detail::Command { command: command.unwrap_or_default().to_string(), output, clipped })
     }
 
     fn assistant(&mut self, frame: &Value) -> Option<Vec<(Option<String>, Item)>> {
@@ -157,6 +575,16 @@ impl Import {
         for block in results {
             let Some(call) = block.get("tool_use_id").and_then(Value::as_str) else { continue };
             let ok = block.get("is_error").and_then(Value::as_bool) != Some(true);
+            if own.get("status").and_then(Value::as_str) == Some("async_launched") {
+                continue;
+            }
+            if ok && own.get("backgroundTaskId").is_some_and(Value::is_string) {
+                continue;
+            }
+            if agent.is_none() {
+                let shown = shown(call, block.get("content").unwrap_or(&Value::Null));
+                self.shots.extend(shown);
+            }
             let said = said(block.get("content").unwrap_or(&Value::Null));
             let detail = match self.calls.remove(call) {
                 Some(called) => self.detail(&called, ok, &said, own),
@@ -218,6 +646,11 @@ impl Import {
 
 /// How the turn came out, as its closing frame says.
 pub(crate) fn result(frame: &Value) -> Frame {
+    let t = turned(frame);
+    Frame::Result { is_error: t.is_error, text: t.text }
+}
+
+fn turned(frame: &Value) -> Turned {
     // an answer, or an error from the API, is in `result`; a turn that couldn't run lists why
     // in `errors` instead
     let said = frame
@@ -229,13 +662,81 @@ pub(crate) fn result(frame: &Value) -> Frame {
         errors.join("\n")
     });
     let worth = |text: &String| !text.trim().is_empty();
-    Frame::Result {
+    let messages = frame.get("user_message_uuids").and_then(Value::as_array);
+    let aborted = frame
+        .pointer("/terminal_reason")
+        .and_then(Value::as_str)
+        .is_some_and(|why| why.starts_with("aborted"));
+    Turned {
         is_error: frame
             .get("is_error")
             .and_then(Value::as_bool)
             .unwrap_or(false),
         text: said.filter(worth).or(errors.filter(worth)),
+        aborted,
+        messages: messages
+            .into_iter()
+            .flatten()
+            .filter_map(|id| Uuid::parse_str(id.as_str()?).ok())
+            .collect(),
     }
+}
+
+pub(crate) fn ending(path: &Path) -> String {
+    let read = || {
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(4 * OUTPUT_MAX as u64)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        std::io::Result::Ok(bytes)
+    };
+    String::from_utf8_lossy(&read().unwrap_or_default()).into_owned()
+}
+
+pub(crate) fn report(summary: &str) -> Detail {
+    let (text, clipped) = head(summary, REPORT_MAX);
+    Detail::Text { text, clipped }
+}
+
+pub(crate) fn summary(summary: &str) -> Option<String> {
+    let (text, _) = head(summary, TEXT_MAX);
+    Some(text).filter(|text| !text.is_empty())
+}
+
+fn task(frame: &Value) -> Option<TaskBegan> {
+    let text = |key: &str| frame.get(key).and_then(Value::as_str);
+    let runs = match text("task_type") {
+        Some("local_bash") => TaskKind::Command,
+        Some("local_agent") | Some("remote_agent") => TaskKind::Agent,
+        _ => TaskKind::Other,
+    };
+    Some(TaskBegan {
+        task: text("task_id")?.to_string(),
+        call: text("tool_use_id").map(str::to_string),
+        runs,
+        title: one_line(text("description").unwrap_or_default()),
+        background: frame.get("is_backgrounded").and_then(Value::as_bool) == Some(true),
+    })
+}
+
+fn shown(call: &str, content: &Value) -> Vec<Shot> {
+    let parts = content.as_array().map(Vec::as_slice).unwrap_or_default();
+    let shot = |part: &Value| {
+        let text = |at: &str| part.pointer(at).and_then(Value::as_str);
+        if text("/type") != Some("image") || text("/source/type") != Some("base64") {
+            return None;
+        }
+        let extension = match text("/source/media_type")? {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => return None,
+        };
+        Some(Shot { call: call.to_string(), extension, data: text("/source/data")?.to_string() })
+    };
+    parts.iter().filter_map(shot).take(SHOTS_MAX).collect()
 }
 
 /// The subagent a frame is from, by the call that began it.
@@ -573,5 +1074,61 @@ mod tests {
         let sub = json!({"type": "stream_event", "parent_tool_use_id": "toolu_1",
             "event": {"type": "content_block_stop"}});
         assert_eq!(import.frame(&sub.to_string()), Frame::Other);
+    }
+
+    #[test]
+    fn reads_lifecycle_background_tasks_and_tool_result_pictures() {
+        let mut import = import();
+        let msg_id = Uuid::new_v4();
+        let lifecycle = |state: &str| {
+            json!({"type": "command_lifecycle", "command_uuid": msg_id, "state": state}).to_string()
+        };
+        assert_eq!(
+            import.live_frame(&lifecycle("started")),
+            LiveFrame::Message { message: msg_id, state: Lifecycle::Started }
+        );
+        assert_eq!(
+            import.live_frame(&lifecycle("cancelled")),
+            LiveFrame::Message { message: msg_id, state: Lifecycle::Cancelled }
+        );
+
+        let began = json!({"type": "system", "subtype": "task_started", "task_id": "b1",
+            "tool_use_id": "t1", "description": "Sleep then echo", "is_backgrounded": true,
+            "task_type": "local_bash"});
+        assert_eq!(
+            import.live_frame(&began.to_string()),
+            LiveFrame::TaskBegan(TaskBegan {
+                task: "b1".into(),
+                call: Some("t1".into()),
+                runs: TaskKind::Command,
+                title: "Sleep then echo".into(),
+                background: true,
+            })
+        );
+
+        // A tool result containing a base64 PNG image queues a `Shot` for `host` to persist.
+        let pic_result = json!({
+            "type": "user",
+            "parent_tool_use_id": null,
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "cam1",
+                    "content": [{
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "iVBORw0KGgo="
+                        }
+                    }]
+                }]
+            }
+        });
+        let _ = import.live_frame(&pic_result.to_string());
+        assert_eq!(
+            import.shots(),
+            vec![Shot { call: "cam1".into(), extension: "png", data: "iVBORw0KGgo=".into() }]
+        );
     }
 }

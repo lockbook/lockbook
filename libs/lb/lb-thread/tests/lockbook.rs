@@ -200,6 +200,9 @@ fn kinds(buffer: &Buffer) -> Vec<&'static str> {
             Body::Session { .. } => "session",
             Body::Start { .. } => "start",
             Body::End { .. } => "end",
+            Body::Delivered { .. } => "delivered",
+            Body::Rewind { .. } => "rewind",
+            Body::Task { .. } => "task",
             Body::Anchor { .. } => "anchor",
             Body::Message { .. } => "message",
             Body::Resolved { .. } => "resolved",
@@ -208,8 +211,10 @@ fn kinds(buffer: &Buffer) -> Vec<&'static str> {
                 Item::Thought { .. } => "thought",
                 Item::Call { .. } => "call",
                 Item::Result { .. } => "result",
+                Item::Picture { .. } => "picture",
                 Item::Subagent { .. } => "subagent",
                 Item::Compacted { .. } => "compacted",
+                Item::Unknown => "unknown",
             },
         })
         .collect()

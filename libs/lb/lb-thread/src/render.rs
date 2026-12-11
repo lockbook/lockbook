@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use lb_rs::model::thread::{self, Body, Buffer, Checkout, Detail, Line, Outcome};
+use lb_rs::model::thread::{
+    self, Body, Buffer, Checkout, Detail, EndReason, Line, Outcome, TaskKind, TaskStatus,
+};
 use uuid::Uuid;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -43,6 +45,9 @@ pub fn items(line: &Line) -> Vec<Item> {
         }
         Body::Fork { .. }
         | Body::Session { .. }
+        | Body::Delivered { .. }
+        | Body::Rewind { .. }
+        | Body::Task { .. }
         | Body::Anchor { .. }
         | Body::Message { .. }
         | Body::Resolved { .. } => vec![],
@@ -56,6 +61,10 @@ pub struct TurnView {
     pub by: String,
     pub device: String,
     pub prompt: String,
+    /// True when the turn was triggered automatically by a background task notification.
+    pub from_task: bool,
+    /// When the harness took up the turn's message (ms since epoch), if recorded.
+    pub delivered: Option<i64>,
     /// When it was sent, in milliseconds since the epoch on the sender's clock.
     pub started: i64,
     pub ended: Option<Ended>,
@@ -64,6 +73,7 @@ pub struct TurnView {
     /// The model that answered, as the harness names it, or the one asked for until it has.
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub permission: Option<String>,
     /// The thinking, tool calls and passing remarks on the way to the answer, in order.
     pub steps: Vec<Step>,
     /// What the agent said last: the answer once the turn has ended.
@@ -75,13 +85,24 @@ pub struct Ended {
     pub at: i64,
     pub outcome: Outcome,
     pub detail: Option<String>,
+    pub reason: Option<EndReason>,
+}
+
+impl Ended {
+    pub fn steered(&self) -> bool {
+        self.reason == Some(EndReason::Steered)
+    }
+
+    pub fn lost(&self) -> bool {
+        self.reason == Some(EndReason::Lost)
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Step {
     Thought(String),
     Said(String),
-    Tool(Tool),
+    Tool(Box<Tool>),
     /// Something that happened to the session, in a few words.
     Note(String),
 }
@@ -98,26 +119,162 @@ pub struct Tool {
     /// Its result is in.
     pub done: bool,
     pub failed: bool,
+    pub background: Option<TaskStatus>,
+    pub prompt: Option<String>,
+    pub inner: Vec<String>,
+    pub pictures: Vec<String>,
+    pub detail: Detail,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Part {
+    pub label: Option<&'static str>,
+    pub text: String,
+    pub prose: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct TaskView {
+    pub id: String,
+    pub runs: TaskKind,
+    pub title: String,
+    pub status: TaskStatus,
+    pub summary: Option<String>,
+    pub started: i64,
+    pub updated: i64,
+}
+
+pub fn tasks(buffer: &Buffer) -> Vec<TaskView> {
+    let view = |task: thread::Task| TaskView {
+        id: task.id.to_string(),
+        runs: task.runs,
+        title: task.title.to_string(),
+        status: task.status,
+        summary: task.summary.map(str::to_string),
+        started: task.started,
+        updated: task.updated,
+    };
+    buffer.tasks().into_iter().map(view).collect()
 }
 
 impl Tool {
-    /// What the call did, in a word, or is doing while its result is out.
-    pub fn verb(&self) -> &str {
-        let (done, doing) = match self.name.as_str() {
-            "Read" => ("Read", "Reading"),
-            "Edit" | "MultiEdit" | "NotebookEdit" => ("Edited", "Editing"),
-            "Write" => ("Wrote", "Writing"),
-            "Bash" => ("Ran", "Running"),
-            "Grep" | "WebSearch" => ("Searched", "Searching"),
-            "Glob" => ("Listed", "Listing"),
-            "WebFetch" => ("Fetched", "Fetching"),
-            "Agent" | "Task" => ("Delegated", "Delegating"),
-            "Skill" => ("Used", "Using"),
-            "TodoWrite" => ("Updated todos", "Updating todos"),
-            name => (name, name),
+    pub fn has_more(&self) -> bool {
+        let body = match &self.detail {
+            Detail::Text { text, .. } => text.as_str(),
+            Detail::Diff { patch, .. } => patch.as_str(),
+            Detail::Command { output, .. } => output.as_str(),
+            Detail::None | Detail::Unknown => "",
         };
-        if self.done { done } else { doing }
+        !body.trim().is_empty()
+            || self.prompt.is_some()
+            || !self.inner.is_empty()
+            || self.whole().is_some()
     }
+
+    fn whole(&self) -> Option<&str> {
+        let whole = match &self.detail {
+            Detail::Command { command, .. } if !command.is_empty() => command.as_str(),
+            _ => self.target.as_str(),
+        };
+        let whole = whole.trim();
+        (whole.contains('\n') || whole.chars().count() > 60).then_some(whole)
+    }
+
+    pub fn more(&self) -> Vec<Part> {
+        let delegated = matches!(self.name.as_str(), "Task" | "Agent");
+        let part = |label, text: &str, prose| Part { label, text: text.trim_end().into(), prose };
+        let mut parts = Vec::new();
+        if let Some(whole) = self.whole() {
+            parts.push(part(None, whole, false));
+        }
+        if let Some(prompt) = &self.prompt {
+            parts.push(part(Some("Asked"), prompt.trim(), true));
+        }
+        if !self.inner.is_empty() {
+            parts.push(part(Some("Did"), &self.inner.join("\n"), false));
+        }
+        let (body, clipped, kept_end) = match &self.detail {
+            Detail::Text { text, clipped } => (text.as_str(), *clipped, false),
+            Detail::Diff { patch, clipped, .. } => (patch.as_str(), *clipped, false),
+            Detail::Command { output, clipped, .. } => (output.as_str(), *clipped, true),
+            Detail::None | Detail::Unknown => ("", false, false),
+        };
+        if !body.trim().is_empty() {
+            let label = match (delegated, clipped, kept_end) {
+                (true, false, _) => Some("Reported"),
+                (true, true, _) => Some("Reported, in part"),
+                (false, true, true) => Some("The end of the output"),
+                (false, true, false) => Some("The start of it"),
+                (false, false, _) if !parts.is_empty() => Some("Output"),
+                (false, false, _) => None,
+            };
+            parts.push(part(label, body, delegated));
+        }
+        parts
+    }
+
+    /// What the call did, in a word, or is doing while its result is out.
+    pub fn verb(&self) -> String {
+        self.word(self.done)
+    }
+
+    pub fn verb_after(&self) -> String {
+        self.word(true)
+    }
+
+    fn word(&self, done: bool) -> String {
+        let (done_word, doing, to) = match self.name.as_str() {
+            "Read" => ("Read", "Reading", "read"),
+            "Edit" | "MultiEdit" | "NotebookEdit" => ("Edited", "Editing", "edit"),
+            "Write" => ("Wrote", "Writing", "write"),
+            "Bash" => ("Ran", "Running", "run"),
+            "Grep" | "WebSearch" => ("Searched", "Searching", "search"),
+            "Glob" => ("Listed", "Listing", "list"),
+            "WebFetch" => ("Fetched", "Fetching", "fetch"),
+            "Agent" | "Task" => ("Delegated", "Delegating", "delegate"),
+            "Skill" => ("Used", "Using", "use"),
+            "TodoWrite" => return "Updated todos".into(),
+            "ToolSearch" => return "Looked up tools".into(),
+            name => return plain(name),
+        };
+        let ran = matches!(self.name.as_str(), "Bash" | "Agent" | "Task");
+        match (done && !self.behind(), self.failed) {
+            (false, _) => doing.into(),
+            (true, true) if self.refused() => format!("Not allowed to {to}"),
+            (true, true) if !ran => format!("Couldn't {to}"),
+            (true, _) => done_word.into(),
+        }
+    }
+
+    pub fn refused(&self) -> bool {
+        let said = match &self.detail {
+            Detail::Text { text, .. } => text.as_str(),
+            Detail::Command { output, .. } => output.as_str(),
+            _ => "",
+        };
+        self.failed && said.contains("haven't granted it yet")
+    }
+
+    pub fn behind(&self) -> bool {
+        self.background == Some(TaskStatus::Running)
+    }
+}
+
+fn plain(name: &str) -> String {
+    let last = name.rsplit("__").next().unwrap_or(name);
+    let mut words = String::new();
+    for (at, letter) in last.chars().enumerate() {
+        match letter {
+            '_' | '-' => words.push(' '),
+            letter if letter.is_uppercase() && at > 0 => {
+                words.push(' ');
+                words.extend(letter.to_lowercase());
+            }
+            letter if at == 0 => words.extend(letter.to_uppercase()),
+            letter => words.push(letter),
+        }
+    }
+    words
 }
 
 /// Every turn of the thread, in the order they began.
@@ -133,6 +290,8 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
                 by: turn.start.by.clone(),
                 device: turn.start.device.clone(),
                 prompt: turn.prompt.to_string(),
+                from_task: turn.from.is_some(),
+                delivered: turn.delivered,
                 started: turn.start.ts,
                 ended: turn.end.map(|(line, outcome)| Ended {
                     at: line.ts,
@@ -141,10 +300,15 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
                         Body::End { detail, .. } => detail.clone(),
                         _ => None,
                     },
+                    reason: match &line.body {
+                        Body::End { reason, .. } => *reason,
+                        _ => None,
+                    },
                 }),
                 last_activity: turn.last_activity,
                 model: turn.model.map(str::to_string),
                 effort: turn.effort.map(str::to_string),
+                permission: turn.permission.map(str::to_string),
                 steps: Vec::new(),
                 answer: String::new(),
             }
@@ -152,10 +316,25 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
         .collect();
     let mut answered: Vec<bool> = vec![false; views.len()];
     for line in buffer.lines() {
-        // a subagent's work stays behind the step that began it
-        let Body::Item { turn, agent: None, item, .. } = &line.body else { continue };
+        let Body::Item { turn, agent, item, .. } = &line.body else { continue };
         let Some(at) = views.iter().position(|view| view.id == *turn) else { continue };
-        answered[at] |= follow(&mut views[at], item, answered[at]);
+        match agent {
+            None => answered[at] |= follow(&mut views[at], item, answered[at]),
+            // a subagent's work stays behind the step that began it
+            Some(agent) => within(&mut views[at], agent, item),
+        }
+    }
+    for task in buffer.tasks() {
+        let Some(call) = task.call else { continue };
+        let steps = views.iter_mut().flat_map(|view| view.steps.iter_mut());
+        for step in steps {
+            if let Step::Tool(tool) = step
+                && tool.id == call
+            {
+                tool.background = Some(task.status);
+                tool.done |= task.status != TaskStatus::Running;
+            }
+        }
     }
     resolve_unanswered_models(&mut views, &requested, &answered);
     for view in &mut views {
@@ -176,6 +355,31 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
         view.answer = answer.join("\n\n");
     }
     views
+}
+
+fn within(view: &mut TurnView, agent: &str, item: &thread::Item) {
+    let thread::Item::Call { name, title, .. } = item else { return };
+    let call = Tool {
+        id: String::new(),
+        name: name.clone(),
+        target: title.clone(),
+        added: None,
+        removed: None,
+        done: true,
+        failed: false,
+        background: None,
+        prompt: None,
+        inner: Vec::new(),
+        pictures: Vec::new(),
+        detail: Detail::None,
+    };
+    for step in &mut view.steps {
+        if let Step::Tool(tool) = step
+            && tool.id == agent
+        {
+            tool.inner.push(format!("{} {}", call.verb(), call.target));
+        }
+    }
 }
 
 /// Upgrades turns that haven't received a resolved model ID yet (e.g. still thinking/running tools,
@@ -242,7 +446,7 @@ fn claude_family(id: &str) -> Option<String> {
 /// Adds what `item` shows to `view`. Returns whether the item named the model that answered.
 fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
     let tool = |id: &str, name: &str, target: &str| {
-        Step::Tool(Tool {
+        Step::Tool(Box::new(Tool {
             id: id.to_string(),
             name: name.to_string(),
             target: target.to_string(),
@@ -250,7 +454,12 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
             removed: None,
             done: false,
             failed: false,
-        })
+            background: None,
+            prompt: None,
+            inner: Vec::new(),
+            pictures: Vec::new(),
+            detail: Detail::None,
+        }))
     };
     match item {
         thread::Item::Said { text, model } => {
@@ -264,7 +473,13 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
         }
         thread::Item::Thought { text } => view.steps.push(Step::Thought(text.clone())),
         thread::Item::Call { call, name, title } => view.steps.push(tool(call, name, title)),
-        thread::Item::Subagent { agent, title, .. } => view.steps.push(tool(agent, "Task", title)),
+        thread::Item::Subagent { agent, title, prompt } => {
+            let mut step = tool(agent, "Task", title);
+            if let Step::Tool(tool) = &mut step {
+                tool.prompt = Some(prompt.clone()).filter(|prompt| !prompt.trim().is_empty());
+            }
+            view.steps.push(step);
+        }
         thread::Item::Result { call, ok, detail } => {
             for step in &mut view.steps {
                 if let Step::Tool(tool) = step
@@ -272,6 +487,7 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
                 {
                     tool.done = true;
                     tool.failed = !ok;
+                    tool.detail = detail.clone();
                     if let Detail::Diff { added, removed, .. } = detail {
                         tool.added = Some(*added);
                         tool.removed = Some(*removed).filter(|removed| *removed > 0);
@@ -279,9 +495,19 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
                 }
             }
         }
+        thread::Item::Picture { call, path } => {
+            for step in &mut view.steps {
+                if let Step::Tool(tool) = step
+                    && tool.id == *call
+                {
+                    tool.pictures.push(path.clone());
+                }
+            }
+        }
         thread::Item::Compacted { .. } => view
             .steps
             .push(Step::Note("Summarized the conversation to make room".into())),
+        thread::Item::Unknown => {}
     }
     false
 }
@@ -382,6 +608,8 @@ mod tests {
                 checkout: None,
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
+                permission: None,
+                from: None,
             })
         });
         let diff = Detail::Diff {
@@ -398,7 +626,7 @@ mod tests {
             (None, call("t1", "Read", "src/lib.rs")),
             (None, result("t1", true, Detail::None)),
             (None, call("t2", "Edit", "src/lib.rs")),
-            (None, result("t2", true, diff)),
+            (None, result("t2", true, diff.clone())),
             (None, call("t3", "Bash", "cargo test")),
             (Some("t9"), said("a subagent's aside")),
             (None, thread::Item::Compacted { before: None }),
@@ -415,7 +643,7 @@ mod tests {
         }
         buffer.push(Line {
             ts: 73_000,
-            ..line(Body::End { turn, outcome: Outcome::Done, detail: None })
+            ..line(Body::End { turn, outcome: Outcome::Done, detail: None, reason: None })
         });
 
         let views = turns(&buffer);
@@ -425,7 +653,8 @@ mod tests {
         assert_eq!(view.answer, "Fixed.\n\nIt now uses server order.");
         assert_eq!(view.ended.as_ref().map(|e| e.at - view.started), Some(72_000));
         let tool = |id: &str, name: &str, target: &str, added, removed, done| {
-            Step::Tool(Tool {
+            let detail = if id == "t2" { diff.clone() } else { Detail::None };
+            Step::Tool(Box::new(Tool {
                 id: id.into(),
                 name: name.into(),
                 target: target.into(),
@@ -433,7 +662,12 @@ mod tests {
                 removed,
                 done,
                 failed: false,
-            })
+                background: None,
+                prompt: None,
+                inner: Vec::new(),
+                pictures: Vec::new(),
+                detail,
+            }))
         };
         assert_eq!(
             view.steps,
@@ -446,7 +680,7 @@ mod tests {
                 Step::Note("Summarized the conversation to make room".into()),
             ]
         );
-        let verbs: Vec<&str> = view
+        let verbs: Vec<String> = view
             .steps
             .iter()
             .filter_map(|step| match step {
@@ -455,6 +689,81 @@ mod tests {
             })
             .collect();
         assert_eq!(verbs, vec!["Read", "Edited", "Running"]);
+    }
+
+    #[test]
+    fn a_call_opens_to_what_it_was_asked_what_it_did_and_what_came_back() {
+        let turn = Uuid::new_v4();
+        let mut buffer = Buffer::default();
+        let start = Body::Start {
+            turn,
+            prompt: "look around".into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        };
+        let handed = thread::Item::Subagent {
+            agent: "a1".into(),
+            title: "survey".into(),
+            prompt: "List what's here.".into(),
+        };
+        let report = Detail::Text { text: "Two files.".into(), clipped: false };
+        let refusal = Detail::Text {
+            text: "Claude requested permissions to write to x, but you haven't granted it yet."
+                .into(),
+            clipped: false,
+        };
+        let result =
+            |call: &str, ok, detail| thread::Item::Result { call: call.into(), ok, detail };
+        let inside = Some("a1".to_string());
+        for body in [
+            start,
+            Body::Item { turn, agent: None, item: handed, whole: None },
+            Body::Item { turn, agent: inside.clone(), item: call("i1", "Glob", "**/*.rs"), whole: None },
+            Body::Item { turn, agent: inside, item: call("i2", "Read", "src/lib.rs"), whole: None },
+            Body::Item { turn, agent: None, item: result("a1", true, report), whole: None },
+            Body::Item { turn, agent: None, item: call("t1", "Write", "x"), whole: None },
+            Body::Item { turn, agent: None, item: result("t1", false, refusal), whole: None },
+            Body::Item { turn, agent: None, item: call("t2", "Read", "missing"), whole: None },
+            Body::Item { turn, agent: None, item: result("t2", false, Detail::None), whole: None },
+            Body::Item { turn, agent: None, item: call("t3", "mcp__notes__add_page", ""), whole: None },
+            Body::Item { turn, agent: None, item: call("t4", "ExitPlanMode", ""), whole: None },
+            Body::Item {
+                turn,
+                agent: None,
+                item: thread::Item::Picture { call: "t3".into(), path: "imports/shot.png".into() },
+                whole: None,
+            },
+        ] {
+            buffer.push(line(body));
+        }
+        let views = turns(&buffer);
+        let tools: Vec<&Tool> = views[0]
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Tool(tool) => Some(&**tool),
+                _ => None,
+            })
+            .collect();
+        let verbs: Vec<String> = tools.iter().map(|tool| tool.verb()).collect();
+        assert_eq!(
+            verbs,
+            ["Delegated", "Not allowed to write", "Couldn't read", "Add page", "Exit plan mode"]
+        );
+        let part = |label, text: &str, prose| Part { label, text: text.into(), prose };
+        assert_eq!(
+            tools[0].more(),
+            vec![
+                part(Some("Asked"), "List what's here.", true),
+                part(Some("Did"), "Listed **/*.rs\nRead src/lib.rs", false),
+                part(Some("Reported"), "Two files.", true),
+            ]
+        );
+        assert!(tools[1].has_more() && !tools[2].has_more());
+        assert_eq!(tools[3].pictures, vec!["imports/shot.png"]);
     }
 
     #[test]
@@ -489,6 +798,8 @@ mod tests {
                 checkout: None,
                 model: Some("fable".into()),
                 effort: None,
+                permission: None,
+                from: None,
             })
         });
         buffer.push(line(Body::Item {
@@ -499,7 +810,7 @@ mod tests {
         }));
         buffer.push(Line {
             ts: 2_000,
-            ..line(Body::End { turn: t1, outcome: Outcome::Stopped, detail: None })
+            ..line(Body::End { turn: t1, outcome: Outcome::Stopped, detail: None, reason: None })
         });
 
         // Turn 2: requested Default (None), emits an empty-model Said then resolved claude-fable-5-2
@@ -511,6 +822,8 @@ mod tests {
                 checkout: None,
                 model: None,
                 effort: None,
+                permission: None,
+                from: None,
             })
         });
         buffer.push(line(Body::Item {
@@ -527,7 +840,7 @@ mod tests {
         }));
         buffer.push(Line {
             ts: 4_000,
-            ..line(Body::End { turn: t2, outcome: Outcome::Done, detail: None })
+            ..line(Body::End { turn: t2, outcome: Outcome::Done, detail: None, reason: None })
         });
 
         // Turn 3: in-flight Default (None) turn (no Said yet)
@@ -539,6 +852,8 @@ mod tests {
                 checkout: None,
                 model: None,
                 effort: None,
+                permission: None,
+                from: None,
             })
         });
 
@@ -551,6 +866,8 @@ mod tests {
                 checkout: None,
                 model: Some("opus".into()),
                 effort: None,
+                permission: None,
+                from: None,
             })
         });
 

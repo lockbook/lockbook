@@ -8,6 +8,9 @@
 //! - `start` opens a turn and carries the prompt,
 //! - `item` is one thing the agent did in a turn, in Lockbook's own terms,
 //! - `end` closes the turn,
+//! - `delivered` says the harness took a turn's message up,
+//! - `rewind` sets a turn and everything after it aside, so the next one takes its place,
+//! - `task` is the standing of work the agent left running behind its turns,
 //! - `fork` opens a thread begun from another one's record.
 //!
 //! Only the host sends messages, resuming its own session. Anyone else reads, and continues by
@@ -71,6 +74,10 @@ pub enum Body {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<Origin>,
     },
     Item {
         turn: Uuid,
@@ -89,6 +96,29 @@ pub enum Body {
         outcome: Outcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<EndReason>,
+    },
+    /// The harness took up a turn's message.
+    Delivered {
+        turn: Uuid,
+    },
+    /// Sets `turn` and everything after it aside so the next message takes its place.
+    Rewind {
+        turn: Uuid,
+    },
+    /// The standing of work the agent left running behind its turns.
+    Task {
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<String>,
+        runs: TaskKind,
+        title: String,
+        status: TaskStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     /// Anchors a human comment thread to a document selection, whole document, or `.thread` turn.
     Anchor {
@@ -101,6 +131,46 @@ pub enum Body {
     Message { text: String },
     /// Append-only resolve/reopen state transition for a comment thread (latest line wins).
     Resolved { resolved: bool },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Task,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    /// A later message steered the session away from this turn before it finished.
+    Steered,
+    /// The host session closed before this turn finished.
+    Lost,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Command,
+    Agent,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Running,
+    Done,
+    Failed,
+    Stopped,
+    Lost,
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a comment thread is anchored to.
@@ -119,11 +189,20 @@ pub enum CommentTarget {
     },
     /// General document-level comment with no specific selection.
     Document,
-    /// Anchored to a turn (`Start.turn`) inside a `.thread` conversation.
+    /// Anchored to a turn (`Start.turn`) inside a `.thread` conversation, optionally narrowed to a
+    /// W3C Text-Fragment span within that turn's prompt or answer.
     ThreadMessage {
         turn: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote_offset: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_start: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_end: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suffix: Option<String>,
     },
 }
 
@@ -145,6 +224,8 @@ pub enum Item {
     },
     /// How a call or a subagent came out.
     Result { call: String, ok: bool, detail: Detail },
+    /// A picture returned by a tool call, stored beside the thread in the vault.
+    Picture { call: String, path: String },
     /// Work it handed to a subagent, whose own items carry `agent`.
     Subagent { agent: String, title: String, prompt: String },
     /// The harness summarized the conversation so far to make room.
@@ -153,6 +234,8 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<u64>,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a result is worth keeping of. Text is cut to size when written, since nothing resumes
@@ -178,6 +261,8 @@ pub enum Detail {
         output: String,
         clipped: bool,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -205,9 +290,12 @@ impl Body {
     /// The turn the line belongs to, where it belongs to one.
     pub fn turn(&self) -> Option<Uuid> {
         match self {
-            Body::Start { turn, .. } | Body::Item { turn, .. } | Body::End { turn, .. } => {
-                Some(*turn)
-            }
+            Body::Start { turn, .. }
+            | Body::Item { turn, .. }
+            | Body::End { turn, .. }
+            | Body::Delivered { turn }
+            | Body::Rewind { turn } => Some(*turn),
+            Body::Task { turn, .. } => *turn,
             Body::Fork { .. }
             | Body::Session { .. }
             | Body::Anchor { .. }
@@ -300,6 +388,9 @@ pub struct Turn<'a> {
     pub checkout: Option<&'a Checkout>,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
+    pub permission: Option<&'a str>,
+    pub from: Option<Origin>,
+    pub delivered: Option<i64>,
     pub end: Option<(&'a Line, Outcome)>,
     /// The latest time any line of the turn was written.
     pub last_activity: i64,
@@ -309,6 +400,21 @@ impl Turn<'_> {
     pub fn is_open(&self) -> bool {
         self.end.is_none()
     }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Task<'a> {
+    pub id: &'a str,
+    pub by: &'a str,
+    pub device: &'a str,
+    pub turn: Option<Uuid>,
+    pub call: Option<&'a str>,
+    pub runs: TaskKind,
+    pub title: &'a str,
+    pub status: TaskStatus,
+    pub summary: Option<&'a str>,
+    pub started: i64,
+    pub updated: i64,
 }
 
 impl Buffer {
@@ -378,7 +484,7 @@ impl Buffer {
         let mut turns: Vec<Turn> = Vec::new();
         for line in self.lines() {
             match &line.body {
-                Body::Start { turn, prompt, checkout, model, effort } => {
+                Body::Start { turn, prompt, checkout, model, effort, permission, from } => {
                     if turns.iter().all(|t| t.id != *turn) {
                         turns.push(Turn {
                             id: *turn,
@@ -387,6 +493,9 @@ impl Buffer {
                             checkout: checkout.as_ref(),
                             model: model.as_deref(),
                             effort: effort.as_deref(),
+                            permission: permission.as_deref(),
+                            from: *from,
+                            delivered: None,
                             end: None,
                             last_activity: line.ts,
                         });
@@ -406,14 +515,65 @@ impl Buffer {
                         t.last_activity = t.last_activity.max(line.ts);
                     }
                 }
+                Body::Delivered { turn } => {
+                    if let Some(t) = turns.iter_mut().find(|t| t.id == *turn) {
+                        t.delivered.get_or_insert(line.ts);
+                        t.last_activity = t.last_activity.max(line.ts);
+                    }
+                }
+                Body::Rewind { turn } => {
+                    if let Some(at) = turns.iter().position(|t| t.id == *turn) {
+                        turns.truncate(at);
+                    }
+                }
                 Body::Fork { .. }
                 | Body::Session { .. }
+                | Body::Task { .. }
                 | Body::Anchor { .. }
                 | Body::Message { .. }
                 | Body::Resolved { .. } => {}
             }
         }
         turns
+    }
+
+    /// Background tasks reported by the harness, each standing as its latest line says.
+    pub fn tasks(&self) -> Vec<Task<'_>> {
+        let mut tasks: Vec<Task> = Vec::new();
+        for line in self.lines() {
+            let Body::Task { task, turn, call, runs, title, status, summary } = &line.body else {
+                continue;
+            };
+            match tasks.iter_mut().find(|t| t.id == task) {
+                Some(known) => {
+                    known.status = *status;
+                    known.updated = line.ts;
+                    if summary.is_some() {
+                        known.summary = summary.as_deref();
+                    }
+                    if known.turn.is_none() {
+                        known.turn = *turn;
+                    }
+                    if known.call.is_none() {
+                        known.call = call.as_deref();
+                    }
+                }
+                None => tasks.push(Task {
+                    id: task,
+                    by: &line.by,
+                    device: &line.device,
+                    turn: *turn,
+                    call: call.as_deref(),
+                    runs: *runs,
+                    title,
+                    status: *status,
+                    summary: summary.as_deref(),
+                    started: line.ts,
+                    updated: line.ts,
+                }),
+            }
+        }
+        tasks
     }
 
     pub fn turn(&self, id: Uuid) -> Option<Turn<'_>> {
@@ -500,12 +660,20 @@ mod tests {
     fn start(by: &str, turn: Uuid) -> Line {
         line(
             by,
-            Body::Start { turn, prompt: "hi".into(), checkout: None, model: None, effort: None },
+            Body::Start {
+                turn,
+                prompt: "hi".into(),
+                checkout: None,
+                model: None,
+                effort: None,
+                permission: None,
+                from: None,
+            },
         )
     }
 
     fn end(by: &str, turn: Uuid, outcome: Outcome) -> Line {
-        line(by, Body::End { turn, outcome, detail: None })
+        line(by, Body::End { turn, outcome, detail: None, reason: None })
     }
 
     fn said(by: &str, turn: Uuid, text: &str) -> Line {
@@ -566,8 +734,42 @@ mod tests {
                 },
             }),
             item(Item::Subagent { agent: "t1".into(), title: "look".into(), prompt: "p".into() }),
+            item(Item::Picture { call: "c".into(), path: "imports/shot.png".into() }),
             item(Item::Compacted { before: Some(9) }),
-            end("a", turn, Outcome::Done),
+            line("a", Body::Delivered { turn }),
+            line(
+                "a",
+                Body::Task {
+                    task: "b1".into(),
+                    turn: Some(turn),
+                    call: Some("c".into()),
+                    runs: TaskKind::Command,
+                    title: "sleep 60".into(),
+                    status: TaskStatus::Running,
+                    summary: None,
+                },
+            ),
+            line(
+                "a",
+                Body::Start {
+                    turn: Uuid::new_v4(),
+                    prompt: "a task finished".into(),
+                    checkout: None,
+                    model: None,
+                    effort: None,
+                    permission: Some("acceptEdits".into()),
+                    from: Some(Origin::Task),
+                },
+            ),
+            line(
+                "a",
+                Body::End {
+                    turn,
+                    outcome: Outcome::Stopped,
+                    detail: None,
+                    reason: Some(EndReason::Steered),
+                },
+            ),
         ];
         let bytes = doc(&lines.iter().collect::<Vec<_>>());
         assert_eq!(Buffer::new(&bytes).lines().cloned().collect::<Vec<_>>(), lines);
@@ -680,7 +882,14 @@ mod tests {
         let msg_anchor = line(
             "parth",
             Body::Anchor {
-                target: CommentTarget::ThreadMessage { turn: turn_id, quote_offset: Some(12) },
+                target: CommentTarget::ThreadMessage {
+                    turn: turn_id,
+                    quote_offset: Some(12),
+                    prefix: Some("past the ".into()),
+                    text_start: Some("server epoch watermark".into()),
+                    text_end: None,
+                    suffix: Some(".".into()),
+                },
                 quote: "server epoch watermark".into(),
                 created_at_seq: Some(4),
             },
@@ -714,7 +923,14 @@ mod tests {
         let anchor = line(
             "parth",
             Body::Anchor {
-                target: CommentTarget::ThreadMessage { turn: turn_id, quote_offset: None },
+                target: CommentTarget::ThreadMessage {
+                    turn: turn_id,
+                    quote_offset: None,
+                    prefix: None,
+                    text_start: None,
+                    text_end: None,
+                    suffix: None,
+                },
                 quote: "server epoch watermark".into(),
                 created_at_seq: None,
             },
@@ -764,5 +980,101 @@ mod tests {
         assert_eq!(buffer.messages().len(), 1);
         assert_eq!(buffer.messages()[0].text, "Side note");
         assert!(buffer.is_resolved());
+    }
+
+    #[test]
+    fn kinds_from_a_newer_build_read_as_unknown_and_keep_their_line() {
+        let t = Uuid::new_v4();
+        let raw = |rest: &str| {
+            format!(
+                r#"{{"id":"{}","ts":2,"by":"a","device":"d","turn":"{t}",{rest}}}"#,
+                Uuid::new_v4()
+            )
+        };
+        let item = raw(r#""kind":"item","item":{"kind":"asked","question":"which?"}"#);
+        let detail = raw(
+            r#""kind":"item","item":{"kind":"result","call":"c","ok":false,"detail":{"kind":"image","at":"x"}}"#,
+        );
+        let start = raw(r#""kind":"start","prompt":"p","from":"schedule""#);
+        let task =
+            raw(r#""kind":"task","task":"w1","runs":"workflow","title":"t","status":"paused""#);
+        let bytes = format!("{start}\n{item}\n{detail}\n{task}\n").into_bytes();
+        let buffer = Buffer::new(&bytes);
+        let bodies: Vec<&Body> = buffer.lines().map(|line| &line.body).collect();
+        assert!(matches!(bodies[0], Body::Start { from: Some(Origin::Unknown), .. }));
+        assert!(matches!(bodies[1], Body::Item { item: Item::Unknown, .. }));
+        assert!(matches!(
+            bodies[2],
+            Body::Item { item: Item::Result { ok: false, detail: Detail::Unknown, .. }, .. }
+        ));
+        let tasks = buffer.tasks();
+        assert_eq!((tasks[0].runs, tasks[0].status), (TaskKind::Other, TaskStatus::Unknown));
+        assert_eq!(buffer.serialize(), bytes);
+    }
+
+    #[test]
+    fn a_task_stands_as_its_latest_line_says() {
+        let turn = Uuid::new_v4();
+        let task = |status, summary: Option<&str>| {
+            line(
+                "a",
+                Body::Task {
+                    task: "b1".into(),
+                    turn: Some(turn),
+                    call: Some("c".into()),
+                    runs: TaskKind::Agent,
+                    title: "look".into(),
+                    status,
+                    summary: summary.map(str::to_string),
+                },
+            )
+        };
+        let (began, ended) = (task(TaskStatus::Running, None), task(TaskStatus::Done, Some("ok")));
+        let bytes = doc(&[&began, &Line { ts: 9, ..ended }]);
+        let buffer = Buffer::new(&bytes);
+        let tasks = buffer.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!((tasks[0].status, tasks[0].summary), (TaskStatus::Done, Some("ok")));
+        assert_eq!((tasks[0].started, tasks[0].updated), (1, 9));
+    }
+
+    #[test]
+    fn delivered_and_rewind_update_turns() {
+        let (t1, t2, t3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let a = start("a", t1);
+        let taken = Line { ts: 5, ..line("a", Body::Delivered { turn: t1 }) };
+        let b = start("a", t2);
+        let c = start("a", t3);
+        let rewound = line("a", Body::Rewind { turn: t2 });
+
+        let before = Buffer::new(&doc(&[&a, &taken, &b, &c]));
+        assert_eq!(before.turns().len(), 3);
+        assert_eq!(before.turn(t1).unwrap().delivered, Some(5));
+        assert_eq!(before.turn(t2).unwrap().delivered, None);
+
+        let after = Buffer::new(&doc(&[&a, &taken, &b, &c, &rewound]));
+        assert_eq!(after.turns().iter().map(|t| t.id).collect::<Vec<_>>(), vec![t1]);
+    }
+
+    #[test]
+    fn legacy_thread_message_comment_anchor_without_text_fragment_still_parses() {
+        let turn_id = Uuid::new_v4();
+        let raw = format!(
+            r#"{{"id":"{}","ts":10,"by":"parth","device":"mac","kind":"anchor","target":{{"type":"thread_message","turn":"{turn_id}","quote_offset":7}},"quote":"hello world"}}"#,
+            Uuid::new_v4()
+        );
+        let parsed = Buffer::new(format!("{raw}\n").as_bytes());
+        let anchor = parsed.anchor().expect("legacy anchor should parse");
+        assert_eq!(
+            anchor.target,
+            &CommentTarget::ThreadMessage {
+                turn: turn_id,
+                quote_offset: Some(7),
+                prefix: None,
+                text_start: None,
+                text_end: None,
+                suffix: None,
+            }
+        );
     }
 }

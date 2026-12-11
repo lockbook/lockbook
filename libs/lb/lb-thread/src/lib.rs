@@ -10,10 +10,12 @@
 //! anyone the thread is shared with sends, from any device.
 
 mod antigravity;
+mod b64;
 mod claude;
 mod fork;
 mod grok;
 mod harness;
+mod host;
 pub mod lockbook;
 mod pi;
 pub mod render;
@@ -27,6 +29,7 @@ use lb_rs::model::thread::{Body, Buffer, Checkout, Item, Line, Outcome};
 
 pub use fork::{fork, seed};
 pub use harness::Harness;
+pub use host::{Command, host, recover};
 pub use pi::models as pi_models;
 use std::fmt;
 use std::future::Future;
@@ -77,6 +80,9 @@ pub struct Options {
     pub harness: Harness,
     /// That harness's program.
     pub program: PathBuf,
+    /// Where Claude Code stores its native session logs (used when rewinding to edit an earlier
+    /// message).
+    pub sessions: PathBuf,
     /// The folder a new session works in. A session already begun stays in its own.
     pub dir: PathBuf,
     /// What this device is called in the thread.
@@ -96,6 +102,7 @@ impl Options {
         Self {
             harness,
             program: harness.find(),
+            sessions: claude::sessions(),
             dir,
             device: device_name(),
             model: None,
@@ -207,6 +214,8 @@ pub async fn send<S: Server, D: LocalDocuments>(
         checkout: checkout(&dir),
         model: opts.model.clone(),
         effort: opts.effort.clone(),
+        permission: opts.permission_mode.clone(),
+        from: None,
     });
     append(lb, thread, &start).await?;
     on_event(Event::Line(start));
@@ -236,6 +245,7 @@ pub async fn send<S: Server, D: LocalDocuments>(
                 turn,
                 outcome: Outcome::Failed,
                 detail: Some(err.to_string()),
+                reason: None,
             });
             append(lb, thread, &line).await?;
             on_event(Event::Line(line));
@@ -372,7 +382,7 @@ pub async fn send<S: Server, D: LocalDocuments>(
         Ok(end) => end,
         Err(err) => (Outcome::Failed, Some(err.to_string())),
     };
-    let line = me.line(Body::End { turn, outcome, detail });
+    let line = me.line(Body::End { turn, outcome, detail, reason: None });
     append(lb, thread, &line).await?;
     on_event(Event::Line(line));
     // the ending is saved; it reaches the others with the next sync if this one can't

@@ -155,7 +155,7 @@ pub async fn send(
     if !written.began() {
         return Err(Error::Thread(detail.unwrap_or_else(|| "the message wasn't sent".into())));
     }
-    let line = me.line(Body::End { turn, outcome, detail });
+    let line = me.line(Body::End { turn, outcome, detail, reason: None });
     crate::append(core, thread, &line).await?;
     on_event(Event::Line(line));
     // the ending is saved; it reaches the others with the next sync if this one can't
@@ -259,6 +259,8 @@ impl Turn {
                     checkout: None,
                     model: self.model.clone(),
                     effort: self.effort.clone(),
+                    permission: None,
+                    from: None,
                 };
                 session.into_iter().chain([start]).collect()
             }
@@ -391,7 +393,7 @@ pub fn chat(buffer: &Buffer) -> Chat {
                         Detail::Text { text, .. } => text.clone(),
                         Detail::Command { output, .. } => output.clone(),
                         Detail::Diff { patch, .. } => patch.clone(),
-                        Detail::None => String::new(),
+                        Detail::None | Detail::Unknown => String::new(),
                     });
                     let mut extra = Map::new();
                     if let Some(echo) = asking.and_then(|asking| asking.get("echo")) {
@@ -419,11 +421,18 @@ pub fn chat(buffer: &Buffer) -> Chat {
                     });
                     continue;
                 }
-                Item::Thought { .. } | Item::Subagent { .. } | Item::Compacted { .. } => continue,
+                Item::Thought { .. }
+                | Item::Subagent { .. }
+                | Item::Compacted { .. }
+                | Item::Picture { .. }
+                | Item::Unknown => continue,
             },
             Body::Item { agent: Some(_), .. }
             | Body::Session { .. }
             | Body::End { .. }
+            | Body::Delivered { .. }
+            | Body::Rewind { .. }
+            | Body::Task { .. }
             | Body::Anchor { .. }
             | Body::Message { .. }
             | Body::Resolved { .. } => continue,
@@ -486,7 +495,18 @@ mod tests {
 
     fn start(by: &str, turn: Uuid, prompt: &str) -> Line {
         let prompt = prompt.to_string();
-        line(by, Body::Start { turn, prompt, checkout: None, model: None, effort: None })
+        line(
+            by,
+            Body::Start {
+                turn,
+                prompt,
+                checkout: None,
+                model: None,
+                effort: None,
+                permission: None,
+                from: None,
+            },
+        )
     }
 
     fn store(by: &str, turn: Uuid) -> Turn {
@@ -683,7 +703,7 @@ mod tests {
         buffer.push(line("ann", Body::Item { turn, agent: None, item, whole: None }));
         let item = Item::Said { text: "a subagent's".into(), model: "m".into() };
         buffer.push(line("ann", Body::Item { turn, agent: Some("t1".into()), item, whole: None }));
-        buffer.push(line("ann", Body::End { turn, outcome: Outcome::Stopped, detail: None }));
+        buffer.push(line("ann", Body::End { turn, outcome: Outcome::Stopped, detail: None, reason: None }));
 
         let chat = chat(&buffer);
         let said: Vec<&str> = chat.entries.iter().map(Entry::text).collect();
