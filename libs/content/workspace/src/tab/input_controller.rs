@@ -231,6 +231,10 @@ impl<A> InputController<A> {
         }
     }
 
+    pub fn set_read_only(&mut self, is_read_only: bool) {
+        self.config.is_read_only = is_read_only;
+    }
+
     /// Keyboard input yields to focused widgets and is disabled in view-only mode.
     pub fn keyboard_enabled(&self, ui: &egui::Ui) -> bool {
         ui.is_enabled() && !self.config.is_read_only && ui.memory(|m| m.focused().is_none())

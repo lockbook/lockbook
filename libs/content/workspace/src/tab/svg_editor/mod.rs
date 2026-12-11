@@ -279,6 +279,11 @@ impl SVGEditor {
         }
     }
 
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+        self.input_controller.set_read_only(read_only);
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) -> Response {
         set_style(ui);
 

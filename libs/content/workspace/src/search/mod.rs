@@ -45,6 +45,7 @@ pub enum BrowseMode {
     Folder,
     Recents,
     Shared,
+    Archive,
 }
 
 /// What a search/folder page shows. Part of its destination, so Back and a

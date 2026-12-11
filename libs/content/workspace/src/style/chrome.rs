@@ -383,9 +383,11 @@ pub mod phosphor {
     pub const PENCIL_CIRCLE: &str = "\u{e3b0}";
     /// Can-view access (share roster). Distinct from slash-eye.
     pub const EYE: &str = "\u{e220}";
-    /// Sidebar view toggles (Files / Recents / Shared).
+    /// Sidebar view toggles (Files / Recents / Shared / Archive).
     pub const CLOCK: &str = "\u{e19a}";
     pub const USERS: &str = "\u{e4d6}";
+    /// Archive box (`ph-archive`, IcoMoon 2.1).
+    pub const ARCHIVE: &str = "\u{e00c}";
     /// Settings rail categories.
     pub const USER: &str = "\u{e4c2}";
     pub const USER_PLUS: &str = "\u{e4d0}";

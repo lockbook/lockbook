@@ -332,6 +332,22 @@ impl FileCache {
         }
     }
 
+    /// Optimistically update a cached file's archived flag so UI renders
+    /// immediately while the background `MetadataChanged` rebuild catches up.
+    pub fn set_file_archived_cached(&mut self, id: Uuid, archived: bool) {
+        if let Some(&idx) = self.by_id.get(&id) {
+            self.rows[idx as usize].is_archived = archived;
+        }
+        if self.root.id == id {
+            self.root.is_archived = archived;
+        }
+        for sr in &mut self.shared_roots {
+            if sr.id == id {
+                sr.is_archived = archived;
+            }
+        }
+    }
+
     /// Keeps `files` current from here on: rebuilt off the lock when the
     /// tree changes, its note index read once something wants it. The
     /// workers stop with the cache.

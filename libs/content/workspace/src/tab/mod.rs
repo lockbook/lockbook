@@ -188,11 +188,12 @@ impl Place {
                         _ => return None,
                     }
                 }
-                "view" => {
+                "view" | "browse" => {
                     state.browse = match &*value {
                         "folder" => crate::search::BrowseMode::Folder,
                         "recents" => crate::search::BrowseMode::Recents,
                         "shared" => crate::search::BrowseMode::Shared,
+                        "archive" => crate::search::BrowseMode::Archive,
                         _ => return None,
                     }
                 }
@@ -247,6 +248,9 @@ impl Place {
                     }
                     crate::search::BrowseMode::Shared => {
                         query.append_pair("view", "shared");
+                    }
+                    crate::search::BrowseMode::Archive => {
+                        query.append_pair("view", "archive");
                     }
                 }
                 Some(format!("lb://search?{}", query.finish()))
@@ -607,6 +611,21 @@ impl Tab {
         match &mut self.content {
             ContentState::Open(TabContent::Svg(svg)) => Some(svg),
             _ => None,
+        }
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+        if let ContentState::Open(content) = &mut self.content {
+            match content {
+                TabContent::Markdown(md) => {
+                    md.edit.renderer.readonly = read_only;
+                }
+                TabContent::Svg(svg) => {
+                    svg.set_read_only(read_only);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1120,6 +1139,14 @@ impl Workspace {
                     match st.browse {
                         crate::search::BrowseMode::Recents => "Recents".into(),
                         crate::search::BrowseMode::Shared => "Shared".into(),
+                        crate::search::BrowseMode::Archive => {
+                            let trimmed = st.scope_path.trim_matches('/');
+                            if trimmed.is_empty() {
+                                "Archive".into()
+                            } else {
+                                trimmed.rsplit('/').next().unwrap_or("Archive").into()
+                            }
+                        }
                         crate::search::BrowseMode::Folder => {
                             let trimmed = st.scope_path.trim_matches('/');
                             if trimmed.is_empty() {
@@ -1819,10 +1846,31 @@ mod nav_tests {
             crate::search::BrowseMode::Folder,
             crate::search::BrowseMode::Recents,
             crate::search::BrowseMode::Shared,
-        ][src.draw(3)];
+            crate::search::BrowseMode::Archive,
+        ][src.draw(4)];
         let query = text(src, ANY, 0);
         let scope_path = text(src, ANY, 0);
         Place::new(Destination::Search(SearchState { search_type, scope_path, query, browse }))
+    }
+
+    #[test]
+    fn archive_browse_url_round_trip() {
+        let expected = Place::new(Destination::Search(SearchState {
+            browse: crate::search::BrowseMode::Archive,
+            ..Default::default()
+        }));
+        assert_eq!(Place::from_url("lb://search?browse=archive"), Some(expected.clone()));
+        assert_eq!(Place::from_url("lb://search?view=archive"), Some(expected.clone()));
+        let url = expected.to_url().expect("archive url");
+        assert_eq!(Place::from_url(&url), Some(expected));
+
+        let scoped = Place::new(Destination::Search(SearchState {
+            browse: crate::search::BrowseMode::Archive,
+            scope_path: "/Projects/Q3 Migration".into(),
+            ..Default::default()
+        }));
+        let scoped_url = scoped.to_url().expect("scoped archive url");
+        assert_eq!(Place::from_url(&scoped_url), Some(scoped));
     }
 
     #[test]

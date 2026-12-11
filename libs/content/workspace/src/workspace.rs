@@ -753,6 +753,16 @@ impl Workspace {
     pub fn current_tab_markdown_mut(&mut self) -> Option<&mut Markdown> {
         self.current_tab_mut()?.markdown_mut()
     }
+
+    /// Synchronize the active tab's read-only state (e.g. archived files opened
+    /// for inspection or restored live in place).
+    pub fn set_current_tab_read_only(&mut self, read_only: bool) {
+        if let Some(tab) = self.current_tab_mut() {
+            if tab.read_only != read_only {
+                tab.set_read_only(read_only);
+            }
+        }
+    }
     pub fn current_tab_svg_mut(&mut self) -> Option<&mut SVGEditor> {
         self.current_tab_mut()?.svg_mut()
     }
@@ -1756,8 +1766,14 @@ impl Workspace {
                         }
                     };
                     let files = self.files.read().unwrap();
+                    let is_archived = files.get_by_id(id).is_some_and(|f| f.is_archived)
+                        || files
+                            .ancestors(id)
+                            .into_iter()
+                            .any(|aid| files.get_by_id(aid).is_some_and(|f| f.is_archived));
                     let read_only = files.get_by_id(id).is_some()
-                        && files.access(id, &self.account) == UserAccessMode::Read;
+                        && (files.access(id, &self.account) == UserAccessMode::Read
+                            || is_archived);
                     drop(files);
                     tab.read_only = read_only || is_preview;
 
@@ -3440,6 +3456,23 @@ mod tab_policy_tests {
         // Explicit new_tab == true always creates a new tab even when open_in_new_tab == false.
         t.ws.open_browse_tab(BrowseMode::Folder, String::new(), true);
         assert_eq!(t.ws.tab_strip.len(), 3);
+    }
+
+    #[test]
+    fn archive_browse_tab_title_is_archive() {
+        let mut t = TestWs::offline();
+        t.ws.desktop_tab_policy = true;
+        t.ws.open_browse_tab(BrowseMode::Archive, String::new(), true);
+        assert!(matches!(
+            t.ws.current_dest(),
+            Some(Destination::Search(st)) if st.browse == BrowseMode::Archive
+        ));
+        let tab = t.ws.current_tab().expect("archive tab open");
+        assert_eq!(t.ws.tab_title(tab), "Archive");
+
+        t.ws.open_browse_tab(BrowseMode::Archive, "/Projects/Q3 Migration".into(), false);
+        let tab = t.ws.current_tab().expect("scoped archive tab open");
+        assert_eq!(t.ws.tab_title(tab), "Q3 Migration");
     }
 
     #[test]
