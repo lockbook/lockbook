@@ -119,6 +119,7 @@ pub mod guard;
 pub mod in_process;
 pub mod loggers;
 pub mod metrics;
+pub mod presence;
 pub mod router_service;
 pub mod schema;
 pub mod sub_account_service;

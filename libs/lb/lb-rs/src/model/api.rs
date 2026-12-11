@@ -229,6 +229,63 @@ impl Request for DocEventsRequest {
     const ROUTE: &'static str = "/doc-events";
 }
 
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
+pub enum PresenceActivity {
+    Viewing,
+    Editing,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct PeerPresence {
+    pub username: String,
+    pub file_id: Uuid,
+    pub activity: PresenceActivity,
+    pub cursor_offset: Option<usize>,
+    pub selection_end: Option<usize>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct PresenceHeartbeatRequest {
+    /// `None` clears the caller's presence (e.g. switched to a private file or closed tabs).
+    pub file_id: Option<Uuid>,
+    pub activity: PresenceActivity,
+    pub cursor_offset: Option<usize>,
+    pub selection_end: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Default)]
+pub struct PresenceHeartbeatResponse {}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub enum PresenceError {
+    Unauthenticated,
+}
+
+impl Request for PresenceHeartbeatRequest {
+    type Response = PresenceHeartbeatResponse;
+    type Error = PresenceError;
+    const METHOD: Method = Method::POST;
+    const ROUTE: &'static str = "/presence-heartbeat";
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Default)]
+pub struct PresenceEventsRequest {}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub enum PresenceEvent {
+    Snapshot(Vec<PeerPresence>),
+    Updated(PeerPresence),
+    Removed { username: String },
+}
+
+impl Request for PresenceEventsRequest {
+    type Response = ();
+    type Error = PresenceError;
+    const METHOD: Method = Method::GET;
+    const ROUTE: &'static str = "/presence-events";
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct GetPublicKeyRequest {
     pub username: String,
