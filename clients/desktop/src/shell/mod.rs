@@ -203,6 +203,8 @@ pub struct ShellApp {
     pub(crate) clipboard_clear_at: Option<std::time::Instant>,
     /// Live collaborator presence store (excluding self, strictly 1 entry per peer).
     pub presence: dev_sidecar::PresenceStore,
+    /// Off-thread cache for `B3` Info Popover stats (word counts, edit/session counts).
+    pub info_stats: object_bar::InfoStatsCache,
     /// Optional background `dev_sidecar` client for presence + temporary meta overlay sync.
     pub dev_sidecar: Option<dev_sidecar::DevSidecarClient>,
     /// Last instant local text edits were observed in the active Markdown note (for `Editing` state).
@@ -293,6 +295,7 @@ impl Default for ShellApp {
             storage: Default::default(),
             clipboard_clear_at: None,
             presence: dev_sidecar::PresenceStore::default(),
+            info_stats: object_bar::InfoStatsCache::default(),
             dev_sidecar: None,
             dev_sidecar_edit_at: None,
             dev_sidecar_last_doc_seq: None,

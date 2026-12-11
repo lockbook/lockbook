@@ -589,6 +589,14 @@ pub enum Action {
     OpenWorkspaceView(WorkspaceSmartView),
     /// Open a folder directly in the workspace Folder View.
     OpenFolder(Uuid),
+    /// Open a document's version history timeline (optionally focused on `[from, to]`).
+    OpenFileHistory {
+        id: Uuid,
+        from: Option<u64>,
+        to: Option<u64>,
+    },
+    /// Open a folder's recent activity / edit sessions view.
+    OpenFolderActivity(Uuid),
     /// Jump up to the active document or folder's enclosing parent folder.
     OpenParentFolder,
     /// Toggle the persisted `Aa` formatting bar preference.
@@ -759,6 +767,8 @@ impl Action {
             Self::OpenCreateKind(_) => "OpenCreateKind",
             Self::OpenWorkspaceView(_) => "OpenWorkspaceView",
             Self::OpenFolder(_) => "OpenFolder",
+            Self::OpenFileHistory { .. } => "OpenFileHistory",
+            Self::OpenFolderActivity(_) => "OpenFolderActivity",
             Self::OpenParentFolder => "OpenParentFolder",
             Self::ToggleFormattingBar => "ToggleFormattingBar",
             Self::ToggleCommandPalette => "ToggleCommandPalette",

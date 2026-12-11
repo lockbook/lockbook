@@ -8,6 +8,9 @@
 //! headings exist), and a unified `•••` trigger that opens the searchable
 //! contextual Action Panel (`⌘K`).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
 use egui::{
     Area, Color32, CornerRadius, Id, Order, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2,
 };
@@ -19,8 +22,10 @@ use workspace_rs::show::DocType;
 use crate::components::ds::{
     self, DesktopDs,
     kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::file_icons::{FileIconVariant, paint_file_icon},
+    kit::file_row::PresenceAvatar,
     kit::space::Space as DsSpace,
-    kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
+    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
 use crate::components::{STROKE_HAIRLINE, claim, display_file_name, phosphor};
 use crate::shell::ShellApp;
@@ -29,7 +34,7 @@ use crate::shell::commands::{
     Command, CommandId, CommandScope, CommandScopeStack, Keymap, file_lifecycle_commands,
 };
 use crate::shell::ops::is_pinned_item;
-use crate::shell::prefs::relative_modified;
+use crate::shell::prefs::format_bytes;
 
 /// Subordinate to the `40pt` titleband above while giving uniform `28pt`
 /// `ButtonSize::Compact` controls `5pt` of clean vertical air on both sides.
@@ -70,8 +75,8 @@ struct ObjectMeta {
     in_files: bool,
     is_markdown: bool,
     pinned: bool,
-    location: String,
-    modified: String,
+    updated_relative: String,
+    direct_items: usize,
     people: Vec<SharePerson>,
     live_peers: Vec<lb::model::api::PeerPresence>,
     crumbs: Vec<CrumbSeg>,
@@ -389,7 +394,7 @@ pub fn show(
 
     // ── Render Collaborator & Info Popover if open ──
     if let (Some(id), Some(anchor), Some(trigger)) = (meta.id, popover_anchor, popover_trigger) {
-        show_info_popover(ui.ctx(), ds, &meta, id, anchor, trigger, queue);
+        show_info_popover(app, ui.ctx(), global_ds, ds, &meta, id, anchor, trigger, queue);
     }
 
     claim(ui, rect);
@@ -713,7 +718,331 @@ fn avatar_stack_btn(
 }
 
 // ---------------------------------------------------------------------------
-// Collaborator & Folder/File Info Popover
+// Off-Thread Info Popover Stats Loader & Cache (Zero UI-Thread IO)
+// ---------------------------------------------------------------------------
+
+/// Left-column hero metric for a document in the `B3` Info Popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocLeftStat {
+    Words(usize),
+    Kind { value: String, label: String },
+}
+
+/// Asynchronously computed metrics for the `B3` Info Popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InfoStats {
+    Document {
+        left: DocLeftStat,
+        recent_edits: usize,
+    },
+    Folder {
+        recent_sessions: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum InfoStatsState {
+    Loading,
+    Ready(InfoStats),
+}
+
+enum InfoStatsRequest {
+    Document { id: Uuid, name: String },
+    Folder { doc_ids: Vec<Uuid> },
+}
+
+/// Off-thread cache for `B3` Info Popover metrics, keyed by `(id, files_epoch)`.
+///
+/// Spawns a background worker when the popover opens and wakes egui with
+/// `ctx.request_repaint()` on completion so `core.read_document` and
+/// `core.doc_history` never execute on the UI thread.
+#[derive(Clone, Default)]
+pub struct InfoStatsCache {
+    entries: Arc<Mutex<HashMap<(Uuid, u64), InfoStatsState>>>,
+}
+
+impl InfoStatsCache {
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn get_or_spawn(
+        &self, app: &ShellApp, ctx: &egui::Context, id: Uuid, name: &str, is_folder: bool,
+    ) -> Option<InfoStats> {
+        let ready = app.session.ready()?;
+        let epoch = ready.files_epoch;
+        let key = (id, epoch);
+
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.get(&key) {
+                Some(InfoStatsState::Ready(stats)) => return Some(stats.clone()),
+                Some(InfoStatsState::Loading) => return None,
+                None => {
+                    if guard.len() >= 32 {
+                        guard.clear();
+                    }
+                    guard.insert(key, InfoStatsState::Loading);
+                }
+            }
+        }
+
+        // Snapshot metadata strictly from the in-memory file cache (zero IO on UI thread).
+        let req = if is_folder {
+            let files = ready.workspace.files.read().unwrap();
+            let doc_ids = collect_folder_descendant_docs(&*files, id, |f| app.is_archived_file(f));
+            InfoStatsRequest::Folder { doc_ids }
+        } else {
+            InfoStatsRequest::Document { id, name: name.to_owned() }
+        };
+
+        let core = ready.workspace.core.clone();
+        let entries = Arc::clone(&self.entries);
+        let ctx = ctx.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("info-stats".into())
+            .spawn(move || {
+                let stats = compute_info_stats(&core, req);
+                {
+                    let mut guard = entries.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(key, InfoStatsState::Ready(stats));
+                }
+                ctx.request_repaint();
+            });
+
+        if spawned.is_err() {
+            self.entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+
+        None
+    }
+}
+
+/// Cap folder session walks so massive folders remain instantaneous off-thread.
+const MAX_FOLDER_STATS_DOCS: usize = 200;
+/// Consecutive edits by the same author within 15 minutes fold into one session.
+const SESSION_GAP_MS: i64 = 15 * 60 * 1000;
+
+fn collect_folder_descendant_docs(
+    files: &impl FilesExt, folder_id: Uuid, is_archived: impl Fn(&lb::model::file::File) -> bool,
+) -> Vec<Uuid> {
+    let mut stack = vec![folder_id];
+    let mut visited = HashSet::new();
+    visited.insert(folder_id);
+    let mut docs: Vec<(Uuid, u64)> = Vec::new();
+
+    while let Some(cur) = stack.pop() {
+        for child in files.children(cur) {
+            if child.id == cur || child.is_root() || !visited.insert(child.id) || is_archived(child)
+            {
+                continue;
+            }
+            if child.is_folder() {
+                stack.push(child.id);
+            } else {
+                docs.push((child.id, child.last_modified));
+            }
+        }
+    }
+
+    docs.sort_by(|a, b| b.1.cmp(&a.1));
+    docs.truncate(MAX_FOLDER_STATS_DOCS);
+    docs.into_iter().map(|(id, _)| id).collect()
+}
+
+fn compute_info_stats(core: &lb::blocking::Lb, req: InfoStatsRequest) -> InfoStats {
+    match req {
+        InfoStatsRequest::Document { id, name } => {
+            let hist = core.doc_history(id).ok();
+            let recent_edits = hist
+                .as_ref()
+                .filter(|h| !h.entries.is_empty())
+                .map(|h| h.entries.iter().filter(|e| !e.fold).count().max(1))
+                .unwrap_or(1);
+
+            let bytes = match hist.as_ref() {
+                Some(h) if !h.entries.is_empty() && h.problems.is_empty() => h.content.clone(),
+                _ => core.read_document(id).unwrap_or_default(),
+            };
+            let left = compute_doc_left_stat(&name, &bytes);
+            InfoStats::Document { left, recent_edits }
+        }
+        InfoStatsRequest::Folder { doc_ids } => {
+            let mut recent_sessions = 0usize;
+            for doc_id in doc_ids {
+                match core.doc_history(doc_id) {
+                    Ok(h) if !h.entries.is_empty() => {
+                        recent_sessions += count_history_sessions(&h.entries);
+                    }
+                    _ => {
+                        // Legacy v1/v2 document with no v3 journal counts as 1 session.
+                        recent_sessions += 1;
+                    }
+                }
+            }
+            InfoStats::Folder { recent_sessions }
+        }
+    }
+}
+
+fn format_bytes_or(len: usize, fallback: &str) -> String {
+    if len == 0 { fallback.to_string() } else { format_bytes(len as u64) }
+}
+
+fn compute_doc_left_stat(name: &str, bytes: &[u8]) -> DocLeftStat {
+    match DocType::from_name(name) {
+        DocType::Markdown | DocType::PlainText | DocType::Code => {
+            let text = String::from_utf8_lossy(bytes);
+            DocLeftStat::Words(text.split_whitespace().count())
+        }
+        DocType::PDF => DocLeftStat::Kind {
+            value: "PDF".into(),
+            label: format_bytes_or(bytes.len(), "document"),
+        },
+        DocType::SVG => DocLeftStat::Kind {
+            value: "Drawing".into(),
+            label: format_bytes_or(bytes.len(), "vector"),
+        },
+        DocType::Image | DocType::ImageUnsupported => {
+            let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok());
+            match dims {
+                Some((w, h)) => {
+                    DocLeftStat::Kind { value: format!("{w}×{h}"), label: "pixels".into() }
+                }
+                None => DocLeftStat::Kind {
+                    value: "Image".into(),
+                    label: format_bytes_or(bytes.len(), "image"),
+                },
+            }
+        }
+        DocType::Thread => DocLeftStat::Kind {
+            value: "Thread".into(),
+            label: format_bytes_or(bytes.len(), "conversation"),
+        },
+        DocType::Unknown => {
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e.trim())
+                .filter(|e| !e.is_empty() && e.len() <= 6)
+                .map(|e| e.to_ascii_uppercase())
+                .unwrap_or_else(|| "File".into());
+            DocLeftStat::Kind { value: ext, label: format_bytes_or(bytes.len(), "file") }
+        }
+    }
+}
+
+fn default_doc_left_label(name: &str) -> &'static str {
+    match DocType::from_name(name) {
+        DocType::Markdown | DocType::PlainText | DocType::Code => "words",
+        DocType::PDF => "PDF",
+        DocType::SVG => "Drawing",
+        DocType::Image | DocType::ImageUnsupported => "Image",
+        DocType::Thread => "Thread",
+        DocType::Unknown => "file",
+    }
+}
+
+fn count_history_sessions(entries: &[lb::io::documents::history::Replayed]) -> usize {
+    let mut sessions = 0usize;
+    let mut last: Option<(&str, i64)> = None;
+
+    for e in entries {
+        if e.fold {
+            continue;
+        }
+        let author = e.name.as_str();
+        let ts = e.entry.version.timestamped_value.timestamp;
+        let same_session = last.is_some_and(|(prev_author, prev_ts)| {
+            prev_author == author && (ts - prev_ts).abs() <= SESSION_GAP_MS
+        });
+        if !same_session {
+            sessions += 1;
+        }
+        last = Some((author, ts));
+    }
+
+    if sessions == 0 && !entries.is_empty() { 1 } else { sessions }
+}
+
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn relative_time_compact(modified_ms: i64, now_ms: i64) -> String {
+    use chrono::{Datelike, Local};
+
+    let Some(utc) = chrono::DateTime::from_timestamp_millis(modified_ms) else {
+        return String::new();
+    };
+    let delta_secs = ((now_ms - modified_ms) / 1000).max(0);
+    if delta_secs < 60 {
+        return "just now".into();
+    }
+    let delta_mins = delta_secs / 60;
+    if delta_mins < 60 {
+        return format!("{delta_mins}m ago");
+    }
+    let delta_hours = delta_mins / 60;
+    if delta_hours < 24 {
+        return format!("{delta_hours}h ago");
+    }
+    let local = utc.with_timezone(&Local);
+    let now_local = chrono::DateTime::from_timestamp_millis(now_ms)
+        .map(|u| u.with_timezone(&Local))
+        .unwrap_or_else(Local::now);
+    let days = (now_local.date_naive() - local.date_naive()).num_days();
+    if days <= 1 {
+        "yesterday".into()
+    } else if days < 7 {
+        format!("{days}d ago")
+    } else if local.year() == now_local.year() {
+        format!("{} {}", local.format("%b"), local.day())
+    } else {
+        format!("{} {}, {}", local.format("%b"), local.day(), local.year())
+    }
+}
+
+fn format_collaborator_summary(live: &[&str], offline: &[&str]) -> String {
+    if live.is_empty() && offline.is_empty() {
+        return "Only you".into();
+    }
+    if !live.is_empty() {
+        let shown = live.len().min(2);
+        let rest = (live.len() - shown) + offline.len();
+        let names = live[..shown].join(", ");
+        if rest > 0 { format!("{names} + {rest}") } else { names }
+    } else {
+        let shown = offline.len().min(2);
+        let rest = offline.len() - shown;
+        let names = offline[..shown].join(", ");
+        if rest > 0 { format!("{names} + {rest}") } else { names }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `B3` Split Hero File & Folder Info Popover
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Default)]
@@ -746,9 +1075,10 @@ pub fn close_info_popover(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove_temp::<OpenInfoPopover>(info_popover_id()));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_info_popover(
-    ctx: &egui::Context, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, anchor: Pos2,
-    trigger: Rect, queue: &mut Vec<Action>,
+    app: &ShellApp, ctx: &egui::Context, global_ds: &DesktopDs, ds: &DesktopDs, meta: &ObjectMeta,
+    id: Uuid, anchor: Pos2, trigger: Rect, queue: &mut Vec<Action>,
 ) {
     let opened_pass = ctx
         .data(|d| d.get_temp::<OpenInfoPopover>(info_popover_id()).map(|p| p.opened_pass))
@@ -760,13 +1090,21 @@ fn show_info_popover(
         return;
     }
 
-    let pop_w = 284.0;
+    let stats = app
+        .info_stats
+        .get_or_spawn(app, ctx, id, &meta.name, meta.is_folder);
+
+    let pop_w = 312.0;
+    let pad = 16.0;
+    let inner_w = pop_w - pad * 2.0;
     let screen = ctx.content_rect();
     let left = (anchor.x - pop_w).clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0));
-    let top = anchor.y.clamp(screen.top() + 8.0, (screen.bottom() - 180.0).max(8.0));
+    let top = anchor.y.clamp(screen.top() + 8.0, (screen.bottom() - 220.0).max(8.0));
 
     let el = ds.el();
+    let card_fill = el.surface.card_fill(&ds.cs);
     let pop_radius = ds::kit::controls::overlay_radius(el);
+
     let area_resp = Area::new(Id::unique("shell_object_info_popover_area"))
         .order(Order::Foreground)
         .fixed_pos(pos2(left, top))
@@ -774,205 +1112,42 @@ fn show_info_popover(
             let bg_idx = ui.painter().add(egui::Shape::Noop);
             let frame = egui::Frame::new()
                 .fill(Color32::TRANSPARENT)
-                .inner_margin(egui::Margin::same(12));
+                .inner_margin(egui::Margin::same(pad as i8));
 
             let inner = frame.show(ui, |ui| {
-                ui.set_width(pop_w - 24.0);
-                ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-                // Header
-                ui.horizontal(|ui| {
-                    let title = if meta.is_folder {
-                        meta.name.as_str()
-                    } else {
-                        display_file_name(&meta.name)
-                    };
-                    paint_role(
-                        ui,
-                        &ds.cs,
-                        TextRole::Ui,
-                        Ink::Primary,
-                        Some(Weight::Strong),
-                        title,
-                        196.0,
-                        1,
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let status = if !meta.live_peers.is_empty() {
-                            format!("{} live", meta.live_peers.len())
-                        } else if meta.people.is_empty() {
-                            "Private".to_string()
-                        } else if meta.people.len() == 1 {
-                            "1 person".to_string()
-                        } else {
-                            format!("{} people", meta.people.len())
-                        };
-                        paint_role(
-                            ui,
-                            &ds.cs,
-                            TextRole::Caption,
-                            Ink::Tertiary,
-                            None,
-                            &status,
-                            70.0,
-                            1,
-                        );
-                    });
-                });
+                // 1) Identity Header: accented icon + crisp 14pt title + wrapped clickable breadcrumbs.
+                paint_popover_identity(ui, global_ds, ds, meta, inner_w, queue);
 
-                // Collaborators list: live peers first with live rings & status, then offline shares.
-                let card_fill = el.surface.card_fill(&ds.cs);
-                if !meta.live_peers.is_empty() || !meta.people.is_empty() {
-                    for peer in &meta.live_peers {
-                        let editing =
-                            peer.activity == lb::model::api::PresenceActivity::Editing;
-                        ui.horizontal(|ui| {
-                            let (av_r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                            ds::paint_presence_ring_avatar(
-                                ui,
-                                ds,
-                                av_r.center(),
-                                9.0,
-                                ds::kit::file_row::PresenceAvatar {
-                                    username: &peer.username,
-                                    editing,
-                                },
-                                card_fill,
-                            );
-                            ui.add_space(6.0);
-                            paint_role(
-                                ui,
-                                &ds.cs,
-                                TextRole::Ui,
-                                Ink::Primary,
-                                Some(Weight::Strong),
-                                &peer.username,
-                                126.0,
-                                1,
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let status_str = if editing { "Editing now" } else { "Viewing now" };
-                                    let status_col = if editing {
-                                        ds.cs.scale(ds::peer_hue(&peer.username)).text_low()
-                                    } else {
-                                        ds.cs.neutral.text_low()
-                                    };
-                                    let (sh, m) = prepare_custom(
-                                        ui.ctx(),
-                                        status_str,
-                                        11.0,
-                                        14.0,
-                                        if editing { Weight::Strong } else { Weight::Regular },
-                                        status_col,
-                                        76.0,
-                                        1,
-                                        false,
-                                        false,
-                                    );
-                                    let (sr, _) = ui.allocate_exact_size(
-                                        vec2(m.box_rect.width(), 16.0),
-                                        Sense::hover(),
-                                    );
-                                    paint_on_baseline(
-                                        ui.painter(),
-                                        sh,
-                                        m,
-                                        sr.left(),
-                                        sr.center().y + m.ascender_h * 0.5,
-                                    );
-                                },
-                            );
-                        });
-                    }
-                    for person in &meta.people {
-                        if meta
-                            .live_peers
-                            .iter()
-                            .any(|lp| lp.username == person.username)
-                        {
-                            continue;
-                        }
-                        ui.horizontal(|ui| {
-                            let (av_r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                            paint_avatar_circle(ui, ds, av_r.center(), 9.0, &person.username);
-                            ui.add_space(6.0);
-                            paint_role(
-                                ui,
-                                &ds.cs,
-                                TextRole::Ui,
-                                Ink::Primary,
-                                None,
-                                &person.username,
-                                130.0,
-                                1,
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let role = match person.mode {
-                                        ShareMode::Write => "Can edit",
-                                        ShareMode::Read => "View only",
-                                    };
-                                    paint_role(
-                                        ui,
-                                        &ds.cs,
-                                        TextRole::Caption,
-                                        Ink::Tertiary,
-                                        None,
-                                        role,
-                                        64.0,
-                                        1,
-                                    );
-                                },
-                            );
-                        });
-                    }
-                    let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter().hline(
-                        hr.left()..=hr.right(),
-                        hr.center().y,
-                        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
-                    );
+                ui.add_space(14.0);
+
+                // 2) Single-Row Collaborator Strip (`O1` Live Ring Stack + quiet offline circles) + `Share ›`.
+                paint_popover_collaborators(ui, ds, meta, id, inner_w, card_fill, queue);
+
+                // 3) Inline Color Swatch Row + Provenance / Reset (omitted cleanly for Root `Home`).
+                if !meta.is_root {
+                    ui.add_space(12.0);
+                    paint_popover_color_swatches(ui, ds, id, meta, inner_w, queue);
                 }
 
-                // Location, Updated & Color provenance metadata
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
-                    meta_line(ui, ds, "Location", &meta.location, 3);
-                    if !meta.modified.is_empty() {
-                        meta_line(ui, ds, "Updated", &meta.modified, 1);
-                    }
-                    let color_prov = if let Some(c) = meta.explicit_color {
-                        ds::file_color_name(c).to_string()
-                    } else if let (Some(resolved), Some(src)) =
-                        (meta.resolved_color, meta.color_source_name.as_deref())
-                    {
-                        format!("{} · from {src}", ds::file_color_name(resolved.color))
-                    } else {
-                        "Default".to_string()
-                    };
-                    meta_line(ui, ds, "Color", &color_prov, 1);
-                    paint_popover_color_swatches(ui, ds, id, meta, queue);
-                });
+                // Single quiet hairline separating controls from hero metrics (zero nested boxes).
+                ui.add_space(12.0);
+                let (hr, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+                ui.painter().hline(
+                    hr.left()..=hr.right(),
+                    hr.center().y,
+                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                );
+                ui.add_space(12.0);
 
-                // Manage sharing CTA
-                let btn_resp = Button::secondary(&ds.cs, "Manage sharing…")
-                    .style(ds.btn)
-                    .size(ButtonSize::Compact)
-                    .ground(SurfaceGround::Chrome)
-                    .min_width(pop_w - 24.0)
-                    .id(ui.make_persistent_id("obj_popover_manage_share"))
-                    .show(ui);
-                if activated(&btn_resp) {
-                    close_info_popover(ctx);
-                    queue.push(A::OpenShare(id));
-                }
+                // 4) Split 2-Up Tabular Hero Metrics + `Updated <relative_time>`.
+                paint_popover_hero_metrics(ui, ds, meta, id, stats.as_ref(), inner_w, queue);
             });
+
             let pop_rect = inner.response.rect;
             let corners = CornerRadius::same(pop_radius.round() as u8);
-            let card_fill = el.surface.card_fill(&ds.cs);
             let card_stroke = el.overlay_stroke(&ds.cs);
             let mut shapes = vec![
                 el.surface.overlay_shadow_shape(pop_rect, pop_radius, &ds.cs),
@@ -999,113 +1174,799 @@ fn show_info_popover(
     }
 }
 
-fn paint_popover_color_swatches(
-    ui: &mut Ui, ds: &DesktopDs, id: Uuid, meta: &ObjectMeta, queue: &mut Vec<Action>,
+fn paint_popover_identity(
+    ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, meta: &ObjectMeta, inner_w: f32,
+    queue: &mut Vec<Action>,
 ) {
-    let cell = 22.0;
-    let gap = 3.0;
-    let reset_gap = 8.0;
-    let row_h = 26.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
-    let mut x = rect.left();
-    let cy = rect.center().y;
-    let cell_r = ds.el().corner.control_radius(cell).min(5.0);
+    let icon_col_w = 22.0;
+    let gap = 10.0;
+    let text_w = (inner_w - icon_col_w - gap).max(80.0);
+    let title_str = if meta.is_root { "Home" } else { meta.name.as_str() };
 
-    for c in ds::ALL_FILE_COLORS {
-        let r = Rect::from_center_size(pos2(x + cell * 0.5, cy), vec2(cell, cell));
-        let resp = ui.interact(r, ui.scope_id().with(("info_color_sw", id, c)), Sense::click());
-        let hovered = resp.hovered();
-        if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(r, cell_r, ds.cs.neutral.ui_bg_hover());
-        } else if meta.explicit_color == Some(c) {
-            ui.painter().rect_filled(r, cell_r, ds.cs.neutral.ui_bg());
-        }
-        let col = ds.cs.accent_scale(ds::accent_from_file_color(c)).solid();
-        let dot_r = if hovered { 6.25 } else { 5.5 };
-        ui.painter().circle_filled(r.center(), dot_r, col);
-        if meta.explicit_color == Some(c) {
-            ui.painter()
-                .circle_stroke(r.center(), 8.25, Stroke::new(1.5, col));
-        }
-        ds::show_tooltip(ui.ctx(), ds, &resp, ds::file_color_name(c), None);
-        if resp.clicked() {
-            queue.push(A::SetFileColor(vec![id], Some(c)));
-        }
-        x += cell + gap;
-    }
+    let (title_sh, title_m) = prepare_custom(
+        ui.ctx(),
+        title_str,
+        14.0,
+        18.0,
+        Weight::Strong,
+        ds.cs.neutral.text_high(),
+        text_w,
+        2,
+        false,
+        false,
+    );
+    let title_h = title_m.box_rect.height().max(18.0);
 
-    x -= gap;
-    let div_x = x + reset_gap * 0.5;
-    ui.painter().vline(
-        div_x,
-        (cy - 6.0)..=(cy + 6.0),
-        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
-    );
-    x += reset_gap;
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, 0.0);
 
-    let can_clear = meta.explicit_color.is_some();
-    let r = Rect::from_center_size(pos2(x + cell * 0.5, cy), vec2(cell, cell));
-    let resp = ui.interact(
-        r,
-        ui.scope_id().with(("info_color_clear", id)),
-        if can_clear { Sense::click() } else { Sense::hover() },
-    );
-    let hovered = resp.hovered();
-    if can_clear && hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter()
-            .rect_filled(r, cell_r, ds.cs.neutral.ui_bg_hover());
-    }
-    let ink = if !can_clear {
-        ds.cs.muted_text.gamma_multiply(0.45)
-    } else if hovered {
-        ds.cs.neutral.text_high()
-    } else {
-        ds.cs.neutral.text_low()
-    };
-    let cp = r.center();
-    let rad = 5.5;
-    ui.painter().circle_stroke(cp, rad, Stroke::new(1.3, ink));
-    let d = rad * 0.707;
-    ui.painter().line_segment(
-        [pos2(cp.x - d, cp.y + d), pos2(cp.x + d, cp.y - d)],
-        Stroke::new(1.3, ink),
-    );
-    let clear_tip = match (can_clear, meta.color_source_name.as_deref()) {
-        (true, Some(src)) => format!("Inherit from {src}"),
-        (true, None) => "Reset to default".to_string(),
-        (false, Some(src)) => format!("Inheriting from {src}"),
-        (false, None) => "Default".to_string(),
-    };
-    ds::show_tooltip(ui.ctx(), ds, &resp, &clear_tip, None);
-    if can_clear && resp.clicked() {
-        queue.push(A::SetFileColor(vec![id], None));
-    }
+        let (icon_slot, _) = ui.allocate_exact_size(vec2(icon_col_w, title_h), Sense::hover());
+        let icon_center = pos2(icon_slot.center().x, icon_slot.top() + 9.5);
+        if meta.is_root {
+            ds::paint_lockbook_mark(ui, global_ds, icon_center, 20.0, false);
+        } else {
+            let icon = ds::file_icon_for(&meta.name, meta.is_folder, false);
+            paint_file_icon(
+                ui,
+                icon_center,
+                20.0,
+                icon,
+                FileIconVariant::LayeredSvg,
+                ds.el().file_icon_palette,
+                &ds.cs,
+            );
+        }
+
+        ui.vertical(|ui| {
+            ui.set_width(text_w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+
+            let (tr, _) = ui.allocate_exact_size(vec2(text_w, title_h), Sense::hover());
+            paint_on_baseline(
+                ui.painter(),
+                title_sh,
+                title_m,
+                tr.left(),
+                tr.top() + title_m.first_baseline_offset,
+            );
+
+            let ancestors = if meta.is_root || meta.crumbs.len() <= 1 {
+                &[][..]
+            } else {
+                &meta.crumbs[..meta.crumbs.len() - 1]
+            };
+            if ancestors.is_empty() {
+                let (sh, m) = prepare_custom(
+                    ui.ctx(),
+                    "Vault Root",
+                    12.0,
+                    16.0,
+                    Weight::Regular,
+                    ds.cs.neutral.text_low(),
+                    text_w,
+                    1,
+                    false,
+                    false,
+                );
+                let (sr, _) = ui.allocate_exact_size(vec2(text_w, 16.0), Sense::hover());
+                paint_on_baseline(
+                    ui.painter(),
+                    sh,
+                    m,
+                    sr.left(),
+                    sr.center().y + m.ascender_h * 0.5,
+                );
+            } else {
+                paint_wrapped_breadcrumbs(ui, ds, ancestors, text_w, queue);
+            }
+        });
+    });
 }
 
-fn meta_line(ui: &mut Ui, ds: &DesktopDs, key: &str, value: &str, max_lines: usize) {
-    let key_w = 58.0;
-    let val_w = (ui.available_width() - key_w - 8.0).max(120.0);
-    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-        let (kr, _) = ui.allocate_exact_size(vec2(key_w, 16.0), Sense::hover());
-        let (sh, m) = prepare_custom(
+fn paint_wrapped_breadcrumbs(
+    ui: &mut Ui, ds: &DesktopDs, ancestors: &[CrumbSeg], max_w: f32, queue: &mut Vec<Action>,
+) {
+    let line_h = 17.0;
+    let sep_w = 13.0;
+    let dot_w = 10.0;
+
+    struct PlacedSeg {
+        index: usize,
+        line: usize,
+        sep_x: Option<f32>,
+        x: f32,
+        w: f32,
+    }
+
+    let mut placed: Vec<PlacedSeg> = Vec::with_capacity(ancestors.len());
+    let mut line = 0usize;
+    let mut x = 0.0f32;
+
+    for (i, seg) in ancestors.iter().enumerate() {
+        let dot_reserve = if seg.origin_color.is_some() { dot_w } else { 0.0 };
+        let (_, m) = prepare_custom(
             ui.ctx(),
-            key,
-            11.0,
-            16.0,
+            &seg.label,
+            12.0,
+            line_h,
             Weight::Regular,
-            ds.cs.muted_text,
-            key_w,
+            ds.cs.neutral.text_low(),
+            (max_w - dot_reserve).max(24.0),
             1,
             false,
             false,
         );
-        paint_on_baseline(ui.painter(), sh, m, kr.left(), kr.center().y + m.ascender_h * 0.5);
-        paint_role(ui, &ds.cs, TextRole::Caption, Ink::Secondary, None, value, val_w, max_lines);
-    });
+        let seg_w = (dot_reserve + m.box_rect.width()).min(max_w);
+        let need_sep = i > 0;
+        let prefix = if need_sep { sep_w } else { 0.0 };
+
+        if x > 0.0 && x + prefix + seg_w > max_w + 0.5 {
+            line += 1;
+            x = 0.0;
+        }
+        let sep_x = if need_sep {
+            let sx = x;
+            x += sep_w;
+            Some(sx)
+        } else {
+            None
+        };
+        placed.push(PlacedSeg { index: i, line, sep_x, x, w: seg_w });
+        x += seg_w;
+    }
+
+    let total_lines = line + 1;
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(max_w, total_lines as f32 * line_h), Sense::hover());
+    let el = ds.el();
+
+    for p in &placed {
+        let seg = &ancestors[p.index];
+        let row_top = rect.top() + p.line as f32 * line_h;
+        let row_cy = row_top + line_h * 0.5;
+
+        if let Some(sx) = p.sep_x {
+            ds::kit::elements::paint_icon_centered(
+                ui.painter(),
+                pos2(rect.left() + sx + sep_w * 0.5, row_cy),
+                phosphor::CARET_RIGHT,
+                9.0,
+                el.icon_style,
+                ds.cs.muted_text,
+            );
+        }
+
+        let seg_rect = Rect::from_min_size(pos2(rect.left() + p.x, row_top), vec2(p.w, line_h));
+        let clickable = seg.id.is_some();
+        let resp = if clickable {
+            ui.interact(
+                seg_rect.expand2(vec2(2.0, 1.0)),
+                ui.scope_id().with(("info_crumb", p.index, seg.id)),
+                Sense::click(),
+            )
+        } else {
+            ui.interact(seg_rect, ui.scope_id().with(("info_crumb_s", p.index)), Sense::hover())
+        };
+        let hovered = clickable && resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let mut tx = seg_rect.left();
+        if let Some(col) = seg.origin_color {
+            let dot_col = ds.cs.accent_scale(ds::accent_from_file_color(col)).solid();
+            ui.painter()
+                .circle_filled(pos2(tx + 3.0, row_cy), 2.75, dot_col);
+            tx += dot_w;
+        }
+        let ink = if hovered { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() };
+        let label_max_w = (seg_rect.right() - tx).max(16.0);
+        let (sh, m) = prepare_custom(
+            ui.ctx(),
+            &seg.label,
+            12.0,
+            line_h,
+            Weight::Regular,
+            ink,
+            label_max_w,
+            1,
+            false,
+            false,
+        );
+        let baseline_y = row_cy + m.ascender_h * 0.5;
+        paint_on_baseline(ui.painter(), sh, m, tx, baseline_y);
+        if hovered {
+            ui.painter().hline(
+                tx..=(tx + m.box_rect.width()),
+                baseline_y + 2.0,
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.text_low()),
+            );
+        }
+
+        if clickable && resp.clicked() {
+            if let Some(anc_id) = seg.id {
+                close_info_popover(ui.ctx());
+                queue.push(A::OpenFolder(anc_id));
+            }
+        }
+    }
+}
+
+fn paint_offline_avatar_circle(
+    ui: &Ui, ds: &DesktopDs, center: Pos2, radius: f32, username: &str, ground: Color32,
+) {
+    ui.painter().circle_filled(center, radius + 1.5, ground);
+    ui.painter()
+        .circle_filled(center, radius, ds.cs.neutral.ui_bg_hover());
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(1.25, ds.cs.neutral.border()));
+    let initial: String = username
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into());
+    let font_sz = (radius * 1.15).max(8.5);
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &initial,
+        font_sz,
+        font_sz * 1.2,
+        Weight::Strong,
+        ds.cs.neutral.text_low(),
+        radius * 2.0,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        sh,
+        m,
+        center.x - m.box_rect.width() * 0.5,
+        center.y + m.ascender_h * 0.5,
+    );
+}
+
+fn paint_overflow_avatar_circle(
+    ui: &Ui, ds: &DesktopDs, center: Pos2, radius: f32, extra: usize, ground: Color32,
+) {
+    ui.painter().circle_filled(center, radius + 1.5, ground);
+    ui.painter()
+        .circle_filled(center, radius, ds.cs.neutral.ui_bg_hover());
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(1.25, ds.cs.neutral.border()));
+    let label = format!("+{extra}");
+    let font_sz = (radius * 0.92).max(8.0);
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &label,
+        font_sz,
+        font_sz * 1.2,
+        Weight::Strong,
+        ds.cs.neutral.text_low(),
+        radius * 2.4,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        sh,
+        m,
+        center.x - m.box_rect.width() * 0.5,
+        center.y + m.ascender_h * 0.5,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_popover_collaborators(
+    ui: &mut Ui, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, inner_w: f32, card_fill: Color32,
+    queue: &mut Vec<Action>,
+) {
+    let row_h = 24.0;
+    let (row, _) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
+    let cy = row.center().y;
+    let el = ds.el();
+
+    // Right-aligned `Share ›` action button in the effective accent color.
+    let (_, share_m) = prepare_custom(
+        ui.ctx(),
+        "Share",
+        13.0,
+        16.0,
+        Weight::Strong,
+        ds.cs.accent().text_low(),
+        80.0,
+        1,
+        false,
+        false,
+    );
+    let chevron_w = 12.0;
+    let share_pad_x = 4.0;
+    let share_w = share_m.box_rect.width() + chevron_w + share_pad_x * 2.0;
+    let share_rect = Rect::from_min_max(
+        pos2(row.right() - share_w + share_pad_x, row.top()),
+        pos2(row.right() + share_pad_x, row.bottom()),
+    );
+    let share_resp =
+        ui.interact(share_rect, ui.scope_id().with(("info_share_cta", id)), Sense::click());
+    if share_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(share_rect, CornerRadius::same(5), ds.cs.neutral.ui_bg_hover());
+    }
+    let share_ink = if share_resp.hovered() {
+        ds.cs.accent().text_high()
+    } else {
+        ds.cs.accent().text_low()
+    };
+    let (share_sh, share_m) = prepare_custom(
+        ui.ctx(),
+        "Share",
+        13.0,
+        16.0,
+        Weight::Strong,
+        share_ink,
+        80.0,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        share_sh,
+        share_m,
+        share_rect.left() + share_pad_x,
+        cy + share_m.ascender_h * 0.5,
+    );
+    ds::kit::elements::paint_icon_centered(
+        ui.painter(),
+        pos2(share_rect.right() - share_pad_x - 4.0, cy + 0.5),
+        phosphor::CARET_RIGHT,
+        10.5,
+        el.icon_style,
+        share_ink,
+    );
+    if share_resp.clicked() {
+        close_info_popover(ui.ctx());
+        queue.push(A::OpenShare(id));
+    }
+
+    // Left side: O1 live rings + quiet offline circles (max 3 + `+N`) + inline summary.
+    let live_names: Vec<&str> = meta.live_peers.iter().map(|p| p.username.as_str()).collect();
+    let offline_people: Vec<&SharePerson> = meta
+        .people
+        .iter()
+        .filter(|p| !meta.live_peers.iter().any(|lp| lp.username.eq_ignore_ascii_case(&p.username)))
+        .collect();
+    let offline_names: Vec<&str> = offline_people.iter().map(|p| p.username.as_str()).collect();
+    let total = live_names.len() + offline_names.len();
+    let left_max_x = (share_rect.left() - 8.0).max(row.left() + 40.0);
+
+    let mut text_x = row.left();
+    if total > 0 {
+        let r = 9.5;
+        let step = r * 1.45;
+        let mut cx = row.left() + r + 1.5;
+        let mut painted = 0usize;
+
+        for peer in &meta.live_peers {
+            if painted >= 3 {
+                break;
+            }
+            let editing = peer.activity == lb::model::api::PresenceActivity::Editing;
+            ds::paint_presence_ring_avatar(
+                ui,
+                ds,
+                pos2(cx, cy),
+                r,
+                PresenceAvatar { username: &peer.username, editing },
+                card_fill,
+            );
+            cx += step;
+            painted += 1;
+        }
+        for person in &offline_people {
+            if painted >= 3 {
+                break;
+            }
+            paint_offline_avatar_circle(ui, ds, pos2(cx, cy), r, &person.username, card_fill);
+            cx += step;
+            painted += 1;
+        }
+        if total > 3 {
+            paint_overflow_avatar_circle(ui, ds, pos2(cx, cy), r, total - 3, card_fill);
+            cx += step;
+        }
+        let stack_right = cx - step + r + 1.5;
+        text_x = stack_right + 8.0;
+    }
+
+    let summary = format_collaborator_summary(&live_names, &offline_names);
+    let summary_max_w = (left_max_x - text_x).max(20.0);
+    let (sum_sh, sum_m) = prepare_custom(
+        ui.ctx(),
+        &summary,
+        12.5,
+        16.0,
+        Weight::Regular,
+        ds.cs.neutral.text_low(),
+        summary_max_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), sum_sh, sum_m, text_x, cy + sum_m.ascender_h * 0.5);
+
+    if total > 0 {
+        let left_rect = Rect::from_min_max(row.min, pos2(left_max_x, row.bottom()));
+        let tip_resp = ui.interact(
+            left_rect,
+            ui.scope_id().with(("info_collab_tip", id)),
+            Sense::hover(),
+        );
+        if tip_resp.hovered() {
+            let mut lines = Vec::with_capacity(total);
+            for peer in &meta.live_peers {
+                let st = if peer.activity == lb::model::api::PresenceActivity::Editing {
+                    "Editing"
+                } else {
+                    "Viewing"
+                };
+                lines.push(format!("{} · {st}", peer.username));
+            }
+            for person in &offline_people {
+                let role = match person.mode {
+                    ShareMode::Write => "Can edit",
+                    ShareMode::Read => "View only",
+                };
+                lines.push(format!("{} · {role}", person.username));
+            }
+            ds::show_tooltip(ui.ctx(), ds, &tip_resp, &lines.join("\n"), None);
+        }
+    }
+}
+
+fn paint_popover_color_swatches(
+    ui: &mut Ui, ds: &DesktopDs, id: Uuid, meta: &ObjectMeta, inner_w: f32,
+    queue: &mut Vec<Action>,
+) {
+    let row_h = 24.0;
+    let (row, _) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
+    let cy = row.center().y;
+    let dot_r = 6.25;
+    let ring_r = 9.0;
+    let pitch = 22.0;
+    let start_x = row.left() + ring_r + 0.5;
+
+    for (i, c) in ds::ALL_FILE_COLORS.into_iter().enumerate() {
+        let center = pos2(start_x + i as f32 * pitch, cy);
+        let hit = Rect::from_center_size(center, vec2(21.0, 22.0));
+        let resp = ui.interact(hit, ui.scope_id().with(("info_color_sw", id, c)), Sense::click());
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let col = ds.cs.accent_scale(ds::accent_from_file_color(c)).solid();
+        let is_explicit = meta.explicit_color == Some(c);
+        let is_inherited =
+            meta.explicit_color.is_none() && meta.resolved_color.is_some_and(|r| r.color == c);
+
+        let r = if hovered && !is_explicit && !is_inherited { dot_r + 0.75 } else { dot_r };
+        ui.painter().circle_filled(center, r, col);
+
+        if is_explicit {
+            // Solid accent ring for an explicit selection on this item.
+            ui.painter()
+                .circle_stroke(center, ring_r, Stroke::new(1.75, col));
+        } else if is_inherited {
+            // Subtle halo ring for an inherited color from an ancestor folder.
+            ui.painter()
+                .circle_stroke(center, ring_r, Stroke::new(1.4, col.gamma_multiply(0.55)));
+        } else if hovered {
+            ui.painter()
+                .circle_stroke(center, ring_r, Stroke::new(1.25, ds.cs.neutral.border_hover()));
+        }
+
+        ds::show_tooltip(ui.ctx(), ds, &resp, ds::file_color_name(c), None);
+        if resp.clicked() {
+            queue.push(A::SetFileColor(vec![id], Some(c)));
+        }
+    }
+
+    // Right-aligned provenance / Reset on the same row.
+    let right_left = start_x + (ds::ALL_FILE_COLORS.len() - 1) as f32 * pitch + ring_r + 10.0;
+    let avail_right = (row.right() - right_left).max(40.0);
+
+    if meta.explicit_color.is_some() {
+        let (_, m) = prepare_custom(
+            ui.ctx(),
+            "Reset",
+            12.5,
+            16.0,
+            Weight::Strong,
+            ds.cs.accent().text_low(),
+            avail_right,
+            1,
+            false,
+            false,
+        );
+        let pad_x = 4.0;
+        let reset_w = m.box_rect.width() + pad_x * 2.0;
+        let reset_rect = Rect::from_min_max(
+            pos2(row.right() - reset_w + pad_x, row.top()),
+            pos2(row.right() + pad_x, row.bottom()),
+        );
+        let resp =
+            ui.interact(reset_rect, ui.scope_id().with(("info_color_reset", id)), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(reset_rect, CornerRadius::same(5), ds.cs.neutral.ui_bg_hover());
+        }
+        let ink = if resp.hovered() {
+            ds.cs.accent().text_high()
+        } else {
+            ds.cs.accent().text_low()
+        };
+        let (sh, m) = prepare_custom(
+            ui.ctx(),
+            "Reset",
+            12.5,
+            16.0,
+            Weight::Strong,
+            ink,
+            avail_right,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            sh,
+            m,
+            reset_rect.left() + pad_x,
+            cy + m.ascender_h * 0.5,
+        );
+        let tip = match meta.color_source_name.as_deref() {
+            Some(src) => format!("Inherit from {src}"),
+            None => "Reset to default".into(),
+        };
+        ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
+        if resp.clicked() {
+            queue.push(A::SetFileColor(vec![id], None));
+        }
+    } else if let (Some(_), Some(src)) = (meta.resolved_color, meta.color_source_name.as_deref()) {
+        let label = format!("From {src}");
+        let (sh, m) = prepare_custom(
+            ui.ctx(),
+            &label,
+            12.0,
+            16.0,
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            avail_right,
+            1,
+            false,
+            false,
+        );
+        let tx = (row.right() - m.box_rect.width()).max(right_left);
+        paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
+        let prov_rect =
+            Rect::from_min_max(pos2(tx, row.top()), pos2(row.right(), row.bottom()));
+        let resp = ui.interact(
+            prov_rect,
+            ui.scope_id().with(("info_color_prov", id)),
+            Sense::hover(),
+        );
+        ds::show_tooltip(ui.ctx(), ds, &resp, &format!("Inherited from {src}"), None);
+    } else {
+        let (sh, m) = prepare_custom(
+            ui.ctx(),
+            "Default",
+            12.0,
+            16.0,
+            Weight::Regular,
+            ds.cs.muted_text,
+            avail_right,
+            1,
+            false,
+            false,
+        );
+        let tx = (row.right() - m.box_rect.width()).max(right_left);
+        paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_popover_hero_metrics(
+    ui: &mut Ui, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, stats: Option<&InfoStats>,
+    inner_w: f32, queue: &mut Vec<Action>,
+) {
+    let metrics_h = 42.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(inner_w, metrics_h), Sense::hover());
+    let mid_x = rect.left() + inner_w * 0.5;
+    let el = ds.el();
+
+    // Thin 1px vertical hairline separating the two columns (zero card borders).
+    ui.painter().vline(
+        mid_x,
+        (rect.top() + 2.0)..=(rect.bottom() - 2.0),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+    );
+
+    // ── Left column ──
+    let left_w = (mid_x - rect.left() - 10.0).max(40.0);
+    let (left_val, left_lbl): (String, String) = if meta.is_folder {
+        (
+            format_count(meta.direct_items),
+            if meta.direct_items == 1 { "item".into() } else { "items".into() },
+        )
+    } else {
+        match stats {
+            Some(InfoStats::Document { left: DocLeftStat::Words(n), .. }) => (
+                format_count(*n),
+                if *n == 1 { "word".into() } else { "words".into() },
+            ),
+            Some(InfoStats::Document { left: DocLeftStat::Kind { value, label }, .. }) => {
+                (value.clone(), label.clone())
+            }
+            _ => ("—".into(), default_doc_left_label(&meta.name).into()),
+        }
+    };
+    let left_num_size = if left_val.len() > 8 { 16.0 } else { 20.0 };
+    let (lnum_sh, lnum_m) = prepare_custom(
+        ui.ctx(),
+        &left_val,
+        left_num_size,
+        24.0,
+        Weight::Strong,
+        ds.cs.neutral.text_high(),
+        left_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        lnum_sh,
+        lnum_m,
+        rect.left(),
+        rect.top() + lnum_m.first_baseline_offset,
+    );
+
+    let (llbl_sh, llbl_m) = prepare_custom(
+        ui.ctx(),
+        &left_lbl,
+        12.0,
+        16.0,
+        Weight::Regular,
+        ds.cs.neutral.text_low(),
+        left_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        llbl_sh,
+        llbl_m,
+        rect.left(),
+        rect.top() + 25.0 + llbl_m.first_baseline_offset,
+    );
+
+    // ── Right column (clickable → FileHistory or FolderActivity) ──
+    let rx = mid_x + 14.0;
+    let right_text_w = (rect.right() - rx).max(40.0);
+    let right_hit = Rect::from_min_max(
+        pos2(mid_x + 6.0, rect.top() - 4.0),
+        pos2(rect.right() + 4.0, rect.bottom() + 4.0),
+    );
+    let right_resp =
+        ui.interact(right_hit, ui.scope_id().with(("info_metric_right", id)), Sense::click());
+    if right_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(right_hit, CornerRadius::same(6), ds.cs.neutral.ui_bg_hover());
+    }
+
+    let (right_val, right_lbl) = if meta.is_folder {
+        let count = match stats {
+            Some(InfoStats::Folder { recent_sessions }) => Some(*recent_sessions),
+            _ => None,
+        };
+        (
+            count.map(format_count).unwrap_or_else(|| "—".into()),
+            if count == Some(1) { "recent session" } else { "recent sessions" },
+        )
+    } else {
+        let count = match stats {
+            Some(InfoStats::Document { recent_edits, .. }) => Some(*recent_edits),
+            _ => None,
+        };
+        (
+            count.map(format_count).unwrap_or_else(|| "—".into()),
+            if count == Some(1) { "recent edit" } else { "recent edits" },
+        )
+    };
+
+    let (rnum_sh, rnum_m) = prepare_custom(
+        ui.ctx(),
+        &right_val,
+        20.0,
+        24.0,
+        Weight::Strong,
+        ds.cs.neutral.text_high(),
+        right_text_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        rnum_sh,
+        rnum_m,
+        rx,
+        rect.top() + rnum_m.first_baseline_offset,
+    );
+
+    let accent_ink = if right_resp.hovered() {
+        ds.cs.accent().text_high()
+    } else {
+        ds.cs.accent().text_low()
+    };
+    let (rlbl_sh, rlbl_m) = prepare_custom(
+        ui.ctx(),
+        right_lbl,
+        12.0,
+        16.0,
+        Weight::Strong,
+        accent_ink,
+        (right_text_w - 12.0).max(32.0),
+        1,
+        false,
+        false,
+    );
+    let rlbl_baseline = rect.top() + 25.0 + rlbl_m.first_baseline_offset;
+    paint_on_baseline(ui.painter(), rlbl_sh, rlbl_m, rx, rlbl_baseline);
+    ds::kit::elements::paint_icon_centered(
+        ui.painter(),
+        pos2(rx + rlbl_m.box_rect.width() + 6.5, rlbl_baseline - rlbl_m.ascender_h * 0.42),
+        phosphor::CARET_RIGHT,
+        10.0,
+        el.icon_style,
+        accent_ink,
+    );
+
+    if right_resp.clicked() {
+        close_info_popover(ui.ctx());
+        if meta.is_folder {
+            queue.push(A::OpenFolderActivity(id));
+        } else {
+            queue.push(A::OpenFileHistory { id, from: None, to: None });
+        }
+    }
+
+    // Quiet `Updated <relative_time>` footer line directly beneath.
+    if !meta.updated_relative.is_empty() {
+        ui.add_space(10.0);
+        let updated_line = format!("Updated {}", meta.updated_relative);
+        let (ush, um) = prepare_custom(
+            ui.ctx(),
+            &updated_line,
+            12.0,
+            16.0,
+            Weight::Regular,
+            ds.cs.muted_text,
+            inner_w,
+            1,
+            false,
+            false,
+        );
+        let (ur, _) = ui.allocate_exact_size(vec2(inner_w, 16.0), Sense::hover());
+        paint_on_baseline(ui.painter(), ush, um, ur.left(), ur.center().y + um.ascender_h * 0.5);
+    }
 }
 
 fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
@@ -1122,8 +1983,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             in_files: false,
             is_markdown: false,
             pinned: false,
-            location: "Home".into(),
-            modified: String::new(),
+            updated_relative: String::new(),
+            direct_items: 0,
             people: Vec::new(),
             live_peers: Vec::new(),
             crumbs: vec![
@@ -1154,8 +2015,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             in_files: false,
             is_markdown: false,
             pinned: false,
-            location: "Home".into(),
-            modified: String::new(),
+            updated_relative: String::new(),
+            direct_items: 0,
             people: Vec::new(),
             live_peers: Vec::new(),
             crumbs: vec![
@@ -1195,13 +2056,37 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     .map(|r| r.color)
             };
 
+            // Collect direct & inherited collaborators (excluding self) so files inside
+            // shared folders reflect everyone with access.
             let me = &ready.workspace.account.username;
             let mut people: Vec<SharePerson> = Vec::new();
-            for s in &f.shares {
-                let other = if s.shared_with == *me { &s.shared_by } else { &s.shared_with };
-                if other != me && !people.iter().any(|p| p.username == *other) {
-                    people.push(SharePerson { username: other.clone(), mode: s.mode });
+            let mut seen_people: HashSet<String> = HashSet::new();
+            seen_people.insert(me.to_ascii_lowercase());
+            if !f.owner.is_empty() && seen_people.insert(f.owner.to_ascii_lowercase()) {
+                people.push(SharePerson { username: f.owner.clone(), mode: ShareMode::Write });
+            }
+            let mut cur_id = Some(f.id);
+            for _ in 0..256 {
+                let Some(cid) = cur_id else {
+                    break;
+                };
+                let Some(cf) = files.get_by_id(cid) else {
+                    break;
+                };
+                for s in &cf.shares {
+                    let other = if s.shared_with.eq_ignore_ascii_case(me) {
+                        &s.shared_by
+                    } else {
+                        &s.shared_with
+                    };
+                    if seen_people.insert(other.to_ascii_lowercase()) {
+                        people.push(SharePerson { username: other.clone(), mode: s.mode });
+                    }
                 }
+                if cf.is_root() || cf.parent == cf.id {
+                    break;
+                }
+                cur_id = Some(cf.parent);
             }
 
             // Build ancestor chain from root → leaf.
@@ -1253,23 +2138,41 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 });
             }
 
-            let location = if is_root {
-                "Vault Root".into()
+            let direct_items = if is_folder {
+                files
+                    .children(id)
+                    .into_iter()
+                    .filter(|c| c.id != id && !c.is_root() && !app.is_archived_file(c))
+                    .count()
             } else {
-                let parts: Vec<String> = crumbs
-                    .iter()
-                    .take(crumbs.len().saturating_sub(1))
-                    .map(|c| c.label.clone())
-                    .collect();
-                if parts.is_empty() { "Home".into() } else { parts.join(" / ") }
+                0
             };
 
-            let live_peers: Vec<lb::model::api::PeerPresence> = app
-                .presence
-                .peers_on_file(&*files, id)
-                .into_iter()
-                .cloned()
-                .collect();
+            let mut live_peers: Vec<lb::model::api::PeerPresence> = if is_folder {
+                app.presence
+                    .peers_under_folder(&*files, id)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            } else {
+                app.presence
+                    .peers_on_file(&*files, id)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            };
+            live_peers.sort_by(|a, b| {
+                let a_ed = a.activity == lb::model::api::PresenceActivity::Editing;
+                let b_ed = b.activity == lb::model::api::PresenceActivity::Editing;
+                b_ed.cmp(&a_ed).then_with(|| a.username.cmp(&b.username))
+            });
+
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let updated_relative = if f.last_modified > 0 {
+                relative_time_compact(f.last_modified as i64, now_ms)
+            } else {
+                String::new()
+            };
 
             Some(ObjectMeta {
                 id: Some(f.id),
@@ -1279,8 +2182,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 in_files,
                 is_markdown,
                 pinned,
-                location,
-                modified: relative_modified(f.last_modified as i64),
+                updated_relative,
+                direct_items,
                 people,
                 live_peers,
                 crumbs,
@@ -1430,4 +2333,69 @@ fn build_object_commands(
     ));
 
     cmds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_count_inserts_thousands_commas() {
+        assert_eq!(format_count(0), "0");
+        assert_eq!(format_count(12), "12");
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1240), "1,240");
+        assert_eq!(format_count(1_000_000), "1,000,000");
+    }
+
+    #[test]
+    fn collaborator_summary_matches_b3_spec() {
+        assert_eq!(format_collaborator_summary(&[], &[]), "Only you");
+        assert_eq!(format_collaborator_summary(&["parth", "smail"], &["adam"]), "parth, smail + 1");
+        assert_eq!(
+            format_collaborator_summary(&["parth"], &["smail", "adam", "bob"]),
+            "parth + 3"
+        );
+        assert_eq!(format_collaborator_summary(&["parth"], &[]), "parth");
+        assert_eq!(format_collaborator_summary(&[], &["parth", "smail", "adam"]), "parth, smail + 1");
+        assert_eq!(format_collaborator_summary(&[], &["parth"]), "parth");
+    }
+
+    #[test]
+    fn relative_time_compact_formats_minutes_hours_and_days() {
+        let now = 1_760_000_000_000_i64;
+        assert_eq!(relative_time_compact(now - 10_000, now), "just now");
+        assert_eq!(relative_time_compact(now - 2 * 60_000, now), "2m ago");
+        assert_eq!(relative_time_compact(now - 18 * 60_000, now), "18m ago");
+        assert_eq!(relative_time_compact(now - 3 * 3_600_000, now), "3h ago");
+        assert_eq!(relative_time_compact(now - 4 * 86_400_000, now), "4d ago");
+    }
+
+    #[test]
+    fn doc_left_stat_counts_words_and_classifies_binary_types() {
+        assert_eq!(
+            compute_doc_left_stat("prod-keys.md", b"# Keys\n\nRotate every quarter.\n"),
+            DocLeftStat::Words(5)
+        );
+        assert_eq!(
+            compute_doc_left_stat("diagram.svg", b"<svg></svg>"),
+            DocLeftStat::Kind { value: "Drawing".into(), label: "11 B".into() }
+        );
+        assert_eq!(
+            compute_doc_left_stat("spec.pdf", b"%PDF-1.7"),
+            DocLeftStat::Kind { value: "PDF".into(), label: "8 B".into() }
+        );
+    }
+
+    #[test]
+    fn avatar_color_uses_canonical_username_color_hue() {
+        use crate::components::ds::kit::color::{ColorSystem, Hue, ThemeSeed};
+        use workspace_rs::theme::palette_v2::{Mode, username_color};
+
+        let ds = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark));
+        for name in ["travis", "parth", "smail", "adam", "alice", "bob"] {
+            let expected = ds.cs.scale(Hue::from_palette(username_color(name))).solid();
+            assert_eq!(avatar_color(&ds, name), expected);
+        }
+    }
 }

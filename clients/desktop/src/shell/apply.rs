@@ -1318,6 +1318,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             app.dev_sidecar = None;
             app.presence.clear();
+            app.info_stats.clear();
             do_logout(app, ctx);
         }
         A::OpenDeleteAccount => {
@@ -1392,6 +1393,15 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::OpenFolder(id) => {
             open_folder_in_tab(app, id, false);
+        }
+        A::OpenFileHistory { id, from: _, to: _ } => {
+            app.workspace_view = None;
+            open_documents(app, &[id], false);
+            app.toasts.info("File history view will open here once enabled");
+        }
+        A::OpenFolderActivity(id) => {
+            open_folder_in_tab(app, id, false);
+            app.toasts.info("Folder activity view will open here once enabled");
         }
         A::OpenParentFolder => {
             let parent = app.session.ready().and_then(|r| {
