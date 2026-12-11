@@ -4748,6 +4748,7 @@ name = "lb-thread"
 version = "26.12.4"
 dependencies = [
  "lb-rs",
+ "libc",
  "serde_json",
  "test_utils",
  "tokio",

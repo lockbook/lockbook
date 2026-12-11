@@ -1,5 +1,5 @@
-//! A thread: one Claude Code session a team shares. Whoever sends a message runs that turn on
-//! their own device, and the document carries the session to everyone else's.
+//! A thread: one Claude Code session, kept as a document others can follow. Its messages run on
+//! the device that began it; on any other, the tab reads it and offers a fork to continue from.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -57,6 +57,10 @@ pub struct Thread {
     error: Option<String>,
     /// The folder dialog, while it's up.
     picking: Option<Receiver<Option<PathBuf>>>,
+    /// A fork of this thread being made, to open once it is.
+    forking: Option<Receiver<Result<Uuid, String>>>,
+    /// The thread this one was forked from, by name where this device has it.
+    forked_from: Option<(Uuid, Option<String>)>,
     /// The view sat at the newest line last frame.
     following: bool,
 }
@@ -122,8 +126,17 @@ impl Thread {
             writing: None,
             error: None,
             picking: None,
+            forking: None,
+            forked_from: None,
             following: true,
         };
+        thread.forked_from = thread.buffer.fork().map(|fork| {
+            let name = res.core.get_file_by_id(fork.thread).ok().map(|file| {
+                let name = file.name.strip_suffix(".thread").unwrap_or(&file.name);
+                name.to_string()
+            });
+            (fork.thread, name)
+        });
         thread.rebuild();
         thread
     }
@@ -160,8 +173,25 @@ impl Thread {
         }
     }
 
+    /// Whose the thread's session is.
+    fn host(&self) -> Host {
+        match self.buffer.session() {
+            None => Host::Nobody,
+            Some(s) if s.by == self.me && s.device == self.device => Host::Here,
+            Some(s) => Host::Elsewhere { by: s.by.to_string(), device: s.device.to_string() },
+        }
+    }
+
+    /// The folder turns run in: the session's once it has begun, till then the one chosen.
+    fn dir(&self) -> Option<PathBuf> {
+        match self.buffer.session() {
+            Some(session) => Some(PathBuf::from(session.cwd)),
+            None => self.prefs.dir.clone(),
+        }
+    }
+
     fn start(&mut self, prompt: String) {
-        let Some(dir) = self.prefs.dir.clone() else {
+        let Some(dir) = self.dir() else {
             self.error = Some("Choose a folder for turns to run in.".into());
             return;
         };
@@ -208,6 +238,48 @@ impl Thread {
         if let Some(run) = &self.run {
             // a permit, so a stop that comes before the turn listens for one still lands
             run.stop.notify_one();
+        }
+    }
+
+    /// Begins a thread from this one's record, for continuing it on this device.
+    fn fork(&mut self) {
+        if self.forking.is_some() {
+            return;
+        }
+        self.error = None;
+        let (tx, rx) = channel();
+        let (lb, id, ctx, device) =
+            (self.core.async_lb().clone(), self.id, self.ctx.clone(), self.device.clone());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let result = match runtime {
+                Ok(runtime) => runtime
+                    .block_on(lb_thread::fork(&lb, id, &device))
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.forking = Some(rx);
+    }
+
+    /// The fork just made, once, for the tab to open.
+    fn pump_fork(&mut self) -> Option<Uuid> {
+        let forked = match self.forking.as_ref()?.try_recv() {
+            Ok(forked) => forked,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("The fork stopped without saying why.".into()),
+        };
+        self.forking = None;
+        match forked {
+            Ok(id) => Some(id),
+            Err(err) => {
+                self.error = Some(err);
+                None
+            }
         }
     }
 
@@ -313,6 +385,17 @@ impl Thread {
             _ => State::Running,
         }
     }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum Host {
+    /// No session yet: whoever sends first begins it.
+    Nobody,
+    Here,
+    Elsewhere {
+        by: String,
+        device: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]

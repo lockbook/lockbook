@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 use egui::{Vec2, pos2};
 use egui_wgpu_renderer::wgpu;
 use futures::executor::block_on;
-use lb_rs::model::thread::{Body, Line};
-use serde_json::{Value, json};
+use lb_rs::model::thread::{Body, Detail, Item, Line};
 
 use super::*;
 use crate::preview::{Headless, Look, PreviewGpu, PreviewRequest, encode_png};
@@ -18,104 +17,94 @@ fn line(ts: i64, by: &str, body: Body) -> Line {
     Line { id: Uuid::new_v4(), ts, by: by.into(), device: format!("{by}-mac"), body }
 }
 
-fn said(blocks: Value) -> Value {
-    json!({
-        "type": "assistant", "uuid": Uuid::new_v4(), "cwd": DIR, "effort": "high",
-        "message": { "model": "claude-sonnet-5-5", "content": blocks },
-    })
+fn ask(turn: Uuid, prompt: &str) -> Body {
+    Body::Start { turn, prompt: prompt.into(), checkout: None, model: None, effort: None }
 }
 
-fn returned(id: &str) -> Value {
-    json!({
-        "type": "user", "uuid": Uuid::new_v4(),
-        "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }] },
-    })
+fn said(text: &str) -> Item {
+    Item::Said { text: text.into(), model: "claude-sonnet-5-5".into() }
 }
 
-/// A thread with a finished turn, a teammate's turn underway, and one of mine just begun.
+fn call(id: &str, name: &str, title: &str) -> Item {
+    Item::Call { call: id.into(), name: name.into(), title: title.into() }
+}
+
+fn result(id: &str, detail: Detail) -> Item {
+    Item::Result { call: id.into(), ok: true, detail }
+}
+
+/// Travis's thread: a finished turn, and one underway.
 fn sample(now: i64) -> (Buffer, Uuid) {
-    let (first, second, third) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let start = |turn, prompt: &str| Body::Start {
-        turn,
-        prompt: prompt.into(),
-        checkout: None,
-        model: None,
-        effort: None,
-    };
-    let entries = |turn, entries| Body::Entries { turn, file: None, entries };
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
     let began = now - 20 * 60 * 1000;
-    let lines = vec![
+    let diff = Detail::Diff {
+        path: "libs/lb/lb-thread/src/lib.rs".into(),
+        added: 6,
+        removed: 3,
+        patch: String::new(),
+        clipped: false,
+    };
+    let ran = Detail::Command {
+        command: "cargo test -p lb-thread".into(),
+        output: "test result: ok".into(),
+        clipped: false,
+    };
+    let done = [
+        Item::Thought { text: "Both devices write a claim line, then each checks whether its own came first. The check uses the timestamp each machine wrote, so two clocks a few seconds apart can each see themselves as first.".into() },
+        call("a", "Read", "libs/lb/lb-thread/src/lib.rs"),
+        result("a", Detail::None),
+        said("The server already fixes the order the lines arrive in, so I'll compare positions instead of clocks."),
+        call("b", "Edit", "libs/lb/lb-thread/src/lib.rs"),
+        result("b", diff),
+        call("c", "Bash", "cargo test -p lb-thread"),
+        result("c", ran),
+        said("The claim compared clocks from two machines, so a slow clock could win late. It now uses the order the server received the lines.\n\n- `lib.rs` picks the winner by position, not timestamp\n- the two-device test now passes 50 runs in a row"),
+    ];
+    let underway = [
+        Item::Thought { text: "The Android client syncs on a timer and on app foreground. I need to see whether either path claims anything before it pulls.".into() },
+        call("d", "Grep", "fn sync"),
+        result("d", Detail::None),
+        call("e", "Read", "clients/android/app/src/main/java/app/lockbook/model/SyncModel.kt"),
+    ];
+    let session =
+        Body::Session { harness: "claude_code".into(), native: "s".into(), cwd: DIR.into() };
+    let mut lines = vec![
         line(
             began,
             "travis",
-            start(
+            ask(
                 first,
                 "Two devices claiming the thread at once both think they won. Find out why and \
                  fix it.",
             ),
         ),
-        line(
-            began + 30_000,
-            "travis",
-            entries(
-                first,
-                vec![
-                    said(json!([
-                        { "type": "thinking", "thinking": "Both devices write a claim line, then each checks whether its own came first. The check uses the timestamp each machine wrote, so two clocks a few seconds apart can each see themselves as first." },
-                        { "type": "tool_use", "id": "a", "name": "Read", "input": { "file_path": format!("{DIR}/libs/lb/lb-thread/src/lib.rs") } },
-                    ])),
-                    returned("a"),
-                    said(json!([
-                        { "type": "text", "text": "The server already fixes the order the lines arrive in, so I'll compare positions instead of clocks." },
-                        { "type": "tool_use", "id": "b", "name": "Edit", "input": {
-                            "file_path": format!("{DIR}/libs/lb/lb-thread/src/lib.rs"),
-                            "old_string": "a\nb\nc\nd\ne", "new_string": "a\nx\ny\nz\nw\nv\nu\ne" } },
-                    ])),
-                    returned("b"),
-                    said(json!([
-                        { "type": "tool_use", "id": "c", "name": "Bash", "input": { "command": "cargo test -p lb-thread" } },
-                    ])),
-                    returned("c"),
-                    said(json!([
-                        { "type": "text", "text": "The claim compared clocks from two machines, so a slow clock could win late. It now uses the order the server received the lines.\n\n- `lib.rs` picks the winner by position, not timestamp\n- the two-device test now passes 50 runs in a row" },
-                    ])),
-                ],
-            ),
-        ),
-        line(
-            began + 72_000,
-            "travis",
-            Body::End { turn: first, outcome: Outcome::Done, detail: None },
-        ),
-        line(
-            now - 12_000,
-            "parth",
-            start(second, "Does the same race exist in the Android client's sync loop?"),
-        ),
-        line(
-            now - 4_000,
-            "parth",
-            entries(
-                second,
-                vec![
-                    said(json!([
-                        { "type": "thinking", "thinking": "The Android client syncs on a timer and on app foreground. I need to see whether either path claims anything before it pulls." },
-                        { "type": "tool_use", "id": "d", "name": "Grep", "input": { "pattern": "fn sync", "path": format!("{DIR}/clients/android") } },
-                    ])),
-                    returned("d"),
-                    said(json!([
-                        { "type": "tool_use", "id": "e", "name": "Read", "input": { "file_path": format!("{DIR}/clients/android/app/src/main/java/app/lockbook/model/SyncModel.kt") } },
-                    ])),
-                ],
-            ),
-        ),
-        line(now - 3_000, "travis", start(third, "While you're in there, add a test for it.")),
+        line(began + 1_000, "travis", session),
     ];
+    let item = |turn, at, item| line(at, "travis", Body::Item { turn, agent: None, item });
+    lines.extend(
+        done.into_iter()
+            .map(|done| item(first, began + 30_000, done)),
+    );
+    lines.push(line(
+        began + 72_000,
+        "travis",
+        Body::End { turn: first, outcome: Outcome::Done, detail: None },
+    ));
+    lines.push(line(
+        now - 12_000,
+        "travis",
+        ask(second, "Does the same race exist in the Android client's sync loop?"),
+    ));
+    lines.extend(
+        underway
+            .into_iter()
+            .map(|doing| item(second, now - 4_000, doing)),
+    );
     let mut buffer = Buffer::default();
     for line in lines {
         buffer.push(line);
     }
-    (buffer, third)
+    (buffer, second)
 }
 
 fn gpu(t: &TestWs) -> PreviewGpu {
@@ -157,7 +146,7 @@ fn draws_the_tab() {
         let ContentState::Open(TabContent::Thread(thread)) = &mut headless.tab.content else {
             panic!("a thread opens as a thread");
         };
-        // as if this device were travis's, with its turn underway and a message behind it
+        // as if this device were travis's, with the turn underway and a message behind it
         thread.me = "travis".into();
         thread.device = "travis-mac".into();
         let (_tx, rx) = channel();
@@ -199,28 +188,66 @@ fn draws_the_tab() {
         }
     }
 
-    // the states a thread is in less often: work unfolded, and turns that failed, were stopped,
-    // or went quiet; no folder chosen yet, and something gone wrong
+    // the same thread on a teammate's device, which can read it and fork it
+    let req = PreviewRequest {
+        place: Place::new(Destination::File(id)),
+        size: Vec2::new(1040.0, 860.0),
+        scale: 2.0,
+        padding: 0.0,
+        text: None,
+    };
+    let mut headless = Headless::open(&t.ws.resources(), Look::of(&t.ctx), &req);
+    headless.tab.presentation = Presentation::Full;
+    let ContentState::Open(TabContent::Thread(thread)) = &mut headless.tab.content else {
+        panic!("a thread opens as a thread");
+    };
+    thread.me = "parth".into();
+    thread.device = "parth-mac".into();
+    for _ in 0..6 {
+        headless.frame();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let (pixels, dims) = gpu.render(headless.take_frame()).unwrap();
+    std::fs::write(format!("{out}/thread-elsewhere.png"), encode_png(pixels, dims).unwrap())
+        .unwrap();
+
+    // the states a thread is in less often: a fork, work unfolded, and turns that failed, were
+    // stopped, or went quiet; no folder chosen yet, and something gone wrong
     let (sample, _) = sample(now);
     let mut lines = Buffer::default();
-    for line in sample.lines().take(3) {
-        lines.push(line.clone());
-    }
-    let (failed, stopped, quiet) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let ask = |turn, prompt: &str| Body::Start {
-        turn,
-        prompt: prompt.into(),
-        checkout: None,
-        model: None,
-        effort: None,
-    };
+    let seed = lb_thread::seed(&sample);
+    lines.push(line(
+        now - 2 * 60 * 60 * 1000,
+        "parth",
+        Body::Fork { thread: id, through: None, seed },
+    ));
+    let (worked, failed, stopped, quiet) =
+        (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let end = |turn, outcome, detail: Option<&str>| Body::End {
         turn,
         outcome,
         detail: detail.map(str::to_string),
     };
+    let item = |turn, item| Body::Item { turn, agent: None, item };
     let hour = 60 * 60 * 1000;
+    let edit = Detail::Diff {
+        path: "clients/android/SyncModel.kt".into(),
+        added: 12,
+        removed: 0,
+        patch: String::new(),
+        clipped: false,
+    };
     for line in [
+        line(now - 2 * hour, "parth", ask(worked, "Add the test on Android.")),
+        line(now - 2 * hour, "parth", item(worked, Item::Thought { text: "The record says the fix compares positions. The Android test should send from two devices at once.".into() })),
+        line(now - 2 * hour, "parth", item(worked, call("a", "Write", "clients/android/SyncModel.kt"))),
+        line(now - 2 * hour, "parth", item(worked, result("a", edit))),
+        line(now - 2 * hour, "parth", item(worked, Item::Subagent { agent: "b".into(), title: "Check the iOS client for the same race".into(), prompt: String::new() })),
+        line(now - 2 * hour, "parth", item(worked, Item::Compacted { before: None })),
+        line(now - 2 * hour, "parth", item(worked, call("c", "Bash", "./gradlew test"))),
+        line(now - 2 * hour, "parth", item(worked, Item::Result { call: "c".into(), ok: false, detail: Detail::None })),
+        line(now - 2 * hour, "parth", item(worked, said("The test is in, and it fails on the emulator for now."))),
+        line(now - 2 * hour + 95_000, "parth", end(worked, Outcome::Done, None)),
         line(now - hour, "parth", ask(failed, "Run the Android tests.")),
         line(
             now - hour + 2_000,
@@ -228,27 +255,24 @@ fn draws_the_tab() {
             end(
                 failed,
                 Outcome::Failed,
-                Some("Claude Code couldn't start: no such file or directory"),
+                Some("couldn't start claude: no such file or directory"),
             ),
         ),
         line(now - hour / 2, "parth", ask(stopped, "Rewrite the sync loop around a queue.")),
         line(
             now - hour / 2 + 8_000,
             "parth",
-            Body::Entries {
-                turn: stopped,
-                file: None,
-                entries: vec![said(json!([
-                    { "type": "text", "text": "Starting with the timer path, since the foreground path calls into it." },
-                ]))],
-            },
+            item(
+                stopped,
+                said("Starting with the timer path, since the foreground path calls into it."),
+            ),
         ),
         line(now - hour / 2 + 9_000, "parth", end(stopped, Outcome::Stopped, None)),
         line(now - hour / 3, "parth", ask(quiet, "And the iOS client?")),
     ] {
         lines.push(line);
     }
-    let id = t.doc("states.thread", &String::from_utf8(lines.serialize()).unwrap());
+    let id = t.doc("claims fork.thread", &String::from_utf8(lines.serialize()).unwrap());
     let req = PreviewRequest {
         place: Place::new(Destination::File(id)),
         size: Vec2::new(1040.0, 980.0),
@@ -261,6 +285,8 @@ fn draws_the_tab() {
     let ContentState::Open(TabContent::Thread(thread)) = &mut headless.tab.content else {
         panic!("a thread opens as a thread");
     };
+    thread.me = "parth".into();
+    thread.device = "parth-mac".into();
     thread.rows[0].fold.chosen = Some(true);
     thread.prefs = ThreadPrefs::default();
     thread.composer.set_text("Try it again with the lock held.");
@@ -273,12 +299,9 @@ fn draws_the_tab() {
     std::fs::write(format!("{out}/thread-states.png"), encode_png(pixels, dims).unwrap()).unwrap();
 }
 
-/// A workspace with an empty thread open, its turns run by the stand-in for Claude Code that
-/// lb-thread's tests use. `None`, having said so, where there's no server or python for it.
+/// A workspace with a thread of `lines` open, its turns run by the stand-in for Claude Code
+/// that lb-thread's tests use. `None`, having said so, where there's no python for it.
 fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
-    if ::test_utils::without_server() {
-        return None;
-    }
     let python = std::process::Command::new("python3")
         .arg("--version")
         .output();
@@ -300,19 +323,24 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
     Some((t, id))
 }
 
-fn thread(t: &mut TestWs) -> &mut Thread {
-    match &mut t.ws.current_tab_mut().unwrap().content {
-        ContentState::Open(TabContent::Thread(thread)) => thread,
-        _ => panic!("a thread opens as a thread"),
+/// The thread in the current tab, once it has loaded.
+fn opened(t: &mut TestWs) -> Option<&mut Thread> {
+    match &mut t.ws.current_tab_mut()?.content {
+        ContentState::Open(TabContent::Thread(thread)) => Some(thread),
+        _ => None,
     }
 }
 
-/// Frames until `done` says so.
+fn thread(t: &mut TestWs) -> &mut Thread {
+    opened(t).expect("a thread opens as a thread")
+}
+
+/// Frames until `done` says so of the thread in the current tab, which may be loading yet.
 fn until(t: &mut TestWs, what: &str, done: impl Fn(&mut Thread) -> bool) {
     let started = Instant::now();
     loop {
         t.frame();
-        if done(thread(t)) {
+        if opened(t).is_some_and(&done) {
             return;
         }
         assert!(started.elapsed() < Duration::from_secs(30), "never happened: {what}");
@@ -372,12 +400,8 @@ fn stop_ends_my_turn_and_drops_what_waited_behind_it() {
 #[test]
 fn a_turn_folds_when_it_ends_unless_its_being_read() {
     let now = chrono::Local::now().timestamp_millis();
-    let (sample, _) = sample(now);
-    // the finished turn, and the teammate's that's underway
-    let mut lines = Buffer::default();
-    for line in sample.lines().take(5) {
-        lines.push(line.clone());
-    }
+    // a finished turn, and one underway on its host's device
+    let (lines, underway) = sample(now);
     let Some((mut t, _)) = open(&lines) else { return };
     t.frame();
     t.frame();
@@ -389,10 +413,9 @@ fn a_turn_folds_when_it_ends_unless_its_being_read() {
 
     // it ends with the pointer resting on its work
     let over = thread.rows[1].trace.center();
-    let turn = thread.rows[1].view.id;
-    let end = line(now, "parth", Body::End { turn, outcome: Outcome::Done, detail: None });
+    let end = Body::End { turn: underway, outcome: Outcome::Done, detail: None };
     let mut ended = thread.buffer.clone();
-    ended.push(end);
+    ended.push(line(now, "travis", end));
     t.frame_with(vec![egui::Event::PointerMoved(over)]);
     self::thread(&mut t).reload(&ended.serialize());
     t.frame();
@@ -402,4 +425,50 @@ fn a_turn_folds_when_it_ends_unless_its_being_read() {
     t.frame_with(vec![egui::Event::PointerMoved(pos2(2.0, 2.0))]);
     t.frame();
     assert!(!open(self::thread(&mut t), 1), "and folds once the reader leaves");
+}
+
+#[test]
+fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
+    let now = chrono::Local::now().timestamp_millis();
+    let (mut lines, underway) = sample(now);
+    lines.push(line(
+        now,
+        "travis",
+        Body::End { turn: underway, outcome: Outcome::Done, detail: None },
+    ));
+    let Some((mut t, id)) = open(&lines) else { return };
+    assert!(
+        matches!(thread(&mut t).host(), Host::Elsewhere { ref device, .. } if device == "travis-mac")
+    );
+
+    // a message can't be sent to someone else's session, even by a caller that tries
+    thread(&mut t).send("me too".into());
+    until(&mut t, "the send is refused", |thread| thread.run.is_none());
+    assert!(
+        thread(&mut t)
+            .error
+            .as_ref()
+            .is_some_and(|why| why.contains("Fork"))
+    );
+    assert_eq!(thread(&mut t).rows.len(), 2);
+
+    thread(&mut t).fork();
+    until(&mut t, "the fork opens", |thread| thread.id != id);
+    let forked = thread(&mut t);
+    assert_eq!(forked.host(), Host::Nobody);
+    assert_eq!(forked.forked_from, Some((id, Some("pairing".into()))));
+    assert!(forked.rows.is_empty());
+
+    // the fork's first turn is this device's own session, told the record
+    let dir = std::env::temp_dir().join(format!("lb-thread-tab-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    forked.claude =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    forked.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
+    forked.send("go on".into());
+    until(&mut t, "the fork's turn ends", |thread| thread.run.is_none() && !thread.rows.is_empty());
+    let forked = thread(&mut t);
+    assert_eq!(forked.error, None);
+    assert_eq!(forked.host(), Host::Here);
+    assert_eq!(forked.rows[0].view.answer, "heard 0 earlier with a record: go on");
 }
