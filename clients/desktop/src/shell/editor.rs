@@ -274,14 +274,27 @@ pub fn show(
         return;
     }
 
-    // ── Case 2: Design-System Thread Tab (`.thread` harness session) ──
-    let is_open_thread = matches!(active_dest, Some(Destination::File(_)))
-        && app.session.ready().is_some_and(|r| {
-            r.workspace
-                .current_tab()
-                .is_some_and(|t| matches!(t.content, ContentState::Open(TabContent::Thread(_))))
-        });
-    if let (Some(Destination::File(file_id)), true) = (active_dest.clone(), is_open_thread) {
+    // ── Case 2: Design-System Thread Tab (`.thread` harness session, including `Loading`) ──
+    // Route `.thread` files directly to `thread_view` even while `ContentState::Loading` so
+    // `workspace.show` NEVER paints the legacy thread UI for a single frame (`M15`).
+    let is_thread_dest = match active_dest {
+        Some(Destination::File(file_id)) => app.session.ready().is_some_and(|r| {
+            let is_open = r.workspace.current_tab().is_some_and(|t| {
+                matches!(t.content, ContentState::Open(TabContent::Thread(_)))
+            });
+            if is_open {
+                return true;
+            }
+            let files = r.workspace.files.read().unwrap();
+            files.get_by_id(file_id).is_some_and(|f| {
+                f.is_document()
+                    && workspace_rs::show::DocType::from_name(&f.name)
+                        == workspace_rs::show::DocType::Thread
+            })
+        }),
+        _ => false,
+    };
+    if let (Some(Destination::File(file_id)), true) = (active_dest.clone(), is_thread_dest) {
         if let Some(ready) = app.session.ready_mut() {
             ready.workspace.sidebar_open = app.sidebar_open;
             ready.workspace.show_markdown_toolbar = app.settings.show_formatting_bar;
@@ -345,22 +358,37 @@ pub fn show(
         if let Some(ready) = app.session.ready_mut() {
             if let Some(tab) = ready.workspace.current_tab_mut() {
                 tab.apply_reveal();
-                if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
-                    thread_view_out = thread_view::show(
-                        ui,
-                        &content_ds,
-                        thread,
-                        &mut app.comments,
-                        &current_user,
-                        wide_sidecar_capable,
-                        thread_rect,
-                        col_pref,
-                        queue,
-                    );
-                    thread_user_scrolled = thread.user_scrolled;
-                    for (idx, row) in thread.rows().iter().enumerate() {
-                        turn_numbers.insert(row.view.id, idx + 1);
+                match &mut tab.content {
+                    ContentState::Open(TabContent::Thread(thread)) => {
+                        thread_view_out = thread_view::show(
+                            ui,
+                            &content_ds,
+                            thread,
+                            &mut app.comments,
+                            &current_user,
+                            wide_sidecar_capable,
+                            thread_rect,
+                            col_pref,
+                            queue,
+                        );
+                        thread_user_scrolled = thread.user_scrolled;
+                        for (idx, row) in thread.rows().iter().enumerate() {
+                            turn_numbers.insert(row.view.id, idx + 1);
+                        }
                     }
+                    ContentState::Loading(_) => {
+                        thread_view::show_loading(ui, &content_ds, thread_rect, col_pref);
+                    }
+                    ContentState::Failed(err) => {
+                        thread_view::show_failed(
+                            ui,
+                            &content_ds,
+                            thread_rect,
+                            col_pref,
+                            &format!("{err:?}"),
+                        );
+                    }
+                    ContentState::Open(_) => {}
                 }
             }
             if thread_user_scrolled {
@@ -368,6 +396,7 @@ pub fn show(
             }
         }
         restore_keyboard_events(ui.ctx(), saved_events);
+        app.toast_bottom_clearance = thread_view_out.dock_clearance;
 
         for (op, optimistic) in thread_view_out.comment_writes {
             crate::components::domain::comments::submit_comment_op(

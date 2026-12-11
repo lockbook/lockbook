@@ -80,10 +80,12 @@ const STAGED_CHIP_H: f32 = 30.0;
 const STAGED_CHIP_GAP: f32 = 8.0;
 
 /// Pending comment persistence jobs emitted during a `.thread` frame (dispatched by `editor.rs`
-/// once the mutable borrow on `Session::Ready` is released).
+/// once the mutable borrow on `Session::Ready` is released), plus bottom dock clearance so
+/// shell toasts float cleanly above the composer dock (`L20`).
 #[derive(Default)]
 pub struct ThreadViewOutput {
     pub comment_writes: Vec<(CommentWriteOp, CommentThread)>,
+    pub dock_clearance: f32,
 }
 
 enum TurnHoverAction {
@@ -143,6 +145,194 @@ enum PickerAction {
     Permission(Option<&'static str>),
     Model(Option<&'static str>),
     Effort(Option<&'static str>),
+}
+
+/// Calm Design-System loading placeholder painted while a `.thread` tab is still
+/// `ContentState::Loading` so opening a `.thread` NEVER flashes the legacy workspace
+/// thread UI (`M15`).
+pub fn show_loading(ui: &mut Ui, ds: &DesktopDs, rect: Rect, column_pref: f32) {
+    let max_col = column_pref.clamp(560.0, MAX_COLUMN_W);
+    let col_w = (rect.width() - EDGE_PAD * 2.0).clamp(240.0, max_col);
+    let col_left = rect.left() + (rect.width() - col_w) * 0.5;
+    let now_s = ui.input(|i| i.time);
+    let center = pos2(col_left + col_w * 0.5, rect.top() + (rect.height() * 0.42).clamp(64.0, 260.0));
+    paint_spinner(
+        ui.painter(),
+        center,
+        9.0,
+        now_s,
+        ds.cs.accent().solid(),
+        ds.cs.neutral.border_subtle(),
+    );
+    ui.ctx().request_repaint_after(Duration::from_millis(32));
+}
+
+/// Calm Design-System error placeholder when a `.thread` tab fails to load.
+pub fn show_failed(ui: &mut Ui, ds: &DesktopDs, rect: Rect, column_pref: f32, message: &str) {
+    let max_col = column_pref.clamp(560.0, MAX_COLUMN_W);
+    let col_w = (rect.width() - EDGE_PAD * 2.0).clamp(240.0, max_col);
+    let col_left = rect.left() + (rect.width() - col_w) * 0.5;
+    let body_rect = Rect::from_min_max(
+        pos2(col_left, rect.top() + 32.0),
+        pos2(col_left + col_w, rect.bottom()),
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
+        Callout::new(StatusTone::Danger, "Could not open thread")
+            .body(message)
+            .show(ui, &ds.cs, ds.btn, ds.feedback, col_w);
+    });
+}
+
+/// Pre-measure the vertical content height of a `.thread` timeline before its very
+/// first `ScrollView` pass so `stick_end` opens immediately pinned to the latest turn
+/// on frame 1 with zero top-scroll flash (`M15`).
+#[allow(clippy::too_many_arguments)]
+fn measure_thread_content_height(
+    ctx: &egui::Context, ds: &DesktopDs, thread: &mut Thread, col_w: f32,
+    comments_by_turn: &HashMap<Uuid, Vec<CommentThread>>, wide_sidecar_capable: bool,
+    inline_expanded_turn: Option<Uuid>, now_ms: i64,
+) -> f32 {
+    let n_rows = thread.rows_len();
+    let mut h = 20.0; // top padding
+    if thread.forked_from().is_some() {
+        h += 86.0 + 20.0;
+    }
+    let max_text_w = (prompt_bubble_max(col_w) - PROMPT_PAD_X * 2.0).max(80.0);
+    let trace_w = (col_w - TRACE_INDENT).max(80.0);
+
+    for idx in 0..n_rows {
+        let state = thread.row_state(idx, now_ms);
+        let running = state == State::Running;
+        let row_id = thread.row_mut(idx).view.id;
+        let writing = thread.writing().filter(|w| w.turn == row_id).cloned();
+
+        let row = thread.row_mut(idx);
+        // 1. Prompt attribution + bubble
+        h += 16.0 + PROMPT_META_GAP;
+        let (_, p_m) = prepare_custom(
+            ctx,
+            &row.view.prompt,
+            TextRole::Prose.size(),
+            22.0,
+            Weight::Regular,
+            ds.cs.neutral.text_high(),
+            max_text_w,
+            32,
+            false,
+            false,
+        );
+        h += PROMPT_PAD_Y + p_m.ink_rect.height() + PROMPT_PAD_Y;
+        h += SPEAKER_HANDOFF_GAP;
+
+        // 2. Work trace header + optional expanded trace
+        h += 26.0;
+        let open = row.resolve_fold_open(running, false);
+        let live = writing.as_ref().filter(|w| !w.text.trim().is_empty());
+        let has_remark = live.is_some() && !row.view.answer.is_empty();
+        let thought = live.filter(|w| w.thinking);
+        let has_work = !row.view.steps.is_empty() || has_remark || thought.is_some();
+        let trace_expanded = open && has_work;
+        if trace_expanded {
+            h += TRACE_HEADER_GAP;
+            let mut prev_is_tool: Option<bool> = None;
+            let mut next_gap = |curr_is_tool: bool| -> f32 {
+                let g = prev_is_tool.map_or(0.0, |prev| trace_item_gap(prev, curr_is_tool));
+                prev_is_tool = Some(curr_is_tool);
+                g
+            };
+            for step in &row.view.steps {
+                match step {
+                    Step::Thought(text) | Step::Said(text) | Step::Note(text) => {
+                        h += next_gap(false);
+                        let cleaned = comments::strip_inline_markdown(text);
+                        let (_, tm) = prepare_custom(
+                            ctx,
+                            &cleaned,
+                            13.0,
+                            19.0,
+                            Weight::Regular,
+                            ds.cs.neutral.text_low(),
+                            trace_w,
+                            24,
+                            false,
+                            false,
+                        );
+                        h += tm.box_rect.height().max(18.0);
+                    }
+                    Step::Tool(_) => {
+                        h += next_gap(true);
+                        h += 24.0;
+                    }
+                }
+            }
+            if has_remark {
+                h += next_gap(false);
+                let cleaned = comments::strip_inline_markdown(row.view.answer.as_str());
+                let (_, tm) = prepare_custom(
+                    ctx,
+                    &cleaned,
+                    13.0,
+                    19.0,
+                    Weight::Regular,
+                    ds.cs.neutral.text_low(),
+                    trace_w,
+                    24,
+                    false,
+                    false,
+                );
+                h += tm.box_rect.height().max(18.0);
+            }
+            if let Some(th) = thought {
+                h += next_gap(false);
+                let cleaned = comments::strip_inline_markdown(th.text.trim());
+                let (_, tm) = prepare_custom(
+                    ctx,
+                    &cleaned,
+                    13.0,
+                    19.0,
+                    Weight::Regular,
+                    ds.cs.neutral.text_low(),
+                    trace_w,
+                    24,
+                    false,
+                    false,
+                );
+                h += tm.box_rect.height().max(18.0);
+            }
+        }
+
+        // 3. Assistant answer
+        let answer = match live.filter(|w| !w.thinking) {
+            Some(w) => w.text.as_str(),
+            None => row.view.answer.as_str(),
+        };
+        if !answer.trim().is_empty() {
+            h += answer_transition_gap(trace_expanded);
+            h += row.answer.height(answer, col_w);
+        }
+
+        // 4. Optional failure callout
+        if matches!(state, State::Ended(Outcome::Failed))
+            && row.view.ended.as_ref().and_then(|e| e.detail.as_deref()).is_some()
+        {
+            h += 8.0 + 56.0;
+        }
+
+        // 5. Optional comment reply strip or inline drawer
+        let turn_threads = comments_by_turn.get(&row_id).map(Vec::as_slice).unwrap_or(&[]);
+        let show_inline = !wide_sidecar_capable && inline_expanded_turn == Some(row_id);
+        if show_inline {
+            h += 180.0;
+        } else if !turn_threads.is_empty() {
+            h += 10.0 + 28.0;
+        }
+
+        if idx + 1 < n_rows {
+            h += TURN_GAP;
+        }
+    }
+
+    h + 18.0
 }
 
 /// Render a live `.thread` document inside `rect` using Lockbook's Design System.
@@ -270,6 +460,7 @@ pub fn show(
     );
     let strips_h = strips.strips_h;
     let strips_top = strips.strips_top;
+    output.dock_clearance = (rect.bottom() - strips_top).max(0.0);
 
     let turns_rect = Rect::from_min_max(rect.min, pos2(rect.right(), strips.turns_bottom));
 
@@ -292,18 +483,43 @@ pub fn show(
     let mut revealed_now = false;
     let mut scroll_out_at_bottom = following;
 
+    let scroll_id = thread.salt.with("ds_thread_scroll");
+    let scroll_measured_key = thread.salt.with("ds_thread_scroll_measured");
+    let scroll_already_measured = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(scroll_measured_key))
+        .unwrap_or(false);
+    let stick_end = reveal_target.is_none() && following;
+    let initial_content_hint = if !scroll_already_measured && stick_end && thread.rows_len() > 0 {
+        Some(measure_thread_content_height(
+            ui.ctx(),
+            ds,
+            thread,
+            col_w,
+            &comments_by_turn,
+            wide_sidecar_capable,
+            comments_state.inline_expanded_turn,
+            now_ms,
+        ))
+    } else {
+        None
+    };
+
     ui.scope_builder(UiBuilder::new().max_rect(turns_rect), |ui| {
         ui.set_clip_rect(turns_rect.intersect(ui.clip_rect()));
-        let sv = ScrollView::vertical(&ds.cs, ds.el(), thread.salt.with("ds_thread_scroll"))
+        let mut sv_builder = ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
             .extent(Extent::Fill)
             .cross(turns_rect.width())
             .ground(ds.cs.neutral.app_bg())
             .edges(Edge::Open, Edge::Open)
             .tail(false)
             .keyboard_nav(false)
-            .stick_end(reveal_target.is_none() && following)
-            .scroll_to(to_newest.map(|_| f32::INFINITY))
-            .show(ui, |ui, port| {
+            .stick_end(stick_end)
+            .scroll_to(to_newest.map(|_| f32::INFINITY));
+        if let Some(hint_h) = initial_content_hint {
+            sv_builder = sv_builder.content_hint(hint_h);
+        }
+        let sv = sv_builder.show(ui, |ui, port| {
                 ui.add_space(20.0);
 
                 // Center inner column inside ScrollView.
@@ -447,6 +663,8 @@ pub fn show(
 
         scroll_out_at_bottom = sv.offset >= sv.limit - 4.0;
     });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(scroll_measured_key, true));
 
     if revealed_now {
         thread.take_reveal_turn();
@@ -997,9 +1215,11 @@ fn paint_turn(
         paint_on_baseline(ui.painter(), sm_sh, sm_m, sr.left() + 5.0, f_cy + sm_m.ascender_h * 0.5);
     }
 
+    let mut model_badge_w = 0.0_f32;
     if let Some((m_sh, m_m)) = model_shaped {
         let m_w = m_m.box_rect.width();
         if fold_r.right() + 12.0 + m_w <= header_r.right() {
+            model_badge_w = m_w;
             paint_on_baseline(
                 ui.painter(),
                 m_sh,
@@ -1098,13 +1318,11 @@ fn paint_turn(
             row.answer
                 .show(&mut md_ui, salt.with("ds_answer"), answer, ans_r.min, col_w);
 
-            // Quiet 2-icon hover pill (`💬 | 🔗`) floating cleanly above top-right of answer (`TC1`).
-            let pill_w = 56.0;
-            let pill_h = 26.0;
-            let pill_r = Rect::from_min_size(
-                pos2(ans_r.right() - pill_w, ans_r.top() - pill_h - 4.0),
-                vec2(pill_w, pill_h),
-            );
+            // Quiet 2-icon hover pill (`💬 | 🔗`): placed to the left of the model badge with a
+            // `10pt` gap on the trace header row (when collapsed) or right-aligned above the
+            // answer (when trace is expanded) so it NEVER covers `Fable 5.2` (`M14`).
+            let pill_r =
+                answer_hover_pill_rect(header_r, fold_r, model_badge_w, ans_r, trace_expanded);
             let hover_zone = ans_r.union(pill_r).expand(6.0);
             if ui.rect_contains_pointer(hover_zone) {
                 let selected = row.answer.selected().trim();
@@ -1143,11 +1361,12 @@ fn paint_turn(
         );
     }
 
-    // Deep-link `#msg=<turn_id>` arrival wash cradling the turn, fading smoothly over ~2.5s (`TC4`).
+    // Deep-link `#msg=<turn_id>` arrival wash cradling the turn with crisp vertical clearance
+    // so it doesn't butt against the trace header above or reply strip below (`TC4`, `L20`).
     if let Some(slot) = wash_slot {
         let amber_scale = ds.cs.scale(Hue::Yellow);
         let amber = amber_scale.solid();
-        let cradle = focus_rect.expand2(vec2(10.0, 8.0));
+        let cradle = focus_rect.expand2(vec2(10.0, 4.0));
         let cr = CornerRadius::same(8);
         ui.painter().set(
             slot,
@@ -1173,6 +1392,38 @@ fn paint_turn(
     }
 
     hover_action
+}
+
+/// Position the answer's `💬 | 🔗` hover pill so it NEVER overlaps the right-aligned
+/// model badge on the trace header row (`M14`):
+/// - Collapsed trace: left of the model badge with a `10pt` gap on `header_r` (falling back
+///   to the bottom-right edge of the answer if the column is too narrow).
+/// - Expanded trace: right-aligned cleanly above `ans_r` (well below `header_r`).
+fn answer_hover_pill_rect(
+    header_r: Rect, fold_r: Rect, model_badge_w: f32, ans_r: Rect, trace_expanded: bool,
+) -> Rect {
+    let pill_w = 56.0;
+    let pill_h = 26.0;
+    if trace_expanded {
+        return Rect::from_min_size(
+            pos2(ans_r.right() - pill_w, ans_r.top() - pill_h - 4.0),
+            vec2(pill_w, pill_h),
+        );
+    }
+    let right_edge = if model_badge_w > 0.0 {
+        header_r.right() - model_badge_w - 10.0
+    } else {
+        header_r.right()
+    };
+    let pill_left = right_edge - pill_w;
+    if pill_left >= fold_r.right() + 8.0 {
+        Rect::from_min_size(
+            pos2(pill_left, header_r.center().y - pill_h * 0.5),
+            vec2(pill_w, pill_h),
+        )
+    } else {
+        Rect::from_min_size(pos2(ans_r.right() - pill_w, ans_r.bottom() + 4.0), vec2(pill_w, pill_h))
+    }
 }
 
 /// Quiet 2-icon hover pill (`💬 Comment | 🔗 Copy link`) using DS surface styling (`TC1`/`TC2`).
@@ -1397,9 +1648,10 @@ fn paint_turn_reply_strip(
 }
 
 fn paint_trace_prose(ui: &mut Ui, ds: &DesktopDs, text: &str, width: f32) {
+    let cleaned = comments::strip_inline_markdown(text);
     let (sh, m) = prepare_custom(
         ui.ctx(),
-        text,
+        &cleaned,
         13.0,
         19.0,
         Weight::Regular,
@@ -2801,5 +3053,35 @@ mod tests {
         render_shot(&ctx, &mut egui_renderer, &mut app, 10, "thread_dark_empty.png");
 
         let _ = (Destination::File(thread_file.id),);
+    }
+
+    #[test]
+    fn answer_hover_pill_clears_model_badge_by_ten_pts() {
+        let header_r = Rect::from_min_size(pos2(100.0, 200.0), vec2(720.0, 26.0));
+        let fold_r = Rect::from_min_size(pos2(100.0, 200.0), vec2(210.0, 26.0));
+        let model_w = 56.0;
+        let model_r = Rect::from_min_size(
+            pos2(header_r.right() - model_w, header_r.top()),
+            vec2(model_w, header_r.height()),
+        );
+        let ans_r = Rect::from_min_size(pos2(100.0, 234.0), vec2(720.0, 140.0));
+
+        // Collapsed trace: pill sits on the header row 10pt left of the model badge (`M14`).
+        let pill = answer_hover_pill_rect(header_r, fold_r, model_w, ans_r, false);
+        assert!(
+            pill.right() <= model_r.left() - 9.9,
+            "pill {pill:?} must clear model badge {model_r:?} by 10pt"
+        );
+        assert!(pill.left() >= fold_r.right() + 8.0);
+        assert!(!pill.intersects(model_r));
+
+        // Very narrow column where header row has no room: falls back to bottom edge of answer.
+        let narrow_header = Rect::from_min_size(pos2(100.0, 200.0), vec2(240.0, 26.0));
+        let narrow_fold = Rect::from_min_size(pos2(100.0, 200.0), vec2(170.0, 26.0));
+        let narrow_ans = Rect::from_min_size(pos2(100.0, 234.0), vec2(240.0, 100.0));
+        let narrow_pill =
+            answer_hover_pill_rect(narrow_header, narrow_fold, model_w, narrow_ans, false);
+        assert_eq!(narrow_pill.top(), narrow_ans.bottom() + 4.0);
+        assert!(!narrow_pill.intersects(narrow_header));
     }
 }
