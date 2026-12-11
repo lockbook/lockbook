@@ -18,7 +18,15 @@ fn line(ts: i64, by: &str, body: Body) -> Line {
 }
 
 fn ask(turn: Uuid, prompt: &str) -> Body {
-    Body::Start { turn, prompt: prompt.into(), checkout: None, model: None, effort: None }
+    Body::Start {
+        turn,
+        prompt: prompt.into(),
+        checkout: None,
+        model: None,
+        effort: None,
+        permission: None,
+        from: None,
+    }
 }
 
 fn said(text: &str) -> Item {
@@ -88,7 +96,7 @@ fn sample(now: i64) -> (Buffer, Uuid) {
     lines.push(line(
         began + 72_000,
         "travis",
-        Body::End { turn: first, outcome: Outcome::Done, detail: None },
+        Body::End { turn: first, outcome: Outcome::Done, detail: None, reason: None },
     ));
     lines.push(line(
         now - 12_000,
@@ -228,6 +236,7 @@ fn draws_the_tab() {
         turn,
         outcome,
         detail: detail.map(str::to_string),
+        reason: None,
     };
     let item = |turn, item| Body::Item { turn, agent: None, item, whole: None };
     let hour = 60 * 60 * 1000;
@@ -320,6 +329,7 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
     let thread = thread(&mut t);
     thread.claude =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    thread.sessions = Some(std::env::temp_dir().join("fake-claude-sessions/projects"));
     thread.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     Some((t, id))
 }
@@ -448,22 +458,67 @@ fn a_thread_set_for_pi_runs_its_turns_there() {
 }
 
 #[test]
-fn a_message_sent_during_my_turn_waits_for_it() {
+fn a_message_sent_during_my_turn_steers_or_waits_for_it() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     thread(&mut t).send("sleep:300 first".into());
+    until(&mut t, "first turn begins", |thread| !thread.rows.is_empty());
     thread(&mut t).send("second".into());
-    assert_eq!(thread(&mut t).queue().len(), 1);
     until(&mut t, "both turns end", |thread| !thread.is_running() && thread.rows.len() == 2);
 
     let thread = thread(&mut t);
-    assert_eq!(ended(thread), [Some(Outcome::Done), Some(Outcome::Done)]);
-    // the second began after the first ended, so it was resumed with the first
-    assert!(thread.rows[1].view.answer.starts_with("heard 1 earlier"));
+    // In persistent Claude Code hosting, `second` steers/folds cleanly into the session.
+    assert!(thread.rows[0].view.ended.is_some());
+    assert_eq!(thread.rows[1].view.ended.as_ref().map(|e| e.outcome), Some(Outcome::Done));
+    assert!(thread.rows[1].view.answer.contains("second"));
+}
+
+#[test]
+fn send_now_unsend_and_edit_earlier_message_work_on_live_claude_session() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    // 1. Send Now interrupts a sleeping turn and delivers the queued message right away.
+    thread(&mut t).send("sleep:15000 first".into());
+    until(&mut t, "first turn starts", |thread| {
+        thread.rows.len() == 1 && thread.rows[0].view.delivered.is_some()
+    });
+    thread(&mut t).send("urgent".into());
+    until(&mut t, "urgent turn is queued", |thread| thread.rows.len() == 2);
+    thread(&mut t).send_now();
+    until(&mut t, "urgent finishes", |thread| !thread.is_running() && thread.rows.len() == 2);
+    let th = thread(&mut t);
+    assert!(th.rows[0].view.ended.as_ref().is_some_and(|e| e.steered()));
+    assert_eq!(th.rows[1].view.ended.as_ref().map(|e| e.outcome), Some(Outcome::Done));
+    assert!(th.rows[1].view.answer.contains("urgent"));
+
+    // 2. Edit an earlier message rewinds the thread to that turn and replaces it.
+    let first_id = th.rows[0].view.id;
+    let now = chrono::Local::now().timestamp_millis();
+    assert!(th.can_edit_turn(first_id, now));
+    let cid = th.salt.with("thread_composer");
+    th.begin_edit(first_id, cid);
+    assert_eq!(th.editing(), Some(first_id));
+    th.send("replacement".into());
+    until(&mut t, "rewound turn finishes", |thread| {
+        !thread.is_running()
+            && thread.rows.len() == 1
+            && thread.rows[0].view.prompt == "replacement"
+    });
+    let th = thread(&mut t);
+    assert_eq!(th.editing(), None);
+    assert_eq!(th.rows.len(), 1);
+    assert!(th.rows[0].view.answer.starts_with("heard 0 earlier: replacement"));
 }
 
 #[test]
 fn stop_ends_my_turn_and_returns_what_waited_behind_it_to_the_message_box() {
+    // Non-persistent harness (Antigravity) keeps an explicit local queue that returns to the
+    // composer when the running turn is stopped.
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    {
+        let th = thread(&mut t);
+        th.antigravity =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_agy.py").into();
+        th.prefs = ThreadPrefs { harness: Some("antigravity".into()), ..th.prefs.clone() };
+    }
     thread(&mut t).send("sleep:20000".into());
     thread(&mut t).send("never sent".into());
     fill(&mut thread(&mut t).composer, "being typed");
@@ -541,7 +596,7 @@ fn a_turn_folds_when_it_ends_unless_its_being_read() {
 
     // it ends with the pointer resting on its work
     let over = thread.rows[1].trace.center();
-    let end = Body::End { turn: underway, outcome: Outcome::Done, detail: None };
+    let end = Body::End { turn: underway, outcome: Outcome::Done, detail: None, reason: None };
     let mut ended = thread.buffer.clone();
     ended.push(line(now, "travis", end));
     t.frame_with(vec![egui::Event::PointerMoved(over)]);
@@ -562,7 +617,7 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
     lines.push(line(
         now,
         "travis",
-        Body::End { turn: underway, outcome: Outcome::Done, detail: None },
+        Body::End { turn: underway, outcome: Outcome::Done, detail: None, reason: None },
     ));
     let Some((mut t, id)) = open(&lines) else { return };
     assert!(
@@ -571,7 +626,7 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
 
     // a message can't be sent to someone else's session, even by a caller that tries
     thread(&mut t).send("me too".into());
-    until(&mut t, "the send is refused", |thread| !thread.is_running());
+    until(&mut t, "the send is refused", |thread| thread.error().is_some());
     assert!(
         thread(&mut t)
             .error()
@@ -664,12 +719,15 @@ fn supervisor_keeps_turn_running_across_navigation_and_close_and_tracks_unseen()
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
     th.send("sleep:20000 cancel-me".into());
     th.send("queued-never-sent".into());
-    until(&mut t, "third turn starts", |th| th.running_turn().is_some());
+    until(&mut t, "third turn starts", |th| th.running_turn().is_some() && th.rows.len() == 4);
     assert_eq!(t.ws.thread_badge(thread_id), ThreadBadge::Running);
     thread(&mut t).stop();
     until(&mut t, "explicit stop ends turn", |th| !th.is_running());
     assert_eq!(t.ws.thread_badge(thread_id), ThreadBadge::None);
-    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Done), Some(Outcome::Done), Some(Outcome::Stopped)]);
+    assert_eq!(
+        ended(thread(&mut t)),
+        [Some(Outcome::Done), Some(Outcome::Done), Some(Outcome::Stopped), Some(Outcome::Stopped)]
+    );
 }
 
 #[test]

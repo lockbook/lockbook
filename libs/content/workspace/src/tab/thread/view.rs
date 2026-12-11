@@ -244,10 +244,16 @@ impl Thread {
                 let state = self.state(view, now);
                 let took = |until: i64| duration(until - view.started);
                 let status = match (state, &view.ended) {
-                    (State::Running, _) => format!("Working for {}", took(now)),
+                    (State::Running | State::Sent, _) => format!("Working for {}", took(now)),
                     (State::Quiet, _) => format!("No word since {}", clock(view.last_activity)),
                     (State::Ended(Outcome::Done), Some(end)) => {
                         format!("Worked for {}", took(end.at))
+                    }
+                    (State::Ended(Outcome::Stopped), Some(end)) if end.steered() => {
+                        format!("Worked for {} until the next message", took(end.at))
+                    }
+                    (State::Ended(Outcome::Stopped), Some(end)) if end.lost() => {
+                        format!("Cut off · last heard {}", clock(view.last_activity))
                     }
                     (State::Ended(Outcome::Stopped), Some(end)) => {
                         format!("Stopped after {}", took(end.at))
@@ -332,7 +338,7 @@ impl Thread {
                         let agent = self.harness().label();
                         for at in 0..self.rows.len() {
                             let state = self.state(&self.rows[at].view, now);
-                            running |= state == State::Running;
+                            running |= matches!(state, State::Running | State::Sent);
                             let id = self.rows[at].view.id;
                             let writing = self.writing.as_ref().filter(|w| w.turn == id);
                             let salt = self.salt.with(id);
@@ -825,9 +831,15 @@ impl Turn<'_> {
 
         let took = |until: i64| duration(until - view.started);
         let label = match (self.state, &view.ended) {
-            (State::Running, _) => format!("Working for {}", took(self.now)),
+            (State::Running | State::Sent, _) => format!("Working for {}", took(self.now)),
             (State::Quiet, _) => format!("No word since {}", clock(view.last_activity)),
             (State::Ended(Outcome::Done), Some(end)) => format!("Worked for {}", took(end.at)),
+            (State::Ended(Outcome::Stopped), Some(end)) if end.steered() => {
+                format!("Worked for {} until the next message", took(end.at))
+            }
+            (State::Ended(Outcome::Stopped), Some(end)) if end.lost() => {
+                format!("Cut off when its session closed · last heard {}", clock(view.last_activity))
+            }
             (State::Ended(Outcome::Stopped), Some(end)) => {
                 format!("Stopped after {}", took(end.at))
             }
@@ -926,10 +938,9 @@ impl Turn<'_> {
         let t = self.t;
         let dim = t.neutral_fg_secondary();
         // a call the turn never finished isn't still going once the turn isn't
-        let settled = Tool { done: true, ..tool.clone() };
-        let verb = if self.state == State::Running { tool.verb() } else { settled.verb() };
+        let verb = if self.state == State::Running { tool.verb() } else { tool.verb_after() };
         let ink = if tool.failed { t.danger() } else { dim };
-        let verb = GlyphonLabel::new_rich(vec![(verb, true)], ink)
+        let verb = GlyphonLabel::new_rich(vec![(verb.as_str(), true)], ink)
             .font_size(TRACE_SIZE)
             .build(ui.ctx());
         let height = verb.size.y;

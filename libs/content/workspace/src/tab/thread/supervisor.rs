@@ -1,8 +1,9 @@
 //! Workspace-owned runtime supervisor for `.thread` agent sessions.
 //!
-//! Owns active turns, streaming `Writing` state, queued follow-ups, errors,
-//! in-flight forks, and unseen completion badges keyed by `.thread` file id so
-//! navigating away from or closing a `.thread` tab never cancels a running turn.
+//! Owns active turns (both persistent live Claude Code sessions via `lb_thread::host`
+//! and single-turn runs for other harnesses), streaming `Writing` state, queued follow-ups,
+//! errors, crash recovery, in-flight forks, and unseen completion badges keyed by `.thread`
+//! file id so navigating away from or closing a `.thread` tab never cancels a running turn.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -11,8 +12,9 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Line, Outcome};
-use lb_thread::{Event, Harness, Options, Writing};
+use lb_thread::{Command, Event, Harness, Options, Writing};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::workspace::{ThreadBadge, ThreadPrefs, WsPersistentStore};
 
@@ -23,6 +25,7 @@ pub(crate) struct RunConfig {
     pub dir: PathBuf,
     pub harness: Harness,
     pub program: PathBuf,
+    pub sessions: Option<PathBuf>,
     pub device: String,
     pub prefs: ThreadPrefs,
 }
@@ -33,6 +36,9 @@ pub(crate) struct RunConfig {
 pub(crate) struct SessionSnapshot {
     pub is_running: bool,
     pub running_turn: Option<Uuid>,
+    pub open_turns: HashSet<Uuid>,
+    pub has_live_host: bool,
+    pub is_recovering: bool,
     pub is_forking: bool,
     pub writing: Option<Writing>,
     pub error: Option<String>,
@@ -50,7 +56,7 @@ pub struct PumpOutcome {
     pub unseen_changed: bool,
 }
 
-/// A turn running on this device.
+/// A single-turn run for non-persistent harnesses (Antigravity, Grok Build, Pi, Lockbook).
 struct Run {
     /// Known once its first line is written.
     turn: Option<Uuid>,
@@ -65,14 +71,36 @@ enum Ran {
     Done(Result<Outcome, String>),
 }
 
+/// A persistent live Claude Code session hosted via `lb_thread::host`.
+struct LiveHost {
+    commands: UnboundedSender<Command>,
+    rx: Receiver<HostRan>,
+    open: HashSet<Uuid>,
+    /// Sends dispatched to the host whose `Body::Start` has not yet been received.
+    pending_sends: usize,
+}
+
+enum HostRan {
+    Event(Box<Event>),
+    Done(Result<(), String>),
+}
+
 #[derive(Default)]
 struct ThreadSession {
-    /// Messages sent while a turn of mine runs, each sent as the one before it ends.
+    /// Messages sent while a single-turn harness runs, each sent as the one before it ends.
     queue: VecDeque<String>,
     /// Messages that waited behind a turn which was stopped or failed. They aren't sent, and
     /// they were typed all the same: the thread's tab takes them back into its message box.
     returned: Vec<String>,
+    /// Persistent live session for Claude Code (supports steering, Send Now, Unsend, Rewind).
+    live_host: Option<LiveHost>,
+    /// Single-turn run for other harnesses (and synthetic preview states).
     run: Option<Run>,
+    /// When true, stopping a single-turn run promotes the next queued message immediately
+    /// instead of returning the queue to the composer.
+    promote_next: bool,
+    /// Background recovery checking for orphaned turns/tasks left by a crashed host.
+    recovering: Option<Receiver<Vec<Line>>>,
     /// The part of the reply being written now.
     writing: Option<Writing>,
     /// What went wrong last, until dismissed or the next send.
@@ -89,6 +117,16 @@ struct ThreadSession {
     /// Set when the user explicitly clicked Stop so a user-requested stop does
     /// not raise an unseen notification if the user navigates away before exit.
     user_stopped: bool,
+}
+
+impl ThreadSession {
+    fn is_actively_running(&self) -> bool {
+        self.run.is_some()
+            || self
+                .live_host
+                .as_ref()
+                .is_some_and(|h| !h.open.is_empty() || h.pending_sends > 0)
+    }
 }
 
 /// Owns all live `.thread` execution state for a [`crate::workspace::Workspace`].
@@ -112,7 +150,7 @@ impl ThreadSupervisor {
     /// while a turn is actively running or queued on this device.
     pub fn badge(&self, id: Uuid) -> ThreadBadge {
         if let Some(session) = self.sessions.get(&id) {
-            if session.run.is_some() || !session.queue.is_empty() {
+            if session.is_actively_running() || !session.queue.is_empty() {
                 return ThreadBadge::Running;
             }
         }
@@ -146,16 +184,120 @@ impl ThreadSupervisor {
     }
 
     pub(crate) fn send(&mut self, id: Uuid, text: String, config: Option<RunConfig>) {
-        let session = self.sessions.entry(id).or_default();
-        session.error = None;
-        if let Some(cfg) = config {
-            session.run_config = Some(cfg);
+        self.send_with_rewind(id, None, text, config);
+    }
+
+    /// Rewind a Claude Code session to `rewind_turn` (setting it and everything after it aside)
+    /// and send `text` in its place.
+    pub(crate) fn rewind_and_send(
+        &mut self, id: Uuid, rewind_turn: Uuid, text: String, config: Option<RunConfig>,
+    ) {
+        self.send_with_rewind(id, Some(rewind_turn), text, config);
+    }
+
+    fn send_with_rewind(
+        &mut self, id: Uuid, rewind_turn: Option<Uuid>, text: String, config: Option<RunConfig>,
+    ) {
+        let use_live_host = {
+            let session = self.sessions.entry(id).or_default();
+            session.error = None;
+            if let Some(cfg) = config {
+                session.run_config = Some(cfg);
+            }
+            session
+                .run_config
+                .as_ref()
+                .is_some_and(|c| c.harness == Harness::ClaudeCode)
+        };
+
+        if use_live_host {
+            self.send_live_claude(id, rewind_turn, text);
+            return;
         }
-        if session.run.is_some() {
-            session.queue.push_back(text);
+
+        let is_running = self
+            .sessions
+            .get(&id)
+            .is_some_and(|s| s.run.is_some());
+        if is_running {
+            self.sessions.entry(id).or_default().queue.push_back(text);
         } else {
             self.start_turn(id, text);
         }
+    }
+
+    fn send_live_claude(&mut self, id: Uuid, rewind_turn: Option<Uuid>, prompt: String) {
+        let cfg = {
+            let session = self.sessions.entry(id).or_default();
+            match session.run_config.clone() {
+                Some(cfg) => cfg,
+                None => {
+                    session.error = Some("Choose a folder for turns to run in.".into());
+                    return;
+                }
+            }
+        };
+
+        let mut cmds: Vec<Command> = Vec::with_capacity(2);
+        if let Some(turn) = rewind_turn {
+            cmds.push(Command::Rewind(turn));
+        }
+        cmds.push(Command::Send {
+            prompt,
+            model: cfg.prefs.model.clone(),
+            effort: cfg.prefs.effort.clone(),
+            permission_mode: cfg.prefs.permission.clone(),
+        });
+
+        let session = self.sessions.entry(id).or_default();
+        session.user_stopped = false;
+        let sent = session.live_host.as_mut().is_some_and(|host| {
+            let ok = cmds.iter().all(|c| host.commands.send(c.clone()).is_ok());
+            if ok {
+                host.pending_sends += 1;
+            }
+            ok
+        });
+        if !sent {
+            let mut host = self.spawn_live_host(id, &cfg);
+            for c in cmds {
+                let _ = host.commands.send(c);
+            }
+            host.pending_sends += 1;
+            self.sessions.entry(id).or_default().live_host = Some(host);
+        }
+    }
+
+    fn spawn_live_host(&self, id: Uuid, cfg: &RunConfig) -> LiveHost {
+        let mut opts = Options::with(Harness::ClaudeCode, cfg.dir.clone());
+        opts.program = cfg.program.clone();
+        if let Some(sessions) = &cfg.sessions {
+            opts.sessions = sessions.clone();
+        }
+        opts.device = cfg.device.clone();
+
+        let (tx, rx) = channel();
+        let (commands, taken) = unbounded_channel();
+        let (lb, ctx) = (self.core.async_lb().clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let said = |ran: HostRan| {
+                let _ = tx.send(ran);
+                ctx.request_repaint();
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let result = match runtime {
+                Ok(runtime) => runtime
+                    .block_on(lb_thread::host(&lb, id, &opts, taken, |event| {
+                        said(HostRan::Event(Box::new(event)))
+                    }))
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            said(HostRan::Done(result));
+        });
+        LiveHost { commands, rx, open: HashSet::new(), pending_sends: 0 }
     }
 
     fn start_turn(&mut self, id: Uuid, prompt: String) {
@@ -186,8 +328,7 @@ impl ThreadSupervisor {
                 let _ = tx.send(ran);
                 ctx.request_repaint();
             };
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build();
             let heard = |event| said(Ran::Event(event));
@@ -221,6 +362,7 @@ impl ThreadSupervisor {
 
         let session = self.sessions.entry(id).or_default();
         session.user_stopped = false;
+        session.promote_next = false;
         session.run = Some(Run { turn: None, rx, _keep_alive: None, stop });
     }
 
@@ -232,12 +374,85 @@ impl ThreadSupervisor {
         }
     }
 
+    /// Steer / send the next queued message immediately, interrupting the active turn.
+    pub(crate) fn send_now(&mut self, id: Uuid) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some(host) = &session.live_host {
+                let _ = host.commands.send(Command::SendNow);
+                return;
+            }
+            if session.run.is_some() && !session.queue.is_empty() {
+                session.promote_next = true;
+                if let Some(run) = &session.run {
+                    run.stop.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Promote a specific queued index to the front and send it immediately (for single-turn
+    /// harnesses with an explicit local queue).
+    pub(crate) fn send_queued_now(&mut self, id: Uuid, index: usize) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if index > 0 && index < session.queue.len() {
+                if let Some(msg) = session.queue.remove(index) {
+                    session.queue.push_front(msg);
+                }
+            }
+        }
+        self.send_now(id);
+    }
+
+    /// Cancel a queued (not yet delivered) turn inside a live Claude Code session.
+    pub(crate) fn unsend(&mut self, id: Uuid, turn: Uuid) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some(host) = &session.live_host {
+                let _ = host.commands.send(Command::Unsend(turn));
+            }
+        }
+    }
+
+    /// Stop a background task running inside a live Claude Code session.
+    pub(crate) fn stop_task(&mut self, id: Uuid, task: String) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some(host) = &session.live_host {
+                let _ = host.commands.send(Command::StopTask(task));
+            }
+        }
+    }
+
+    /// Check for orphaned open turns / running tasks left by a crashed host on this device.
+    pub(crate) fn recover(&mut self, id: Uuid, device: String) {
+        let session = self.sessions.entry(id).or_default();
+        if session.live_host.is_some() || session.run.is_some() || session.recovering.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (lb, ctx) = (self.core.async_lb().clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let lines = match runtime {
+                Ok(runtime) => runtime.block_on(lb_thread::recover(&lb, id, &device)),
+                Err(err) => Err(lb_thread::Error::Io(err)),
+            };
+            let _ = tx.send(lines.unwrap_or_default());
+            ctx.request_repaint();
+        });
+        session.recovering = Some(rx);
+    }
+
     /// Explicitly stop an active run for `id`. What was queued behind it isn't sent; it goes
     /// back to the message box.
     pub fn stop(&mut self, id: Uuid) {
         if let Some(session) = self.sessions.get_mut(&id) {
             session.returned.extend(session.queue.drain(..));
             session.user_stopped = true;
+            session.promote_next = false;
+            if let Some(host) = &session.live_host {
+                let _ = host.commands.send(Command::Stop);
+            }
             if let Some(run) = &session.run {
                 // a permit, so a stop that comes before the turn listens for one still lands
                 run.stop.notify_one();
@@ -249,6 +464,9 @@ impl ThreadSupervisor {
     pub fn stop_and_clear(&mut self, id: Uuid) {
         if let Some(mut session) = self.sessions.remove(&id) {
             session.queue.clear();
+            if let Some(host) = &session.live_host {
+                let _ = host.commands.send(Command::Close);
+            }
             if let Some(run) = &session.run {
                 run.stop.notify_one();
             }
@@ -260,6 +478,9 @@ impl ThreadSupervisor {
     pub fn stop_all(&mut self) {
         for session in self.sessions.values_mut() {
             session.queue.clear();
+            if let Some(host) = &session.live_host {
+                let _ = host.commands.send(Command::Close);
+            }
             if let Some(run) = &session.run {
                 run.stop.notify_one();
             }
@@ -357,9 +578,32 @@ impl ThreadSupervisor {
         let Some(session) = self.sessions.get(&id) else {
             return SessionSnapshot::default();
         };
+        let mut open_turns = session
+            .live_host
+            .as_ref()
+            .map(|h| h.open.clone())
+            .unwrap_or_default();
+        if let Some(turn) = session.run.as_ref().and_then(|r| r.turn) {
+            open_turns.insert(turn);
+        }
+        let running_turn = session
+            .run
+            .as_ref()
+            .and_then(|r| r.turn)
+            .or_else(|| {
+                session
+                    .writing
+                    .as_ref()
+                    .map(|w| w.turn)
+                    .filter(|t| open_turns.contains(t))
+            })
+            .or_else(|| open_turns.iter().next().copied());
         SessionSnapshot {
-            is_running: session.run.is_some(),
-            running_turn: session.run.as_ref().and_then(|r| r.turn),
+            is_running: session.is_actively_running(),
+            running_turn,
+            open_turns,
+            has_live_host: session.live_host.is_some(),
+            is_recovering: session.recovering.is_some(),
             is_forking: session.forking.is_some(),
             writing: session.writing.clone(),
             error: session.error.clone(),
@@ -375,7 +619,7 @@ impl ThreadSupervisor {
         Some((session.lines_version, session.live_lines.clone()))
     }
 
-    /// Pump a single thread's active run and fork task.
+    /// Pump a single thread's active run, live host, recovery, and fork task.
     pub fn pump_one(&mut self, id: Uuid, is_active: bool) -> PumpOutcome {
         let mut out = PumpOutcome::default();
         self.pump_id(id, is_active, &mut out);
@@ -401,9 +645,71 @@ impl ThreadSupervisor {
 
     fn pump_id(&mut self, id: Uuid, is_active: bool, out: &mut PumpOutcome) {
         let mut done: Option<Result<Outcome, String>> = None;
+        let mut host_done: Option<Result<(), String>> = None;
+        let mut host_turn_finished = false;
+        let mut host_user_stopped = false;
         let mut fork_done: Option<Result<Uuid, String>> = None;
+        let mut recovered_lines: Option<Vec<Line>> = None;
 
         if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some(host) = &mut session.live_host {
+                loop {
+                    match host.rx.try_recv() {
+                        Ok(HostRan::Event(event)) => match *event {
+                            Event::Line(line) => {
+                                match &line.body {
+                                    Body::Start { turn, .. } => {
+                                        host.open.insert(*turn);
+                                        host.pending_sends = host.pending_sends.saturating_sub(1);
+                                    }
+                                    Body::End { turn, outcome, .. } => {
+                                        host.open.remove(turn);
+                                        if session
+                                            .writing
+                                            .as_ref()
+                                            .is_some_and(|w| w.turn == *turn)
+                                        {
+                                            session.writing = None;
+                                        }
+                                        if host.open.is_empty() && host.pending_sends == 0 {
+                                            host_turn_finished = true;
+                                            host_user_stopped = session.user_stopped
+                                                && *outcome == Outcome::Stopped;
+                                            session.user_stopped = false;
+                                        }
+                                    }
+                                    Body::Rewind { turn } => {
+                                        host.open.remove(turn);
+                                    }
+                                    _ => {}
+                                }
+                                if session.writing.as_ref().is_some_and(|w| w.done) {
+                                    session.writing = None;
+                                }
+                                if !session.live_lines.iter().any(|known| known.id == line.id) {
+                                    session.live_lines.push(line);
+                                    session.lines_version =
+                                        session.lines_version.wrapping_add(1);
+                                }
+                            }
+                            Event::Writing(writing) => {
+                                session.writing = Some(writing);
+                            }
+                        },
+                        Ok(HostRan::Done(result)) => {
+                            host_done = Some(result);
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            host_done =
+                                Some(Err("The session stopped without saying why.".into()));
+                            break;
+                        }
+                    }
+                }
+            }
+
             if let Some(run) = &mut session.run {
                 loop {
                     match run.rx.try_recv() {
@@ -435,6 +741,14 @@ impl ThreadSupervisor {
                 }
             }
 
+            if let Some(rx) = &session.recovering {
+                match rx.try_recv() {
+                    Ok(lines) => recovered_lines = Some(lines),
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => recovered_lines = Some(Vec::new()),
+                }
+            }
+
             if let Some(rx) = &session.forking {
                 match rx.try_recv() {
                     Ok(res) => fork_done = Some(res),
@@ -446,15 +760,54 @@ impl ThreadSupervisor {
             }
         }
 
+        if let Some(lines) = recovered_lines {
+            let session = self.sessions.entry(id).or_default();
+            session.recovering = None;
+            for line in lines {
+                if !session.live_lines.iter().any(|known| known.id == line.id) {
+                    session.live_lines.push(line);
+                    session.lines_version = session.lines_version.wrapping_add(1);
+                }
+            }
+        }
+
+        if host_turn_finished && !is_active && !host_user_stopped {
+            out.unseen_changed |= self.mark_unseen(id);
+        }
+
+        if let Some(result) = host_done {
+            let (device, host_errored) = {
+                let session = self.sessions.entry(id).or_default();
+                session.live_host = None;
+                session.writing = None;
+                let errored = if let Err(err) = result {
+                    session.error = Some(err);
+                    true
+                } else {
+                    false
+                };
+                (session.run_config.as_ref().map(|c| c.device.clone()), errored)
+            };
+            if host_errored && !is_active {
+                out.unseen_changed |= self.mark_unseen(id);
+            }
+            if let Some(device) = device {
+                self.recover(id, device);
+            }
+        }
+
         if let Some(result) = done {
             let (next, user_stopped) = {
                 let session = self.sessions.entry(id).or_default();
                 session.run = None;
                 session.writing = None;
                 let user_stopped = session.user_stopped;
+                let promote = session.promote_next;
                 session.user_stopped = false;
+                session.promote_next = false;
                 let next = match &result {
                     Ok(_) => session.queue.pop_front(),
+                    Err(_) if promote => session.queue.pop_front(),
                     Err(_) => {
                         session.returned.extend(session.queue.drain(..));
                         None
@@ -464,13 +817,13 @@ impl ThreadSupervisor {
             };
 
             match (result, next) {
-                (Err(err), _) => {
+                (Err(err), None) => {
                     self.sessions.entry(id).or_default().error = Some(err);
                     if !is_active {
                         out.unseen_changed |= self.mark_unseen(id);
                     }
                 }
-                (Ok(_), Some(next_prompt)) => {
+                (_, Some(next_prompt)) => {
                     self.start_turn(id, next_prompt);
                     let started = self.sessions.get(&id).is_some_and(|s| s.run.is_some());
                     if !started && !is_active {
@@ -519,7 +872,10 @@ impl ThreadSupervisor {
         }
 
         if let Some(session) = self.sessions.get(&id) {
-            if session.run.is_some() || session.forking.is_some() {
+            if session.is_actively_running()
+                || session.forking.is_some()
+                || session.recovering.is_some()
+            {
                 out.any_active = true;
             }
         }

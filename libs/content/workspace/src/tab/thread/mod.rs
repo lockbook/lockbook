@@ -3,17 +3,19 @@
 //! tab reads it and offers a fork to continue from. Lockbook's own is kept in the thread, and
 //! takes messages on any device from anyone the thread is shared with.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, RwLock};
 
-use egui::{Id, Rect};
+use egui::{CornerRadius, Id, Key, Modifiers, Rect, Vec2};
 use lb_rs::Uuid;
+use lb_rs::model::text::offset_types::Byte;
 use lb_rs::model::thread::Buffer;
-pub use lb_rs::model::thread::Outcome;
+pub use lb_rs::model::thread::{EndReason, Outcome, TaskKind, TaskStatus};
 use lb_thread::render;
-pub use lb_thread::render::{Step, Tool, TurnView, duration, model_name};
+pub use lb_thread::render::{Part, Step, TaskView, Tool, TurnView, duration, model_name};
 pub use lb_thread::{Harness, Writing};
 
 pub const MODELS: [(&str, Option<&str>); 5] = [
@@ -100,9 +102,12 @@ pub const PERMISSIONS: [(&str, Option<&str>); 3] = [
 ];
 
 use crate::file_cache::FileCache;
+use crate::resolvers::EmbedResolver as _;
 use crate::resolvers::FileCacheLinkResolver;
-use crate::tab::TabResources;
-use crate::tab::markdown_editor::MdEdit;
+use crate::resolvers::image_embed::ImageEmbedResolver;
+use crate::tab::markdown_editor::{CommentSpanHighlight, MdEdit};
+use crate::tab::{TabResources, TextFragmentSpec};
+use crate::widgets::image_cache::ImageCache;
 use crate::workspace::{ThreadPrefs, WsPersistentStore};
 
 pub mod supervisor;
@@ -119,6 +124,9 @@ const QUIET_MS: i64 = 10 * 60 * 1000;
 /// How long what's typed in the message box can go unkept. Keeping it writes a file, so typing
 /// keeps it this often rather than on every key.
 const DRAFT_SECS: f64 = 0.8;
+const COMPOSER_IMAGE_CAP: f32 = 140.0;
+const PROMPT_IMAGE_CAP: f32 = 260.0;
+const ANSWER_IMAGE_CAP: f32 = 480.0;
 
 pub struct Thread {
     pub id: Uuid,
@@ -131,13 +139,15 @@ pub struct Thread {
 
     ctx: egui::Context,
     files: Arc<RwLock<FileCache>>,
+    images: ImageCache,
     persistence: WsPersistentStore,
     supervisor: Arc<Mutex<ThreadSupervisor>>,
     /// Who and where this is, as the thread's lines name them.
     me: String,
     device: String,
-    /// The Claude Code, Antigravity and Grok Build this device runs turns with.
+    /// The Claude Code, Antigravity, Grok Build and Pi this device runs turns with.
     claude: PathBuf,
+    sessions: Option<PathBuf>,
     antigravity: PathBuf,
     grok: PathBuf,
     pi: PathBuf,
@@ -150,7 +160,14 @@ pub struct Thread {
 
     buffer: Buffer,
     rows: Vec<Row>,
+    tasks: Vec<TaskView>,
     composer: MdEdit,
+    /// Turn being edited (sending rewinds the session to replace it and everything after).
+    editing: Option<Uuid>,
+    /// Draft held aside while editing an earlier message.
+    aside: Option<String>,
+    /// Prompt recall cursor (0 = most recent prompt by `me`).
+    recalled: Option<usize>,
     /// Where the message box's text was drawn this frame, which is where a platform's text
     /// system takes touches and keys; `None` while there is no box.
     text_rect: Option<egui::Rect>,
@@ -161,6 +178,9 @@ pub struct Thread {
     queue: VecDeque<String>,
     is_running: bool,
     running_turn: Option<Uuid>,
+    open_turns: HashSet<Uuid>,
+    has_live_host: bool,
+    is_recovering: bool,
     is_forking: bool,
     /// The part of the reply being written now.
     writing: Option<Writing>,
@@ -178,19 +198,26 @@ pub struct Thread {
     draft_kept: String,
     /// When what's typed first differed from what's kept.
     draft_changed: Option<f64>,
-    /// Pending deep-link scroll target (`#msg=<turn_uuid>` or `#msg=<1-based-index>`).
+    /// Pending deep-link scroll target (`#msg=<turn_uuid>` or `#msg=<1-based-index>`)
+    /// plus optional W3C Text-Fragment specifier.
     reveal_turn: Option<Uuid>,
+    reveal_fragment: Option<TextFragmentSpec>,
     /// Unresolved `#msg=<id>` waiting for rows (e.g. from a sync reload).
-    pending_reveal_id: Option<(String, bool)>,
-    /// Active warm-amber arrival wash `(turn_id, started_at)` lasting ~2.5s.
-    arrival_highlight: Option<(Uuid, web_time::Instant)>,
+    pending_reveal: Option<(String, Option<TextFragmentSpec>, bool)>,
+    /// Active warm-amber arrival wash `(turn_id, optional text-fragment, started_at)` lasting ~2.5s.
+    arrival_highlight: Option<(Uuid, Option<TextFragmentSpec>, web_time::Instant)>,
     /// Active deep-link target `(turn_id, 1-based turn number)` for the Object Bar chip.
     active_msg_link: Option<(Uuid, usize)>,
+    /// Optional W3C Text-Fragment associated with `active_msg_link`.
+    active_msg_fragment: Option<TextFragmentSpec>,
 }
 
 pub struct Row {
     pub view: TurnView,
+    pub prompt: Selectable,
     pub answer: Selectable,
+    /// Expanded tool call ids (plus `"{id}:all"` when "Show more lines" is toggled).
+    pub opened: HashSet<String>,
     fold: Fold,
     /// Where the open trace drew last frame.
     pub trace: Rect,
@@ -210,6 +237,27 @@ impl Row {
     pub fn set_fold_chosen(&mut self, open: bool) {
         self.fold.chosen = Some(open);
     }
+
+    pub fn is_tool_opened(&self, tool_id: &str) -> bool {
+        self.opened.contains(tool_id)
+    }
+
+    pub fn is_tool_expanded_all(&self, tool_id: &str) -> bool {
+        self.opened.contains(&format!("{tool_id}:all"))
+    }
+
+    pub fn toggle_tool(&mut self, tool_id: &str) {
+        if !self.opened.remove(tool_id) {
+            self.opened.insert(tool_id.to_string());
+        }
+    }
+
+    pub fn toggle_tool_all(&mut self, tool_id: &str) {
+        let key = format!("{tool_id}:all");
+        if !self.opened.remove(&key) {
+            self.opened.insert(key);
+        }
+    }
 }
 
 /// Whether a turn's trace shows. It stays open while the turn runs and folds once when it ends,
@@ -222,12 +270,40 @@ struct Fold {
     lingering: bool,
 }
 
+/// Lightweight cloneable handle for measuring and painting tool-call pictures without
+/// borrowing `Thread` across a `&mut Row` borrow.
+#[derive(Clone)]
+pub struct ToolPictures {
+    images: ImageCache,
+    id: Uuid,
+}
+
+impl ToolPictures {
+    /// Measure a tool-call picture at `path` (relative to this thread) fitted within `(max_w, max_h)`.
+    pub fn measure(&self, path: &str, max_w: f32, max_h: f32) -> Vec2 {
+        let resolver = ImageEmbedResolver::new(self.images.clone(), self.id);
+        let px = resolver.size(path);
+        let ppp = self.images.pixels_per_point().max(1.0);
+        let natural = Vec2::new((px.x / ppp).max(1.0), (px.y / ppp).max(1.0));
+        let scale = (max_w / natural.x).min(max_h / natural.y).min(1.0);
+        Vec2::new((natural.x * scale).max(40.0), (natural.y * scale).max(40.0))
+    }
+
+    /// Paint a tool-call picture at `path` inside `rect` with `rounding`.
+    pub fn show(&self, ui: &mut egui::Ui, path: &str, rect: Rect, rounding: CornerRadius) {
+        let resolver = ImageEmbedResolver::new(self.images.clone(), self.id);
+        resolver.show(ui, path, rect, rounding);
+    }
+}
+
 impl Thread {
     pub fn new(bytes: &[u8], id: Uuid, res: &TabResources) -> Self {
         let mut composer = MdEdit::empty(res.ctx.clone());
         composer.renderer.files = Arc::clone(&res.files);
         composer.renderer.link_resolver =
             Box::new(FileCacheLinkResolver::new(Arc::clone(&res.files), id));
+        composer.renderer.embeds = Box::new(ImageEmbedResolver::new(res.images.clone(), id));
+        composer.renderer.set_viewport_height(COMPOSER_IMAGE_CAP);
         composer.file_id = id;
         let draft = res.persistence.get_thread_draft(id);
         fill(&mut composer, &draft);
@@ -264,11 +340,13 @@ impl Thread {
             user_scrolled: false,
             ctx: res.ctx.clone(),
             files: Arc::clone(&res.files),
+            images: res.images.clone(),
             persistence: res.persistence.clone(),
             supervisor: Arc::clone(&res.threads),
             me: res.account.username.clone(),
             device: lb_thread::device_name(),
             claude: Harness::ClaudeCode.find(),
+            sessions: None,
             antigravity: Harness::Antigravity.find(),
             grok: Harness::GrokBuild.find(),
             pi: Harness::Pi.find(),
@@ -279,7 +357,11 @@ impl Thread {
                 .unwrap_or_else(|_| "/".into()),
             buffer,
             rows: Vec::new(),
+            tasks: Vec::new(),
             composer,
+            editing: None,
+            aside: None,
+            recalled: None,
             core: res.core.clone(),
             models_read: std::time::Instant::now(),
             text_rect: None,
@@ -288,6 +370,9 @@ impl Thread {
             queue: VecDeque::new(),
             is_running: false,
             running_turn: None,
+            open_turns: HashSet::new(),
+            has_live_host: false,
+            is_recovering: false,
             is_forking: false,
             writing: None,
             error: None,
@@ -298,9 +383,11 @@ impl Thread {
             draft_kept: draft,
             draft_changed: None,
             reveal_turn: None,
-            pending_reveal_id: None,
+            reveal_fragment: None,
+            pending_reveal: None,
             arrival_highlight: None,
             active_msg_link: None,
+            active_msg_fragment: None,
         };
         thread.reconcile_prefs();
         thread.forked_from = thread.buffer.fork().map(|fork| {
@@ -313,7 +400,32 @@ impl Thread {
         lockbook_models(Some(&res.core));
         thread.sync_from_supervisor();
         thread.rebuild();
+        thread.recover_if_needed();
         thread
+    }
+
+    fn recover_if_needed(&mut self) {
+        if self.harness() != Harness::ClaudeCode || self.has_live_host || self.is_running {
+            return;
+        }
+        let mine = |by: &str, device: &str| by == self.me && device == self.device;
+        let left_open = self
+            .buffer
+            .turns()
+            .iter()
+            .any(|turn| turn.is_open() && mine(&turn.start.by, &turn.start.device));
+        let left_running = self
+            .buffer
+            .tasks()
+            .iter()
+            .any(|task| task.status == TaskStatus::Running && mine(task.by, task.device));
+        if left_open || left_running {
+            self.supervisor
+                .lock()
+                .unwrap()
+                .recover(self.id, self.device.clone());
+            self.sync_from_supervisor();
+        }
     }
 
     /// Pull the latest runtime snapshot and any live lines from [`ThreadSupervisor`].
@@ -327,6 +439,9 @@ impl Thread {
         self.unqueue(returned);
         self.is_running = snap.is_running;
         self.running_turn = snap.running_turn;
+        self.open_turns = snap.open_turns;
+        self.has_live_host = snap.has_live_host;
+        self.is_recovering = snap.is_recovering;
         self.is_forking = snap.is_forking;
         self.writing = snap.writing;
         self.error = snap.error;
@@ -355,29 +470,42 @@ impl Thread {
         self.rebuild();
     }
 
+    fn make_selectable(&self, image_cap: f32) -> Selectable {
+        Selectable::new_lazy(
+            self.ctx.clone(),
+            image_cap,
+            Some((Arc::clone(&self.files), self.images.clone(), self.id)),
+        )
+    }
+
     fn rebuild(&mut self) {
         let mut rows: HashMap<Uuid, Row> = self.rows.drain(..).map(|r| (r.view.id, r)).collect();
         for view in render::turns(&self.buffer) {
             let row = match rows.remove(&view.id) {
                 Some(row) => Row { view, ..row },
-                None => {
-                    let mut answer = Selectable::new(self.ctx.clone());
-                    answer.edit.renderer.files = Arc::clone(&self.files);
-                    answer.edit.renderer.link_resolver =
-                        Box::new(FileCacheLinkResolver::new(Arc::clone(&self.files), self.id));
-                    Row { view, answer, fold: Fold::default(), trace: Rect::NOTHING }
-                }
+                None => Row {
+                    view,
+                    prompt: self.make_selectable(PROMPT_IMAGE_CAP),
+                    answer: self.make_selectable(ANSWER_IMAGE_CAP),
+                    opened: HashSet::new(),
+                    fold: Fold::default(),
+                    trace: Rect::NOTHING,
+                },
             };
             self.rows.push(row);
         }
-        if let Some((ref id, flash)) = self.pending_reveal_id.clone() {
+        self.tasks = render::tasks(&self.buffer);
+        if let Some((ref id, ref frag, flash)) = self.pending_reveal.clone() {
             if let Some((turn_id, msg_num)) = self.resolve_message_id(id) {
                 self.reveal_turn = Some(turn_id);
+                self.reveal_fragment = frag.clone();
                 self.active_msg_link = Some((turn_id, msg_num));
-                self.pending_reveal_id = None;
+                self.active_msg_fragment = frag.clone();
+                self.pending_reveal = None;
                 self.following = false;
                 if flash {
-                    self.arrival_highlight = Some((turn_id, web_time::Instant::now()));
+                    self.arrival_highlight =
+                        Some((turn_id, frag.clone(), web_time::Instant::now()));
                 }
             }
         }
@@ -388,10 +516,12 @@ impl Thread {
         }
     }
 
-    /// Sends `text`, or queues it behind the turn of mine that's running.
+    /// Sends `text`, or queues/steers it into the active session. If editing an earlier message,
+    /// rewinds the session to replace that turn and everything after it.
     pub fn send(&mut self, text: String) {
         self.reconcile_prefs();
         self.persistence.set_thread_prefs(self.id, &self.prefs);
+        self.recalled = None;
         let harness = self.harness();
         let program = match harness {
             Harness::ClaudeCode => self.claude.clone(),
@@ -404,11 +534,154 @@ impl Thread {
             dir,
             harness,
             program,
+            sessions: self.sessions.clone(),
             device: self.device.clone(),
             prefs: self.prefs.clone(),
         });
-        self.supervisor.lock().unwrap().send(self.id, text, config);
+        if let Some(rewind_turn) = self.editing.take() {
+            let draft = self.aside.take().unwrap_or_default();
+            fill(&mut self.composer, &draft);
+            self.flush_draft();
+            self.supervisor
+                .lock()
+                .unwrap()
+                .rewind_and_send(self.id, rewind_turn, text, config);
+        } else {
+            self.supervisor.lock().unwrap().send(self.id, text, config);
+        }
         self.sync_from_supervisor();
+    }
+
+    /// Begin editing an earlier turn's prompt in the composer (rewind on send).
+    pub fn begin_edit(&mut self, turn_id: Uuid, composer_id: Id) {
+        let Some(row) = self.rows.iter().find(|r| r.view.id == turn_id) else {
+            return;
+        };
+        let prompt = row.view.prompt.clone();
+        if self.editing.is_none() {
+            self.aside = Some(self.composer.renderer.buffer.current.text.clone());
+        }
+        fill(&mut self.composer, &prompt);
+        self.editing = Some(turn_id);
+        self.recalled = None;
+        self.ctx.memory_mut(|m| m.request_focus(composer_id));
+    }
+
+    /// Cancel editing an earlier message and restore the held draft.
+    pub fn cancel_edit(&mut self) {
+        if self.editing.take().is_some() {
+            let draft = self.aside.take().unwrap_or_default();
+            fill(&mut self.composer, &draft);
+            self.flush_draft();
+        }
+    }
+
+    pub fn editing(&self) -> Option<Uuid> {
+        self.editing
+    }
+
+    /// True when `turn_id` can be edited & rewound from this device (Claude Code host,
+    /// session settled, human-authored turn from this device).
+    pub fn can_edit_turn(&self, turn_id: Uuid, now_ms: i64) -> bool {
+        if self.harness() != Harness::ClaudeCode
+            || self.is_running
+            || !self.queue.is_empty()
+            || matches!(self.host(), Host::Elsewhere { .. })
+        {
+            return false;
+        }
+        let settled = self
+            .rows
+            .iter()
+            .all(|r| matches!(self.state(&r.view, now_ms), State::Ended(_)));
+        if !settled {
+            return false;
+        }
+        self.rows.iter().any(|r| {
+            r.view.id == turn_id
+                && !r.view.from_task
+                && r.view.by == self.me
+                && r.view.device == self.device
+        })
+    }
+
+    /// Recall earlier prompts sent by `me` with ArrowUp / ArrowDown when the composer is empty
+    /// or still matches the recalled prompt.
+    pub fn recall_prompt(&mut self, back: bool) -> bool {
+        let mine: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|r| !r.view.from_task && r.view.by == self.me)
+            .map(|r| r.view.prompt.clone())
+            .collect();
+        let at = |n: usize| mine.len().checked_sub(n + 1).map(|i| mine[i].clone());
+        let draft = self.composer.renderer.buffer.current.text.as_str();
+        let showing = self.recalled.and_then(at);
+        let unchanged = showing.as_deref() == Some(draft);
+        let next = match (back, self.recalled.filter(|_| unchanged)) {
+            (true, None) if draft.is_empty() => Some(0),
+            (true, Some(n)) => Some(n + 1),
+            (false, Some(0)) => {
+                self.recalled = None;
+                fill(&mut self.composer, "");
+                return true;
+            }
+            (false, Some(n)) => Some(n - 1),
+            _ => None,
+        };
+        let Some((n, prompt)) = next.and_then(|n| Some((n, at(n)?))) else {
+            return unchanged && back;
+        };
+        self.recalled = Some(n);
+        fill(&mut self.composer, &prompt);
+        true
+    }
+
+    /// Steer / send the next queued message immediately, interrupting the active turn.
+    pub fn send_now(&mut self) {
+        self.supervisor.lock().unwrap().send_now(self.id);
+        self.sync_from_supervisor();
+    }
+
+    /// Promote a specific queued message (single-turn harness queue) and send it now.
+    pub fn send_queued_now(&mut self, index: usize) {
+        self.supervisor
+            .lock()
+            .unwrap()
+            .send_queued_now(self.id, index);
+        self.sync_from_supervisor();
+    }
+
+    /// Cancel a queued (not yet delivered) turn inside a live Claude Code session.
+    pub fn unsend(&mut self, turn_id: Uuid) {
+        self.supervisor.lock().unwrap().unsend(self.id, turn_id);
+        self.sync_from_supervisor();
+    }
+
+    /// Stop a background task running inside the live session.
+    pub fn stop_task(&mut self, task_id: &str) {
+        self.supervisor
+            .lock()
+            .unwrap()
+            .stop_task(self.id, task_id.to_string());
+        self.sync_from_supervisor();
+    }
+
+    /// Lightweight handle for measuring and painting tool-call pictures alongside `&mut Row`.
+    pub fn tool_pictures(&self) -> ToolPictures {
+        ToolPictures { images: self.images.clone(), id: self.id }
+    }
+
+    /// Measure a tool-call picture at `path` (relative to this thread) fitted within `(max_w, max_h)`.
+    pub fn measure_tool_picture(&self, path: &str, max_w: f32, max_h: f32) -> Vec2 {
+        self.tool_pictures().measure(path, max_w, max_h)
+    }
+
+    /// Paint a tool-call picture at `path` inside `rect` with `rounding`.
+    pub fn show_tool_picture(
+        &self, ui: &mut egui::Ui, path: &str, rect: Rect, rounding: CornerRadius,
+    ) {
+        self.tool_pictures().show(ui, path, rect, rounding);
     }
 
     /// Whose the thread's session is. One kept in the thread is anyone's who has the thread,
@@ -487,8 +760,20 @@ impl Thread {
         self.is_running
     }
 
+    pub fn has_live_host(&self) -> bool {
+        self.has_live_host
+    }
+
+    pub fn is_open_turn(&self, turn_id: Uuid) -> bool {
+        self.open_turns.contains(&turn_id)
+    }
+
     pub fn running_turn(&self) -> Option<Uuid> {
         self.running_turn
+    }
+
+    pub fn tasks(&self) -> &[TaskView] {
+        &self.tasks
     }
 
     pub fn is_forking(&self) -> bool {
@@ -547,6 +832,10 @@ impl Thread {
         &mut self.composer
     }
 
+    pub fn composer(&self) -> &MdEdit {
+        &self.composer
+    }
+
     /// Process keyboard + workspace events for the thread composer before layout.
     /// Returns `true` if Send (Enter / Cmd+Enter) was pressed this frame.
     pub fn handle_composer_input(&mut self, ctx: &egui::Context, composer_id: Id) -> bool {
@@ -555,17 +844,38 @@ impl Thread {
             || self.composer.link_completions.active
             || self.composer.language_completions.active;
         let focused = ctx.memory(|m| m.has_focus(composer_id));
+        let composing = self.composer.renderer.ime_marked.is_some();
         let send = focused
+            && !composing
             && ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                    || (!completing && i.consume_key_exact(egui::Modifiers::NONE, egui::Key::Enter))
+                i.consume_key(Modifiers::COMMAND, Key::Enter)
+                    || (!completing && i.consume_key_exact(Modifiers::NONE, Key::Enter))
             });
+        if focused && !completing && !composing {
+            let pressed = |key: Key| ctx.input(|i| i.key_pressed(key) && i.modifiers == Modifiers::NONE);
+            let mut took = None;
+            if pressed(Key::Escape) && (self.editing.is_some() || self.is_running) {
+                if self.editing.is_some() {
+                    self.cancel_edit();
+                } else {
+                    self.stop();
+                }
+                took = Some(Key::Escape);
+            } else if pressed(Key::ArrowUp) && self.recall_prompt(true) {
+                took = Some(Key::ArrowUp);
+            } else if pressed(Key::ArrowDown) && self.recall_prompt(false) {
+                took = Some(Key::ArrowDown);
+            }
+            if let Some(key) = took {
+                ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+            }
+        }
         // Enter sends, so Shift+Enter is this editor's Enter: it continues a list or a quote as
         // Enter does in a note, where a note's Shift+Enter would only break the line
         if focused {
             ctx.input_mut(|i| {
                 for event in &mut i.events {
-                    if let egui::Event::Key { key: egui::Key::Enter, modifiers, .. } = event {
+                    if let egui::Event::Key { key: Key::Enter, modifiers, .. } = event {
                         modifiers.shift = false;
                     }
                 }
@@ -579,22 +889,21 @@ impl Thread {
     }
 
     /// What's typed in the message box, taken out of it to send.
+    /// Keeps any leading indentation on the first non-blank line intact (for pasted code blocks).
     pub fn take_message(&mut self) -> String {
-        let text = self
-            .composer
-            .renderer
-            .buffer
-            .current
-            .text
-            .trim()
-            .to_string();
-        self.composer.set_text("");
-        self.flush_draft();
+        let text = normalize_message(&self.composer.renderer.buffer.current.text);
+        if self.editing.is_none() {
+            self.composer.set_text("");
+            self.flush_draft();
+        }
         text
     }
 
     /// Keeps what's typed once it has differed from what's kept for a moment.
     fn keep_draft(&mut self, ctx: &egui::Context) {
+        if self.editing.is_some() {
+            return;
+        }
         if self.composer.renderer.buffer.current.text == self.draft_kept {
             self.draft_changed = None;
             return;
@@ -609,6 +918,9 @@ impl Thread {
     }
 
     fn flush_draft(&mut self) {
+        if self.editing.is_some() {
+            return;
+        }
         self.draft_changed = None;
         let text = &self.composer.renderer.buffer.current.text;
         if *text != self.draft_kept {
@@ -683,30 +995,56 @@ impl Thread {
 
     /// Record a pending deep-link reveal target (`#msg=<id>`) with an optional ~2.5s arrival wash.
     pub fn reveal_message(&mut self, id: &str, flash: bool) -> bool {
+        self.reveal_message_fragment(id, None, flash)
+    }
+
+    /// Record a pending deep-link reveal target (`#msg=<id>`, optionally narrowed to a W3C
+    /// Text-Fragment range) with an optional ~2.5s arrival wash.
+    pub fn reveal_message_fragment(
+        &mut self, id: &str, text_fragment: Option<TextFragmentSpec>, flash: bool,
+    ) -> bool {
         if let Some((turn_id, msg_num)) = self.resolve_message_id(id) {
             self.reveal_turn = Some(turn_id);
+            self.reveal_fragment = text_fragment.clone();
             self.active_msg_link = Some((turn_id, msg_num));
-            self.pending_reveal_id = None;
+            self.active_msg_fragment = text_fragment.clone();
+            self.pending_reveal = None;
             self.following = false;
             if flash {
-                self.arrival_highlight = Some((turn_id, web_time::Instant::now()));
+                self.arrival_highlight =
+                    Some((turn_id, text_fragment, web_time::Instant::now()));
             }
             self.ctx.request_repaint();
         } else {
-            self.pending_reveal_id = Some((id.to_string(), flash));
+            self.pending_reveal = Some((id.to_string(), text_fragment, flash));
         }
         true
     }
 
-    /// Jump smoothly to `turn_id` with a warm-amber arrival wash (e.g. from sidecar `Jump ↗`).
+    /// Jump smoothly to `turn_id` with a warm-amber arrival wash (e.g. from Object Bar `#msg=N`).
+    /// Preserves the active deep-link's Text-Fragment when jumping back to the same turn.
     pub fn jump_to_turn(&mut self, turn_id: Uuid, flash: bool) {
+        let kept_frag = self
+            .active_msg_link
+            .filter(|(tid, _)| *tid == turn_id)
+            .and_then(|_| self.active_msg_fragment.clone());
+        self.jump_to_turn_fragment(turn_id, kept_frag, flash);
+    }
+
+    /// Jump smoothly to `turn_id` and (when `text_fragment` resolves) scroll & highlight that exact span.
+    pub fn jump_to_turn_fragment(
+        &mut self, turn_id: Uuid, text_fragment: Option<TextFragmentSpec>, flash: bool,
+    ) {
         if let Some(msg_num) = self.turn_number(turn_id) {
             self.reveal_turn = Some(turn_id);
+            self.reveal_fragment = text_fragment.clone();
             self.active_msg_link = Some((turn_id, msg_num));
-            self.pending_reveal_id = None;
+            self.active_msg_fragment = text_fragment.clone();
+            self.pending_reveal = None;
             self.following = false;
             if flash {
-                self.arrival_highlight = Some((turn_id, web_time::Instant::now()));
+                self.arrival_highlight =
+                    Some((turn_id, text_fragment, web_time::Instant::now()));
             }
             self.ctx.request_repaint();
         }
@@ -716,35 +1054,55 @@ impl Thread {
         self.reveal_turn
     }
 
+    pub fn peek_reveal_target(&self) -> Option<(Uuid, Option<TextFragmentSpec>)> {
+        self.reveal_turn
+            .map(|tid| (tid, self.reveal_fragment.clone()))
+    }
+
     pub fn take_reveal_turn(&mut self) -> Option<Uuid> {
+        self.reveal_fragment = None;
         self.reveal_turn.take()
     }
 
-    /// Normalized `0.0..=1.0` intensity for the ~2.5s warm-amber deep-link arrival wash on `turn_id`.
-    pub fn arrival_highlight_alpha(&mut self, turn_id: Uuid) -> f32 {
+    pub fn take_reveal_target(&mut self) -> Option<(Uuid, Option<TextFragmentSpec>)> {
+        let tid = self.reveal_turn.take()?;
+        Some((tid, self.reveal_fragment.take()))
+    }
+
+    /// Normalized `0.0..=1.0` intensity and optional target Text-Fragment for the ~2.5s warm-amber
+    /// deep-link arrival wash on `turn_id`.
+    pub fn arrival_highlight_state(
+        &mut self, turn_id: Uuid,
+    ) -> Option<(f32, Option<TextFragmentSpec>)> {
         const HOLD_SECS: f32 = 1.0;
         const FADE_SECS: f32 = 1.5;
         const TOTAL_SECS: f32 = HOLD_SECS + FADE_SECS;
 
-        let Some((target, started)) = self.arrival_highlight else {
-            return 0.0;
-        };
-        if target != turn_id {
-            return 0.0;
+        let (target, frag, started) = self.arrival_highlight.as_ref()?;
+        if *target != turn_id {
+            return None;
         }
         let elapsed = started.elapsed().as_secs_f32();
         if elapsed >= TOTAL_SECS {
             self.arrival_highlight = None;
-            return 0.0;
+            return None;
         }
+        let frag = frag.clone();
         self.ctx.request_repaint();
-        if elapsed <= HOLD_SECS {
+        let alpha = if elapsed <= HOLD_SECS {
             1.0
         } else {
             let t = ((elapsed - HOLD_SECS) / FADE_SECS).clamp(0.0, 1.0);
             // Smooth cubic ease-out fade.
             (1.0 - t).powi(3)
-        }
+        };
+        Some((alpha, frag))
+    }
+
+    /// Normalized `0.0..=1.0` intensity for the ~2.5s warm-amber deep-link arrival wash on `turn_id`.
+    pub fn arrival_highlight_alpha(&mut self, turn_id: Uuid) -> f32 {
+        self.arrival_highlight_state(turn_id)
+            .map_or(0.0, |(alpha, _)| alpha)
     }
 
     pub fn active_msg_link(&self) -> Option<(Uuid, usize)> {
@@ -753,8 +1111,10 @@ impl Thread {
 
     pub fn clear_active_msg_link(&mut self) {
         self.active_msg_link = None;
-        self.pending_reveal_id = None;
+        self.active_msg_fragment = None;
+        self.pending_reveal = None;
         self.reveal_turn = None;
+        self.reveal_fragment = None;
         self.arrival_highlight = None;
     }
 
@@ -875,48 +1235,111 @@ impl Thread {
             return State::Ended(ended.outcome);
         }
         let here = view.by == self.me && view.device == self.device;
-        match self.running_turn {
-            Some(turn) if turn == view.id => State::Running,
+        let mine = self.open_turns.contains(&view.id) || self.running_turn == Some(view.id);
+        let taken = view.delivered.is_some()
+            || view.from_task
+            || !self.has_live_host
+            || !view.steps.is_empty()
+            || !view.answer.is_empty();
+        match (mine, taken) {
+            (true, true) => State::Running,
+            (true, false) => State::Sent,
             // this device ran it and no longer is: the app closed under it
-            _ if here => State::Quiet,
-            _ if now - view.last_activity > QUIET_MS => State::Quiet,
-            _ => State::Running,
+            (false, _) if here && !self.is_recovering => State::Quiet,
+            (false, _) if now - view.last_activity > QUIET_MS => State::Quiet,
+            (false, true) => State::Running,
+            (false, false) => State::Sent,
         }
     }
 }
 
 /// Markdown in the transcript: drawn as a note draws it, and selected and copied like a note's
-/// text, though it can't be edited.
+/// text, though it can't be edited. Lazily instantiates its `MdEdit` on first measure/draw so
+/// off-screen or empty regions never allocate idle HTTP/layout resources.
 pub struct Selectable {
-    edit: MdEdit,
+    ctx: egui::Context,
+    resources: Option<(Arc<RwLock<FileCache>>, ImageCache, Uuid)>,
+    edit: Option<MdEdit>,
+    image_cap: f32,
+    pending_comment_spans: Vec<CommentSpanHighlight>,
     /// Where it drew last.
     pub rect: Rect,
 }
 
 impl Selectable {
     pub fn new(ctx: egui::Context) -> Self {
-        let mut edit = MdEdit::empty(ctx);
-        edit.renderer.readonly = true;
-        // its own rect ends at its last line's box, and as a clip would cut that line's
-        // descenders
-        edit.clip_to_host = true;
-        // what's written for it puts a blank line between every block, which isn't a row here
-        edit.renderer.layout.close_blank_lines = true;
-        // a rule across the column would read as the end of the message
-        edit.renderer.layout.title_rule = false;
-        Self { edit, rect: Rect::NOTHING }
+        Self::new_with_cap(ctx, ANSWER_IMAGE_CAP)
+    }
+
+    pub fn new_with_cap(ctx: egui::Context, image_cap: f32) -> Self {
+        Self::new_lazy(ctx, image_cap, None)
+    }
+
+    fn new_lazy(
+        ctx: egui::Context, image_cap: f32,
+        resources: Option<(Arc<RwLock<FileCache>>, ImageCache, Uuid)>,
+    ) -> Self {
+        Self {
+            ctx,
+            resources,
+            edit: None,
+            image_cap,
+            pending_comment_spans: Vec::new(),
+            rect: Rect::NOTHING,
+        }
+    }
+
+    fn ensure_edit(&mut self) -> &mut MdEdit {
+        if self.edit.is_none() {
+            let mut edit = MdEdit::empty(self.ctx.clone());
+            edit.renderer.readonly = true;
+            // its own rect ends at its last line's box, and as a clip would cut that line's
+            // descenders
+            edit.clip_to_host = true;
+            // what's written for it puts a blank line between every block, which isn't a row here
+            edit.renderer.layout.close_blank_lines = true;
+            // a rule across the column would read as the end of the message
+            edit.renderer.layout.title_rule = false;
+            edit.renderer.set_viewport_height(self.image_cap);
+            if let Some((files, images, id)) = &self.resources {
+                edit.renderer.files = Arc::clone(files);
+                edit.renderer.link_resolver =
+                    Box::new(FileCacheLinkResolver::new(Arc::clone(files), *id));
+                edit.renderer.embeds = Box::new(ImageEmbedResolver::new(images.clone(), *id));
+            }
+            edit.comment_spans = self.pending_comment_spans.clone();
+            self.edit = Some(edit);
+        }
+        self.edit.as_mut().unwrap()
     }
 
     fn set(&mut self, md: &str) {
-        if self.edit.renderer.buffer.current.text != md {
-            self.edit.set_text(md);
+        let edit = self.ensure_edit();
+        if edit.renderer.buffer.current.text != md {
+            edit.set_text(md);
         }
     }
 
     /// How tall `md` draws at `width`.
     pub fn height(&mut self, md: &str, width: f32) -> f32 {
+        let cap = self.image_cap;
         self.set(md);
-        self.edit.measure_height(width)
+        let edit = self.ensure_edit();
+        edit.renderer.set_viewport_height(cap);
+        edit.measure_height(width)
+    }
+
+    /// Configure inline warm-amber comment span highlights for the next `show` pass.
+    pub fn set_comment_spans(&mut self, spans: Vec<CommentSpanHighlight>) {
+        self.pending_comment_spans = spans.clone();
+        if let Some(edit) = &mut self.edit {
+            edit.comment_spans = spans;
+        }
+    }
+
+    /// Comment thread id clicked directly inside a highlighted comment span on the last `show`.
+    pub fn clicked_comment_thread(&self) -> Option<Uuid> {
+        self.edit.as_ref().and_then(|e| e.clicked_comment_thread)
     }
 
     /// Draws `md` at `top_left`, `width` across, and returns where it drew. `id` is its own
@@ -926,22 +1349,70 @@ impl Selectable {
     ) -> Rect {
         let height = self.height(md, width);
         let rect = Rect::from_min_size(top_left, egui::vec2(width, height));
+        let edit = self.ensure_edit();
         // one selection at a time: it goes when something else is clicked into
         if !ui.memory(|m| m.has_focus(id)) {
-            let (_, end) = self.edit.renderer.buffer.current.selection;
-            self.edit.renderer.buffer.current.selection = (end, end);
+            let (_, end) = edit.renderer.buffer.current.selection;
+            edit.renderer.buffer.current.selection = (end, end);
         }
-        let _ = self.edit.handle_input(ui.ctx(), id);
-        self.edit.show(ui, rect, id);
+        let _ = edit.handle_input(ui.ctx(), id);
+        edit.show(ui, rect, id);
         self.rect = rect;
         rect
     }
 
     /// What of it is selected, as markdown.
     pub fn selected(&self) -> &str {
-        let buffer = &self.edit.renderer.buffer;
+        let Some(edit) = &self.edit else { return "" };
+        let buffer = &edit.renderer.buffer;
         &buffer[buffer.current.selection]
     }
+
+    /// Active non-empty selection as a UTF-8 byte range into the buffer text.
+    pub fn selected_byte_range(&self) -> Option<Range<usize>> {
+        let edit = self.edit.as_ref()?;
+        let cur = &edit.renderer.buffer.current;
+        let (a, b) = cur.selection;
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        if lo == hi {
+            return None;
+        }
+        let start = cur.segs.offset_to_byte(lo).0;
+        let end = cur.segs.offset_to_byte(hi).0;
+        (start < end && end <= cur.text.len()).then_some(start..end)
+    }
+
+    /// Screen rects covering `range` (UTF-8 byte range) from the last layout/show pass.
+    pub fn byte_range_rects(&self, range: Range<usize>) -> Vec<Rect> {
+        let Some(edit) = &self.edit else { return Vec::new() };
+        if range.start >= range.end {
+            return Vec::new();
+        }
+        let segs = &edit.renderer.buffer.current.segs;
+        let last = segs.last_cursor_position();
+        let start_g = segs.byte_to_char_floor(Byte(range.start)).clamp(0.into(), last);
+        let end_g = segs.byte_to_char_ceil(Byte(range.end)).clamp(0.into(), last);
+        if start_g >= end_g {
+            return Vec::new();
+        }
+        edit.range_rects((start_g, end_g))
+    }
+
+    /// Collapse any active selection inside this selectable region.
+    pub fn clear_selection(&mut self) {
+        if let Some(edit) = &mut self.edit {
+            let (_, end) = edit.renderer.buffer.current.selection;
+            edit.renderer.buffer.current.selection = (end, end);
+        }
+    }
+}
+
+fn normalize_message(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let body = text.trim_end();
+    let lead = body.len() - body.trim_start().len();
+    let from = body[..lead].rfind('\n').map_or(0, |at| at + 1);
+    body[from..].to_string()
 }
 
 /// Puts `text` in a message box with the cursor after it.
@@ -964,6 +1435,8 @@ pub enum Host {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
+    /// Sent to a live session and waiting for the harness to take it up (queued behind a running turn).
+    Sent,
     Running,
     /// Never ended, and nothing is heard from it.
     Quiet,

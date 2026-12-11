@@ -119,6 +119,65 @@ impl Default for SessionId {
     }
 }
 
+/// W3C Text-Fragment specifier (`[prefix-,]textStart[,textEnd][,-suffix]`),
+/// shared by document anchors ([`Fragment::TextFragment`]) and thread message
+/// anchors ([`Fragment::Message`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TextFragmentSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    pub text_start: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+}
+
+impl TextFragmentSpec {
+    /// Build a minimally disambiguated W3C Text-Fragment specifier for `range` in `doc`.
+    pub fn from_doc_range(doc: &str, range: std::ops::Range<usize>) -> Option<Self> {
+        match build_text_fragment(doc, range) {
+            Fragment::TextFragment { prefix, text_start, text_end, suffix }
+                if !text_start.is_empty() =>
+            {
+                Some(Self { prefix, text_start, text_end, suffix })
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve this specifier against `doc` using the deterministic W3C Text-Fragment matcher.
+    pub fn resolve(&self, doc: &str) -> Option<std::ops::Range<usize>> {
+        resolve_text_fragment(
+            doc,
+            self.prefix.as_deref(),
+            &self.text_start,
+            self.text_end.as_deref(),
+            self.suffix.as_deref(),
+        )
+    }
+
+    /// Format as a `:~:text=[prefix-,]textStart[,textEnd][,-suffix]` directive.
+    pub fn format_directive(&self) -> String {
+        format_text_fragment(
+            self.prefix.as_deref(),
+            &self.text_start,
+            self.text_end.as_deref(),
+            self.suffix.as_deref(),
+        )
+    }
+
+    /// Parse the payload after `:~:text=` into a [`TextFragmentSpec`].
+    pub fn parse_directive(directive: &str) -> Option<Self> {
+        match parse_text_fragment_directive(directive)? {
+            Fragment::TextFragment { prefix, text_start, text_end, suffix } => {
+                Some(Self { prefix, text_start, text_end, suffix })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Where within a destination a session is parked.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Fragment {
@@ -139,15 +198,39 @@ pub enum Fragment {
         text_end: Option<String>,
         suffix: Option<String>,
     },
-    /// A `.thread` turn/message deep-link (`#msg=<id>`, optionally with `:~:text=<encoded>`).
+    /// A `.thread` turn/message deep-link (`#msg=<id>`, optionally with a W3C
+    /// Text-Fragment `:~:text=[prefix-,]textStart[,textEnd][,-suffix]`).
     Message {
         id: String,
+        /// Legacy single-term quote kept for serde compatibility with earlier sessions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_fragment: Option<TextFragmentSpec>,
     },
 }
 
 impl Fragment {
+    /// Effective W3C Text-Fragment specifier carried by a [`Fragment::Message`],
+    /// falling back to any legacy single-term `quote` from older persisted sessions.
+    pub fn message_text_fragment(&self) -> Option<TextFragmentSpec> {
+        let Self::Message { quote, text_fragment, .. } = self else {
+            return None;
+        };
+        if let Some(spec) = text_fragment.as_ref().filter(|s| !s.text_start.is_empty()) {
+            return Some(spec.clone());
+        }
+        quote
+            .as_ref()
+            .filter(|q| !q.is_empty())
+            .map(|q| TextFragmentSpec {
+                prefix: None,
+                text_start: q.clone(),
+                text_end: None,
+                suffix: None,
+            })
+    }
+
     /// A fragment as a URL writes it: `msg=<id>` names a thread message,
     /// `:~:text=…` names a W3C Text Fragment, `page=3` names a pdf's third
     /// page, a uuid a chat's entry, anything else a heading. Empty names nothing.
@@ -157,22 +240,23 @@ impl Fragment {
             return None;
         }
         if let Some(rest) = fragment.strip_prefix("msg=") {
-            if let Some((raw_id, raw_quote)) = rest.split_once(":~:text=") {
+            if let Some((raw_id, directive)) = rest.split_once(":~:text=") {
                 let id = raw_id.trim();
-                if id.is_empty() || raw_quote.is_empty() {
+                if id.is_empty() || directive.is_empty() {
                     return None;
                 }
-                let decoded = decode_text_fragment_term(raw_quote)?;
-                if decoded.is_empty() {
-                    return None;
-                }
-                return Some(Self::Message { id: id.to_string(), quote: Some(decoded) });
+                let spec = TextFragmentSpec::parse_directive(directive)?;
+                return Some(Self::Message {
+                    id: id.to_string(),
+                    quote: None,
+                    text_fragment: Some(spec),
+                });
             }
             let id = rest.trim();
             if id.is_empty() {
                 return None;
             }
-            return Some(Self::Message { id: id.to_string(), quote: None });
+            return Some(Self::Message { id: id.to_string(), quote: None, text_fragment: None });
         }
         if let Some(directive) = fragment.strip_prefix(":~:text=") {
             return parse_text_fragment_directive(directive);
@@ -736,11 +820,9 @@ impl Place {
                             )
                         )
                     }
-                    Some(Fragment::Message { id, quote }) if !id.is_empty() => {
-                        match quote.as_deref().filter(|q| !q.is_empty()) {
-                            Some(q) => {
-                                format!("#msg={id}:~:text={}", encode_text_fragment_term(q))
-                            }
+                    Some(frag @ Fragment::Message { id, .. }) if !id.is_empty() => {
+                        match frag.message_text_fragment() {
+                            Some(spec) => format!("#msg={id}{}", spec.format_directive()),
                             None => format!("#msg={id}"),
                         }
                     }
@@ -1589,8 +1671,12 @@ impl TabContent {
             }
             #[cfg(not(target_family = "wasm"))]
             TabContent::Thread(thread) => match &reveal.fragment {
-                Some(Fragment::Message { id, .. }) => thread.reveal_message(id, reveal.flash),
-                Some(Fragment::Entry(id)) => thread.reveal_message(&id.to_string(), reveal.flash),
+                Some(frag @ Fragment::Message { id, .. }) => {
+                    thread.reveal_message_fragment(id, frag.message_text_fragment(), reveal.flash)
+                }
+                Some(Fragment::Entry(id)) => {
+                    thread.reveal_message_fragment(&id.to_string(), None, reveal.flash)
+                }
                 None => {
                     thread.clear_active_msg_link();
                     true
@@ -2462,8 +2548,13 @@ mod nav_tests {
                     } else {
                         (1 + src.draw(99)).to_string()
                     };
-                    let quote = (src.draw(2) == 1).then(|| text(src, ANY, 1));
-                    Some(Fragment::Message { id: msg_id, quote })
+                    let text_fragment = (src.draw(2) == 1).then(|| TextFragmentSpec {
+                        prefix: (src.draw(2) == 1).then(|| text(src, ANY, 1)),
+                        text_start: text(src, ANY, 1),
+                        text_end: (src.draw(2) == 1).then(|| text(src, ANY, 1)),
+                        suffix: (src.draw(2) == 1).then(|| text(src, ANY, 1)),
+                    });
+                    Some(Fragment::Message { id: msg_id, quote: None, text_fragment })
                 }
             };
             return Place::at(Destination::File(id(src)), fragment);
@@ -2770,7 +2861,7 @@ mod nav_tests {
         // 1. `#msg=<turn_uuid>` round-trips cleanly across lb:// and https://app.lockbook.net/open/ URLs.
         let by_uuid = Place::at(
             Destination::File(thread_id),
-            Some(Fragment::Message { id: turn_id.to_string(), quote: None }),
+            Some(Fragment::Message { id: turn_id.to_string(), quote: None, text_fragment: None }),
         );
         let lb_url = by_uuid.to_url().expect("lb msg url");
         assert_eq!(lb_url, format!("lb://{thread_id}#msg={turn_id}"));
@@ -2782,30 +2873,102 @@ mod nav_tests {
         assert_eq!(ext_url, format!("https://app.lockbook.net/open/{thread_id}#msg={turn_id}"));
         assert_eq!(Place::from_url(&ext_url), Some(by_uuid.clone()));
 
-        // 2. Compact `#msg=4` and optional `:~:text=<encoded>` quote also round-trip cleanly.
+        // 2. Compact `#msg=4` and single-term `:~:text=<encoded>` round-trip cleanly.
         let compact = Place::at(
             Destination::File(thread_id),
-            Some(Fragment::Message { id: "4".into(), quote: None }),
+            Some(Fragment::Message { id: "4".into(), quote: None, text_fragment: None }),
         );
         assert_eq!(compact.to_url(), Some(format!("lb://{thread_id}#msg=4")));
         assert_eq!(Place::from_url(&format!("lb://{thread_id}#msg=4")), Some(compact.clone()));
 
-        let quoted = Place::at(
+        let single_term = Place::at(
             Destination::File(thread_id),
             Some(Fragment::Message {
                 id: turn_id.to_string(),
-                quote: Some("server epoch watermark, 100% safe & clean".into()),
+                quote: None,
+                text_fragment: Some(TextFragmentSpec {
+                    prefix: None,
+                    text_start: "server epoch watermark, 100% safe & clean".into(),
+                    text_end: None,
+                    suffix: None,
+                }),
             }),
         );
-        let quoted_url = quoted.to_url().expect("quoted msg url");
+        let quoted_url = single_term.to_url().expect("quoted msg url");
         assert!(quoted_url.contains(&format!("#msg={turn_id}:~:text=")), "{quoted_url}");
-        assert_eq!(Place::from_url(&quoted_url), Some(quoted.clone()));
+        assert_eq!(Place::from_url(&quoted_url), Some(single_term.clone()));
+
+        // 3. Full W3C Text-Fragment (`prefix-,start,end,-suffix`) with disambiguation on `#msg=`.
+        let reply = "First pass used wall clocks. Second pass replaced wall clocks with server order.";
+        let target = "wall clocks";
+        let first_idx = reply.find(target).unwrap();
+        let second_idx = reply[first_idx + target.len()..].find(target).unwrap()
+            + first_idx
+            + target.len();
+        let first_range = first_idx..(first_idx + target.len());
+        let second_range = second_idx..(second_idx + target.len());
+
+        let first_spec = TextFragmentSpec::from_doc_range(reply, first_range.clone()).unwrap();
+        let second_spec = TextFragmentSpec::from_doc_range(reply, second_range.clone()).unwrap();
+        assert_ne!(first_spec, second_spec);
+        assert!(first_spec.prefix.is_some() || first_spec.suffix.is_some());
+        assert!(second_spec.prefix.is_some() || second_spec.suffix.is_some());
+
+        for (spec, expected_range) in [(first_spec, first_range), (second_spec, second_range)] {
+            let place = Place::at(
+                Destination::File(thread_id),
+                Some(Fragment::Message {
+                    id: turn_id.to_string(),
+                    quote: None,
+                    text_fragment: Some(spec.clone()),
+                }),
+            );
+            let url = place.to_url().expect("disambiguated msg text-fragment url");
+            assert!(url.starts_with(&format!("lb://{thread_id}#msg={turn_id}:~:text=")));
+            let parsed = Place::from_url(&url).expect("parse msg text-fragment url");
+            assert_eq!(parsed, place);
+            let resolved = parsed
+                .fragment
+                .as_ref()
+                .and_then(Fragment::message_text_fragment)
+                .and_then(|s| s.resolve(reply));
+            assert_eq!(resolved, Some(expected_range));
+        }
+
+        // 4. Full 4-part W3C directive with reserved characters round-trips cleanly.
+        let full_spec = TextFragmentSpec {
+            prefix: Some("a-b,c&d ".into()),
+            text_start: "100% café".into(),
+            text_end: Some("日本語!".into()),
+            suffix: Some("-tail,end&more".into()),
+        };
+        let full_place = Place::at(
+            Destination::File(thread_id),
+            Some(Fragment::Message {
+                id: turn_id.to_string(),
+                quote: None,
+                text_fragment: Some(full_spec),
+            }),
+        );
+        let full_url = full_place.to_url().expect("full msg text-fragment url");
+        assert_eq!(Place::from_url(&full_url), Some(full_place));
+
+        // 5. Legacy serialized `Fragment::Message { id, quote }` still deserializes and resolves.
+        let legacy_json = format!(r#"{{"Message":{{"id":"{turn_id}","quote":"server order"}}}}"#);
+        let legacy_frag: Fragment =
+            serde_json::from_str(&legacy_json).expect("legacy Message json");
+        let legacy_spec = legacy_frag
+            .message_text_fragment()
+            .expect("legacy quote converts to spec");
+        assert_eq!(legacy_spec.text_start, "server order");
+        assert!(legacy_spec.resolve(reply).is_some());
 
         // Malformed empty `#msg=` or empty quote directive returns None.
         assert_eq!(Fragment::from_url("msg="), None);
         assert_eq!(Fragment::from_url("msg=   "), None);
         assert_eq!(Fragment::from_url("msg=:~:text=abc"), None);
         assert_eq!(Fragment::from_url("msg=4:~:text="), None);
+        assert_eq!(Fragment::from_url("msg=4:~:text=a,b,c"), None);
 
         // A heading literally named `"msg=4"` must not round-trip as a Heading.
         let fake_heading =
