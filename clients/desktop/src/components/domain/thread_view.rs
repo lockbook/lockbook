@@ -21,7 +21,6 @@ use egui::{
     StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use lb::Uuid;
-use workspace_rs::TextBufferArea;
 use workspace_rs::tab::ExtendedOutput as _;
 use workspace_rs::tab::thread::{
     EFFORTS, Harness, Host, Outcome, PERMISSIONS, Row, State, Step, Thread, Tool, TurnView,
@@ -115,8 +114,8 @@ fn status_strips_layout(
     StripsLayout { strips_h, strips_top, turns_bottom }
 }
 
-/// Room the folder chip leaves for the model and thinking chips that follow it.
-const PICKER_CHIPS_AFTER_FOLDER: f32 = 190.0;
+/// Room the folder chip leaves for the harness, model and thinking chips that follow it.
+const PICKER_CHIPS_AFTER_FOLDER: f32 = 300.0;
 
 #[derive(Clone, Copy)]
 enum PickerAction {
@@ -212,7 +211,6 @@ pub fn show(
             .stick_end(true)
             .scroll_to(to_newest.map(|_| f32::INFINITY))
             .show(ui, |ui, _| {
-                let mut areas: Vec<TextBufferArea> = Vec::new();
                 ui.add_space(20.0);
 
                 // Center inner column inside ScrollView.
@@ -277,7 +275,6 @@ pub fn show(
                                 now_s,
                                 col_w,
                                 salt,
-                                &mut areas,
                                 agent,
                             );
                             if idx + 1 < n_rows {
@@ -289,9 +286,6 @@ pub fn show(
                     });
                 });
 
-                if !areas.is_empty() {
-                    workspace_rs::paint_text(ui.painter(), ui.clip_rect(), areas);
-                }
             });
 
         scroll_out_at_bottom = sv.offset >= sv.limit - 4.0;
@@ -389,7 +383,7 @@ fn paint_empty_state(
 fn paint_turn(
     ui: &mut Ui, ds: &DesktopDs, row: &mut Row, state: State, writing: Option<&Writing>,
     following: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id,
-    areas: &mut Vec<TextBufferArea>, agent: &str,
+    agent: &str,
 ) {
     let el = ds.el();
     let running = state == State::Running;
@@ -744,13 +738,11 @@ fn paint_turn(
         let ans_h = row.answer.height(answer, col_w);
         let (ans_r, _) = ui.allocate_exact_size(vec2(col_w, ans_h), Sense::hover());
         if ui.is_rect_visible(ans_r) {
-            // Paint inside a detached child Ui so `MdLabel::paint_at`'s internal
-            // `scope_builder` never rewinds our vertical layout cursor.
+            // Painted inside a detached child Ui so nothing it lays out rewinds our
+            // vertical layout cursor. Its text can be selected and copied.
             let mut md_ui = ui.new_child(UiBuilder::new().max_rect(ans_r));
-            let (text_areas, _) =
-                row.answer
-                    .paint_at(&mut md_ui, salt.with("ds_answer"), answer, ans_r.min, col_w);
-            areas.extend(text_areas);
+            row.answer
+                .show(&mut md_ui, salt.with("ds_answer"), answer, ans_r.min, col_w);
         }
     }
 
@@ -1157,7 +1149,7 @@ fn paint_composer_dock(
                 f_label,
                 f_accent,
                 ds::is_popup_open(ui.ctx(), f_menu_id),
-                // the model and thinking chips after it
+                // the harness, model and thinking chips after it
                 PICKER_CHIPS_AFTER_FOLDER,
             );
             let f_tip = match &dir {
@@ -1222,6 +1214,7 @@ fn paint_composer_dock(
                 harness.label(),
                 false,
                 ds::is_popup_open(ui.ctx(), h_menu_id),
+                0.0,
             );
             if begun {
                 let h_tip = format!("{} runs this thread's session", harness.label());

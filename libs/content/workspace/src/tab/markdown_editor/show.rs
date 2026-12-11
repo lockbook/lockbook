@@ -1399,8 +1399,11 @@ impl MdEdit {
             ui.set_clip_rect(rect.intersect(entry_clip));
         }
 
-        // cursor / selection — iOS draws natively
-        if ui.ctx().os() != OperatingSystem::IOS && !self.renderer.readonly {
+        // cursor / selection — iOS draws natively. Text that can't be edited
+        // can still be selected and copied: its selection shows, and it has
+        // no caret.
+        let readonly = self.renderer.readonly;
+        if ui.ctx().os() != OperatingSystem::IOS {
             let selection = self
                 .renderer
                 .in_progress_selection
@@ -1447,7 +1450,7 @@ impl MdEdit {
             } else {
                 theme.bright.get_color(theme.accent_hue)
             };
-            if focused {
+            if focused && !readonly {
                 let blink = now - self.cursor_last_interact.unwrap_or(now);
                 self.show_offset(ui, selection.1, caret, blink);
                 // egui-winit disallows the IME without this, discarding a

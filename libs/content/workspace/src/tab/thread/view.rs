@@ -12,7 +12,6 @@ use egui::{
 use lb_thread::render::{Step, Tool, duration, model_name};
 
 use super::*;
-use crate::TextBufferArea;
 use crate::style::{
     Radius, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole, context_menu, paint_plate, phosphor,
     phosphor_font_id, place_at, sense_click, tip_card_placed, tip_text,
@@ -139,7 +138,6 @@ impl Thread {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         let origin = ui.cursor().min;
-                        let mut areas = Vec::new();
                         let mut y = origin.y + TURN_GAP;
                         if let Some((from, name)) = &self.forked_from {
                             let name = name.as_deref().unwrap_or("another thread");
@@ -184,9 +182,8 @@ impl Thread {
                             let writing = self.writing.as_ref().filter(|w| w.turn == id);
                             let salt = self.salt.with(id);
                             let cx = Turn { t, lay, state, writing, following, now, salt, agent };
-                            y = cx.show(ui, &mut self.rows[at], y, &mut areas) + TURN_GAP;
+                            y = cx.show(ui, &mut self.rows[at], y) + TURN_GAP;
                         }
-                        crate::paint_text(ui.painter(), ui.clip_rect(), areas);
                         ui.allocate_rect(
                             Rect::from_min_max(origin, pos2(origin.x + ui.available_width(), y)),
                             Sense::hover(),
@@ -546,7 +543,7 @@ struct Turn<'a> {
 
 impl Turn<'_> {
     /// Draws the turn from `top` down and returns where it ends.
-    fn show(&self, ui: &mut Ui, row: &mut Row, top: f32, areas: &mut Vec<TextBufferArea>) -> f32 {
+    fn show(&self, ui: &mut Ui, row: &mut Row, top: f32) -> f32 {
         let (t, lay) = (self.t, self.lay);
         let view = &row.view;
         let (ink, dim) = (t.neutral_fg(), t.neutral_fg_secondary());
@@ -688,10 +685,8 @@ impl Turn<'_> {
             let height = row.answer.height(answer, lay.width);
             let rect = Rect::from_min_size(pos2(lay.left, y), vec2(lay.width, height));
             if ui.is_rect_visible(rect) {
-                let (text, _) =
-                    row.answer
-                        .paint_at(ui, self.salt.with("answer"), answer, rect.min, lay.width);
-                areas.extend(text);
+                let id = self.salt.with("answer");
+                row.answer.show(ui, id, answer, rect.min, lay.width);
             }
             y = rect.bottom();
         }

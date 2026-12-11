@@ -671,3 +671,34 @@ fn supervisor_keeps_turn_running_across_navigation_and_close_and_tracks_unseen()
     assert_eq!(t.ws.thread_badge(thread_id), ThreadBadge::None);
     assert_eq!(ended(thread(&mut t)), [Some(Outcome::Done), Some(Outcome::Done), Some(Outcome::Stopped)]);
 }
+
+#[test]
+fn an_answer_is_selected_by_dragging_across_it() {
+    let now = chrono::Local::now().timestamp_millis();
+    let Some((mut t, _)) = open(&sample(now).0) else { return };
+    t.frame();
+    t.frame();
+    let answer = thread(&mut t).rows[0].answer.rect;
+    assert!(answer.is_positive(), "the answer drew: {answer:?}");
+    assert_eq!(thread(&mut t).rows[0].answer.selected(), "");
+
+    let (from, to) = (answer.left_top() + egui::vec2(2.0, 8.0), answer.left_top() + egui::vec2(120.0, 8.0));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    t.frame_with(vec![egui::Event::PointerMoved(from)]);
+    t.frame_with(vec![button(from, true)]);
+    for step in 1..=6 {
+        t.frame_with(vec![egui::Event::PointerMoved(from + (to - from) * (step as f32 / 6.0))]);
+    }
+    t.frame_with(vec![button(to, false)]);
+    t.frame();
+
+    let row = &thread(&mut t).rows[0];
+    let selected = row.answer.selected().to_string();
+    assert!(!selected.is_empty(), "a drag across the answer selects some of it");
+    assert!(row.view.answer.contains(&selected), "{selected:?} is the answer's text");
+}

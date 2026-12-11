@@ -69,7 +69,7 @@ pub const PERMISSIONS: [(&str, Option<&str>); 3] = [
 use crate::file_cache::FileCache;
 use crate::resolvers::FileCacheLinkResolver;
 use crate::tab::TabResources;
-use crate::tab::markdown_editor::{MdEdit, MdLabel};
+use crate::tab::markdown_editor::MdEdit;
 use crate::workspace::{ThreadPrefs, WsPersistentStore};
 
 pub mod supervisor;
@@ -137,7 +137,7 @@ pub struct Thread {
 
 pub struct Row {
     pub view: TurnView,
-    pub answer: MdLabel,
+    pub answer: Selectable,
     fold: Fold,
     /// Where the open trace drew last frame.
     pub trace: Rect,
@@ -268,9 +268,9 @@ impl Thread {
             let row = match rows.remove(&view.id) {
                 Some(row) => Row { view, ..row },
                 None => {
-                    let mut answer = MdLabel::new(self.ctx.clone());
-                    answer.renderer.files = Arc::clone(&self.files);
-                    answer.renderer.link_resolver =
+                    let mut answer = Selectable::new(self.ctx.clone());
+                    answer.edit.renderer.files = Arc::clone(&self.files);
+                    answer.edit.renderer.link_resolver =
                         Box::new(FileCacheLinkResolver::new(Arc::clone(&self.files), self.id));
                     Row { view, answer, fold: Fold::default(), trace: Rect::NOTHING }
                 }
@@ -596,6 +596,61 @@ impl Thread {
             _ if now - view.last_activity > QUIET_MS => State::Quiet,
             _ => State::Running,
         }
+    }
+}
+
+/// Markdown in the transcript: drawn as a note draws it, and selected and copied like a note's
+/// text, though it can't be edited.
+pub struct Selectable {
+    edit: MdEdit,
+    /// Where it drew last.
+    pub rect: Rect,
+}
+
+impl Selectable {
+    pub fn new(ctx: egui::Context) -> Self {
+        let mut edit = MdEdit::empty(ctx);
+        edit.renderer.readonly = true;
+        // its own rect ends at its last line's box, and as a clip would cut that line's
+        // descenders
+        edit.clip_to_host = true;
+        Self { edit, rect: Rect::NOTHING }
+    }
+
+    fn set(&mut self, md: &str) {
+        if self.edit.renderer.buffer.current.text != md {
+            self.edit.set_text(md);
+        }
+    }
+
+    /// How tall `md` draws at `width`.
+    pub fn height(&mut self, md: &str, width: f32) -> f32 {
+        self.set(md);
+        self.edit.measure_height(width)
+    }
+
+    /// Draws `md` at `top_left`, `width` across, and returns where it drew. `id` is its own
+    /// among everything drawn this frame.
+    pub fn show(
+        &mut self, ui: &mut egui::Ui, id: Id, md: &str, top_left: egui::Pos2, width: f32,
+    ) -> Rect {
+        let height = self.height(md, width);
+        let rect = Rect::from_min_size(top_left, egui::vec2(width, height));
+        // one selection at a time: it goes when something else is clicked into
+        if !ui.memory(|m| m.has_focus(id)) {
+            let (_, end) = self.edit.renderer.buffer.current.selection;
+            self.edit.renderer.buffer.current.selection = (end, end);
+        }
+        let _ = self.edit.handle_input(ui.ctx(), id);
+        self.edit.show(ui, rect, id);
+        self.rect = rect;
+        rect
+    }
+
+    /// What of it is selected, as markdown.
+    pub fn selected(&self) -> &str {
+        let buffer = &self.edit.renderer.buffer;
+        &buffer[buffer.current.selection]
     }
 }
 
