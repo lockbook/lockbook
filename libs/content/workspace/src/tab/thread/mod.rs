@@ -177,6 +177,14 @@ pub struct Thread {
     draft_kept: String,
     /// When what's typed first differed from what's kept.
     draft_changed: Option<f64>,
+    /// Pending deep-link scroll target (`#msg=<turn_uuid>` or `#msg=<1-based-index>`).
+    reveal_turn: Option<Uuid>,
+    /// Unresolved `#msg=<id>` waiting for rows (e.g. from a sync reload).
+    pending_reveal_id: Option<(String, bool)>,
+    /// Active warm-amber arrival wash `(turn_id, started_at)` lasting ~2.5s.
+    arrival_highlight: Option<(Uuid, web_time::Instant)>,
+    /// Active deep-link target `(turn_id, 1-based turn number)` for the Object Bar chip.
+    active_msg_link: Option<(Uuid, usize)>,
 }
 
 pub struct Row {
@@ -285,6 +293,10 @@ impl Thread {
             following: true,
             draft_kept: draft,
             draft_changed: None,
+            reveal_turn: None,
+            pending_reveal_id: None,
+            arrival_highlight: None,
+            active_msg_link: None,
         };
         thread.reconcile_prefs();
         thread.forked_from = thread.buffer.fork().map(|fork| {
@@ -353,6 +365,22 @@ impl Thread {
                 }
             };
             self.rows.push(row);
+        }
+        if let Some((ref id, flash)) = self.pending_reveal_id.clone() {
+            if let Some((turn_id, msg_num)) = self.resolve_message_id(id) {
+                self.reveal_turn = Some(turn_id);
+                self.active_msg_link = Some((turn_id, msg_num));
+                self.pending_reveal_id = None;
+                self.following = false;
+                if flash {
+                    self.arrival_highlight = Some((turn_id, web_time::Instant::now()));
+                }
+            }
+        }
+        if let Some((tid, _)) = self.active_msg_link {
+            if let Some(num) = self.turn_number(tid) {
+                self.active_msg_link = Some((tid, num));
+            }
         }
     }
 
@@ -596,12 +624,127 @@ impl Thread {
         self.rows.len()
     }
 
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
     pub fn row_state(&self, idx: usize, now: i64) -> State {
         self.state(&self.rows[idx].view, now)
     }
 
     pub fn row_mut(&mut self, idx: usize) -> &mut Row {
         &mut self.rows[idx]
+    }
+
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    pub fn is_comment_thread(&self) -> bool {
+        self.buffer.is_comment_thread()
+    }
+
+    /// Resolve a `#msg=<id>` target (`<turn_uuid>` or 1-based `<N>`) to `(turn_id, 1-based num)`.
+    pub fn resolve_message_id(&self, id: &str) -> Option<(Uuid, usize)> {
+        let trimmed = id.trim();
+        if let Ok(uuid) = Uuid::parse_str(trimmed) {
+            return self
+                .rows
+                .iter()
+                .position(|r| r.view.id == uuid)
+                .map(|idx| (uuid, idx + 1));
+        }
+        if let Ok(num) = trimmed.parse::<usize>() {
+            if num >= 1 {
+                return self.rows.get(num - 1).map(|r| (r.view.id, num));
+            }
+        }
+        None
+    }
+
+    /// 1-based turn index (`#msg=<N>`) for `turn_id`.
+    pub fn turn_number(&self, turn_id: Uuid) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|r| r.view.id == turn_id)
+            .map(|idx| idx + 1)
+    }
+
+    /// Record a pending deep-link reveal target (`#msg=<id>`) with an optional ~2.5s arrival wash.
+    pub fn reveal_message(&mut self, id: &str, flash: bool) -> bool {
+        if let Some((turn_id, msg_num)) = self.resolve_message_id(id) {
+            self.reveal_turn = Some(turn_id);
+            self.active_msg_link = Some((turn_id, msg_num));
+            self.pending_reveal_id = None;
+            self.following = false;
+            if flash {
+                self.arrival_highlight = Some((turn_id, web_time::Instant::now()));
+            }
+            self.ctx.request_repaint();
+        } else {
+            self.pending_reveal_id = Some((id.to_string(), flash));
+        }
+        true
+    }
+
+    /// Jump smoothly to `turn_id` with a warm-amber arrival wash (e.g. from sidecar `Jump ↗`).
+    pub fn jump_to_turn(&mut self, turn_id: Uuid, flash: bool) {
+        if let Some(msg_num) = self.turn_number(turn_id) {
+            self.reveal_turn = Some(turn_id);
+            self.active_msg_link = Some((turn_id, msg_num));
+            self.pending_reveal_id = None;
+            self.following = false;
+            if flash {
+                self.arrival_highlight = Some((turn_id, web_time::Instant::now()));
+            }
+            self.ctx.request_repaint();
+        }
+    }
+
+    pub fn peek_reveal_turn(&self) -> Option<Uuid> {
+        self.reveal_turn
+    }
+
+    pub fn take_reveal_turn(&mut self) -> Option<Uuid> {
+        self.reveal_turn.take()
+    }
+
+    /// Normalized `0.0..=1.0` intensity for the ~2.5s warm-amber deep-link arrival wash on `turn_id`.
+    pub fn arrival_highlight_alpha(&mut self, turn_id: Uuid) -> f32 {
+        const HOLD_SECS: f32 = 1.0;
+        const FADE_SECS: f32 = 1.5;
+        const TOTAL_SECS: f32 = HOLD_SECS + FADE_SECS;
+
+        let Some((target, started)) = self.arrival_highlight else {
+            return 0.0;
+        };
+        if target != turn_id {
+            return 0.0;
+        }
+        let elapsed = started.elapsed().as_secs_f32();
+        if elapsed >= TOTAL_SECS {
+            self.arrival_highlight = None;
+            return 0.0;
+        }
+        self.ctx.request_repaint();
+        if elapsed <= HOLD_SECS {
+            1.0
+        } else {
+            let t = ((elapsed - HOLD_SECS) / FADE_SECS).clamp(0.0, 1.0);
+            // Smooth cubic ease-out fade.
+            (1.0 - t).powi(3)
+        }
+    }
+
+    pub fn active_msg_link(&self) -> Option<(Uuid, usize)> {
+        self.active_msg_link
+    }
+
+    pub fn clear_active_msg_link(&mut self) {
+        self.active_msg_link = None;
+        self.pending_reveal_id = None;
+        self.reveal_turn = None;
+        self.arrival_highlight = None;
     }
 
     /// Test / snapshot helper: override identity, active running turn, queue, or prefs.

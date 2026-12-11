@@ -139,16 +139,40 @@ pub enum Fragment {
         text_end: Option<String>,
         suffix: Option<String>,
     },
+    /// A `.thread` turn/message deep-link (`#msg=<id>`, optionally with `:~:text=<encoded>`).
+    Message {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<String>,
+    },
 }
 
 impl Fragment {
-    /// A fragment as a URL writes it: `:~:text=…` names a W3C Text Fragment,
-    /// `page=3` names a pdf's third page, a uuid a chat's entry, anything else
-    /// a heading. Empty names nothing.
+    /// A fragment as a URL writes it: `msg=<id>` names a thread message,
+    /// `:~:text=…` names a W3C Text Fragment, `page=3` names a pdf's third
+    /// page, a uuid a chat's entry, anything else a heading. Empty names nothing.
     pub fn from_url(fragment: &str) -> Option<Self> {
         let fragment = fragment.trim_start_matches('#');
         if fragment.is_empty() {
             return None;
+        }
+        if let Some(rest) = fragment.strip_prefix("msg=") {
+            if let Some((raw_id, raw_quote)) = rest.split_once(":~:text=") {
+                let id = raw_id.trim();
+                if id.is_empty() || raw_quote.is_empty() {
+                    return None;
+                }
+                let decoded = decode_text_fragment_term(raw_quote)?;
+                if decoded.is_empty() {
+                    return None;
+                }
+                return Some(Self::Message { id: id.to_string(), quote: Some(decoded) });
+            }
+            let id = rest.trim();
+            if id.is_empty() {
+                return None;
+            }
+            return Some(Self::Message { id: id.to_string(), quote: None });
         }
         if let Some(directive) = fragment.strip_prefix(":~:text=") {
             return parse_text_fragment_directive(directive);
@@ -173,7 +197,11 @@ impl Fragment {
     pub fn persists(&self) -> bool {
         matches!(
             self,
-            Self::Heading(_) | Self::Page(_) | Self::Entry(_) | Self::TextFragment { .. }
+            Self::Heading(_)
+                | Self::Page(_)
+                | Self::Entry(_)
+                | Self::TextFragment { .. }
+                | Self::Message { .. }
         )
     }
 }
@@ -708,6 +736,14 @@ impl Place {
                             )
                         )
                     }
+                    Some(Fragment::Message { id, quote }) if !id.is_empty() => {
+                        match quote.as_deref().filter(|q| !q.is_empty()) {
+                            Some(q) => {
+                                format!("#msg={id}:~:text={}", encode_text_fragment_term(q))
+                            }
+                            None => format!("#msg={id}"),
+                        }
+                    }
                     _ => String::new(),
                 };
                 Some(format!("{}{fragment}", file_url(*id)?))
@@ -1091,6 +1127,22 @@ impl Tab {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread(&self) -> Option<&Thread> {
+        match &self.content {
+            ContentState::Open(TabContent::Thread(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread_mut(&mut self) -> Option<&mut Thread> {
+        match &mut self.content {
+            ContentState::Open(TabContent::Thread(t)) => Some(t),
+            _ => None,
+        }
+    }
+
     pub fn pdf_mut(&mut self) -> Option<&mut PdfViewer> {
         match &mut self.content {
             ContentState::Open(TabContent::Pdf(pdf)) => Some(pdf),
@@ -1263,7 +1315,7 @@ impl Tab {
     }
 
     /// Applies the pending reveal if the content can take it yet.
-    fn apply_reveal(&mut self) {
+    pub fn apply_reveal(&mut self) {
         let Some(reveal) = &self.reveal else { return };
         match &mut self.content {
             ContentState::Open(content) => {
@@ -1517,7 +1569,7 @@ impl TabContent {
                             md.open_at_top();
                         }
                     }
-                    Some(Fragment::Page(_) | Fragment::Entry(_)) => {}
+                    Some(Fragment::Page(_) | Fragment::Entry(_) | Fragment::Message { .. }) => {}
                     None => md.open_at_top(),
                 }
                 if !reveal.flash {
@@ -1525,6 +1577,16 @@ impl TabContent {
                 }
                 true
             }
+            #[cfg(not(target_family = "wasm"))]
+            TabContent::Thread(thread) => match &reveal.fragment {
+                Some(Fragment::Message { id, .. }) => thread.reveal_message(id, reveal.flash),
+                Some(Fragment::Entry(id)) => thread.reveal_message(&id.to_string(), reveal.flash),
+                None => {
+                    thread.clear_active_msg_link();
+                    true
+                }
+                _ => true,
+            },
             TabContent::Pdf(pdf) => match reveal.fragment {
                 Some(Fragment::Page(page)) => pdf.reveal_page(page),
                 None => pdf.reveal_page(0),
@@ -2379,11 +2441,20 @@ mod nav_tests {
         const ANY: &[char] =
             &['a', 'Z', '1', ' ', '/', '&', '=', '#', '%', '+', '?', ';', 'é', '日', '\0'];
         if src.draw(3) == 0 {
-            let fragment = match src.draw(4) {
+            let fragment = match src.draw(5) {
                 0 => None,
                 1 => Some(Fragment::Heading(text(src, HEADING, 1))),
                 2 => Some(Fragment::Page(src.draw(256) * 256 + src.draw(256))),
-                _ => Some(Fragment::Entry(id(src))),
+                3 => Some(Fragment::Entry(id(src))),
+                _ => {
+                    let msg_id = if src.draw(2) == 0 {
+                        id(src).to_string()
+                    } else {
+                        (1 + src.draw(99)).to_string()
+                    };
+                    let quote = (src.draw(2) == 1).then(|| text(src, ANY, 1));
+                    Some(Fragment::Message { id: msg_id, quote })
+                }
             };
             return Place::at(Destination::File(id(src)), fragment);
         }
@@ -2679,5 +2750,74 @@ mod nav_tests {
             resolve_text_fragment(&edited_away, Some("rather than "), unique, None, Some(".")),
             None
         );
+    }
+
+    #[test]
+    fn message_fragment_url_round_trip_history_and_persistence() {
+        let thread_id = Uuid::from_u128(77);
+        let turn_id = Uuid::from_u128(0xdead_beef_cafe);
+
+        // 1. `#msg=<turn_uuid>` round-trips cleanly across lb:// and https://app.lockbook.net/open/ URLs.
+        let by_uuid = Place::at(
+            Destination::File(thread_id),
+            Some(Fragment::Message { id: turn_id.to_string(), quote: None }),
+        );
+        let lb_url = by_uuid.to_url().expect("lb msg url");
+        assert_eq!(lb_url, format!("lb://{thread_id}#msg={turn_id}"));
+        assert_eq!(Place::from_url(&lb_url), Some(by_uuid.clone()));
+
+        let ext_url = by_uuid
+            .to_url_with(|id| Some(format!("https://app.lockbook.net/open/{id}")))
+            .expect("ext msg url");
+        assert_eq!(ext_url, format!("https://app.lockbook.net/open/{thread_id}#msg={turn_id}"));
+        assert_eq!(Place::from_url(&ext_url), Some(by_uuid.clone()));
+
+        // 2. Compact `#msg=4` and optional `:~:text=<encoded>` quote also round-trip cleanly.
+        let compact = Place::at(
+            Destination::File(thread_id),
+            Some(Fragment::Message { id: "4".into(), quote: None }),
+        );
+        assert_eq!(compact.to_url(), Some(format!("lb://{thread_id}#msg=4")));
+        assert_eq!(Place::from_url(&format!("lb://{thread_id}#msg=4")), Some(compact.clone()));
+
+        let quoted = Place::at(
+            Destination::File(thread_id),
+            Some(Fragment::Message {
+                id: turn_id.to_string(),
+                quote: Some("server epoch watermark, 100% safe & clean".into()),
+            }),
+        );
+        let quoted_url = quoted.to_url().expect("quoted msg url");
+        assert!(quoted_url.contains(&format!("#msg={turn_id}:~:text=")), "{quoted_url}");
+        assert_eq!(Place::from_url(&quoted_url), Some(quoted.clone()));
+
+        // Malformed empty `#msg=` or empty quote directive returns None.
+        assert_eq!(Fragment::from_url("msg="), None);
+        assert_eq!(Fragment::from_url("msg=   "), None);
+        assert_eq!(Fragment::from_url("msg=:~:text=abc"), None);
+        assert_eq!(Fragment::from_url("msg=4:~:text="), None);
+
+        // A heading literally named `"msg=4"` must not round-trip as a Heading.
+        let fake_heading =
+            Place::at(Destination::File(thread_id), Some(Fragment::Heading("msg=4".into())));
+        assert_eq!(fake_heading.to_url(), Some(format!("lb://{thread_id}")));
+
+        // 3. Session Back/Forward history and JSON persistence preserve `Fragment::Message`.
+        let mut session = Session::new(Destination::File(thread_id));
+        session.navigate_to(by_uuid.clone(), None);
+        session.navigate_to(compact.clone(), None);
+        assert_eq!(session.place, compact);
+        assert_eq!(session.back.len(), 2);
+        assert_eq!(session.back[1], by_uuid);
+
+        let persisted = serde_json::to_string(&session).expect("serialize session");
+        let restored: Session = serde_json::from_str(&persisted).expect("deserialize session");
+        assert_eq!(restored.place, compact);
+        assert_eq!(restored.back, session.back);
+
+        assert!(session.go_back());
+        assert_eq!(session.place, by_uuid);
+        assert!(session.go_forward());
+        assert_eq!(session.place, compact);
     }
 }

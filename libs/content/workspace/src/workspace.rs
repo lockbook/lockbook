@@ -899,6 +899,16 @@ impl Workspace {
         self.current_tab_mut()?.markdown_mut()
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn current_tab_thread(&self) -> Option<&crate::tab::thread::Thread> {
+        self.current_tab()?.thread()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn current_tab_thread_mut(&mut self) -> Option<&mut crate::tab::thread::Thread> {
+        self.current_tab_mut()?.thread_mut()
+    }
+
     /// Synchronize the active tab's read-only state (e.g. archived files opened
     /// for inspection or restored live in place).
     pub fn set_current_tab_read_only(&mut self, read_only: bool) {
@@ -1479,10 +1489,10 @@ impl Workspace {
         self.navigate_to_place(Place::at(Destination::File(id), fragment));
     }
 
-    /// Opens a file a link names, with the heading its `#fragment` names at
-    /// the top of the view. In place unless `in_new_tab`, so Back returns.
+    /// Opens a file a link names, with the heading or `#msg=` fragment its
+    /// `#fragment` names. In place unless `in_new_tab`, so Back returns.
     pub fn open_link(&mut self, id: Uuid, heading: Option<String>, in_new_tab: bool) {
-        let fragment = heading.filter(|h| !h.is_empty()).map(Fragment::Heading);
+        let fragment = heading.as_deref().and_then(Fragment::from_url);
         self.follow_link(Place::at(Destination::File(id), fragment), in_new_tab);
     }
 
@@ -1510,9 +1520,20 @@ impl Workspace {
     }
 
     /// Records what the current tab reported about its fragment this frame.
-    pub(crate) fn note_fragment_left(&mut self, left: bool) {
+    pub fn note_fragment_left(&mut self, left: bool) {
         if let (true, Some(tab_id)) = (left, self.current_tab) {
             self.leave_fragment(tab_id);
+        }
+    }
+
+    /// Clears the current tab's active fragment (e.g. dismissing a `#msg=N` chip).
+    pub fn clear_current_fragment(&mut self) {
+        if let Some(tab_id) = self.current_tab {
+            self.leave_fragment(tab_id);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(thread) = self.current_tab_thread_mut() {
+            thread.clear_active_msg_link();
         }
     }
 
