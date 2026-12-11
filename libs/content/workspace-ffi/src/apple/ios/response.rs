@@ -80,6 +80,7 @@ impl From<crate::Response> for IOSResponse {
                     open_search,
                     open_import: _,
                     file_cache_updated: _,
+                    pasted_attachments: _,
                 },
             redraw_in,
             copied_text,

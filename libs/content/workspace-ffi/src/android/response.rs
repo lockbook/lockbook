@@ -76,6 +76,7 @@ impl From<crate::Response> for AndroidResponse {
                     file_cache_updated: _,
                     open_search: _,
                     open_import: _,
+                    pasted_attachments: _,
                 },
             redraw_in,
             copied_text,

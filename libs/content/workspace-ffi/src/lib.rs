@@ -25,6 +25,8 @@ pub fn current_tab_type(ws: &Workspace) -> i32 {
                 #[cfg(not(target_family = "wasm"))]
                 TabContent::Thread(_) => 9,
                 TabContent::Search(_) => 10,
+                // No host shows a file's history as its own kind of tab yet.
+                TabContent::FileHistory { .. } => 1,
             },
             _ => 1,
         },
