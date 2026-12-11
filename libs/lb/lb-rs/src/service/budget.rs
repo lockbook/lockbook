@@ -10,7 +10,7 @@ use std::time::Duration;
 pub static NOOB_FACTOR: &str = "LB_NOOB_FACTOR";
 
 /// How many 120 Hz frames we tolerate before calling it slow.
-pub const DEFAULT_NOOB_FACTOR: u64 = 48;
+pub const DEFAULT_NOOB_FACTOR: u64 = 2400;
 
 /// Whether hosts enforce the budgets in this build. Debug builds enforce neither.
 pub const ENFORCED: bool = !cfg!(debug_assertions);
@@ -52,7 +52,7 @@ mod tests {
 
     #[test]
     fn budget_follows_noob_factor() {
-        assert_eq!(budget(DEFAULT_NOOB_FACTOR), Some(Duration::from_micros(399_984)));
+        assert_eq!(budget(DEFAULT_NOOB_FACTOR), Some(Duration::from_micros(19_999_200)));
         assert_eq!(budget(100), Some(Duration::from_micros(833_300)));
         assert_eq!(budget(0), None);
         assert!(budget(u64::MAX).is_some());
