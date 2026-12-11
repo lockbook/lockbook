@@ -2,9 +2,6 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use db_rs::View;
-use db_rs::config::Config;
-use db_rs::log::Log;
 use rayon::prelude::*;
 
 use crate::model::crypto::AESKey;
@@ -64,12 +61,11 @@ impl DocHistory {
     }
 }
 
-pub fn replay(dir: &Path, key: &AESKey) -> LbResult<DocHistory> {
-    let config = Config::default().read_only().log_location(dir.join("log"));
-    if !fs::exists(&config.log_location)? || Log::find_latest(&config)?.is_none() {
+pub fn replay(dir: &Path, key: &AESKey, journal: DocJournal) -> LbResult<DocHistory> {
+    let journal = journal.transactions;
+    if journal.is_empty() {
         return Ok(DocHistory::default());
     }
-    let DocJournal { transactions: journal, .. } = DocJournal::init(&config)?;
     let (mut entries, mut problems, mut hmacs_checked) = (vec![], vec![], 0);
 
     let (mut chain, mut local): (Vec<&DocEntry>, Vec<&DocEntry>) = (vec![], vec![]);
