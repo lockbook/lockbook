@@ -46,7 +46,7 @@ use crate::components::ds::{
     kit::file_icons::{FileIcon, paint_thread_badge_dot},
     kit::file_row::{FileRow, FileRowState, paint_vault_icon},
     kit::input::{InputSize, TextInput},
-    kit::scroll::{Edge, Extent, ScrollView},
+    kit::scroll::{Edge, Extent, ScrollPort, ScrollView},
     kit::space::Space as DsSpace,
     kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
@@ -148,6 +148,12 @@ pub struct FolderViewState {
     pub preview_active: bool,
     pub selected_idx: usize,
     pub expanded_snippets: HashSet<Uuid>,
+    /// Keyboard-selected item in Folder / Recents / Shared browse mode.
+    pub browse_selected: Option<Uuid>,
+    /// One-shot scroll reveal when keyboard moves `browse_selected`.
+    browse_reveal: Option<Uuid>,
+    /// One-shot scroll reveal when keyboard moves `selected_idx` in mixed search.
+    search_reveal: bool,
     /// Local session open timestamps (`unix_ms`) blended into Recents so
     /// recently *viewed* documents surface alongside recently edited ones.
     pub opened_at_ms: HashMap<Uuid, i64>,
@@ -166,6 +172,9 @@ impl Default for FolderViewState {
             preview_active: false,
             selected_idx: 0,
             expanded_snippets: HashSet::new(),
+            browse_selected: None,
+            browse_reveal: None,
+            search_reveal: false,
             opened_at_ms: HashMap::new(),
             search_engine: MixedSearchState::default(),
         }
@@ -183,6 +192,9 @@ impl FolderViewState {
         self.selected_idx = 0;
         self.scope_cleared = false;
         self.expanded_snippets.clear();
+        self.browse_selected = None;
+        self.browse_reveal = None;
+        self.search_reveal = false;
     }
 }
 
@@ -350,6 +362,7 @@ pub fn show(
                     global_ds,
                     ds,
                     body_rect,
+                    search_edit_id.with("edit"),
                     folder_id,
                     root_id,
                     &mut next_state,
@@ -357,10 +370,28 @@ pub fn show(
                 );
             }
             BrowseMode::Recents => {
-                show_recents_browse(app, ui, global_ds, ds, body_rect, root_id, queue);
+                show_recents_browse(
+                    app,
+                    ui,
+                    global_ds,
+                    ds,
+                    body_rect,
+                    search_edit_id.with("edit"),
+                    root_id,
+                    queue,
+                );
             }
             BrowseMode::Shared => {
-                show_shared_browse(app, ui, global_ds, ds, body_rect, root_id, queue);
+                show_shared_browse(
+                    app,
+                    ui,
+                    global_ds,
+                    ds,
+                    body_rect,
+                    search_edit_id.with("edit"),
+                    root_id,
+                    queue,
+                );
             }
         }
     }
@@ -848,10 +879,140 @@ struct FolderEntry {
     inherited_from: Option<String>,
 }
 
+fn folder_chip_cols(max_w: f32) -> usize {
+    if max_w >= 540.0 { 3 } else if max_w >= 320.0 { 2 } else { 1 }
+}
+
+fn card_grid_cols(max_w: f32) -> usize {
+    if max_w >= 420.0 { 2 } else { 1 }
+}
+
+fn push_chunked_rows(rows: &mut Vec<Vec<(Uuid, bool)>>, items: &[FolderEntry], cols: usize) {
+    let cols = cols.max(1);
+    for chunk in items.chunks(cols) {
+        rows.push(chunk.iter().map(|e| (e.id, e.is_folder)).collect());
+    }
+}
+
+/// Keyboard navigation for Folder / Recents / Shared browse views (`L2`):
+/// - While the empty search input is focused: `Esc` blurs it; `↓` blurs it and selects the first item.
+/// - Otherwise (when no modal/palette/popup/sidebar owns focus): `↑`/`↓`/`←`/`→` move across the
+///   2D chip/card grid or 1D list, `Enter`/`⌘Enter` opens the selected item, and `Esc` clears selection.
+fn process_browse_keys(
+    app: &mut ShellApp, ui: &mut Ui, search_edit_id: Id, rows: &[Vec<(Uuid, bool)>],
+    queue: &mut Vec<Action>,
+) {
+    if app.modal.is_some()
+        || app.command_palette.open
+        || app.sidebar_focused
+        || app.inline_rename.is_some()
+        || ds::is_any_popup_open(ui.ctx())
+    {
+        return;
+    }
+
+    let search_focused = ui.memory(|m| m.has_focus(search_edit_id));
+    if search_focused {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            ui.memory_mut(|m| m.surrender_focus(search_edit_id));
+            return;
+        }
+        if !rows.is_empty() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            ui.memory_mut(|m| m.surrender_focus(search_edit_id));
+            if let Some(&(first_id, _)) = rows.first().and_then(|r| r.first()) {
+                app.folder_view.browse_selected = Some(first_id);
+                app.folder_view.browse_reveal = Some(first_id);
+            }
+        }
+        return;
+    }
+
+    // Ignore when another text input owns focus.
+    if ui.memory(|m| m.focused().is_some()) {
+        return;
+    }
+
+    let flat: Vec<(Uuid, bool)> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+    if let Some(sel) = app.folder_view.browse_selected {
+        if !flat.iter().any(|(id, _)| *id == sel) {
+            app.folder_view.browse_selected = None;
+        }
+    }
+
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        app.folder_view.browse_selected = None;
+        app.folder_view.browse_reveal = None;
+        return;
+    }
+    if flat.is_empty() {
+        return;
+    }
+
+    let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
+    let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
+    let right = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight));
+    let left = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft));
+    let cmd_enter = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+    let enter = !cmd_enter && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+
+    if down || up || right || left {
+        let cur = app.folder_view.browse_selected;
+        let next_id = if let Some(sel) = cur {
+            if right || left {
+                let idx = flat.iter().position(|(id, _)| *id == sel).unwrap_or(0);
+                let next_idx = if right {
+                    (idx + 1).min(flat.len() - 1)
+                } else {
+                    idx.saturating_sub(1)
+                };
+                flat[next_idx].0
+            } else {
+                let mut pos = (0usize, 0usize);
+                'find: for (ri, row) in rows.iter().enumerate() {
+                    for (ci, (id, _)) in row.iter().enumerate() {
+                        if *id == sel {
+                            pos = (ri, ci);
+                            break 'find;
+                        }
+                    }
+                }
+                let next_ri = if down {
+                    (pos.0 + 1).min(rows.len() - 1)
+                } else {
+                    pos.0.saturating_sub(1)
+                };
+                let target_row = &rows[next_ri];
+                let next_ci = pos.1.min(target_row.len() - 1);
+                target_row[next_ci].0
+            }
+        } else if up || left {
+            flat.last().unwrap().0
+        } else {
+            flat[0].0
+        };
+        app.folder_view.browse_selected = Some(next_id);
+        app.folder_view.browse_reveal = Some(next_id);
+        return;
+    }
+
+    if enter || cmd_enter {
+        if let Some(sel) = app.folder_view.browse_selected {
+            if let Some(&(_, is_folder)) = flat.iter().find(|(id, _)| *id == sel) {
+                if is_folder {
+                    queue.push(if cmd_enter { A::OpenFolderNewTab(sel) } else { A::OpenFolder(sel) });
+                } else {
+                    queue.push(if cmd_enter { A::OpenFileNewTab(sel) } else { A::OpenFile(sel) });
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_folder_browse(
     app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
-    folder_id: Uuid, root_id: Uuid, _state: &mut SearchState, queue: &mut Vec<Action>,
+    search_edit_id: Id, folder_id: Uuid, root_id: Uuid, _state: &mut SearchState,
+    queue: &mut Vec<Action>,
 ) {
     let (mut subfolders, mut docs, readme_id) = {
         let Some(ready) = app.session.ready() else {
@@ -914,6 +1075,36 @@ fn show_folder_browse(
     let sort = app.folder_view.sort;
     let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
 
+    let grid_docs: Vec<FolderEntry> = docs
+        .iter()
+        .filter(|d| Some(d.id) != readme_id)
+        .cloned()
+        .collect();
+    let mut nav_rows: Vec<Vec<(Uuid, bool)>> = Vec::new();
+    if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
+        push_chunked_rows(&mut nav_rows, &subfolders, folder_chip_cols(inner_w));
+    }
+    if let Some(rid) = readme_id {
+        if layout == FolderLayout::Grid {
+            nav_rows.push(vec![(rid, false)]);
+        }
+    }
+    if !docs.is_empty() {
+        match layout {
+            FolderLayout::Grid => {
+                if !grid_docs.is_empty() {
+                    push_chunked_rows(&mut nav_rows, &grid_docs, card_grid_cols(inner_w));
+                }
+            }
+            FolderLayout::List => {
+                push_chunked_rows(&mut nav_rows, &docs, 1);
+            }
+        }
+    } else if sort == FolderSort::Recent && !subfolders.is_empty() {
+        push_chunked_rows(&mut nav_rows, &subfolders, folder_chip_cols(inner_w));
+    }
+    process_browse_keys(app, ui, search_edit_id, &nav_rows, queue);
+
     let _ = place_at(ui, rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(rect.width());
         ScrollView::vertical(&ds.cs, ds.el(), Id::unique(("folder_browse_scroll", folder_id)))
@@ -921,7 +1112,8 @@ fn show_folder_browse(
             .cross(rect.width())
             .ground(ds.cs.neutral.app_bg())
             .edges(Edge::ChromeRuled, Edge::Open)
-            .show(ui, |ui, _| {
+            .keyboard_nav(false)
+            .show(ui, |ui, port| {
                 ui.set_width(rect.width());
 
                 ui.horizontal(|ui| {
@@ -941,7 +1133,9 @@ fn show_folder_browse(
 
                         // Soft 3-column subfolder tiles above files in A–Z mode
                         if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
-                            paint_folder_chips(app, ui, global_ds, ds, inner_w, &subfolders, queue);
+                            paint_folder_chips(
+                                app, ui, port, global_ds, ds, inner_w, &subfolders, queue,
+                            );
                             painted_any = true;
                         }
 
@@ -950,7 +1144,7 @@ fn show_folder_browse(
                             if painted_any {
                                 ui.add_space(section_gap);
                             }
-                            paint_inline_readme(app, ui, ds, inner_w, rid, queue);
+                            paint_inline_readme(app, ui, port, ds, inner_w, rid, queue);
                             painted_any = true;
                         }
 
@@ -961,18 +1155,13 @@ fn show_folder_browse(
                         if !docs.is_empty() {
                             match layout {
                                 FolderLayout::Grid => {
-                                    let grid_docs: Vec<FolderEntry> = docs
-                                        .iter()
-                                        .filter(|d| Some(d.id) != readme_id)
-                                        .cloned()
-                                        .collect();
                                     if !grid_docs.is_empty() {
                                         if painted_any {
                                             ui.add_space(section_gap);
                                         }
                                         paint_card_grid(
-                                            app, ui, global_ds, ds, inner_w, &grid_docs, None,
-                                            queue,
+                                            app, ui, port, global_ds, ds, inner_w, &grid_docs,
+                                            None, queue,
                                         );
                                     }
                                 }
@@ -981,7 +1170,7 @@ fn show_folder_browse(
                                         ui.add_space(section_gap);
                                     }
                                     paint_file_list(
-                                        app, ui, global_ds, ds, inner_w, &docs, None, queue,
+                                        app, ui, port, global_ds, ds, inner_w, &docs, None, queue,
                                     );
                                 }
                             }
@@ -989,7 +1178,9 @@ fn show_folder_browse(
                             if painted_any {
                                 ui.add_space(section_gap);
                             }
-                            paint_folder_chips(app, ui, global_ds, ds, inner_w, &subfolders, queue);
+                            paint_folder_chips(
+                                app, ui, port, global_ds, ds, inner_w, &subfolders, queue,
+                            );
                         }
 
                         let _ = (&mut subfolders, &mut docs);
@@ -1001,16 +1192,21 @@ fn show_folder_browse(
 }
 
 fn paint_inline_readme(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, width: f32, readme_id: Uuid,
-    queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, port: &mut ScrollPort, ds: &DesktopDs, width: f32,
+    readme_id: Uuid, queue: &mut Vec<Action>,
 ) {
     // Editorial borderless README: calm 2px left rail, quiet header line, live preview, soft fade.
     let h = 104.0;
     let head_h = 20.0;
     let (card_r, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+    let kb_selected = app.folder_view.browse_selected == Some(readme_id);
+    if app.folder_view.browse_reveal == Some(readme_id) {
+        port.reveal(card_r);
+        app.folder_view.browse_reveal = None;
+    }
     let body_bg = ds.cs.neutral.app_bg();
 
-    let rail_col = ds.cs.neutral.border();
+    let rail_col = if kb_selected { ds.cs.accent().solid() } else { ds.cs.neutral.border() };
     ui.painter().rect_filled(
         Rect::from_min_max(
             pos2(card_r.left(), card_r.top() + 2.0),
@@ -1099,11 +1295,11 @@ fn paint_inline_readme(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_folder_chips(
-    app: &ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, max_w: f32,
-    folders: &[FolderEntry], queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, port: &mut ScrollPort, global_ds: &DesktopDs, ds: &DesktopDs,
+    max_w: f32, folders: &[FolderEntry], queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
-    let cols = if max_w >= 540.0 { 3 } else if max_w >= 320.0 { 2 } else { 1 };
+    let cols = folder_chip_cols(max_w);
     let col_gap = 14.0;
     let row_gap = 10.0;
     let tile_h = 42.0;
@@ -1122,6 +1318,11 @@ fn paint_folder_chips(
             ),
             vec2(tile_w, tile_h),
         );
+        let kb_selected = app.folder_view.browse_selected == Some(f.id);
+        if app.folder_view.browse_reveal == Some(f.id) {
+            port.reveal(r);
+            app.folder_view.browse_reveal = None;
+        }
         let resp = ui.interact(r, ui.scope_id().with(("fchip", f.id)), Sense::click());
         let menu_id = Id::unique(("fchip_menu", f.id));
         let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
@@ -1130,8 +1331,22 @@ fn paint_folder_chips(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let fill = if hovered { ds.cs.neutral.ui_bg_hover() } else { ds.cs.neutral.subtle_bg() };
+        let fill = if kb_selected {
+            ds.cs.accent().subtle_bg()
+        } else if hovered {
+            ds.cs.neutral.ui_bg_hover()
+        } else {
+            ds.cs.neutral.subtle_bg()
+        };
         ui.painter().rect_filled(r, CornerRadius::same(10), fill);
+        if kb_selected {
+            ui.painter().rect_stroke(
+                r,
+                CornerRadius::same(10),
+                Stroke::new(1.5, ds.cs.accent().border()),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         let cy = r.center().y;
         let item_ds = global_ds.with_file_color(f.effective_color);
@@ -1146,7 +1361,7 @@ fn paint_folder_chips(
             None,
         );
 
-        let mut right_edge = r.right() - 12.0;
+        let mut right_edge = r.right() - 14.0;
         let count_str = if f.child_count == 1 {
             "1 item".to_string()
         } else {
@@ -1193,17 +1408,15 @@ fn paint_folder_chips(
         }
 
         if f.pinned {
-            let pg = ui.painter().layout_no_wrap(
-                phosphor::PUSH_PIN.into(),
-                egui::FontId::new(11.0, egui::FontFamily::Name(std::sync::Arc::from("phosphor"))),
+            paint_icon_centered(
+                ui.painter(),
+                pos2(right_edge - 6.0, cy),
+                phosphor::PUSH_PIN,
+                11.0,
+                ds.el().icon_style,
                 ds.cs.warning().text_low(),
             );
-            ui.painter().galley(
-                pos2(right_edge - pg.size().x, cy - pg.size().y * 0.5),
-                pg,
-                ds.cs.warning().text_low(),
-            );
-            right_edge -= 15.0;
+            right_edge -= 16.0;
         }
 
         let name_x = r.left() + 42.0;
@@ -1282,11 +1495,12 @@ struct CardExtra {
 
 #[allow(clippy::too_many_arguments)]
 fn paint_card_grid(
-    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, max_w: f32,
-    items: &[FolderEntry], extras: Option<&HashMap<Uuid, CardExtra>>, queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, port: &mut ScrollPort, global_ds: &DesktopDs, ds: &DesktopDs,
+    max_w: f32, items: &[FolderEntry], extras: Option<&HashMap<Uuid, CardExtra>>,
+    queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
-    let cols = if max_w >= 420.0 { 2 } else { 1 };
+    let cols = card_grid_cols(max_w);
     let col_gap = 22.0;
     let row_gap = 22.0;
     let preview_h = 156.0;
@@ -1305,6 +1519,11 @@ fn paint_card_grid(
         let x = grid_r.left() + col as f32 * (card_w + col_gap);
         let y = grid_r.top() + row as f32 * (card_h + row_gap);
         let card_r = Rect::from_min_size(pos2(x, y), vec2(card_w, card_h));
+        let kb_selected = app.folder_view.browse_selected == Some(item.id);
+        if app.folder_view.browse_reveal == Some(item.id) {
+            port.reveal(card_r);
+            app.folder_view.browse_reveal = None;
+        }
 
         // Viewport-culled: only paint & request Presentation::Card previews for visible cards!
         if !card_r.intersects(clip.expand(80.0)) {
@@ -1336,11 +1555,14 @@ fn paint_card_grid(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let border_col = if hovered {
+        let border_col = if kb_selected {
+            ds.cs.accent().border()
+        } else if hovered {
             ds.cs.neutral.border_hover()
         } else {
             ds.cs.neutral.border_subtle()
         };
+        let border_w = if kb_selected { 1.5 } else { 1.0 };
         ui.painter()
             .rect_filled(card_r, CornerRadius::same(10), ds.cs.neutral.subtle_bg());
 
@@ -1533,7 +1755,7 @@ fn paint_card_grid(
             mod_str.clone()
         };
 
-        let mut right_edge = cap_r.right() - 12.0;
+        let mut right_edge = cap_r.right() - 14.0;
         if extra.is_some_and(|ex| ex.unseen) {
             ui.painter()
                 .circle_filled(pos2(right_edge - 3.0, cy), 3.0, ds.cs.accent().solid());
@@ -1629,7 +1851,7 @@ fn paint_card_grid(
         ui.painter().rect_stroke(
             card_r,
             CornerRadius::same(10),
-            Stroke::new(1.0, border_col),
+            Stroke::new(border_w, border_col),
             egui::StrokeKind::Inside,
         );
 
@@ -1657,8 +1879,9 @@ fn paint_card_grid(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_file_list(
-    app: &ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, max_w: f32,
-    items: &[FolderEntry], extras: Option<&HashMap<Uuid, CardExtra>>, queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, port: &mut ScrollPort, global_ds: &DesktopDs, ds: &DesktopDs,
+    max_w: f32, items: &[FolderEntry], extras: Option<&HashMap<Uuid, CardExtra>>,
+    queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
     let single_h = ds.file.density.single_height();
@@ -1690,6 +1913,12 @@ fn paint_file_list(
         let h = if subtitle.is_empty() { single_h } else { sub_h };
         let (r, _) = ui.allocate_exact_size(vec2(max_w, h), Sense::hover());
         ui.add_space(row_gap);
+
+        let kb_selected = app.folder_view.browse_selected == Some(item.id);
+        if app.folder_view.browse_reveal == Some(item.id) {
+            port.reveal(r);
+            app.folder_view.browse_reveal = None;
+        }
 
         let menu_id = Id::unique(("flist_menu", item.id));
         let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
@@ -1726,6 +1955,13 @@ fn paint_file_list(
             })
             .collect();
 
+        let row_state = if kb_selected {
+            FileRowState::SelectedFocused
+        } else if menu_open {
+            FileRowState::ContextTarget
+        } else {
+            FileRowState::Rest
+        };
         let mut fr = FileRow::new(&item_ds.cs, ds.btn, ds.file, icon, &item.name)
             .ground(SurfaceGround::Canvas)
             .pinned(item.pinned)
@@ -1733,7 +1969,7 @@ fn paint_file_list(
             .thread_badge(thread_badge)
             .presence_peers(&avatars)
             .overlays(ds.overlays)
-            .state(if menu_open { FileRowState::ContextTarget } else { FileRowState::Rest })
+            .state(row_state)
             .hover_actions(&[phosphor::DOTS_THREE])
             .id(ui.make_persistent_id(("flist_row", item.id)));
         if !subtitle.is_empty() {
@@ -1857,9 +2093,10 @@ fn paint_empty_folder(
 // BrowseMode::Recents — Temporal Buckets + Clickable Parent Folder Crumbs
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn show_recents_browse(
     app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
-    root_id: Uuid, queue: &mut Vec<Action>,
+    search_edit_id: Id, root_id: Uuid, queue: &mut Vec<Action>,
 ) {
     let (buckets, extras) = {
         let Some(ready) = app.session.ready() else {
@@ -1946,6 +2183,16 @@ fn show_recents_browse(
     let layout = app.folder_view.layout;
     let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
 
+    let cols = match layout {
+        FolderLayout::Grid => card_grid_cols(inner_w),
+        FolderLayout::List => 1,
+    };
+    let mut nav_rows: Vec<Vec<(Uuid, bool)>> = Vec::new();
+    for (_, items) in &buckets {
+        push_chunked_rows(&mut nav_rows, items, cols);
+    }
+    process_browse_keys(app, ui, search_edit_id, &nav_rows, queue);
+
     let _ = place_at(ui, rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(rect.width());
         ScrollView::vertical(&ds.cs, ds.el(), Id::unique("recents_browse_scroll"))
@@ -1953,7 +2200,8 @@ fn show_recents_browse(
             .cross(rect.width())
             .ground(ds.cs.neutral.app_bg())
             .edges(Edge::ChromeRuled, Edge::Open)
-            .show(ui, |ui, _| {
+            .keyboard_nav(false)
+            .show(ui, |ui, port| {
                 ui.set_width(rect.width());
                 ui.horizontal(|ui| {
                     ui.add_space(h_pad);
@@ -1981,14 +2229,14 @@ fn show_recents_browse(
                             match layout {
                                 FolderLayout::Grid => {
                                     paint_card_grid(
-                                        app, ui, global_ds, ds, inner_w, items, Some(&extras),
-                                        queue,
+                                        app, ui, port, global_ds, ds, inner_w, items,
+                                        Some(&extras), queue,
                                     );
                                 }
                                 FolderLayout::List => {
                                     paint_file_list(
-                                        app, ui, global_ds, ds, inner_w, items, Some(&extras),
-                                        queue,
+                                        app, ui, port, global_ds, ds, inner_w, items,
+                                        Some(&extras), queue,
                                     );
                                 }
                             }
@@ -2005,9 +2253,10 @@ fn show_recents_browse(
 // BrowseMode::Shared — Lockbook-Faithful With Me | By Me Hub
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn show_shared_browse(
     app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
-    root_id: Uuid, queue: &mut Vec<Action>,
+    search_edit_id: Id, root_id: Uuid, queue: &mut Vec<Action>,
 ) {
     let dir = app.folder_view.shared_dir;
     let group = app.folder_view.shared_group;
@@ -2182,6 +2431,47 @@ fn show_shared_browse(
     };
 
     let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
+
+    let chip_cols = folder_chip_cols(inner_w);
+    let doc_cols = match layout {
+        FolderLayout::Grid => card_grid_cols(inner_w),
+        FolderLayout::List => 1,
+    };
+    let mut nav_rows: Vec<Vec<(Uuid, bool)>> = Vec::new();
+    if dir == SharedDirection::WithMe && group == SharedGroup::ByPerson {
+        let mut people: Vec<String> = Vec::new();
+        for item in folders.iter().chain(files_list.iter()) {
+            if let Some(from) = extras.get(&item.id).and_then(|e| e.from_user.as_ref()) {
+                if !people.contains(from) {
+                    people.push(from.clone());
+                }
+            }
+        }
+        people.sort_by_key(|p| p.to_ascii_lowercase());
+        for person in &people {
+            let p_folders: Vec<FolderEntry> = folders
+                .iter()
+                .filter(|f| {
+                    extras.get(&f.id).and_then(|e| e.from_user.as_deref()) == Some(person.as_str())
+                })
+                .cloned()
+                .collect();
+            let p_docs: Vec<FolderEntry> = files_list
+                .iter()
+                .filter(|f| {
+                    extras.get(&f.id).and_then(|e| e.from_user.as_deref()) == Some(person.as_str())
+                })
+                .cloned()
+                .collect();
+            push_chunked_rows(&mut nav_rows, &p_folders, chip_cols);
+            push_chunked_rows(&mut nav_rows, &p_docs, doc_cols);
+        }
+    } else {
+        push_chunked_rows(&mut nav_rows, &folders, chip_cols);
+        push_chunked_rows(&mut nav_rows, &files_list, doc_cols);
+    }
+    process_browse_keys(app, ui, search_edit_id, &nav_rows, queue);
+
     let _ = place_at(ui, rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(rect.width());
         ScrollView::vertical(
@@ -2193,7 +2483,8 @@ fn show_shared_browse(
         .cross(rect.width())
         .ground(ds.cs.neutral.app_bg())
         .edges(Edge::ChromeRuled, Edge::Open)
-        .show(ui, |ui, _| {
+        .keyboard_nav(false)
+        .show(ui, |ui, port| {
                 ui.set_width(rect.width());
                 ui.horizontal(|ui| {
                     ui.add_space(h_pad);
@@ -2246,7 +2537,7 @@ fn show_shared_browse(
                                 paint_bucket_heading(ui, ds, inner_w, &format!("@{person}"), None);
                                 if !p_folders.is_empty() {
                                     paint_folder_chips(
-                                        app, ui, global_ds, ds, inner_w, &p_folders, queue,
+                                        app, ui, port, global_ds, ds, inner_w, &p_folders, queue,
                                     );
                                 }
                                 if !p_docs.is_empty() {
@@ -2254,6 +2545,7 @@ fn show_shared_browse(
                                         FolderLayout::Grid => paint_card_grid(
                                             app,
                                             ui,
+                                            port,
                                             global_ds,
                                             ds,
                                             inner_w,
@@ -2264,6 +2556,7 @@ fn show_shared_browse(
                                         FolderLayout::List => paint_file_list(
                                             app,
                                             ui,
+                                            port,
                                             global_ds,
                                             ds,
                                             inner_w,
@@ -2278,7 +2571,7 @@ fn show_shared_browse(
                         } else {
                             if !folders.is_empty() {
                                 paint_folder_chips(
-                                    app, ui, global_ds, ds, inner_w, &folders, queue,
+                                    app, ui, port, global_ds, ds, inner_w, &folders, queue,
                                 );
                             }
                             if !files_list.is_empty() {
@@ -2286,6 +2579,7 @@ fn show_shared_browse(
                                     FolderLayout::Grid => paint_card_grid(
                                         app,
                                         ui,
+                                        port,
                                         global_ds,
                                         ds,
                                         inner_w,
@@ -2296,6 +2590,7 @@ fn show_shared_browse(
                                     FolderLayout::List => paint_file_list(
                                         app,
                                         ui,
+                                        port,
                                         global_ds,
                                         ds,
                                         inner_w,
@@ -2452,10 +2747,15 @@ fn show_mixed_search_stage(
         app.folder_view.selected_idx = flat.len() - 1;
     }
 
-    // Keyboard navigation when palette/modals are closed.
+    // Keyboard navigation when palette/modals/popups/sidebar are not holding focus.
     // `search_submitted` captures Enter already consumed by the search TextInput so
     // the very first Return opens the top/highlighted result immediately.
-    if app.modal.is_none() && !app.command_palette.open {
+    if app.modal.is_none()
+        && !app.command_palette.open
+        && !app.sidebar_focused
+        && app.inline_rename.is_none()
+        && !ds::is_any_popup_open(ui.ctx())
+    {
         let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
         let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
         let cmd_enter = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
@@ -2470,9 +2770,16 @@ fn show_mixed_search_stage(
             } else {
                 app.folder_view.selected_idx = (app.folder_view.selected_idx + 1) % flat.len();
             }
-        } else if up && !flat.is_empty() && app.folder_view.preview_active {
-            app.folder_view.selected_idx =
-                (app.folder_view.selected_idx + flat.len() - 1) % flat.len();
+            app.folder_view.search_reveal = true;
+        } else if up && !flat.is_empty() {
+            if !app.folder_view.preview_active {
+                app.folder_view.preview_active = true;
+                app.folder_view.selected_idx = flat.len() - 1;
+            } else {
+                app.folder_view.selected_idx =
+                    (app.folder_view.selected_idx + flat.len() - 1) % flat.len();
+            }
+            app.folder_view.search_reveal = true;
         } else if (enter || cmd_enter) && !flat.is_empty() {
             let idx = if app.folder_view.preview_active { app.folder_view.selected_idx } else { 0 };
             if let Some(target) = flat.get(idx) {
@@ -2581,7 +2888,7 @@ fn show_mixed_search_stage(
             .ground(ds.cs.neutral.app_bg())
             .edges(Edge::ChromeRuled, Edge::Open)
             .keyboard_nav(false)
-            .show(ui, |ui, _| {
+            .show(ui, |ui, port| {
                 ui.set_width(list_rect.width());
                 let (h_pad, inner_w) = if show_split {
                     (14.0, (list_rect.width() - 28.0).max(140.0))
@@ -2614,6 +2921,7 @@ fn show_mixed_search_stage(
                             paint_search_result_group(
                                 app,
                                 ui,
+                                port,
                                 global_ds,
                                 ds,
                                 inner_w,
@@ -2656,6 +2964,7 @@ fn show_mixed_search_stage(
                             paint_search_result_group(
                                 app,
                                 ui,
+                                port,
                                 global_ds,
                                 ds,
                                 inner_w,
@@ -2928,8 +3237,8 @@ fn activate_search_target(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_search_result_group(
-    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, inner_w: f32,
-    query: &str, folder_hits: &[MixedFolderHit], file_hits: &[MixedFileHit],
+    app: &mut ShellApp, ui: &mut Ui, port: &mut ScrollPort, global_ds: &DesktopDs, ds: &DesktopDs,
+    inner_w: f32, query: &str, folder_hits: &[MixedFolderHit], file_hits: &[MixedFileHit],
     scope_label: Option<&str>, right_hint: Option<&str>, show_split: bool,
     flat_cursor: &mut usize, activate_now: &mut Option<(FlatSearchTarget, bool)>, salt: &str,
 ) {
@@ -2985,6 +3294,10 @@ fn paint_search_result_group(
                 y += chip_h + gap;
             }
             let r = Rect::from_min_size(pos2(x, y), vec2(w, chip_h));
+            if selected && app.folder_view.search_reveal {
+                port.reveal(r);
+                app.folder_view.search_reveal = false;
+            }
             let resp = ui.interact(r, ui.scope_id().with(("sfchip", salt, fh.id)), Sense::click());
             let fill = if selected {
                 ds.cs.accent().subtle_bg()
@@ -3073,6 +3386,10 @@ fn paint_search_result_group(
 
             let row_h = if has_snip { 50.0 } else { 36.0 };
             let (r, _) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
+            if selected && app.folder_view.search_reveal {
+                port.reveal(r);
+                app.folder_view.search_reveal = false;
+            }
             let resp = ui.interact(r, ui.scope_id().with(("sfile", salt, f.id)), Sense::click());
             let fill = if selected {
                 ds.cs.accent().subtle_bg()
@@ -3119,7 +3436,7 @@ fn paint_search_result_group(
             }
 
             // Trailing `+N more` pill + modified time
-            let mut right_edge = r.right() - 8.0;
+            let mut right_edge = r.right() - 12.0;
             let mod_s = relative_modified(f.last_modified);
             if !mod_s.is_empty() {
                 let (msh, mm) = prepare_custom(
@@ -3241,7 +3558,7 @@ fn paint_search_result_group(
                     ds,
                     s,
                     pos2(tx, r.top() + 36.0),
-                    (r.right() - 10.0 - tx).max(40.0),
+                    (r.right() - 12.0 - tx).max(40.0),
                 );
             }
 
@@ -3279,6 +3596,10 @@ fn paint_search_result_group(
                     *flat_cursor += 1;
                     let s_sel = show_split && app.folder_view.selected_idx == s_idx;
                     let (sr, _) = ui.allocate_exact_size(vec2(inner_w, 24.0), Sense::hover());
+                    if s_sel && app.folder_view.search_reveal {
+                        port.reveal(sr);
+                        app.folder_view.search_reveal = false;
+                    }
                     let sresp =
                         ui.interact(sr, ui.scope_id().with(("ssnip", salt, f.id, si)), Sense::click());
                     if s_sel {
@@ -3311,7 +3632,7 @@ fn paint_search_result_group(
                         ds,
                         s,
                         pos2(sr.left() + 28.0, sr.center().y),
-                        (sr.right() - 10.0 - (sr.left() + 28.0)).max(40.0),
+                        (sr.right() - 12.0 - (sr.left() + 28.0)).max(40.0),
                     );
                     if sresp.double_clicked() {
                         *activate_now = Some((
@@ -3924,6 +4245,108 @@ mod tests {
         assert_eq!(out_fo.iter().map(|x| x.id).collect::<Vec<_>>(), vec![out_f]);
         assert_eq!(in_fi.iter().map(|x| x.id).collect::<Vec<_>>(), vec![in_doc]);
         assert_eq!(out_fi.iter().map(|x| x.id).collect::<Vec<_>>(), vec![out_doc1, out_doc2]);
+    }
+
+    #[test]
+    fn folder_view_keyboard_nav_browse_search_and_cmd_w_close() {
+        use crate::shell::test_harness::HeadlessShell;
+
+        let mut h = HeadlessShell::new();
+        h.app.push(A::OpenFolderNewTab(h.vault.root_id));
+        h.step(vec![]);
+        h.app.blur_sidebar(&h.ctx);
+        h.step(vec![]);
+
+        // Empty search input focused -> Esc blurs it cleanly.
+        let search_edit_id = Id::unique("folder_tab_search_input").with("edit");
+        h.ctx.memory_mut(|m| m.request_focus(search_edit_id));
+        h.step(vec![]);
+        assert!(h.ctx.memory(|m| m.has_focus(search_edit_id)));
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(
+            !h.ctx.memory(|m| m.has_focus(search_edit_id)),
+            "Esc must blur empty folder search input"
+        );
+
+        // Focused empty search input -> ArrowDown blurs search and selects first folder chip (`Journal`).
+        h.ctx.memory_mut(|m| m.request_focus(search_edit_id));
+        h.step(vec![]);
+        h.press_key(Key::ArrowDown, Modifiers::NONE);
+        assert!(!h.ctx.memory(|m| m.has_focus(search_edit_id)));
+        assert_eq!(h.app.folder_view.browse_selected, Some(h.vault.journal_id));
+
+        // ArrowRight steps to next folder chip (`Projects`); ArrowDown jumps into doc cards row (`Beta.md` or `Alpha.md`).
+        h.press_key(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(h.app.folder_view.browse_selected, Some(h.vault.projects_id));
+        h.press_key(Key::ArrowDown, Modifiers::NONE);
+        assert!(
+            matches!(h.app.folder_view.browse_selected, Some(id) if id == h.vault.alpha_id || id == h.vault.beta_id),
+            "ArrowDown from folder chips row must step into document grid row"
+        );
+        let picked_doc = h.app.folder_view.browse_selected.unwrap();
+        h.press_key(Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            h.ready().workspace.current_tab_id(),
+            Some(picked_doc),
+            "Enter on selected L2 card must open the document"
+        );
+
+        // List mode keyboard navigation + Esc clears selection.
+        h.app.push(A::OpenFolderNewTab(h.vault.root_id));
+        h.step(vec![]);
+        h.app.blur_sidebar(&h.ctx);
+        h.app.folder_view.layout = FolderLayout::List;
+        h.step(vec![]);
+        h.press_key(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(h.app.folder_view.browse_selected, Some(h.vault.journal_id));
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.app.folder_view.browse_selected, None);
+
+        // Mixed search keyboard flow: type query, ↓ activates preview, ↑ cycles, Esc dismisses preview then clears query.
+        h.ctx.memory_mut(|m| m.request_focus(search_edit_id));
+        h.step(vec![]);
+        h.type_text("a");
+        h.step(vec![]);
+        assert!(!h.app.folder_view.preview_active);
+        h.press_key(Key::ArrowDown, Modifiers::NONE);
+        assert!(h.app.folder_view.preview_active);
+        let first_idx = h.app.folder_view.selected_idx;
+        h.press_key(Key::ArrowDown, Modifiers::NONE);
+        assert_ne!(h.app.folder_view.selected_idx, first_idx);
+        h.press_key(Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(h.app.folder_view.selected_idx, first_idx);
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(!h.app.folder_view.preview_active, "first Esc closes search preview");
+        h.press_key(Key::Escape, Modifiers::NONE);
+        let query_after_esc = match h.ready().workspace.current_dest() {
+            Some(workspace_rs::tab::Destination::Search(st)) => st.query.clone(),
+            _ => String::new(),
+        };
+        assert!(query_after_esc.is_empty(), "second Esc clears search query");
+
+        // Cmd+W closes Folder Tab BOTH while search input is focused and while unfocused.
+        let tabs_before = h.ready().workspace.tab_strip.len();
+        h.ctx.memory_mut(|m| m.request_focus(search_edit_id));
+        h.step(vec![]);
+        assert!(h.ctx.memory(|m| m.has_focus(search_edit_id)));
+        h.press_key(Key::W, Modifiers::COMMAND);
+        assert_eq!(
+            h.ready().workspace.tab_strip.len(),
+            tabs_before - 1,
+            "Cmd+W must close folder tab even while search input is focused"
+        );
+
+        h.app.push(A::OpenFolderNewTab(h.vault.root_id));
+        h.step(vec![]);
+        let tabs_before_unfocused = h.ready().workspace.tab_strip.len();
+        h.ctx.memory_mut(|m| m.surrender_focus(search_edit_id));
+        h.step(vec![]);
+        h.press_key(Key::W, Modifiers::COMMAND);
+        assert_eq!(
+            h.ready().workspace.tab_strip.len(),
+            tabs_before_unfocused - 1,
+            "Cmd+W must close folder tab while search input is unfocused"
+        );
     }
 
     #[test]

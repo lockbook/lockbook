@@ -488,13 +488,27 @@ fn show_fuzzy_destination_palette(
         selected_idx = 0;
     }
 
-    // Keyboard nav inside the palette.
+    // Keyboard nav inside the palette (`↑`/`↓` and `Tab`/`Shift+Tab`).
+    // Check `Shift+Tab` BEFORE plain `Tab` because egui's `consume_key(NONE, Tab)`
+    // matches logically even when `Shift` is held.
+    let mut kb_moved = false;
     if total_rows > 0 {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+        let up = ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                || i.consume_key(Modifiers::SHIFT, Key::Tab)
+        });
+        let down = !up
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                    || i.consume_key(Modifiers::NONE, Key::Tab)
+            });
+        if down {
             selected_idx = (selected_idx + 1) % total_rows;
+            kb_moved = true;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+        if up {
             selected_idx = (selected_idx + total_rows - 1) % total_rows;
+            kb_moved = true;
         }
     }
     let enter_pressed = ctx.input_mut(|i| {
@@ -540,6 +554,7 @@ fn show_fuzzy_destination_palette(
                         .leading(phosphor::FOLDERS)
                         .hint(placeholder)
                         .clearable(true)
+                        .claim_tab_when_nonempty(false)
                         .request_focus(need_focus)
                         .show(ui, pal_w - 20.0);
                     if need_focus && ui.memory(|m| m.has_focus(inp_resp.edit_id)) {
@@ -547,6 +562,7 @@ fn show_fuzzy_destination_palette(
                     }
                     if query != prev_q {
                         selected_idx = 0;
+                        kb_moved = true;
                     }
 
                     ui.add_space(6.0);
@@ -554,13 +570,14 @@ fn show_fuzzy_destination_palette(
                     let visible = total_rows.clamp(1, 7) as f32;
                     let list_h = visible * row_h + 4.0;
                     let list_w = ui.available_width().max(120.0);
+                    let pointer_moved = ui.input(|i| i.pointer.delta().length_sq() > 0.01);
 
                     ScrollView::vertical(&ds.cs, el, Id::unique((key, "scroll")))
                         .extent(Extent::Fixed(list_h))
                         .cross(list_w)
                         .ground(bg)
                         .edges(Edge::Open, Edge::Open)
-                        .show(ui, |ui, _| {
+                        .show(ui, |ui, port| {
                             ui.set_width(list_w);
                             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                             if total_rows == 0 {
@@ -588,10 +605,13 @@ fn show_fuzzy_destination_palette(
                             for (i, cand) in matched.iter().enumerate() {
                                 let (r, resp) =
                                     ui.allocate_exact_size(vec2(list_w, row_h), Sense::click());
-                                if resp.hovered() {
+                                if resp.hovered() && pointer_moved {
                                     selected_idx = i;
                                 }
                                 let is_sel = i == selected_idx;
+                                if is_sel && kb_moved {
+                                    port.reveal(r);
+                                }
                                 if is_sel {
                                     ui.painter().rect_filled(
                                         r,
@@ -641,10 +661,10 @@ fn show_fuzzy_destination_palette(
                                         ui.painter(),
                                         t_sh,
                                         t_m,
-                                        r.right() - 8.0 - tw,
+                                        r.right() - 10.0 - tw,
                                         r.center().y + t_m.ascender_h * 0.5,
                                     );
-                                    tw + 12.0
+                                    tw + 14.0
                                 };
 
                                 let text_w = (list_w - 32.0 - trail_w - 8.0).max(40.0);
@@ -679,10 +699,13 @@ fn show_fuzzy_destination_palette(
                                     matched.first().map(|c| c.id).or(initial_dest).unwrap_or(root_id);
                                 let (r, resp) =
                                     ui.allocate_exact_size(vec2(list_w, row_h), Sense::click());
-                                if resp.hovered() {
+                                if resp.hovered() && pointer_moved {
                                     selected_idx = row_i;
                                 }
                                 let is_sel = row_i == selected_idx;
+                                if is_sel && kb_moved {
+                                    port.reveal(r);
+                                }
                                 if is_sel {
                                     ui.painter().rect_filled(
                                         r,
@@ -1234,4 +1257,115 @@ fn si_bytes(b: u64) -> String {
         }
     }
     format!("{b}\u{a0}bytes")
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Id, Key, Modifiers, pos2};
+    use workspace_rs::file_cache::FilesExt;
+
+    use crate::shell::action::{Action as A, CreateKind, CreateLoc, Modal, SettingsCat};
+    use crate::shell::test_harness::HeadlessShell;
+
+    #[test]
+    fn move_palette_keyboard_nav_and_modal_isolation() {
+        let mut h = HeadlessShell::new();
+
+        // Open a Folder Tab and focus its search input, then open Move modal over it.
+        h.app.push(A::OpenFolderNewTab(h.vault.root_id));
+        h.step(vec![]);
+        let folder_search_edit = Id::unique("folder_tab_search_input").with("edit");
+        h.ctx.memory_mut(|m| m.request_focus(folder_search_edit));
+        h.step(vec![]);
+
+        h.app.push(A::OpenMove(vec![h.vault.alpha_id]));
+        h.step(vec![]);
+        h.step(vec![]);
+        assert!(matches!(h.app.modal, Some(Modal::Move { .. })));
+
+        // Typing into the Move palette must NOT leak into the underlying Folder View search box!
+        h.type_text("Proj");
+        let folder_query = match h.ready().workspace.current_dest() {
+            Some(workspace_rs::tab::Destination::Search(st)) => st.query.clone(),
+            _ => String::new(),
+        };
+        assert!(
+            folder_query.is_empty(),
+            "typing in Move modal must never leak into underlying Folder View search input"
+        );
+
+        // Clear Move query and verify ↑/↓ and Tab/Shift+Tab cycle rows even with a stationary pointer.
+        let q_id = Id::unique(("shell_move_palette", "query"));
+        let sel_id = Id::unique(("shell_move_palette", "idx"));
+        h.ctx.data_mut(|d| {
+            d.insert_temp(q_id, String::new());
+            d.insert_temp(sel_id, 0usize);
+        });
+        h.step(vec![Event::PointerMoved(pos2(600.0, 150.0))]);
+        h.press_key(Key::ArrowDown, Modifiers::NONE);
+        let idx1 = h.ctx.data(|d| d.get_temp::<usize>(sel_id)).unwrap_or(0);
+        assert_eq!(idx1, 1, "ArrowDown must advance Move palette selection past stationary pointer");
+
+        h.press_key(Key::Tab, Modifiers::NONE);
+        let idx2 = h.ctx.data(|d| d.get_temp::<usize>(sel_id)).unwrap_or(0);
+        assert_eq!(idx2, 2, "Tab must advance Move palette selection");
+
+        h.press_key(Key::Tab, Modifiers::SHIFT);
+        let idx3 = h.ctx.data(|d| d.get_temp::<usize>(sel_id)).unwrap_or(0);
+        assert_eq!(idx3, 1, "Shift+Tab must step Move palette selection backward");
+
+        // Escape closes the Move palette cleanly.
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(h.app.modal.is_none(), "Esc must close Move palette");
+
+        // Reopen Move palette, filter to "Journal", press Enter -> moves `Alpha.md` into `Journal`.
+        h.app.push(A::OpenMove(vec![h.vault.alpha_id]));
+        h.step(vec![]);
+        h.type_text("Journal");
+        h.press_key(Key::Enter, Modifiers::NONE);
+        assert!(h.app.modal.is_none(), "Enter must commit Move palette");
+        let moved_parent = h
+            .ready()
+            .workspace
+            .files
+            .read()
+            .unwrap()
+            .get_by_id(h.vault.alpha_id)
+            .unwrap()
+            .parent;
+        assert_eq!(moved_parent, h.vault.journal_id);
+
+        // Modal::Create { picking: true }: Esc exits picker instead of dismissing the whole sheet,
+        // and Enter does not commit while picking.
+        h.app.modal = Some(Modal::Create {
+            name: "Draft.md".into(),
+            kind: CreateKind::Note,
+            name_dirty: false,
+            loc: CreateLoc::Root,
+            alongside: None,
+            chosen: None,
+            parent: Some(h.vault.root_id),
+            picking: true,
+            error: None,
+        });
+        h.step(vec![]);
+        h.press_key(Key::Enter, Modifiers::NONE);
+        assert!(
+            matches!(h.app.modal, Some(Modal::Create { picking: true, .. })),
+            "Enter while Create folder picker is open must not commit creation"
+        );
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(
+            matches!(h.app.modal, Some(Modal::Create { picking: false, .. })),
+            "Esc while Create folder picker is open must close the picker first"
+        );
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(h.app.modal.is_none(), "second Esc closes Create sheet");
+
+        // Modal::Settings (no confirm subpanel): Enter is NOT swallowed by process_keys, Esc closes.
+        h.app.modal = Some(Modal::Settings { cat: SettingsCat::Account });
+        h.step(vec![]);
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(h.app.modal.is_none(), "Esc must close Settings modal");
+    }
 }
