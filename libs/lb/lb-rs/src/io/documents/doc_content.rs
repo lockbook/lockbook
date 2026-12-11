@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +12,7 @@ use crate::io::docs::LocalDocuments;
 use crate::io::server::Server;
 use crate::model::clock::get_time;
 use crate::model::crypto::{AESKey, DecryptedDocument, ECSigned};
-use crate::model::doc_entry::{Change, DocEntry, check, head, latest};
+use crate::model::doc_entry::{Change, DocEntry, check, from_last_snapshot, head, latest};
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_metadata::DocumentHmac;
 use crate::model::filename::DocumentType;
@@ -124,7 +125,13 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let tx = doc.write_tx()?;
         let old_head = head(&doc.base);
         entries.retain(|entry| entry.seq > old_head);
-        check(&doc.base, id, &entries, true, |hmac| chunk_path(&doc.dir, hmac).exists())
+        let read = from_last_snapshot(&entries)
+            .iter()
+            .flat_map(DocEntry::chunks);
+        let read: HashSet<DocumentHmac> = read.map(|chunk| chunk.hmac).collect();
+        let has_chunk =
+            |hmac: &DocumentHmac| !read.contains(hmac) || chunk_path(&doc.dir, hmac).exists();
+        check(&doc.base, id, &entries, has_chunk)
             .map_err(|err| LbErrKind::Unexpected(format!("entries out of place: {err:?}")))?;
 
         let through = head(&entries).max(old_head);

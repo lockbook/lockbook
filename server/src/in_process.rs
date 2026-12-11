@@ -15,7 +15,7 @@ use lb_rs::io::server::{ApiResult, MaybeSend, Server};
 use lb_rs::model::account::Account;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
-use lb_rs::model::doc_entry::{DocEntry, append, check};
+use lb_rs::model::doc_entry::{DocEntry, check};
 use lb_rs::model::file_metadata::{DocumentHmac, Owner};
 use uuid::Uuid;
 
@@ -211,8 +211,8 @@ impl DocumentService for InMemDocuments {
         let (chunks, mut logs) = (self.chunks.lock().unwrap(), self.logs.lock().unwrap());
         let log = logs.entry(id).or_default();
         let has_chunk = |hmac: &DocumentHmac| chunks.contains_key(&(id, *hmac));
-        check(log, id, &entries, false, has_chunk).map_err(ServerError::ClientError)?;
-        entries.into_iter().for_each(|entry| append(log, entry));
+        check(log, id, &entries, has_chunk).map_err(ServerError::ClientError)?;
+        log.extend(entries);
         Ok(())
     }
 

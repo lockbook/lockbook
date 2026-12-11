@@ -15,7 +15,7 @@ use crate::io::documents::store::{chunk_path, read_chunk, write_chunk};
 use crate::io::server::Server;
 use crate::model::api::*;
 use crate::model::crypto::{AESKey, DecryptedDocument};
-use crate::model::doc_entry::{DocEntry, after, head};
+use crate::model::doc_entry::{DocEntry, after, from_last_snapshot, head};
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_like::FileLike;
 use crate::model::file_metadata::{DocumentHmac, FileType};
@@ -99,18 +99,22 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         if entries.is_empty() {
             return Ok(());
         }
-        let dir = &self.doc_dir(id);
-        for_chunks(&entries, |hmac| async move {
+        self.fetch_chunks(id, from_last_snapshot(&entries)).await?;
+        self.apply_to_base(id, &key, entries, Some(document_type))?;
+        self.events.doc_written(id, Actor::Sync);
+        Ok(())
+    }
+
+    pub(crate) async fn fetch_chunks(&self, id: Uuid, entries: &[DocEntry]) -> LbResult<()> {
+        let (account, dir) = (self.get_account()?, &self.doc_dir(id));
+        for_chunks(entries, |hmac| async move {
             if !fs::exists(chunk_path(dir, &hmac))? {
                 let request = GetChunkRequest { id, hmac };
                 write_chunk(dir, &hmac, &self.client.get_doc_chunk(account, request).await?)?;
             }
             Ok(())
         })
-        .await?;
-        self.apply_to_base(id, &key, entries, Some(document_type))?;
-        self.events.doc_written(id, Actor::Sync);
-        Ok(())
+        .await
     }
 
     pub async fn sync_doc_v3(&self, id: Uuid) -> LbResult<()> {
