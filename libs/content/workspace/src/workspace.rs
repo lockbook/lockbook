@@ -61,6 +61,9 @@ struct ClosedTab {
 enum CardPreviewState {
     #[cfg(not(target_family = "wasm"))]
     Loading(std::sync::mpsc::Receiver<Result<crate::tab::Doc, TabFailure>>),
+    /// Loaded off-thread and awaiting a per-frame UI open budget slot.
+    #[cfg(not(target_family = "wasm"))]
+    Ready(Result<crate::tab::Doc, TabFailure>),
     Open(Box<Tab>),
     Failed,
 }
@@ -102,6 +105,8 @@ pub struct Workspace {
     /// Bounded LRU cache of live `Presentation::Card` tabs for folder grid previews.
     card_previews: HashMap<Uuid, CardPreviewEntry>,
     card_preview_tick: u64,
+    card_open_pass: u64,
+    card_opens_this_pass: u8,
     /// A new search starts where the last one left off.
     pub last_search: SearchState,
 
@@ -260,6 +265,8 @@ impl Workspace {
             preview_pending: None,
             card_previews: HashMap::new(),
             card_preview_tick: 0,
+            card_open_pass: 0,
+            card_opens_this_pass: 0,
             last_search: SearchState::default(),
             sessions_changed: false,
             link_sheets: Default::default(),
@@ -539,17 +546,35 @@ impl Workspace {
 
     /// Render a real, read-only, non-interactive `Presentation::Card` preview
     /// of document `id` clipped to `ui.max_rect()`. Loads asynchronously off
-    /// the UI thread and keeps at most 24 live cards in an LRU cache.
+    /// the UI thread, slices oversized text/thread payloads to a card-sized
+    /// excerpt, budgets synchronous UI opens per frame, and keeps at most 24
+    /// live cards in an LRU cache.
     /// Returns `true` when the live preview painted; `false` while loading or
     /// when unsupported.
     pub fn show_card_preview(&mut self, ui: &mut egui::Ui, id: lb_rs::Uuid) -> bool {
         const MAX_CARD_PREVIEWS: usize = 24;
+        #[cfg(not(target_family = "wasm"))]
+        const MAX_CARD_OPENS_PER_FRAME: u8 = 2;
+        #[cfg(not(target_family = "wasm"))]
+        const MAX_UNKNOWN_CARD_BYTES: u64 = 256 * 1024;
 
-        let (is_doc, file_name, last_modified) = {
+        let pass = ui.ctx().cumulative_pass_nr();
+        if self.card_open_pass != pass {
+            self.card_open_pass = pass;
+            self.card_opens_this_pass = 0;
+        }
+
+        let (is_doc, file_name, last_modified, doc_type, size_bytes) = {
             let files = self.files.read().unwrap();
             match files.get_by_id(id) {
-                Some(f) if f.is_document() => (true, f.name.clone(), f.last_modified),
-                _ => (false, String::new(), 0),
+                Some(f) if f.is_document() => (
+                    true,
+                    f.name.clone(),
+                    f.last_modified,
+                    DocType::from_name(&f.name),
+                    f.size_bytes,
+                ),
+                _ => (false, String::new(), 0, DocType::Unknown, 0),
             }
         };
         if !is_doc {
@@ -631,6 +656,8 @@ impl Workspace {
                     },
                 );
             } else if let Some(doc) = live_doc {
+                #[cfg(not(target_family = "wasm"))]
+                let doc = prepare_card_preview_doc(doc);
                 let salt = egui::Id::unique(("card_preview", id));
                 let state = match TabContent::open(&dest, Some(doc), &res, salt, true) {
                     Ok(mut content) => {
@@ -657,25 +684,38 @@ impl Workspace {
             } else {
                 #[cfg(not(target_family = "wasm"))]
                 {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let ctx = self.ctx.clone();
-                    std::thread::spawn(move || {
-                        let loaded = res.load(id);
-                        let _ = tx.send(loaded);
-                        ctx.request_repaint();
-                    });
-                    self.card_previews.insert(
-                        id,
-                        CardPreviewEntry {
-                            last_modified,
-                            live_seq: live_tab_seq,
-                            last_used: tick,
-                            state: CardPreviewState::Loading(rx),
-                        },
-                    );
+                    if matches!(doc_type, DocType::Unknown) && size_bytes > MAX_UNKNOWN_CARD_BYTES {
+                        self.card_previews.insert(
+                            id,
+                            CardPreviewEntry {
+                                last_modified,
+                                live_seq: live_tab_seq,
+                                last_used: tick,
+                                state: CardPreviewState::Failed,
+                            },
+                        );
+                    } else {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let ctx = self.ctx.clone();
+                        std::thread::spawn(move || {
+                            let loaded = res.load(id).map(prepare_card_preview_doc);
+                            let _ = tx.send(loaded);
+                            ctx.request_repaint();
+                        });
+                        self.card_previews.insert(
+                            id,
+                            CardPreviewEntry {
+                                last_modified,
+                                live_seq: live_tab_seq,
+                                last_used: tick,
+                                state: CardPreviewState::Loading(rx),
+                            },
+                        );
+                    }
                 }
                 #[cfg(target_family = "wasm")]
                 {
+                    let _ = (doc_type, size_bytes);
                     self.card_previews.insert(
                         id,
                         CardPreviewEntry {
@@ -689,39 +729,65 @@ impl Workspace {
             }
         }
 
-        // Poll async load completion if pending.
+        // Poll async load completion and open within the per-frame budget so a grid of
+        // newly visible cards never stalls a single UI frame.
         #[cfg(not(target_family = "wasm"))]
         {
-            let finished = match self.card_previews.get(&id) {
-                Some(CardPreviewEntry { state: CardPreviewState::Loading(rx), .. }) => {
-                    rx.try_recv().ok()
-                }
-                _ => None,
-            };
-            if let Some(result) = finished {
-                let mut res = self.resources();
-                res.watched = false;
-                let dest = Destination::File(id);
-                let salt = egui::Id::unique(("card_preview", id));
-                let next_state = match result
-                    .and_then(|doc| TabContent::open(&dest, Some(doc), &res, salt, true))
-                {
-                    Ok(mut content) => {
-                        if let TabContent::Markdown(md) = &mut content {
-                            // Keep embedded cards from spawning nested embeds and use compact
-                            // thumbnail typography so 4–5 readable lines show per folder card.
-                            md.edit.renderer.tab_embeds.res = None;
-                            md.edit.renderer.layout =
-                                crate::tab::markdown_editor::MdLayout::card();
-                        }
-                        let mut tab = Tab::new(dest, ContentState::Open(content), salt, true);
-                        tab.presentation = crate::tab::Presentation::Card;
-                        CardPreviewState::Open(Box::new(tab))
+            if let Some(entry) = self.card_previews.get_mut(&id) {
+                if let CardPreviewState::Loading(rx) = &entry.state {
+                    if let Ok(result) = rx.try_recv() {
+                        entry.state = CardPreviewState::Ready(result);
                     }
-                    Err(_) => CardPreviewState::Failed,
-                };
-                if let Some(entry) = self.card_previews.get_mut(&id) {
-                    entry.state = next_state;
+                }
+            }
+
+            let is_ready = matches!(
+                self.card_previews.get(&id),
+                Some(CardPreviewEntry { state: CardPreviewState::Ready(_), .. })
+            );
+            if is_ready {
+                if self.card_opens_this_pass < MAX_CARD_OPENS_PER_FRAME {
+                    self.card_opens_this_pass += 1;
+                    let result = match self.card_previews.get_mut(&id) {
+                        Some(entry) => {
+                            match std::mem::replace(&mut entry.state, CardPreviewState::Failed) {
+                                CardPreviewState::Ready(res) => Some(res),
+                                other => {
+                                    entry.state = other;
+                                    None
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    if let Some(result) = result {
+                        let mut res = self.resources();
+                        res.watched = false;
+                        let dest = Destination::File(id);
+                        let salt = egui::Id::unique(("card_preview", id));
+                        let next_state = match result
+                            .and_then(|doc| TabContent::open(&dest, Some(doc), &res, salt, true))
+                        {
+                            Ok(mut content) => {
+                                if let TabContent::Markdown(md) = &mut content {
+                                    // Keep embedded cards from spawning nested embeds and use compact
+                                    // thumbnail typography so 4–5 readable lines show per folder card.
+                                    md.edit.renderer.tab_embeds.res = None;
+                                    md.edit.renderer.layout =
+                                        crate::tab::markdown_editor::MdLayout::card();
+                                }
+                                let mut tab = Tab::new(dest, ContentState::Open(content), salt, true);
+                                tab.presentation = crate::tab::Presentation::Card;
+                                CardPreviewState::Open(Box::new(tab))
+                            }
+                            Err(_) => CardPreviewState::Failed,
+                        };
+                        if let Some(entry) = self.card_previews.get_mut(&id) {
+                            entry.state = next_state;
+                        }
+                    }
+                } else {
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -3219,6 +3285,154 @@ fn persist_ws_file(data: &Arc<RwLock<WsPresistentData>>, path: &Path) {
     }
 }
 
+/// Bound an off-thread card preview payload to a generous miniature-card excerpt so
+/// giant code/minified/text documents and multi-hundred-KB `.thread` transcripts never
+/// stall card opens or per-frame layout.
+#[cfg(not(target_family = "wasm"))]
+fn prepare_card_preview_doc(mut doc: crate::tab::Doc) -> crate::tab::Doc {
+    let doc_type = DocType::from_name(&doc.name);
+    match doc_type {
+        DocType::Markdown | DocType::PlainText | DocType::Code | DocType::Unknown => {
+            if crate::tab::open::is_text(&doc.bytes) {
+                if let Ok(text) = std::str::from_utf8(&doc.bytes) {
+                    let sliced =
+                        truncate_card_preview_text(text, doc_type == DocType::Markdown);
+                    if sliced.len() < doc.bytes.len() {
+                        doc.bytes = sliced.into_bytes();
+                    }
+                }
+            }
+        }
+        DocType::Thread => {
+            if let Ok(text) = std::str::from_utf8(&doc.bytes) {
+                let sliced = slice_thread_card_jsonl(text);
+                if sliced.len() < doc.bytes.len() {
+                    doc.bytes = sliced.into_bytes();
+                }
+            }
+        }
+        DocType::Image | DocType::ImageUnsupported | DocType::PDF | DocType::SVG => {}
+    }
+    doc
+}
+
+/// Slice a text document down to a miniature card-preview excerpt: at most 32 lines,
+/// 2,400 bytes total, and 240 bytes per line (on valid UTF-8 boundaries). When
+/// `close_markdown_fences` is true and truncation cuts inside a fenced code block,
+/// appends a closing fence so Markdown rendering stays clean.
+#[cfg(any(not(target_family = "wasm"), test))]
+fn truncate_card_preview_text(text: &str, close_markdown_fences: bool) -> String {
+    const MAX_LINES: usize = 32;
+    const MAX_BYTES: usize = 2_400;
+    const MAX_LINE_BYTES: usize = 240;
+
+    if text.len() <= MAX_BYTES
+        && text.lines().take(MAX_LINES + 1).count() <= MAX_LINES
+        && text.lines().all(|l| l.len() <= MAX_LINE_BYTES)
+    {
+        return text.to_owned();
+    }
+
+    let mut out = String::with_capacity(text.len().min(MAX_BYTES + 16));
+    let mut open_fence: Option<&'static str> = None;
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        if line_idx >= MAX_LINES || out.len() >= MAX_BYTES {
+            break;
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let budget = MAX_BYTES.saturating_sub(out.len()).min(MAX_LINE_BYTES);
+        let kept = if line.len() <= budget {
+            line
+        } else {
+            let mut end = budget;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            &line[..end]
+        };
+
+        if close_markdown_fences {
+            let trimmed = kept.trim_start();
+            if let Some(fence) = open_fence {
+                if trimmed.starts_with(fence) {
+                    open_fence = None;
+                }
+            } else if trimmed.starts_with("```") {
+                open_fence = Some("```");
+            } else if trimmed.starts_with("~~~") {
+                open_fence = Some("~~~");
+            }
+        }
+
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(kept);
+    }
+
+    if let Some(fence) = open_fence {
+        out.push('\n');
+        out.push_str(fence);
+    }
+    out
+}
+
+/// Keep a `.thread` JSONL file's session header (if present) plus the last 2 turns
+/// (capped at 64 lines / 24 KB) for fast miniature card previews.
+#[cfg(any(not(target_family = "wasm"), test))]
+fn slice_thread_card_jsonl(text: &str) -> String {
+    const MAX_BYTES: usize = 24 * 1024;
+    const MAX_TAIL_LINES: usize = 64;
+    const KEEP_TURNS: usize = 2;
+
+    if text.len() <= MAX_BYTES {
+        return text.to_owned();
+    }
+
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+
+    let session_idx = lines
+        .iter()
+        .position(|l| l.contains("\"kind\":\"session\"") || l.contains("\"kind\": \"session\""));
+
+    let start_positions: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            (l.contains("\"kind\":\"start\"") || l.contains("\"kind\": \"start\"")).then_some(i)
+        })
+        .collect();
+
+    let tail_from = if start_positions.len() >= KEEP_TURNS {
+        start_positions[start_positions.len() - KEEP_TURNS]
+    } else if let Some(&first_start) = start_positions.first() {
+        first_start
+    } else {
+        lines.len().saturating_sub(MAX_TAIL_LINES)
+    };
+    let tail_from = tail_from.max(lines.len().saturating_sub(MAX_TAIL_LINES));
+
+    let mut out = String::with_capacity(MAX_BYTES.min(text.len()));
+    if let Some(si) = session_idx {
+        if si < tail_from {
+            out.push_str(lines[si]);
+            out.push('\n');
+        }
+    }
+    for &line in &lines[tail_from..] {
+        if out.len() + line.len() + 1 > MAX_BYTES && !out.is_empty() {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 trait InstantExt {
     fn warn_after(self, work: &str, duration: Duration);
 }
@@ -3229,6 +3443,55 @@ impl InstantExt for Instant {
         if elapsed > duration {
             warn!("{} took {:?}", work, elapsed);
         }
+    }
+}
+
+#[cfg(test)]
+mod card_preview_tests {
+    use super::{slice_thread_card_jsonl, truncate_card_preview_text};
+
+    #[test]
+    fn truncate_card_preview_caps_long_single_line_and_utf8_boundaries() {
+        let long = "🦀".repeat(500);
+        let out = truncate_card_preview_text(&long, false);
+        assert!(out.len() <= 240);
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn truncate_card_preview_caps_lines_and_closes_markdown_fence() {
+        let mut md = String::from("# Title\n\n```rust\n");
+        for i in 0..80 {
+            md.push_str(&format!("let x_{i} = {i};\n"));
+        }
+        md.push_str("```\n");
+        let out = truncate_card_preview_text(&md, true);
+        assert!(out.lines().count() <= 33);
+        assert!(out.ends_with("\n```"));
+    }
+
+    #[test]
+    fn slice_thread_card_jsonl_preserves_session_and_last_turns() {
+        let mut buf = String::new();
+        buf.push_str(
+            r#"{"id":"00000000-0000-0000-0000-000000000001","ts":1,"by":"u","device":"d","kind":"session","harness":"claude","native":"s1","cwd":"/w"}"#,
+        );
+        buf.push('\n');
+        let pad = "a".repeat(2000);
+        for t in 1..=20 {
+            buf.push_str(&format!(
+                r#"{{"id":"00000000-0000-0000-0000-{t:012}","ts":{t},"by":"u","device":"d","kind":"start","turn":"00000000-0000-0000-0001-{t:012}","prompt":"turn-{t} {pad}"}}"#
+            ));
+            buf.push('\n');
+        }
+        assert!(buf.len() > 24 * 1024);
+        let sliced = slice_thread_card_jsonl(&buf);
+        assert!(sliced.contains("\"kind\":\"session\""));
+        assert!(sliced.contains("turn-19 "));
+        assert!(sliced.contains("turn-20 "));
+        assert!(!sliced.contains("turn-1 "));
+        assert!(sliced.len() <= 24 * 1024);
     }
 }
 

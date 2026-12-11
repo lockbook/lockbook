@@ -262,20 +262,32 @@ impl FileCache {
 
     #[instrument(level = "trace", skip_all, fields(n))]
     fn fill_recursive(&mut self) {
-        tracing::Span::current().record("n", self.rows.len());
-        let ids: Vec<Uuid> = self.rows.iter().map(|f| f.id).collect();
-        let mut size = uuid_map_with_capacity(ids.len());
-        let mut modified = uuid_map_with_capacity(ids.len());
-        for id in ids {
-            let me = self.get_by_id(id).unwrap();
-            let mut sum = me.size_bytes;
-            let mut best_mod = me.last_modified;
-            for f in self.descendents(id) {
-                sum += f.size_bytes;
-                best_mod = best_mod.max(f.last_modified);
+        let n = self.rows.len();
+        tracing::Span::current().record("n", n);
+        let mut size_vec: Vec<u64> = self.rows.iter().map(|f| f.size_bytes).collect();
+        let mut mod_vec: Vec<u64> = self.rows.iter().map(|f| f.last_modified).collect();
+        for f in &self.rows {
+            let mut cur = f.parent;
+            let mut prev = f.id;
+            for _ in 0..256 {
+                if cur == prev {
+                    break;
+                }
+                let Some(&p_idx) = self.by_id.get(&cur) else {
+                    break;
+                };
+                let pi = p_idx as usize;
+                size_vec[pi] += f.size_bytes;
+                mod_vec[pi] = mod_vec[pi].max(f.last_modified);
+                prev = cur;
+                cur = self.rows[pi].parent;
             }
-            size.insert(id, sum);
-            modified.insert(id, best_mod);
+        }
+        let mut size = uuid_map_with_capacity(n);
+        let mut modified = uuid_map_with_capacity(n);
+        for (i, f) in self.rows.iter().enumerate() {
+            size.insert(f.id, size_vec[i]);
+            modified.insert(f.id, mod_vec[i]);
         }
         self.size_bytes_recursive = size;
         self.last_modified_recursive = modified;
