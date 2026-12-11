@@ -2,6 +2,7 @@
 //! (multi-caller product chrome — sticky trees, pins, tabs, sync footer, …).
 
 pub mod activity_view;
+pub mod attachments;
 pub mod command_palette;
 pub mod file_history_view;
 pub mod folder_view;

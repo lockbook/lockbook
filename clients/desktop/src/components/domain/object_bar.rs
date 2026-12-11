@@ -285,6 +285,24 @@ pub fn show(
         has_canvas_group = true;
     }
 
+    // 4b) `AT1` Conditional `[ 📎 N ]` Note Attachments pill + airy popover (zero chrome when 0).
+    if let Some(id) = meta.id.filter(|_| !meta.is_folder && !meta.is_root) {
+        if crate::components::domain::attachments::show_object_bar_control(
+            app,
+            ui,
+            ds,
+            id,
+            meta.is_markdown,
+            &mut right_x,
+            cy,
+            gap,
+            rect.bottom(),
+            queue,
+        ) {
+            has_canvas_group = true;
+        }
+    }
+
     // Subtle hairline divider between canvas/actions cluster and object metadata (`Pin` + `Share`).
     let has_meta_group = meta.id.is_some_and(|_| !meta.is_root && !meta.is_archived);
     if has_canvas_group && has_meta_group {
@@ -394,6 +412,7 @@ pub fn show(
             (slot, resp)
         };
         if activated(&resp) {
+            crate::components::domain::attachments::close_popover(ui.ctx());
             toggle_info_popover(ui.ctx(), id);
         }
         if is_info_popover_open(ui.ctx(), id) {
@@ -2524,6 +2543,27 @@ fn build_object_commands(
     );
 
     let mut added_view_sep = false;
+    if !meta.is_folder && !meta.is_root {
+        let mut attach_cmd = Command::new(
+            CommandId::AttachFile,
+            "Attach file…",
+            Some(phosphor::PAPERCLIP),
+            false,
+            "attach file image pdf upload insert media",
+            A::AttachFilePick(id),
+        );
+        attach_cmd = attach_cmd.with_separator();
+        added_view_sep = true;
+        cmds.push(attach_cmd);
+        cmds.push(Command::new(
+            CommandId::ManageAttachments,
+            "Attachments…",
+            Some(phosphor::PAPERCLIP),
+            false,
+            "attachments files media unused popover",
+            A::ToggleAttachmentsPopover(id),
+        ));
+    }
     if meta.is_markdown {
         let mut cmd = Command::new(
             CommandId::ViewToggleFormattingBar,

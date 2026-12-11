@@ -39,6 +39,8 @@ const SSE_READ_TIMEOUT: Duration = Duration::from_secs(45);
 pub struct DevMetaOverlay {
     pub color: Option<FileColor>,
     pub is_archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_of: Option<Uuid>,
     pub updated_at_ms: i64,
 }
 
@@ -66,6 +68,12 @@ pub struct DevMetaOverlayUpdateRequest {
     pub color: Option<Option<FileColor>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_archived: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub attachment_of: Option<Option<Uuid>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

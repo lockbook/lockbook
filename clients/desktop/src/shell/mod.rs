@@ -37,8 +37,8 @@ pub(crate) use apply::native_file_dialog_open;
 
 // Domain surfaces live in the component library; re-export for shell-local paths.
 pub use crate::components::domain::{
-    activity_view, command_palette, file_history_view, folder_view, footer, object_bar, sync_dots,
-    tabs, tree, view_switcher,
+    activity_view, attachments, command_palette, file_history_view, folder_view, footer, object_bar,
+    sync_dots, tabs, tree, view_switcher,
 };
 
 // OnboardStep / SettingsCat / Ready are used via module paths; re-export only what
@@ -212,6 +212,18 @@ pub struct ShellApp {
     pub presence: dev_sidecar::PresenceStore,
     /// Off-thread cache for `B3` Info Popover stats (word counts, edit/session counts).
     pub info_stats: object_bar::InfoStatsCache,
+    /// Off-thread metadata + thumbnail cache for `AT1` Note Attachments popover.
+    pub attachments_cache: attachments::AttachmentsPopoverCache,
+    /// In-flight background attachment worker threads (file drops, pastes, picker).
+    pub(crate) attach_workers: Vec<mpsc::Receiver<attachments::AttachWorkerResult>>,
+    /// True once persisted `local_attachment_folders` have been installed into `FileCache`.
+    pub(crate) attachment_overlay_synced: bool,
+    /// Last rendered open-document canvas rect `(doc_id, rect)` for OS drop disambiguation.
+    pub(crate) last_doc_canvas_rect: Option<(Uuid, egui::Rect)>,
+    /// Last rendered folder browse tab rect `(folder_id, rect)` for OS drop disambiguation.
+    pub(crate) last_folder_canvas_rect: Option<(Uuid, egui::Rect)>,
+    /// Last rendered sidebar rect for OS drop disambiguation.
+    pub(crate) last_sidebar_rect: Option<egui::Rect>,
     /// Optional background `dev_sidecar` client for presence + temporary meta overlay sync.
     pub dev_sidecar: Option<dev_sidecar::DevSidecarClient>,
     /// Last instant local text edits were observed in the active Markdown note (for `Editing` state).
@@ -306,6 +318,12 @@ impl Default for ShellApp {
             clipboard_clear_at: None,
             presence: dev_sidecar::PresenceStore::default(),
             info_stats: object_bar::InfoStatsCache::default(),
+            attachments_cache: attachments::AttachmentsPopoverCache::default(),
+            attach_workers: Vec::new(),
+            attachment_overlay_synced: false,
+            last_doc_canvas_rect: None,
+            last_folder_canvas_rect: None,
+            last_sidebar_rect: None,
             dev_sidecar: None,
             dev_sidecar_edit_at: None,
             dev_sidecar_last_doc_seq: None,
@@ -439,6 +457,7 @@ impl ShellApp {
             self.nudges.get_or_insert_with(|| nudge::Nudges::load(r));
         }
         apply::poll_native_dialog(self, ctx);
+        apply::poll_attach_workers(self, ctx);
         apply::poll_pdf_export(self);
         apply::poll_file_restore(self);
         apply::poll_incoming_link(self, ctx);
@@ -447,6 +466,10 @@ impl ShellApp {
             if self.lb_rx.is_none() {
                 self.lb_rx = Some(r.workspace.core.subscribe());
             }
+            if !self.attachment_overlay_synced {
+                self.sync_attachment_folders_to_cache();
+                self.attachment_overlay_synced = true;
+            }
         }
         self.drain_events();
         self.tick_dev_sidecar(ctx);
@@ -454,6 +477,11 @@ impl ShellApp {
         if self.product_open() {
             self.process_drops(ctx);
         }
+        // Clear previous-frame drop target rects now that `process_drops` has read them;
+        // panels below populate fresh rects for this pass and OS drag hover overlays.
+        self.last_sidebar_rect = None;
+        self.last_doc_canvas_rect = None;
+        self.last_folder_canvas_rect = None;
 
         // Close window: save workspace tabs and clear live presence cleanly.
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -532,6 +560,7 @@ impl ShellApp {
         if self.modal.is_some() {
             ds::close_popup(ctx);
             object_bar::close_info_popover(ctx);
+            attachments::close_popover(ctx);
             self.command_palette.close();
             self.sync_footer.popover_open = false;
             sheets::show_modals(self, ctx, &t, &mut queue);
@@ -571,6 +600,7 @@ impl ShellApp {
                     .show(root, |ui| {
                         let w = ui.max_rect().width();
                         self.docked_sidebar_w = w;
+                        self.last_sidebar_rect = Some(ui.max_rect());
                         // Same paint path as the slide so tree scroll ids match.
                         sidebar::show_sliding(self, ui, &t, &ds, &mut queue, w);
                     });
@@ -659,6 +689,13 @@ impl ShellApp {
                 &mut tray_queue,
             );
             self.queue.extend(tray_queue);
+        }
+
+        // OS drag-and-drop hover cue (`Attach to <NoteName>` vs. `Import to <FolderName>`).
+        if self.product_open() && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            if let Some((target, highlight_rect)) = self.resolve_os_drop_target(ctx) {
+                attachments::paint_os_drop_overlay(ctx, &ds, &target, highlight_rect);
+            }
         }
 
         // After apply so same-frame failures (rename, share, …) paint this pass.
@@ -784,6 +821,24 @@ impl ShellApp {
         top_level_archived_ids_in(files, &self.settings.local_archived)
     }
 
+    /// Push the current local+sidecar attachment folder map into `FileCache` so all
+    /// companion attachment folders and their children stay hidden from listings.
+    pub(crate) fn sync_attachment_folders_to_cache(&self) {
+        if let Some(ready) = self.session.ready() {
+            ready
+                .workspace
+                .files
+                .write()
+                .unwrap()
+                .set_overlay_attachment_folders(
+                    self.settings
+                        .local_attachment_folders
+                        .iter()
+                        .map(|(&folder_id, &doc_id)| (folder_id, doc_id)),
+                );
+        }
+    }
+
     /// Drive the background `dev_sidecar` client: manage connection lifecycle,
     /// drain incoming presence / meta-overlay SSE events, and publish privacy-gated
     /// heartbeats for the active shared file or folder.
@@ -829,12 +884,14 @@ impl ShellApp {
             .unwrap_or_default();
 
         let mut settings_changed = false;
+        let mut attachments_changed = false;
         let mut files_epoch_bump = false;
 
         let apply_overlay = |settings: &mut Settings,
                              file_id: Uuid,
                              ov: &dev_sidecar::DevMetaOverlay,
-                             changed: &mut bool| {
+                             changed: &mut bool,
+                             att_changed: &mut bool| {
             match ov.color {
                 Some(c) => {
                     if settings.local_file_colors.insert(file_id, c) != Some(c) {
@@ -856,8 +913,27 @@ impl ShellApp {
                     *changed = true;
                 }
             }
+            match ov.attachment_of {
+                Some(owner_doc_id) => {
+                    if settings
+                        .local_attachment_folders
+                        .insert(file_id, owner_doc_id)
+                        != Some(owner_doc_id)
+                    {
+                        *changed = true;
+                        *att_changed = true;
+                    }
+                }
+                None => {
+                    if settings.local_attachment_folders.remove(&file_id).is_some() {
+                        *changed = true;
+                        *att_changed = true;
+                    }
+                }
+            }
         };
 
+        let mut local_attachments_to_push: Vec<(Uuid, Uuid)> = Vec::new();
         for ev in events {
             match ev {
                 dev_sidecar::SidecarEvent::Status(_) => {}
@@ -866,15 +942,60 @@ impl ShellApp {
                 }
                 dev_sidecar::SidecarEvent::OverlaySnapshot(map) => {
                     for (file_id, ov) in &map {
-                        apply_overlay(&mut self.settings, *file_id, ov, &mut settings_changed);
+                        apply_overlay(
+                            &mut self.settings,
+                            *file_id,
+                            ov,
+                            &mut settings_changed,
+                            &mut attachments_changed,
+                        );
+                    }
+                    // Push offline-created local attachment folders missing from sidecar snapshot.
+                    if let Some(ready) = self.session.ready() {
+                        let files = ready.workspace.files.read().unwrap();
+                        for (&folder_id, &doc_id) in &self.settings.local_attachment_folders {
+                            let missing_on_sidecar = map
+                                .get(&folder_id)
+                                .and_then(|o| o.attachment_of)
+                                != Some(doc_id);
+                            if missing_on_sidecar
+                                && files.get_by_id(folder_id).is_some()
+                                && files.get_by_id(doc_id).is_some()
+                            {
+                                local_attachments_to_push.push((folder_id, doc_id));
+                            }
+                        }
                     }
                 }
                 dev_sidecar::SidecarEvent::OverlayUpdated { file_id, overlay } => {
-                    apply_overlay(&mut self.settings, file_id, &overlay, &mut settings_changed);
+                    apply_overlay(
+                        &mut self.settings,
+                        file_id,
+                        &overlay,
+                        &mut settings_changed,
+                        &mut attachments_changed,
+                    );
                 }
             }
         }
 
+        if !local_attachments_to_push.is_empty() {
+            if let Some(sidecar) = &self.dev_sidecar {
+                for (folder_id, doc_id) in local_attachments_to_push {
+                    sidecar.send_overlay_update(dev_sidecar::DevMetaOverlayUpdateRequest {
+                        file_id: folder_id,
+                        color: None,
+                        is_archived: None,
+                        attachment_of: Some(Some(doc_id)),
+                    });
+                }
+            }
+        }
+
+        if attachments_changed {
+            self.sync_attachment_folders_to_cache();
+            self.attachments_cache.clear();
+        }
         if settings_changed {
             let _ = self.settings.to_file();
             files_epoch_bump = true;
@@ -1034,6 +1155,7 @@ impl ShellApp {
             files
                 .shared_roots
                 .iter()
+                .filter(|f| !files.is_hidden(f.id))
                 .map(|f| {
                     let from = f
                         .shares
@@ -1797,6 +1919,62 @@ impl ShellApp {
         }
     }
 
+    fn resolve_os_drop_target(
+        &self, ctx: &egui::Context,
+    ) -> Option<(attachments::OsDropTarget, egui::Rect)> {
+        let ready = self.session.ready()?;
+        let files = ready.workspace.files.read().unwrap();
+        let root_id = files.root().id;
+
+        let default_folder_id = ready
+            .cursor
+            .and_then(|id| {
+                let f = files.get_by_id(id)?;
+                Some(if f.is_folder() { f.id } else { f.parent })
+            })
+            .unwrap_or(root_id);
+        let default_folder_name = if default_folder_id == root_id {
+            "Home".to_string()
+        } else {
+            files
+                .get_by_id(default_folder_id)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "Home".to_string())
+        };
+
+        let doc_canvas = self.last_doc_canvas_rect.and_then(|(doc_id, rect)| {
+            let f = files.get_by_id(doc_id)?;
+            if !f.is_document() {
+                return None;
+            }
+            let label = crate::components::display_file_name(&f.name).to_string();
+            Some((doc_id, label, rect))
+        });
+
+        let folder_canvas = self.last_folder_canvas_rect.map(|(fid, rect)| {
+            let label = if fid == root_id {
+                "Home".to_string()
+            } else {
+                files
+                    .get_by_id(fid)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| "Home".to_string())
+            };
+            (fid, label, rect)
+        });
+
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
+        let (target, rect) = attachments::classify_os_drop_target(
+            pointer_pos,
+            self.last_sidebar_rect,
+            doc_canvas,
+            folder_canvas,
+            (default_folder_id, default_folder_name),
+        );
+        let highlight = rect.unwrap_or_else(|| ctx.content_rect());
+        Some((target, highlight))
+    }
+
     fn process_drops(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if dropped.is_empty() {
@@ -1806,8 +1984,18 @@ impl ShellApp {
         if paths.is_empty() {
             return;
         }
-        // Folder picker, pre-selected from tree context (then open tab / home).
-        self.queue.push(A::OpenImportParent { paths });
+        match self.resolve_os_drop_target(ctx) {
+            Some((attachments::OsDropTarget::AttachToDoc { doc_id, .. }, _)) => {
+                self.queue
+                    .push(A::AttachPaths { doc_id, paths, insert_link: true });
+            }
+            Some((attachments::OsDropTarget::ImportToFolder { folder_id, .. }, _)) => {
+                self.queue.push(A::ImportPaths { paths, parent: folder_id });
+            }
+            None => {
+                self.queue.push(A::OpenImportParent { paths });
+            }
+        }
     }
 }
 

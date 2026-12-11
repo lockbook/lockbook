@@ -40,6 +40,8 @@ pub enum CommandId {
     FileNewAlongside,
     FileSetColor,
     ViewHistory,
+    AttachFile,
+    ManageAttachments,
 
     // ── Folder View ──
     FolderOpenParent,
@@ -74,7 +76,7 @@ pub enum CommandId {
 
 impl CommandId {
     /// Ordered list of commands shown in Settings → Shortcuts (`K1`).
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 41] = [
         Self::NavCommandPalette,
         Self::NavSearch,
         Self::AppNewNote,
@@ -93,6 +95,8 @@ impl CommandId {
         Self::FileArchive,
         Self::FileDelete,
         Self::FileNewAlongside,
+        Self::AttachFile,
+        Self::ManageAttachments,
         Self::FolderOpenParent,
         Self::FolderNewNote,
         Self::FolderNewFolder,
@@ -133,7 +137,9 @@ impl CommandId {
             | Self::FileDelete
             | Self::FileNewAlongside
             | Self::FileSetColor
-            | Self::ViewHistory => "Files",
+            | Self::ViewHistory
+            | Self::AttachFile
+            | Self::ManageAttachments => "Files",
             Self::FolderOpenParent
             | Self::FolderNewNote
             | Self::FolderNewFolder
@@ -179,6 +185,8 @@ impl CommandId {
             Self::FileNewAlongside => "New note alongside",
             Self::FileSetColor => "Set color",
             Self::ViewHistory => "View history",
+            Self::AttachFile => "Attach File…",
+            Self::ManageAttachments => "Attachments…",
             Self::FolderOpenParent => "Open parent folder",
             Self::FolderNewNote => "New note in folder",
             Self::FolderNewFolder => "New folder",
@@ -225,6 +233,8 @@ impl CommandId {
             Self::FileNewAlongside => "file.new_alongside",
             Self::FileSetColor => "file.set_color",
             Self::ViewHistory => "file.view_history",
+            Self::AttachFile => "file.attach_file",
+            Self::ManageAttachments => "file.manage_attachments",
             Self::FolderOpenParent => "folder.open_parent",
             Self::FolderNewNote => "folder.new_note",
             Self::FolderNewFolder => "folder.new_folder",

@@ -5445,7 +5445,9 @@ fn collect_mixed_hits(app: &ShellApp, query: &str) -> (Vec<MixedFolderHit>, Vec<
                 .iter()
                 .take(40)
                 .map(|r| (r.id, r.filename.clone(), r.parent_path.clone(), r.is_folder))
-                .filter(|(id, _, _, _)| !app.is_effectively_archived(&*files, *id))
+                .filter(|(id, _, _, _)| {
+                    !files.is_hidden(*id) && !app.is_effectively_archived(&*files, *id)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -5457,7 +5459,7 @@ fn collect_mixed_hits(app: &ShellApp, query: &str) -> (Vec<MixedFolderHit>, Vec<
         .lock()
         .map(|g| {
             g.1.iter()
-                .filter(|c| !app.is_effectively_archived(&*files, c.id))
+                .filter(|c| !files.is_hidden(c.id) && !app.is_effectively_archived(&*files, c.id))
                 .cloned()
                 .collect()
         })

@@ -628,6 +628,38 @@ pub enum Action {
     ToggleActionsMenu(egui::Rect),
     /// Return from Recents / Shared / Folder workspace view back to open tabs.
     CloseWorkspaceView,
+    /// Open native file picker off-thread to attach file(s) to `doc_id`.
+    AttachFilePick(Uuid),
+    /// Attach local disk file paths to `doc_id` off-thread (optionally inserting markdown links).
+    AttachPaths {
+        doc_id: Uuid,
+        paths: Vec<PathBuf>,
+        insert_link: bool,
+    },
+    /// Attach in-memory bytes (e.g. clipboard image paste) to `doc_id` off-thread.
+    AttachBytes {
+        doc_id: Uuid,
+        name: Option<String>,
+        bytes: Vec<u8>,
+        insert_link: bool,
+    },
+    /// Insert an existing attachment's markdown link into `doc_id` at the current selection.
+    InsertAttachmentLink {
+        doc_id: Uuid,
+        attachment_id: Uuid,
+    },
+    /// Delete a single attachment file from `doc_id`'s attachments folder.
+    DeleteAttachment {
+        doc_id: Uuid,
+        attachment_id: Uuid,
+    },
+    /// Delete all unreferenced attachment files for `doc_id`.
+    RemoveUnusedAttachments {
+        doc_id: Uuid,
+        ids: Vec<Uuid>,
+    },
+    /// Toggle the `AT1` Attachments popover for `doc_id`.
+    ToggleAttachmentsPopover(Uuid),
     SaveAll,
 }
 
@@ -800,6 +832,13 @@ impl Action {
             Self::ToggleCommandPalette => "ToggleCommandPalette",
             Self::ToggleActionsMenu(_) => "ToggleActionsMenu",
             Self::CloseWorkspaceView => "CloseWorkspaceView",
+            Self::AttachFilePick(_) => "AttachFilePick",
+            Self::AttachPaths { .. } => "AttachPaths",
+            Self::AttachBytes { .. } => "AttachBytes",
+            Self::InsertAttachmentLink { .. } => "InsertAttachmentLink",
+            Self::DeleteAttachment { .. } => "DeleteAttachment",
+            Self::RemoveUnusedAttachments { .. } => "RemoveUnusedAttachments",
+            Self::ToggleAttachmentsPopover(_) => "ToggleAttachmentsPopover",
             Self::SaveAll => "SaveAll",
         }
     }

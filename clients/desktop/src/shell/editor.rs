@@ -163,6 +163,9 @@ pub fn show(
 
         let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
         let mut body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+        if let object_bar::ObjectBarTarget::File(fid) = target {
+            app.last_folder_canvas_rect = Some((fid, body_rect));
+        }
 
         let mut scopes = std::mem::take(&mut app.command_scopes);
         object_bar::show(app, ui, ds, &content_ds, bar_rect, target, &mut scopes, queue);
@@ -259,6 +262,7 @@ pub fn show(
 
         let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
         let mut body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+        app.last_doc_canvas_rect = Some((file_id, body_rect));
 
         let mut scopes = std::mem::take(&mut app.command_scopes);
         object_bar::show(
@@ -318,6 +322,21 @@ pub fn show(
     if let Some(Destination::File(file_id) | Destination::MindMap(file_id)) = active_dest {
         let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
         workspace_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+        let is_doc = app
+            .session
+            .ready()
+            .and_then(|r| {
+                r.workspace
+                    .files
+                    .read()
+                    .unwrap()
+                    .get_by_id(file_id)
+                    .map(|f| f.is_document())
+            })
+            .unwrap_or(false);
+        if is_doc {
+            app.last_doc_canvas_rect = Some((file_id, workspace_rect));
+        }
         let mut scopes = std::mem::take(&mut app.command_scopes);
         object_bar::show(
             app,
@@ -385,6 +404,7 @@ pub fn show(
 
         ready.workspace.desktop_tab_policy = true;
         ready.workspace.empty_vault_welcome = true;
+        ready.workspace.delegate_clip_attachments = true;
         ready.workspace.sidebar_open = sidebar_open;
         ready.workspace.show_markdown_toolbar = show_formatting_bar;
         ready.workspace.trackpad_history_swipe = trackpad_history_swipe();
@@ -441,6 +461,22 @@ pub fn show(
 
         if out.open_import {
             queue.push(Action::Import);
+        }
+
+        for pasted in out.pasted_attachments {
+            match pasted {
+                workspace_rs::output::PastedAttachment::Bytes { doc_id, name, data } => {
+                    queue.push(Action::AttachBytes {
+                        doc_id,
+                        name,
+                        bytes: data,
+                        insert_link: true,
+                    });
+                }
+                workspace_rs::output::PastedAttachment::Paths { doc_id, paths } => {
+                    queue.push(Action::AttachPaths { doc_id, paths, insert_link: true });
+                }
+            }
         }
 
         out.failure_messages

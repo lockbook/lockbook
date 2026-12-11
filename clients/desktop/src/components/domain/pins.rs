@@ -56,7 +56,7 @@ pub fn show(
         .iter()
         .filter_map(|id| {
             let f = files.get_by_id(*id)?;
-            if f.is_root() {
+            if f.is_root() || files.is_hidden(*id) {
                 return None;
             }
             let live = if f.is_folder() {

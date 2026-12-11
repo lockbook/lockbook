@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{fs, io, path::PathBuf};
 
 use crate::components::{ModePreference, ThemeFamily};
@@ -34,6 +34,10 @@ pub struct Settings {
     pub local_archived: BTreeSet<lb::Uuid>,
     /// Local color fallback for legacy v1/v2 metas (v3 metas persist `color` natively).
     pub local_file_colors: BTreeMap<lb::Uuid, lb::model::file::FileColor>,
+    /// Companion attachment folder map (`folder_id -> owner_doc_id`), synced with `dev_sidecar`
+    /// while `lb-rs` keeps `ATTACHMENTS_FOLDERS = false` against `api.prod.lockbook.net`.
+    #[serde(default)]
+    pub local_attachment_folders: HashMap<lb::Uuid, lb::Uuid>,
     /// User keyboard shortcut overrides (`None` unbinds a default).
     pub keymap: BTreeMap<CommandId, Option<KeyChord>>,
     pub zen_mode: bool, // hide side panel and maximize the content workspace
@@ -131,6 +135,7 @@ impl Default for Settings {
             pinned_folders: Vec::new(),
             local_archived: BTreeSet::new(),
             local_file_colors: BTreeMap::new(),
+            local_attachment_folders: HashMap::new(),
             keymap: BTreeMap::new(),
             path: "".to_string(),
             zen_mode: false,
@@ -234,5 +239,21 @@ mod tests {
         let json = serde_json::to_string(&saved).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.dev_sidecar_url.as_deref(), Some("http://pop-os:8787"));
+    }
+
+    #[test]
+    fn local_attachment_folders_default_empty_and_round_trip() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.local_attachment_folders.is_empty());
+
+        let folder = lb::Uuid::new_v4();
+        let doc = lb::Uuid::new_v4();
+        let mut map = HashMap::new();
+        map.insert(folder, doc);
+
+        let saved = Settings { local_attachment_folders: map.clone(), ..Default::default() };
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.local_attachment_folders, map);
     }
 }
