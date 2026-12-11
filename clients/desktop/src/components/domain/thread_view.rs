@@ -22,14 +22,18 @@ use egui::{
     StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use lb::Uuid;
-use workspace_rs::tab::ExtendedOutput as _;
+use workspace_rs::tab::markdown_editor::CommentSpanHighlight;
 use workspace_rs::tab::thread::{
-    EFFORTS, Harness, Host, Outcome, PERMISSIONS, Row, State, Step, Thread, Tool, TurnView,
-    Writing, duration, model_name,
+    EFFORTS, Harness, Host, Outcome, PERMISSIONS, Part, Row, State, Step, TaskView, Thread, Tool,
+    ToolPictures, TurnView, Writing, duration, model_name,
+};
+use workspace_rs::tab::{
+    ClipContent, Event as TabEvent, ExtendedInput as _, ExtendedOutput as _, TextFragmentSpec,
 };
 
 use crate::components::domain::comments::{
-    self, CommentMessage, CommentThread, CommentWriteOp, CommentsState, StagedCommentQuote,
+    self, CommentAnchor, CommentMessage, CommentThread, CommentWriteOp, CommentsState,
+    StagedCommentQuote,
 };
 use crate::components::ds::{
     self, DesktopDs,
@@ -76,6 +80,10 @@ const QUEUED_DOCK_GAP: f32 = 6.0;
 const TURNS_BOTTOM_CUSHION: f32 = 14.0;
 const ERR_STRIP_H: f32 = 44.0;
 const QUEUE_STRIP_H: f32 = 30.0;
+const EDIT_STRIP_H: f32 = 30.0;
+const TASK_STRIP_H: f32 = 30.0;
+const TOOL_DETAIL_MAX_LINES: usize = 10;
+const TOOL_PICTURE_MAX_H: f32 = 280.0;
 const STAGED_CHIP_H: f32 = 30.0;
 const STAGED_CHIP_GAP: f32 = 8.0;
 
@@ -89,8 +97,104 @@ pub struct ThreadViewOutput {
 }
 
 enum TurnHoverAction {
-    Comment { turn_id: Uuid, quote: String, quote_offset: Option<usize> },
-    CopyLink { turn_id: Uuid },
+    Comment {
+        turn_id: Uuid,
+        quote: String,
+        quote_offset: Option<usize>,
+        range_anchor: Option<CommentAnchor>,
+    },
+    CopyLink {
+        turn_id: Uuid,
+        text_fragment: Option<TextFragmentSpec>,
+    },
+    Edit {
+        turn_id: Uuid,
+    },
+    SendNow,
+    Unsend {
+        turn_id: Uuid,
+    },
+}
+
+#[derive(Default)]
+struct TurnPaintOutput {
+    action: Option<TurnHoverAction>,
+    clicked_comment_thread: Option<Uuid>,
+    exact_reveal_rect: Option<Rect>,
+}
+
+/// True when a user prompt contains block-level Markdown or image embeds that should use
+/// the full prompt plate width rather than shrink-wrapping to single-line prose metrics.
+fn prompt_needs_block_width(prompt: &str) -> bool {
+    if prompt.contains("![") || prompt.contains("```") {
+        return true;
+    }
+    prompt.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with('#')
+            || t.starts_with("> ")
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with('|')
+            || t.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .count()
+                .checked_sub(1)
+                .is_some_and(|_| t.contains(". "))
+    })
+}
+
+/// Additional vertical strip height above the composer dock for an active edit-rewind
+/// banner and/or running background tasks.
+fn extra_strips_height(is_editing: bool, running_tasks: usize, has_base_strips: bool) -> f32 {
+    let mut h = 0.0;
+    let mut count = 0usize;
+    if is_editing {
+        h += EDIT_STRIP_H;
+        count += 1;
+    }
+    if running_tasks > 0 {
+        if count > 0 {
+            h += NOTE_GAP;
+        }
+        h += TASK_STRIP_H;
+        count += 1;
+    }
+    if count > 0 && has_base_strips {
+        h += NOTE_GAP;
+    }
+    h
+}
+
+/// Resolve open range-anchored comments (plus any active draft) for one turn's prompt or answer.
+fn build_comment_spans(
+    text: &str, turn_threads: &[CommentThread], draft: Option<&CommentAnchor>,
+    focused_thread: Option<Uuid>,
+) -> Vec<CommentSpanHighlight> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    for ct in turn_threads {
+        if ct.resolved {
+            continue;
+        }
+        if let Some(range) = ct.anchor.as_ref().and_then(|a| a.resolve_in_thread_text(text)) {
+            spans.push(CommentSpanHighlight {
+                thread_id: ct.id,
+                range,
+                active: focused_thread == Some(ct.id),
+            });
+        }
+    }
+    if let Some(range) = draft.and_then(|a| a.resolve_in_thread_text(text)) {
+        spans.push(CommentSpanHighlight {
+            thread_id: Uuid::nil(),
+            range,
+            active: true,
+        });
+    }
+    spans
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,6 +303,7 @@ fn measure_thread_content_height(
     }
     let max_text_w = (prompt_bubble_max(col_w) - PROMPT_PAD_X * 2.0).max(80.0);
     let trace_w = (col_w - TRACE_INDENT).max(80.0);
+    let pictures = thread.tool_pictures();
 
     for idx in 0..n_rows {
         let state = thread.row_state(idx, now_ms);
@@ -207,31 +312,46 @@ fn measure_thread_content_height(
         let writing = thread.writing().filter(|w| w.turn == row_id).cloned();
 
         let row = thread.row_mut(idx);
-        // 1. Prompt attribution + bubble
-        h += 16.0 + PROMPT_META_GAP;
-        let (_, p_m) = prepare_custom(
-            ctx,
-            &row.view.prompt,
-            TextRole::Prose.size(),
-            22.0,
-            Weight::Regular,
-            ds.cs.neutral.text_high(),
-            max_text_w,
-            32,
-            false,
-            false,
-        );
-        h += PROMPT_PAD_Y + p_m.ink_rect.height() + PROMPT_PAD_Y;
-        h += SPEAKER_HANDOFF_GAP;
+        // 1. Prompt attribution + bubble (or compact task notice)
+        if row.view.from_task {
+            h += 24.0 + 12.0;
+        } else {
+            h += 16.0 + PROMPT_META_GAP;
+            let inner_w = if prompt_needs_block_width(&row.view.prompt) {
+                max_text_w
+            } else {
+                let (_, p_m) = prepare_custom(
+                    ctx,
+                    &row.view.prompt,
+                    TextRole::Prose.size(),
+                    22.0,
+                    Weight::Regular,
+                    ds.cs.neutral.text_high(),
+                    max_text_w,
+                    32,
+                    false,
+                    false,
+                );
+                (p_m.box_rect.width().ceil() + 4.0).clamp(24.0, max_text_w)
+            };
+            let prompt_h = row.prompt.height(&row.view.prompt, inner_w).max(20.0);
+            h += PROMPT_PAD_Y + prompt_h + PROMPT_PAD_Y;
+            if state == State::Sent {
+                h += 6.0 + 22.0;
+            }
+            h += SPEAKER_HANDOFF_GAP;
+        }
 
         // 2. Work trace header + optional expanded trace
-        h += 26.0;
+        if state != State::Sent {
+            h += 26.0;
+        }
         let open = row.resolve_fold_open(running, false);
         let live = writing.as_ref().filter(|w| !w.text.trim().is_empty());
         let has_remark = live.is_some() && !row.view.answer.is_empty();
         let thought = live.filter(|w| w.thinking);
         let has_work = !row.view.steps.is_empty() || has_remark || thought.is_some();
-        let trace_expanded = open && has_work;
+        let trace_expanded = state != State::Sent && open && has_work;
         if trace_expanded {
             h += TRACE_HEADER_GAP;
             let mut prev_is_tool: Option<bool> = None;
@@ -259,9 +379,20 @@ fn measure_thread_content_height(
                         );
                         h += tm.box_rect.height().max(18.0);
                     }
-                    Step::Tool(_) => {
+                    Step::Tool(tool) => {
                         h += next_gap(true);
                         h += 24.0;
+                        if row.is_tool_opened(&tool.id) && tool.has_more() {
+                            h += 96.0;
+                        }
+                        for pic in &tool.pictures {
+                            let sz = pictures.measure(
+                                pic,
+                                (trace_w - 16.0).max(80.0),
+                                TOOL_PICTURE_MAX_H,
+                            );
+                            h += 6.0 + sz.y + 12.0;
+                        }
                     }
                 }
             }
@@ -400,11 +531,20 @@ pub fn show(
                 None
             }
         });
+    let focused_comment_thread = comments_state
+        .is_comments_open()
+        .then_some(comments_state.focused_thread)
+        .flatten();
+    let draft_comment_anchor = comments_state
+        .drafting_new
+        .as_ref()
+        .and_then(|a| a.as_ref())
+        .cloned();
     // Reset hover tracker each frame; populated below when hovering a reply strip.
     comments_state.hovered_turn_thread = None;
 
-    // 1. Handle composer keyboard input BEFORE measuring height so the composer
-    //    grows smoothly in the same frame (never stealing focus from a comment composer).
+    // 1. Handle composer keyboard input and pasted/dropped images BEFORE measuring height
+    //    so the composer grows smoothly in the same frame (never stealing focus from a comment composer).
     let composer_id = thread.salt.with("ds_thread_composer");
     let comment_owns_focus = comments_state.composer_has_focus(ui.ctx())
         || comments_state.composer_focus_requested;
@@ -418,6 +558,43 @@ pub fn show(
             ui.memory_mut(|m| m.request_focus(composer_id));
         }
         if !comment_owns_focus {
+            let media_events = ui.ctx().pop_events_where(&mut |ev| {
+                matches!(ev, TabEvent::Paste { .. } | TabEvent::Drop { .. })
+            });
+            for ev in media_events {
+                let items = match ev {
+                    TabEvent::Paste { content, .. } | TabEvent::Drop { content, .. } => content,
+                    _ => continue,
+                };
+                for item in items {
+                    match item {
+                        ClipContent::Files(paths) if !paths.is_empty() => {
+                            queue.push(Action::AttachPaths {
+                                doc_id: thread_id,
+                                paths,
+                                insert_link: true,
+                            });
+                        }
+                        ClipContent::Image(data) if !data.is_empty() => {
+                            queue.push(Action::AttachBytes {
+                                doc_id: thread_id,
+                                name: None,
+                                bytes: data,
+                                insert_link: true,
+                            });
+                        }
+                        ClipContent::NamedImage { name, data } if !data.is_empty() => {
+                            queue.push(Action::AttachBytes {
+                                doc_id: thread_id,
+                                name: Some(name),
+                                bytes: data,
+                                insert_link: true,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
             send_pressed = thread.handle_composer_input(ui.ctx(), composer_id);
         }
     }
@@ -452,24 +629,37 @@ pub fn show(
         vec2(col_w, dock_h),
     );
 
-    let strips = status_strips_layout(
+    let running_tasks: Vec<TaskView> = thread
+        .tasks()
+        .iter()
+        .filter(|t| t.status == lb::model::thread::TaskStatus::Running)
+        .cloned()
+        .collect();
+    let is_editing = thread.editing().is_some();
+    let base_strips = status_strips_layout(
         rect.top(),
         dock_rect.top(),
         thread.error().is_some(),
         thread.queue().len(),
     );
-    let strips_h = strips.strips_h;
-    let strips_top = strips.strips_top;
+    let extra_h = extra_strips_height(is_editing, running_tasks.len(), base_strips.strips_h > 0.0);
+    let strips_h = base_strips.strips_h + extra_h;
+    let strips_top = if strips_h > 0.0 {
+        dock_rect.top() - QUEUED_DOCK_GAP - strips_h
+    } else {
+        dock_rect.top()
+    };
+    let turns_bottom = (strips_top - TURNS_BOTTOM_CUSHION).max(rect.top() + 80.0);
     output.dock_clearance = (rect.bottom() - strips_top).max(0.0);
 
-    let turns_rect = Rect::from_min_max(rect.min, pos2(rect.right(), strips.turns_bottom));
+    let turns_rect = Rect::from_min_max(rect.min, pos2(rect.right(), turns_bottom));
 
     // 3. Scrollable turn timeline inside DS ScrollView (`Scrollbar::OnHover`).
     let mut open_parent: Option<Uuid> = None;
     let mut pick_folder_from_empty = false;
-    let mut any_running = false;
+    let mut any_running = !running_tasks.is_empty();
     let following = thread.following();
-    let reveal_target = thread.peek_reveal_turn();
+    let reveal_target = thread.peek_reveal_target();
 
     thread.user_scrolled = ui.rect_contains_pointer(turns_rect)
         && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
@@ -482,6 +672,8 @@ pub fn show(
     let mut clicked_reply_strip: Option<(Uuid, Uuid)> = None;
     let mut revealed_now = false;
     let mut scroll_out_at_bottom = following;
+    let pictures = thread.tool_pictures();
+    let editing_turn = thread.editing();
 
     let scroll_id = thread.salt.with("ds_thread_scroll");
     let scroll_measured_key = thread.salt.with("ds_thread_scroll_measured");
@@ -562,11 +754,15 @@ pub fn show(
                         for idx in 0..n_rows {
                             let turn_num = idx + 1;
                             let state = thread.row_state(idx, now_ms);
-                            if state == State::Running {
+                            if matches!(state, State::Running | State::Sent) {
                                 any_running = true;
                             }
                             let row_id = thread.row_mut(idx).view.id;
-                            let arrival_alpha = thread.arrival_highlight_alpha(row_id);
+                            let arrival_state = thread.arrival_highlight_state(row_id);
+                            let reveal_spec = reveal_target
+                                .as_ref()
+                                .filter(|(tid, _)| *tid == row_id)
+                                .and_then(|(_, spec)| spec.as_ref());
                             let writing = thread
                                 .writing()
                                 .filter(|w| w.turn == row_id)
@@ -574,34 +770,51 @@ pub fn show(
                             let salt = thread.salt.with(row_id);
                             let agent = thread.harness().label();
                             let is_comment_active = active_comment_turn == Some(row_id);
+                            let can_edit = !elsewhere && thread.can_edit_turn(row_id, now_ms);
+                            let is_editing_this = editing_turn == Some(row_id);
+                            let turn_threads = comments_by_turn
+                                .get(&row_id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let turn_draft = draft_comment_anchor
+                                .as_ref()
+                                .filter(|a| a.turn_id() == Some(row_id));
 
                             let turn_top = ui.cursor().min.y;
-                            {
+                            let turn_out = {
                                 let row = thread.row_mut(idx);
-                                if let Some(act) = paint_turn(
+                                paint_turn(
                                     ui,
                                     ds,
                                     row,
+                                    &pictures,
                                     state,
                                     writing.as_ref(),
                                     following,
+                                    elsewhere,
+                                    can_edit,
+                                    is_editing_this,
                                     now_ms,
                                     now_s,
                                     col_w,
                                     salt,
                                     agent,
                                     is_comment_active,
-                                    arrival_alpha,
-                                ) {
-                                    hover_action = Some(act);
-                                }
+                                    turn_threads,
+                                    turn_draft,
+                                    focused_comment_thread,
+                                    arrival_state.as_ref(),
+                                    reveal_spec,
+                                )
+                            };
+                            if let Some(act) = turn_out.action {
+                                hover_action = Some(act);
+                            }
+                            if let Some(ct_id) = turn_out.clicked_comment_thread {
+                                clicked_reply_strip = Some((row_id, ct_id));
                             }
 
                             // Narrow inline collapsible drawer (`TC4`) OR compact reply strip (`TC2`).
-                            let turn_threads = comments_by_turn
-                                .get(&row_id)
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
                             let show_inline = !wide_sidecar_capable
                                 && comments_state.inline_expanded_turn == Some(row_id);
                             if show_inline {
@@ -642,11 +855,13 @@ pub fn show(
                             }
 
                             let turn_bottom = ui.cursor().min.y;
-                            if reveal_target == Some(row_id) {
-                                let target_rect = Rect::from_min_max(
-                                    pos2(col_left, turn_top),
-                                    pos2(col_left + col_w, turn_bottom),
-                                );
+                            if reveal_target.as_ref().is_some_and(|(tid, _)| *tid == row_id) {
+                                let target_rect = turn_out.exact_reveal_rect.unwrap_or_else(|| {
+                                    Rect::from_min_max(
+                                        pos2(col_left, turn_top),
+                                        pos2(col_left + col_w, turn_bottom),
+                                    )
+                                });
                                 port.reveal_with(target_rect, Some(RevealPlacement::Center));
                                 revealed_now = true;
                             }
@@ -667,7 +882,7 @@ pub fn show(
         .data_mut(|d| d.insert_temp(scroll_measured_key, true));
 
     if revealed_now {
-        thread.take_reveal_turn();
+        thread.take_reveal_target();
         thread.set_following(false);
     } else if reveal_target.is_none() {
         thread.set_following(scroll_out_at_bottom);
@@ -675,18 +890,42 @@ pub fn show(
 
     if let Some(act) = hover_action {
         match act {
-            TurnHoverAction::Comment { turn_id, quote, quote_offset } => {
-                comments_state.open_or_start_turn_comment(
-                    thread_id,
-                    turn_id,
-                    &quote,
-                    quote_offset,
-                    wide_sidecar_capable,
-                );
+            TurnHoverAction::Comment { turn_id, quote, quote_offset, range_anchor } => {
+                if let Some(anchor) = range_anchor {
+                    comments_state.start_thread_range_comment(
+                        thread_id,
+                        anchor,
+                        wide_sidecar_capable,
+                    );
+                } else {
+                    comments_state.open_or_start_turn_comment(
+                        thread_id,
+                        turn_id,
+                        &quote,
+                        quote_offset,
+                        wide_sidecar_capable,
+                    );
+                }
                 ui.ctx().request_repaint();
             }
-            TurnHoverAction::CopyLink { turn_id } => {
-                queue.push(Action::CopyThreadMessageLink { thread_id, turn_id });
+            TurnHoverAction::CopyLink { turn_id, text_fragment } => {
+                queue.push(Action::CopyThreadMessageLink {
+                    thread_id,
+                    turn_id,
+                    text_fragment,
+                });
+            }
+            TurnHoverAction::Edit { turn_id } => {
+                thread.begin_edit(turn_id, composer_id);
+                ui.ctx().request_repaint();
+            }
+            TurnHoverAction::SendNow => {
+                thread.send_now();
+                ui.ctx().request_repaint();
+            }
+            TurnHoverAction::Unsend { turn_id } => {
+                thread.unsend(turn_id);
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -715,10 +954,10 @@ pub fn show(
         queue.push(Action::FollowVaultLink { id, heading, new_tab });
     }
 
-    // 4. Queued & Error strips directly above the dock.
+    // 4. Editing, background tasks, queued & error strips directly above the dock.
     if strips_h > 0.0 {
         let strips_rect = Rect::from_min_size(pos2(col_left, strips_top), vec2(col_w, strips_h));
-        paint_status_strips(ui, ds, thread, strips_rect);
+        paint_status_strips(ui, ds, thread, &running_tasks, strips_rect);
     }
 
     // 5. Bottom dock: DS Composer (host / unstarted) or DS Fork Bar (other device).
@@ -909,171 +1148,377 @@ fn paint_empty_state(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_turn(
-    ui: &mut Ui, ds: &DesktopDs, row: &mut Row, state: State, writing: Option<&Writing>,
-    following: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id, agent: &str,
-    is_comment_active: bool, arrival_alpha: f32,
-) -> Option<TurnHoverAction> {
+    ui: &mut Ui, ds: &DesktopDs, row: &mut Row, pictures: &ToolPictures, state: State,
+    writing: Option<&Writing>, following: bool, elsewhere: bool, can_edit: bool,
+    is_editing_this: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id, agent: &str,
+    is_comment_active: bool, turn_threads: &[CommentThread], turn_draft: Option<&CommentAnchor>,
+    focused_comment_thread: Option<Uuid>,
+    arrival_state: Option<&(f32, Option<TextFragmentSpec>)>,
+    reveal_spec: Option<&TextFragmentSpec>,
+) -> TurnPaintOutput {
     let el = ds.el();
     let running = state == State::Running;
+    let queued = state == State::Sent;
     let turn_id = row.view.id;
-    let mut hover_action: Option<TurnHoverAction> = None;
+    let mut out = TurnPaintOutput::default();
+    let arrival_alpha = arrival_state.map_or(0.0, |(a, _)| *a);
+    let arrival_spec = arrival_state.and_then(|(_, s)| s.as_ref());
 
     // Pre-allocate a background shape slot so `TC4`'s warm-amber deep-link arrival wash
-    // renders cleanly BEHIND the turn's answer (or prompt if unanswered).
+    // renders cleanly BEHIND the turn's answer (or prompt if unanswered) when falling back
+    // to a whole-turn highlight.
     let wash_slot = if arrival_alpha > 0.001 {
         Some(ui.painter().add(Shape::Noop))
     } else {
         None
     };
 
-    // --- 1. Human Prompt Attribution + Right-Aligned Compact Bubble (S3) ---
-    let meta_h = 16.0;
-    let (meta_r, _) = ui.allocate_exact_size(vec2(col_w, meta_h), Sense::hover());
-    let meta_cy = meta_r.center().y;
-
-    let sender = (!row.view.by.is_empty()).then(|| format!("@{}", row.view.by));
-    let time_str = clock(row.view.started);
-    let time_suffix = if !time_str.is_empty() {
-        Some(if sender.is_some() { format!(" · {time_str}") } else { time_str })
-    } else {
-        None
-    };
-
-    let sender_shaped = sender.as_deref().map(|s| {
-        prepare_custom(
+    // --- 1. Human Prompt Attribution + Selectable Compact Bubble (or Task Notice) ---
+    let (row_r, bubble_r) = if row.view.from_task {
+        let (nr, _) = ui.allocate_exact_size(vec2(col_w, 24.0), Sense::hover());
+        let cy = nr.center().y;
+        let label = if row.view.prompt.trim().is_empty() {
+            "Background task finished".to_string()
+        } else {
+            format!("Background task · {}", row.view.prompt.lines().next().unwrap_or_default())
+        };
+        let (n_sh, n_m) = prepare_custom(
             ui.ctx(),
-            s,
+            &label,
             TextRole::Kicker.size(),
             TextRole::Kicker.line_height(),
             Weight::Strong,
-            ds.cs.neutral.text_low(),
-            (col_w * 0.5).max(80.0),
-            1,
-            false,
-            false,
-        )
-    });
-    let time_shaped = time_suffix.as_deref().map(|t| {
-        prepare_custom(
-            ui.ctx(),
-            t,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
             ds.cs.muted_text,
-            (col_w * 0.5).max(80.0),
+            (col_w - 20.0).max(80.0),
             1,
             false,
             false,
-        )
-    });
-
-    let sender_w = sender_shaped
-        .as_ref()
-        .map_or(0.0, |(_, m)| m.box_rect.width());
-    let time_w = time_shaped
-        .as_ref()
-        .map_or(0.0, |(_, m)| m.box_rect.width());
-    let text_total_w = sender_w + time_w;
-    let mut meta_x = (meta_r.right() - 2.0 - text_total_w).max(meta_r.left());
-    let meta_hit_left = if running { (meta_x - 16.0).max(meta_r.left()) } else { meta_x };
-
-    if running {
-        paint_spinner(
+        );
+        paint_icon_centered(
             ui.painter(),
-            pos2((meta_x - 10.5).max(meta_r.left() + 4.5), meta_cy),
-            4.5,
-            now_s,
-            ds.cs.accent().solid(),
-            ds.cs.neutral.border_subtle(),
+            pos2(nr.left() + 7.0, cy),
+            phosphor::CLOCK,
+            12.0,
+            el.icon_style,
+            ds.cs.muted_text,
         );
-    }
-    if let Some((s_sh, s_m)) = sender_shaped {
-        paint_on_baseline(ui.painter(), s_sh, s_m, meta_x, meta_cy + s_m.ascender_h * 0.5);
-        meta_x += s_m.box_rect.width();
-    }
-    if let Some((t_sh, t_m)) = time_shaped {
-        paint_on_baseline(ui.painter(), t_sh, t_m, meta_x, meta_cy + t_m.ascender_h * 0.5);
-    }
-    let meta_hit_r = Rect::from_min_max(pos2(meta_hit_left, meta_r.top()), meta_r.max);
-    let meta_resp = ui.interact(meta_hit_r, salt.with("ds_prompt_meta"), Sense::hover());
+        paint_on_baseline(ui.painter(), n_sh, n_m, nr.left() + 18.0, cy + n_m.ascender_h * 0.5);
+        ui.add_space(12.0);
+        (nr, nr)
+    } else {
+        let meta_h = 16.0;
+        let (meta_r, _) = ui.allocate_exact_size(vec2(col_w, meta_h), Sense::hover());
+        let meta_cy = meta_r.center().y;
 
-    ui.add_space(PROMPT_META_GAP);
+        let sender = (!row.view.by.is_empty()).then(|| format!("@{}", row.view.by));
+        let time_str = clock(row.view.started);
+        let time_suffix = if !time_str.is_empty() {
+            Some(if sender.is_some() { format!(" · {time_str}") } else { time_str })
+        } else {
+            None
+        };
 
-    let max_bubble_w = prompt_bubble_max(col_w);
-    let max_text_w = (max_bubble_w - PROMPT_PAD_X * 2.0).max(80.0);
+        let sender_shaped = sender.as_deref().map(|s| {
+            prepare_custom(
+                ui.ctx(),
+                s,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
+                Weight::Strong,
+                ds.cs.neutral.text_low(),
+                (col_w * 0.5).max(80.0),
+                1,
+                false,
+                false,
+            )
+        });
+        let time_shaped = time_suffix.as_deref().map(|t| {
+            prepare_custom(
+                ui.ctx(),
+                t,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
+                Weight::Regular,
+                ds.cs.muted_text,
+                (col_w * 0.5).max(80.0),
+                1,
+                false,
+                false,
+            )
+        });
 
-    let (p_sh, p_m) = prepare_custom(
-        ui.ctx(),
-        &row.view.prompt,
-        TextRole::Prose.size(),
-        22.0,
-        Weight::Regular,
-        ds.cs.neutral.text_high(),
-        max_text_w,
-        32,
-        false,
-        false,
-    );
-    let bubble_w = prompt_bubble_width(col_w, p_m.box_rect.width());
-    // padded about the letters, not the line boxes, whose air above and below isn't even
-    let bubble_h = PROMPT_PAD_Y + p_m.ink_rect.height() + PROMPT_PAD_Y;
-    let (row_r, _) = ui.allocate_exact_size(vec2(col_w, bubble_h), Sense::hover());
-    let bubble_r = Rect::from_min_max(pos2(row_r.right() - bubble_w, row_r.top()), row_r.max);
-    let bubble_resp = ui.interact(bubble_r, salt.with("ds_prompt_bubble"), Sense::hover());
+        let sender_w = sender_shaped
+            .as_ref()
+            .map_or(0.0, |(_, m)| m.box_rect.width());
+        let time_w = time_shaped
+            .as_ref()
+            .map_or(0.0, |(_, m)| m.box_rect.width());
+        let text_total_w = sender_w + time_w;
+        let mut meta_x = (meta_r.right() - 2.0 - text_total_w).max(meta_r.left());
+        let meta_hit_left = if running { (meta_x - 16.0).max(meta_r.left()) } else { meta_x };
 
-    // a plate, as the message box is: the surface's own shadow, fill and edge
-    let radius = el.corner.surface_radius();
-    let corners = CornerRadius::same(radius.round() as u8);
-    el.surface.paint_shadow(ui.painter(), bubble_r, radius, &ds.cs);
-    ui.painter()
-        .rect_filled(bubble_r, corners, el.surface.card_fill(&ds.cs));
-    let stroke = el.surface.stroke(ds.cs.neutral.border_subtle());
-    if stroke.width > 0.0 {
+        if running {
+            paint_spinner(
+                ui.painter(),
+                pos2((meta_x - 10.5).max(meta_r.left() + 4.5), meta_cy),
+                4.5,
+                now_s,
+                ds.cs.accent().solid(),
+                ds.cs.neutral.border_subtle(),
+            );
+        }
+        if let Some((s_sh, s_m)) = sender_shaped {
+            paint_on_baseline(ui.painter(), s_sh, s_m, meta_x, meta_cy + s_m.ascender_h * 0.5);
+            meta_x += s_m.box_rect.width();
+        }
+        if let Some((t_sh, t_m)) = time_shaped {
+            paint_on_baseline(ui.painter(), t_sh, t_m, meta_x, meta_cy + t_m.ascender_h * 0.5);
+        }
+        let meta_hit_r = Rect::from_min_max(pos2(meta_hit_left, meta_r.top()), meta_r.max);
+        let meta_resp = ui.interact(meta_hit_r, salt.with("ds_prompt_meta"), Sense::hover());
+
+        ui.add_space(PROMPT_META_GAP);
+
+        let max_bubble_w = prompt_bubble_max(col_w);
+        let max_text_w = (max_bubble_w - PROMPT_PAD_X * 2.0).max(80.0);
+        let prompt_text = row.view.prompt.as_str();
+        let inner_w = if prompt_needs_block_width(prompt_text) {
+            max_text_w
+        } else {
+            let (_, p_m) = prepare_custom(
+                ui.ctx(),
+                prompt_text,
+                TextRole::Prose.size(),
+                22.0,
+                Weight::Regular,
+                ds.cs.neutral.text_high(),
+                max_text_w,
+                32,
+                false,
+                false,
+            );
+            (p_m.box_rect.width().ceil() + 4.0).clamp(24.0, max_text_w)
+        };
+
+        let prompt_spans = build_comment_spans(
+            prompt_text,
+            turn_threads,
+            turn_draft,
+            focused_comment_thread,
+        );
+        row.prompt.set_comment_spans(prompt_spans);
+        let prompt_h = row.prompt.height(prompt_text, inner_w).max(20.0);
+        let bubble_w = prompt_bubble_width(col_w, inner_w);
+        let bubble_h = PROMPT_PAD_Y + prompt_h + PROMPT_PAD_Y;
+        let (row_r, _) = ui.allocate_exact_size(vec2(col_w, bubble_h), Sense::hover());
+        let bubble_r = Rect::from_min_max(pos2(row_r.right() - bubble_w, row_r.top()), row_r.max);
+
+        // Plate: the surface's own shadow, fill and edge (with accent border while editing)
+        let radius = el.corner.surface_radius();
+        let corners = CornerRadius::same(radius.round() as u8);
+        el.surface.paint_shadow(ui.painter(), bubble_r, radius, &ds.cs);
         ui.painter()
-            .rect_stroke(bubble_r, corners, stroke, StrokeKind::Inside);
-    }
+            .rect_filled(bubble_r, corners, el.surface.card_fill(&ds.cs));
+        if is_editing_this {
+            ui.painter().rect_stroke(
+                bubble_r,
+                corners,
+                Stroke::new(1.5, ds.cs.accent().solid()),
+                StrokeKind::Inside,
+            );
+        } else {
+            let stroke = el.surface.stroke(ds.cs.neutral.border_subtle());
+            if stroke.width > 0.0 {
+                ui.painter()
+                    .rect_stroke(bubble_r, corners, stroke, StrokeKind::Inside);
+            }
+        }
 
-    p_sh.paint(
-        ui.painter(),
-        pos2(bubble_r.left() + PROMPT_PAD_X, bubble_r.top() + PROMPT_PAD_Y - p_m.top_air),
-    );
-
-    // Matched DS hover tooltip with turn metadata (time, agent, model & thinking)
-    if bubble_resp.hovered() {
-        let meta_tip = turn_meta_tooltip(&row.view, agent);
-        ds::show_tooltip(ui.ctx(), ds, &bubble_resp, &meta_tip, None);
-    } else if meta_resp.hovered() {
-        let meta_tip = turn_meta_tooltip(&row.view, agent);
-        ds::show_tooltip(ui.ctx(), ds, &meta_resp, &meta_tip, None);
-    }
-
-    // Quiet 2-icon hover pill (`💬 | 🔗`) to the left of the right-aligned prompt bubble (`TC2`),
-    // zero overlap with `@author · time` or the bubble itself.
-    let prompt_pill_w = 56.0;
-    let prompt_pill_h = 26.0;
-    if bubble_r.left() - row_r.left() >= prompt_pill_w + 8.0 {
-        let pill_r = Rect::from_min_size(
-            pos2(bubble_r.left() - prompt_pill_w - 8.0, bubble_r.top() + 4.0),
-            vec2(prompt_pill_w, prompt_pill_h),
+        let prompt_rect = Rect::from_min_size(
+            pos2(bubble_r.left() + PROMPT_PAD_X, bubble_r.top() + PROMPT_PAD_Y),
+            vec2(inner_w, prompt_h),
         );
+        if ui.is_rect_visible(bubble_r) {
+            let mut prompt_ui = ui.new_child(UiBuilder::new().max_rect(prompt_rect));
+            row.prompt.show(
+                &mut prompt_ui,
+                salt.with("ds_prompt_md"),
+                prompt_text,
+                prompt_rect.min,
+                inner_w,
+            );
+            if let Some(ct_id) = row.prompt.clicked_comment_thread() {
+                if !ct_id.is_nil() {
+                    out.clicked_comment_thread = Some(ct_id);
+                }
+            }
+        }
+
+        if meta_resp.hovered() {
+            let meta_tip = turn_meta_tooltip(&row.view, agent);
+            ds::show_tooltip(ui.ctx(), ds, &meta_resp, &meta_tip, None);
+        }
+
+        // Hover / selection pill (`✎ | 💬 | 🔗` when editable, else `💬 | 🔗`) to the left of the
+        // right-aligned prompt plate. Stays visible while text is selected inside this prompt.
+        let prompt_sel_range = row.prompt.selected_byte_range();
+        let prompt_pill_w = if can_edit { 82.0 } else { 56.0 };
+        let prompt_pill_h = 26.0;
+        let show_pill_left = bubble_r.left() - row_r.left() >= prompt_pill_w + 8.0;
+        let pill_r = if show_pill_left {
+            Rect::from_min_size(
+                pos2(bubble_r.left() - prompt_pill_w - 8.0, bubble_r.top() + 4.0),
+                vec2(prompt_pill_w, prompt_pill_h),
+            )
+        } else {
+            Rect::from_min_size(
+                pos2(bubble_r.left(), bubble_r.top() - prompt_pill_h - 4.0),
+                vec2(prompt_pill_w, prompt_pill_h),
+            )
+        };
         let hover_zone = bubble_r.union(pill_r).expand(4.0);
-        if ui.rect_contains_pointer(hover_zone) {
+        if prompt_sel_range.is_some() || ui.rect_contains_pointer(hover_zone) {
+            let sel_anchor = prompt_sel_range
+                .as_ref()
+                .and_then(|r| CommentAnchor::from_thread_range(turn_id, prompt_text, r.clone()));
+            let sel_frag = prompt_sel_range
+                .as_ref()
+                .and_then(|r| TextFragmentSpec::from_doc_range(prompt_text, r.clone()));
+            let (quote_str, quote_offset) = match &prompt_sel_range {
+                Some(r) => (prompt_text.get(r.clone()).unwrap_or(prompt_text), Some(r.start)),
+                None => (prompt_text, None),
+            };
             if let Some(clicked) = paint_turn_hover_pill(
                 ui,
                 ds,
                 pill_r,
                 salt.with("prompt_hover_pill"),
                 turn_id,
-                &row.view.prompt,
-                None,
+                quote_str,
+                quote_offset,
+                sel_anchor,
+                sel_frag,
+                can_edit,
             ) {
-                hover_action = Some(clicked);
+                out.action = Some(clicked);
             }
         }
-    }
 
-    ui.add_space(SPEAKER_HANDOFF_GAP);
+        // Queued turn controls directly under the prompt plate (`QUEUED · Send now · Remove`)
+        if queued {
+            ui.add_space(6.0);
+            let (qr, _) = ui.allocate_exact_size(vec2(col_w, 22.0), Sense::hover());
+            let qcy = qr.center().y;
+            let mut rx = qr.right();
+
+            if !elsewhere {
+                let (rm_sh, rm_m) = prepare_custom(
+                    ui.ctx(),
+                    "Remove",
+                    TextRole::Kicker.size(),
+                    TextRole::Kicker.line_height(),
+                    Weight::Regular,
+                    ds.cs.muted_text,
+                    64.0,
+                    1,
+                    false,
+                    false,
+                );
+                let rm_w = rm_m.box_rect.width() + 10.0;
+                let rm_r = Rect::from_center_size(pos2(rx - rm_w * 0.5, qcy), vec2(rm_w, 20.0));
+                let rm_resp = ui.interact(rm_r, salt.with("ds_queued_remove"), Sense::click());
+                if rm_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        rm_r,
+                        CornerRadius::same(5),
+                        ds.cs.neutral.ui_bg_hover(),
+                    );
+                }
+                paint_on_baseline(
+                    ui.painter(),
+                    rm_sh,
+                    rm_m,
+                    rm_r.left() + 5.0,
+                    qcy + rm_m.ascender_h * 0.5,
+                );
+                if rm_resp.clicked() {
+                    out.action = Some(TurnHoverAction::Unsend { turn_id });
+                }
+                rx = rm_r.left() - 6.0;
+
+                let (sn_sh, sn_m) = prepare_custom(
+                    ui.ctx(),
+                    "Send now",
+                    TextRole::Kicker.size(),
+                    TextRole::Kicker.line_height(),
+                    Weight::Strong,
+                    ds.cs.accent().text_low(),
+                    76.0,
+                    1,
+                    false,
+                    false,
+                );
+                let sn_w = sn_m.box_rect.width() + 12.0;
+                let sn_r = Rect::from_center_size(pos2(rx - sn_w * 0.5, qcy), vec2(sn_w, 20.0));
+                let sn_resp = ui.interact(sn_r, salt.with("ds_queued_send_now"), Sense::click());
+                if sn_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let sn_fill = if sn_resp.hovered() {
+                    ds.cs.accent().ui_bg_hover()
+                } else {
+                    ds.cs.accent().ui_bg()
+                };
+                ui.painter().rect_filled(sn_r, CornerRadius::same(5), sn_fill);
+                paint_on_baseline(
+                    ui.painter(),
+                    sn_sh,
+                    sn_m,
+                    sn_r.left() + 6.0,
+                    qcy + sn_m.ascender_h * 0.5,
+                );
+                ds::show_tooltip(
+                    ui.ctx(),
+                    ds,
+                    &sn_resp,
+                    "Steer the running turn with this message now",
+                    None,
+                );
+                if sn_resp.clicked() {
+                    out.action = Some(TurnHoverAction::SendNow);
+                }
+                rx = sn_r.left() - 8.0;
+            }
+
+            let (qk_sh, qk_m) = prepare_custom(
+                ui.ctx(),
+                "QUEUED",
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
+                Weight::Strong,
+                ds.cs.muted_text,
+                64.0,
+                1,
+                false,
+                false,
+            );
+            let qk_w = qk_m.box_rect.width() + 10.0;
+            let qk_r = Rect::from_center_size(pos2(rx - qk_w * 0.5, qcy), vec2(qk_w, 18.0));
+            ui.painter()
+                .rect_filled(qk_r, CornerRadius::same(4), ds.cs.neutral.subtle_bg());
+            paint_on_baseline(
+                ui.painter(),
+                qk_sh,
+                qk_m,
+                qk_r.left() + 5.0,
+                qcy + qk_m.ascender_h * 0.5,
+            );
+        }
+
+        ui.add_space(SPEAKER_HANDOFF_GAP);
+        (row_r, bubble_r)
+    };
 
     // --- 2. Agent Preamble / Collapsible Work Trace Disclosure Row (`>= 26pt` hit target) ---
     let reading = ui.rect_contains_pointer(row.trace) || !following;
@@ -1084,220 +1529,253 @@ fn paint_turn(
     let thought = live.filter(|w| w.thinking);
     let has_work = !row.view.steps.is_empty() || has_remark || thought.is_some();
 
-    let took = |until: i64| duration(until - row.view.started);
-    let (status_label, status_ink) = match (state, &row.view.ended) {
-        (State::Running, _) => (format!("Working for {}", took(now_ms)), ds.cs.accent().text_low()),
-        (State::Quiet, _) => {
-            (format!("No word since {}", clock(row.view.last_activity)), ds.cs.muted_text)
-        }
-        (State::Ended(Outcome::Done), Some(end)) => {
-            (format!("Worked for {}", took(end.at)), ds.cs.neutral.text_low())
-        }
-        (State::Ended(Outcome::Stopped), Some(end)) => {
-            (format!("Stopped after {}", took(end.at)), ds.cs.muted_text)
-        }
-        (State::Ended(Outcome::Failed), Some(end)) => {
-            (format!("Failed after {}", took(end.at)), ds.cs.danger().text_low())
-        }
-        (State::Ended(_), _) => ("Ended".to_string(), ds.cs.muted_text),
-    };
-
-    let tool_count = row
-        .view
-        .steps
-        .iter()
-        .filter(|s| matches!(s, Step::Tool(_)))
-        .count();
-    let summary_badge = if has_work && !open && tool_count > 0 {
-        Some(if tool_count == 1 {
-            "1 tool call".to_string()
-        } else {
-            format!("{tool_count} tool calls")
-        })
-    } else {
-        None
-    };
-
-    let summary_shaped = summary_badge.as_deref().map(|s| {
-        prepare_custom(
-            ui.ctx(),
-            s,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
-            ds.cs.muted_text,
-            120.0,
-            1,
-            false,
-            false,
-        )
-    });
-    let summary_w = summary_shaped
-        .as_ref()
-        .map_or(0.0, |(_, sm)| 8.0 + sm.box_rect.width() + 10.0);
-
-    let model_shaped = row.view.model.as_deref().map(|model| {
-        let m_lbl = model_name(model);
-        prepare_custom(
-            ui.ctx(),
-            &m_lbl,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
-            ds.cs.muted_text,
-            140.0,
-            1,
-            false,
-            false,
-        )
-    });
-
-    let status_max_w =
-        (col_w - if has_work { TRACE_INDENT } else { 0.0 } - summary_w - 16.0).max(80.0);
-    let (fold_sh, fold_m) = prepare_custom(
-        ui.ctx(),
-        &status_label,
-        TextRole::Caption.size(),
-        TextRole::Caption.line_height(),
-        Weight::Strong,
-        status_ink,
-        status_max_w,
-        1,
-        false,
-        false,
-    );
-
-    let pill_w = if has_work {
-        TRACE_INDENT + fold_m.box_rect.width() + summary_w + 8.0
-    } else {
-        fold_m.box_rect.width()
-    };
-    let (header_r, _) = ui.allocate_exact_size(vec2(col_w, 26.0), Sense::hover());
-    let fold_r = Rect::from_min_size(header_r.min, vec2(pill_w.min(col_w), header_r.height()));
-    let fold_resp = ui.interact(
-        fold_r,
-        salt.with("ds_trace_fold"),
-        if has_work { Sense::click() } else { Sense::hover() },
-    );
-
-    if has_work && fold_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        let rad = el.corner.control_radius(fold_r.height());
-        ui.painter().rect_filled(
-            fold_r,
-            CornerRadius::same(rad.round() as u8),
-            ds.cs.neutral.ui_bg(),
-        );
-    }
-
-    let f_cy = fold_r.center().y;
-    let mut fx = fold_r.left();
-    if has_work {
-        let glyph = if open { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
-        paint_icon_centered(
-            ui.painter(),
-            pos2(fold_r.left() + TRACE_RAIL_OFFSET + 1.0, f_cy),
-            glyph,
-            11.0,
-            el.icon_style,
-            ds.cs.muted_text,
-        );
-        fx = fold_r.left() + TRACE_INDENT;
-    }
-    paint_on_baseline(ui.painter(), fold_sh, fold_m, fx, f_cy + fold_m.ascender_h * 0.5);
-    fx += fold_m.box_rect.width() + 8.0;
-
-    if let Some((sm_sh, sm_m)) = summary_shaped {
-        let sw = sm_m.box_rect.width() + 10.0;
-        let sr = Rect::from_center_size(pos2(fx + sw * 0.5, f_cy), vec2(sw, 18.0));
-        ui.painter()
-            .rect_filled(sr, CornerRadius::same(9), ds.cs.neutral.subtle_bg());
-        paint_on_baseline(ui.painter(), sm_sh, sm_m, sr.left() + 5.0, f_cy + sm_m.ascender_h * 0.5);
-    }
-
+    let mut header_r = Rect::NOTHING;
+    let mut fold_r = Rect::NOTHING;
     let mut model_badge_w = 0.0_f32;
-    if let Some((m_sh, m_m)) = model_shaped {
-        let m_w = m_m.box_rect.width();
-        if fold_r.right() + 12.0 + m_w <= header_r.right() {
-            model_badge_w = m_w;
-            paint_on_baseline(
-                ui.painter(),
-                m_sh,
-                m_m,
-                header_r.right() - m_w,
-                f_cy + m_m.ascender_h * 0.5,
-            );
-        }
-    }
+    let mut trace_expanded = false;
 
-    if has_work && fold_resp.clicked() {
-        row.set_fold_chosen(!open);
-    }
+    if !queued {
+        let took = |until: i64| duration(until - row.view.started);
+        let (status_label, status_ink) = match (state, &row.view.ended) {
+            (State::Running, _) => {
+                (format!("Working for {}", took(now_ms)), ds.cs.accent().text_low())
+            }
+            (State::Sent, _) => ("Queued".to_string(), ds.cs.muted_text),
+            (State::Quiet, _) => {
+                (format!("No word since {}", clock(row.view.last_activity)), ds.cs.muted_text)
+            }
+            (State::Ended(Outcome::Done), Some(end)) => {
+                (format!("Worked for {}", took(end.at)), ds.cs.neutral.text_low())
+            }
+            (State::Ended(Outcome::Stopped), Some(end)) if end.steered() => {
+                (format!("Steered after {}", took(end.at)), ds.cs.muted_text)
+            }
+            (State::Ended(Outcome::Stopped), Some(end)) if end.lost() => {
+                (format!("Session ended after {}", took(end.at)), ds.cs.muted_text)
+            }
+            (State::Ended(Outcome::Stopped), Some(end)) => {
+                (format!("Stopped after {}", took(end.at)), ds.cs.muted_text)
+            }
+            (State::Ended(Outcome::Failed), Some(end)) => {
+                (format!("Failed after {}", took(end.at)), ds.cs.danger().text_low())
+            }
+            (State::Ended(_), _) => ("Ended".to_string(), ds.cs.muted_text),
+        };
 
-    // --- 3. Expanded Work Trace (vertical rail + differential rhythm) ---
-    row.trace = Rect::NOTHING;
-    let trace_expanded = open && has_work;
-    if trace_expanded {
-        ui.add_space(TRACE_HEADER_GAP);
-        let trace_top = ui.cursor().min.y;
-        let trace_w = (col_w - TRACE_INDENT).max(80.0);
+        let tool_count = row
+            .view
+            .steps
+            .iter()
+            .filter(|s| matches!(s, Step::Tool(_)))
+            .count();
+        let summary_badge = if has_work && !open && tool_count > 0 {
+            Some(if tool_count == 1 {
+                "1 tool call".to_string()
+            } else {
+                format!("{tool_count} tool calls")
+            })
+        } else {
+            None
+        };
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            ui.add_space(TRACE_INDENT);
-            ui.vertical(|ui| {
-                ui.set_width(trace_w);
-                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        let summary_shaped = summary_badge.as_deref().map(|s| {
+            prepare_custom(
+                ui.ctx(),
+                s,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
+                Weight::Regular,
+                ds.cs.muted_text,
+                120.0,
+                1,
+                false,
+                false,
+            )
+        });
+        let summary_w = summary_shaped
+            .as_ref()
+            .map_or(0.0, |(_, sm)| 8.0 + sm.box_rect.width() + 10.0);
 
-                let mut prev_is_tool: Option<bool> = None;
-                let mut add_gap = |ui: &mut Ui, curr_is_tool: bool| {
-                    if let Some(prev) = prev_is_tool {
-                        ui.add_space(trace_item_gap(prev, curr_is_tool));
-                    }
-                    prev_is_tool = Some(curr_is_tool);
-                };
-
-                for step in &row.view.steps {
-                    match step {
-                        Step::Thought(text) | Step::Said(text) | Step::Note(text) => {
-                            add_gap(ui, false);
-                            paint_trace_prose(ui, ds, text, trace_w);
-                        }
-                        Step::Tool(tool) => {
-                            add_gap(ui, true);
-                            paint_tool_row(ui, ds, tool, state == State::Running, trace_w);
-                        }
-                    }
-                }
-                if has_remark {
-                    add_gap(ui, false);
-                    paint_trace_prose(ui, ds, row.view.answer.as_str(), trace_w);
-                }
-                if let Some(th) = thought {
-                    add_gap(ui, false);
-                    paint_trace_prose(ui, ds, th.text.trim(), trace_w);
-                }
-            });
+        let model_shaped = row.view.model.as_deref().map(|model| {
+            let m_lbl = model_name(model);
+            prepare_custom(
+                ui.ctx(),
+                &m_lbl,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
+                Weight::Regular,
+                ds.cs.muted_text,
+                140.0,
+                1,
+                false,
+                false,
+            )
         });
 
-        let trace_bottom = ui.cursor().min.y;
-        let trace_rect = Rect::from_min_max(
-            pos2(fold_r.left(), trace_top),
-            pos2(fold_r.left() + col_w, trace_bottom),
+        let status_max_w =
+            (col_w - if has_work { TRACE_INDENT } else { 0.0 } - summary_w - 16.0).max(80.0);
+        let (fold_sh, fold_m) = prepare_custom(
+            ui.ctx(),
+            &status_label,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
+            Weight::Strong,
+            status_ink,
+            status_max_w,
+            1,
+            false,
+            false,
         );
-        // Quiet 2px vertical thread rail beside the work trace
-        let rail_x = fold_r.left() + TRACE_RAIL_OFFSET;
-        if trace_bottom > trace_top + 4.0 {
+
+        let pill_w = if has_work {
+            TRACE_INDENT + fold_m.box_rect.width() + summary_w + 8.0
+        } else {
+            fold_m.box_rect.width()
+        };
+        let (alloc_header_r, _) = ui.allocate_exact_size(vec2(col_w, 26.0), Sense::hover());
+        header_r = alloc_header_r;
+        fold_r = Rect::from_min_size(header_r.min, vec2(pill_w.min(col_w), header_r.height()));
+        let fold_resp = ui.interact(
+            fold_r,
+            salt.with("ds_trace_fold"),
+            if has_work { Sense::click() } else { Sense::hover() },
+        );
+
+        if has_work && fold_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            let rad = el.corner.control_radius(fold_r.height());
             ui.painter().rect_filled(
-                Rect::from_min_max(
-                    pos2(rail_x, trace_top + 2.0),
-                    pos2(rail_x + 2.0, trace_bottom - 2.0),
-                ),
-                CornerRadius::same(1),
-                ds.cs.neutral.border_subtle(),
+                fold_r,
+                CornerRadius::same(rad.round() as u8),
+                ds.cs.neutral.ui_bg(),
             );
         }
-        row.trace = trace_rect;
+
+        let f_cy = fold_r.center().y;
+        let mut fx = fold_r.left();
+        if has_work {
+            let glyph = if open { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
+            paint_icon_centered(
+                ui.painter(),
+                pos2(fold_r.left() + TRACE_RAIL_OFFSET + 1.0, f_cy),
+                glyph,
+                11.0,
+                el.icon_style,
+                ds.cs.muted_text,
+            );
+            fx = fold_r.left() + TRACE_INDENT;
+        }
+        paint_on_baseline(ui.painter(), fold_sh, fold_m, fx, f_cy + fold_m.ascender_h * 0.5);
+        fx += fold_m.box_rect.width() + 8.0;
+
+        if let Some((sm_sh, sm_m)) = summary_shaped {
+            let sw = sm_m.box_rect.width() + 10.0;
+            let sr = Rect::from_center_size(pos2(fx + sw * 0.5, f_cy), vec2(sw, 18.0));
+            ui.painter()
+                .rect_filled(sr, CornerRadius::same(9), ds.cs.neutral.subtle_bg());
+            paint_on_baseline(
+                ui.painter(),
+                sm_sh,
+                sm_m,
+                sr.left() + 5.0,
+                f_cy + sm_m.ascender_h * 0.5,
+            );
+        }
+
+        if let Some((m_sh, m_m)) = model_shaped {
+            let m_w = m_m.box_rect.width();
+            if fold_r.right() + 12.0 + m_w <= header_r.right() {
+                model_badge_w = m_w;
+                paint_on_baseline(
+                    ui.painter(),
+                    m_sh,
+                    m_m,
+                    header_r.right() - m_w,
+                    f_cy + m_m.ascender_h * 0.5,
+                );
+            }
+        }
+
+        if has_work && fold_resp.clicked() {
+            row.set_fold_chosen(!open);
+        }
+
+        // --- 3. Expanded Work Trace (vertical rail + differential rhythm + expandable tools) ---
+        row.trace = Rect::NOTHING;
+        trace_expanded = open && has_work;
+        if trace_expanded {
+            ui.add_space(TRACE_HEADER_GAP);
+            let trace_top = ui.cursor().min.y;
+            let trace_w = (col_w - TRACE_INDENT).max(80.0);
+            let steps = &row.view.steps;
+            let opened = &mut row.opened;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(TRACE_INDENT);
+                ui.vertical(|ui| {
+                    ui.set_width(trace_w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                    let mut prev_is_tool: Option<bool> = None;
+                    let mut add_gap = |ui: &mut Ui, curr_is_tool: bool| {
+                        if let Some(prev) = prev_is_tool {
+                            ui.add_space(trace_item_gap(prev, curr_is_tool));
+                        }
+                        prev_is_tool = Some(curr_is_tool);
+                    };
+
+                    for (sidx, step) in steps.iter().enumerate() {
+                        match step {
+                            Step::Thought(text) | Step::Said(text) | Step::Note(text) => {
+                                add_gap(ui, false);
+                                paint_trace_prose(ui, ds, text, trace_w);
+                            }
+                            Step::Tool(tool) => {
+                                add_gap(ui, true);
+                                paint_tool_row(
+                                    ui,
+                                    ds,
+                                    tool,
+                                    opened,
+                                    pictures,
+                                    state == State::Running,
+                                    trace_w,
+                                    salt.with(("tool", sidx)),
+                                );
+                            }
+                        }
+                    }
+                    if has_remark {
+                        add_gap(ui, false);
+                        paint_trace_prose(ui, ds, row.view.answer.as_str(), trace_w);
+                    }
+                    if let Some(th) = thought {
+                        add_gap(ui, false);
+                        paint_trace_prose(ui, ds, th.text.trim(), trace_w);
+                    }
+                });
+            });
+
+            let trace_bottom = ui.cursor().min.y;
+            let trace_rect = Rect::from_min_max(
+                pos2(fold_r.left(), trace_top),
+                pos2(fold_r.left() + col_w, trace_bottom),
+            );
+            // Quiet 2px vertical thread rail beside the work trace
+            let rail_x = fold_r.left() + TRACE_RAIL_OFFSET;
+            if trace_bottom > trace_top + 4.0 {
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        pos2(rail_x, trace_top + 2.0),
+                        pos2(rail_x + 2.0, trace_bottom - 2.0),
+                    ),
+                    CornerRadius::same(1),
+                    ds.cs.neutral.border_subtle(),
+                );
+            }
+            row.trace = trace_rect;
+        }
     }
 
     // --- 4. Assistant Final Answer (Markdown rendered directly on canvas) ---
@@ -1308,6 +1786,13 @@ fn paint_turn(
     let mut answer_rect_opt: Option<Rect> = None;
     if !answer.trim().is_empty() {
         ui.add_space(answer_transition_gap(trace_expanded));
+        let answer_spans = build_comment_spans(
+            answer,
+            turn_threads,
+            turn_draft,
+            focused_comment_thread,
+        );
+        row.answer.set_comment_spans(answer_spans);
         let ans_h = row.answer.height(answer, col_w);
         let (ans_r, _) = ui.allocate_exact_size(vec2(col_w, ans_h), Sense::hover());
         answer_rect_opt = Some(ans_r);
@@ -1317,19 +1802,29 @@ fn paint_turn(
             let mut md_ui = ui.new_child(UiBuilder::new().max_rect(ans_r));
             row.answer
                 .show(&mut md_ui, salt.with("ds_answer"), answer, ans_r.min, col_w);
+            if let Some(ct_id) = row.answer.clicked_comment_thread() {
+                if !ct_id.is_nil() {
+                    out.clicked_comment_thread = Some(ct_id);
+                }
+            }
 
             // Quiet 2-icon hover pill (`💬 | 🔗`): placed to the left of the model badge with a
             // `10pt` gap on the trace header row (when collapsed) or right-aligned above the
             // answer (when trace is expanded) so it NEVER covers `Fable 5.2` (`M14`).
+            let ans_sel_range = row.answer.selected_byte_range();
             let pill_r =
                 answer_hover_pill_rect(header_r, fold_r, model_badge_w, ans_r, trace_expanded);
             let hover_zone = ans_r.union(pill_r).expand(6.0);
-            if ui.rect_contains_pointer(hover_zone) {
-                let selected = row.answer.selected().trim();
-                let (quote_str, quote_offset) = if !selected.is_empty() {
-                    (selected, answer.find(selected))
-                } else {
-                    (answer, None)
+            if ans_sel_range.is_some() || ui.rect_contains_pointer(hover_zone) {
+                let sel_anchor = ans_sel_range
+                    .as_ref()
+                    .and_then(|r| CommentAnchor::from_thread_range(turn_id, answer, r.clone()));
+                let sel_frag = ans_sel_range
+                    .as_ref()
+                    .and_then(|r| TextFragmentSpec::from_doc_range(answer, r.clone()));
+                let (quote_str, quote_offset) = match &ans_sel_range {
+                    Some(r) => (answer.get(r.clone()).unwrap_or(answer), Some(r.start)),
+                    None => (answer, None),
                 };
                 if let Some(clicked) = paint_turn_hover_pill(
                     ui,
@@ -1339,16 +1834,49 @@ fn paint_turn(
                     turn_id,
                     quote_str,
                     quote_offset,
+                    sel_anchor,
+                    sel_frag,
+                    false,
                 ) {
-                    hover_action = Some(clicked);
+                    out.action = Some(clicked);
                 }
             }
         }
     }
 
+    // Resolve exact W3C Text-Fragment span rects inside answer (preferred) or prompt for reveal
+    // and arrival highlighting.
+    let resolve_span_rects = |spec: &TextFragmentSpec| -> Vec<Rect> {
+        if !answer.trim().is_empty() {
+            if let Some(range) = spec.resolve(answer) {
+                let rects = row.answer.byte_range_rects(range);
+                if !rects.is_empty() {
+                    return rects;
+                }
+            }
+        }
+        if !row.view.from_task && !row.view.prompt.is_empty() {
+            if let Some(range) = spec.resolve(&row.view.prompt) {
+                let rects = row.prompt.byte_range_rects(range);
+                if !rects.is_empty() {
+                    return rects;
+                }
+            }
+        }
+        Vec::new()
+    };
+
+    if let Some(spec) = reveal_spec {
+        let rects = resolve_span_rects(spec);
+        if let Some(first) = rects.first().copied() {
+            let union = rects.iter().skip(1).fold(first, |acc, r| acc.union(*r));
+            out.exact_reveal_rect = Some(union.expand2(vec2(8.0, 12.0)));
+        }
+    }
+
     // Active / hovered comment thread: crisp `2px` warm-amber left rail alongside the turn (`TC2`).
     let focus_rect = answer_rect_opt.unwrap_or(bubble_r);
-    if is_comment_active {
+    if is_comment_active && focus_rect.is_positive() {
         let amber = comments::warm_amber(ds);
         let rail_x = (row_r.left() - 8.0).max(ui.clip_rect().left() + 2.0);
         ui.painter().rect_filled(
@@ -1361,25 +1889,39 @@ fn paint_turn(
         );
     }
 
-    // Deep-link `#msg=<turn_id>` arrival wash cradling the turn with crisp vertical clearance
-    // so it doesn't butt against the trace header above or reply strip below (`TC4`, `L20`).
+    // Deep-link `#msg=<turn_id>[:~:text=…]` arrival wash: highlight the exact matched text range
+    // when a Text-Fragment resolves, otherwise fall back cleanly to cradling the whole turn (`TC4`).
     if let Some(slot) = wash_slot {
-        let amber_scale = ds.cs.scale(Hue::Yellow);
-        let amber = amber_scale.solid();
-        let cradle = focus_rect.expand2(vec2(10.0, 4.0));
-        let cr = CornerRadius::same(8);
-        ui.painter().set(
-            slot,
-            Shape::Vec(vec![
-                Shape::rect_filled(cradle, cr, amber.gamma_multiply(0.11 * arrival_alpha)),
-                Shape::rect_stroke(
-                    cradle,
-                    cr,
-                    Stroke::new(1.0, amber.gamma_multiply(0.65 * arrival_alpha)),
-                    StrokeKind::Inside,
-                ),
-            ]),
-        );
+        let amber = ds.cs.scale(Hue::Yellow).solid();
+        let exact_rects = arrival_spec.map(resolve_span_rects).unwrap_or_default();
+        if !exact_rects.is_empty() {
+            let cr = CornerRadius::same(3);
+            for span_r in exact_rects {
+                let pad = span_r.expand2(vec2(2.0, 1.0));
+                ui.painter()
+                    .rect_filled(pad, cr, amber.gamma_multiply(0.24 * arrival_alpha));
+                ui.painter().hline(
+                    pad.left()..=pad.right(),
+                    pad.bottom(),
+                    Stroke::new(1.5, amber.gamma_multiply(0.80 * arrival_alpha)),
+                );
+            }
+        } else if focus_rect.is_positive() {
+            let cradle = focus_rect.expand2(vec2(10.0, 4.0));
+            let cr = CornerRadius::same(8);
+            ui.painter().set(
+                slot,
+                Shape::Vec(vec![
+                    Shape::rect_filled(cradle, cr, amber.gamma_multiply(0.11 * arrival_alpha)),
+                    Shape::rect_stroke(
+                        cradle,
+                        cr,
+                        Stroke::new(1.0, amber.gamma_multiply(0.65 * arrival_alpha)),
+                        StrokeKind::Inside,
+                    ),
+                ]),
+            );
+        }
     }
 
     // --- 5. Failure detail (DS AccentRail danger callout) ---
@@ -1391,7 +1933,7 @@ fn paint_turn(
             .show(ui, &ds.cs, ds.btn, ds.feedback, col_w);
     }
 
-    hover_action
+    out
 }
 
 /// Position the answer's `💬 | 🔗` hover pill so it NEVER overlaps the right-aligned
@@ -1426,10 +1968,12 @@ fn answer_hover_pill_rect(
     }
 }
 
-/// Quiet 2-icon hover pill (`💬 Comment | 🔗 Copy link`) using DS surface styling (`TC1`/`TC2`).
+/// Quiet 2- or 3-icon hover pill (`[✎ Edit |] 💬 Comment | 🔗 Copy link`) using DS surface styling (`TC1`/`TC2`).
+#[allow(clippy::too_many_arguments)]
 fn paint_turn_hover_pill(
     ui: &mut Ui, ds: &DesktopDs, pill_r: Rect, id: Id, turn_id: Uuid, quote: &str,
-    quote_offset: Option<usize>,
+    quote_offset: Option<usize>, range_anchor: Option<CommentAnchor>,
+    text_fragment: Option<TextFragmentSpec>, show_edit: bool,
 ) -> Option<TurnHoverAction> {
     let el = ds.el();
     let cr = CornerRadius::same(7);
@@ -1442,8 +1986,41 @@ fn paint_turn_hover_pill(
         StrokeKind::Inside,
     );
 
-    let mid_x = pill_r.center().x;
-    let left_r = Rect::from_min_max(pill_r.min, pos2(mid_x, pill_r.bottom()));
+    let has_selection = text_fragment.is_some();
+    let slots = if show_edit { 3.0 } else { 2.0 };
+    let slot_w = pill_r.width() / slots;
+    let mut x = pill_r.left();
+
+    let edit_resp = if show_edit {
+        let er = Rect::from_min_size(pos2(x, pill_r.top()), vec2(slot_w, pill_r.height()));
+        let resp = ui.interact(er, id.with("edit"), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(er.shrink(2.0), CornerRadius::same(5), ds.cs.neutral.ui_bg_hover());
+        }
+        paint_icon_centered(
+            ui.painter(),
+            er.center(),
+            phosphor::PENCIL,
+            13.0,
+            el.icon_style,
+            if resp.hovered() { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
+        );
+        ds::show_tooltip(ui.ctx(), ds, &resp, "Edit message & rewind", None);
+        x = er.right();
+        ui.painter().vline(
+            x,
+            (pill_r.top() + 5.0)..=(pill_r.bottom() - 5.0),
+            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        );
+        Some(resp)
+    } else {
+        None
+    };
+
+    let left_r = Rect::from_min_size(pos2(x, pill_r.top()), vec2(slot_w, pill_r.height()));
+    let mid_x = left_r.right();
     let right_r = Rect::from_min_max(pos2(mid_x, pill_r.top()), pill_r.max);
 
     let comment_resp = ui.interact(left_r, id.with("comment"), Sense::click());
@@ -1467,7 +2044,7 @@ fn paint_turn_hover_pill(
         );
     }
 
-    // Subtle hairline divider between icons.
+    // Subtle hairline divider between comment and link icons.
     ui.painter().vline(
         mid_x,
         (pill_r.top() + 5.0)..=(pill_r.bottom() - 5.0),
@@ -1480,7 +2057,11 @@ fn paint_turn_hover_pill(
         phosphor::CHAT,
         13.0,
         el.icon_style,
-        if comment_resp.hovered() { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
+        if comment_resp.hovered() || has_selection {
+            ds.cs.neutral.text_high()
+        } else {
+            ds.cs.neutral.text_low()
+        },
     );
     paint_icon_centered(
         ui.painter(),
@@ -1488,20 +2069,39 @@ fn paint_turn_hover_pill(
         phosphor::LINK,
         13.0,
         el.icon_style,
-        if link_resp.hovered() { ds.cs.accent().text_low() } else { ds.cs.neutral.text_low() },
+        if link_resp.hovered() || has_selection {
+            ds.cs.accent().text_low()
+        } else {
+            ds.cs.neutral.text_low()
+        },
     );
 
-    ds::show_tooltip(ui.ctx(), ds, &comment_resp, "Comment (human-only)", None);
-    ds::show_tooltip(ui.ctx(), ds, &link_resp, "Copy link to message", None);
+    ds::show_tooltip(
+        ui.ctx(),
+        ds,
+        &comment_resp,
+        if has_selection { "Comment on selection" } else { "Comment (human-only)" },
+        None,
+    );
+    ds::show_tooltip(
+        ui.ctx(),
+        ds,
+        &link_resp,
+        if has_selection { "Copy link to selection" } else { "Copy link to message" },
+        None,
+    );
 
-    if comment_resp.clicked() {
+    if edit_resp.is_some_and(|r| r.clicked()) {
+        Some(TurnHoverAction::Edit { turn_id })
+    } else if comment_resp.clicked() {
         Some(TurnHoverAction::Comment {
             turn_id,
             quote: quote.to_string(),
             quote_offset,
+            range_anchor,
         })
     } else if link_resp.clicked() {
-        Some(TurnHoverAction::CopyLink { turn_id })
+        Some(TurnHoverAction::CopyLink { turn_id, text_fragment })
     } else {
         None
     }
@@ -1665,10 +2265,16 @@ fn paint_trace_prose(ui: &mut Ui, ds: &DesktopDs, text: &str, width: f32) {
     paint_on_baseline(ui.painter(), sh, m, r.left(), r.top() + m.ascender_h);
 }
 
-fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, width: f32) {
-    let settled = Tool { done: true, ..tool.clone() };
-    let verb = if turn_running { tool.verb() } else { settled.verb() };
-    let (badge_bg, badge_ink) = if tool.failed {
+#[allow(clippy::too_many_arguments)]
+fn paint_tool_row(
+    ui: &mut Ui, ds: &DesktopDs, tool: &Tool, opened: &mut HashSet<String>,
+    pictures: &ToolPictures, turn_running: bool, width: f32, salt: Id,
+) {
+    let el = ds.el();
+    let has_more = tool.has_more();
+    let is_open = has_more && opened.contains(&tool.id);
+    let verb = if turn_running { tool.verb() } else { tool.verb_after() };
+    let (badge_bg, badge_ink) = if tool.failed || tool.refused() {
         (ds.cs.danger().ui_bg(), ds.cs.danger().text_low())
     } else if turn_running && !tool.done {
         (ds.cs.accent().ui_bg(), ds.cs.accent().text_low())
@@ -1678,7 +2284,7 @@ fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, 
 
     let (v_sh, v_m) = prepare_custom(
         ui.ctx(),
-        verb,
+        &verb,
         TextRole::Kicker.size(),
         TextRole::Kicker.line_height(),
         Weight::Strong,
@@ -1690,7 +2296,7 @@ fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, 
     );
     let v_pill_w = v_m.box_rect.width() + 12.0;
 
-    // Diff count pills (`+6` green, `−3` red)
+    // Diff count pills (`+6` green, `−3` red) + optional Refused / Background badges
     let mut diffs: Vec<(String, Color32, Color32)> = Vec::new();
     if let Some(added) = tool.added.filter(|&n| n > 0) {
         let g = ds.cs.scale(Hue::Green);
@@ -1699,6 +2305,12 @@ fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, 
     if let Some(removed) = tool.removed.filter(|&n| n > 0) {
         let r = ds.cs.scale(Hue::Red);
         diffs.push((format!("−{removed}"), r.subtle_bg(), r.text_low()));
+    }
+    if tool.refused() {
+        let r = ds.cs.danger();
+        diffs.push(("Refused".into(), r.subtle_bg(), r.text_low()));
+    } else if tool.behind() {
+        diffs.push(("Background".into(), ds.cs.neutral.subtle_bg(), ds.cs.muted_text));
     }
     let shaped_diffs: Vec<_> = diffs
         .iter()
@@ -1710,7 +2322,7 @@ fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, 
                 TextRole::Kicker.line_height(),
                 Weight::Strong,
                 *ink,
-                56.0,
+                84.0,
                 1,
                 true,
                 false,
@@ -1723,8 +2335,9 @@ fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, 
         .map(|(_, m, _)| m.box_rect.width() + 14.0)
         .sum();
 
+    let caret_w = if has_more { 14.0 } else { 0.0 };
     let target_line = tool.target.lines().next().unwrap_or_default();
-    let target_max_w = (width - v_pill_w - 8.0 - diffs_w).max(40.0);
+    let target_max_w = (width - caret_w - v_pill_w - 8.0 - diffs_w).max(40.0);
     let (t_sh, t_m) = prepare_custom(
         ui.ctx(),
         target_line,
@@ -1740,8 +2353,32 @@ fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, 
 
     let row_h = 22.0;
     let (r, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+    let row_resp = if has_more {
+        let resp = ui.interact(r, salt.with("toggle"), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(5), ds.cs.neutral.subtle_bg());
+        }
+        Some(resp)
+    } else {
+        None
+    };
+
     let cy = r.center().y;
     let mut x = r.left();
+    if has_more {
+        let glyph = if is_open { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
+        paint_icon_centered(
+            ui.painter(),
+            pos2(x + 5.0, cy),
+            glyph,
+            10.0,
+            el.icon_style,
+            ds.cs.muted_text,
+        );
+        x += caret_w;
+    }
 
     // Verb badge
     let vr = Rect::from_center_size(pos2(x + v_pill_w * 0.5, cy), vec2(v_pill_w, 19.0));
@@ -1753,7 +2390,7 @@ fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, 
     paint_on_baseline(ui.painter(), t_sh, t_m, x, cy + t_m.ascender_h * 0.5);
     x += t_m.box_rect.width() + 8.0;
 
-    // Semantic OKLCH diff pills
+    // Semantic OKLCH diff & status pills
     for (sh, m, bg) in shaped_diffs {
         let pw = m.box_rect.width() + 10.0;
         let pr = Rect::from_center_size(pos2(x + pw * 0.5, cy), vec2(pw, 18.0));
@@ -1761,13 +2398,249 @@ fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, 
         paint_on_baseline(ui.painter(), sh, m, pr.left() + 5.0, cy + m.ascender_h * 0.5);
         x = pr.right() + 4.0;
     }
+
+    if row_resp.is_some_and(|resp| resp.clicked()) {
+        if !opened.remove(&tool.id) {
+            opened.insert(tool.id.clone());
+        }
+    }
+
+    // Expanded tool detail card inside our calm S3 trace rail
+    if is_open {
+        let parts = tool.more();
+        if !parts.is_empty() {
+            ui.add_space(4.0);
+            let all_key = format!("{}:all", tool.id);
+            let show_all = opened.contains(&all_key);
+            if paint_tool_detail_card(ui, ds, &parts, show_all, width, salt.with("detail")) {
+                if !opened.remove(&all_key) {
+                    opened.insert(all_key);
+                }
+            }
+        }
+    }
+
+    // Tool-call pictures rendered cleanly in rounded S3 framed cards
+    if !tool.pictures.is_empty() {
+        let pad = 6.0;
+        let max_pic_w = (width - pad * 2.0).max(80.0);
+        for pic in &tool.pictures {
+            ui.add_space(6.0);
+            let sz = pictures.measure(pic, max_pic_w, TOOL_PICTURE_MAX_H);
+            let card_sz = vec2((sz.x + pad * 2.0).min(width), sz.y + pad * 2.0);
+            let (row_r, _) = ui.allocate_exact_size(vec2(width, card_sz.y), Sense::hover());
+            let card_r = Rect::from_min_size(row_r.min, card_sz);
+            let cr = CornerRadius::same(8);
+            ui.painter()
+                .rect_filled(card_r, cr, el.surface.card_fill(&ds.cs));
+            ui.painter().rect_stroke(
+                card_r,
+                cr,
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                StrokeKind::Inside,
+            );
+            let pic_r = Rect::from_min_size(card_r.min + vec2(pad, pad), sz);
+            pictures.show(ui, pic, pic_r, CornerRadius::same(5));
+        }
+    }
 }
 
-fn paint_status_strips(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: Rect) {
+/// Calm recessed S3 detail card for expanded tool-call outputs, patches, and subagent work.
+/// Returns `true` if the user clicked the "Show N more lines / Show less" toggle.
+fn paint_tool_detail_card(
+    ui: &mut Ui, ds: &DesktopDs, parts: &[Part], show_all: bool, width: f32, salt: Id,
+) -> bool {
+    let pad_x = 10.0;
+    let pad_y = 8.0;
+    let inner_w = (width - pad_x * 2.0).max(60.0);
+    let bg_slot = ui.painter().add(Shape::Noop);
+    let top_y = ui.cursor().min.y;
+    let left_x = ui.cursor().min.x;
+    let mut toggled_all = false;
+
+    ui.add_space(pad_y);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ui.add_space(pad_x);
+        ui.vertical(|ui| {
+            ui.set_width(inner_w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+            for (pidx, part) in parts.iter().enumerate() {
+                if pidx > 0 {
+                    ui.add_space(8.0);
+                }
+                if let Some(label) = part.label {
+                    let (l_sh, l_m) = prepare_custom(
+                        ui.ctx(),
+                        label,
+                        TextRole::Kicker.size(),
+                        TextRole::Kicker.line_height(),
+                        Weight::Strong,
+                        ds.cs.muted_text,
+                        inner_w,
+                        1,
+                        false,
+                        false,
+                    );
+                    let (lr, _) = ui.allocate_exact_size(
+                        vec2(inner_w, l_m.box_rect.height().max(14.0)),
+                        Sense::hover(),
+                    );
+                    paint_on_baseline(ui.painter(), l_sh, l_m, lr.left(), lr.top() + l_m.ascender_h);
+                    ui.add_space(3.0);
+                }
+
+                let lines: Vec<&str> = part.text.lines().collect();
+                let total_lines = lines.len();
+                let clipped_lines = !show_all && total_lines > TOOL_DETAIL_MAX_LINES;
+                let shown_lines = if clipped_lines {
+                    &lines[..TOOL_DETAIL_MAX_LINES]
+                } else {
+                    &lines[..]
+                };
+
+                if part.prose {
+                    let body = shown_lines.join("\n");
+                    let (b_sh, b_m) = prepare_custom(
+                        ui.ctx(),
+                        &body,
+                        12.5,
+                        18.0,
+                        Weight::Regular,
+                        ds.cs.neutral.text_low(),
+                        inner_w,
+                        if show_all { 200 } else { TOOL_DETAIL_MAX_LINES + 4 },
+                        false,
+                        false,
+                    );
+                    let (br, _) = ui.allocate_exact_size(
+                        vec2(inner_w, b_m.box_rect.height().max(16.0)),
+                        Sense::hover(),
+                    );
+                    paint_on_baseline(ui.painter(), b_sh, b_m, br.left(), br.top() + b_m.ascender_h);
+                } else {
+                    let green = ds.cs.scale(Hue::Green);
+                    let red = ds.cs.scale(Hue::Red);
+                    for line in shown_lines {
+                        let is_add = line.starts_with('+') && !line.starts_with("+++");
+                        let is_del = line.starts_with('-') && !line.starts_with("---");
+                        let ink = if is_add {
+                            green.text_low()
+                        } else if is_del {
+                            red.text_low()
+                        } else {
+                            ds.cs.neutral.text_low()
+                        };
+                        let (l_sh, l_m) = prepare_custom(
+                            ui.ctx(),
+                            line,
+                            TextRole::Code.size(),
+                            17.0,
+                            Weight::Regular,
+                            ink,
+                            inner_w,
+                            4,
+                            true,
+                            false,
+                        );
+                        let (lr, _) = ui.allocate_exact_size(
+                            vec2(inner_w, l_m.box_rect.height().max(16.0)),
+                            Sense::hover(),
+                        );
+                        if is_add {
+                            ui.painter().rect_filled(
+                                lr.expand2(vec2(3.0, 0.0)),
+                                CornerRadius::same(2),
+                                green.subtle_bg().gamma_multiply(0.55),
+                            );
+                        } else if is_del {
+                            ui.painter().rect_filled(
+                                lr.expand2(vec2(3.0, 0.0)),
+                                CornerRadius::same(2),
+                                red.subtle_bg().gamma_multiply(0.55),
+                            );
+                        }
+                        paint_on_baseline(
+                            ui.painter(),
+                            l_sh,
+                            l_m,
+                            lr.left(),
+                            lr.top() + l_m.ascender_h,
+                        );
+                    }
+                }
+
+                if total_lines > TOOL_DETAIL_MAX_LINES {
+                    ui.add_space(4.0);
+                    let hidden = total_lines - TOOL_DETAIL_MAX_LINES;
+                    let toggle_lbl = if show_all {
+                        "Show less".to_string()
+                    } else if hidden == 1 {
+                        "Show 1 more line".to_string()
+                    } else {
+                        format!("Show {hidden} more lines")
+                    };
+                    let (t_sh, t_m) = prepare_custom(
+                        ui.ctx(),
+                        &toggle_lbl,
+                        TextRole::Kicker.size(),
+                        TextRole::Kicker.line_height(),
+                        Weight::Strong,
+                        ds.cs.accent().text_low(),
+                        inner_w,
+                        1,
+                        false,
+                        false,
+                    );
+                    let (tr, _) = ui.allocate_exact_size(vec2(inner_w, 18.0), Sense::hover());
+                    let hit = Rect::from_min_size(tr.min, vec2(t_m.box_rect.width() + 4.0, 18.0));
+                    let resp = ui.interact(hit, salt.with(("more_lines", pidx)), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    paint_on_baseline(
+                        ui.painter(),
+                        t_sh,
+                        t_m,
+                        tr.left(),
+                        tr.center().y + t_m.ascender_h * 0.5,
+                    );
+                    if resp.clicked() {
+                        toggled_all = true;
+                    }
+                }
+            }
+        });
+    });
+    ui.add_space(pad_y);
+
+    let bottom_y = ui.cursor().min.y;
+    let card_r = Rect::from_min_max(pos2(left_x, top_y), pos2(left_x + width, bottom_y));
+    let cr = CornerRadius::same(6);
+    ui.painter().set(
+        bg_slot,
+        Shape::Vec(vec![
+            Shape::rect_filled(card_r, cr, ds.cs.neutral.subtle_bg().gamma_multiply(0.75)),
+            Shape::rect_stroke(
+                card_r,
+                cr,
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                StrokeKind::Inside,
+            ),
+        ]),
+    );
+    toggled_all
+}
+
+fn paint_status_strips(
+    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, running_tasks: &[TaskView], rect: Rect,
+) {
     let el = ds.el();
     let mut y = rect.top();
     let w = rect.width();
 
+    // 1. Error callout strip
     if let Some(err) = thread.error().map(str::to_owned) {
         let err_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, ERR_STRIP_H));
         let mut clear = false;
@@ -1783,7 +2656,167 @@ fn paint_status_strips(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: R
         y += ERR_STRIP_H + NOTE_GAP;
     }
 
+    // 2. Active edit-rewind strip
+    if thread.editing().is_some() {
+        let row_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, EDIT_STRIP_H));
+        let rad = el.corner.control_radius(row_r.height());
+        let cr = CornerRadius::same(rad.round() as u8);
+        ui.painter()
+            .rect_filled(row_r, cr, ds.cs.accent().subtle_bg());
+        ui.painter().rect_stroke(
+            row_r,
+            cr,
+            Stroke::new(STROKE_HAIRLINE, ds.cs.accent().border_subtle()),
+            StrokeKind::Inside,
+        );
+        let cy = row_r.center().y;
+        let (k_sh, k_m) = prepare_custom(
+            ui.ctx(),
+            "EDITING",
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Strong,
+            ds.cs.accent().text_low(),
+            72.0,
+            1,
+            false,
+            false,
+        );
+        let kw = k_m.box_rect.width() + 10.0;
+        let kr = Rect::from_center_size(pos2(row_r.left() + 8.0 + kw * 0.5, cy), vec2(kw, 18.0));
+        ui.painter()
+            .rect_filled(kr, CornerRadius::same(4), ds.cs.accent().ui_bg());
+        paint_on_baseline(ui.painter(), k_sh, k_m, kr.left() + 5.0, cy + k_m.ascender_h * 0.5);
+
+        let (c_sh, c_m) = prepare_custom(
+            ui.ctx(),
+            "Cancel · Esc",
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Strong,
+            ds.cs.neutral.text_low(),
+            92.0,
+            1,
+            false,
+            false,
+        );
+        let cw = c_m.box_rect.width() + 12.0;
+        let cancel_r = Rect::from_center_size(pos2(row_r.right() - 8.0 - cw * 0.5, cy), vec2(cw, 20.0));
+        let c_resp = ui.interact(cancel_r, thread.salt.with("ds_edit_cancel"), Sense::click());
+        if c_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(cancel_r, CornerRadius::same(4), ds.cs.neutral.ui_bg_hover());
+        }
+        paint_on_baseline(
+            ui.painter(),
+            c_sh,
+            c_m,
+            cancel_r.left() + 6.0,
+            cy + c_m.ascender_h * 0.5,
+        );
+
+        let msg_left = kr.right() + 8.0;
+        let msg_w = (cancel_r.left() - 8.0 - msg_left).max(40.0);
+        let (m_sh, m_m) = prepare_custom(
+            ui.ctx(),
+            "Sending will rewind the thread from this message.",
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            msg_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), m_sh, m_m, msg_left, cy + m_m.ascender_h * 0.5);
+
+        if c_resp.clicked() {
+            thread.cancel_edit();
+        }
+        y += EDIT_STRIP_H + NOTE_GAP;
+    }
+
+    // 3. Running background tasks strip
+    if let Some(first_task) = running_tasks.first() {
+        let row_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, TASK_STRIP_H));
+        let rad = el.corner.control_radius(row_r.height());
+        let cr = CornerRadius::same(rad.round() as u8);
+        ui.painter()
+            .rect_filled(row_r, cr, ds.cs.neutral.subtle_bg());
+        ui.painter().rect_stroke(
+            row_r,
+            cr,
+            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+            StrokeKind::Inside,
+        );
+        let cy = row_r.center().y;
+        let now_s = ui.input(|i| i.time);
+        paint_spinner(
+            ui.painter(),
+            pos2(row_r.left() + 14.0, cy),
+            4.5,
+            now_s,
+            ds.cs.accent().solid(),
+            ds.cs.neutral.border_subtle(),
+        );
+
+        let (s_sh, s_m) = prepare_custom(
+            ui.ctx(),
+            "Stop",
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Strong,
+            ds.cs.danger().text_low(),
+            56.0,
+            1,
+            false,
+            false,
+        );
+        let sw = s_m.box_rect.width() + 12.0;
+        let stop_r = Rect::from_center_size(pos2(row_r.right() - 8.0 - sw * 0.5, cy), vec2(sw, 20.0));
+        let s_resp = ui.interact(stop_r, thread.salt.with("ds_task_stop"), Sense::click());
+        if s_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(stop_r, CornerRadius::same(4), ds.cs.danger().ui_bg_hover());
+        } else {
+            ui.painter()
+                .rect_filled(stop_r, CornerRadius::same(4), ds.cs.danger().ui_bg());
+        }
+        paint_on_baseline(ui.painter(), s_sh, s_m, stop_r.left() + 6.0, cy + s_m.ascender_h * 0.5);
+
+        let task_lbl = if running_tasks.len() == 1 {
+            format!("Background task · {}", first_task.title)
+        } else {
+            format!("{} background tasks · {}", running_tasks.len(), first_task.title)
+        };
+        let msg_left = row_r.left() + 26.0;
+        let msg_w = (stop_r.left() - 8.0 - msg_left).max(40.0);
+        let (t_sh, t_m) = prepare_custom(
+            ui.ctx(),
+            &task_lbl,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            msg_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), t_sh, t_m, msg_left, cy + t_m.ascender_h * 0.5);
+
+        if s_resp.clicked() {
+            thread.stop_task(&first_task.id);
+        }
+        y += TASK_STRIP_H + NOTE_GAP;
+    }
+
+    // 4. Queued message strips (for single-turn harnesses with local queue) with Send now + Remove
     let mut remove_idx = None;
+    let mut send_now_idx = None;
     let queued: Vec<String> = thread.queue().iter().cloned().collect();
     for (idx, msg) in queued.iter().enumerate() {
         let row_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, QUEUE_STRIP_H));
@@ -1834,13 +2867,52 @@ fn paint_status_strips(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: R
             el.icon_style,
             if c_resp.hovered() { ds.cs.neutral.text_high() } else { ds.cs.muted_text },
         );
+        ds::show_tooltip(ui.ctx(), ds, &c_resp, "Remove queued message", None);
         if c_resp.clicked() {
             remove_idx = Some(idx);
         }
 
+        let (sn_sh, sn_m) = prepare_custom(
+            ui.ctx(),
+            "Send now",
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Strong,
+            ds.cs.accent().text_low(),
+            72.0,
+            1,
+            false,
+            false,
+        );
+        let sn_w = sn_m.box_rect.width() + 10.0;
+        let sn_r = Rect::from_center_size(
+            pos2(close_hit.left() - 4.0 - sn_w * 0.5, cy),
+            vec2(sn_w, 20.0),
+        );
+        let sn_resp = ui.interact(sn_r, thread.salt.with(("ds_q_send_now", idx)), Sense::click());
+        if sn_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(sn_r, CornerRadius::same(4), ds.cs.accent().ui_bg_hover());
+        } else {
+            ui.painter()
+                .rect_filled(sn_r, CornerRadius::same(4), ds.cs.accent().ui_bg());
+        }
+        paint_on_baseline(ui.painter(), sn_sh, sn_m, sn_r.left() + 5.0, cy + sn_m.ascender_h * 0.5);
+        ds::show_tooltip(
+            ui.ctx(),
+            ds,
+            &sn_resp,
+            "Stop the current turn and send this now",
+            None,
+        );
+        if sn_resp.clicked() {
+            send_now_idx = Some(idx);
+        }
+
         let clean = msg.replace('\n', " ");
         let msg_left = kr.right() + 8.0;
-        let msg_w = (close_hit.left() - 6.0 - msg_left).max(40.0);
+        let msg_w = (sn_r.left() - 8.0 - msg_left).max(40.0);
         let (m_sh, m_m) = prepare_custom(
             ui.ctx(),
             &clean,
@@ -1857,7 +2929,9 @@ fn paint_status_strips(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: R
 
         y += QUEUE_STRIP_H + NOTE_GAP;
     }
-    if let Some(i) = remove_idx {
+    if let Some(i) = send_now_idx {
+        thread.send_queued_now(i);
+    } else if let Some(i) = remove_idx {
         thread.remove_queued(i);
     }
 }
@@ -1930,11 +3004,17 @@ fn paint_composer_dock(
         .text
         .trim()
         .is_empty();
+    let is_editing = thread.editing().is_some();
     if is_empty {
         let row_h = thread.composer_mut().row_height();
+        let placeholder = if is_editing {
+            "Edit message… (Enter to resend, Esc to cancel)"
+        } else {
+            "Message this thread…"
+        };
         let (ph_sh, ph_m) = prepare_custom(
             ui.ctx(),
-            "Message this thread…",
+            placeholder,
             TextRole::Ui.size(),
             TextRole::Ui.line_height(),
             Weight::Regular,
@@ -1995,10 +3075,12 @@ fn paint_composer_dock(
         el.icon_style,
         send_ink,
     );
-    let send_tip = match (dir.is_some(), running) {
-        (false, _) => "Choose a working folder first",
-        (true, true) => "Queue behind running turn",
-        (true, false) => "Send message",
+    let send_tip = match (dir.is_some(), is_editing, running) {
+        (false, _, _) => "Choose a working folder first",
+        (true, true, _) => "Resend & rewind from this message",
+        (true, false, true) if thread.has_live_host() => "Queue or steer running turn",
+        (true, false, true) => "Queue behind running turn",
+        (true, false, false) => "Send message",
     };
     ds::show_tooltip(ui.ctx(), ds, &send_resp, send_tip, Some("⏎"));
 
@@ -2643,10 +3725,13 @@ mod tests {
             device: "Traviss-MacBook-Pro".into(),
             prompt: "hello".into(),
             started: 1_700_000_000_000,
+            delivered: None,
             ended: None,
             last_activity: 1_700_000_000_000,
             model: Some("claude-sonnet-5-5".into()),
             effort: Some("high".into()),
+            permission: None,
+            from_task: false,
             steps: vec![],
             answer: String::new(),
         };
@@ -2784,6 +3869,8 @@ mod tests {
                 checkout: None,
                 model: Some("claude-sonnet-5-5".into()),
                 effort: Some("high".into()),
+                permission: None,
+                from: None,
             },
         ));
         buf.push(mk_line(
@@ -2827,7 +3914,7 @@ mod tests {
         buf.push(mk_line(
             began + 72_000,
             "travis",
-            Body::End { turn: first, outcome: Outcome::Done, detail: None },
+            Body::End { turn: first, outcome: Outcome::Done, detail: None, reason: None },
         ));
         buf.push(mk_line(
             now - 14_000,
@@ -2838,6 +3925,8 @@ mod tests {
                 checkout: None,
                 model: Some("claude-sonnet-5-5".into()),
                 effort: Some("high".into()),
+                permission: None,
+                from: None,
             },
         ));
         for item in [
@@ -3083,5 +4172,43 @@ mod tests {
             answer_hover_pill_rect(narrow_header, narrow_fold, model_w, narrow_ans, false);
         assert_eq!(narrow_pill.top(), narrow_ans.bottom() + 4.0);
         assert!(!narrow_pill.intersects(narrow_header));
+    }
+
+    #[test]
+    fn prompt_block_width_extra_strips_and_range_comment_spans() {
+        assert!(!prompt_needs_block_width("Short plain question?"));
+        assert!(prompt_needs_block_width("Check this screenshot:\n![[shot.png]]"));
+        assert!(prompt_needs_block_width("```rust\nfn main() {}\n```"));
+        assert!(prompt_needs_block_width("- item 1\n- item 2"));
+
+        assert_eq!(extra_strips_height(false, 0, false), 0.0);
+        assert_eq!(extra_strips_height(true, 0, false), EDIT_STRIP_H);
+        assert_eq!(extra_strips_height(true, 1, false), EDIT_STRIP_H + NOTE_GAP + TASK_STRIP_H);
+        assert_eq!(
+            extra_strips_height(true, 1, true),
+            EDIT_STRIP_H + NOTE_GAP + TASK_STRIP_H + NOTE_GAP
+        );
+
+        let doc_id = Uuid::from_u128(0x8001);
+        let turn_id = Uuid::from_u128(0x8002);
+        let ct_id = Uuid::from_u128(0x8003);
+        let text = "Check cache alpha first, then storage alpha next.";
+        let second = text.rfind("alpha").unwrap();
+        let target = second..(second + "alpha".len());
+        let anchor = CommentAnchor::from_thread_range(turn_id, text, target.clone()).unwrap();
+        let ct = CommentThread {
+            id: ct_id,
+            doc_id,
+            anchor: Some(anchor),
+            created_at_seq: None,
+            created_at_ms: 1_700_000_000_000,
+            resolved: false,
+            messages: vec![],
+        };
+        let spans = build_comment_spans(text, &[ct], None, Some(ct_id));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].thread_id, ct_id);
+        assert_eq!(spans[0].range, target);
+        assert!(spans[0].active);
     }
 }

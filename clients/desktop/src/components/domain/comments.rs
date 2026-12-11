@@ -29,7 +29,7 @@ use lb::model::file_metadata::FileType;
 use lb::model::thread::{Body as ThreadBody, Buffer as ThreadBuffer, CommentTarget, Line as ThreadLine};
 use serde::{Deserialize, Serialize};
 use workspace_rs::tab::markdown_editor::{CommentSpanHighlight, OutlineHeading};
-use workspace_rs::tab::{Fragment, build_text_fragment, resolve_text_fragment};
+use workspace_rs::tab::{Fragment, TextFragmentSpec, build_text_fragment, resolve_text_fragment};
 use workspace_rs::theme::palette_v2::username_color;
 
 use crate::components::domain::attachments;
@@ -192,11 +192,15 @@ pub enum CommentAnchor {
         suffix: Option<String>,
         display_quote: String,
     },
-    /// Turn anchor inside a `.thread` conversation.
+    /// Turn (or W3C Text-Fragment range within a turn) anchor inside a `.thread` conversation.
     ThreadMessage {
         turn: Uuid,
         quote_offset: Option<usize>,
         display_quote: String,
+        prefix: Option<String>,
+        text_start: Option<String>,
+        text_end: Option<String>,
+        suffix: Option<String>,
     },
 }
 
@@ -221,12 +225,74 @@ impl CommentAnchor {
         }
     }
 
+    /// Capture a disambiguated W3C Text-Fragment anchor inside a `.thread` turn's text
+    /// (prompt or agent answer) from UTF-8 byte `range`.
+    pub fn from_thread_range(turn: Uuid, text: &str, range: Range<usize>) -> Option<Self> {
+        let start = floor_char_boundary(text, range.start.min(range.end));
+        let end = ceil_char_boundary(text, range.start.max(range.end));
+        let selected = text.get(start..end)?;
+        let display_quote = compact_quote(selected, 120);
+        if display_quote.is_empty() {
+            return None;
+        }
+        let spec = TextFragmentSpec::from_doc_range(text, start..end)?;
+        Some(Self::ThreadMessage {
+            turn,
+            quote_offset: Some(start),
+            display_quote,
+            prefix: spec.prefix,
+            text_start: Some(spec.text_start),
+            text_end: spec.text_end,
+            suffix: spec.suffix,
+        })
+    }
+
     /// Anchor a comment thread to a specific turn (`Start.turn`) in a `.thread` file.
     pub fn for_thread_turn(turn: Uuid, raw_quote: &str, quote_offset: Option<usize>) -> Self {
         Self::ThreadMessage {
             turn,
             quote_offset,
             display_quote: compact_quote(raw_quote, 120),
+            prefix: None,
+            text_start: None,
+            text_end: None,
+            suffix: None,
+        }
+    }
+
+    /// W3C Text-Fragment specifier carried by this anchor, if it targets a text range.
+    pub fn text_fragment_spec(&self) -> Option<TextFragmentSpec> {
+        match self {
+            Self::TextFragment { prefix, text_start, text_end, suffix, .. }
+                if !text_start.is_empty() =>
+            {
+                Some(TextFragmentSpec {
+                    prefix: prefix.clone(),
+                    text_start: text_start.clone(),
+                    text_end: text_end.clone(),
+                    suffix: suffix.clone(),
+                })
+            }
+            Self::ThreadMessage { prefix, text_start: Some(text_start), text_end, suffix, .. }
+                if !text_start.is_empty() =>
+            {
+                Some(TextFragmentSpec {
+                    prefix: prefix.clone(),
+                    text_start: text_start.clone(),
+                    text_end: text_end.clone(),
+                    suffix: suffix.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve a range-anchored thread comment against one turn's prompt or answer text.
+    /// Whole-turn anchors (without a Text-Fragment specifier) return `None`.
+    pub fn resolve_in_thread_text(&self, text: &str) -> Option<Range<usize>> {
+        match self {
+            Self::ThreadMessage { .. } => self.text_fragment_spec()?.resolve(text),
+            Self::TextFragment { .. } => None,
         }
     }
 
@@ -278,10 +344,15 @@ impl CommentAnchor {
                     suffix: suffix.clone(),
                 }
             }
-            Self::ThreadMessage { turn, display_quote, .. } => Fragment::Message {
-                id: turn.to_string(),
-                quote: (!display_quote.is_empty()).then(|| display_quote.clone()),
-            },
+            Self::ThreadMessage { turn, display_quote, .. } => {
+                let text_fragment = self.text_fragment_spec();
+                Fragment::Message {
+                    id: turn.to_string(),
+                    quote: (text_fragment.is_none() && !display_quote.is_empty())
+                        .then(|| display_quote.clone()),
+                    text_fragment,
+                }
+            }
         }
     }
 
@@ -296,8 +367,23 @@ impl CommentAnchor {
                 },
                 display_quote.clone(),
             ),
-            Self::ThreadMessage { turn, quote_offset, display_quote } => (
-                CommentTarget::ThreadMessage { turn: *turn, quote_offset: *quote_offset },
+            Self::ThreadMessage {
+                turn,
+                quote_offset,
+                display_quote,
+                prefix,
+                text_start,
+                text_end,
+                suffix,
+            } => (
+                CommentTarget::ThreadMessage {
+                    turn: *turn,
+                    quote_offset: *quote_offset,
+                    prefix: prefix.clone(),
+                    text_start: text_start.clone(),
+                    text_end: text_end.clone(),
+                    suffix: suffix.clone(),
+                },
                 display_quote.clone(),
             ),
         }
@@ -480,13 +566,22 @@ pub fn parse_comment_bytes(doc_id: Uuid, filename: &str, bytes: &[u8]) -> Option
                         display_quote: a.quote.to_string(),
                     })
                 }
-                CommentTarget::ThreadMessage { turn, quote_offset } => {
-                    Some(CommentAnchor::ThreadMessage {
-                        turn: *turn,
-                        quote_offset: *quote_offset,
-                        display_quote: a.quote.to_string(),
-                    })
-                }
+                CommentTarget::ThreadMessage {
+                    turn,
+                    quote_offset,
+                    prefix,
+                    text_start,
+                    text_end,
+                    suffix,
+                } => Some(CommentAnchor::ThreadMessage {
+                    turn: *turn,
+                    quote_offset: *quote_offset,
+                    display_quote: a.quote.to_string(),
+                    prefix: prefix.clone(),
+                    text_start: text_start.clone(),
+                    text_end: text_end.clone(),
+                    suffix: suffix.clone(),
+                }),
             };
             (parsed_anchor, a.created_at_seq, a.line.ts)
         }
@@ -1167,6 +1262,17 @@ impl CommentsState {
         }
         if !wide {
             self.inline_expanded_turn = Some(turn_id);
+        }
+    }
+
+    /// Start a fresh comment draft anchored to a specific selected text range inside a thread turn.
+    pub fn start_thread_range_comment(
+        &mut self, doc_id: Uuid, anchor: CommentAnchor, wide: bool,
+    ) {
+        let turn_id = anchor.turn_id();
+        self.start_new_comment(doc_id, Some(anchor));
+        if !wide {
+            self.inline_expanded_turn = turn_id;
         }
     }
 
@@ -3161,6 +3267,10 @@ fn paint_bottom_composer(
     );
 
     ui.scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
+        let accent = ds.cs.accent();
+        ui.visuals_mut().selection.bg_fill = accent.ui_bg();
+        ui.visuals_mut().selection.stroke.color = accent.solid();
+        ui.visuals_mut().text_cursor.stroke.color = accent.solid();
         let resp = ui.add_sized(
             text_rect.size(),
             TextEdit::multiline(&mut app.comments.composer_text)
@@ -3448,7 +3558,7 @@ fn paint_thread_sidecar_list(
 
     let now_ms = now_unix_ms();
     let scroll_id = Id::unique(("u1_thread_comments_list_scroll", doc_id));
-    let mut clicked_thread: Option<(Uuid, Option<Uuid>)> = None;
+    let mut clicked_thread: Option<(Uuid, Option<(Uuid, Option<TextFragmentSpec>)>)> = None;
 
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
@@ -3552,7 +3662,8 @@ fn paint_thread_sidecar_list(
                         }
                     }
                     if clicked {
-                        clicked_thread = Some((thread.id, turn_info.map(|(tid, _)| tid)));
+                        let frag = thread.anchor.as_ref().and_then(CommentAnchor::text_fragment_spec);
+                        clicked_thread = Some((thread.id, turn_info.map(|(tid, _)| (tid, frag))));
                     }
                     ui.add_space(16.0);
                 }
@@ -3561,8 +3672,12 @@ fn paint_thread_sidecar_list(
 
     if let Some((thread_id, jump_turn)) = clicked_thread {
         app.comments.open_thread(doc_id, thread_id);
-        if let Some(turn_id) = jump_turn {
-            queue.push(A::JumpToThreadTurn { thread_id: doc_id, turn_id });
+        if let Some((turn_id, text_fragment)) = jump_turn {
+            queue.push(A::JumpToThreadTurnFragment {
+                thread_id: doc_id,
+                turn_id,
+                text_fragment,
+            });
         }
     }
 }
@@ -3835,7 +3950,14 @@ fn paint_thread_sidecar_focused(
                     let (target, tinfo) = open_ordered[prev_idx];
                     app.comments.open_thread(doc_id, target.id);
                     if let Some((tid, _)) = tinfo {
-                        queue.push(A::JumpToThreadTurn { thread_id: doc_id, turn_id: tid });
+                        queue.push(A::JumpToThreadTurnFragment {
+                            thread_id: doc_id,
+                            turn_id: tid,
+                            text_fragment: target
+                                .anchor
+                                .as_ref()
+                                .and_then(CommentAnchor::text_fragment_spec),
+                        });
                     }
                     return;
                 }
@@ -3855,7 +3977,14 @@ fn paint_thread_sidecar_focused(
                     let (target, tinfo) = open_ordered[next_idx];
                     app.comments.open_thread(doc_id, target.id);
                     if let Some((tid, _)) = tinfo {
-                        queue.push(A::JumpToThreadTurn { thread_id: doc_id, turn_id: tid });
+                        queue.push(A::JumpToThreadTurnFragment {
+                            thread_id: doc_id,
+                            turn_id: tid,
+                            text_fragment: target
+                                .anchor
+                                .as_ref()
+                                .and_then(CommentAnchor::text_fragment_spec),
+                        });
                     }
                     return;
                 }
@@ -3943,6 +4072,7 @@ fn paint_thread_sidecar_focused(
     let amber = warm_amber(ds);
 
     let mut quote_right = qstrip_r.right();
+    let mut jump_clicked = false;
     if let Some((turn_id, _)) = turn_info {
         let (j_sh, j_m) = prepare_custom(
             ui.ctx(),
@@ -3966,9 +4096,26 @@ fn paint_thread_sidecar_focused(
         }
         paint_on_baseline(ui.painter(), j_sh, j_m, jr.left() + 2.0, qcy + j_m.ascender_h * 0.5);
         if jresp.clicked() {
-            queue.push(A::JumpToThreadTurn { thread_id: doc_id, turn_id });
+            jump_clicked = true;
         }
         quote_right = jr.left() - 8.0;
+
+        let quote_click_r =
+            Rect::from_min_max(qstrip_r.min, pos2(quote_right.max(qstrip_r.left() + 1.0), qstrip_r.bottom()));
+        let qresp = ui.interact(quote_click_r, Id::unique("u1_t_quote_body"), Sense::click());
+        if qresp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if qresp.clicked() {
+            jump_clicked = true;
+        }
+        if jump_clicked {
+            queue.push(A::JumpToThreadTurnFragment {
+                thread_id: doc_id,
+                turn_id,
+                text_fragment: anchor_opt.and_then(CommentAnchor::text_fragment_spec),
+            });
+        }
     }
 
     ui.painter().vline(
@@ -4264,6 +4411,10 @@ fn paint_thread_bottom_composer(
     );
 
     ui.scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
+        let accent = ds.cs.accent();
+        ui.visuals_mut().selection.bg_fill = accent.ui_bg();
+        ui.visuals_mut().selection.stroke.color = accent.solid();
+        ui.visuals_mut().text_cursor.stroke.color = accent.solid();
         let resp = ui.add_sized(
             text_rect.size(),
             TextEdit::multiline(&mut app.comments.composer_text)
@@ -4602,6 +4753,10 @@ pub fn paint_inline_turn_comments(
                 pos2((comp_r.right() - send_d - 8.0).max(comp_r.left() + 80.0), comp_r.bottom()),
             );
             ui.scope_builder(UiBuilder::new().max_rect(text_r), |ui| {
+                let accent = ds.cs.accent();
+                ui.visuals_mut().selection.bg_fill = accent.ui_bg();
+                ui.visuals_mut().selection.stroke.color = accent.solid();
+                ui.visuals_mut().text_cursor.stroke.color = accent.solid();
                 let resp = ui.add_sized(
                     text_r.size(),
                     TextEdit::multiline(&mut comments.composer_text)
@@ -5192,5 +5347,54 @@ mod tests {
             )),
             "expected Action::OpenFileHistory {{ id, from: None, to: Some(3) }}, got {queue:?}"
         );
+    }
+
+    #[test]
+    fn thread_message_range_anchor_round_trips_jsonl_and_disambiguates_duplicates() {
+        let doc_id = Uuid::from_u128(0x7001);
+        let turn_id = Uuid::from_u128(0x7002);
+        let thread_id = Uuid::from_u128(0x7003);
+        let text = "First pass uses token alpha in cache. Second pass uses token alpha in storage.";
+        let first_idx = text.find("token alpha").unwrap();
+        let second_idx = text[first_idx + 1..].find("token alpha").unwrap() + first_idx + 1;
+        let target_range = second_idx..(second_idx + "token alpha".len());
+
+        let anchor = CommentAnchor::from_thread_range(turn_id, text, target_range.clone())
+            .expect("build range anchor");
+        assert_eq!(anchor.turn_id(), Some(turn_id));
+        assert_eq!(anchor.resolve_in_thread_text(text), Some(target_range.clone()));
+        let spec = anchor.text_fragment_spec().expect("text fragment spec");
+        assert_eq!(spec.resolve(text), Some(target_range.clone()));
+
+        let thread = CommentThread {
+            id: thread_id,
+            doc_id,
+            anchor: Some(anchor.clone()),
+            created_at_seq: None,
+            created_at_ms: 1_700_000_000_000,
+            resolved: false,
+            messages: vec![CommentMessage {
+                id: Uuid::from_u128(0x7004),
+                author: "travis".into(),
+                timestamp_ms: 1_700_000_000_000,
+                body: "Should storage reuse the same token?".into(),
+            }],
+        };
+
+        let filename = comment_attachment_filename(thread_id);
+        let encoded = encode_comment_thread_as_jsonl(&thread, "travis", "mac");
+        let parsed = parse_comment_bytes(doc_id, &filename, &encoded).expect("parse jsonl");
+        assert_eq!(parsed.anchor.as_ref(), Some(&anchor));
+        assert_eq!(
+            parsed.anchor.as_ref().and_then(|a| a.resolve_in_thread_text(text)),
+            Some(target_range)
+        );
+        let frag = parsed.anchor.as_ref().unwrap().to_fragment();
+        assert_eq!(frag.message_text_fragment(), Some(spec));
+
+        // Legacy whole-turn `.comment-*.thread` without W3C text_fragment fields still parses.
+        let legacy_anchor = CommentAnchor::for_thread_turn(turn_id, "First pass", Some(0));
+        assert_eq!(legacy_anchor.text_fragment_spec(), None);
+        assert_eq!(legacy_anchor.resolve_in_thread_text(text), None);
     }
 }

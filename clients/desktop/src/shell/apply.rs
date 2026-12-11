@@ -1905,10 +1905,25 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     let t = r.workspace.current_tab_thread()?;
                     let doc_id = t.id;
                     let selected_turn = t.rows().iter().find_map(|row| {
-                        let sel = row.answer.selected().trim();
-                        (!sel.is_empty()).then(|| {
-                            super::comments::CommentAnchor::for_thread_turn(row.view.id, sel, None)
-                        })
+                        if let Some(range) = row.answer.selected_byte_range() {
+                            if let Some(anchor) = super::comments::CommentAnchor::from_thread_range(
+                                row.view.id,
+                                &row.view.answer,
+                                range,
+                            ) {
+                                return Some(anchor);
+                            }
+                        }
+                        if let Some(range) = row.prompt.selected_byte_range() {
+                            if let Some(anchor) = super::comments::CommentAnchor::from_thread_range(
+                                row.view.id,
+                                &row.view.prompt,
+                                range,
+                            ) {
+                                return Some(anchor);
+                            }
+                        }
+                        None
                     });
                     let fallback_turn = t.rows().last().map(|row| {
                         let excerpt = if !row.view.answer.trim().is_empty() {
@@ -1927,17 +1942,20 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
             }
         }
-        A::CopyThreadMessageLink { thread_id, turn_id } => {
+        A::CopyThreadMessageLink { thread_id, turn_id, text_fragment } => {
+            let has_span = text_fragment.is_some();
             let place = Place::at(
                 Destination::File(thread_id),
                 Some(workspace_rs::tab::Fragment::Message {
                     id: turn_id.to_string(),
                     quote: None,
+                    text_fragment,
                 }),
             );
             if let Some(url) = place.to_url() {
                 ctx.copy_text(url);
-                app.toasts.info("Link copied");
+                app.toasts
+                    .info(if has_span { "Link to selection copied" } else { "Link copied" });
             }
         }
         A::JumpToThreadTurn { thread_id, turn_id } => {
@@ -1945,6 +1963,16 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 if let Some(t) = r.workspace.current_tab_thread_mut() {
                     if t.id == thread_id {
                         t.jump_to_turn(turn_id, true);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+        A::JumpToThreadTurnFragment { thread_id, turn_id, text_fragment } => {
+            if let Some(r) = app.session.ready_mut() {
+                if let Some(t) = r.workspace.current_tab_thread_mut() {
+                    if t.id == thread_id {
+                        t.jump_to_turn_fragment(turn_id, text_fragment, true);
                         ctx.request_repaint();
                     }
                 }
@@ -3272,14 +3300,14 @@ pub(crate) fn spawn_restore_attachments(
         });
 }
 
-/// Push a Markdown text insertion into `doc_id` if it is the active writable Markdown tab.
+/// Push a Markdown text insertion into `doc_id` if it is the active writable Markdown or Thread tab.
 fn insert_markdown_into_open_doc(
-    app: &ShellApp, ctx: &Context, doc_id: Uuid, markdown: &str,
+    app: &mut ShellApp, ctx: &Context, doc_id: Uuid, markdown: &str,
 ) -> bool {
     use workspace_rs::tab::ExtendedInput as _;
     use workspace_rs::tab::markdown_editor::{Event, Syntax, input::Region};
 
-    let formatted = app.session.ready().and_then(|r| {
+    let formatted_md = app.session.ready().and_then(|r| {
         let md = r.workspace.current_tab_markdown()?;
         if md.edit.file_id != doc_id
             || md.edit.renderer.readonly
@@ -3296,16 +3324,43 @@ fn insert_markdown_into_open_doc(
             markdown,
         ))
     });
-    let Some(text) = formatted else {
-        return false;
-    };
-    ctx.push_markdown_event(Event::Replace {
-        region: Region::Selection,
-        text,
-        advance_cursor: true,
-    });
-    ctx.request_repaint();
-    true
+    if let Some(text) = formatted_md {
+        ctx.push_markdown_event(Event::Replace {
+            region: Region::Selection,
+            text,
+            advance_cursor: true,
+        });
+        ctx.request_repaint();
+        return true;
+    }
+
+    if let Some(t) = app
+        .session
+        .ready_mut()
+        .and_then(|r| r.workspace.current_tab_thread_mut())
+    {
+        if t.id == doc_id
+            && !t.embedded
+            && !matches!(t.host(), workspace_rs::tab::thread::Host::Elsewhere { .. })
+        {
+            let formatted = {
+                let buf = &t.composer().renderer.buffer.current;
+                let lo = buf.selection.0.min(buf.selection.1);
+                let start_byte = buf.segs.offset_to_byte(lo).0;
+                super::attachments::format_attachment_insertion(&buf.text, start_byte, markdown)
+            };
+            t.composer_mut().apply_platform_event(Event::Replace {
+                region: Region::Selection,
+                text: formatted,
+                advance_cursor: true,
+            });
+            app.comments.thread_composer_focus_requested = true;
+            ctx.request_repaint();
+            return true;
+        }
+    }
+
+    false
 }
 
 fn spawn_native_dialog(

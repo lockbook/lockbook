@@ -671,15 +671,22 @@ pub enum Action {
     ToggleComments,
     /// Start a new document or thread comment anchored to the current selection (or doc-level).
     AddComment,
-    /// Copy a permanent `lb://<thread_id>#msg=<turn_id>` deep-link and show a quiet toast.
+    /// Copy a permanent `lb://<thread_id>#msg=<turn_id>[:~:text=…]` deep-link and show a quiet toast.
     CopyThreadMessageLink {
         thread_id: Uuid,
         turn_id: Uuid,
+        text_fragment: Option<workspace_rs::tab::TextFragmentSpec>,
     },
     /// Smoothly scroll a `.thread` tab to `turn_id` with a warm-amber arrival wash.
     JumpToThreadTurn {
         thread_id: Uuid,
         turn_id: Uuid,
+    },
+    /// Smoothly scroll a `.thread` tab to `turn_id` and highlight an exact W3C Text-Fragment span.
+    JumpToThreadTurnFragment {
+        thread_id: Uuid,
+        turn_id: Uuid,
+        text_fragment: Option<workspace_rs::tab::TextFragmentSpec>,
     },
     /// Dismiss the active `#msg=<N>` deep-link chip in the Object Bar.
     ClearActiveMessageLink,
@@ -868,6 +875,7 @@ impl Action {
             Self::AddComment => "AddComment",
             Self::CopyThreadMessageLink { .. } => "CopyThreadMessageLink",
             Self::JumpToThreadTurn { .. } => "JumpToThreadTurn",
+            Self::JumpToThreadTurnFragment { .. } => "JumpToThreadTurnFragment",
             Self::ClearActiveMessageLink => "ClearActiveMessageLink",
             Self::SaveAll => "SaveAll",
         }
