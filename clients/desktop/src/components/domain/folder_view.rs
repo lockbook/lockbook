@@ -450,6 +450,7 @@ fn paint_split_new_button(
     }
     if ds::is_popup_open(ui.ctx(), menu_id) {
         let entries = vec![
+            MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread…", None),
             MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), true, "New Folder…", None),
             MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), true, "New Drawing…", None),
             MenuEntry::Separator,
@@ -457,6 +458,9 @@ fn paint_split_new_button(
         ];
         if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 184.0, &entries) {
             match cmd {
+                "new_thread" => {
+                    queue.push(A::OpenCreateKind(crate::shell::action::CreateKind::Thread));
+                }
                 "new_folder" => queue.push(A::OpenCreate {
                     folder: Some(folder_id),
                     alongside: None,

@@ -1,0 +1,1830 @@
+//! Design-System native Thread view for `.thread` harness sessions.
+//!
+//! Renders Lockbook's coding-harness client (`workspace_rs::tab::thread::Thread`)
+//! natively in Lockbook's Design System (`DesktopDs` + `design_lab::kit`):
+//! - Editorial centered reading column (`680–720pt`) inside a DS `ScrollView`
+//! - Layered `FileIcon::Thread` empty state & `AccentRail` forked-from / error callouts
+//! - Elevated prompt cards (`Contact` shadow, `SurfaceBorder::None`) with sender
+//!   attribution, live DS arc spinner, and matched turn-metadata tooltip
+//! - Collapsible agent work trace with vertical rail, step summary badge,
+//!   structured tool-call verb chips, `Code` monospace targets, and OKLCH diff pills
+//! - `SoftGlow`-ringed composer card with `MenuMotion::Paper` folder/permissions,
+//!   model, and thinking-effort menus, or a clean DS Fork dock on non-host devices
+
+use std::time::Duration;
+
+use chrono::{DateTime, Local};
+use egui::{
+    Align, Color32, CornerRadius, CursorIcon, Id, Layout, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, pos2, vec2,
+};
+use lb::Uuid;
+use workspace_rs::TextBufferArea;
+use workspace_rs::tab::ExtendedOutput as _;
+use workspace_rs::tab::thread::{
+    EFFORTS, Host, MODELS, Outcome, PERMISSIONS, Row, State, Step, Thread, Tool, TurnView, Writing,
+    duration, model_name,
+};
+
+use crate::components::ds::{
+    self, DesktopDs,
+    kit::button::{Button, ButtonSize, SurfaceGround},
+    kit::color::Hue,
+    kit::controls::MenuEntry,
+    kit::elements::{paint_focus_halo, paint_icon_centered},
+    kit::feedback::{Callout, StatusTone, paint_spinner},
+    kit::file_icons::{FileIcon, FileIconVariant, paint_file_icon},
+    kit::scroll::{Edge, Extent, ScrollView},
+    kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
+};
+use crate::components::phosphor;
+use crate::shell::action::Action;
+
+const MAX_COLUMN_W: f32 = 720.0;
+const EDGE_PAD: f32 = 20.0;
+const TURN_GAP: f32 = 24.0;
+const TRACE_INDENT: f32 = 18.0;
+const COMPOSER_PAD_X: f32 = 14.0;
+const COMPOSER_PAD_TOP: f32 = 12.0;
+const COMPOSER_PAD_BOTTOM: f32 = 8.0;
+const COMPOSER_TEXT_MAX: f32 = 200.0;
+const TOOLBAR_H: f32 = 30.0;
+const NOTE_GAP: f32 = 6.0;
+
+#[derive(Clone, Copy)]
+enum PickerAction {
+    Folder,
+    Permission(Option<&'static str>),
+    Model(Option<&'static str>),
+    Effort(Option<&'static str>),
+}
+
+/// Render a live `.thread` document inside `rect` using Lockbook's Design System.
+pub fn show(
+    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: Rect, column_pref: f32,
+    queue: &mut Vec<Action>,
+) {
+    if let Some(forked_id) = thread.pump_frame() {
+        queue.push(Action::OpenFile(forked_id));
+    }
+
+    let host = thread.host();
+    let elsewhere = matches!(host, Host::Elsewhere { .. });
+    let now_ms = Local::now().timestamp_millis();
+    let now_s = ui.input(|i| i.time);
+
+    let max_col = column_pref.clamp(560.0, MAX_COLUMN_W);
+    let col_w = (rect.width() - EDGE_PAD * 2.0).clamp(240.0, max_col);
+    let col_left = rect.left() + (rect.width() - col_w) * 0.5;
+
+    // 1. Handle composer keyboard input BEFORE measuring height so the composer
+    //    grows smoothly in the same frame.
+    let composer_id = thread.salt.with("ds_thread_composer");
+    let mut send_pressed = false;
+    if !thread.embedded && !elsewhere {
+        if !thread.initialized || ui.memory(|m| m.focused().is_none()) {
+            ui.memory_mut(|m| m.request_focus(composer_id));
+        }
+        send_pressed = thread.handle_composer_input(ui.ctx(), composer_id);
+    }
+    thread.initialized = true;
+
+    // 2. Compute bottom dock geometry (composer or read-only fork bar + queued/error strips).
+    let text_w = (col_w - COMPOSER_PAD_X * 2.0).max(80.0);
+    let text_h = {
+        let composer = thread.composer_mut();
+        composer
+            .measure_height(text_w)
+            .clamp(composer.row_height(), COMPOSER_TEXT_MAX)
+    };
+    let dock_h = if elsewhere {
+        56.0
+    } else {
+        COMPOSER_PAD_TOP + text_h + 8.0 + TOOLBAR_H + COMPOSER_PAD_BOTTOM
+    };
+    let dock_rect = Rect::from_min_size(
+        pos2(col_left, rect.bottom() - 16.0 - dock_h),
+        vec2(col_w, dock_h),
+    );
+
+    let err_h = if thread.error().is_some() { 44.0 + NOTE_GAP } else { 0.0 };
+    let queue_h = if thread.queue().is_empty() {
+        0.0
+    } else {
+        thread.queue().len() as f32 * (30.0 + NOTE_GAP)
+    };
+    let strips_h = err_h + queue_h;
+    let strips_top = dock_rect.top() - 8.0 - strips_h;
+
+    let turns_rect = Rect::from_min_max(
+        rect.min,
+        pos2(rect.right(), (strips_top - 4.0).max(rect.top() + 80.0)),
+    );
+
+    // 3. Scrollable turn timeline inside DS ScrollView (`Scrollbar::OnHover`).
+    let mut open_parent: Option<Uuid> = None;
+    let mut pick_folder_from_empty = false;
+    let mut any_running = false;
+    let following = thread.following();
+
+    thread.user_scrolled = ui.rect_contains_pointer(turns_rect)
+        && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
+
+    let mut scroll_out_at_bottom = following;
+    ui.scope_builder(UiBuilder::new().max_rect(turns_rect), |ui| {
+        ui.set_clip_rect(turns_rect.intersect(ui.clip_rect()));
+        let sv = ScrollView::vertical(&ds.cs, ds.el(), thread.salt.with("ds_thread_scroll"))
+            .extent(Extent::Fill)
+            .cross(turns_rect.width())
+            .ground(ds.cs.neutral.app_bg())
+            .edges(Edge::Open, Edge::Open)
+            .tail(false)
+            .keyboard_nav(false)
+            .show(ui, |ui, _| {
+                let mut areas: Vec<TextBufferArea> = Vec::new();
+                ui.add_space(20.0);
+
+                // Center inner column inside ScrollView.
+                let pad_left = (col_left - turns_rect.left()).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    if pad_left > 0.0 {
+                        ui.add_space(pad_left);
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                        // Forked-from banner (DS AccentRail info callout)
+                        if let Some((parent_id, parent_name)) = thread.forked_from() {
+                            let label = parent_name.unwrap_or("another thread");
+                            let title = format!("Forked from {label}");
+                            let cresp = Callout::new(StatusTone::Info, &title)
+                                .icon(phosphor::FLOW_ARROW)
+                                .body("This session starts from a synced record of the parent thread.")
+                                .action("Open parent", thread.salt.with("open_parent"))
+                                .show(ui, &ds.cs, ds.btn, ds.feedback, col_w);
+                            if cresp.action_clicked {
+                                open_parent = Some(parent_id);
+                            }
+                            ui.add_space(20.0);
+                        } else if thread.rows_len() == 0 {
+                            pick_folder_from_empty =
+                                paint_empty_state(ui, ds, col_w, thread.dir().as_deref(), elsewhere);
+                        }
+
+                        // Render each turn
+                        let n_rows = thread.rows_len();
+                        for idx in 0..n_rows {
+                            let state = thread.row_state(idx, now_ms);
+                            if state == State::Running {
+                                any_running = true;
+                            }
+                            let row_id = thread.row_mut(idx).view.id;
+                            let writing = thread
+                                .writing()
+                                .filter(|w| w.turn == row_id)
+                                .cloned();
+                            let salt = thread.salt.with(row_id);
+                            let row = thread.row_mut(idx);
+                            paint_turn(
+                                ui,
+                                ds,
+                                row,
+                                state,
+                                writing.as_ref(),
+                                following,
+                                now_ms,
+                                now_s,
+                                col_w,
+                                salt,
+                                &mut areas,
+                            );
+                            if idx + 1 < n_rows {
+                                ui.add_space(TURN_GAP);
+                            }
+                        }
+
+                        ui.add_space(18.0);
+                    });
+                });
+
+                if !areas.is_empty() {
+                    workspace_rs::paint_text(ui.painter(), ui.clip_rect(), areas);
+                }
+            });
+
+        scroll_out_at_bottom = sv.offset >= sv.limit - 4.0;
+    });
+    thread.set_following(scroll_out_at_bottom);
+
+    if any_running {
+        ui.ctx().request_repaint_after(Duration::from_millis(40));
+    }
+    if let Some(pid) = open_parent {
+        queue.push(Action::OpenFile(pid));
+    }
+    if pick_folder_from_empty {
+        thread.pick_folder();
+    }
+
+    // Drain any vault links clicked inside Markdown answers.
+    for (id, _heading, new_tab) in ui.ctx().pop_open_files() {
+        if new_tab {
+            queue.push(Action::OpenFileNewTab(id));
+        } else {
+            queue.push(Action::OpenFile(id));
+        }
+    }
+
+    // 4. Queued & Error strips directly above the dock.
+    if strips_h > 0.0 {
+        let strips_rect = Rect::from_min_size(pos2(col_left, strips_top), vec2(col_w, strips_h));
+        paint_status_strips(ui, ds, thread, strips_rect);
+    }
+
+    // 5. Bottom dock: DS Composer (host / unstarted) or DS Fork Bar (other device).
+    match host {
+        Host::Elsewhere { by, device } => {
+            paint_fork_dock(ui, ds, thread, dock_rect, &by, &device);
+        }
+        Host::Nobody | Host::Here => {
+            paint_composer_dock(ui, ds, thread, dock_rect, text_h, composer_id, send_pressed);
+            thread.composer_mut().show_completions(ui);
+        }
+    }
+}
+
+fn paint_empty_state(
+    ui: &mut Ui, ds: &DesktopDs, col_w: f32, dir: Option<&std::path::Path>, elsewhere: bool,
+) -> bool {
+    let mut pick_clicked = false;
+    ui.add_space(28.0);
+    let (icon_r, _) = ui.allocate_exact_size(vec2(col_w, 42.0), Sense::hover());
+    paint_file_icon(
+        ui,
+        pos2(icon_r.left() + 18.0, icon_r.center().y),
+        34.0,
+        FileIcon::Thread,
+        FileIconVariant::LayeredSvg,
+        ds.el().file_icon_palette,
+        &ds.cs,
+    );
+    ui.add_space(10.0);
+    paint_role(
+        ui,
+        &ds.cs,
+        TextRole::Heading,
+        Ink::Primary,
+        Some(Weight::Strong),
+        "Start a coding thread",
+        col_w,
+        1,
+    );
+    ui.add_space(6.0);
+    paint_role(
+        ui,
+        &ds.cs,
+        TextRole::Ui,
+        Ink::Secondary,
+        None,
+        "Run a Claude Code session on this device. Anyone with this thread can follow progress live in Lockbook and fork to continue on their own machine.",
+        col_w.min(540.0),
+        3,
+    );
+    if !elsewhere && dir.is_none() {
+        ui.add_space(14.0);
+        let resp = Button::secondary(&ds.cs, "Choose working folder…")
+            .style(ds.btn)
+            .size(ButtonSize::Default)
+            .ground(SurfaceGround::Canvas)
+            .icon(phosphor::FOLDER_OPEN)
+            .id(ui.make_persistent_id("ds_thread_empty_folder"))
+            .show(ui);
+        if resp.clicked() {
+            pick_clicked = true;
+        }
+    }
+    pick_clicked
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_turn(
+    ui: &mut Ui, ds: &DesktopDs, row: &mut Row, state: State, writing: Option<&Writing>,
+    following: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id,
+    areas: &mut Vec<TextBufferArea>,
+) {
+    let el = ds.el();
+    let running = state == State::Running;
+
+    // --- 1. User Prompt Card (elevated DS plate + Contact shadow + attribution header) ---
+    let prompt_pad_x = 14.0;
+    let prompt_pad_y = 11.0;
+    let inner_w = (col_w - prompt_pad_x * 2.0).max(80.0);
+
+    let (p_sh, p_m) = prepare_custom(
+        ui.ctx(),
+        &row.view.prompt,
+        TextRole::Prose.size(),
+        22.0,
+        Weight::Regular,
+        ds.cs.neutral.text_high(),
+        inner_w,
+        32,
+        false,
+        false,
+    );
+    let head_h = 18.0;
+    let card_h = prompt_pad_y + head_h + 6.0 + p_m.box_rect.height().max(20.0) + prompt_pad_y;
+    let (card_r, card_resp) = ui.allocate_exact_size(vec2(col_w, card_h), Sense::hover());
+
+    let radius = el.corner.surface_radius();
+    let corners = CornerRadius::same(radius.round() as u8);
+    el.surface.paint_shadow(ui.painter(), card_r, radius, &ds.cs);
+    ui.painter()
+        .rect_filled(card_r, corners, el.surface.card_fill(&ds.cs));
+    let stroke = el.surface.stroke(ds.cs.neutral.border_subtle());
+    if stroke != Stroke::NONE {
+        ui.painter()
+            .rect_stroke(card_r, corners, stroke, StrokeKind::Inside);
+    }
+
+    // Attribution header inside prompt card: bold sender · muted device · clock · spinner
+    let hx = card_r.left() + prompt_pad_x;
+    let h_cy = card_r.top() + prompt_pad_y + head_h * 0.5;
+    let mut cx = hx;
+
+    let sender = format!("@{}", row.view.by);
+    let (s_sh, s_m) = prepare_custom(
+        ui.ctx(),
+        &sender,
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
+        Weight::Strong,
+        ds.cs.neutral.text_high(),
+        180.0,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), s_sh, s_m, cx, h_cy + s_m.ascender_h * 0.5);
+    cx += s_m.box_rect.width() + 8.0;
+
+    if !row.view.device.is_empty() {
+        let (d_sh, d_m) = prepare_custom(
+            ui.ctx(),
+            &row.view.device,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Regular,
+            ds.cs.muted_text,
+            160.0,
+            1,
+            false,
+            false,
+        );
+        let pill_w = d_m.box_rect.width() + 10.0;
+        let pill_r = Rect::from_center_size(pos2(cx + pill_w * 0.5, h_cy), vec2(pill_w, 17.0));
+        ui.painter()
+            .rect_filled(pill_r, CornerRadius::same(4), ds.cs.neutral.ui_bg());
+        paint_on_baseline(
+            ui.painter(),
+            d_sh,
+            d_m,
+            pill_r.left() + 5.0,
+            h_cy + d_m.ascender_h * 0.5,
+        );
+        cx = pill_r.right() + 8.0;
+    }
+
+    let time_str = clock(row.view.started);
+    if !time_str.is_empty() {
+        let (t_sh, t_m) = prepare_custom(
+            ui.ctx(),
+            &time_str,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Regular,
+            ds.cs.muted_text,
+            120.0,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), t_sh, t_m, cx, h_cy + t_m.ascender_h * 0.5);
+    }
+
+    // Right side of attribution row: running DS spinner or model tag
+    let right_x = card_r.right() - prompt_pad_x;
+    if running {
+        paint_spinner(
+            ui.painter(),
+            pos2(right_x - 6.0, h_cy),
+            5.5,
+            now_s,
+            ds.cs.accent().solid(),
+            ds.cs.neutral.border_subtle(),
+        );
+    } else if let Some(model) = row.view.model.as_deref() {
+        let m_lbl = model_name(model);
+        let (m_sh, m_m) = prepare_custom(
+            ui.ctx(),
+            &m_lbl,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Regular,
+            ds.cs.muted_text,
+            140.0,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            m_sh,
+            m_m,
+            right_x - m_m.box_rect.width(),
+            h_cy + m_m.ascender_h * 0.5,
+        );
+    }
+
+    // Prompt body
+    let body_top = card_r.top() + prompt_pad_y + head_h + 6.0;
+    paint_on_baseline(ui.painter(), p_sh, p_m, hx, body_top + p_m.ascender_h);
+
+    // Matched DS hover tooltip with full turn metadata
+    if card_resp.hovered() {
+        let meta_tip = turn_meta_tooltip(&row.view);
+        ds::show_tooltip(ui.ctx(), ds, &card_resp, &meta_tip, None);
+    }
+
+    ui.add_space(10.0);
+
+    // --- 2. Collapsible Work Trace Disclosure Row (`>= 26pt` hit target) ---
+    let reading = ui.rect_contains_pointer(row.trace) || !following;
+    let open = row.resolve_fold_open(running, reading);
+
+    let live = writing.filter(|w| !w.text.trim().is_empty());
+    let has_remark = live.is_some() && !row.view.answer.is_empty();
+    let thought = live.filter(|w| w.thinking);
+    let has_work = !row.view.steps.is_empty() || has_remark || thought.is_some();
+
+    let took = |until: i64| duration(until - row.view.started);
+    let (status_label, status_ink) = match (state, &row.view.ended) {
+        (State::Running, _) => (format!("Working for {}", took(now_ms)), ds.cs.accent().text_low()),
+        (State::Quiet, _) => {
+            (format!("No word since {}", clock(row.view.last_activity)), ds.cs.muted_text)
+        }
+        (State::Ended(Outcome::Done), Some(end)) => {
+            (format!("Worked for {}", took(end.at)), ds.cs.neutral.text_low())
+        }
+        (State::Ended(Outcome::Stopped), Some(end)) => {
+            (format!("Stopped after {}", took(end.at)), ds.cs.muted_text)
+        }
+        (State::Ended(Outcome::Failed), Some(end)) => {
+            (format!("Failed after {}", took(end.at)), ds.cs.danger().text_low())
+        }
+        (State::Ended(_), _) => ("Ended".to_string(), ds.cs.muted_text),
+    };
+
+    let tool_count = row
+        .view
+        .steps
+        .iter()
+        .filter(|s| matches!(s, Step::Tool(_)))
+        .count();
+    let summary_badge = if has_work && !open && tool_count > 0 {
+        Some(if tool_count == 1 {
+            "1 tool call".to_string()
+        } else {
+            format!("{tool_count} tool calls")
+        })
+    } else {
+        None
+    };
+
+    let (fold_sh, fold_m) = prepare_custom(
+        ui.ctx(),
+        &status_label,
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
+        Weight::Strong,
+        status_ink,
+        col_w - 140.0,
+        1,
+        false,
+        false,
+    );
+    let summary_shaped = summary_badge.as_deref().map(|s| {
+        prepare_custom(
+            ui.ctx(),
+            s,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Regular,
+            ds.cs.muted_text,
+            120.0,
+            1,
+            false,
+            false,
+        )
+    });
+
+    let pill_w = 8.0
+        + if has_work { 16.0 } else { 0.0 }
+        + fold_m.box_rect.width()
+        + summary_shaped
+            .as_ref()
+            .map_or(0.0, |(_, sm)| 10.0 + sm.box_rect.width() + 10.0)
+        + 10.0;
+    let (fold_r, fold_resp) = ui.allocate_exact_size(
+        vec2(pill_w.min(col_w), 26.0),
+        if has_work { Sense::click() } else { Sense::hover() },
+    );
+    if has_work && fold_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        let rad = el.corner.control_radius(fold_r.height());
+        ui.painter().rect_filled(
+            fold_r,
+            CornerRadius::same(rad.round() as u8),
+            ds.cs.neutral.ui_bg(),
+        );
+    }
+    let mut fx = fold_r.left() + 6.0;
+    let f_cy = fold_r.center().y;
+    if has_work {
+        let glyph = if open { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
+        paint_icon_centered(
+            ui.painter(),
+            pos2(fx + 5.0, f_cy),
+            glyph,
+            11.0,
+            el.icon_style,
+            ds.cs.muted_text,
+        );
+        fx += 16.0;
+    }
+    paint_on_baseline(ui.painter(), fold_sh, fold_m, fx, f_cy + fold_m.ascender_h * 0.5);
+    fx += fold_m.box_rect.width() + 8.0;
+
+    if let Some((sm_sh, sm_m)) = summary_shaped {
+        let sw = sm_m.box_rect.width() + 10.0;
+        let sr = Rect::from_center_size(pos2(fx + sw * 0.5, f_cy), vec2(sw, 18.0));
+        ui.painter()
+            .rect_filled(sr, CornerRadius::same(9), ds.cs.neutral.subtle_bg());
+        paint_on_baseline(
+            ui.painter(),
+            sm_sh,
+            sm_m,
+            sr.left() + 5.0,
+            f_cy + sm_m.ascender_h * 0.5,
+        );
+    }
+    if has_work && fold_resp.clicked() {
+        row.set_fold_chosen(!open);
+    }
+
+    // --- 3. Expanded Work Trace (vertical rail + muted thinking + structured tool rows) ---
+    row.trace = Rect::NOTHING;
+    if open && has_work {
+        ui.add_space(6.0);
+        let trace_top = ui.cursor().min.y;
+        let trace_w = (col_w - TRACE_INDENT).max(80.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            ui.add_space(TRACE_INDENT);
+            ui.vertical(|ui| {
+                ui.set_width(trace_w);
+                ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+
+                for step in &row.view.steps {
+                    match step {
+                        Step::Thought(text) | Step::Said(text) | Step::Note(text) => {
+                            paint_trace_prose(ui, ds, text, trace_w);
+                        }
+                        Step::Tool(tool) => {
+                            paint_tool_row(ui, ds, tool, state == State::Running, trace_w);
+                        }
+                    }
+                }
+                if has_remark {
+                    paint_trace_prose(ui, ds, row.view.answer.as_str(), trace_w);
+                }
+                if let Some(th) = thought {
+                    paint_trace_prose(ui, ds, th.text.trim(), trace_w);
+                }
+            });
+        });
+
+        let trace_bottom = ui.cursor().min.y;
+        let trace_rect = Rect::from_min_max(
+            pos2(fold_r.left(), trace_top),
+            pos2(fold_r.left() + col_w, trace_bottom),
+        );
+        // Quiet 2px vertical thread rail beside the work trace
+        let rail_x = fold_r.left() + 9.0;
+        if trace_bottom > trace_top + 4.0 {
+            ui.painter().rect_filled(
+                Rect::from_min_max(
+                    pos2(rail_x, trace_top + 2.0),
+                    pos2(rail_x + 2.0, trace_bottom - 2.0),
+                ),
+                CornerRadius::same(1),
+                ds.cs.neutral.border_subtle(),
+            );
+        }
+        row.trace = trace_rect;
+    }
+
+    // --- 4. Assistant Final Answer (Markdown rendered directly on canvas) ---
+    let answer = match live.filter(|w| !w.thinking) {
+        Some(w) => w.text.as_str(),
+        None => row.view.answer.as_str(),
+    };
+    if !answer.trim().is_empty() {
+        ui.add_space(10.0);
+        let ans_h = row.answer.height(answer, col_w);
+        let (ans_r, _) = ui.allocate_exact_size(vec2(col_w, ans_h), Sense::hover());
+        if ui.is_rect_visible(ans_r) {
+            // Paint inside a detached child Ui so `MdLabel::paint_at`'s internal
+            // `scope_builder` never rewinds our vertical layout cursor.
+            let mut md_ui = ui.new_child(UiBuilder::new().max_rect(ans_r));
+            let (text_areas, _) =
+                row.answer
+                    .paint_at(&mut md_ui, salt.with("ds_answer"), answer, ans_r.min, col_w);
+            areas.extend(text_areas);
+        }
+    }
+
+    // --- 5. Failure detail (DS AccentRail danger callout) ---
+    let detail = row.view.ended.as_ref().and_then(|end| end.detail.as_deref());
+    if let (State::Ended(Outcome::Failed), Some(detail)) = (state, detail) {
+        ui.add_space(8.0);
+        Callout::new(StatusTone::Danger, "Turn failed")
+            .body(detail)
+            .show(ui, &ds.cs, ds.btn, ds.feedback, col_w);
+    }
+}
+
+fn paint_trace_prose(ui: &mut Ui, ds: &DesktopDs, text: &str, width: f32) {
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        text,
+        13.0,
+        19.0,
+        Weight::Regular,
+        ds.cs.neutral.text_low(),
+        width,
+        24,
+        false,
+        false,
+    );
+    let (r, _) = ui.allocate_exact_size(vec2(width, m.box_rect.height().max(18.0)), Sense::hover());
+    paint_on_baseline(ui.painter(), sh, m, r.left(), r.top() + m.ascender_h);
+}
+
+fn paint_tool_row(ui: &mut Ui, ds: &DesktopDs, tool: &Tool, turn_running: bool, width: f32) {
+    let settled = Tool { done: true, ..tool.clone() };
+    let verb = if turn_running { tool.verb() } else { settled.verb() };
+    let (badge_bg, badge_ink) = if tool.failed {
+        (ds.cs.danger().ui_bg(), ds.cs.danger().text_low())
+    } else if turn_running && !tool.done {
+        (ds.cs.accent().ui_bg(), ds.cs.accent().text_low())
+    } else {
+        (ds.cs.neutral.ui_bg(), ds.cs.neutral.text_low())
+    };
+
+    let (v_sh, v_m) = prepare_custom(
+        ui.ctx(),
+        verb,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
+        Weight::Strong,
+        badge_ink,
+        120.0,
+        1,
+        false,
+        false,
+    );
+    let v_pill_w = v_m.box_rect.width() + 12.0;
+
+    // Diff count pills (`+6` green, `−3` red)
+    let mut diffs: Vec<(String, Color32, Color32)> = Vec::new();
+    if let Some(added) = tool.added.filter(|&n| n > 0) {
+        let g = ds.cs.scale(Hue::Green);
+        diffs.push((format!("+{added}"), g.subtle_bg(), g.text_low()));
+    }
+    if let Some(removed) = tool.removed.filter(|&n| n > 0) {
+        let r = ds.cs.scale(Hue::Red);
+        diffs.push((format!("−{removed}"), r.subtle_bg(), r.text_low()));
+    }
+    let shaped_diffs: Vec<_> = diffs
+        .iter()
+        .map(|(txt, bg, ink)| {
+            let (sh, m) = prepare_custom(
+                ui.ctx(),
+                txt,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
+                Weight::Strong,
+                *ink,
+                56.0,
+                1,
+                true,
+                false,
+            );
+            (sh, m, *bg)
+        })
+        .collect();
+    let diffs_w: f32 = shaped_diffs
+        .iter()
+        .map(|(_, m, _)| m.box_rect.width() + 14.0)
+        .sum();
+
+    let target_line = tool.target.lines().next().unwrap_or_default();
+    let target_max_w = (width - v_pill_w - 8.0 - diffs_w).max(40.0);
+    let (t_sh, t_m) = prepare_custom(
+        ui.ctx(),
+        target_line,
+        TextRole::Code.size(),
+        TextRole::Code.line_height(),
+        Weight::Regular,
+        ds.cs.muted_text,
+        target_max_w,
+        1,
+        true,
+        false,
+    );
+
+    let row_h = 22.0;
+    let (r, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+    let cy = r.center().y;
+    let mut x = r.left();
+
+    // Verb badge
+    let vr = Rect::from_center_size(pos2(x + v_pill_w * 0.5, cy), vec2(v_pill_w, 19.0));
+    ui.painter().rect_filled(vr, CornerRadius::same(4), badge_bg);
+    paint_on_baseline(ui.painter(), v_sh, v_m, vr.left() + 6.0, cy + v_m.ascender_h * 0.5);
+    x = vr.right() + 8.0;
+
+    // Monospace target path/command
+    paint_on_baseline(ui.painter(), t_sh, t_m, x, cy + t_m.ascender_h * 0.5);
+    x += t_m.box_rect.width() + 8.0;
+
+    // Semantic OKLCH diff pills
+    for (sh, m, bg) in shaped_diffs {
+        let pw = m.box_rect.width() + 10.0;
+        let pr = Rect::from_center_size(pos2(x + pw * 0.5, cy), vec2(pw, 18.0));
+        ui.painter().rect_filled(pr, CornerRadius::same(4), bg);
+        paint_on_baseline(ui.painter(), sh, m, pr.left() + 5.0, cy + m.ascender_h * 0.5);
+        x = pr.right() + 4.0;
+    }
+}
+
+fn paint_status_strips(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: Rect) {
+    let el = ds.el();
+    let mut y = rect.top();
+    let w = rect.width();
+
+    if let Some(err) = thread.error().map(str::to_owned) {
+        let err_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, 40.0));
+        let mut clear = false;
+        ui.scope_builder(UiBuilder::new().max_rect(err_r), |ui| {
+            let cresp = Callout::new(StatusTone::Danger, &err.replace('\n', " "))
+                .dismissible(thread.salt.with("ds_thread_err_close"))
+                .show(ui, &ds.cs, ds.btn, ds.feedback, w);
+            clear = cresp.dismissed;
+        });
+        if clear {
+            thread.clear_error();
+        }
+        y += 44.0 + NOTE_GAP;
+    }
+
+    let mut remove_idx = None;
+    let queued: Vec<String> = thread.queue().iter().cloned().collect();
+    for (idx, msg) in queued.iter().enumerate() {
+        let row_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, 30.0));
+        let rad = el.corner.control_radius(row_r.height());
+        let cr = CornerRadius::same(rad.round() as u8);
+        ui.painter()
+            .rect_filled(row_r, cr, ds.cs.neutral.subtle_bg());
+        ui.painter().rect_stroke(
+            row_r,
+            cr,
+            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            StrokeKind::Inside,
+        );
+
+        let cy = row_r.center().y;
+        let (k_sh, k_m) = prepare_custom(
+            ui.ctx(),
+            "QUEUED",
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Strong,
+            ds.cs.accent().text_low(),
+            64.0,
+            1,
+            false,
+            false,
+        );
+        let kw = k_m.box_rect.width() + 10.0;
+        let kr = Rect::from_center_size(pos2(row_r.left() + 8.0 + kw * 0.5, cy), vec2(kw, 18.0));
+        ui.painter()
+            .rect_filled(kr, CornerRadius::same(4), ds.cs.accent().ui_bg());
+        paint_on_baseline(ui.painter(), k_sh, k_m, kr.left() + 5.0, cy + k_m.ascender_h * 0.5);
+
+        let close_center = pos2(row_r.right() - 16.0, cy);
+        let close_hit = Rect::from_center_size(close_center, vec2(24.0, 24.0));
+        let close_vis = Rect::from_center_size(close_center, vec2(20.0, 20.0));
+        let c_resp = ui.interact(close_hit, thread.salt.with(("ds_q_del", idx)), Sense::click());
+        if c_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(close_vis, CornerRadius::same(4), ds.cs.neutral.ui_bg_hover());
+        }
+        paint_icon_centered(
+            ui.painter(),
+            close_center,
+            phosphor::X,
+            11.0,
+            el.icon_style,
+            if c_resp.hovered() { ds.cs.neutral.text_high() } else { ds.cs.muted_text },
+        );
+        if c_resp.clicked() {
+            remove_idx = Some(idx);
+        }
+
+        let clean = msg.replace('\n', " ");
+        let msg_left = kr.right() + 8.0;
+        let msg_w = (close_hit.left() - 6.0 - msg_left).max(40.0);
+        let (m_sh, m_m) = prepare_custom(
+            ui.ctx(),
+            &clean,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            msg_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), m_sh, m_m, msg_left, cy + m_m.ascender_h * 0.5);
+
+        y += 30.0 + NOTE_GAP;
+    }
+    if let Some(i) = remove_idx {
+        thread.remove_queued(i);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_composer_dock(
+    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: Rect, text_h: f32, composer_id: Id,
+    send_key: bool,
+) {
+    let el = ds.el();
+    let radius = el.corner.surface_radius();
+    let corners = CornerRadius::same(radius.round() as u8);
+    let focused = ui.memory(|m| m.has_focus(composer_id));
+
+    // Elevated DS surface + `SoftGlow` accent halo when focused
+    el.surface.paint_shadow(ui.painter(), rect, radius, &ds.cs);
+    ui.painter()
+        .rect_filled(rect, corners, el.surface.card_fill(&ds.cs));
+    if focused {
+        paint_focus_halo(ui.painter(), rect, radius, ds.cs.accent().ui_bg());
+        ui.painter().rect_stroke(
+            rect,
+            corners,
+            Stroke::new(1.0, ds.cs.accent().border_hover()),
+            StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().rect_stroke(
+            rect,
+            corners,
+            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            StrokeKind::Inside,
+        );
+    }
+
+    // Multi-line Markdown composer
+    let text_rect = Rect::from_min_size(
+        pos2(rect.left() + COMPOSER_PAD_X, rect.top() + COMPOSER_PAD_TOP),
+        vec2((rect.width() - COMPOSER_PAD_X * 2.0).max(80.0), text_h),
+    );
+    thread.composer_mut().show(ui, text_rect, composer_id);
+
+    let is_empty = thread.composer_mut().renderer.buffer.current.text.is_empty();
+    let typed = !thread
+        .composer_mut()
+        .renderer
+        .buffer
+        .current
+        .text
+        .trim()
+        .is_empty();
+    if is_empty {
+        let row_h = thread.composer_mut().row_height();
+        let (ph_sh, ph_m) = prepare_custom(
+            ui.ctx(),
+            "Message this thread…",
+            TextRole::Ui.size(),
+            TextRole::Ui.line_height(),
+            Weight::Regular,
+            ds.cs.muted_text,
+            text_rect.width(),
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            ph_sh,
+            ph_m,
+            text_rect.left(),
+            text_rect.top() + row_h * 0.5 + ph_m.ascender_h * 0.5,
+        );
+    }
+
+    // Bottom toolbar inside composer
+    let bar = Rect::from_min_max(
+        pos2(rect.left() + 8.0, rect.bottom() - COMPOSER_PAD_BOTTOM - TOOLBAR_H),
+        pos2(rect.right() - 8.0, rect.bottom() - COMPOSER_PAD_BOTTOM),
+    );
+    let cy = bar.center().y;
+
+    let running = thread.is_running();
+    let dir = thread.dir();
+    let begun = thread.has_session();
+    let can_send = typed && dir.is_some();
+
+    // Right actions: Send button (28×28) + Stop button when running (28×28)
+    let btn_sz = 28.0;
+    let send_rect = Rect::from_center_size(pos2(bar.right() - btn_sz * 0.5, cy), vec2(btn_sz, btn_sz));
+    let send_resp = ui.interact(send_rect, thread.salt.with("ds_thread_send"), Sense::click());
+    if send_resp.hovered() && can_send {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let send_rad = CornerRadius::same(el.corner.control_radius(btn_sz).round() as u8);
+    let (send_bg, send_ink) = if can_send {
+        let bg = if send_resp.is_pointer_button_down_on() {
+            ds.cs.accent().solid_hover()
+        } else if send_resp.hovered() {
+            ds.cs.accent().solid_hover()
+        } else {
+            ds.cs.accent().solid()
+        };
+        (bg, ds.cs.accent().on_solid)
+    } else {
+        (ds.cs.neutral.ui_bg(), ds.cs.muted_text)
+    };
+    ui.painter().rect_filled(send_rect, send_rad, send_bg);
+    paint_icon_centered(
+        ui.painter(),
+        send_rect.center(),
+        phosphor::ARROW_UP,
+        14.0,
+        el.icon_style,
+        send_ink,
+    );
+    let send_tip = match (dir.is_some(), running) {
+        (false, _) => "Choose a working folder first",
+        (true, true) => "Queue behind running turn",
+        (true, false) => "Send message",
+    };
+    ds::show_tooltip(ui.ctx(), ds, &send_resp, send_tip, Some("⏎"));
+
+    let mut right_limit = send_rect.left() - 6.0;
+    if running {
+        let stop_rect =
+            Rect::from_center_size(pos2(right_limit - btn_sz * 0.5, cy), vec2(btn_sz, btn_sz));
+        let stop_resp = ui.interact(stop_rect, thread.salt.with("ds_thread_stop"), Sense::click());
+        if stop_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let stop_bg = if stop_resp.is_pointer_button_down_on() {
+            ds.cs.danger().ui_bg_active()
+        } else if stop_resp.hovered() {
+            ds.cs.danger().ui_bg_hover()
+        } else {
+            ds.cs.danger().ui_bg()
+        };
+        ui.painter().rect_filled(stop_rect, send_rad, stop_bg);
+        ui.painter().rect_filled(
+            Rect::from_center_size(stop_rect.center(), vec2(9.0, 9.0)),
+            CornerRadius::same(2),
+            ds.cs.danger().solid(),
+        );
+        ds::show_tooltip(ui.ctx(), ds, &stop_resp, "Stop running turn", None);
+        if stop_resp.clicked() {
+            thread.stop();
+        }
+        right_limit = stop_rect.left() - 8.0;
+    }
+
+    // Left DS picker chips (`Folder / Permissions`, `Model`, `Thinking`) with real `Paper` popup menus
+    let prefs = thread.prefs().clone();
+    let folder_name = dir.as_ref().map(|d| {
+        d.file_name()
+            .unwrap_or(d.as_os_str())
+            .to_string_lossy()
+            .to_string()
+    });
+    let mut picked: Option<PickerAction> = None;
+
+    let pickers_rect = Rect::from_min_max(bar.min, pos2(right_limit.max(bar.left() + 40.0), bar.max.y));
+    ui.scope_builder(UiBuilder::new().max_rect(pickers_rect), |ui| {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+
+            // 1) Folder + Permission picker
+            let f_menu_id = thread.salt.with("ds_thread_folder_menu");
+            let f_label = folder_name.as_deref().unwrap_or("Choose folder");
+            let f_accent = folder_name.is_none();
+            let f_resp = paint_picker_chip(
+                ui,
+                ds,
+                thread.salt.with("ds_chip_folder"),
+                Some(phosphor::FOLDER),
+                f_label,
+                f_accent,
+                ds::is_popup_open(ui.ctx(), f_menu_id),
+            );
+            let f_tip = match &dir {
+                Some(d) if begun => format!("Session folder: {}", d.display()),
+                Some(d) => format!("Will run in {}", d.display()),
+                None => "Choose the folder on this device where the harness runs".into(),
+            };
+            ds::show_tooltip(ui.ctx(), ds, &f_resp, &f_tip, None);
+            if f_resp.clicked() {
+                ds::toggle_popup(
+                    ui.ctx(),
+                    f_menu_id,
+                    pos2(f_resp.rect.left(), f_resp.rect.top() - 4.0),
+                    f_resp.rect,
+                );
+            }
+            if ds::is_popup_open(ui.ctx(), f_menu_id) {
+                let mut entries = Vec::new();
+                if !begun {
+                    entries.push(MenuEntry::item(
+                        "choose_folder",
+                        Some(phosphor::FOLDER_OPEN),
+                        true,
+                        "Choose folder…",
+                        None,
+                    ));
+                    entries.push(MenuEntry::Separator);
+                }
+                for (lbl, val) in PERMISSIONS {
+                    let key = val.unwrap_or("default");
+                    let checked = prefs.permission.as_deref() == val;
+                    entries.push(MenuEntry::toggle(
+                        key,
+                        Some(phosphor::LOCK_SIMPLE),
+                        lbl,
+                        None,
+                        checked,
+                    ));
+                }
+                if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, f_menu_id, 200.0, &entries) {
+                    if cmd == "choose_folder" {
+                        picked = Some(PickerAction::Folder);
+                    } else {
+                        for (_, val) in PERMISSIONS {
+                            if val.unwrap_or("default") == cmd {
+                                picked = Some(PickerAction::Permission(val));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2) Model picker
+            let m_menu_id = thread.salt.with("ds_thread_model_menu");
+            let m_label = MODELS
+                .iter()
+                .find(|(_, v)| *v == prefs.model.as_deref())
+                .filter(|(_, v)| v.is_some())
+                .map(|(l, _)| *l)
+                .unwrap_or("Model");
+            let m_resp = paint_picker_chip(
+                ui,
+                ds,
+                thread.salt.with("ds_chip_model"),
+                None,
+                m_label,
+                false,
+                ds::is_popup_open(ui.ctx(), m_menu_id),
+            );
+            if m_resp.clicked() {
+                ds::toggle_popup(
+                    ui.ctx(),
+                    m_menu_id,
+                    pos2(m_resp.rect.left(), m_resp.rect.top() - 4.0),
+                    m_resp.rect,
+                );
+            }
+            if ds::is_popup_open(ui.ctx(), m_menu_id) {
+                let entries: Vec<MenuEntry> = MODELS
+                    .iter()
+                    .map(|(lbl, val)| {
+                        MenuEntry::toggle(
+                            val.unwrap_or("default"),
+                            Some(phosphor::CHATS),
+                            *lbl,
+                            None,
+                            prefs.model.as_deref() == *val,
+                        )
+                    })
+                    .collect();
+                if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, m_menu_id, 152.0, &entries) {
+                    for (_, val) in MODELS {
+                        if val.unwrap_or("default") == cmd {
+                            picked = Some(PickerAction::Model(val));
+                        }
+                    }
+                }
+            }
+
+            // 3) Thinking effort picker
+            let e_menu_id = thread.salt.with("ds_thread_effort_menu");
+            let e_label = EFFORTS
+                .iter()
+                .find(|(_, v)| *v == prefs.effort.as_deref())
+                .filter(|(_, v)| v.is_some())
+                .map(|(l, _)| *l)
+                .unwrap_or("Thinking");
+            let e_resp = paint_picker_chip(
+                ui,
+                ds,
+                thread.salt.with("ds_chip_effort"),
+                None,
+                e_label,
+                false,
+                ds::is_popup_open(ui.ctx(), e_menu_id),
+            );
+            if e_resp.clicked() {
+                ds::toggle_popup(
+                    ui.ctx(),
+                    e_menu_id,
+                    pos2(e_resp.rect.left(), e_resp.rect.top() - 4.0),
+                    e_resp.rect,
+                );
+            }
+            if ds::is_popup_open(ui.ctx(), e_menu_id) {
+                let entries: Vec<MenuEntry> = EFFORTS
+                    .iter()
+                    .map(|(lbl, val)| {
+                        MenuEntry::toggle(
+                            val.unwrap_or("default"),
+                            Some(phosphor::LIGHTBULB),
+                            *lbl,
+                            None,
+                            prefs.effort.as_deref() == *val,
+                        )
+                    })
+                    .collect();
+                if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, e_menu_id, 152.0, &entries) {
+                    for (_, val) in EFFORTS {
+                        if val.unwrap_or("default") == cmd {
+                            picked = Some(PickerAction::Effort(val));
+                        }
+                    }
+                }
+            }
+        });
+    });
+
+    match picked {
+        Some(PickerAction::Folder) => thread.pick_folder(),
+        Some(PickerAction::Permission(v)) => {
+            thread.set_prefs(workspace_rs::workspace::ThreadPrefs {
+                permission: v.map(str::to_string),
+                ..prefs
+            });
+        }
+        Some(PickerAction::Model(v)) => {
+            thread.set_prefs(workspace_rs::workspace::ThreadPrefs {
+                model: v.map(str::to_string),
+                ..prefs
+            });
+        }
+        Some(PickerAction::Effort(v)) => {
+            thread.set_prefs(workspace_rs::workspace::ThreadPrefs {
+                effort: v.map(str::to_string),
+                ..prefs
+            });
+        }
+        None => {}
+    }
+
+    if send_key || send_resp.clicked() {
+        if can_send {
+            let text = thread
+                .composer_mut()
+                .renderer
+                .buffer
+                .current
+                .text
+                .trim()
+                .to_string();
+            thread.composer_mut().set_text("");
+            thread.send(text);
+        } else if typed {
+            thread.set_error("Choose a working folder before sending.".into());
+        }
+    }
+}
+
+fn paint_fork_dock(
+    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: Rect, by: &str, device: &str,
+) {
+    let el = ds.el();
+    let radius = el.corner.surface_radius();
+    let corners = CornerRadius::same(radius.round() as u8);
+
+    el.surface.paint_shadow(ui.painter(), rect, radius, &ds.cs);
+    ui.painter()
+        .rect_filled(rect, corners, el.surface.card_fill(&ds.cs));
+    let stroke = el.surface.stroke(ds.cs.neutral.border_subtle());
+    if stroke != Stroke::NONE {
+        ui.painter()
+            .rect_stroke(rect, corners, stroke, StrokeKind::Inside);
+    }
+
+    let btn_label = if thread.is_forking() { "Forking…" } else { "Fork to continue here" };
+    let btn_r = Rect::from_min_max(
+        pos2(rect.right() - 196.0, rect.top() + 12.0),
+        pos2(rect.right() - 12.0, rect.bottom() - 12.0),
+    );
+    let mut fork_clicked = false;
+    ui.scope_builder(UiBuilder::new().max_rect(btn_r), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let resp = Button::primary(&ds.cs, btn_label)
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(SurfaceGround::Chrome)
+                .icon(phosphor::FLOW_ARROW)
+                .disabled(thread.is_forking())
+                .id(thread.salt.with("ds_thread_fork_btn"))
+                .show(ui);
+            ds::show_tooltip(
+                ui.ctx(),
+                ds,
+                &resp,
+                "Starts a new thread on this device seeded from this record",
+                None,
+            );
+            if resp.clicked() {
+                fork_clicked = true;
+            }
+        });
+    });
+    if fork_clicked {
+        thread.fork();
+    }
+
+    // Left host info
+    let text_left = rect.left() + 14.0;
+    let text_w = (btn_r.left() - 12.0 - text_left).max(80.0);
+    let title = format!("Session hosted on @{by}'s {device}");
+    let (t_sh, t_m) = prepare_custom(
+        ui.ctx(),
+        &title,
+        TextRole::Ui.size(),
+        TextRole::Ui.line_height(),
+        Weight::Strong,
+        ds.cs.neutral.text_high(),
+        text_w,
+        1,
+        false,
+        false,
+    );
+    let (s_sh, s_m) = prepare_custom(
+        ui.ctx(),
+        "Read-only here — fork to continue locally.",
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
+        Weight::Regular,
+        ds.cs.muted_text,
+        text_w,
+        1,
+        false,
+        false,
+    );
+    let top_y = rect.center().y - (t_m.box_rect.height() + 2.0 + s_m.box_rect.height()) * 0.5;
+    paint_on_baseline(ui.painter(), t_sh, t_m, text_left, top_y + t_m.ascender_h);
+    paint_on_baseline(
+        ui.painter(),
+        s_sh,
+        s_m,
+        text_left,
+        top_y + t_m.box_rect.height() + 2.0 + s_m.ascender_h,
+    );
+}
+
+fn paint_picker_chip(
+    ui: &mut Ui, ds: &DesktopDs, _id: Id, icon: Option<&'static str>, label: &str, accent: bool,
+    open: bool,
+) -> Response {
+    let el = ds.el();
+    let short: String = if label.chars().count() > 24 {
+        label.chars().take(23).chain(['…']).collect()
+    } else {
+        label.to_string()
+    };
+    let ink = if accent { ds.cs.accent().text_low() } else { ds.cs.neutral.text_low() };
+    let (l_sh, l_m) = prepare_custom(
+        ui.ctx(),
+        &short,
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
+        if accent { Weight::Strong } else { Weight::Regular },
+        ink,
+        170.0,
+        1,
+        false,
+        false,
+    );
+
+    let pad_x = 8.0;
+    let lead_w = if icon.is_some() { 18.0 } else { 0.0 };
+    let caret_w = 14.0;
+    let w = (pad_x + lead_w + l_m.box_rect.width() + caret_w + pad_x).max(44.0);
+    let h = 26.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let rad = CornerRadius::same(el.corner.control_radius(h).round() as u8);
+    let fill = if resp.is_pointer_button_down_on() {
+        if accent { ds.cs.accent().ui_bg_active() } else { ds.cs.neutral.ui_bg_active() }
+    } else if resp.hovered() || open {
+        if accent { ds.cs.accent().ui_bg_hover() } else { ds.cs.neutral.ui_bg_hover() }
+    } else if accent {
+        ds.cs.accent().ui_bg()
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(r, rad, fill);
+    }
+
+    let cy = r.center().y;
+    let mut x = r.left() + pad_x;
+    if let Some(glyph) = icon {
+        paint_icon_centered(
+            ui.painter(),
+            pos2(x + 6.0, cy),
+            glyph,
+            13.0,
+            el.icon_style,
+            ink,
+        );
+        x += lead_w;
+    }
+    paint_on_baseline(ui.painter(), l_sh, l_m, x, cy + l_m.ascender_h * 0.5);
+    paint_icon_centered(
+        ui.painter(),
+        pos2(r.right() - pad_x - 4.0, cy),
+        phosphor::CARET_DOWN,
+        10.0,
+        el.icon_style,
+        if resp.hovered() || open { ds.cs.neutral.text_high() } else { ds.cs.muted_text },
+    );
+    resp
+}
+
+fn turn_meta_tooltip(view: &TurnView) -> String {
+    let effort = match view.effort.as_deref() {
+        None => "Default",
+        Some(e) => EFFORTS
+            .iter()
+            .find(|(_, v)| *v == Some(e))
+            .map_or(e, |(l, _)| *l),
+    };
+    let model = view
+        .model
+        .as_deref()
+        .map_or_else(|| "Default".to_string(), model_name);
+    format!("Sent {} · Claude Code · {model} · Thinking: {effort}", clock(view.started))
+}
+
+fn clock(ms: i64) -> String {
+    let Some(at) = DateTime::from_timestamp_millis(ms) else {
+        return String::new();
+    };
+    let at = at.with_timezone(&Local);
+    if at.date_naive() == Local::now().date_naive() {
+        at.format("%-I:%M %p").to_string()
+    } else {
+        at.format("%b %-d, %-I:%M %p").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "renders 2x Retina Thread View showcase screenshots to THREAD_DS_OUT"]
+    fn render_thread_view_snapshots() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context as TaskContext, Poll, Wake, Waker};
+        use std::thread::{self, Thread as OsThread};
+        use std::time::{Duration, Instant};
+
+        use egui::{Context, FontDefinitions, RawInput, ViewportId};
+        use egui_wgpu_renderer::egui_wgpu::{self, RendererOptions};
+        use egui_wgpu_renderer::{OFFSCREEN_FORMAT, OffscreenFrame, render_offscreen};
+        use lb::model::api::{ErrorWrapper, NewAccountError, NewAccountResponse};
+        use lb::model::core_config::{ClientType, Config};
+        use lb::model::file_metadata::FileType;
+        use lb::model::thread::{Body, Buffer, Detail, Item, Line};
+        use lb::model::wire::WireFormat;
+        use workspace_rs::file_cache::FileCache;
+        use workspace_rs::tab::{ContentState, Destination, TabContent};
+        use workspace_rs::widgets::glyphon_cache::GlyphonCache;
+        use workspace_rs::workspace::ThreadPrefs;
+
+        use crate::components::ModePreference;
+        use crate::design_lab::kit::elements;
+        use crate::shell::ShellApp;
+        use crate::shell::action::Action as A;
+        use crate::shell::session::{Ready, Session};
+
+        struct ThreadWaker(OsThread);
+        impl Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+            let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+            let mut cx = TaskContext::from_waker(&waker);
+            let mut fut = std::pin::pin!(fut);
+            loop {
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(val) => return val,
+                    Poll::Pending => thread::park(),
+                }
+            }
+        }
+
+        // 1-request in-memory account stub
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
+        let addr = listener.local_addr().unwrap();
+        let stub = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp_bytes = WireFormat::CLIENT_DEFAULT
+                    .serialize(&Ok::<NewAccountResponse, ErrorWrapper<NewAccountError>>(
+                        NewAccountResponse { last_synced: 1 },
+                    ))
+                    .unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&resp_bytes);
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = Config {
+            logs: false,
+            stdout_logs: false,
+            colored_logs: false,
+            background_work: false,
+            client_name: "desktop-thread-shots".into(),
+            build_info: None,
+            client_type: ClientType::Unknown,
+            ..Default::default()
+        };
+        let net = lb::io::network::Network { client_type: cfg.client_type, ..Default::default() };
+        let core = lb::blocking::Lb::in_memory(cfg, net).expect("in-memory lb");
+        core.create_account("travis", &format!("http://{addr}"), false)
+            .expect("create local account");
+        let _ = stub.join();
+
+        let root_id = core.get_root().unwrap().id;
+        let f_projects = core.create_file("Projects", &root_id, FileType::Folder).unwrap();
+        let roadmap = core
+            .create_file("Q4 Roadmap.md", &f_projects.id, FileType::Document)
+            .unwrap();
+        core.write_document(roadmap.id, b"# Q4 Roadmap\n\nThreads + Design System.").unwrap();
+
+        let now = Local::now().timestamp_millis();
+        let began = now - 18 * 60 * 1000;
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let mk_line = |ts: i64, by: &str, body: Body| Line {
+            id: Uuid::new_v4(),
+            ts,
+            by: by.into(),
+            device: format!("{by}-mac"),
+            body,
+        };
+        let diff = Detail::Diff {
+            path: "libs/lb/lb-thread/src/lib.rs".into(),
+            added: 6,
+            removed: 3,
+            patch: String::new(),
+            clipped: false,
+        };
+        let ran = Detail::Command {
+            command: "cargo test -p lb-thread".into(),
+            output: "test result: ok".into(),
+            clipped: false,
+        };
+        let mut buf = Buffer::default();
+        buf.push(mk_line(
+            began,
+            "travis",
+            Body::Start {
+                turn: first,
+                prompt: "Two devices claiming the thread at once both think they won. Find out why and fix it.".into(),
+                checkout: None,
+                model: Some("claude-sonnet-5-5".into()),
+                effort: Some("high".into()),
+            },
+        ));
+        buf.push(mk_line(
+            began + 1_000,
+            "travis",
+            Body::Session {
+                harness: "claude_code".into(),
+                native: "sess_1".into(),
+                cwd: "/Users/travis/Code/lockbook".into(),
+            },
+        ));
+        for item in [
+            Item::Thought {
+                text: "Both devices write a claim line and compare client timestamps, so two clocks a few seconds apart both see themselves as first.".into(),
+            },
+            Item::Call {
+                call: "a".into(),
+                name: "Read".into(),
+                title: "libs/lb/lb-thread/src/lib.rs".into(),
+            },
+            Item::Result { call: "a".into(), ok: true, detail: Detail::None },
+            Item::Call {
+                call: "b".into(),
+                name: "Edit".into(),
+                title: "libs/lb/lb-thread/src/lib.rs".into(),
+            },
+            Item::Result { call: "b".into(), ok: true, detail: diff },
+            Item::Call {
+                call: "c".into(),
+                name: "Bash".into(),
+                title: "cargo test -p lb-thread".into(),
+            },
+            Item::Result { call: "c".into(), ok: true, detail: ran },
+            Item::Said {
+                text: "The claim compared client clocks from two machines, so a slightly slow clock could win late. It now uses the order the server received the lines.\n\n- `lib.rs` picks the winner by position, not timestamp\n- The two-device race test now passes 50 runs in a row".into(),
+                model: "claude-sonnet-5-5".into(),
+            },
+        ] {
+            buf.push(mk_line(began + 30_000, "travis", Body::Item { turn: first, agent: None, item }));
+        }
+        buf.push(mk_line(
+            began + 72_000,
+            "travis",
+            Body::End { turn: first, outcome: Outcome::Done, detail: None },
+        ));
+        buf.push(mk_line(
+            now - 14_000,
+            "travis",
+            Body::Start {
+                turn: second,
+                prompt: "Does the same race exist in the Android client's sync loop?".into(),
+                checkout: None,
+                model: Some("claude-sonnet-5-5".into()),
+                effort: Some("high".into()),
+            },
+        ));
+        for item in [
+            Item::Thought {
+                text: "The Android client syncs on a timer and on app foreground. Checking whether either path claims anything before pulling.".into(),
+            },
+            Item::Call { call: "d".into(), name: "Grep".into(), title: "fn sync".into() },
+            Item::Result { call: "d".into(), ok: true, detail: Detail::None },
+            Item::Call {
+                call: "e".into(),
+                name: "Read".into(),
+                title: "clients/android/app/src/main/java/app/lockbook/model/SyncModel.kt".into(),
+            },
+        ] {
+            buf.push(mk_line(now - 4_000, "travis", Body::Item { turn: second, agent: None, item }));
+        }
+
+        let thread_file = core
+            .create_file("sync-race.thread", &f_projects.id, FileType::Document)
+            .unwrap();
+        core.write_document(thread_file.id, &buf.serialize()).unwrap();
+
+        let empty_thread = core
+            .create_file("new-agent.thread", &f_projects.id, FileType::Document)
+            .unwrap();
+        core.write_document(empty_thread.id, b"").unwrap();
+
+        let _ = core.pin_file(f_projects.id);
+        let _ = core.pin_file(thread_file.id);
+
+        let out_dir = std::env::var("THREAD_DS_OUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/tmp/thread_ds_shots"));
+        std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .expect("headless wgpu adapter");
+        let (device, wgpu_queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("headless wgpu device");
+
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        workspace_rs::register_fonts(&mut fonts);
+        elements::register_phosphor_weights(&mut fonts);
+        ctx.set_fonts(fonts);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("design_fonts_installed"), ()));
+        egui_extras::install_image_loaders(&ctx);
+        let font_system = workspace_rs::register_font_system(&ctx);
+
+        let samples = 4u32;
+        let mut egui_renderer = egui_wgpu::Renderer::new(
+            &device,
+            OFFSCREEN_FORMAT,
+            RendererOptions { msaa_samples: samples, ..Default::default() },
+        );
+        workspace_rs::register_render_callback_resources(
+            &device,
+            &wgpu_queue,
+            OFFSCREEN_FORMAT,
+            &mut egui_renderer,
+            Arc::clone(&font_system),
+            samples,
+        );
+        let glyphon = ctx.data(|d| d.get_temp::<Arc<Mutex<GlyphonCache>>>(Id::NULL));
+
+        let files = FileCache::new(&core).expect("init file cache");
+        let mut ready = Ready::new(core, files, &ctx, None);
+        ready.expanded.insert(root_id);
+        ready.expanded.insert(f_projects.id);
+
+        let mut app = ShellApp::default();
+        app.settings.theme_mode = ModePreference::Dark;
+        app.settings.zen_mode = false;
+        app.settings.pinned_folders = vec![f_projects.id];
+        app.sidebar_open = true;
+        app.session = Session::Ready(Box::new(ready));
+        app.push(A::OpenFolderNewTab(root_id));
+        app.push(A::OpenFileNewTab(roadmap.id));
+        app.push(A::OpenFileNewTab(thread_file.id));
+
+        let points = vec2(1240.0, 860.0);
+        let ppp = 2.0f32;
+        let started = Instant::now();
+
+        let render_shot = |ctx: &Context,
+                           egui_renderer: &mut egui_wgpu::Renderer,
+                           app: &mut ShellApp,
+                           frames: usize,
+                           filename: &str| {
+            let mut last_out = None;
+            for f in 0..frames {
+                let mut input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), points)),
+                    time: Some(started.elapsed().as_secs_f64()),
+                    focused: true,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .entry(ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(ppp);
+                if let Some(cache) = &glyphon {
+                    cache.lock().unwrap().begin_frame();
+                }
+                let mut out = ctx.run_pass(input, |ctx| app.ui(ctx));
+                if let Some(cache) = &glyphon {
+                    cache.lock().unwrap().end_frame();
+                }
+                if f + 1 == frames {
+                    last_out = Some(out);
+                } else {
+                    for (id, deltas) in out.textures_delta.set.drain() {
+                        for delta in &deltas {
+                            egui_renderer.update_texture(&device, &wgpu_queue, id, delta);
+                        }
+                    }
+                    for id in out.textures_delta.free.drain() {
+                        egui_renderer.free_texture(&id);
+                    }
+                    thread::sleep(Duration::from_millis(16));
+                }
+            }
+            if let Some(final_out) = last_out {
+                let size_px = [(points.x * ppp).round() as u32, (points.y * ppp).round() as u32];
+                let ds = DesktopDs::resolve(ctx);
+                let clear = ds.cs.neutral.app_bg().to_normalized_gamma_f32();
+                let frame = OffscreenFrame {
+                    paint_jobs: ctx.tessellate(final_out.shapes, final_out.pixels_per_point),
+                    textures: final_out.textures_delta,
+                    size_in_pixels: size_px,
+                    pixels_per_point: final_out.pixels_per_point,
+                    clear: wgpu::Color {
+                        r: clear[0] as f64,
+                        g: clear[1] as f64,
+                        b: clear[2] as f64,
+                        a: 1.0,
+                    },
+                };
+                let mut pixels =
+                    render_offscreen(&device, &wgpu_queue, egui_renderer, frame, samples)
+                        .expect("offscreen render failed");
+                for px in pixels.chunks_mut(4) {
+                    px[3] = 255;
+                }
+                let png = workspace_rs::preview::encode_png(pixels, size_px).expect("encode png");
+                let path = out_dir.join(filename);
+                std::fs::write(&path, png).expect("write png");
+                println!("wrote {}", path.display());
+            }
+        };
+
+        // Prime open tab so Thread loads from lb-rs
+        render_shot(&ctx, &mut egui_renderer, &mut app, 10, "thread_dark_active.png");
+
+        // Configure live host state: running turn + streaming thought + queued follow-up + prefs
+        if let Some(r) = app.session.ready_mut() {
+            if let Some(tab) = r.workspace.current_tab_mut() {
+                if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
+                    thread.set_preview_identity("travis", "travis-mac");
+                    thread.set_preview_running(
+                        Some(second),
+                        Some(Writing {
+                            turn: second,
+                            thinking: true,
+                            text: "Checking SyncModel.kt to verify whether foreground sync writes before pulling remote lines…".into(),
+                            done: false,
+                        }),
+                        vec!["Then run the full desktop + lb-thread suite.".into()],
+                    );
+                    thread.set_prefs(ThreadPrefs {
+                        dir: Some(PathBuf::from("/Users/travis/Code/lockbook")),
+                        model: Some("sonnet".into()),
+                        effort: Some("high".into()),
+                        permission: None,
+                    });
+                }
+            }
+        }
+        render_shot(&ctx, &mut egui_renderer, &mut app, 8, "thread_dark_active.png");
+
+        // Light mode active thread
+        app.push(A::SetThemeMode(ModePreference::Light));
+        render_shot(&ctx, &mut egui_renderer, &mut app, 8, "thread_light_active.png");
+
+        // Back to Dark mode: other-device read-only Fork view (`parth` viewing `travis`'s session)
+        // with Turn 1's work trace expanded to showcase Edit + `+6` / `−3` OKLCH diff pills.
+        app.push(A::SetThemeMode(ModePreference::Dark));
+        if let Some(r) = app.session.ready_mut() {
+            if let Some(tab) = r.workspace.current_tab_mut() {
+                if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
+                    thread.set_preview_identity("parth", "parth-macbook");
+                    thread.set_preview_running(None, None, vec![]);
+                    if thread.rows_len() > 0 {
+                        thread.row_mut(0).set_fold_chosen(true);
+                    }
+                }
+            }
+        }
+        render_shot(&ctx, &mut egui_renderer, &mut app, 8, "thread_dark_fork.png");
+
+        // Empty fresh thread view
+        app.push(A::OpenFileNewTab(empty_thread.id));
+        render_shot(&ctx, &mut egui_renderer, &mut app, 10, "thread_dark_empty.png");
+
+        let _ = (Destination::File(thread_file.id),);
+    }
+}

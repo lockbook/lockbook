@@ -12,6 +12,7 @@ pub mod settings_plate;
 pub mod sidebar_resize;
 pub mod sync_dots;
 pub mod tabs;
+pub mod thread_view;
 pub mod tree;
 
 pub use footer::show as show_sync_footer;

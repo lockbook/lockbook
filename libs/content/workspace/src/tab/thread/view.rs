@@ -44,27 +44,6 @@ const BOX_TEXT_MAX: f32 = 220.0;
 const TOOLBAR: f32 = 28.0;
 const WAITING_ROW: f32 = 24.0;
 
-const MODELS: [(&str, Option<&str>); 5] = [
-    ("Default", None),
-    ("Fable", Some("fable")),
-    ("Opus", Some("opus")),
-    ("Sonnet", Some("sonnet")),
-    ("Haiku", Some("haiku")),
-];
-const EFFORTS: [(&str, Option<&str>); 6] = [
-    ("Default", None),
-    ("Low", Some("low")),
-    ("Medium", Some("medium")),
-    ("High", Some("high")),
-    ("Extra high", Some("xhigh")),
-    ("Max", Some("max")),
-];
-const PERMISSIONS: [(&str, Option<&str>); 3] = [
-    ("Default permissions", None),
-    ("Accept edits", Some("acceptEdits")),
-    ("Bypass permissions", Some("bypassPermissions")),
-];
-
 /// Where the column of messages sits.
 struct Lay {
     left: f32,

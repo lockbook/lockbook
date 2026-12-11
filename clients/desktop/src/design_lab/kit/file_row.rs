@@ -60,6 +60,7 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     ".markdown",
     ".txt",
     ".draw",
+    ".thread",
     ".svg",
     ".png",
     ".jpg",
@@ -127,7 +128,10 @@ pub fn split_display_name(
     match style {
         ExtensionStyle::HideAll => (stem, None),
         ExtensionStyle::HideMarkdown => {
-            if ext.eq_ignore_ascii_case(".md") || ext.eq_ignore_ascii_case(".draw") {
+            if ext.eq_ignore_ascii_case(".md")
+                || ext.eq_ignore_ascii_case(".draw")
+                || ext.eq_ignore_ascii_case(".thread")
+            {
                 (stem, None)
             } else {
                 (stem, Some(ext))

@@ -230,18 +230,25 @@ pub enum UpgradeStage {
 pub enum CreateKind {
     #[default]
     Note,
+    Thread,
     Drawing,
     Folder,
     Other,
 }
 
 impl CreateKind {
-    pub const ALL: [CreateKind; 4] =
-        [CreateKind::Note, CreateKind::Drawing, CreateKind::Folder, CreateKind::Other];
+    pub const ALL: [CreateKind; 5] = [
+        CreateKind::Note,
+        CreateKind::Thread,
+        CreateKind::Drawing,
+        CreateKind::Folder,
+        CreateKind::Other,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Note => "Note",
+            Self::Thread => "Thread",
             Self::Drawing => "Drawing",
             Self::Folder => "Folder",
             Self::Other => "Other",
@@ -251,6 +258,7 @@ impl CreateKind {
     pub fn ext(self) -> Option<&'static str> {
         match self {
             Self::Note => Some(".md"),
+            Self::Thread => Some(".thread"),
             Self::Drawing => Some(".svg"),
             Self::Folder | Self::Other => None,
         }
@@ -259,9 +267,10 @@ impl CreateKind {
     pub fn index(self) -> usize {
         match self {
             Self::Note => 0,
-            Self::Drawing => 1,
-            Self::Folder => 2,
-            Self::Other => 3,
+            Self::Thread => 1,
+            Self::Drawing => 2,
+            Self::Folder => 3,
+            Self::Other => 4,
         }
     }
 

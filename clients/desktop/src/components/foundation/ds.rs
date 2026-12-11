@@ -235,6 +235,7 @@ pub fn file_icon_for(name: &str, is_folder: bool, expanded: bool) -> FileIcon {
         DocType::SVG => FileIcon::Drawing,
         DocType::Image | DocType::ImageUnsupported => FileIcon::Image,
         DocType::Code => FileIcon::Code,
+        DocType::Thread => FileIcon::Thread,
         _ => FileIcon::Note,
     }
 }
@@ -534,6 +535,7 @@ mod tests {
         assert_eq!(file_icon_for("Wireframe.svg", false, false), FileIcon::Drawing);
         assert_eq!(file_icon_for("Hero.png", false, false), FileIcon::Image);
         assert_eq!(file_icon_for("main.rs", false, false), FileIcon::Code);
+        assert_eq!(file_icon_for("claims.thread", false, false), FileIcon::Thread);
         assert_eq!(file_icon_for("Roadmap.md", false, false), FileIcon::Note);
     }
 

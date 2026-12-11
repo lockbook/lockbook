@@ -8,10 +8,34 @@ use std::sync::{Arc, RwLock};
 
 use egui::{Id, Rect};
 use lb_rs::Uuid;
-use lb_rs::model::thread::{Body, Buffer, Outcome};
-use lb_thread::render::{self, TurnView};
-use lb_thread::{Event, Options, Writing};
+pub use lb_rs::model::thread::Outcome;
+use lb_rs::model::thread::{Body, Buffer};
+pub use lb_thread::Writing;
+pub use lb_thread::render::{Step, Tool, TurnView, duration, model_name};
+use lb_thread::render;
+use lb_thread::{Event, Options};
 use tokio::sync::Notify;
+
+pub const MODELS: [(&str, Option<&str>); 5] = [
+    ("Default", None),
+    ("Fable", Some("fable")),
+    ("Opus", Some("opus")),
+    ("Sonnet", Some("sonnet")),
+    ("Haiku", Some("haiku")),
+];
+pub const EFFORTS: [(&str, Option<&str>); 6] = [
+    ("Default", None),
+    ("Low", Some("low")),
+    ("Medium", Some("medium")),
+    ("High", Some("high")),
+    ("Extra high", Some("xhigh")),
+    ("Max", Some("max")),
+];
+pub const PERMISSIONS: [(&str, Option<&str>); 3] = [
+    ("Default permissions", None),
+    ("Accept edits", Some("acceptEdits")),
+    ("Bypass permissions", Some("bypassPermissions")),
+];
 
 use crate::file_cache::FileCache;
 use crate::resolvers::FileCacheLinkResolver;
@@ -65,12 +89,28 @@ pub struct Thread {
     following: bool,
 }
 
-struct Row {
-    view: TurnView,
-    answer: MdLabel,
+pub struct Row {
+    pub view: TurnView,
+    pub answer: MdLabel,
     fold: Fold,
     /// Where the open trace drew last frame.
-    trace: Rect,
+    pub trace: Rect,
+}
+
+impl Row {
+    /// Update lingering fold state for this frame and return whether the work trace is open.
+    pub fn resolve_fold_open(&mut self, running: bool, reading: bool) -> bool {
+        if running {
+            self.fold.lingering = true;
+        } else if self.fold.lingering {
+            self.fold.lingering = reading;
+        }
+        self.fold.chosen.unwrap_or(self.fold.lingering)
+    }
+
+    pub fn set_fold_chosen(&mut self, open: bool) {
+        self.fold.chosen = Some(open);
+    }
 }
 
 /// Whether a turn's trace shows. It stays open while the turn runs and folds once when it ends,
@@ -88,6 +128,8 @@ struct Run {
     /// Known once its first line is written.
     turn: Option<Uuid>,
     rx: Receiver<Ran>,
+    /// Kept alive only by synthetic preview states so `rx` doesn't disconnect.
+    _keep_alive: Option<std::sync::mpsc::Sender<Ran>>,
     stop: Arc<Notify>,
 }
 
@@ -165,7 +207,7 @@ impl Thread {
     }
 
     /// Sends `text`, or queues it behind the turn of mine that's running.
-    fn send(&mut self, text: String) {
+    pub fn send(&mut self, text: String) {
         self.error = None;
         match self.run {
             Some(_) => self.queue.push_back(text),
@@ -174,7 +216,7 @@ impl Thread {
     }
 
     /// Whose the thread's session is.
-    fn host(&self) -> Host {
+    pub fn host(&self) -> Host {
         match self.buffer.session() {
             None => Host::Nobody,
             Some(s) if s.by == self.me && s.device == self.device => Host::Here,
@@ -183,10 +225,127 @@ impl Thread {
     }
 
     /// The folder turns run in: the session's once it has begun, till then the one chosen.
-    fn dir(&self) -> Option<PathBuf> {
+    pub fn dir(&self) -> Option<PathBuf> {
         match self.buffer.session() {
             Some(session) => Some(PathBuf::from(session.cwd)),
             None => self.prefs.dir.clone(),
+        }
+    }
+
+    /// Pump background runner, folder picker, and fork task for this frame.
+    /// Returns a newly forked thread id if one just completed.
+    pub fn pump_frame(&mut self) -> Option<Uuid> {
+        self.pump();
+        self.pump_folder();
+        self.pump_fork()
+    }
+
+    pub fn has_session(&self) -> bool {
+        self.buffer.session().is_some()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub fn is_forking(&self) -> bool {
+        self.forking.is_some()
+    }
+
+    pub fn prefs(&self) -> &ThreadPrefs {
+        &self.prefs
+    }
+
+    pub fn forked_from(&self) -> Option<(Uuid, Option<&str>)> {
+        self.forked_from.as_ref().map(|(id, name)| (*id, name.as_deref()))
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn set_error(&mut self, err: String) {
+        self.error = Some(err);
+    }
+
+    pub fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    pub fn queue(&self) -> &VecDeque<String> {
+        &self.queue
+    }
+
+    pub fn remove_queued(&mut self, index: usize) {
+        self.queue.remove(index);
+    }
+
+    pub fn writing(&self) -> Option<&Writing> {
+        self.writing.as_ref()
+    }
+
+    pub fn following(&self) -> bool {
+        self.following
+    }
+
+    pub fn set_following(&mut self, following: bool) {
+        self.following = following;
+    }
+
+    pub fn composer_mut(&mut self) -> &mut MdEdit {
+        &mut self.composer
+    }
+
+    /// Process keyboard + workspace events for the thread composer before layout.
+    /// Returns `true` if Send (Enter / Cmd+Enter) was pressed this frame.
+    pub fn handle_composer_input(&mut self, ctx: &egui::Context, composer_id: Id) -> bool {
+        use crate::show::InputStateExt as _;
+        let completing = self.composer.emoji_completions.active
+            || self.composer.link_completions.active
+            || self.composer.language_completions.active;
+        let send = ctx.memory(|m| m.has_focus(composer_id))
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                    || (!completing
+                        && i.consume_key_exact(egui::Modifiers::NONE, egui::Key::Enter))
+            });
+        let events = self.composer.drain_workspace_events(ctx);
+        self.composer.event.internal_events.extend(events);
+        let _ = self.composer.handle_input(ctx, composer_id);
+        send
+    }
+
+    pub fn rows_len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn row_state(&self, idx: usize, now: i64) -> State {
+        self.state(&self.rows[idx].view, now)
+    }
+
+    pub fn row_mut(&mut self, idx: usize) -> &mut Row {
+        &mut self.rows[idx]
+    }
+
+    /// Test / snapshot helper: override identity, active running turn, queue, or prefs.
+    pub fn set_preview_identity(&mut self, me: impl Into<String>, device: impl Into<String>) {
+        self.me = me.into();
+        self.device = device.into();
+    }
+
+    pub fn set_preview_running(&mut self, turn: Option<Uuid>, writing: Option<Writing>, queued: Vec<String>) {
+        self.writing = writing;
+        self.queue = queued.into();
+        if let Some(turn) = turn {
+            let (tx, rx) = channel();
+            self.run = Some(Run {
+                turn: Some(turn),
+                rx,
+                _keep_alive: Some(tx),
+                stop: Arc::new(Notify::new()),
+            });
+        } else {
+            self.run = None;
         }
     }
 
@@ -230,10 +389,10 @@ impl Thread {
             };
             said(Ran::Done(result));
         });
-        self.run = Some(Run { turn: None, rx, stop });
+        self.run = Some(Run { turn: None, rx, _keep_alive: None, stop });
     }
 
-    fn stop(&mut self) {
+    pub fn stop(&mut self) {
         self.queue.clear();
         if let Some(run) = &self.run {
             // a permit, so a stop that comes before the turn listens for one still lands
@@ -242,7 +401,7 @@ impl Thread {
     }
 
     /// Begins a thread from this one's record, for continuing it on this device.
-    fn fork(&mut self) {
+    pub fn fork(&mut self) {
         if self.forking.is_some() {
             return;
         }
@@ -333,13 +492,13 @@ impl Thread {
         }
     }
 
-    fn set_prefs(&mut self, prefs: ThreadPrefs) {
+    pub fn set_prefs(&mut self, prefs: ThreadPrefs) {
         self.persistence.set_thread_prefs(self.id, &prefs);
         self.prefs = prefs;
     }
 
     /// Asks for the folder turns run in, on a thread of its own as native dialogs want.
-    fn pick_folder(&mut self) {
+    pub fn pick_folder(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self.picking.is_none() {
             let (tx, rx) = channel();
@@ -388,7 +547,7 @@ impl Thread {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-enum Host {
+pub enum Host {
     /// No session yet: whoever sends first begins it.
     Nobody,
     Here,
@@ -398,8 +557,8 @@ enum Host {
     },
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum State {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
     Running,
     /// Never ended, and nothing is heard from it.
     Quiet,

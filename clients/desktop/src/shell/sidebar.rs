@@ -400,6 +400,7 @@ fn show_new_menu(ctx: &egui::Context, ds: &DesktopDs, menu_id: Id, queue: &mut V
     let note_kbd = if cfg!(target_os = "macos") { "⌘N" } else { "Ctrl+N" };
     let entries = [
         MenuEntry::item("note", Some(phosphor::NOTE_PENCIL), true, "New Note", Some(note_kbd)),
+        MenuEntry::item("thread", Some(phosphor::CHATS), true, "New Thread", None),
         MenuEntry::item("folder", Some(phosphor::FOLDER_PLUS), true, "New Folder", None),
         MenuEntry::item("drawing", Some(phosphor::PAINT_BRUSH), true, "New Drawing", None),
         MenuEntry::Separator,
@@ -408,6 +409,7 @@ fn show_new_menu(ctx: &egui::Context, ds: &DesktopDs, menu_id: Id, queue: &mut V
     if let Some(cmd) = ds::show_popup_menu(ctx, ds, menu_id, 188.0, &entries) {
         match cmd {
             "note" => queue.push(A::OpenCreateKind(CreateKind::Note)),
+            "thread" => queue.push(A::OpenCreateKind(CreateKind::Thread)),
             "folder" => queue.push(A::OpenCreateKind(CreateKind::Folder)),
             "drawing" => queue.push(A::OpenCreateKind(CreateKind::Drawing)),
             "import" => queue.push(A::Import),

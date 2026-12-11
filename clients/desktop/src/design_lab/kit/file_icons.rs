@@ -30,11 +30,19 @@ pub enum FileIcon {
     Image,
     Pdf,
     Code,
+    Thread,
 }
 
 impl FileIcon {
-    pub const ALL: [Self; 6] =
-        [Self::Folder, Self::Note, Self::Drawing, Self::Image, Self::Pdf, Self::Code];
+    pub const ALL: [Self; 7] = [
+        Self::Folder,
+        Self::Note,
+        Self::Drawing,
+        Self::Image,
+        Self::Pdf,
+        Self::Code,
+        Self::Thread,
+    ];
 
     pub const fn is_folder(self) -> bool {
         matches!(self, Self::Lockbook | Self::Folder | Self::FolderOpen)
@@ -59,6 +67,7 @@ impl FileIcon {
             Self::Image => "Image",
             Self::Pdf => "PDF",
             Self::Code => "Code",
+            Self::Thread => "Thread",
         }
     }
 
@@ -70,6 +79,7 @@ impl FileIcon {
             Self::Image => ".png",
             Self::Pdf => ".pdf",
             Self::Code => ".rs",
+            Self::Thread => ".thread",
         }
     }
 
@@ -82,6 +92,7 @@ impl FileIcon {
             Self::Image => "Header",
             Self::Pdf => "Spec",
             Self::Code => "Parser",
+            Self::Thread => "Sync Race",
         }
     }
 
@@ -96,6 +107,7 @@ impl FileIcon {
             Self::Image => phosphor::IMAGE_SQUARE,
             Self::Pdf => phosphor::FILE_PDF,
             Self::Code => phosphor::CODE,
+            Self::Thread => phosphor::CHATS,
         }
     }
 
@@ -113,6 +125,7 @@ impl FileIcon {
                 Self::Image => cs.scale(Hue::Green).text_low(),
                 Self::Pdf => cs.scale(Hue::Red).text_low(),
                 Self::Code => cs.scale(Hue::Blue).text_low(),
+                Self::Thread => cs.scale(Hue::Cyan).text_low(),
             },
         }
     }
@@ -293,6 +306,7 @@ fn scale_for(icon: FileIcon, palette: FileIconPalette, cs: &ColorSystem) -> (Sca
             FileIcon::Image => (cs.scale(Hue::Green), false),
             FileIcon::Pdf => (cs.scale(Hue::Red), false),
             FileIcon::Code => (cs.scale(Hue::Blue), false),
+            FileIcon::Thread => (cs.scale(Hue::Cyan), false),
         },
     }
 }
@@ -617,6 +631,40 @@ fn build_layered_svg(
   <path d="M 14.1 2.5 V 6.35 C 14.1 7.21 14.79 7.9 15.65 7.9 H 19.5 Z" fill="{fold}" stroke="{border}" stroke-width="1.0" stroke-linejoin="round"/>
   <path d="M 9.1 11.5 L 6.4 14.1 L 9.1 16.7 M 14.9 11.5 L 17.6 14.1 L 14.9 16.7" fill="none" stroke="{code_ink}" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
   <line x1="12.9" y1="10.9" x2="11.1" y2="17.3" stroke="{code_slash}" stroke-width="1.2" stroke-linecap="round"/>
+</svg>"##
+            )
+        }
+
+        // 7. Thread (.thread) — G2 two-bubble silhouette: calm neutral grey back
+        //    bubble ("a step lighter") behind a clean cyan/teal front bubble with
+        //    a true transparent `<mask>` knockout so it floats cleanly on any surface.
+        FileIcon::Thread => {
+            let (back_c, front_c) = if neutral_only {
+                let (b, f) = neutral_two_tone(cs);
+                (b, f)
+            } else {
+                let back = match cs.mode {
+                    Mode::Light => mix(n.border(), n.text_low(), 0.42),
+                    Mode::Dark => mix(n.border(), n.border_hover(), 0.72),
+                };
+                let front = match cs.mode {
+                    Mode::Light => mix(scale.solid(), Color32::WHITE, 0.08),
+                    Mode::Dark => mix(scale.solid(), Color32::WHITE, 0.12),
+                };
+                (back, front)
+            };
+            let back = hex(back_c);
+            let front = hex(front_c);
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <defs>
+    <mask id="thread_cut">
+      <rect x="0" y="0" width="24" height="24" fill="#ffffff"/>
+      <path d="M 4.4 7.8 H 14.4 C 15.85 7.8 17.0 8.95 17.0 10.4 V 15.8 C 17.0 17.25 15.85 18.4 14.4 18.4 H 8.4 L 4.4 21.3 V 18.4 C 3.0 18.4 1.8 17.25 1.8 15.8 V 10.4 C 1.8 8.95 3.0 7.8 4.4 7.8 Z" fill="#000000" stroke="#000000" stroke-width="2.2" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <path d="M 10.2 3.0 H 19.6 C 21.05 3.0 22.2 4.15 22.2 5.6 V 11.2 C 22.2 12.65 21.05 13.8 19.6 13.8 V 16.7 L 15.8 13.8 H 10.2 C 8.75 13.8 7.6 12.65 7.6 11.2 V 5.6 C 7.6 4.15 8.75 3.0 10.2 3.0 Z" fill="{back}" mask="url(#thread_cut)"/>
+  <path d="M 4.4 7.8 H 14.4 C 15.85 7.8 17.0 8.95 17.0 10.4 V 15.8 C 17.0 17.25 15.85 18.4 14.4 18.4 H 8.4 L 4.4 21.3 V 18.4 C 3.0 18.4 1.8 17.25 1.8 15.8 V 10.4 C 1.8 8.95 3.0 7.8 4.4 7.8 Z" fill="{front}"/>
 </svg>"##
             )
         }

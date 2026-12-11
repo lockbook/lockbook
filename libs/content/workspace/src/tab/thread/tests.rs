@@ -149,9 +149,13 @@ fn draws_the_tab() {
         // as if this device were travis's, with the turn underway and a message behind it
         thread.me = "travis".into();
         thread.device = "travis-mac".into();
-        let (_tx, rx) = channel();
-        thread.run = Some(Run { turn: Some(mine), rx, stop: Arc::new(Notify::new()) });
-        std::mem::forget(_tx);
+        let (tx, rx) = channel();
+        thread.run = Some(Run {
+            turn: Some(mine),
+            rx,
+            _keep_alive: Some(tx),
+            stop: Arc::new(Notify::new()),
+        });
         thread.writing = Some(Writing {
             turn: mine,
             thinking: true,

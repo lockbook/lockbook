@@ -4,9 +4,9 @@
 use egui::{Align, Layout, Rect, Ui, pos2, vec2};
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::search::BrowseMode;
-use workspace_rs::tab::Destination;
+use workspace_rs::tab::{ContentState, Destination, TabContent};
 
-use crate::components::domain::{folder_view, object_bar};
+use crate::components::domain::{folder_view, object_bar, thread_view};
 use crate::components::ds::DesktopDs;
 use crate::components::{Theme, claim, place_at};
 use crate::settings::CollapsedSidebarStyle;
@@ -118,7 +118,66 @@ pub fn show(
         return;
     }
 
-    // ── Case 2: Document Tab (with Universal Object Bar directly above) or Empty Welcome ──
+    // ── Case 2: Design-System Thread Tab (`.thread` harness session) ──
+    let is_open_thread = matches!(active_dest, Some(Destination::File(_)))
+        && app.session.ready().is_some_and(|r| {
+            r.workspace
+                .current_tab()
+                .is_some_and(|t| matches!(t.content, ContentState::Open(TabContent::Thread(_))))
+        });
+    if let (Some(Destination::File(file_id)), true) = (active_dest.clone(), is_open_thread) {
+        if let Some(ready) = app.session.ready_mut() {
+            ready.workspace.sidebar_open = app.sidebar_open;
+            ready.workspace.show_markdown_toolbar = app.settings.show_formatting_bar;
+            ready.workspace.begin_host_frame(ui.ctx());
+        }
+
+        let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
+        let body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+
+        let mut scopes = std::mem::take(&mut app.command_scopes);
+        object_bar::show(
+            app,
+            ui,
+            ds,
+            bar_rect,
+            object_bar::ObjectBarTarget::File(file_id),
+            &mut scopes,
+            queue,
+        );
+        app.command_scopes = scopes;
+
+        let col_pref = app
+            .session
+            .ready()
+            .map(|r| r.workspace.cfg.get_column_width())
+            .unwrap_or(720.0);
+        if let Some(ready) = app.session.ready_mut() {
+            if let Some(tab) = ready.workspace.current_tab_mut() {
+                if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
+                    thread_view::show(ui, ds, thread, body_rect, col_pref, queue);
+                }
+            }
+        }
+
+        let failures = if let Some(ready) = app.session.ready_mut() {
+            let out = ready.workspace.end_host_frame(ui.ctx());
+            if out.file_cache_updated {
+                super::ops::note_files_changed(ready);
+            }
+            out.failure_messages
+        } else {
+            Vec::new()
+        };
+        for msg in failures {
+            app.toasts.error(msg);
+        }
+
+        claim(ui, rest);
+        return;
+    }
+
+    // ── Case 3: Document Tab (with Universal Object Bar directly above) or Empty Welcome ──
     let mut workspace_rect = rest;
     if let Some(Destination::File(file_id)) = active_dest {
         let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
