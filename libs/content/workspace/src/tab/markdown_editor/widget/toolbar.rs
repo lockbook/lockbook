@@ -1923,6 +1923,7 @@ impl Editor {
     pub fn show_selection_menu<'a>(
         &mut self, ui: &mut Ui, root: &'a AstNode<'a>, canvas_rect: Rect,
     ) {
+        self.comment_requested_range = None;
         let r = &self.edit.renderer;
         let eligible = !r.touch_mode
             && !r.readonly
@@ -2021,7 +2022,7 @@ impl Editor {
         };
 
         let pill_h = 34.0;
-        let est_w = if state.in_table { 378.0 } else { 320.0 };
+        let est_w = if state.in_table { 456.0 } else { 398.0 };
         let anchor_cx = first_line.center().x;
         let desired_x = (anchor_cx - est_w * 0.5).clamp(
             canvas_rect.left() + 8.0,
@@ -2138,6 +2139,29 @@ impl Editor {
                                 region: Region::Selection,
                                 style: NodeValue::Link(Default::default()),
                             });
+                        }
+
+                        sel_menu_divider(ui, &t);
+
+                        let comment_tip = format!("Comment · {cmd_sym}{shift_sym}M");
+                        if sel_menu_comment_btn(ui, &t, &comment_tip) {
+                            let (lo, hi) = if selection.0 <= selection.1 {
+                                (selection.0, selection.1)
+                            } else {
+                                (selection.1, selection.0)
+                            };
+                            let (s, e) = self
+                                .edit
+                                .renderer
+                                .buffer
+                                .current
+                                .segs
+                                .range_to_byte((lo, hi));
+                            if e.0 > s.0 {
+                                self.comment_requested_range = Some(s.0..e.0);
+                                self.toolbar.sel_menu_popup = SelectionPopup::None;
+                                ui.ctx().request_repaint();
+                            }
                         }
 
                         let more_open = self.toolbar.sel_menu_popup == SelectionPopup::More;
@@ -2412,6 +2436,39 @@ fn sel_menu_dropdown_btn(
     );
     tip_text(ui.ctx(), &resp, tip);
     resp
+}
+
+fn sel_menu_comment_btn(ui: &mut Ui, t: &crate::style::Theme, tip: &str) -> bool {
+    let icon = ui.painter().layout_no_wrap(
+        phosphor::CHAT.into(),
+        crate::style::phosphor_font_id(13.5),
+        Color32::PLACEHOLDER,
+    );
+    let lbl = GlyphonLabel::new("Comment", t.neutral_fg())
+        .role(crate::style::TypeRole::Caption)
+        .interface()
+        .build(ui.ctx());
+    let lbl_sz = lbl.size;
+    let icon_sz = icon.size();
+    let w = 7.0 + icon_sz.x + 5.0 + lbl_sz.x + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let wash = t.wash_toward_neutral_fg(t.neutral_bg_secondary(), crate::style::FG_HOVER);
+        ui.painter()
+            .rect_filled(rect, crate::style::Radius::Sm.corner(), wash);
+    }
+    ui.painter().galley(
+        Pos2::new(rect.left() + 7.0, rect.center().y - icon_sz.y * 0.5),
+        icon,
+        t.neutral_fg(),
+    );
+    lbl.paint(
+        ui.painter(),
+        Pos2::new(rect.left() + 7.0 + icon_sz.x + 5.0, rect.center().y - lbl_sz.y * 0.5),
+    );
+    tip_text(ui.ctx(), &resp, tip);
+    resp.clicked()
 }
 
 fn sel_menu_row(

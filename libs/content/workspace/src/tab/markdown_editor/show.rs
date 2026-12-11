@@ -55,6 +55,9 @@ enum EditorMenuCmd {
 /// Hand-off between [`MdEdit::pre_render`] and [`MdEdit::post_render`].
 pub struct PreRenderState {
     focused: bool,
+    /// Painter slot reserved before block rendering so open document comment
+    /// washes paint behind text and selection highlights. Filled in `post_render`.
+    comment_highlight_shape: egui::layers::ShapeIdx,
     /// Painter slot reserved before block rendering so the selection
     /// highlight paints *behind* the block content drawn afterwards
     /// (bullets, quote bars, checkboxes — painted immediately, not via
@@ -932,6 +935,7 @@ impl MdEdit {
     pub fn pre_render<'a>(
         &mut self, ui: &mut Ui, rect: Rect, id: Id, root: &'a comrak::nodes::AstNode<'a>,
     ) -> PreRenderState {
+        self.clicked_comment_thread = None;
         self.renderer.dark_mode = ui.style().visuals.dark_mode;
         self.renderer.set_viewport_height(ui.clip_rect().height());
         let prior_entered_atom = self.renderer.entered_atom;
@@ -1285,6 +1289,11 @@ impl MdEdit {
                     // below), so it can't also place the cursor or open a menu.
                     None
                 } else if response.clicked() {
+                    if !on_chrome && !self.comment_spans.is_empty() {
+                        if let Some(hit_id) = self.comment_thread_at_pos(pos) {
+                            self.clicked_comment_thread = Some(hit_id);
+                        }
+                    }
                     if cfg!(target_os = "android") && self.selection_tap(pos) {
                         self.insertion_handle_visible = true;
                         let selection = self.renderer.buffer.current.selection;
@@ -1375,12 +1384,12 @@ impl MdEdit {
             .in_progress_selection
             .map(|selection| self.renderer.snap_selection_into_table_cells(selection));
 
-        // Reserved before block content so the highlight sits behind it;
-        // see the `selection_shape` field.
+        // Reserved before block content so highlights sit behind text & markers.
+        let comment_highlight_shape = ui.painter().add(egui::Shape::Noop);
         let remote_selection_shape = ui.painter().add(egui::Shape::Noop);
         let selection_shape = ui.painter().add(egui::Shape::Noop);
 
-        PreRenderState { focused, selection_shape, remote_selection_shape }
+        PreRenderState { focused, comment_highlight_shape, selection_shape, remote_selection_shape }
     }
 
     /// Per-frame teardown that runs after block rendering: cursor /
@@ -1477,6 +1486,10 @@ impl MdEdit {
             }
         }
 
+        // Document comment span washes (behind text) + active 1.5px warm-amber underlines.
+        let active_comment_underlines =
+            self.paint_comment_spans(ui, rect, pre.comment_highlight_shape);
+
         // Remote collaborator selections, flagless carets, and C2 margin gutter avatars.
         self.paint_remote_peers(ui, rect, pre.remote_selection_shape);
 
@@ -1523,6 +1536,9 @@ impl MdEdit {
         // strikethroughs and underlines painted on top of text
         for deco in std::mem::take(&mut self.renderer.deco_lines) {
             deco.paint(ui.painter());
+        }
+        for shape in active_comment_underlines {
+            ui.painter().add(shape);
         }
         // a scrolled block's rows fade out at an edge, rules and lines and all
         for (rect, left, right) in std::mem::take(&mut self.renderer.edge_fades) {
@@ -1655,6 +1671,91 @@ impl MdEdit {
         };
 
         Some(Pos2 { x: (start_line[1].x + end_line[1].x) / 2., y: anchor_y })
+    }
+
+    /// Hit-test a pointer click against currently highlighted comment spans
+    /// without interfering with drag selection. Prefers the narrowest matching span.
+    fn comment_thread_at_pos(&self, pos: Pos2) -> Option<lb_rs::Uuid> {
+        let segs = &self.renderer.buffer.current.segs;
+        let last = segs.last_cursor_position();
+        let mut best: Option<(usize, lb_rs::Uuid)> = None;
+        for span in &self.comment_spans {
+            if span.range.start >= span.range.end {
+                continue;
+            }
+            let start_g = segs
+                .byte_to_char_floor(lb_rs::model::text::offset_types::Byte(span.range.start))
+                .clamp(0.into(), last);
+            let end_g = segs
+                .byte_to_char_ceil(lb_rs::model::text::offset_types::Byte(span.range.end))
+                .clamp(0.into(), last);
+            if start_g >= end_g {
+                continue;
+            }
+            if self.range_rects((start_g, end_g)).iter().any(|r| r.contains(pos)) {
+                let len = span.range.end - span.range.start;
+                if best.is_none_or(|(best_len, _)| len < best_len) {
+                    best = Some((len, span.thread_id));
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Paint open document comment spans behind text in a soft warm-amber wash,
+    /// returning crisp `1.5px` warm-amber underline shapes for `active` spans.
+    fn paint_comment_spans(
+        &self, ui: &Ui, rect: Rect, comment_highlight_shape: egui::layers::ShapeIdx,
+    ) -> Vec<egui::Shape> {
+        if self.comment_spans.is_empty() || self.renderer.layout.compact_card {
+            return Vec::new();
+        }
+        let segs = &self.renderer.buffer.current.segs;
+        let last = segs.last_cursor_position();
+        let theme = self.renderer.ctx.get_lb_theme();
+        let dark = theme.dark();
+        let amber = theme.fg().yellow;
+        let rest_wash = amber.gamma_multiply(if dark { 0.16 } else { 0.22 });
+        let active_wash = amber.gamma_multiply(if dark { 0.25 } else { 0.30 });
+        let underline_stroke = egui::Stroke::new(1.5, amber);
+
+        let mut washes: Vec<egui::Shape> = Vec::new();
+        let mut underlines: Vec<egui::Shape> = Vec::new();
+
+        for span in &self.comment_spans {
+            if span.range.start >= span.range.end {
+                continue;
+            }
+            let start_g = segs
+                .byte_to_char_floor(lb_rs::model::text::offset_types::Byte(span.range.start))
+                .clamp(0.into(), last);
+            let end_g = segs
+                .byte_to_char_ceil(lb_rs::model::text::offset_types::Byte(span.range.end))
+                .clamp(0.into(), last);
+            if start_g >= end_g {
+                continue;
+            }
+            let fill = if span.active { active_wash } else { rest_wash };
+            for r in self.range_rects((start_g, end_g)) {
+                if r.bottom() < rect.top() || r.top() > rect.bottom() {
+                    continue;
+                }
+                washes.push(egui::Shape::rect_filled(r, 2.0, fill));
+                if span.active {
+                    let y = r.bottom() - 0.75;
+                    underlines.push(egui::Shape::line_segment(
+                        [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
+                        underline_stroke,
+                    ));
+                }
+            }
+        }
+
+        if !washes.is_empty() {
+            ui.painter()
+                .set(comment_highlight_shape, egui::Shape::Vec(washes));
+        }
+        underlines
     }
 
     /// Paint remote collaborator selection washes, clean flagless `1.8px` vertical carets,

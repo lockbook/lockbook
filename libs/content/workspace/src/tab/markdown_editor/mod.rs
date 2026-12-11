@@ -122,6 +122,27 @@ pub struct RemotePeerCursor {
     pub editing: bool,
 }
 
+/// An open document comment's anchored text range painted behind the prose
+/// with a soft warm-amber wash at rest and a crisp `1.5px` warm-amber
+/// underline when `active`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentSpanHighlight {
+    pub thread_id: Uuid,
+    pub range: std::ops::Range<usize>,
+    pub active: bool,
+}
+
+/// Lightweight heading item exposed by [`Editor::headings`] for host-owned
+/// sidecars (e.g. Desktop's unified `U1` `Outline | Comments` aside).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineHeading {
+    pub level: u8,
+    pub text: String,
+    pub slug: String,
+    pub span: (Grapheme, Grapheme),
+    pub hidden: bool,
+}
+
 /// Which side of an offset the caret belongs to. Where a soft wrap ends one
 /// row at the offset that starts the next, upstream is the end of the first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -559,6 +580,11 @@ pub struct MdEdit {
     pub caret_moved: bool,
     /// Live collaborator cursors painted as flagless carets + `C2` margin gutter avatars.
     pub remote_peers: Vec<RemotePeerCursor>,
+    /// Open document comment spans painted behind text in warm amber.
+    pub comment_spans: Vec<CommentSpanHighlight>,
+    /// Set for one frame when the user clicks directly on a highlighted comment span
+    /// (without dragging a selection), so the host opens/focuses that thread.
+    pub clicked_comment_thread: Option<Uuid>,
     /// Left edge of the centered prose column from the current layout pass (for `C2` gutter placement).
     pub(crate) content_left_x: Option<f32>,
 }
@@ -621,6 +647,8 @@ impl MdEdit {
             cursor_last_interact: None,
             caret_moved: false,
             remote_peers: Vec::new(),
+            comment_spans: Vec::new(),
+            clicked_comment_thread: None,
             content_left_x: None,
         }
     }
@@ -710,6 +738,13 @@ pub struct Editor {
     /// so non-desktop hosts keep existing behavior; desktop binds this to its
     /// persisted `Aa` formatting bar toggle.
     pub show_desktop_toolbar: bool,
+    /// Suppresses the editor's built-in outline drawer and right-edge minimap
+    /// ticks so a host-owned multi-mode sidecar (`Outline | Comments`) can own
+    /// the right margin cleanly without duplicating chrome.
+    pub suppress_builtin_outline: bool,
+    /// Set for one frame when the user triggers `Comment` from the floating
+    /// `SM4` selection menu, carrying the selected UTF-8 byte range.
+    pub comment_requested_range: Option<std::ops::Range<usize>>,
     pub find: Find,
     pub outline: widget::outline::Outline,
 
@@ -1448,6 +1483,8 @@ impl Editor {
                 cursor_last_interact: None,
                 caret_moved: false,
                 remote_peers: Vec::new(),
+                comment_spans: Vec::new(),
+                clicked_comment_thread: None,
                 content_left_x: None,
             },
 
@@ -1483,6 +1520,8 @@ impl Editor {
 
             toolbar: Default::default(),
             show_desktop_toolbar: true,
+            suppress_builtin_outline: false,
+            comment_requested_range: None,
             outline: Default::default(),
             find: Default::default(),
 
@@ -2395,7 +2434,8 @@ impl Editor {
                 // column, and the two center together as one block.
                 let max_width = self.edit.renderer.layout.max_width;
                 let r = &self.edit.renderer;
-                let desktop_outline_elig = !r.touch_mode
+                let desktop_outline_elig = !self.suppress_builtin_outline
+                    && !r.touch_mode
                     && !self.in_preview
                     && r.has_outline()
                     && !self.embedded
@@ -2925,6 +2965,58 @@ impl Editor {
         self.card.is_some_and(|c| c.open && c.pinned) || self.outline.is_open()
     }
 
+    /// Snapshot the document's outline headings and currently active heading index
+    /// for host-owned sidecars (`Outline | Comments`).
+    pub fn headings(&mut self) -> (Vec<OutlineHeading>, Option<usize>) {
+        let arena = Arena::new();
+        let root = self.edit.renderer.reparse(&arena);
+        let caret = self.edit.renderer.buffer.current.selection.1;
+        let canvas = self.painted_canvas;
+        let caret_shown = self.edit.renderer.fragment_at_offset(caret).is_some_and(|f| {
+            !f.far && f.rect.bottom() > canvas.top() && f.rect.top() < canvas.bottom()
+        });
+        let typing = self.outline_follows_caret && caret_shown;
+        let current = if typing {
+            self.outline_rows(root)
+                .iter()
+                .rposition(|row| row.start <= caret)
+        } else {
+            self.scrolled_to_heading(root)
+        };
+        let headings = self
+            .outline_rows(root)
+            .iter()
+            .map(|row| OutlineHeading {
+                level: row.level,
+                text: row.text.clone(),
+                slug: row.slug.clone(),
+                span: row.span,
+                hidden: row.hidden,
+            })
+            .collect();
+        (headings, current)
+    }
+
+    /// Jump to an outline heading (Markdown slug or code definition span).
+    pub fn jump_to_outline_heading(&mut self, slug: &str, span: (Grapheme, Grapheme)) {
+        if self.edit.renderer.kind != Syntax::Markdown {
+            self.open_at_definition(span);
+        } else {
+            self.open_at_heading(slug);
+        }
+    }
+
+    /// Current non-empty selection as a UTF-8 byte range in the buffer text.
+    pub fn selected_byte_range(&self) -> Option<std::ops::Range<usize>> {
+        let sel = self.edit.renderer.buffer.current.selection;
+        if sel.0 == sel.1 {
+            return None;
+        }
+        let (lo, hi) = if sel.0 <= sel.1 { (sel.0, sel.1) } else { (sel.1, sel.0) };
+        let (s, e) = self.edit.renderer.buffer.current.segs.range_to_byte((lo, hi));
+        (e.0 > s.0).then_some(s.0..e.0)
+    }
+
     /// The outline: ambient `OL1` edge minimap ticks + hover flyout when unpinned,
     /// pinning cleanly into the `OL2` borderless margin rail (or floating card on narrow panes).
     fn show_outline<'a>(&mut self, ui: &mut Ui, root: &'a AstNode<'a>, canvas: Rect) {
@@ -2934,7 +3026,7 @@ impl Editor {
         let r = &self.edit.renderer;
         self.outline_offered =
             r.has_outline() && r.interactive && !self.in_preview && !self.embedded;
-        if !self.outline_offered {
+        if self.suppress_builtin_outline || !self.outline_offered {
             self.outline.dismiss_flyout();
             return;
         }

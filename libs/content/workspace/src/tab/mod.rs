@@ -132,15 +132,29 @@ pub enum Fragment {
     Text(std::ops::Range<usize>),
     /// Text selected: a search hit, a placeholder to type over.
     Selection(std::ops::Range<usize>),
+    /// W3C Text-Fragment anchor (`#:~:text=[prefix-,]textStart[,textEnd][,-suffix]`).
+    TextFragment {
+        prefix: Option<String>,
+        text_start: String,
+        text_end: Option<String>,
+        suffix: Option<String>,
+    },
 }
 
 impl Fragment {
-    /// A fragment as a URL writes it: `page=3` names a pdf's third page, a
-    /// uuid a chat's entry, anything else a heading. Empty names nothing.
+    /// A fragment as a URL writes it: `:~:text=…` names a W3C Text Fragment,
+    /// `page=3` names a pdf's third page, a uuid a chat's entry, anything else
+    /// a heading. Empty names nothing.
     pub fn from_url(fragment: &str) -> Option<Self> {
         let fragment = fragment.trim_start_matches('#');
         if fragment.is_empty() {
             return None;
+        }
+        if let Some(directive) = fragment.strip_prefix(":~:text=") {
+            return parse_text_fragment_directive(directive);
+        }
+        if let Some((_, directive)) = fragment.split_once(":~:text=") {
+            return parse_text_fragment_directive(directive);
         }
         if let Some(page) = fragment
             .strip_prefix("page=")
@@ -154,10 +168,446 @@ impl Fragment {
         Some(Self::Heading(fragment.into()))
     }
 
-    /// A place outlives the app; a text range is a moment and is never
+    /// A place outlives the app; a raw byte range is a moment and is never
     /// written down.
     pub fn persists(&self) -> bool {
-        matches!(self, Self::Heading(_) | Self::Page(_) | Self::Entry(_))
+        matches!(
+            self,
+            Self::Heading(_) | Self::Page(_) | Self::Entry(_) | Self::TextFragment { .. }
+        )
+    }
+}
+
+/// Percent-encode a single W3C Text-Fragment term, escaping `-`, `,`, `&`,
+/// whitespace, `%`, `#`, and non-ASCII bytes so delimiters never collide.
+fn encode_text_fragment_term(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for b in term.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_text_fragment_term(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn format_text_fragment(
+    prefix: Option<&str>, text_start: &str, text_end: Option<&str>, suffix: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if let Some(p) = prefix.filter(|p| !p.is_empty()) {
+        parts.push(format!("{}-", encode_text_fragment_term(p)));
+    }
+    parts.push(encode_text_fragment_term(text_start));
+    if let Some(te) = text_end.filter(|t| !t.is_empty()) {
+        parts.push(encode_text_fragment_term(te));
+    }
+    if let Some(s) = suffix.filter(|s| !s.is_empty()) {
+        parts.push(format!("-{}", encode_text_fragment_term(s)));
+    }
+    format!(":~:text={}", parts.join(","))
+}
+
+fn parse_text_fragment_directive(directive: &str) -> Option<Fragment> {
+    let first = directive.split('&').next()?;
+    if first.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = first.split(',').collect();
+    if parts.is_empty() {
+        return None;
+    }
+
+    let prefix = if parts.len() > 1 {
+        if let Some(raw_prefix) = parts[0].strip_suffix('-') {
+            parts.remove(0);
+            let decoded = decode_text_fragment_term(raw_prefix)?;
+            (!decoded.is_empty()).then_some(decoded)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let suffix = if parts.len() > 1 {
+        if let Some(raw_suffix) = parts.last().and_then(|s| s.strip_prefix('-')) {
+            parts.pop();
+            let decoded = decode_text_fragment_term(raw_suffix)?;
+            (!decoded.is_empty()).then_some(decoded)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if parts.is_empty() || parts.len() > 2 {
+        return None;
+    }
+
+    let text_start = decode_text_fragment_term(parts[0])?;
+    if text_start.is_empty() {
+        return None;
+    }
+    let text_end = if parts.len() == 2 {
+        let decoded = decode_text_fragment_term(parts[1])?;
+        if decoded.is_empty() {
+            return None;
+        }
+        Some(decoded)
+    } else {
+        None
+    };
+
+    Some(Fragment::TextFragment { prefix, text_start, text_end, suffix })
+}
+
+/// Resolve a W3C Text-Fragment anchor against `doc`, returning the matched
+/// UTF-8 byte range.
+///
+/// Matches `prefix + text_start [.. text_end] + suffix` first, falls back to
+/// relaxed whitespace/single-sided context or a unique `text_start` match when
+/// surrounding context shifted slightly, and returns `None` if the anchored
+/// text was edited away or deleted (or remains ambiguous after context loss).
+pub fn resolve_text_fragment(
+    doc: &str, prefix: Option<&str>, text_start: &str, text_end: Option<&str>,
+    suffix: Option<&str>,
+) -> Option<std::ops::Range<usize>> {
+    if doc.is_empty() || text_start.is_empty() {
+        return None;
+    }
+
+    let text_end = text_end.filter(|s| !s.is_empty());
+    let prefix = prefix.filter(|s| !s.is_empty());
+    let suffix = suffix.filter(|s| !s.is_empty());
+
+    let mut candidates: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel) = doc[search_from..].find(text_start) {
+        let start = search_from + rel;
+        let after_start = start + text_start.len();
+        if let Some(te) = text_end {
+            if let Some(end_rel) = doc[after_start..].find(te) {
+                candidates.push(start..(after_start + end_rel + te.len()));
+            }
+        } else {
+            candidates.push(start..after_start);
+        }
+        // Advance by one UTF-8 character so overlapping occurrences are considered.
+        let step = doc[start..].chars().next().map_or(1, char::len_utf8);
+        search_from = start + step;
+        if search_from > doc.len() {
+            break;
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let exact_prefix = |r: &std::ops::Range<usize>, p: &str| doc[..r.start].ends_with(p);
+    let exact_suffix = |r: &std::ops::Range<usize>, s: &str| doc[r.end..].starts_with(s);
+    let relaxed_prefix = |r: &std::ops::Range<usize>, p: &str| {
+        let pt = p.trim();
+        !pt.is_empty() && doc[..r.start].trim_end().ends_with(pt)
+    };
+    let relaxed_suffix = |r: &std::ops::Range<usize>, s: &str| {
+        let st = s.trim();
+        !st.is_empty() && doc[r.end..].trim_start().starts_with(st)
+    };
+
+    // Pass 1: exact context match.
+    match (prefix, suffix) {
+        (Some(p), Some(s)) => {
+            if let Some(r) = candidates
+                .iter()
+                .find(|r| exact_prefix(r, p) && exact_suffix(r, s))
+            {
+                return Some(r.clone());
+            }
+        }
+        (Some(p), None) => {
+            if let Some(r) = candidates.iter().find(|r| exact_prefix(r, p)) {
+                return Some(r.clone());
+            }
+        }
+        (None, Some(s)) => {
+            if let Some(r) = candidates.iter().find(|r| exact_suffix(r, s)) {
+                return Some(r.clone());
+            }
+        }
+        (None, None) => {
+            return Some(candidates[0].clone());
+        }
+    }
+
+    // Pass 2: relaxed whitespace context match on both sides.
+    if let (Some(p), Some(s)) = (prefix, suffix) {
+        if let Some(r) = candidates
+            .iter()
+            .find(|r| relaxed_prefix(r, p) && relaxed_suffix(r, s))
+        {
+            return Some(r.clone());
+        }
+    }
+
+    // Pass 3: one surviving side (e.g. an edit changed the word after the quote
+    // while the prefix stayed intact) when that side uniquely identifies a match.
+    if let Some(p) = prefix {
+        let hits: Vec<_> = candidates.iter().filter(|r| exact_prefix(r, p)).collect();
+        if hits.len() == 1 {
+            return Some(hits[0].clone());
+        }
+        let relaxed_hits: Vec<_> = candidates.iter().filter(|r| relaxed_prefix(r, p)).collect();
+        if relaxed_hits.len() == 1 {
+            return Some(relaxed_hits[0].clone());
+        }
+    }
+    if let Some(s) = suffix {
+        let hits: Vec<_> = candidates.iter().filter(|r| exact_suffix(r, s)).collect();
+        if hits.len() == 1 {
+            return Some(hits[0].clone());
+        }
+        let relaxed_hits: Vec<_> = candidates.iter().filter(|r| relaxed_suffix(r, s)).collect();
+        if relaxed_hits.len() == 1 {
+            return Some(relaxed_hits[0].clone());
+        }
+    }
+
+    // Pass 4: surrounding context shifted, but the quoted text is unique in `doc`.
+    if candidates.len() == 1 {
+        return Some(candidates[0].clone());
+    }
+
+    None
+}
+
+fn floor_char_boundary_idx(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary_idx(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn trailing_words(before: &str, n_words: usize) -> Option<String> {
+    if n_words == 0 || before.is_empty() {
+        return None;
+    }
+    let bytes = before.as_bytes();
+    let mut i = bytes.len();
+    let mut words = 0usize;
+    let mut in_word = false;
+    while i > 0 {
+        let prev_i = floor_char_boundary_idx(before, i - 1);
+        let ch = before[prev_i..i].chars().next()?;
+        let is_ws = ch.is_whitespace();
+        if is_ws {
+            if in_word {
+                words += 1;
+                if words >= n_words {
+                    break;
+                }
+                in_word = false;
+            }
+            if ch == '\n' && words > 0 {
+                break;
+            }
+        } else {
+            in_word = true;
+        }
+        i = prev_i;
+    }
+    let slice = &before[i..];
+    (!slice.is_empty()).then(|| slice.to_string())
+}
+
+fn leading_words(after: &str, n_words: usize) -> Option<String> {
+    if n_words == 0 || after.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let mut words = 0usize;
+    let mut in_word = false;
+    for (idx, ch) in after.char_indices() {
+        let is_ws = ch.is_whitespace();
+        if is_ws {
+            if in_word {
+                words += 1;
+                if words >= n_words {
+                    i = idx;
+                    break;
+                }
+                in_word = false;
+            }
+            if ch == '\n' && words > 0 {
+                i = idx;
+                break;
+            }
+        } else {
+            in_word = true;
+        }
+        i = idx + ch.len_utf8();
+    }
+    let slice = &after[..i];
+    (!slice.is_empty()).then(|| slice.to_string())
+}
+
+/// Build a [`Fragment::TextFragment`] for `range` in `doc` with the minimal
+/// disambiguating `prefix` / `suffix` context needed to anchor duplicate
+/// phrases uniquely.
+pub fn build_text_fragment(doc: &str, range: std::ops::Range<usize>) -> Fragment {
+    let start = floor_char_boundary_idx(doc, range.start.min(range.end));
+    let end = ceil_char_boundary_idx(doc, range.start.max(range.end));
+    let target = start..end;
+    let selected = &doc[start..end];
+    if selected.is_empty() {
+        return Fragment::TextFragment {
+            prefix: None,
+            text_start: String::new(),
+            text_end: None,
+            suffix: None,
+        };
+    }
+
+    // For long or multi-line selections, prefer compact `text_start,text_end`
+    // endpoints if they resolve back to the exact range; otherwise keep the
+    // full selection as `text_start`.
+    let candidate_pairs: Vec<(String, Option<String>)> =
+        if selected.len() > 120 || selected.contains('\n') {
+            let head = leading_words(selected, 5).unwrap_or_default();
+            let tail = trailing_words(selected, 5).unwrap_or_default();
+            if !head.is_empty()
+                && !tail.is_empty()
+                && head.len() + tail.len() < selected.len()
+            {
+                vec![(head, Some(tail)), (selected.to_string(), None)]
+            } else {
+                vec![(selected.to_string(), None)]
+            }
+        } else {
+            vec![(selected.to_string(), None)]
+        };
+
+    let before = &doc[..start];
+    let after = &doc[end..];
+    const CONTEXT_STEPS: &[(usize, usize)] = &[
+        (0, 0),
+        (1, 0),
+        (0, 1),
+        (1, 1),
+        (2, 1),
+        (1, 2),
+        (2, 2),
+        (3, 2),
+        (2, 3),
+        (3, 3),
+        (4, 3),
+        (3, 4),
+        (4, 4),
+        (6, 6),
+        (8, 8),
+    ];
+
+    for (text_start, text_end) in &candidate_pairs {
+        // Count how many places in `doc` match `(text_start, text_end)` without context.
+        let mut raw_hits: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut from = 0;
+        while let Some(rel) = doc[from..].find(text_start.as_str()) {
+            let s = from + rel;
+            let after = s + text_start.len();
+            if let Some(te) = text_end.as_deref() {
+                if let Some(erel) = doc[after..].find(te) {
+                    raw_hits.push(s..(after + erel + te.len()));
+                }
+            } else {
+                raw_hits.push(s..after);
+            }
+            let step = doc[s..].chars().next().map_or(1, char::len_utf8);
+            from = s + step;
+            if from > doc.len() {
+                break;
+            }
+        }
+
+        let steps: &[(usize, usize)] = if raw_hits.len() <= 1 {
+            CONTEXT_STEPS
+        } else {
+            // Multiple occurrences exist: always capture disambiguating context
+            // even for the first occurrence so edits above never jump to the wrong copy.
+            &CONTEXT_STEPS[1..]
+        };
+
+        for &(p_words, s_words) in steps {
+            let prefix = trailing_words(before, p_words);
+            let suffix = leading_words(after, s_words);
+            let exact_matches: Vec<_> = raw_hits
+                .iter()
+                .filter(|r| {
+                    prefix
+                        .as_deref()
+                        .is_none_or(|p| doc[..r.start].ends_with(p))
+                        && suffix
+                            .as_deref()
+                            .is_none_or(|s| doc[r.end..].starts_with(s))
+                })
+                .collect();
+            if exact_matches.len() == 1
+                && exact_matches[0] == &target
+                && resolve_text_fragment(
+                    doc,
+                    prefix.as_deref(),
+                    text_start,
+                    text_end.as_deref(),
+                    suffix.as_deref(),
+                ) == Some(target.clone())
+            {
+                return Fragment::TextFragment {
+                    prefix,
+                    text_start: text_start.clone(),
+                    text_end: text_end.clone(),
+                    suffix,
+                };
+            }
+        }
+    }
+
+    Fragment::TextFragment {
+        prefix: trailing_words(before, 4),
+        text_start: selected.to_string(),
+        text_end: None,
+        suffix: leading_words(after, 4),
     }
 }
 
@@ -245,6 +695,19 @@ impl Place {
                     }
                     Some(Fragment::Page(page)) => format!("#page={}", page.saturating_add(1)),
                     Some(Fragment::Entry(entry)) => format!("#{entry}"),
+                    Some(Fragment::TextFragment { prefix, text_start, text_end, suffix })
+                        if !text_start.is_empty() =>
+                    {
+                        format!(
+                            "#{}",
+                            format_text_fragment(
+                                prefix.as_deref(),
+                                text_start,
+                                text_end.as_deref(),
+                                suffix.as_deref(),
+                            )
+                        )
+                    }
                     _ => String::new(),
                 };
                 Some(format!("{}{fragment}", file_url(*id)?))
@@ -1035,6 +1498,20 @@ impl TabContent {
                     Some(Fragment::Heading(slug)) => md.open_at_heading(slug),
                     Some(Fragment::Text(range)) => md.open_at_text(range.clone()),
                     Some(Fragment::Selection(range)) => md.open_navigate(range.clone()),
+                    Some(Fragment::TextFragment { prefix, text_start, text_end, suffix }) => {
+                        let resolved = resolve_text_fragment(
+                            &md.edit.renderer.buffer.current.text,
+                            prefix.as_deref(),
+                            text_start,
+                            text_end.as_deref(),
+                            suffix.as_deref(),
+                        );
+                        if let Some(range) = resolved {
+                            md.open_at_text(range);
+                        } else {
+                            md.open_at_top();
+                        }
+                    }
                     Some(Fragment::Page(_) | Fragment::Entry(_)) => {}
                     None => md.open_at_top(),
                 }
@@ -2066,5 +2543,136 @@ mod nav_tests {
         let sessions: Vec<Session> = dests.into_iter().map(Session::new).collect();
         assert_eq!(sessions[0].place.dest, dest);
         assert!(sessions[0].back.is_empty());
+    }
+
+    #[test]
+    fn text_fragment_url_round_trip_with_special_chars() {
+        let id = Uuid::from_u128(99);
+        let cases = vec![
+            Fragment::TextFragment {
+                prefix: None,
+                text_start: "server-ordered sequence numbers".into(),
+                text_end: None,
+                suffix: None,
+            },
+            Fragment::TextFragment {
+                prefix: Some("edits via ".into()),
+                text_start: "server-ordered, high-throughput & safe".into(),
+                text_end: Some("wall clocks.".into()),
+                suffix: Some(" — end".into()),
+            },
+            Fragment::TextFragment {
+                prefix: Some("a-b,c&d ".into()),
+                text_start: "100% café 日本語".into(),
+                text_end: None,
+                suffix: Some("-tail,end&more".into()),
+            },
+        ];
+
+        for frag in cases {
+            assert!(frag.persists());
+            let place = Place::at(Destination::File(id), Some(frag.clone()));
+            let url = place.to_url().expect("text fragment url");
+            assert!(url.contains("#:~:text="), "{url}");
+            assert_eq!(Place::from_url(&url), Some(place.clone()));
+
+            let ext = place
+                .to_url_with(|u| Some(format!("https://app.lockbook.net/open/{u}")))
+                .expect("external text fragment url");
+            assert_eq!(Place::from_url(&ext), Some(place));
+        }
+
+        // Empty or malformed directives are rejected cleanly.
+        assert_eq!(Fragment::from_url(":~:text="), None);
+        assert_eq!(Fragment::from_url(":~:text=a,b,c"), None);
+    }
+
+    #[test]
+    fn build_and_resolve_text_fragment_unique_duplicate_and_stale() {
+        let doc = "Sync Protocol\n\nClients push encrypted deltas and resolve concurrent edits via server-ordered sequence numbers rather than local device wall clocks.\n\nConflict Resolution\n\nWhen two devices diverge offline, server-ordered sequence numbers keep tombstones ordered deterministically.";
+
+        // 1. Unique phrase: no prefix/suffix needed.
+        let unique = "local device wall clocks";
+        let unique_start = doc.find(unique).unwrap();
+        let unique_range = unique_start..(unique_start + unique.len());
+        let frag = build_text_fragment(doc, unique_range.clone());
+        match &frag {
+            Fragment::TextFragment { prefix, text_start, text_end, suffix } => {
+                assert_eq!(prefix, &None);
+                assert_eq!(text_start, unique);
+                assert_eq!(text_end, &None);
+                assert_eq!(suffix, &None);
+                assert_eq!(
+                    resolve_text_fragment(
+                        doc,
+                        prefix.as_deref(),
+                        text_start,
+                        text_end.as_deref(),
+                        suffix.as_deref(),
+                    ),
+                    Some(unique_range)
+                );
+            }
+            other => panic!("expected TextFragment, got {other:?}"),
+        }
+
+        // 2. Duplicate phrase: captures minimal disambiguating context for each occurrence.
+        let dup = "server-ordered sequence numbers";
+        let first_start = doc.find(dup).unwrap();
+        let first_range = first_start..(first_start + dup.len());
+        let second_start = doc[first_range.end..].find(dup).unwrap() + first_range.end;
+        let second_range = second_start..(second_start + dup.len());
+
+        let frag_first = build_text_fragment(doc, first_range.clone());
+        let frag_second = build_text_fragment(doc, second_range.clone());
+        assert_ne!(frag_first, frag_second);
+
+        if let Fragment::TextFragment { prefix, text_start, text_end, suffix } = &frag_first {
+            assert!(prefix.is_some() || suffix.is_some());
+            assert_eq!(
+                resolve_text_fragment(
+                    doc,
+                    prefix.as_deref(),
+                    text_start,
+                    text_end.as_deref(),
+                    suffix.as_deref(),
+                ),
+                Some(first_range.clone())
+            );
+        }
+        if let Fragment::TextFragment { prefix, text_start, text_end, suffix } = &frag_second {
+            assert!(prefix.is_some() || suffix.is_some());
+            assert_eq!(
+                resolve_text_fragment(
+                    doc,
+                    prefix.as_deref(),
+                    text_start,
+                    text_end.as_deref(),
+                    suffix.as_deref(),
+                ),
+                Some(second_range.clone())
+            );
+        }
+
+        // 3. Unique phrase survives slight surrounding context edits.
+        let slightly_edited = "Completely new intro before local device wall clocks and new outro.";
+        let expected_start = slightly_edited.find(unique).unwrap();
+        assert_eq!(
+            resolve_text_fragment(
+                slightly_edited,
+                Some("rather than "),
+                unique,
+                None,
+                Some("."),
+            ),
+            Some(expected_start..(expected_start + unique.len()))
+        );
+
+        // 4. Stale / edited-away / deleted text returns None.
+        let edited_away = doc.replace("local device wall clocks", "monotonic Lamport clocks");
+        assert_eq!(
+            resolve_text_fragment(&edited_away, Some("rather than "), unique, None, Some(".")),
+            None
+        );
     }
 }
