@@ -157,6 +157,21 @@ impl Lb {
         })
     }
 
+    /// Return the decrypted symmetric `AESKey` for a file (resolving links to their target).
+    pub fn doc_key(&self, id: Uuid) -> LbResult<crate::model::crypto::AESKey> {
+        use crate::model::{file_like::FileLike, tree_like::TreeLike};
+        self.block_on(async {
+            let tx = self.lb.ro_tx().await;
+            let db = tx.db();
+            let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
+            let id = match tree.find(&id)?.file_type() {
+                FileType::Document | FileType::Folder => id,
+                FileType::Link { target } => target,
+            };
+            tree.decrypt_key(&id, &self.lb.keychain)
+        })
+    }
+
     pub fn write_document(&self, id: Uuid, content: &[u8]) -> LbResult<()> {
         self.block_on(self.lb.write_document(id, content))
     }

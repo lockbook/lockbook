@@ -46,6 +46,7 @@ struct DocActivityInput {
     rel_path: String,
     last_modified_ms: i64,
     last_modified_by: String,
+    is_shared: bool,
     file_color: Option<FileColor>,
     governing_folder_id: Uuid,
     governing_folder_name: String,
@@ -113,7 +114,7 @@ struct ActivityDataset {
 
 /// Cached asynchronous activity state stored on [`ShellApp`].
 pub struct ActivityViewState {
-    cached_key: Option<(Uuid, u64)>,
+    cached_key: Option<(Uuid, u64, u64)>,
     gen: Arc<AtomicU64>,
     loading: Arc<AtomicBool>,
     result: Arc<Mutex<Option<(u64, ActivityDataset)>>>,
@@ -135,10 +136,13 @@ impl Default for ActivityViewState {
 }
 
 impl ActivityViewState {
-    /// Ensure background activity loading is scheduled for `(folder_id, files_epoch)`
+    /// Ensure background activity loading is scheduled for `(folder_id, files_epoch, history_epoch)`
     /// and absorb completed results with zero IO on the UI thread.
+    #[allow(clippy::too_many_arguments)]
     fn sync_worker(
         &mut self, app_ready: &crate::shell::session::Ready,
+        shadow_store: crate::shell::shadow_history::ShadowHistoryStore,
+        remote: Option<crate::shell::dev_sidecar::SidecarHistoryRemote>, history_epoch: u64,
         local_colors: &BTreeMap<Uuid, FileColor>, local_archived: &BTreeSet<Uuid>,
         folder_id: Uuid, ctx: &egui::Context,
     ) {
@@ -152,12 +156,15 @@ impl ActivityViewState {
             }
         }
 
-        let key = (folder_id, app_ready.files_epoch);
+        let key = (folder_id, app_ready.files_epoch, history_epoch);
         if self.cached_key == Some(key) {
             return;
         }
+        let folder_changed = self.cached_key.is_none_or(|(prev_f, _, _)| prev_f != folder_id);
         self.cached_key = Some(key);
-        self.selected_day = None;
+        if folder_changed {
+            self.selected_day = None;
+        }
 
         let next_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.loading.store(true, Ordering::SeqCst);
@@ -181,67 +188,67 @@ impl ActivityViewState {
         let result_ref = Arc::clone(&self.result);
 
         thread::spawn(move || {
+            let query: Vec<(Uuid, bool, String)> = docs
+                .iter()
+                .map(|d| (d.id, d.is_shared, d.last_modified_by.clone()))
+                .collect();
+            let summaries_map = crate::shell::shadow_history::load_unified_summaries(
+                &core,
+                &shadow_store,
+                remote.as_ref(),
+                &query,
+            );
+            if gen_ref.load(Ordering::SeqCst) != next_gen {
+                return;
+            }
+
             let mut sessions = Vec::new();
             for doc in docs {
                 if gen_ref.load(Ordering::SeqCst) != next_gen {
                     return;
                 }
-                match core.doc_history(doc.id) {
-                    Ok(hist) if !hist.entries.is_empty() => {
-                        let raw_edits: Vec<RawDocEdit> = hist
-                            .entries
-                            .iter()
-                            .map(|replayed| {
-                                let author = if !replayed.name.trim().is_empty() {
-                                    replayed.name.clone()
-                                } else {
-                                    doc.last_modified_by.clone()
-                                };
-                                let (added, removed) = count_edit_lines(&replayed.edits);
-                                RawDocEdit {
-                                    seq: replayed.entry.seq,
-                                    timestamp_ms: replayed.entry.version.timestamped_value.timestamp,
-                                    author,
-                                    lines_added: added,
-                                    lines_removed: removed,
-                                }
-                            })
-                            .collect();
-                        let grouped = group_doc_entries_into_sessions(
-                            doc.id,
-                            &doc.name,
-                            &doc.rel_path,
-                            doc.governing_folder_id,
-                            &doc.governing_folder_name,
-                            doc.governing_folder_color,
-                            doc.file_color,
-                            &raw_edits,
-                            SESSION_IDLE_GAP_MS,
-                        );
-                        sessions.extend(grouped);
-                    }
-                    _ => {
-                        if doc.last_modified_ms > 0 {
-                            sessions.push(ActivitySession {
-                                file_id: doc.id,
-                                file_name: doc.name,
-                                rel_path: doc.rel_path,
-                                author: doc.last_modified_by,
-                                from_seq: None,
-                                to_seq: None,
-                                started_at_ms: doc.last_modified_ms,
-                                ended_at_ms: doc.last_modified_ms,
-                                edit_count: 1,
-                                lines_added: 0,
-                                lines_removed: 0,
-                                governing_folder_id: doc.governing_folder_id,
-                                governing_folder_name: doc.governing_folder_name,
-                                governing_folder_color: doc.governing_folder_color,
-                                file_color: doc.file_color,
-                                is_legacy: true,
-                            });
-                        }
-                    }
+                if let Some(summaries) = summaries_map.get(&doc.id).filter(|v| !v.is_empty()) {
+                    let raw_edits: Vec<RawDocEdit> = summaries
+                        .iter()
+                        .map(|s| RawDocEdit {
+                            seq: s.seq,
+                            timestamp_ms: s.timestamp_ms,
+                            author: s.author.clone(),
+                            lines_added: s.lines_added,
+                            lines_removed: s.lines_removed,
+                        })
+                        .collect();
+                    let grouped = group_doc_entries_into_sessions(
+                        doc.id,
+                        &doc.name,
+                        &doc.rel_path,
+                        doc.governing_folder_id,
+                        &doc.governing_folder_name,
+                        doc.governing_folder_color,
+                        doc.file_color,
+                        &raw_edits,
+                        SESSION_IDLE_GAP_MS,
+                    );
+                    sessions.extend(grouped);
+                } else if doc.last_modified_ms > 0 {
+                    sessions.push(ActivitySession {
+                        file_id: doc.id,
+                        file_name: doc.name,
+                        rel_path: doc.rel_path,
+                        author: doc.last_modified_by,
+                        from_seq: None,
+                        to_seq: None,
+                        started_at_ms: doc.last_modified_ms,
+                        ended_at_ms: doc.last_modified_ms,
+                        edit_count: 1,
+                        lines_added: 0,
+                        lines_removed: 0,
+                        governing_folder_id: doc.governing_folder_id,
+                        governing_folder_name: doc.governing_folder_name,
+                        governing_folder_color: doc.governing_folder_color,
+                        file_color: doc.file_color,
+                        is_legacy: true,
+                    });
                 }
             }
 
@@ -262,22 +269,6 @@ impl ActivityViewState {
             }
         });
     }
-}
-
-fn count_edit_lines(edits: &[lb::io::documents::history::Edit]) -> (usize, usize) {
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    for edit in edits {
-        if !edit.inserted.is_empty() {
-            let nl = edit.inserted.iter().filter(|&&b| b == b'\n').count();
-            added += nl.max(1);
-        }
-        if !edit.removed.is_empty() {
-            let nl = edit.removed.iter().filter(|&&b| b == b'\n').count();
-            removed += nl.max(1);
-        }
-    }
-    (added, removed)
 }
 
 fn collect_descendant_doc_inputs(
@@ -375,12 +366,14 @@ fn collect_descendant_doc_inputs(
             "you".to_string()
         };
 
+        let is_shared = crate::shell::dev_sidecar::PresenceStore::is_file_shared(files, f.id);
         out.push(DocActivityInput {
             id: f.id,
             name: f.name.clone(),
             rel_path,
             last_modified_ms: f.last_modified as i64,
             last_modified_by: author,
+            is_shared,
             file_color,
             governing_folder_id: gov_id,
             governing_folder_name: gov_name,
@@ -618,11 +611,22 @@ pub fn show(
         .map(|r| r.workspace.cfg.get_column_width())
         .unwrap_or(900.0);
 
+    let shadow_store = app.shadow_history_store();
+    let remote = app.sidecar_history_remote();
+    let history_epoch = app.history_epoch;
     if let Some(ready) = app.session.ready() {
         let local_colors = &app.settings.local_file_colors;
         let local_archived = &app.settings.local_archived;
-        app.activity_view
-            .sync_worker(ready, local_colors, local_archived, folder_id, ui.ctx());
+        app.activity_view.sync_worker(
+            ready,
+            shadow_store,
+            remote,
+            history_epoch,
+            local_colors,
+            local_archived,
+            folder_id,
+            ui.ctx(),
+        );
     } else {
         claim(ui, rect);
         return;

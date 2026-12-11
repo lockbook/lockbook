@@ -19,6 +19,7 @@ pub mod ops;
 pub mod prefs;
 pub mod session;
 pub mod settings;
+pub mod shadow_history;
 mod settings_account;
 mod settings_storage;
 mod sheet_backup_key;
@@ -226,6 +227,14 @@ pub struct ShellApp {
     pub(crate) last_sidebar_rect: Option<egui::Rect>,
     /// Optional background `dev_sidecar` client for presence + temporary meta overlay sync.
     pub dev_sidecar: Option<dev_sidecar::DevSidecarClient>,
+    /// Local shadow document history store (disk-backed `<writeable_path>/shadow_history`).
+    pub shadow_history: Option<shadow_history::ShadowHistoryStore>,
+    /// Dedicated off-thread worker capturing document saves & baselines into `shadow_history`.
+    shadow_recorder: Option<shadow_history::ShadowHistoryRecorder>,
+    /// Document IDs whose initial pre-edit baseline check has already been enqueued this session.
+    shadow_seeded_docs: std::collections::HashSet<Uuid>,
+    /// Monotonic counter bumped whenever local shadow history or remote `dev_sidecar` history updates.
+    pub history_epoch: u64,
     /// Last instant local text edits were observed in the active Markdown note (for `Editing` state).
     dev_sidecar_edit_at: Option<std::time::Instant>,
     /// Last `(file_id, text_seq)` observed for detecting active typing.
@@ -325,6 +334,10 @@ impl Default for ShellApp {
             last_folder_canvas_rect: None,
             last_sidebar_rect: None,
             dev_sidecar: None,
+            shadow_history: None,
+            shadow_recorder: None,
+            shadow_seeded_docs: std::collections::HashSet::new(),
+            history_epoch: 0,
             dev_sidecar_edit_at: None,
             dev_sidecar_last_doc_seq: None,
         }
@@ -466,12 +479,23 @@ impl ShellApp {
             if self.lb_rx.is_none() {
                 self.lb_rx = Some(r.workspace.core.subscribe());
             }
+            if self.shadow_history.is_none() {
+                let store = shadow_history::ShadowHistoryStore::from_core(&r.workspace.core);
+                let recorder = shadow_history::ShadowHistoryRecorder::start(
+                    r.workspace.core.clone(),
+                    store.clone(),
+                    ctx.clone(),
+                );
+                self.shadow_history = Some(store);
+                self.shadow_recorder = Some(recorder);
+            }
             if !self.attachment_overlay_synced {
                 self.sync_attachment_folders_to_cache();
                 self.attachment_overlay_synced = true;
             }
         }
         self.drain_events();
+        self.poll_shadow_history();
         self.tick_dev_sidecar(ctx);
         self.process_keys(ctx);
         if self.product_open() {
@@ -839,6 +863,71 @@ impl ShellApp {
         }
     }
 
+    /// Clone the active local shadow history store (falling back to an in-memory store before Ready).
+    pub(crate) fn shadow_history_store(&self) -> shadow_history::ShadowHistoryStore {
+        self.shadow_history
+            .clone()
+            .unwrap_or_else(shadow_history::ShadowHistoryStore::in_memory)
+    }
+
+    /// Return a cloneable remote query handle when `dev_sidecar` is live-connected.
+    pub(crate) fn sidecar_history_remote(&self) -> Option<dev_sidecar::SidecarHistoryRemote> {
+        self.dev_sidecar
+            .as_ref()
+            .and_then(dev_sidecar::DevSidecarClient::history_remote)
+    }
+
+    /// Absorb completed background shadow history writes, forward encrypted shared-file
+    /// snapshots to `dev_sidecar`, and seed a one-time pre-edit baseline when opening a document.
+    fn poll_shadow_history(&mut self) {
+        let recorded = self
+            .shadow_recorder
+            .as_ref()
+            .map(shadow_history::ShadowHistoryRecorder::drain_recorded)
+            .unwrap_or_default();
+        if !recorded.is_empty() {
+            self.history_epoch = self.history_epoch.wrapping_add(1);
+            if let Some(sidecar) = &self.dev_sidecar {
+                for ev in recorded {
+                    if let Some(req) = ev.sidecar_append {
+                        sidecar.send_doc_history_append(req);
+                    }
+                }
+            }
+        }
+
+        // Seed initial pre-edit baseline off-thread the first time a document is opened
+        // so the very first edit on an existing prod v1 document has a real before/after diff.
+        if let (Some(ready), Some(recorder)) = (self.session.ready(), &self.shadow_recorder) {
+            if let Some(workspace_rs::tab::Destination::File(doc_id)) =
+                ready.workspace.current_dest()
+            {
+                let doc_id = *doc_id;
+                if self.shadow_seeded_docs.insert(doc_id) {
+                    let seed_info = {
+                        let files = ready.workspace.files.read().unwrap();
+                        files
+                            .get_by_id(doc_id)
+                            .filter(|f| f.is_document())
+                            .map(|f| {
+                                let author = if !f.last_modified_by.trim().is_empty() {
+                                    f.last_modified_by.clone()
+                                } else {
+                                    ready.workspace.account.username.clone()
+                                };
+                                let is_shared =
+                                    dev_sidecar::PresenceStore::is_file_shared(&*files, doc_id);
+                                (author, f.last_modified as i64, is_shared)
+                            })
+                    };
+                    if let Some((author, ts, is_shared)) = seed_info {
+                        recorder.enqueue_seed_baseline(doc_id, author, ts, is_shared);
+                    }
+                }
+            }
+        }
+    }
+
     /// Drive the background `dev_sidecar` client: manage connection lifecycle,
     /// drain incoming presence / meta-overlay SSE events, and publish privacy-gated
     /// heartbeats for the active shared file or folder.
@@ -876,16 +965,27 @@ impl ShellApp {
             }
         }
 
-        // Drain incoming SSE events (presence + temporary meta overlay).
+        let was_connected = self
+            .dev_sidecar
+            .as_ref()
+            .is_some_and(|c| c.status == dev_sidecar::SidecarStatus::Connected);
+
+        // Drain incoming SSE events (presence + temporary meta overlay + doc history).
         let events = self
             .dev_sidecar
             .as_mut()
             .map(dev_sidecar::DevSidecarClient::drain_events)
             .unwrap_or_default();
 
+        let is_connected_now = self
+            .dev_sidecar
+            .as_ref()
+            .is_some_and(|c| c.status == dev_sidecar::SidecarStatus::Connected);
+
         let mut settings_changed = false;
         let mut attachments_changed = false;
         let mut files_epoch_bump = false;
+        let mut history_epoch_bump = !was_connected && is_connected_now;
 
         let apply_overlay = |settings: &mut Settings,
                              file_id: Uuid,
@@ -976,7 +1076,26 @@ impl ShellApp {
                         &mut attachments_changed,
                     );
                 }
+                dev_sidecar::SidecarEvent::DocHistoryAppended(summary) => {
+                    let in_vault = self.session.ready().is_some_and(|ready| {
+                        ready
+                            .workspace
+                            .files
+                            .read()
+                            .unwrap()
+                            .get_by_id(summary.file_id)
+                            .is_some()
+                    });
+                    if in_vault {
+                        history_epoch_bump = true;
+                    }
+                }
             }
+        }
+
+        if history_epoch_bump {
+            self.history_epoch = self.history_epoch.wrapping_add(1);
+            ctx.request_repaint();
         }
 
         if !local_attachments_to_push.is_empty() {
@@ -1198,9 +1317,11 @@ impl ShellApp {
         // Full `FileCache::new` is heavier and runs on workspace `file_cache_updated`
         // (and explicit ops) — not on every status tick.
         let mut status_updated = false;
+        let mut docs_written: Vec<(Uuid, events::Actor)> = Vec::new();
         loop {
             match rx.try_recv() {
                 Ok(Event::StatusUpdated) => status_updated = true,
+                Ok(Event::DocumentWritten(id, actor)) => docs_written.push((id, actor)),
                 Ok(_) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(_) => {
@@ -1212,6 +1333,37 @@ impl ShellApp {
         if status_updated {
             if let Some(r) = self.session.ready_mut() {
                 r.refresh_status();
+            }
+        }
+        if !docs_written.is_empty() {
+            if let (Some(r), Some(recorder)) = (self.session.ready(), &self.shadow_recorder) {
+                let files = r.workspace.files.read().unwrap();
+                let self_username = r.workspace.account.username.clone();
+                let now_ms = lb::model::clock::get_time().0;
+                for (doc_id, actor) in docs_written {
+                    if files.get_by_id(doc_id).is_some_and(|f| f.is_folder()) {
+                        continue;
+                    }
+                    let is_local_user = matches!(actor, events::Actor::User(_));
+                    let is_shared = dev_sidecar::PresenceStore::is_file_shared(&*files, doc_id);
+                    let (author, ts) = if is_local_user {
+                        (self_username.clone(), now_ms)
+                    } else {
+                        files
+                            .get_by_id(doc_id)
+                            .map(|f| {
+                                let a = if !f.last_modified_by.trim().is_empty() {
+                                    f.last_modified_by.clone()
+                                } else {
+                                    self_username.clone()
+                                };
+                                (a, f.last_modified as i64)
+                            })
+                            .unwrap_or_else(|| (self_username.clone(), now_ms))
+                    };
+                    self.shadow_seeded_docs.insert(doc_id);
+                    recorder.enqueue_document_written(doc_id, is_local_user, author, ts, is_shared);
+                }
             }
         }
     }

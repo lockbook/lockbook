@@ -88,6 +88,59 @@ pub enum DevMetaOverlayEvent {
     Updated { file_id: Uuid, overlay: DevMetaOverlay },
 }
 
+/// One stored document history snapshot entry returned by `GET /dev/doc-history/:file_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistoryEntry {
+    pub seq: u64,
+    pub file_id: Uuid,
+    pub author: String,
+    pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+    pub payload_b64: String,
+    pub encrypted: bool,
+}
+
+/// Lightweight document history summary (no payload) returned by `POST /dev/doc-history-summary`
+/// and `GET /dev/doc-history-events`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistorySummary {
+    pub seq: u64,
+    pub file_id: Uuid,
+    pub author: String,
+    pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+}
+
+/// Signed request payload for `POST /dev/doc-history`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistoryAppendRequest {
+    pub file_id: Uuid,
+    pub timestamp_ms: i64,
+    pub content_hash: String,
+    pub payload_b64: String,
+    pub encrypted: bool,
+}
+
+/// Signed request payload for `GET /dev/doc-history/:file_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistoryGetRequest {
+    pub file_id: Uuid,
+}
+
+/// Signed request payload for `POST /dev/doc-history-summary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistorySummaryRequest {
+    pub file_ids: Vec<Uuid>,
+}
+
+/// Server-Sent Event payload emitted on `GET /dev/doc-history-events`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DevDocHistoryEvent {
+    Appended(DevDocHistorySummary),
+}
+
 /// Live connection status surfaced quietly in Settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SidecarStatus {
@@ -327,6 +380,7 @@ fn to_heartbeat(sample: LocalPresenceSample) -> PresenceHeartbeatRequest {
 enum SidecarCommand {
     Heartbeat(PresenceHeartbeatRequest),
     OverlayUpdate(DevMetaOverlayUpdateRequest),
+    DocHistoryAppend(DevDocHistoryAppendRequest),
     Shutdown,
 }
 
@@ -335,11 +389,91 @@ pub enum SidecarEvent {
     Presence(PresenceEvent),
     OverlaySnapshot(HashMap<Uuid, DevMetaOverlay>),
     OverlayUpdated { file_id: Uuid, overlay: DevMetaOverlay },
+    DocHistoryAppended(DevDocHistorySummary),
+}
+
+/// Cloneable connection handle for off-thread document history HTTP queries
+/// (`GET /dev/doc-history/:file_id` and `POST /dev/doc-history-summary`).
+#[derive(Clone)]
+pub struct SidecarHistoryRemote {
+    pub base_url: String,
+    pub account: Account,
+}
+
+impl SidecarHistoryRemote {
+    /// Fetch all encrypted document history entries for a single shared file (off-thread only).
+    pub fn fetch_file_history(&self, file_id: Uuid) -> Result<Vec<DevDocHistoryEntry>, String> {
+        let body = sign_sidecar_json(&self.account, DevDocHistoryGetRequest { file_id })?;
+        let url = format!("{}/dev/doc-history/{file_id}", self.base_url);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        rt.block_on(async move {
+            let http = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let resp = http
+                .get(&url)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status().as_u16()));
+            }
+            resp.json::<Vec<DevDocHistoryEntry>>()
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    /// Fetch lightweight history summaries (no payloads) for a batch of shared file IDs (off-thread only).
+    pub fn fetch_batch_summaries(
+        &self, file_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<DevDocHistorySummary>>, String> {
+        if file_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let body = sign_sidecar_json(
+            &self.account,
+            DevDocHistorySummaryRequest { file_ids: file_ids.to_vec() },
+        )?;
+        let url = format!("{}/dev/doc-history-summary", self.base_url);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        rt.block_on(async move {
+            let http = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let resp = http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status().as_u16()));
+            }
+            resp.json::<HashMap<Uuid, Vec<DevDocHistorySummary>>>()
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
 }
 
 /// Handle to the background `dev_sidecar` worker thread.
 pub struct DevSidecarClient {
     url: String,
+    account: Account,
     cmd_tx: tokio_mpsc::UnboundedSender<SidecarCommand>,
     ev_rx: mpsc::Receiver<SidecarEvent>,
     pub status: SidecarStatus,
@@ -353,6 +487,7 @@ impl DevSidecarClient {
         let (ev_tx, ev_rx) = mpsc::channel();
 
         let worker_url = base_url.clone();
+        let worker_account = account.clone();
         let _ = std::thread::Builder::new()
             .name("dev-sidecar".to_string())
             .spawn(move || {
@@ -369,11 +504,12 @@ impl DevSidecarClient {
                         return;
                     }
                 };
-                rt.block_on(run_worker(worker_url, account, ctx, cmd_rx, ev_tx));
+                rt.block_on(run_worker(worker_url, worker_account, ctx, cmd_rx, ev_tx));
             });
 
         Self {
             url: base_url,
+            account,
             cmd_tx,
             ev_rx,
             status: SidecarStatus::Connecting,
@@ -383,6 +519,18 @@ impl DevSidecarClient {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Returns a remote query handle when the sidecar connection is live.
+    pub fn history_remote(&self) -> Option<SidecarHistoryRemote> {
+        if self.status == SidecarStatus::Connected {
+            Some(SidecarHistoryRemote {
+                base_url: self.url.clone(),
+                account: self.account.clone(),
+            })
+        } else {
+            None
+        }
     }
 
     pub fn drain_events(&mut self) -> Vec<SidecarEvent> {
@@ -398,6 +546,10 @@ impl DevSidecarClient {
 
     pub fn send_overlay_update(&self, req: DevMetaOverlayUpdateRequest) {
         let _ = self.cmd_tx.send(SidecarCommand::OverlayUpdate(req));
+    }
+
+    pub fn send_doc_history_append(&self, req: DevDocHistoryAppendRequest) {
+        let _ = self.cmd_tx.send(SidecarCommand::DocHistoryAppend(req));
     }
 
     /// Evaluate the current privacy-gated presence sample and enqueue a heartbeat
@@ -431,9 +583,7 @@ fn sign_request_json<T: Request>(account: &Account, req: T) -> Result<Vec<u8>, S
         .map_err(|e| format!("serialize failed: {e}"))
 }
 
-fn sign_overlay_json(
-    account: &Account, req: DevMetaOverlayUpdateRequest,
-) -> Result<Vec<u8>, String> {
+fn sign_sidecar_json<T: Serialize>(account: &Account, req: T) -> Result<Vec<u8>, String> {
     let signed_request = pubkey::sign(&account.private_key, &account.public_key(), req, get_time)
         .map_err(|e| format!("sign failed: {e:?}"))?;
     serde_json::to_vec(&SignedSidecarRequest {
@@ -441,6 +591,12 @@ fn sign_overlay_json(
         client_version: CLIENT_VERSION.to_string(),
     })
     .map_err(|e| format!("serialize failed: {e}"))
+}
+
+fn sign_overlay_json(
+    account: &Account, req: DevMetaOverlayUpdateRequest,
+) -> Result<Vec<u8>, String> {
+    sign_sidecar_json(account, req)
 }
 
 async fn run_worker(
@@ -612,7 +768,95 @@ async fn run_worker(
         })
     };
 
-    // Task 3 (main worker loop): publish heartbeats and overlay updates.
+    // Task 3: Document history SSE stream (auto-reconnect with bounded backoff).
+    let doc_history_sse_task = {
+        let http = http.clone();
+        let base_url = base_url.clone();
+        let ctx = ctx.clone();
+        let ev_tx = ev_tx.clone();
+        let mut stop_rx = stop_tx.subscribe();
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            loop {
+                let url = format!("{base_url}/dev/doc-history-events");
+                let connect = http.get(&url).send();
+                let resp = tokio::select! {
+                    _ = stop_rx.recv() => return,
+                    res = connect => res,
+                };
+                if let Ok(resp) = resp {
+                    if resp.status().is_success() {
+                        backoff = Duration::from_secs(1);
+                        let mut stream = resp.bytes_stream();
+                        let mut buf = Vec::new();
+                        loop {
+                            let next = tokio::select! {
+                                _ = stop_rx.recv() => return,
+                                chunk = tokio::time::timeout(SSE_READ_TIMEOUT, stream.next()) => chunk,
+                            };
+                            match next {
+                                Ok(Some(Ok(bytes))) => {
+                                    buf.extend_from_slice(&bytes);
+                                    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                                        let line: Vec<u8> = buf.drain(..=pos).collect();
+                                        if let Some(rest) = line.strip_prefix(b"data:") {
+                                            if let Ok(DevDocHistoryEvent::Appended(summary)) =
+                                                serde_json::from_slice::<DevDocHistoryEvent>(rest)
+                                            {
+                                                let _ = ev_tx.send(
+                                                    SidecarEvent::DocHistoryAppended(summary),
+                                                );
+                                                ctx.request_repaint();
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = stop_rx.recv() => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
+        })
+    };
+
+    // Task 4: FIFO document history publisher so snapshot uploads never stall presence heartbeats.
+    let (doc_push_tx, mut doc_push_rx) =
+        tokio_mpsc::unbounded_channel::<DevDocHistoryAppendRequest>();
+    let doc_history_push_task = {
+        let http = http.clone();
+        let base_url = base_url.clone();
+        let account = account.clone();
+        let mut stop_rx = stop_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let req = tokio::select! {
+                    _ = stop_rx.recv() => return,
+                    item = doc_push_rx.recv() => match item {
+                        Some(r) => r,
+                        None => return,
+                    },
+                };
+                if let Ok(body) = sign_sidecar_json(&account, req) {
+                    let url = format!("{base_url}/dev/doc-history");
+                    let _ = http
+                        .post(&url)
+                        .timeout(Duration::from_secs(10))
+                        .header("Content-Type", "application/json")
+                        .body(body)
+                        .send()
+                        .await;
+                }
+            }
+        })
+    };
+
+    // Main worker loop: publish heartbeats, overlay updates, and forward doc history appends.
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             SidecarCommand::Heartbeat(req) => {
@@ -640,6 +884,9 @@ async fn run_worker(
                         .await;
                 }
             }
+            SidecarCommand::DocHistoryAppend(req) => {
+                let _ = doc_push_tx.send(req);
+            }
             SidecarCommand::Shutdown => {
                 let clear = PresenceHeartbeatRequest {
                     file_id: None,
@@ -666,6 +913,8 @@ async fn run_worker(
     let _ = stop_tx.send(());
     presence_task.abort();
     overlay_task.abort();
+    doc_history_sse_task.abort();
+    doc_history_push_task.abort();
 }
 
 fn short_err(err: &reqwest::Error) -> String {

@@ -818,18 +818,25 @@ enum InfoStatsState {
 }
 
 enum InfoStatsRequest {
-    Document { id: Uuid, name: String },
-    Folder { doc_ids: Vec<Uuid> },
+    Document {
+        id: Uuid,
+        name: String,
+        is_shared: bool,
+        fallback_author: String,
+    },
+    Folder {
+        docs: Vec<(Uuid, bool, String)>,
+    },
 }
 
-/// Off-thread cache for `B3` Info Popover metrics, keyed by `(id, files_epoch)`.
+/// Off-thread cache for `B3` Info Popover metrics, keyed by `(id, files_epoch, history_epoch)`.
 ///
 /// Spawns a background worker when the popover opens and wakes egui with
 /// `ctx.request_repaint()` on completion so `core.read_document` and
-/// `core.doc_history` never execute on the UI thread.
+/// unified shadow/v3 history loads never execute on the UI thread.
 #[derive(Clone, Default)]
 pub struct InfoStatsCache {
-    entries: Arc<Mutex<HashMap<(Uuid, u64), InfoStatsState>>>,
+    entries: Arc<Mutex<HashMap<(Uuid, u64, u64), InfoStatsState>>>,
 }
 
 impl InfoStatsCache {
@@ -844,8 +851,7 @@ impl InfoStatsCache {
         &self, app: &ShellApp, ctx: &egui::Context, id: Uuid, name: &str, is_folder: bool,
     ) -> Option<InfoStats> {
         let ready = app.session.ready()?;
-        let epoch = ready.files_epoch;
-        let key = (id, epoch);
+        let key = (id, ready.files_epoch, app.history_epoch);
 
         {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -862,22 +868,47 @@ impl InfoStatsCache {
         }
 
         // Snapshot metadata strictly from the in-memory file cache (zero IO on UI thread).
-        let req = if is_folder {
+        let req = {
             let files = ready.workspace.files.read().unwrap();
-            let doc_ids = collect_folder_descendant_docs(&*files, id, |f| app.is_archived_file(f));
-            InfoStatsRequest::Folder { doc_ids }
-        } else {
-            InfoStatsRequest::Document { id, name: name.to_owned() }
+            let acct = ready.workspace.account.username.as_str();
+            if is_folder {
+                let docs =
+                    collect_folder_descendant_docs(&*files, id, acct, |f| app.is_archived_file(f));
+                InfoStatsRequest::Folder { docs }
+            } else {
+                let is_shared =
+                    crate::shell::dev_sidecar::PresenceStore::is_file_shared(&*files, id);
+                let fallback_author = files
+                    .get_by_id(id)
+                    .map(|f| {
+                        if !f.last_modified_by.trim().is_empty() {
+                            f.last_modified_by.clone()
+                        } else if !acct.is_empty() {
+                            acct.to_owned()
+                        } else {
+                            "you".to_owned()
+                        }
+                    })
+                    .unwrap_or_else(|| acct.to_owned());
+                InfoStatsRequest::Document {
+                    id,
+                    name: name.to_owned(),
+                    is_shared,
+                    fallback_author,
+                }
+            }
         };
 
         let core = ready.workspace.core.clone();
+        let shadow_store = app.shadow_history_store();
+        let remote = app.sidecar_history_remote();
         let entries = Arc::clone(&self.entries);
         let ctx = ctx.clone();
 
         let spawned = std::thread::Builder::new()
             .name("info-stats".into())
             .spawn(move || {
-                let stats = compute_info_stats(&core, req);
+                let stats = compute_info_stats(&core, &shadow_store, remote.as_ref(), req);
                 {
                     let mut guard = entries.lock().unwrap_or_else(|e| e.into_inner());
                     guard.insert(key, InfoStatsState::Ready(stats));
@@ -902,12 +933,13 @@ const MAX_FOLDER_STATS_DOCS: usize = 200;
 const SESSION_GAP_MS: i64 = 15 * 60 * 1000;
 
 fn collect_folder_descendant_docs(
-    files: &impl FilesExt, folder_id: Uuid, is_archived: impl Fn(&lb::model::file::File) -> bool,
-) -> Vec<Uuid> {
+    files: &impl FilesExt, folder_id: Uuid, fallback_user: &str,
+    is_archived: impl Fn(&lb::model::file::File) -> bool,
+) -> Vec<(Uuid, bool, String)> {
     let mut stack = vec![folder_id];
     let mut visited = HashSet::new();
     visited.insert(folder_id);
-    let mut docs: Vec<(Uuid, u64)> = Vec::new();
+    let mut docs: Vec<(Uuid, u64, bool, String)> = Vec::new();
 
     while let Some(cur) = stack.pop() {
         for child in files.children(cur) {
@@ -918,42 +950,63 @@ fn collect_folder_descendant_docs(
             if child.is_folder() {
                 stack.push(child.id);
             } else {
-                docs.push((child.id, child.last_modified));
+                let is_shared =
+                    crate::shell::dev_sidecar::PresenceStore::is_file_shared(files, child.id);
+                let author = if !child.last_modified_by.trim().is_empty() {
+                    child.last_modified_by.clone()
+                } else if !fallback_user.is_empty() {
+                    fallback_user.to_owned()
+                } else {
+                    "you".to_owned()
+                };
+                docs.push((child.id, child.last_modified, is_shared, author));
             }
         }
     }
 
     docs.sort_by(|a, b| b.1.cmp(&a.1));
     docs.truncate(MAX_FOLDER_STATS_DOCS);
-    docs.into_iter().map(|(id, _)| id).collect()
+    docs.into_iter()
+        .map(|(id, _, is_shared, author)| (id, is_shared, author))
+        .collect()
 }
 
-fn compute_info_stats(core: &lb::blocking::Lb, req: InfoStatsRequest) -> InfoStats {
+fn compute_info_stats(
+    core: &lb::blocking::Lb, shadow_store: &crate::shell::shadow_history::ShadowHistoryStore,
+    remote: Option<&crate::shell::dev_sidecar::SidecarHistoryRemote>, req: InfoStatsRequest,
+) -> InfoStats {
     match req {
-        InfoStatsRequest::Document { id, name } => {
-            let hist = core.doc_history(id).ok();
-            let recent_edits = hist
-                .as_ref()
-                .filter(|h| !h.entries.is_empty())
-                .map(|h| h.entries.iter().filter(|e| !e.fold).count().max(1))
+        InfoStatsRequest::Document { id, name, is_shared, fallback_author } => {
+            let summaries = crate::shell::shadow_history::load_unified_summaries(
+                core,
+                shadow_store,
+                remote,
+                &[(id, is_shared, fallback_author)],
+            );
+            let recent_edits = summaries
+                .get(&id)
+                .map(|s| s.len().max(1))
                 .unwrap_or(1);
 
-            let bytes = match hist.as_ref() {
-                Some(h) if !h.entries.is_empty() && h.problems.is_empty() => h.content.clone(),
-                _ => core.read_document(id).unwrap_or_default(),
-            };
+            let bytes = core.read_document(id).unwrap_or_default();
             let left = compute_doc_left_stat(&name, &bytes);
             InfoStats::Document { left, recent_edits }
         }
-        InfoStatsRequest::Folder { doc_ids } => {
+        InfoStatsRequest::Folder { docs } => {
+            let summaries_map = crate::shell::shadow_history::load_unified_summaries(
+                core,
+                shadow_store,
+                remote,
+                &docs,
+            );
             let mut recent_sessions = 0usize;
-            for doc_id in doc_ids {
-                match core.doc_history(doc_id) {
-                    Ok(h) if !h.entries.is_empty() => {
-                        recent_sessions += count_history_sessions(&h.entries);
+            for (doc_id, _, _) in docs {
+                match summaries_map.get(&doc_id) {
+                    Some(s) if !s.is_empty() => {
+                        recent_sessions += count_summary_sessions(s);
                     }
                     _ => {
-                        // Legacy v1/v2 document with no v3 journal counts as 1 session.
+                        // Legacy v1/v2 document with no recorded history counts as 1 session.
                         recent_sessions += 1;
                     }
                 }
@@ -1023,16 +1076,15 @@ fn default_doc_left_label(name: &str) -> &'static str {
     }
 }
 
-fn count_history_sessions(entries: &[lb::io::documents::history::Replayed]) -> usize {
+fn count_summary_sessions(
+    entries: &[crate::shell::shadow_history::UnifiedHistorySummary],
+) -> usize {
     let mut sessions = 0usize;
     let mut last: Option<(&str, i64)> = None;
 
     for e in entries {
-        if e.fold {
-            continue;
-        }
-        let author = e.name.as_str();
-        let ts = e.entry.version.timestamped_value.timestamp;
+        let author = e.author.as_str();
+        let ts = e.timestamp_ms;
         let same_session = last.is_some_and(|(prev_author, prev_ts)| {
             prev_author == author && (ts - prev_ts).abs() <= SESSION_GAP_MS
         });

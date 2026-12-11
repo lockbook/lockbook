@@ -627,7 +627,7 @@ fn maybe_paint_archived_banner(
         if activated(&h_resp) {
             queue.push(A::RestoreToHome(vec![file_id]));
         }
-        right_x = h_r.left() - 12.0;
+        right_x = h_r.left() - gap;
     } else {
         let lbl = if is_folder { "Restore folder" } else { "Restore" };
         let res_btn = Button::secondary(&ds.cs, lbl)
@@ -642,7 +642,28 @@ fn maybe_paint_archived_banner(
         if activated(&r_resp) {
             queue.push(A::UnarchiveFiles(vec![file_id]));
         }
-        right_x = r_r.left() - 12.0;
+        right_x = r_r.left() - gap;
+    }
+
+    if !is_folder {
+        let hist_btn = Button::ghost(&ds.cs, "History")
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(ground)
+            .icon(phosphor::CLOCK_COUNTER_CLOCKWISE)
+            .id(ui.make_persistent_id(("arch_banner_history", file_id)));
+        let hist_sz = hist_btn.measure_size(ui);
+        let hist_r = Rect::from_center_size(
+            pos2(right_x - hist_sz.x * 0.5, cy),
+            vec2(hist_sz.x, btn_h),
+        );
+        let hist_resp = hist_btn.show_in(ui, hist_r);
+        if activated(&hist_resp) {
+            queue.push(A::OpenFileHistory { id: file_id, from: None, to: None });
+        }
+        right_x = hist_r.left() - 12.0;
+    } else {
+        right_x -= 6.0;
     }
 
     // Left icon + calm explanation copy.

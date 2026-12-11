@@ -232,7 +232,7 @@ struct CachedDiff {
 
 /// Persistent UI + async worker state for `Destination::FileHistory`, stored on [`ShellApp`].
 pub struct FileHistoryViewState {
-    cached_key: Option<(Uuid, u64)>,
+    cached_key: Option<(Uuid, u64, u64)>,
     gen: Arc<AtomicU64>,
     loading: Arc<AtomicBool>,
     result: Arc<Mutex<Option<(u64, LoadedHistory)>>>,
@@ -262,9 +262,12 @@ impl Default for FileHistoryViewState {
 }
 
 impl FileHistoryViewState {
+    #[allow(clippy::too_many_arguments)]
     fn sync_worker(
-        &mut self, ready: &crate::shell::session::Ready, file_id: Uuid,
-        from_seq: Option<u64>, to_seq: Option<u64>, ctx: &egui::Context,
+        &mut self, ready: &crate::shell::session::Ready,
+        shadow_store: crate::shell::shadow_history::ShadowHistoryStore,
+        remote: Option<crate::shell::dev_sidecar::SidecarHistoryRemote>, history_epoch: u64,
+        file_id: Uuid, from_seq: Option<u64>, to_seq: Option<u64>, ctx: &egui::Context,
     ) {
         // Absorb any completed load first.
         let active_gen = self.gen.load(Ordering::SeqCst);
@@ -279,7 +282,7 @@ impl FileHistoryViewState {
             }
         }
 
-        let key = (file_id, ready.files_epoch);
+        let key = (file_id, ready.files_epoch, history_epoch);
         if self.cached_key != Some(key) {
             self.cached_key = Some(key);
             self.synced_dest = None;
@@ -292,10 +295,11 @@ impl FileHistoryViewState {
             let next_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
             self.loading.store(true, Ordering::SeqCst);
 
-            let (fallback_ts, fallback_author) = {
+            let (fallback_ts, fallback_author, is_shared) = {
                 let files = ready.workspace.files.read().unwrap();
                 let acct = ready.workspace.account.username.clone();
-                files
+                let shared = crate::shell::dev_sidecar::PresenceStore::is_file_shared(&*files, file_id);
+                let (ts, author) = files
                     .get_by_id(file_id)
                     .map(|f| {
                         let author = if !f.last_modified_by.trim().is_empty() {
@@ -307,7 +311,8 @@ impl FileHistoryViewState {
                         };
                         (f.last_modified as i64, author)
                     })
-                    .unwrap_or((0, acct))
+                    .unwrap_or((0, acct));
+                (ts, author, shared)
             };
 
             let core = ready.workspace.core.clone();
@@ -317,7 +322,15 @@ impl FileHistoryViewState {
             let result_ref = Arc::clone(&self.result);
 
             thread::spawn(move || {
-                let loaded = load_history_off_thread(&core, file_id, fallback_ts, &fallback_author);
+                let loaded = load_history_off_thread(
+                    &core,
+                    &shadow_store,
+                    remote.as_ref(),
+                    file_id,
+                    is_shared,
+                    fallback_ts,
+                    &fallback_author,
+                );
                 if gen_ref.load(Ordering::SeqCst) == next_gen {
                     if let Ok(mut guard) = result_ref.lock() {
                         *guard = Some((next_gen, loaded));
@@ -350,55 +363,73 @@ impl FileHistoryViewState {
 }
 
 fn load_history_off_thread(
-    core: &lb::blocking::Lb, file_id: Uuid, fallback_ts: i64, fallback_author: &str,
+    core: &lb::blocking::Lb, shadow_store: &crate::shell::shadow_history::ShadowHistoryStore,
+    remote: Option<&crate::shell::dev_sidecar::SidecarHistoryRemote>, file_id: Uuid,
+    is_shared: bool, fallback_ts: i64, fallback_author: &str,
 ) -> LoadedHistory {
-    match core.doc_history(file_id) {
-        Ok(hist) if !hist.entries.is_empty() => {
-            let snapshots = reconstruct_all_snapshots(&hist);
-            let revisions: Vec<HistoryRevision> = hist
-                .entries
-                .iter()
-                .zip(snapshots)
-                .map(|(replayed, bytes)| {
-                    let author = if !replayed.name.trim().is_empty() {
-                        replayed.name.clone()
-                    } else {
-                        fallback_author.to_string()
-                    };
-                    let text = std::str::from_utf8(&bytes).ok().map(Arc::<str>::from);
-                    HistoryRevision {
-                        seq: replayed.entry.seq,
-                        timestamp_ms: replayed.entry.version.timestamped_value.timestamp,
-                        author,
-                        bytes,
-                        text,
-                    }
-                })
-                .collect();
-            LoadedHistory { file_id, revisions, is_legacy: false, load_error: None }
-        }
-        _ => match core.read_document(file_id) {
-            Ok(bytes) => {
-                let text = std::str::from_utf8(&bytes).ok().map(Arc::<str>::from);
-                LoadedHistory {
-                    file_id,
-                    revisions: vec![HistoryRevision {
-                        seq: 0,
-                        timestamp_ms: fallback_ts,
-                        author: fallback_author.to_string(),
-                        bytes,
-                        text,
-                    }],
-                    is_legacy: true,
-                    load_error: None,
-                }
+    let mut unified = crate::shell::shadow_history::load_unified_revisions(
+        core,
+        shadow_store,
+        remote,
+        file_id,
+        is_shared,
+        fallback_author,
+    );
+
+    if !unified.is_empty() {
+        // Ensure the latest on-disk content is represented if a save is still settling.
+        if let Ok(current_bytes) = core.read_document(file_id) {
+            let cur_hash = crate::shell::shadow_history::content_hash(&current_bytes);
+            if unified.last().is_some_and(|last| last.content_hash != cur_hash) {
+                let next_seq = unified.last().map(|r| r.seq + 1).unwrap_or(1);
+                let ts = fallback_ts
+                    .max(unified.last().map(|r| r.timestamp_ms).unwrap_or(0));
+                unified.push(crate::shell::shadow_history::UnifiedRevision {
+                    seq: next_seq,
+                    timestamp_ms: ts,
+                    author: fallback_author.to_string(),
+                    bytes: current_bytes,
+                    content_hash: cur_hash,
+                });
             }
-            Err(err) => LoadedHistory {
+        }
+        let revisions: Vec<HistoryRevision> = unified
+            .into_iter()
+            .map(|u| {
+                let text = std::str::from_utf8(&u.bytes).ok().map(Arc::<str>::from);
+                HistoryRevision {
+                    seq: u.seq,
+                    timestamp_ms: u.timestamp_ms,
+                    author: u.author,
+                    bytes: u.bytes,
+                    text,
+                }
+            })
+            .collect();
+        return LoadedHistory { file_id, revisions, is_legacy: false, load_error: None };
+    }
+
+    match core.read_document(file_id) {
+        Ok(bytes) => {
+            let text = std::str::from_utf8(&bytes).ok().map(Arc::<str>::from);
+            LoadedHistory {
                 file_id,
-                revisions: Vec::new(),
+                revisions: vec![HistoryRevision {
+                    seq: 0,
+                    timestamp_ms: fallback_ts,
+                    author: fallback_author.to_string(),
+                    bytes,
+                    text,
+                }],
                 is_legacy: true,
-                load_error: Some(format!("Couldn’t load document history: {err}")),
-            },
+                load_error: None,
+            }
+        }
+        Err(err) => LoadedHistory {
+            file_id,
+            revisions: Vec::new(),
+            is_legacy: true,
+            load_error: Some(format!("Couldn’t load document history: {err}")),
         },
     }
 }
@@ -512,13 +543,24 @@ pub fn show(
 ) {
     ui.painter().rect_filled(rect, 0.0, ds.cs.neutral.app_bg());
 
+    let shadow_store = app.shadow_history_store();
+    let remote = app.sidecar_history_remote();
+    let history_epoch = app.history_epoch;
     let (file_name, editor_max_w) = {
         let Some(ready) = app.session.ready() else {
             claim(ui, rect);
             return;
         };
-        app.file_history
-            .sync_worker(ready, file_id, from_seq, to_seq, ui.ctx());
+        app.file_history.sync_worker(
+            ready,
+            shadow_store,
+            remote,
+            history_epoch,
+            file_id,
+            from_seq,
+            to_seq,
+            ui.ctx(),
+        );
         let files = ready.workspace.files.read().unwrap();
         let name = files
             .get_by_id(file_id)
