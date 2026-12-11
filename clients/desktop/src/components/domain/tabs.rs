@@ -6,14 +6,14 @@
 //! attached canvas plate open seamlessly into the Universal Object Bar below.
 
 use egui::{
-    Align, CornerRadius, CursorIcon, DragAndDrop, Id, Layout, Rect, Sense, Stroke, Ui, pos2,
-    scroll_area::ScrollBarVisibility, vec2,
+    Align, Color32, CornerRadius, CursorIcon, DragAndDrop, Id, Layout, Mesh, Rect, Sense, Shape,
+    Stroke, Ui, epaint::Vertex, pos2, scroll_area::ScrollBarVisibility, vec2,
 };
 use lb::Uuid;
 use lb::model::file::FileColor;
 use workspace_rs::file_cache::{FileCache, FilesExt};
 use workspace_rs::search::BrowseMode;
-use workspace_rs::tab::{Destination, Place};
+use workspace_rs::tab::{Destination, Place, SessionId};
 use workspace_rs::workspace::ThreadBadge;
 
 use crate::components::ds::{
@@ -36,18 +36,42 @@ use crate::shell::titlebar::{
 const TAB_PAD_X: f32 = 11.0;
 const TAB_MAX_W: f32 = 194.0;
 const TAB_MIN_W: f32 = 92.0;
+/// Minimum shrunk tab width before horizontal overflow scrolling begins (`M18`).
+const TAB_SHRINK_MIN_W: f32 = 80.0;
 const TAB_ICON_W: f32 = 16.0;
 const TAB_ICON_GAP: f32 = 6.0;
 const CLOSE_SLOT: f32 = 18.0;
 const NEW_TAB_BTN_SLOT: f32 = 32.0;
+const OVERFLOW_BTN_SLOT: f32 = 28.0;
+/// Breathing room at the right end of the strip so the last tab's rounded hover plate
+/// is never clipped flat against the viewport edge (`L21`).
+const STRIP_END_PAD: f32 = 2.0;
+/// Width of the subtle horizontal edge fade painted when the tab strip overflows.
+const EDGE_FADE_W: f32 = 18.0;
 /// Top air inside `HEADER_H` so attached canvas plates read as grounded tabs.
 const TAB_TOP_AIR: f32 = 5.0;
 /// Edge band + max speed for horizontal auto-scroll while reordering tabs.
 const TAB_EDGE_BAND: f32 = 28.0;
 const TAB_EDGE_SPEED: f32 = 900.0;
 
+const TAB_OVERFLOW_IDS: [&str; 64] = [
+    "tab_ov_0", "tab_ov_1", "tab_ov_2", "tab_ov_3", "tab_ov_4", "tab_ov_5", "tab_ov_6", "tab_ov_7",
+    "tab_ov_8", "tab_ov_9", "tab_ov_10", "tab_ov_11", "tab_ov_12", "tab_ov_13", "tab_ov_14",
+    "tab_ov_15", "tab_ov_16", "tab_ov_17", "tab_ov_18", "tab_ov_19", "tab_ov_20", "tab_ov_21",
+    "tab_ov_22", "tab_ov_23", "tab_ov_24", "tab_ov_25", "tab_ov_26", "tab_ov_27", "tab_ov_28",
+    "tab_ov_29", "tab_ov_30", "tab_ov_31", "tab_ov_32", "tab_ov_33", "tab_ov_34", "tab_ov_35",
+    "tab_ov_36", "tab_ov_37", "tab_ov_38", "tab_ov_39", "tab_ov_40", "tab_ov_41", "tab_ov_42",
+    "tab_ov_43", "tab_ov_44", "tab_ov_45", "tab_ov_46", "tab_ov_47", "tab_ov_48", "tab_ov_49",
+    "tab_ov_50", "tab_ov_51", "tab_ov_52", "tab_ov_53", "tab_ov_54", "tab_ov_55", "tab_ov_56",
+    "tab_ov_57", "tab_ov_58", "tab_ov_59", "tab_ov_60", "tab_ov_61", "tab_ov_62", "tab_ov_63",
+];
+
 fn tab_edge_scroll_id() -> Id {
     Id::unique("shell_tab_edge_scroll_x")
+}
+
+fn tab_last_scroll_off_id() -> Id {
+    Id::unique("shell_tab_last_scroll_off_x")
 }
 
 /// Typed so tab reorder never collides with tree file DnD payloads.
@@ -121,9 +145,12 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                         .and_then(|f| ds::own_file_color(f, local_colors));
                     let inherited_from = color_target
                         .and_then(|id| ds::inherited_color_source_name(&*files, local_colors, id));
+                    let tooltip = tab_tooltip(&files, &slot.place.dest, &title);
                     TabInfo {
                         idx: i,
+                        slot_id: slot.id,
                         title,
+                        tooltip,
                         active,
                         file_id,
                         folder_id,
@@ -166,27 +193,48 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
 
     const TAB_GAP: f32 = 2.0;
     let mid_left = top_left.x + left;
-    let tab_widths: Vec<f32> = tabs.iter().map(|tab| measure_tab_w(ui, &tab.title)).collect();
-    let content_w: f32 = tab_widths.iter().sum::<f32>()
-        + TAB_GAP * tab_count.saturating_sub(1) as f32;
+    let preferred_widths: Vec<f32> = tabs.iter().map(|tab| measure_tab_w(ui, &tab.title)).collect();
     let reserve_add = if app.product_open() { NEW_TAB_BTN_SLOT + 4.0 } else { 0.0 };
-    let scroll_w = tab_scroll_w(bar_w, left, right + reserve_add, content_w);
 
-    // Track active tab index AND strip width so newly opened, switched, or narrowed tabs
-    // stay scrolled cleanly into view.
+    // Shrink tabs gracefully before overflowing; if they still exceed the strip,
+    // reserve the compact `▾` overflow trigger beside `+` and recompute widths.
+    let avail_no_ov = tab_available_w(bar_w, left, right + reserve_add);
+    let widths_no_ov = layout_tab_widths(&preferred_widths, avail_no_ov, TAB_GAP);
+    let content_no_ov = strip_content_w(&widths_no_ov, TAB_GAP);
+    let is_overflowing = tab_count > 0 && content_no_ov > avail_no_ov + 0.5;
+    let reserve_ov = if is_overflowing { OVERFLOW_BTN_SLOT + 2.0 } else { 0.0 };
+    let (tab_widths, content_w, scroll_w) = if is_overflowing {
+        let avail = tab_available_w(bar_w, left, right + reserve_add + reserve_ov);
+        let widths = layout_tab_widths(&preferred_widths, avail, TAB_GAP);
+        let cw = strip_content_w(&widths, TAB_GAP);
+        (widths, cw, cw.min(avail))
+    } else {
+        (widths_no_ov, content_no_ov, tab_scroll_w(bar_w, left, right + reserve_add, content_no_ov))
+    };
+
+    // Track active tab identity, count, AND strip width so newly opened, switched,
+    // or narrowed tabs snap cleanly into view on the same frame (`M18`).
     let active_idx = tabs.iter().position(|t| t.active);
-    let last_active_id = Id::unique("shell_tab_strip_last_active");
+    let active_slot = active_idx.map(|i| tabs[i].slot_id);
+    let last_active_id = Id::unique("shell_tab_strip_last_active_slot");
+    let last_count_id = Id::unique("shell_tab_strip_last_count");
     let last_width_id = Id::unique("shell_tab_strip_last_scroll_w");
-    let prev_active: Option<usize> = ui.ctx().data(|d| d.get_temp(last_active_id)).flatten();
+    let prev_active: Option<SessionId> = ui.ctx().data(|d| d.get_temp(last_active_id)).flatten();
+    let prev_count: usize = ui.ctx().data(|d| d.get_temp(last_count_id)).unwrap_or(tab_count);
     let prev_scroll_w: f32 = ui.ctx().data(|d| d.get_temp(last_width_id)).unwrap_or(scroll_w);
+    let prev_scroll_off: f32 =
+        ui.ctx().data(|d| d.get_temp(tab_last_scroll_off_id())).unwrap_or(0.0);
     let width_changed = (scroll_w - prev_scroll_w).abs() > 1.0;
-    let scroll_active_into_view = active_idx.is_some() && (active_idx != prev_active || width_changed);
+    let scroll_active_into_view = active_idx.is_some()
+        && (active_slot != prev_active || width_changed || tab_count != prev_count);
     ui.ctx().data_mut(|d| {
-        d.insert_temp(last_active_id, active_idx);
+        d.insert_temp(last_active_id, active_slot);
+        d.insert_temp(last_count_id, tab_count);
         d.insert_temp(last_width_id, scroll_w);
     });
 
     let mut any_tab_clicked = false;
+    let mut current_scroll_off = prev_scroll_off.clamp(0.0, (content_w - scroll_w).max(0.0));
     if tab_count > 0 && scroll_w > 0.5 {
         let scroll_rect = Rect::from_min_size(pos2(mid_left, top_left.y), vec2(scroll_w, HEADER_H));
         block_window_drag(ui.ctx(), scroll_rect);
@@ -199,11 +247,23 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                 .max_width(scroll_w)
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
-            if let Some(x) = ui
+            let explicit_scroll_x = ui
                 .ctx()
-                .data_mut(|d| d.remove_temp::<f32>(tab_edge_scroll_id()))
-            {
+                .data_mut(|d| d.remove_temp::<f32>(tab_edge_scroll_id()));
+            if let Some(x) = explicit_scroll_x {
                 hscroll = hscroll.horizontal_scroll_offset(x);
+            } else if scroll_active_into_view {
+                if let Some(idx) = active_idx {
+                    let target_off = compute_active_tab_scroll_offset(
+                        &tab_widths,
+                        TAB_GAP,
+                        idx,
+                        prev_scroll_off,
+                        scroll_w,
+                        content_w,
+                    );
+                    hscroll = hscroll.horizontal_scroll_offset(target_off);
+                }
             }
             let out = hscroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -219,11 +279,8 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                         x += TAB_GAP;
                     }
                     let tab_r = Rect::from_min_size(pos2(x, strip_tl.y), vec2(w, HEADER_H));
-                    if scroll_active_into_view && tab.active {
-                        ui.scroll_to_rect(tab_r, None);
-                    }
                     let (out, _) = place_at(ui, tab_r, Layout::top_down(Align::Min), |ui| {
-                        tab_button(ui, ds, &keymap, tab, tab_count, can_reopen)
+                        tab_button(ui, ds, &keymap, tab, w, tab_count, can_reopen)
                     });
                     if out.clicked {
                         any_tab_clicked = true;
@@ -233,6 +290,10 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                 }
                 claim(ui, Rect::from_min_size(strip_tl, vec2(content_w.max(1.0), HEADER_H)));
             });
+
+            current_scroll_off = out.state.clamped_offset().x;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(tab_last_scroll_off_id(), current_scroll_off));
 
             // Translate vertical mouse-wheel over the tab strip into horizontal scroll.
             let max_off = (out.content_size.x - scroll_w).max(0.0);
@@ -280,15 +341,122 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             }
         });
+
+        // Subtle horizontal edge fades when scrolled or overflowing (`M18`).
+        let max_off = (content_w - scroll_w).max(0.0);
+        if max_off > 0.5 {
+            let fade_top = scroll_rect.top();
+            let fade_bot = scroll_rect.bottom() - 1.0;
+            if current_scroll_off > 1.0 {
+                let r = Rect::from_min_max(
+                    pos2(scroll_rect.left(), fade_top),
+                    pos2((scroll_rect.left() + EDGE_FADE_W).min(scroll_rect.right()), fade_bot),
+                );
+                paint_h_edge_fade(ui.painter(), r, chrome_bg, true);
+            }
+            if current_scroll_off < max_off - 1.0 {
+                let r = Rect::from_min_max(
+                    pos2((scroll_rect.right() - EDGE_FADE_W).max(scroll_rect.left()), fade_top),
+                    pos2(scroll_rect.right(), fade_bot),
+                );
+                paint_h_edge_fade(ui.painter(), r, chrome_bg, false);
+            }
+        }
     }
     drop(keymap);
     if any_tab_clicked {
         app.blur_sidebar(ui.ctx());
     }
 
+    // Compact overflow menu button (`▾`) with Unseen dot when tabs overflow (`M18`).
+    let mut trailing_x = mid_left + if tab_count > 0 { scroll_w + 2.0 } else { 0.0 };
+    if is_overflowing {
+        let ov_slot = Rect::from_min_size(
+            pos2(trailing_x, top_left.y + TAB_TOP_AIR),
+            vec2(OVERFLOW_BTN_SLOT, HEADER_H - TAB_TOP_AIR - 4.0),
+        );
+        let ov_menu_id = Id::unique("shell_tab_overflow_menu");
+        let ov_open = ds::is_popup_open(ui.ctx(), ov_menu_id);
+        block_window_drag(ui.ctx(), ov_slot);
+
+        let mut has_hidden_unseen = false;
+        let mut tx = 0.0_f32;
+        for (i, (tab, &w)) in tabs.iter().zip(tab_widths.iter()).enumerate() {
+            if i > 0 {
+                tx += TAB_GAP;
+            }
+            let hidden =
+                tx + w < current_scroll_off + 8.0 || tx > current_scroll_off + scroll_w - 8.0;
+            if hidden && tab.thread_badge == ThreadBadge::Unseen {
+                has_hidden_unseen = true;
+            }
+            tx += w;
+        }
+
+        let (ov_resp, _) = place_at(
+            ui,
+            ov_slot,
+            Layout::centered_and_justified(egui::Direction::TopDown),
+            |ui| {
+                Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::CARET_DOWN)
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Chrome)
+                    .selected(ov_open)
+                    .id(ui.make_persistent_id("shell_tab_overflow_btn"))
+                    .show(ui)
+            },
+        );
+        if has_hidden_unseen {
+            let dot_c = pos2(ov_slot.right() - 5.5, ov_slot.top() + 5.5);
+            ui.painter().circle_filled(dot_c, 4.2, chrome_bg);
+            ui.painter().circle_filled(dot_c, 3.0, ds.cs.accent().solid());
+        }
+        let ov_tip = if has_hidden_unseen {
+            format!("All open tabs ({tab_count}) · unseen activity")
+        } else {
+            format!("All open tabs ({tab_count})")
+        };
+        ds::show_tooltip(ui.ctx(), ds, &ov_resp, &ov_tip, None);
+        if activated(&ov_resp) {
+            ds::toggle_popup(
+                ui.ctx(),
+                ov_menu_id,
+                pos2(ov_slot.left(), ov_slot.bottom() + 4.0),
+                ov_slot,
+            );
+        }
+        if ds::is_popup_open(ui.ctx(), ov_menu_id) {
+            let entries: Vec<MenuEntry> = tabs
+                .iter()
+                .take(TAB_OVERFLOW_IDS.len())
+                .map(|tab| {
+                    let lbl = if matches!(tab.place.dest, Destination::File(_)) {
+                        display_file_name(&tab.title).to_string()
+                    } else {
+                        tab.title.clone()
+                    };
+                    let icon = overflow_menu_icon(tab);
+                    let badge = (tab.thread_badge == ThreadBadge::Unseen).then_some("Unseen");
+                    MenuEntry::toggle(TAB_OVERFLOW_IDS[tab.idx], Some(icon), lbl, badge, tab.active)
+                })
+                .collect();
+            if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, ov_menu_id, 220.0, &entries) {
+                if let Some(idx) = TAB_OVERFLOW_IDS.iter().position(|&id| id == cmd) {
+                    queue.push(A::SelectTab(idx));
+                }
+            }
+        }
+        trailing_x = ov_slot.right() + 2.0;
+    }
+
     // Trailing `+` new folder tab button (always reachable right after the strip).
     if app.product_open() {
-        let add_x = mid_left + if tab_count > 0 { scroll_w + 4.0 } else { 0.0 };
+        let add_x = if is_overflowing {
+            trailing_x
+        } else {
+            mid_left + if tab_count > 0 { scroll_w + 4.0 } else { 0.0 }
+        };
         let add_max_x = top_left.x + bar_w - right - NEW_TAB_BTN_SLOT;
         if add_x <= add_max_x + 2.0 {
             let add_slot = Rect::from_min_size(
@@ -411,17 +579,158 @@ fn measure_tab_w(ui: &Ui, name: &str) -> f32 {
         .clamp(TAB_MIN_W, TAB_MAX_W)
 }
 
-/// Visible tab-scroll width. Never consumes [`tab_drag_gap`] or the caption inset.
-fn tab_scroll_w(bar_w: f32, left: f32, right: f32, content_w: f32) -> f32 {
+fn tab_available_w(bar_w: f32, left: f32, right: f32) -> f32 {
     let chrome = left + right.max(0.0);
     let with_gap = (bar_w - chrome - tab_drag_gap()).max(0.0);
-    let available = if with_gap >= TAB_MIN_W { with_gap } else { (bar_w - chrome).max(0.0) };
-    content_w.min(available)
+    if with_gap >= TAB_MIN_W { with_gap } else { (bar_w - chrome).max(0.0) }
+}
+
+/// Visible tab-scroll width. Never consumes [`tab_drag_gap`] or the caption inset.
+fn tab_scroll_w(bar_w: f32, left: f32, right: f32, content_w: f32) -> f32 {
+    content_w.min(tab_available_w(bar_w, left, right))
+}
+
+fn strip_content_w(widths: &[f32], gap: f32) -> f32 {
+    if widths.is_empty() {
+        return 0.0;
+    }
+    widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32 + STRIP_END_PAD
+}
+
+/// Shrink tabs gracefully (water-filling longest tabs first down to [`TAB_SHRINK_MIN_W`])
+/// so more tabs remain visible before horizontal scrolling begins (`M18`).
+fn layout_tab_widths(preferred: &[f32], available_w: f32, gap: f32) -> Vec<f32> {
+    if preferred.is_empty() {
+        return Vec::new();
+    }
+    if strip_content_w(preferred, gap) <= available_w + 0.5 {
+        return preferred.to_vec();
+    }
+    let budget =
+        (available_w - gap * preferred.len().saturating_sub(1) as f32 - STRIP_END_PAD).max(0.0);
+    let floor_sum: f32 = preferred.iter().map(|&w| w.min(TAB_SHRINK_MIN_W)).sum();
+    if floor_sum > budget {
+        return preferred.iter().map(|&w| w.min(TAB_SHRINK_MIN_W)).collect();
+    }
+    let (mut lo, mut hi) = (TAB_SHRINK_MIN_W, TAB_MAX_W);
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5;
+        let sum: f32 = preferred.iter().map(|&w| w.min(mid)).sum();
+        if sum <= budget {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    preferred
+        .iter()
+        .map(|&w| w.min(lo).floor().max(w.min(TAB_SHRINK_MIN_W)))
+        .collect()
+}
+
+/// Compute the minimum scroll offset adjustment that brings `active_idx` fully into view.
+fn compute_active_tab_scroll_offset(
+    widths: &[f32], gap: f32, active_idx: usize, cur_off: f32, scroll_w: f32, content_w: f32,
+) -> f32 {
+    let max_off = (content_w - scroll_w).max(0.0);
+    if active_idx >= widths.len() || max_off <= 0.5 {
+        return 0.0;
+    }
+    let tab_left: f32 =
+        widths[..active_idx].iter().sum::<f32>() + gap * active_idx as f32;
+    let tab_right = tab_left + widths[active_idx];
+    let cur = cur_off.clamp(0.0, max_off);
+    let next = if tab_left < cur {
+        tab_left
+    } else if tab_right > cur + scroll_w {
+        tab_right - scroll_w + STRIP_END_PAD
+    } else {
+        cur
+    };
+    next.clamp(0.0, max_off)
+}
+
+fn paint_h_edge_fade(painter: &egui::Painter, rect: Rect, bg: Color32, fade_left: bool) {
+    if rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let solid = bg;
+    let clear = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
+    let (c_left, c_right) = if fade_left { (solid, clear) } else { (clear, solid) };
+    let mut mesh = Mesh::default();
+    mesh.vertices.push(Vertex { pos: rect.left_top(), uv: egui::epaint::WHITE_UV, color: c_left });
+    mesh.vertices.push(Vertex { pos: rect.right_top(), uv: egui::epaint::WHITE_UV, color: c_right });
+    mesh.vertices
+        .push(Vertex { pos: rect.right_bottom(), uv: egui::epaint::WHITE_UV, color: c_right });
+    mesh.vertices
+        .push(Vertex { pos: rect.left_bottom(), uv: egui::epaint::WHITE_UV, color: c_left });
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(Shape::mesh(mesh));
+}
+
+fn overflow_menu_icon(tab: &TabInfo) -> &'static str {
+    if tab.is_root_browse {
+        return phosphor::HOUSE;
+    }
+    match &tab.place.dest {
+        Destination::Search(st) => match st.browse {
+            BrowseMode::Folder => phosphor::FOLDER,
+            BrowseMode::FolderActivity => phosphor::PULSE,
+            BrowseMode::Recents => phosphor::CLOCK,
+            BrowseMode::Shared => phosphor::USERS,
+            BrowseMode::Archive => phosphor::ARCHIVE,
+        },
+        other => tab_icon(other, &tab.title),
+    }
+}
+
+/// Full display title + folder path tooltip for a tab (`L21`).
+fn tab_tooltip(files: &FileCache, dest: &Destination, title: &str) -> String {
+    let root = files.root().id;
+    let ancestor_path = |id: Uuid| -> Option<String> {
+        let mut parts: Vec<&str> = files
+            .ancestors(id)
+            .into_iter()
+            .filter(|&a| a != root)
+            .filter_map(|a| files.get_by_id(a).map(|f| f.name.as_str()))
+            .collect();
+        parts.reverse();
+        if parts.is_empty() { None } else { Some(parts.join(" / ")) }
+    };
+    match dest {
+        Destination::File(id) => {
+            let clean = display_file_name(title);
+            match ancestor_path(*id) {
+                Some(path) => format!("{clean}\n{path}"),
+                None => clean.to_string(),
+            }
+        }
+        Destination::FileHistory { id, .. } | Destination::MindMap(id) => {
+            match ancestor_path(*id) {
+                Some(path) => format!("{title}\n{path}"),
+                None => title.to_string(),
+            }
+        }
+        Destination::Search(st)
+            if matches!(st.browse, BrowseMode::Folder | BrowseMode::FolderActivity)
+                && !st.scope_path.is_empty() =>
+        {
+            if let Some(f) = files.by_path(&st.scope_path) {
+                if let Some(path) = ancestor_path(f.id) {
+                    return format!("{title}\n{path}");
+                }
+            }
+            title.to_string()
+        }
+        _ => title.to_string(),
+    }
 }
 
 struct TabInfo {
     idx: usize,
+    slot_id: SessionId,
     title: String,
+    tooltip: String,
     active: bool,
     file_id: Option<Uuid>,
     folder_id: Option<Uuid>,
@@ -500,13 +809,12 @@ fn tab_chrome_rect(body: Rect, active: bool) -> Rect {
 }
 
 fn tab_button(
-    ui: &mut Ui, ds: &DesktopDs, keymap: &Keymap<'_>, tab: &TabInfo, tab_count: usize,
+    ui: &mut Ui, ds: &DesktopDs, keymap: &Keymap<'_>, tab: &TabInfo, w: f32, tab_count: usize,
     can_reopen: bool,
 ) -> TabOut {
     let name = &tab.title;
     let active = tab.active;
     let index = tab.idx;
-    let w = measure_tab_w(ui, name);
     let h = HEADER_H;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let id = ui.scope_id().with("shell_tab").with(index);
@@ -647,13 +955,14 @@ fn tab_button(
     );
 
     let mut close = false;
+    let mut close_over = false;
     if show_close {
         let close_center = pos2(body.right() - TAB_PAD_X - CLOSE_SLOT / 2.0, cy);
         let close_vis = Rect::from_center_size(close_center, vec2(20.0, 20.0));
         let close_hit = Rect::from_center_size(close_center, vec2(24.0, 24.0));
         let close_id = ui.scope_id().with("shell_tab_close").with(index);
         let close_resp = ui.interact(close_hit, close_id, Sense::click());
-        let close_over = ui.ctx().rect_contains_pointer(ui.layer_id(), close_hit);
+        close_over = ui.ctx().rect_contains_pointer(ui.layer_id(), close_hit);
         let close_h = ui.ctx().animate_bool(close_resp.id, close_over);
         if close_h > 0.0 || close_over {
             let fill = if close_resp.is_pointer_button_down_on() {
@@ -676,6 +985,10 @@ fn tab_button(
         if close_resp.clicked() {
             close = true;
         }
+    }
+
+    if resp.hovered() && !close_over && !menu_open && !dragging {
+        ds::show_tooltip(ui.ctx(), ds, &resp, &tab.tooltip, None);
     }
 
     // Drop target indicator for tab reordering.
@@ -990,5 +1303,32 @@ mod tests {
         assert!((w - (bar - left - right - gap)).abs() < 0.5);
         assert!(w >= 0.0);
         assert!(bar - left - w - right + 0.01 >= gap);
+    }
+
+    #[test]
+    fn tabs_shrink_gracefully_before_overflowing_and_keep_active_in_view() {
+        let pref = vec![180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0];
+        let gap = 2.0;
+
+        // 7 tabs at 180pt = 1274pt preferred; in 760pt strip they shrink to fit without scrolling.
+        let shrunk = layout_tab_widths(&pref, 760.0, gap);
+        assert!(strip_content_w(&shrunk, gap) <= 760.0);
+        assert!(shrunk.iter().all(|&w| w >= TAB_SHRINK_MIN_W));
+
+        // In 400pt strip, 7 tabs cannot fit at TAB_SHRINK_MIN_W -> true overflow.
+        let overflowed = layout_tab_widths(&pref, 400.0, gap);
+        let cw = strip_content_w(&overflowed, gap);
+        assert!(cw > 400.0);
+        assert!(overflowed.iter().all(|&w| (w - TAB_SHRINK_MIN_W).abs() < 0.5));
+
+        // Activating the last tab scrolls it completely into view.
+        let off = compute_active_tab_scroll_offset(&overflowed, gap, 6, 0.0, 400.0, cw);
+        let last_left: f32 = overflowed[..6].iter().sum::<f32>() + gap * 6.0;
+        let last_right = last_left + overflowed[6];
+        assert!(last_left >= off && last_right <= off + 400.0 + 0.5);
+
+        // Activating the first tab scrolls back to 0.
+        let off0 = compute_active_tab_scroll_offset(&overflowed, gap, 0, off, 400.0, cw);
+        assert!(off0 <= 0.5);
     }
 }
