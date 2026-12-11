@@ -472,3 +472,39 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
     assert_eq!(forked.host(), Host::Here);
     assert_eq!(forked.rows[0].view.answer, "heard 0 earlier with a record: go on");
 }
+
+#[test]
+fn a_link_in_an_answer_opens_when_clicked() {
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut lines = Buffer::default();
+    lines.push(line(now - 2000, "travis", ask(turn, "where is the pull request?")));
+    let item = said("It is up: [the pull request](https://example.com/pull/1).");
+    lines.push(line(now - 1000, "travis", Body::Item { turn, agent: None, item }));
+    let end = Body::End { turn, outcome: Outcome::Done, detail: None };
+    lines.push(line(now, "travis", end));
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+
+    let link = thread(&mut t).rows[0]
+        .answer
+        .renderer
+        .interaction_rects
+        .values()
+        .flatten()
+        .next()
+        .expect("the answer draws its link")
+        .center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: link,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    t.frame_with(vec![egui::Event::PointerMoved(link)]);
+    t.frame_with(vec![button(true)]);
+    t.frame_with(vec![button(false)]);
+    t.frame();
+    assert_eq!(t.opened_urls, ["https://example.com/pull/1"]);
+}

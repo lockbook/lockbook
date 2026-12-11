@@ -12,6 +12,7 @@ use lb_rs::model::text::buffer::Buffer;
 
 use crate::TextBufferArea;
 
+use super::input::Event;
 use super::{Arena, MdRender};
 
 pub struct MdLabel {
@@ -108,6 +109,12 @@ impl MdLabel {
             self.renderer.handle_link_interactions(root, ui, false);
             self.renderer.handle_link_interactions(root, ui, true);
         });
+
+        for event in std::mem::take(&mut self.renderer.render_events) {
+            if let Event::OpenLink { url, wikilink } = event {
+                self.renderer.open_dest(&url, wikilink, ui.ctx());
+            }
+        }
 
         (std::mem::take(&mut self.renderer.text_areas), rect)
     }
