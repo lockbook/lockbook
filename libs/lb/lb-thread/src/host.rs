@@ -1,4 +1,6 @@
-use crate::claude::{self, Frame, Lifecycle, Running, Stream, TaskBegan, TaskEnded, Turned};
+use crate::claude::{
+    self, Frame, Lifecycle, Picture, Running, Stream, TaskBegan, TaskEnded, Turned,
+};
 use crate::{Error, Event, Me, Options, Writing, append, checkout, push, read, sync};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
@@ -34,6 +36,7 @@ pub enum Command {
     Stop,
     SendNow,
     Unsend(Uuid),
+    Rewind(Uuid),
     StopTask(String),
     Settle,
     Close,
@@ -81,6 +84,7 @@ pub async fn host<S: Server, D: LocalDocuments>(
             news_due: None,
             stopping: None,
             passing: None,
+            rewind: None,
             quiet_since: None,
             settling: false,
             closing: false,
@@ -215,6 +219,7 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
 
     stopping: Option<Stopping>,
     passing: Option<Uuid>,
+    rewind: Option<Uuid>,
     quiet_since: Option<Instant>,
     settling: bool,
     closing: bool,
@@ -282,6 +287,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Command::Stop => self.stop().await,
             Command::SendNow => self.send_now().await,
             Command::Unsend(turn) => self.unsend(turn).await,
+            Command::Rewind(turn) => {
+                self.rewind = Some(turn);
+                Ok(())
+            }
             Command::StopTask(task) => self.stop_task(&task).await,
             Command::Settle => {
                 self.settling = true;
@@ -364,6 +373,28 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             None => asked,
         };
 
+        let mut fork = None;
+        let mut lost = false;
+        if let Some(to) = self.rewind.take().filter(|_| quiet) {
+            self.rest().await;
+            let at = match &self.native {
+                Some(native) => claude::before(&self.opts.sessions, native, to),
+                None => Some(None),
+            };
+            match at {
+                Some(at) => {
+                    self.write(Body::Rewind { turn: to }).await?;
+                    if at.is_none() {
+                        self.native = None;
+                        let buffer = read(self.lb, self.thread).await?;
+                        self.seed = buffer.fork().map(|fork| fork.seed.to_string());
+                    }
+                    fork = at;
+                }
+                None => lost = true,
+            }
+        }
+
         let turn = Uuid::new_v4();
         self.write(Body::Start {
             turn,
@@ -376,14 +407,20 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         })
         .await?;
 
+        if lost {
+            let why = "Claude Code's session no longer has that message to go back to.";
+            return self.end(turn, Outcome::Failed, Some(why.into())).await;
+        }
+
         if self.running.is_none() {
             let fresh = Uuid::new_v4().to_string();
             let spawned = claude::spawn(claude::Spawn {
                 claude: &self.opts.claude,
                 dir: &self.dir,
-                session: match &self.native {
-                    Some(native) => claude::Session::Resume(native),
-                    None => claude::Session::New(&fresh),
+                session: match (&self.native, &fork) {
+                    (Some(from), Some(at)) => claude::Session::Fork { from, at, id: &fresh },
+                    (Some(native), None) => claude::Session::Resume(native),
+                    (None, _) => claude::Session::New(&fresh),
                 },
                 model: settings.model.as_deref(),
                 effort: settings.effort.as_deref(),
@@ -407,8 +444,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Some(seed) => format!("{seed}\n\n{prompt}"),
             None => prompt,
         };
+        let pictures = self.pictures(&told).await;
         let said = match &mut self.running {
-            Some(running) => running.say(turn, &told).await,
+            Some(running) => running.say(turn, &told, &pictures).await,
             None => Ok(()),
         };
         match said {
@@ -437,6 +475,56 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
             false => self.kill().await,
         }
+    }
+
+    async fn pictures(&self, prompt: &str) -> Vec<Picture> {
+        let mut found = Vec::new();
+        let mut rest = prompt;
+        while let Some(at) = rest.find("![") {
+            rest = &rest[at + 2..];
+            let Some(open) = rest.find("](") else { break };
+            let Some(close) = rest[open + 2..].find(')') else { break };
+            let link = &rest[open + 2..open + 2 + close];
+            rest = &rest[open + 2 + close..];
+            if let Some(picture) = self.picture(link).await {
+                found.push(picture);
+            }
+        }
+        found
+    }
+
+    async fn picture(&self, link: &str) -> Option<Picture> {
+        if link.contains("://") {
+            return None;
+        }
+        let media = match link.rsplit('.').next()?.to_lowercase().as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => return None,
+        };
+        let mut at = self.lb.get_file_by_id(self.thread).await.ok()?.parent;
+        let parts: Vec<String> = link.split('/').map(unescape).collect();
+        let (name, folders) = parts.split_last()?;
+        for folder in folders {
+            at = match folder.as_str() {
+                "" | "." => at,
+                ".." => self.lb.get_file_by_id(at).await.ok()?.parent,
+                name => self.child(at, name).await?,
+            };
+        }
+        let file = self.child(at, name).await?;
+        let bytes = self.lb.read_document(file).await.ok()?;
+        Some(Picture { media, data: base64::encode(bytes) })
+    }
+
+    async fn child(&self, folder: Uuid, name: &str) -> Option<Uuid> {
+        let children = self.lb.get_children(&folder).await.ok()?;
+        children
+            .into_iter()
+            .find(|child| child.name == name)
+            .map(|child| child.id)
     }
 
     async fn send_now(&mut self) -> Result<(), Error> {
@@ -817,4 +905,27 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         })
         .await
     }
+}
+
+fn unescape(part: &str) -> String {
+    let bytes = part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = (bytes[at] == b'%')
+            .then(|| part.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

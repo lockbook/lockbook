@@ -39,6 +39,7 @@ const TURN_GAP: f32 = 28.0;
 
 const PROMPT_SIZE: f32 = 15.0;
 const TRACE_SIZE: f32 = 13.0;
+const MORE_LINES: usize = 80;
 const STAMP_SIZE: f32 = 11.0;
 const PLATE_PAD: egui::Vec2 = vec2(14.0, 9.0);
 
@@ -144,7 +145,9 @@ impl Thread {
             .tasks
             .iter()
             .any(|task| task.status == TaskStatus::Running);
-        let notes = usize::from(behind) + usize::from(self.error.is_some());
+        let notes = usize::from(behind)
+            + usize::from(self.error.is_some())
+            + usize::from(self.editing.is_some());
         let notes_height = notes as f32 * WAITING_ROW;
         let turns = match self.embedded {
             true => full,
@@ -227,6 +230,10 @@ impl Thread {
                             .collect();
                         let busy = states.contains(&State::Running);
                         let asked = Cell::new(None);
+                        let settled = !busy
+                            && !self.working()
+                            && !matches!(self.host(), Host::Elsewhere { .. })
+                            && states.iter().all(|state| matches!(state, State::Ended(_)));
                         for (at, state) in states.into_iter().enumerate() {
                             running |= matches!(state, State::Running | State::Sent);
                             let id = self.rows[at].view.id;
@@ -247,6 +254,11 @@ impl Thread {
                                 salt,
                                 latest,
                                 queued,
+                                editable: settled && {
+                                    let view = &self.rows[at].view;
+                                    view.by == self.me && view.device == self.device
+                                },
+                                editing: self.editing == Some(id),
                                 asked,
                             };
                             y = cx.show(ui, &mut self.rows[at], y, &mut areas) + TURN_GAP;
@@ -254,6 +266,7 @@ impl Thread {
                         match asked.get() {
                             Some(Ask::SendNow) => self.send_now(),
                             Some(Ask::Unsend(turn)) => self.unsend(turn),
+                            Some(Ask::Edit(turn)) => self.edit(turn),
                             None => {}
                         }
                         crate::paint_text(ui.painter(), ui.clip_rect(), areas);
@@ -294,6 +307,33 @@ impl Thread {
             ui.painter().galley(close.center() - x.size() / 2.0, x, ink);
             if resp.clicked() {
                 self.error = None;
+            }
+            row = row.translate(vec2(0.0, WAITING_ROW));
+        }
+
+        if self.editing.is_some() {
+            let close = Rect::from_min_size(
+                pos2(row.right() - WAITING_ROW, row.top()),
+                vec2(WAITING_ROW, WAITING_ROW),
+            );
+            let text = "Editing an earlier message: sending replaces it and everything after it";
+            let label = GlyphonLabel::new(text, t.neutral_fg_secondary())
+                .font_size(TRACE_SIZE)
+                .max_width(row.width() - WAITING_ROW - Space::Xs.pts())
+                .text_overflow(TextOverflow::EndEllipsis)
+                .build(ui.ctx());
+            let top = row.center().y - label.size.y / 2.0;
+            label.paint(ui.painter(), pos2(row.left(), top));
+            let resp = ui.interact(close, self.salt.with("thread_editing"), sense_click());
+            let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
+            let x = ui
+                .painter()
+                .layout_no_wrap(phosphor::X.into(), phosphor_font_id(12.0), ink);
+            ui.painter().galley(close.center() - x.size() / 2.0, x, ink);
+            tip_text(ui.ctx(), &resp, "Keep the thread as it is");
+            if resp.clicked() {
+                self.editing = None;
+                self.composer.set_text("");
             }
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
@@ -620,6 +660,8 @@ struct Turn<'a> {
     salt: Id,
     latest: bool,
     queued: bool,
+    editable: bool,
+    editing: bool,
     asked: &'a Cell<Option<Ask>>,
 }
 
@@ -627,6 +669,7 @@ struct Turn<'a> {
 enum Ask {
     SendNow,
     Unsend(Uuid),
+    Edit(Uuid),
 }
 
 impl Turn<'_> {
@@ -731,14 +774,25 @@ impl Turn<'_> {
                 label.paint(ui.painter(), pos2(left, *y));
                 *y += height + Space::Sm.pts();
             };
+            let mut toggled = None;
             for step in &view.steps {
                 match step {
                     Step::Thought(text) | Step::Said(text) | Step::Note(text) => {
                         prose(ui, text, &mut y)
                     }
                     Step::Tool(tool) => {
-                        y += self.tool(ui, tool, pos2(left, y), width) + Space::Sm.pts()
+                        let opened = row.opened.contains(&tool.id);
+                        let (height, clicked) = self.tool(ui, tool, pos2(left, y), width, opened);
+                        y += height + Space::Sm.pts();
+                        if clicked {
+                            toggled = Some(tool.id.clone());
+                        }
                     }
+                }
+            }
+            if let Some(id) = toggled {
+                if !row.opened.remove(&id) {
+                    row.opened.insert(id);
                 }
             }
             if let Some(remark) = remark {
@@ -823,6 +877,39 @@ impl Turn<'_> {
         let hit = ui.interact(plate.union(name_rect), self.salt.with("message"), Sense::hover());
         ui.painter()
             .rect_filled(plate, Radius::Surface.corner(), t.neutral_bg_secondary());
+        if self.editing {
+            ui.painter().rect_stroke(
+                plate,
+                Radius::Surface.corner(),
+                egui::Stroke::new(1.0, t.accent()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let pencil = Rect::from_center_size(
+            pos2(plate.right() + Space::Sm.pts() + 10.0, plate.center().y),
+            vec2(22.0, 22.0),
+        );
+        let near = plate.union(name_rect).union(pencil);
+        if self.editable && plate.right() + 36.0 < lay.left + lay.width + 40.0 {
+            let resp = ui.interact(pencil, self.salt.with("edit"), sense_click());
+            if ui.rect_contains_pointer(near) {
+                let ink = if resp.hovered() { t.neutral_fg() } else { dim };
+                let glyph = ui.painter().layout_no_wrap(
+                    phosphor::PENCIL.into(),
+                    phosphor_font_id(14.0),
+                    ink,
+                );
+                ui.painter()
+                    .galley(pencil.center() - glyph.size() / 2.0, glyph, ink);
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            tip_text(ui.ctx(), &resp, "Edit this message and go on from here");
+            if resp.clicked() {
+                self.asked.set(Some(Ask::Edit(view.id)));
+            }
+        }
         prompt.paint(ui.painter(), plate.min + PLATE_PAD);
         name.paint(ui.painter(), name_at);
         stamp.paint(ui.painter(), stamp_at);
@@ -917,7 +1004,7 @@ impl Turn<'_> {
     }
 
     /// One tool call on a line: what it did, to what, and how much it changed. Returns its height.
-    fn tool(&self, ui: &mut Ui, tool: &Tool, at: Pos2, width: f32) -> f32 {
+    fn tool(&self, ui: &mut Ui, tool: &Tool, at: Pos2, width: f32, opened: bool) -> (f32, bool) {
         let t = self.t;
         let dim = t.neutral_fg_secondary();
         // a call the turn never finished isn't still going once the turn isn't
@@ -977,7 +1064,43 @@ impl Turn<'_> {
             count.paint(ui.painter(), pos2(x, at.y));
             x += width + Space::Xs.pts();
         }
-        height
+        let Some(more) = tool.more() else { return (height, false) };
+        let line = Rect::from_min_size(at, vec2(width, height));
+        let resp = ui.interact(line, self.salt.with(("tool", &tool.id)), sense_click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let glyph = if opened { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
+        let caret = ui
+            .painter()
+            .layout_no_wrap(glyph.into(), phosphor_font_id(9.0), dim);
+        let caret_at = pos2(at.x - INDENT + 4.0, at.y + (height - caret.size().y) / 2.0);
+        ui.painter().galley(caret_at, caret, dim);
+        if !opened {
+            return (height, resp.clicked());
+        }
+        let lines: Vec<&str> = more.lines().collect();
+        let shown = match lines.len() > MORE_LINES {
+            true => {
+                let rest = lines.len() - MORE_LINES;
+                format!("{}\n… {rest} more lines", lines[..MORE_LINES].join("\n"))
+            }
+            false => more.clone(),
+        };
+        let pad = Space::Sm.pts();
+        let body = GlyphonLabel::new(&shown, dim)
+            .mono()
+            .font_size(TypeRole::Mono.size())
+            .max_width(width - 2.0 * pad)
+            .build(ui.ctx());
+        let plate = Rect::from_min_size(
+            pos2(at.x, at.y + height + Space::Xs.pts()),
+            vec2(width, body.size.y + 2.0 * pad),
+        );
+        ui.painter()
+            .rect_filled(plate, Radius::Control.corner(), t.neutral_bg_secondary());
+        body.paint(ui.painter(), plate.min + vec2(pad, pad));
+        (plate.bottom() - at.y, resp.clicked())
     }
 
     /// What a rest on the message shows: when it was sent and what answered it.

@@ -1301,6 +1301,10 @@ impl Workspace {
     /// themselves. Non-clip events are left in the queue.
     pub fn process_clip_events(&mut self) {
         let Some(file_id) = self.current_tab().and_then(|tab| {
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(thread) = tab.thread() {
+                return Some(thread.id);
+            }
             let md = tab.markdown()?;
             // image paste inserts `![](…)` markdown
             if md.edit.renderer.readonly || md.edit.renderer.kind != Syntax::Markdown {

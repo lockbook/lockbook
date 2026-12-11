@@ -45,11 +45,13 @@ pub struct Thread {
     device: String,
     /// The Claude Code this device runs turns with.
     claude: PathBuf,
+    sessions: Option<PathBuf>,
 
     buffer: Buffer,
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
     composer: MdEdit,
+    editing: Option<Uuid>,
     prefs: ThreadPrefs,
     run: Option<Run>,
     recovering: Option<Receiver<Vec<Line>>>,
@@ -71,6 +73,7 @@ struct Row {
     view: TurnView,
     answer: MdLabel,
     fold: Fold,
+    opened: HashSet<String>,
     /// Where the open trace drew last frame.
     trace: Rect,
 }
@@ -118,10 +121,12 @@ impl Thread {
             me: res.account.username.clone(),
             device: lb_thread::device_name(),
             claude: lb_thread::find_claude(),
+            sessions: None,
             buffer: Buffer::new(bytes),
             rows: Vec::new(),
             tasks: Vec::new(),
             composer,
+            editing: None,
             prefs: res.persistence.get_thread_prefs(id),
             run: None,
             recovering: None,
@@ -160,7 +165,13 @@ impl Thread {
                     answer.renderer.files = Arc::clone(&self.files);
                     answer.renderer.link_resolver =
                         Box::new(FileCacheLinkResolver::new(Arc::clone(&self.files), self.id));
-                    Row { view, answer, fold: Fold::default(), trace: Rect::NOTHING }
+                    Row {
+                        view,
+                        answer,
+                        fold: Fold::default(),
+                        opened: HashSet::new(),
+                        trace: Rect::NOTHING,
+                    }
                 }
             };
             self.rows.push(row);
@@ -180,15 +191,31 @@ impl Thread {
             effort: self.prefs.effort.clone(),
             permission_mode: self.prefs.permission.clone(),
         };
-        let sent = match &self.run {
-            Some(run) => run.commands.send(command.clone()).is_ok(),
-            None => false,
+        let commands: Vec<Command> = self
+            .editing
+            .take()
+            .map(Command::Rewind)
+            .into_iter()
+            .chain([command])
+            .collect();
+        let all = |run: &Run| {
+            commands
+                .iter()
+                .all(|command| run.commands.send(command.clone()).is_ok())
         };
-        if !sent {
+        if !self.run.as_ref().is_some_and(all) {
             let run = self.begin(dir);
-            let _ = run.commands.send(command);
+            all(&run);
             self.run = Some(run);
         }
+    }
+
+    fn edit(&mut self, turn: Uuid) {
+        let Some(row) = self.rows.iter().find(|row| row.view.id == turn) else { return };
+        self.composer.set_text(&row.view.prompt);
+        self.editing = Some(turn);
+        let composer = self.salt.with("thread_composer");
+        self.ctx.memory_mut(|m| m.request_focus(composer));
     }
 
     fn recover(&mut self) {
@@ -266,6 +293,9 @@ impl Thread {
     fn begin(&self, dir: PathBuf) -> Run {
         let mut opts = Options::new(dir);
         opts.claude = self.claude.clone();
+        if let Some(sessions) = &self.sessions {
+            opts.sessions = sessions.clone();
+        }
         opts.device = self.device.clone();
 
         let (tx, rx) = channel();

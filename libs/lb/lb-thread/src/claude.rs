@@ -35,11 +35,50 @@ const REPORT_MAX: usize = 4_000;
 
 const TERM_GRACE: Duration = Duration::from_secs(2);
 
+pub(crate) struct Picture {
+    pub media: &'static str,
+    pub data: String,
+}
+
 /// Which session a run is of.
 pub(crate) enum Session<'a> {
     /// A new one, to be known by this id.
     New(&'a str),
     Resume(&'a str),
+    Fork {
+        from: &'a str,
+        at: &'a str,
+        id: &'a str,
+    },
+}
+
+pub(crate) fn sessions() -> PathBuf {
+    let home = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
+        .unwrap_or_default();
+    home.join("projects")
+}
+
+pub(crate) fn before(sessions: &Path, session: &str, message: Uuid) -> Option<Option<String>> {
+    let name = format!("{session}.jsonl");
+    let file = std::fs::read_dir(sessions)
+        .ok()?
+        .flatten()
+        .map(|project| project.path().join(&name))
+        .find(|file| file.exists())?;
+    let wanted = message.to_string();
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines()
+        .filter(|line| line.contains(&wanted))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry.get("uuid").and_then(Value::as_str) == Some(&wanted))
+        .map(|entry| {
+            entry
+                .get("parentUuid")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
 }
 
 pub(crate) struct Spawn<'a> {
@@ -86,6 +125,15 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
     match spawn.session {
         Session::New(id) => command.args(["--session-id", id]),
         Session::Resume(id) => command.args(["--resume", id]),
+        Session::Fork { from, at, id } => command.args([
+            "--resume",
+            from,
+            "--fork-session",
+            "--session-id",
+            id,
+            "--resume-session-at",
+            at,
+        ]),
     };
     if let Some(model) = spawn.model {
         command.args(["--model", model]);
@@ -155,13 +203,32 @@ impl Running {
         Ok(())
     }
 
-    pub(crate) async fn say(&mut self, message: Uuid, text: &str) -> Result<(), Error> {
+    pub(crate) async fn say(
+        &mut self, message: Uuid, text: &str, pictures: &[Picture],
+    ) -> Result<(), Error> {
+        let content = match pictures.is_empty() {
+            true => json!(text),
+            false => {
+                let mut blocks = vec![json!({"type": "text", "text": text})];
+                blocks.extend(pictures.iter().map(|picture| {
+                    json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": picture.media,
+                            "data": picture.data,
+                        },
+                    })
+                }));
+                json!(blocks)
+            }
+        };
         self.write(json!({
             "type": "user",
             "uuid": message,
             "priority": "next",
             "parent_tool_use_id": null,
-            "message": {"role": "user", "content": text},
+            "message": {"role": "user", "content": content},
         }))
         .await
     }

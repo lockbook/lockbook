@@ -70,6 +70,7 @@ pub fn items(line: &Line) -> Vec<Item> {
             };
             vec![Item::Note(format!("{what} \"{title}\" {how}"))]
         }
+        Body::Rewind { .. } => vec![Item::Note("Went back to an earlier message".into())],
         Body::Fork { .. } | Body::Session { .. } | Body::Delivered { .. } => vec![],
     }
 }
@@ -127,6 +128,8 @@ pub struct Tool {
     pub done: bool,
     pub failed: bool,
     pub background: Option<TaskStatus>,
+    pub prompt: Option<String>,
+    pub detail: Detail,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -154,6 +157,36 @@ pub fn tasks(buffer: &Buffer) -> Vec<TaskView> {
 }
 
 impl Tool {
+    pub fn more(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(prompt) = &self.prompt {
+            parts.push(prompt.trim().to_string());
+        }
+        let (body, clipped) = match &self.detail {
+            Detail::Text { text, clipped } => (text.as_str(), *clipped),
+            Detail::Diff { patch, clipped, .. } => (patch.as_str(), *clipped),
+            Detail::Command { output, clipped, .. } => (output.as_str(), *clipped),
+            Detail::None | Detail::Unknown => ("", false),
+        };
+        let whole = match &self.detail {
+            Detail::Command { command, .. } => command.as_str(),
+            _ => self.target.as_str(),
+        };
+        if whole.trim().contains('\n') || whole.chars().count() > 60 {
+            parts.insert(0, whole.trim().to_string());
+        }
+        if clipped {
+            parts.push("Only the end of this was kept.".into());
+        }
+        if !body.trim().is_empty() {
+            parts.push(body.trim_end().to_string());
+        }
+        match parts.is_empty() {
+            true => None,
+            false => Some(parts.join("\n\n")),
+        }
+    }
+
     /// What the call did, in a word, or is doing while its result is out.
     pub fn verb(&self) -> &str {
         let (done, doing) = match self.name.as_str() {
@@ -256,6 +289,8 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
             done: false,
             failed: false,
             background: None,
+            prompt: None,
+            detail: Detail::None,
         })
     };
     match item {
@@ -268,7 +303,13 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
         }
         thread::Item::Thought { text } => view.steps.push(Step::Thought(text.clone())),
         thread::Item::Call { call, name, title } => view.steps.push(tool(call, name, title)),
-        thread::Item::Subagent { agent, title, .. } => view.steps.push(tool(agent, "Task", title)),
+        thread::Item::Subagent { agent, title, prompt } => {
+            let mut step = tool(agent, "Task", title);
+            if let Step::Tool(tool) = &mut step {
+                tool.prompt = Some(prompt.clone()).filter(|prompt| !prompt.trim().is_empty());
+            }
+            view.steps.push(step);
+        }
         thread::Item::Result { call, ok, detail } => {
             for step in &mut view.steps {
                 if let Step::Tool(tool) = step
@@ -276,6 +317,7 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
                 {
                     tool.done = true;
                     tool.failed = !ok;
+                    tool.detail = detail.clone();
                     if let Detail::Diff { added, removed, .. } = detail {
                         tool.added = Some(*added);
                         tool.removed = Some(*removed).filter(|removed| *removed > 0);
@@ -390,7 +432,7 @@ mod tests {
             (None, call("t1", "Read", "src/lib.rs")),
             (None, result("t1", true, Detail::None)),
             (None, call("t2", "Edit", "src/lib.rs")),
-            (None, result("t2", true, diff)),
+            (None, result("t2", true, diff.clone())),
             (None, call("t3", "Bash", "cargo test")),
             (Some("t9"), said("a subagent's aside")),
             (None, thread::Item::Compacted { before: None }),
@@ -412,6 +454,7 @@ mod tests {
         assert_eq!(view.answer, "Fixed.\n\nIt now uses server order.");
         assert_eq!(view.ended.as_ref().map(|e| e.at - view.started), Some(72_000));
         let tool = |id: &str, name: &str, target: &str, added, removed, done| {
+            let detail = if id == "t2" { diff.clone() } else { Detail::None };
             Step::Tool(Tool {
                 id: id.into(),
                 name: name.into(),
@@ -421,6 +464,8 @@ mod tests {
                 done,
                 failed: false,
                 background: None,
+                prompt: None,
+                detail,
             })
         };
         assert_eq!(

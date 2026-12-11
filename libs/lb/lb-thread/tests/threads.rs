@@ -25,6 +25,7 @@ fn device(device: &str) -> Option<Options> {
     let mut opts = Options::new(dir);
     opts.claude = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py"));
     opts.device = device.into();
+    opts.sessions = std::env::temp_dir().join("fake-claude-sessions/projects");
     Some(opts)
 }
 
@@ -448,6 +449,96 @@ async fn a_waiting_message_can_be_sent_now_which_cuts_the_turn_short() {
     assert_eq!(answers.len(), 1);
     assert!(answers[0].ends_with(": second"), "{answers:?}");
     assert!(buffer.turns()[1].delivered.is_some());
+}
+
+#[tokio::test]
+async fn pictures_a_message_links_go_with_it() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    let folder = lb.get_file_by_id(id).await.unwrap().parent;
+    let shots = lb
+        .create_file("shots", &folder, lb_rs::model::file_metadata::FileType::Folder)
+        .await
+        .unwrap();
+    let shot = lb
+        .create_file("a shot.png", &shots.id, lb_rs::model::file_metadata::FileType::Document)
+        .await
+        .unwrap();
+    lb.write_document(shot.id, b"png").await.unwrap();
+
+    let prompt =
+        "look ![a shot](shots/a%20shot.png) and ![gone](gone.png) and ![far](https://x.test/a.png)";
+    say(&lb, id, prompt, &opts).await.unwrap();
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), [format!("heard 0 earlier: {prompt} (+1 pictures)")]);
+}
+
+fn standing(buffer: &Buffer) -> Vec<&str> {
+    let turns: Vec<Uuid> = buffer.turns().iter().map(|turn| turn.id).collect();
+    buffer
+        .lines()
+        .filter_map(|line| match &line.body {
+            Body::Item { turn, item: Item::Said { text, .. }, .. } if turns.contains(turn) => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn going_back_to_a_message_replaces_it_and_what_followed() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    say(&lb, id, "first", &opts).await.unwrap();
+    say(&lb, id, "second", &opts).await.unwrap();
+    say(&lb, id, "third", &opts).await.unwrap();
+    let before = read(&lb, id).await.unwrap();
+    let second = before.turns()[1].id;
+    let was = before.session().unwrap().native.to_string();
+
+    hosted(&lb, id, &opts, |commands, _| async move {
+        commands.send(Command::Rewind(second)).unwrap();
+        commands.send(message("second, again")).unwrap();
+        commands.send(Command::Settle).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(
+        standing(&buffer),
+        ["heard 0 earlier: first", "heard 1 earlier: second, again"],
+        "the session forgot what was set aside"
+    );
+    assert_eq!(buffer.turns().len(), 2);
+    assert_ne!(buffer.session().unwrap().native, was, "the old session is left as it was");
+
+    say(&lb, id, "fourth", &opts).await.unwrap();
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(standing(&buffer).last().copied(), Some("heard 2 earlier: fourth"));
+}
+
+#[tokio::test]
+async fn going_back_to_the_first_message_begins_again() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    say(&lb, id, "first", &opts).await.unwrap();
+    say(&lb, id, "second", &opts).await.unwrap();
+    let first = read(&lb, id).await.unwrap().turns()[0].id;
+
+    hosted(&lb, id, &opts, |commands, _| async move {
+        commands.send(Command::Rewind(first)).unwrap();
+        commands.send(message("first, again")).unwrap();
+        commands.send(Command::Settle).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(standing(&buffer), ["heard 0 earlier: first, again"]);
 }
 
 #[tokio::test]

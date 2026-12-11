@@ -71,6 +71,7 @@ pub struct Options {
     pub dir: PathBuf,
     /// What this device is called in the thread.
     pub device: String,
+    pub sessions: PathBuf,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
@@ -82,6 +83,7 @@ impl Options {
             claude: claude::find(),
             dir,
             device: device_name(),
+            sessions: claude::sessions(),
             model: None,
             effort: None,
             permission_mode: None,

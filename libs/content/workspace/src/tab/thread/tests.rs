@@ -280,7 +280,7 @@ fn draws_the_tab() {
         path: "clients/android/SyncModel.kt".into(),
         added: 12,
         removed: 0,
-        patch: String::new(),
+        patch: "+@Test\n+fun twoDevicesClaimAtOnce() {\n+    val (mac, phone) = devices()\n+    assertEquals(1, winners(mac.claim(), phone.claim()))\n+}".into(),
         clipped: false,
     };
     for line in [
@@ -366,6 +366,7 @@ fn draws_the_tab() {
     thread.device = "parth-mac".into();
     thread.rows[0].fold.chosen = Some(true);
     thread.rows[3].fold.chosen = Some(true);
+    thread.rows[0].opened.insert("a".into());
     thread.prefs = ThreadPrefs::default();
     thread.composer.set_text("Try it again with the lock held.");
     thread.error = Some("Choose a folder for turns to run in.".into());
@@ -397,6 +398,7 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
     let thread = thread(&mut t);
     thread.claude =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    thread.sessions = Some(std::env::temp_dir().join("fake-claude-sessions/projects"));
     thread.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     Some((t, id))
 }
@@ -480,6 +482,31 @@ fn a_queued_message_can_be_sent_now_or_removed() {
     );
     assert!(thread.rows[1].view.answer.ends_with(": second"));
     assert!(thread.rows[2].view.delivered.is_none());
+}
+
+#[test]
+fn editing_a_message_replaces_it_and_what_followed() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("first".into());
+    until(&mut t, "the first ends", |thread| all_ended(thread, 1));
+    thread(&mut t).send("second".into());
+    until(&mut t, "the second ends", |thread| all_ended(thread, 2));
+    thread(&mut t).send("third".into());
+    until(&mut t, "the third ends", |thread| all_ended(thread, 3));
+
+    let second = thread(&mut t).rows[1].view.id;
+    thread(&mut t).edit(second);
+    assert_eq!(thread(&mut t).composer.renderer.buffer.current.text, "second");
+    thread(&mut t).send("second, again".into());
+    until(&mut t, "the edit is answered", |thread| {
+        all_ended(thread, 2) && thread.rows[1].view.id != second
+    });
+    t.idle(id);
+
+    let thread = thread(&mut t);
+    assert!(thread.editing.is_none());
+    assert_eq!(thread.rows[0].view.answer, "heard 0 earlier: first");
+    assert_eq!(thread.rows[1].view.answer, "heard 1 earlier: second, again");
 }
 
 #[test]

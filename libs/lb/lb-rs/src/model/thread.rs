@@ -9,6 +9,7 @@
 //! - `item` is one thing the agent did in a turn, in Lockbook's own terms,
 //! - `end` closes the turn,
 //! - `delivered` says the harness took a turn's message up,
+//! - `rewind` sets a turn and everything after it aside, so the next one takes its place,
 //! - `task` is the standing of work the agent left running behind its turns,
 //! - `fork` opens a thread begun from another one's record.
 //!
@@ -87,6 +88,9 @@ pub enum Body {
         detail: Option<String>,
     },
     Delivered {
+        turn: Uuid,
+    },
+    Rewind {
         turn: Uuid,
     },
     Task {
@@ -221,7 +225,7 @@ impl Body {
             | Body::End { turn, .. }
             | Body::Delivered { turn } => Some(*turn),
             Body::Task { turn, .. } => *turn,
-            Body::Fork { .. } | Body::Session { .. } => None,
+            Body::Fork { .. } | Body::Session { .. } | Body::Rewind { .. } => None,
         }
     }
 }
@@ -424,6 +428,11 @@ impl Buffer {
                     if let Some(t) = turns.iter_mut().find(|t| t.id == *turn) {
                         t.delivered.get_or_insert(line.ts);
                         t.last_activity = t.last_activity.max(line.ts);
+                    }
+                }
+                Body::Rewind { turn } => {
+                    if let Some(at) = turns.iter().position(|t| t.id == *turn) {
+                        turns.truncate(at);
                     }
                 }
                 Body::Fork { .. } | Body::Session { .. } | Body::Task { .. } => {}

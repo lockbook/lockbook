@@ -26,9 +26,37 @@ sessions = os.path.join(tempfile.gettempdir(), "fake-claude-sessions")
 os.makedirs(sessions, exist_ok=True)
 
 resumed, fresh = flag("--resume"), flag("--session-id")
-session = resumed or fresh
+forked = "--fork-session" in sys.argv
+session = fresh if forked else resumed or fresh
 kept = os.path.join(sessions, session)
-if resumed and not os.path.exists(kept):
+os.makedirs(os.path.join(sessions, "projects", "fake"), exist_ok=True)
+
+
+def transcript(name):
+    return os.path.join(sessions, "projects", "fake", name + ".jsonl")
+
+
+chain = {"last": None}
+
+
+def record(kind, uuid):
+    with open(transcript(session), "a") as out:
+        out.write(json.dumps({"type": kind, "uuid": uuid, "parentUuid": chain["last"]}) + "\n")
+    chain["last"] = uuid
+
+
+if resumed and os.path.exists(os.path.join(sessions, resumed)):
+    entries = [json.loads(line) for line in open(transcript(resumed))]
+    at = flag("--resume-session-at")
+    if at:
+        cut = [n for n, entry in enumerate(entries) if entry["uuid"] == at]
+        entries = entries[:cut[0] + 1] if cut else entries
+    if forked:
+        with open(transcript(session), "w") as out:
+            out.writelines(json.dumps(entry) + "\n" for entry in entries)
+        open(kept, "w").write(str(sum(1 for entry in entries if entry["type"] == "user")))
+    chain["last"] = entries[-1]["uuid"] if entries else None
+if resumed and not os.path.exists(os.path.join(sessions, resumed)):
     why = f"No conversation found with session ID: {resumed}"
     emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
           "num_turns": 0, "session_id": session, "errors": [why],
@@ -110,7 +138,12 @@ def read():
         except ValueError:
             continue
         if frame.get("type") == "user":
-            message = {"uuid": frame.get("uuid"), "text": frame["message"]["content"]}
+            content = frame["message"]["content"]
+            if isinstance(content, list):
+                pictures = sum(1 for block in content if block.get("type") == "image")
+                content = "".join(block.get("text", "") for block in content)
+                content += f" (+{pictures} pictures)"
+            message = {"uuid": frame.get("uuid"), "text": content}
             with changed:
                 queued.append(message)
                 changed.notify_all()
@@ -185,10 +218,12 @@ def turn(message):
         state["turning"] = True
         interrupt.clear()
     lifecycle(message["uuid"], "started")
+    record("user", message["uuid"])
     system("init", cwd=os.getcwd())
     open(kept, "w").write(str(earlier + 1))
 
     def done():
+        record("assistant", "a-" + message["uuid"])
         with changed:
             state["turning"] = False
         for each in reversed(messages):

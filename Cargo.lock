@@ -4747,6 +4747,7 @@ dependencies = [
 name = "lb-thread"
 version = "26.12.4"
 dependencies = [
+ "base64 0.13.1",
  "lb-rs",
  "libc",
  "serde_json",
