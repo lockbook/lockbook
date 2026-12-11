@@ -48,8 +48,10 @@ const PROMPT_META_GAP: f32 = 5.0;
 const PROMPT_MIN_W: f32 = 160.0;
 const PROMPT_MAX_W_FRAC: f32 = 0.80;
 const PROMPT_PAD_X: f32 = 14.0;
-const PROMPT_PAD_TOP: f32 = 10.0;
-const PROMPT_PAD_BOTTOM: f32 = 7.0;
+/// Plate edge to the top of the first line's tall letters.
+const PROMPT_PAD_TOP: f32 = 12.0;
+/// The last line's baseline to the plate edge: a point more than above, since tails hang in it.
+const PROMPT_PAD_BOTTOM: f32 = 13.0;
 const SPEAKER_HANDOFF_GAP: f32 = 18.0;
 const TRACE_HEADER_GAP: f32 = 8.0;
 const TRACE_INDENT: f32 = 16.0;
@@ -477,7 +479,8 @@ fn paint_turn(
         false,
     );
     let bubble_w = prompt_bubble_width(col_w, p_m.box_rect.width());
-    let bubble_h = PROMPT_PAD_TOP + p_m.box_rect.height().max(22.0) + PROMPT_PAD_BOTTOM;
+    // padded about the letters, not the line boxes, whose air above and below isn't even
+    let bubble_h = PROMPT_PAD_TOP + p_m.ink_rect.height() + PROMPT_PAD_BOTTOM;
     let (row_r, _) = ui.allocate_exact_size(vec2(col_w, bubble_h), Sense::hover());
     let bubble_r = Rect::from_min_max(pos2(row_r.right() - bubble_w, row_r.top()), row_r.max);
     let bubble_resp = ui.interact(bubble_r, salt.with("ds_prompt_bubble"), Sense::hover());
@@ -494,7 +497,10 @@ fn paint_turn(
             .rect_stroke(bubble_r, corners, stroke, StrokeKind::Inside);
     }
 
-    p_sh.paint(ui.painter(), pos2(bubble_r.left() + PROMPT_PAD_X, bubble_r.top() + PROMPT_PAD_TOP));
+    p_sh.paint(
+        ui.painter(),
+        pos2(bubble_r.left() + PROMPT_PAD_X, bubble_r.top() + PROMPT_PAD_TOP - p_m.top_air),
+    );
 
     // Matched DS hover tooltip with turn metadata (time, agent, model & thinking)
     if bubble_resp.hovered() {
