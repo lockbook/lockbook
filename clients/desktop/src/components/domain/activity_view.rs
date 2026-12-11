@@ -113,7 +113,7 @@ const TIMELINE_ROW_H: f32 = 44.0;
 enum TimelineRowKind {
     Separator,
     BucketHeader(String),
-    Session(usize),
+    Session { idx: usize, is_today: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +146,7 @@ impl TimelineLayout {
                 }
             }
             let bucket = bucket_label_from_date(date, today);
+            let is_today = bucket == "TODAY";
             if current_bucket.as_deref() != Some(bucket.as_str()) {
                 if current_bucket.is_some() {
                     rows.push(TimelineRow {
@@ -166,7 +167,7 @@ impl TimelineLayout {
             rows.push(TimelineRow {
                 y,
                 height: TIMELINE_ROW_H,
-                kind: TimelineRowKind::Session(idx),
+                kind: TimelineRowKind::Session { idx, is_today },
             });
             y += TIMELINE_ROW_H;
             let _ = session;
@@ -636,7 +637,6 @@ pub fn build_dominant_folder_grid(
             .cmp(&a.total_edits)
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
-    legend.truncate(5);
 
     (grid, legend)
 }
@@ -982,34 +982,94 @@ fn paint_heatmap_section(
     );
     paint_on_baseline(ui.painter(), ksh, km, row_l, kcy + km.ascender_h * 0.5);
 
-    // Right-aligned legend dots for top folders.
-    let mut lx = row_r;
-    for entry in legend.iter().rev() {
-        let (lsh, lm) = prepare_custom(
-            ui.ctx(),
-            &entry.name,
-            11.0,
-            14.0,
-            Weight::Regular,
-            ds.cs.neutral.text_low(),
-            120.0,
-            1,
-            false,
-            false,
-        );
-        let item_w = 11.0 + lm.box_rect.width();
-        if lx - item_w < row_l + km.box_rect.width() + 16.0 {
-            break;
+    // Right-aligned legend dots for up to 5 top folders + quiet `+N more` overflow.
+    const MAX_LEGEND_ITEMS: usize = 5;
+    let legend_budget = (row_r - (row_l + km.box_rect.width() + 16.0)).max(0.0);
+    if !legend.is_empty() && legend_budget > 24.0 {
+        let cap = legend.len().min(MAX_LEGEND_ITEMS);
+        let mut shaped_items = Vec::with_capacity(cap);
+        for entry in legend.iter().take(cap) {
+            let (lsh, lm) = prepare_custom(
+                ui.ctx(),
+                &entry.name,
+                11.0,
+                14.0,
+                Weight::Regular,
+                ds.cs.neutral.text_low(),
+                120.0,
+                1,
+                false,
+                false,
+            );
+            let item_w = 10.0 + lm.box_rect.width();
+            shaped_items.push((entry.color, lsh, lm, item_w));
         }
-        let item_l = lx - item_w;
-        let dot_col = entry
-            .color
-            .map(|c| ds.cs.accent_scale(ds::accent_from_file_color(c)).solid())
-            .unwrap_or_else(|| ds.cs.accent().solid());
-        ui.painter()
-            .circle_filled(pos2(item_l + 3.5, kcy), 3.0, dot_col);
-        paint_on_baseline(ui.painter(), lsh, lm, item_l + 10.0, kcy + lm.ascender_h * 0.5);
-        lx = item_l - 12.0;
+
+        // Fit as many top folders as fit alongside `+N more` when any folders remain hidden.
+        let mut shown = shaped_items.len();
+        let overflow_shaped = loop {
+            let hidden = legend.len().saturating_sub(shown);
+            let more = if hidden > 0 {
+                let more_txt = format!("+{hidden} more");
+                let (msh, mm) = prepare_custom(
+                    ui.ctx(),
+                    &more_txt,
+                    11.0,
+                    14.0,
+                    Weight::Regular,
+                    ds.cs.muted_text,
+                    80.0,
+                    1,
+                    false,
+                    false,
+                );
+                let mw = mm.box_rect.width();
+                Some((msh, mm, mw))
+            } else {
+                None
+            };
+            let items_w: f32 = shaped_items[..shown].iter().map(|(_, _, _, w)| *w).sum::<f32>()
+                + 12.0 * shown.saturating_sub(1) as f32;
+            let more_w = more
+                .as_ref()
+                .map(|(_, _, mw)| if shown > 0 { 12.0 + *mw } else { *mw })
+                .unwrap_or(0.0);
+            if items_w + more_w <= legend_budget || shown == 0 {
+                break more;
+            }
+            shown -= 1;
+        };
+
+        let items_w: f32 = shaped_items[..shown].iter().map(|(_, _, _, w)| *w).sum::<f32>()
+            + 12.0 * shown.saturating_sub(1) as f32;
+        let more_w = overflow_shaped
+            .as_ref()
+            .map(|(_, _, mw)| if shown > 0 { 12.0 + *mw } else { *mw })
+            .unwrap_or(0.0);
+        let total_w = items_w + more_w;
+        if total_w <= legend_budget {
+            let mut lx = row_r - total_w;
+            for (idx, (color, lsh, lm, item_w)) in
+                shaped_items.into_iter().take(shown).enumerate()
+            {
+                if idx > 0 {
+                    lx += 12.0;
+                }
+                let dot_col = color
+                    .map(|c| ds.cs.accent_scale(ds::accent_from_file_color(c)).solid())
+                    .unwrap_or_else(|| ds.cs.neutral.solid());
+                ui.painter()
+                    .circle_filled(pos2(lx + 3.5, kcy), 3.0, dot_col);
+                paint_on_baseline(ui.painter(), lsh, lm, lx + 10.0, kcy + lm.ascender_h * 0.5);
+                lx += item_w;
+            }
+            if let Some((msh, mm, _)) = overflow_shaped {
+                if shown > 0 {
+                    lx += 12.0;
+                }
+                paint_on_baseline(ui.painter(), msh, mm, lx, kcy + mm.ascender_h * 0.5);
+            }
+        }
     }
 
     // Heatmap dot matrix (16 cols × 7 rows) + contextual day summary readout.
@@ -1056,7 +1116,7 @@ fn paint_heatmap_section(
             let scale = cell
                 .dominant_color
                 .map(|c| ds.cs.accent_scale(ds::accent_from_file_color(c)))
-                .unwrap_or_else(|| ds.cs.accent());
+                .unwrap_or(ds.cs.neutral);
             let level = intensity_step(cell.edit_count, max_edits);
             match level {
                 1 => scale.ui_bg_hover().lerp_to_gamma(scale.solid(), 0.28),
@@ -1081,22 +1141,6 @@ fn paint_heatmap_section(
                 Stroke::new(1.5, ring_col),
                 StrokeKind::Outside,
             );
-        }
-
-        if resp.hovered() {
-            let tip = if cell.edit_count == 0 {
-                format!("{} · No edits", cell.date.format("%b %-d"))
-            } else {
-                let folder = cell.dominant_folder_name.as_deref().unwrap_or("Folder");
-                format!(
-                    "{} · {} {} · {}",
-                    cell.date.format("%b %-d"),
-                    cell.edit_count,
-                    if cell.edit_count == 1 { "edit" } else { "edits" },
-                    folder
-                )
-            };
-            ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
         }
     }
 
@@ -1148,7 +1192,7 @@ fn paint_heatmap_section(
         } else {
             cell.dominant_color
                 .map(|c| ds.cs.accent_scale(ds::accent_from_file_color(c)).text_low())
-                .unwrap_or_else(|| ds.cs.accent().text_low())
+                .unwrap_or_else(|| ds.cs.neutral.text_low())
         };
         let (ssh, sm) = prepare_custom(
             ui.ctx(),
@@ -1227,6 +1271,14 @@ fn bucket_label_from_date(date: Option<NaiveDate>, today: NaiveDate) -> String {
     }
 }
 
+fn format_clock_time(ms: i64) -> String {
+    Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.format("%-I:%M %p").to_string())
+        .unwrap_or_else(|| relative_modified(ms))
+}
+
 fn format_session_duration(started_ms: i64, ended_ms: i64) -> Option<String> {
     let dur_s = (ended_ms - started_ms).max(0) / 1000;
     if dur_s < 60 {
@@ -1288,7 +1340,7 @@ fn paint_session_timeline(
                     },
                 );
             }
-            TimelineRowKind::Session(session_idx) => {
+            TimelineRowKind::Session { idx: session_idx, is_today } => {
                 let session = &sessions[*session_idx];
                 let row_h = TIMELINE_ROW_H;
                 let row_r =
@@ -1340,7 +1392,12 @@ fn paint_session_timeline(
                 x += 24.0;
 
                 // Right-aligned timestamp first so we know exact remaining width for the summary.
-                let ts_label = relative_modified(session.ended_at_ms);
+                // Inside TODAY, show clock time (`2:14 PM`) instead of redundant `"Today"`.
+                let ts_label = if *is_today {
+                    format_clock_time(session.ended_at_ms)
+                } else {
+                    relative_modified(session.ended_at_ms)
+                };
                 let (tsh, tm) = prepare_custom(
                     ui.ctx(),
                     &ts_label,
@@ -1580,6 +1637,47 @@ mod tests {
 
         let filtered = TimelineLayout::build(&sessions, &dates, today, Some(yday));
         assert_eq!(filtered.rows.len(), 2); // 1 day header + 1 session
-        assert!(matches!(filtered.rows[1].kind, TimelineRowKind::Session(2)));
+        assert!(matches!(
+            filtered.rows[1].kind,
+            TimelineRowKind::Session { idx: 2, is_today: false }
+        ));
+        assert!(matches!(
+            full.rows[1].kind,
+            TimelineRowKind::Session { idx: 0, is_today: true }
+        ));
+    }
+
+    #[test]
+    fn today_clock_time_and_legend_retains_more_than_five_folders() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let ts = Local
+            .from_local_datetime(&today.and_hms_opt(14, 14, 0).unwrap())
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(format_clock_time(ts), "2:14 PM");
+
+        let sessions: Vec<ActivitySession> = (0..7)
+            .map(|i| ActivitySession {
+                file_id: Uuid::from_u128(100 + i as u128),
+                file_name: format!("doc_{i}.md"),
+                rel_path: format!("Folder {i}"),
+                author: "travis".into(),
+                from_seq: Some(1),
+                to_seq: Some(2),
+                started_at_ms: ts,
+                ended_at_ms: ts,
+                edit_count: 10 - i,
+                lines_added: 1,
+                lines_removed: 0,
+                governing_folder_id: Uuid::from_u128(1 + i as u128),
+                governing_folder_name: format!("Folder {i}"),
+                governing_folder_color: None,
+                file_color: None,
+                is_legacy: false,
+            })
+            .collect();
+        let (_grid, legend) = build_dominant_folder_grid(&sessions, today, 4);
+        assert_eq!(legend.len(), 7, "full legend should be preserved so UI can render +N more");
     }
 }
