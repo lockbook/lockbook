@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::mem;
 use uuid::Uuid;
 
+use crate::model::errors::LbErrKind;
 use crate::LbResult;
 use crate::service::keychain::Keychain;
 
@@ -75,17 +76,15 @@ pub struct AttachmentAccessInfo {
     pub key: EncryptedKey,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileColor {
-    Black,
-    Grey,
+    Mono,
     Red,
     Green,
     Yellow,
     Blue,
     Magenta,
     Cyan,
-    White,
 }
 
 impl Meta {
@@ -223,25 +222,35 @@ impl Meta {
         }
     }
 
+    pub fn set_color(&mut self, new_color: Option<FileColor>) -> LbResult<()> {
+        match self {
+            Meta::V1 { .. } | Meta::V2 { .. } => {
+                Err(LbErrKind::Unexpected("color requires v3 metadata".into()).into())
+            }
+            Meta::V3 { color, .. } => {
+                *color = new_color;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn set_archived(&mut self, new_is_archived: bool) -> LbResult<()> {
+        match self {
+            Meta::V1 { .. } | Meta::V2 { .. } => {
+                Err(LbErrKind::Unexpected("is_archived requires v3 metadata".into()).into())
+            }
+            Meta::V3 { is_archived, .. } => {
+                *is_archived = new_is_archived;
+                Ok(())
+            }
+        }
+    }
+
     // todo move to FileLike when possible
     pub fn doc_size(&self) -> &Option<usize> {
         match self {
             Meta::V1 { doc_size, .. } | Meta::V2 { doc_size, .. } => doc_size,
             Meta::V3 { .. } => &None,
-        }
-    }
-
-    pub fn color(&self) -> Option<FileColor> {
-        match self {
-            Meta::V1 { .. } | Meta::V2 { .. } => None,
-            Meta::V3 { color, .. } => *color,
-        }
-    }
-
-    pub fn is_archived(&self) -> bool {
-        match self {
-            Meta::V1 { .. } | Meta::V2 { .. } => false,
-            Meta::V3 { is_archived, .. } => *is_archived,
         }
     }
 
@@ -271,5 +280,82 @@ impl PartialEq for Meta {
             && self.attachment_of() == other.attachment_of()
             && self.color() == other.color()
             && self.is_archived() == other.is_archived()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_v3() -> Meta {
+        let id = Uuid::new_v4();
+        let parent = Uuid::new_v4();
+        let key = symkey::generate_key();
+        let parent_key = symkey::generate_key();
+        let sk = pubkey::generate_key();
+        let pk = PublicKey::from_secret_key(&sk);
+        Meta::V3 {
+            id,
+            file_type: FileType::Folder,
+            parent,
+            name: SecretFileName::from_str("notes", &key, &parent_key).unwrap(),
+            owner: Owner(pk),
+            is_deleted: false,
+            user_access_keys: vec![],
+            folder_access_key: symkey::encrypt(&parent_key, &key).unwrap(),
+            attachment_of: None,
+            color: None,
+            is_archived: false,
+        }
+    }
+
+    #[test]
+    fn v3_color_and_archived_roundtrip() {
+        let mut meta = sample_v3();
+        assert_eq!(meta.color(), None);
+        assert!(!meta.is_archived());
+
+        for c in [
+            FileColor::Mono,
+            FileColor::Red,
+            FileColor::Green,
+            FileColor::Yellow,
+            FileColor::Blue,
+            FileColor::Magenta,
+            FileColor::Cyan,
+        ] {
+            meta.set_color(Some(c)).unwrap();
+            assert_eq!(meta.color(), Some(c));
+        }
+
+        meta.set_color(None).unwrap();
+        assert_eq!(meta.color(), None);
+
+        let before = meta.clone();
+        meta.set_archived(true).unwrap();
+        assert!(meta.is_archived());
+        assert_ne!(meta, before);
+
+        meta.set_archived(false).unwrap();
+        assert!(!meta.is_archived());
+        assert_eq!(meta, before);
+    }
+
+    #[test]
+    fn v1_rejects_v3_field_mutations() {
+        let id = Uuid::new_v4();
+        let parent = Uuid::new_v4();
+        let key = symkey::generate_key();
+        let parent_key = symkey::generate_key();
+        let sk = pubkey::generate_key();
+        let pk = PublicKey::from_secret_key(&sk);
+        let mut meta =
+            Meta::create(id, key, &pk, parent, &parent_key, "notes", FileType::Folder, None)
+                .unwrap();
+
+        assert_eq!(meta.color(), None);
+        assert!(!meta.is_archived());
+        assert!(meta.set_color(Some(FileColor::Mono)).is_err());
+        assert!(meta.set_archived(true).is_err());
     }
 }

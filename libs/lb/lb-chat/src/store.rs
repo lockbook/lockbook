@@ -47,7 +47,7 @@ pub struct LbStore {
 impl Store for LbStore {
     fn load(&self) -> Result<(Option<DocumentHmac>, Vec<u8>), String> {
         self.lb
-            .read_document_with_hmac(self.id, false)
+            .read_document_with_hmac(self.id)
             .map_err(|e| e.to_string())
     }
 

@@ -20,6 +20,8 @@ pub fn tree(owner: &str, paths: &[&str]) -> Vec<File> {
         owner: owner.into(),
         shares: vec![],
         size_bytes: 0,
+        color: None,
+        is_archived: false,
     };
     let mut files = vec![file(1, 1, owner, FileType::Folder)];
     for spec in paths {

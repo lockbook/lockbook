@@ -62,7 +62,7 @@ impl Engine {
         files.sort_by(|a, b| a.name.cmp(&b.name));
         files
             .iter()
-            .filter_map(|f| lb.read_document(f.id, false).ok())
+            .filter_map(|f| lb.read_document(f.id).ok())
             .find_map(|bytes| Engine::parse(&bytes))
     }
 

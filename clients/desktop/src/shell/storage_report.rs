@@ -335,6 +335,8 @@ mod tests {
             owner: String::new(),
             shares: vec![],
             size_bytes: 0,
+            color: None,
+            is_archived: false,
         }
     }
 

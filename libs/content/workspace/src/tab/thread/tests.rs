@@ -365,7 +365,7 @@ fn a_message_runs_a_turn_and_its_answer_arrives() {
     t.idle(id);
 
     // what the turn wrote and what the document holds are the same lines, each once
-    let saved = Buffer::new(&t.ws.core.read_document(id, false).unwrap());
+    let saved = Buffer::new(&t.ws.core.read_document(id).unwrap());
     let thread = thread(&mut t);
     assert_eq!(thread.error, None);
     assert_eq!(ended(thread), [Some(Outcome::Done)]);

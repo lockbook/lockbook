@@ -316,14 +316,14 @@ pub async fn send<S: Server, D: LocalDocuments>(
 pub async fn read<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid,
 ) -> Result<Buffer, Error> {
-    Ok(Buffer::new(&lb.read_document(thread, false).await?))
+    Ok(Buffer::new(&lb.read_document(thread).await?))
 }
 
 /// Adds a line. A sync landing between the read and the write is merged with, not overwritten.
 async fn append<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, line: &Line,
 ) -> Result<(), Error> {
-    let base = lb.read_document(thread, false).await?;
+    let base = lb.read_document(thread).await?;
     let mut buffer = Buffer::new(&base);
     buffer.push(line.clone());
     lb.write_from_base(thread, &base, buffer.serialize(), None)

@@ -6,7 +6,7 @@ use crate::model::file::{File, Share, ShareMode};
 use crate::model::file_metadata::{DocumentHmac, FileType, Owner};
 use crate::model::filename::NameComponents;
 use crate::model::lazy::LazyTree;
-use crate::model::meta::{AttachmentAccessInfo, Meta};
+use crate::model::meta::{AttachmentAccessInfo, FileColor, Meta};
 use crate::model::pubkey::PublicKey;
 use crate::model::secret_filename::{HmacSha256, SecretFileName};
 use crate::model::staged::{StagedTree, StagedTreeLike};
@@ -101,6 +101,8 @@ where
             shares,
             size_bytes: meta.timestamped_value.value.doc_size().unwrap_or_default() as u64
                 + METADATA_FEE,
+            color: meta.color(),
+            is_archived: meta.is_archived(),
         })
     }
 
@@ -266,6 +268,24 @@ where
         let file = file.sign(keychain)?;
 
         Ok(file)
+    }
+
+    pub fn set_color_op(
+        &self, id: &Uuid, color: Option<FileColor>, keychain: &Keychain,
+    ) -> LbResult<SignedMeta> {
+        let mut file = self.find(id)?.timestamped_value.value.clone();
+        validate::not_root(&file)?;
+        file.set_color(color)?;
+        file.sign(keychain)
+    }
+
+    pub fn set_archived_op(
+        &self, id: &Uuid, archived: bool, keychain: &Keychain,
+    ) -> LbResult<SignedMeta> {
+        let mut file = self.find(id)?.timestamped_value.value.clone();
+        validate::not_root(&file)?;
+        file.set_archived(archived)?;
+        file.sign(keychain)
     }
 
     pub fn add_share_op(
@@ -537,6 +557,20 @@ where
 
     pub fn delete(&mut self, id: &Uuid, keychain: &Keychain) -> LbResult<()> {
         let op = self.delete_op(id, keychain)?;
+        self.stage_validate_and_promote(Some(op), Owner(keychain.get_pk()?))?;
+        Ok(())
+    }
+
+    pub fn set_color(
+        &mut self, id: &Uuid, color: Option<FileColor>, keychain: &Keychain,
+    ) -> LbResult<()> {
+        let op = self.set_color_op(id, color, keychain)?;
+        self.stage_validate_and_promote(Some(op), Owner(keychain.get_pk()?))?;
+        Ok(())
+    }
+
+    pub fn set_archived(&mut self, id: &Uuid, archived: bool, keychain: &Keychain) -> LbResult<()> {
+        let op = self.set_archived_op(id, archived, keychain)?;
         self.stage_validate_and_promote(Some(op), Owner(keychain.get_pk()?))?;
         Ok(())
     }

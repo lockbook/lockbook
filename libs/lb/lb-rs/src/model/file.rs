@@ -1,5 +1,6 @@
 use super::account::Username;
 use super::file_metadata::FileType;
+pub use super::meta::FileColor;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -48,6 +49,10 @@ pub struct File {
     pub owner: Username,
     pub shares: Vec<Share>,
     pub size_bytes: u64,
+    #[serde(default)]
+    pub color: Option<FileColor>,
+    #[serde(default)]
+    pub is_archived: bool,
 }
 
 impl File {

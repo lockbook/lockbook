@@ -60,6 +60,8 @@ mod tests {
             owner: owner.into(),
             shares: Vec::new(),
             size_bytes: 0,
+            color: None,
+            is_archived: false,
         }
     }
 

@@ -40,7 +40,7 @@ impl Territory {
                 continue;
             }
             let (Ok(path), Ok(bytes)) =
-                (lb.get_path_by_id(file.id), lb.read_document(file.id, false))
+                (lb.get_path_by_id(file.id), lb.read_document(file.id))
             else {
                 continue;
             };

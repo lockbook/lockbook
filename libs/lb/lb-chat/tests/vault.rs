@@ -170,7 +170,7 @@ fn a_chat_does_not_exist_to_its_own_tools_and_other_chats_do() {
     let (text, ok) = done(call(&mut tools, "move", onto));
     assert!(!ok && text.contains("is taken"), "{text}");
     assert_eq!(lb.get_path_by_id(own.id).unwrap(), "/home/talk.chat");
-    assert_eq!(lb.read_document(own.id, false).unwrap(), transcript.as_bytes());
+    assert_eq!(lb.read_document(own.id).unwrap(), transcript.as_bytes());
 
     // It stays hidden where the user moves it.
     lb.rename_file(&own.id, "renamed.chat").unwrap();
@@ -352,7 +352,7 @@ fn what_was_made_is_kept_beside_the_chat() {
     assert_eq!(tools.keep("a.png", b"one").unwrap(), "/home/imports/a.png");
     assert_eq!(tools.keep("a.png", b"two").unwrap(), "/home/imports/a-2.png");
     let second = lb.get_by_path("/home/imports/a-2.png").unwrap();
-    assert_eq!(lb.read_document(second.id, false).unwrap(), b"two");
+    assert_eq!(lb.read_document(second.id).unwrap(), b"two");
 }
 
 /// A recording is read as the transcript note beside it; with none there
@@ -396,7 +396,7 @@ fn a_download_is_kept_where_asked() {
     let (text, ok) = done(call(&mut tools, "download", json!({"url": url})));
     assert_eq!((text.as_str(), ok), ("saved /home/imports/f1040.pdf (1 KB)", true));
     let kept = lb.get_by_path("/home/imports/f1040.pdf").unwrap();
-    assert_eq!(lb.read_document(kept.id, false).unwrap(), b"%PDF-1.4 fake");
+    assert_eq!(lb.read_document(kept.id).unwrap(), b"%PDF-1.4 fake");
 
     let to = json!({"url": url, "to": "/home/taxes/2025/f1040.pdf"});
     let (text, ok) = done(call(&mut tools, "download", to));

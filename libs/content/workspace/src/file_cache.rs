@@ -109,6 +109,8 @@ impl FileCache {
             owner: String::new(),
             shares: vec![],
             size_bytes: 0,
+            color: None,
+            is_archived: false,
         };
         Self {
             root: root.clone(),
@@ -373,6 +375,8 @@ impl FileCache {
                 owner: self.root.owner.clone(),
                 shares: vec![],
                 size_bytes: 0,
+                color: None,
+                is_archived: false,
             }),
             _ => None,
         };
@@ -1402,6 +1406,8 @@ pub(crate) mod tests {
             owner: Default::default(),
             shares: vec![],
             size_bytes: 0,
+            color: None,
+            is_archived: false,
         }
     }
 

@@ -29,7 +29,7 @@ pub fn chat(
     }
 
     if message.trim().is_empty() {
-        let bytes = lb.read_document(file.id, true)?;
+        let bytes = lb.read_document(file.id)?;
         print!("{}", Chat::parse(&bytes).to_markdown());
         return Ok(());
     }
@@ -50,7 +50,7 @@ pub fn chat(
         working_dir,
         provider: Box::new(move || {
             let bytes = resolver_lb
-                .read_document(id, false)
+                .read_document(id)
                 .map_err(|e| e.to_string())?;
             let settings = Chat::parse(&bytes).settings_for(&resolver_user);
             Provider::resolve(&resolver_lb, &settings)
@@ -99,7 +99,7 @@ pub fn chat(
 /// default effort, and "default" goes back to it. An effort must be one the
 /// model has been shown to take.
 fn choose(lb: &Lb, id: Uuid, user: &str, model: &str, effort: &str) -> CliResult<()> {
-    let mut settings = Chat::parse(&lb.read_document(id, false)?).settings_for(user);
+    let mut settings = Chat::parse(&lb.read_document(id)?).settings_for(user);
     if !model.is_empty() {
         settings.model = Some(model.to_string());
         settings.effort = None;

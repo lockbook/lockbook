@@ -36,6 +36,8 @@ fn same_contents<F: FileLike>(a: &F, b: &F) -> bool {
         && a.user_access_keys() == b.user_access_keys()
         && a.folder_access_key() == b.folder_access_key()
         && a.attachment_of() == b.attachment_of()
+        && a.color() == b.color()
+        && a.is_archived() == b.is_archived()
 }
 
 pub fn is_folder<F: FileLike>(file: &F) -> LbResult<()> {

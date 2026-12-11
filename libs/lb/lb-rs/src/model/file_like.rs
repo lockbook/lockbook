@@ -8,7 +8,7 @@ use crate::model::secret_filename::SecretFileName;
 use crate::model::server_file::ServerFile;
 use crate::model::signed_file::SignedFile;
 
-use super::meta::{AttachmentAccessInfo, Meta};
+use super::meta::{AttachmentAccessInfo, FileColor, Meta};
 use super::server_meta::ServerMeta;
 use super::signed_meta::SignedMeta;
 
@@ -24,6 +24,8 @@ pub trait FileLike: PartialEq + Debug + Clone {
     fn folder_access_key(&self) -> &EncryptedKey;
     fn doc_size(&self) -> Option<usize>;
     fn attachment_of(&self) -> Option<&AttachmentAccessInfo>;
+    fn color(&self) -> Option<FileColor>;
+    fn is_archived(&self) -> bool;
 
     fn display(&self) -> String {
         match self.file_type() {
@@ -148,6 +150,20 @@ impl FileLike for Meta {
             Meta::V3 { attachment_of, .. } => attachment_of.as_ref(),
         }
     }
+
+    fn color(&self) -> Option<FileColor> {
+        match self {
+            Meta::V1 { .. } | Meta::V2 { .. } => None,
+            Meta::V3 { color, .. } => *color,
+        }
+    }
+
+    fn is_archived(&self) -> bool {
+        match self {
+            Meta::V1 { .. } | Meta::V2 { .. } => false,
+            Meta::V3 { is_archived, .. } => *is_archived,
+        }
+    }
 }
 
 impl<F> FileLike for F
@@ -206,6 +222,14 @@ where
 
     fn attachment_of(&self) -> Option<&AttachmentAccessInfo> {
         None
+    }
+
+    fn color(&self) -> Option<FileColor> {
+        None
+    }
+
+    fn is_archived(&self) -> bool {
+        false
     }
 }
 
@@ -271,6 +295,14 @@ impl FileLike for SignedMeta {
     fn attachment_of(&self) -> Option<&AttachmentAccessInfo> {
         self.timestamped_value.value.attachment_of()
     }
+
+    fn color(&self) -> Option<FileColor> {
+        self.timestamped_value.value.color()
+    }
+
+    fn is_archived(&self) -> bool {
+        self.timestamped_value.value.is_archived()
+    }
 }
 
 impl FileLike for ServerMeta {
@@ -316,5 +348,13 @@ impl FileLike for ServerMeta {
 
     fn attachment_of(&self) -> Option<&AttachmentAccessInfo> {
         self.file.timestamped_value.value.attachment_of()
+    }
+
+    fn color(&self) -> Option<FileColor> {
+        self.file.timestamped_value.value.color()
+    }
+
+    fn is_archived(&self) -> bool {
+        self.file.timestamped_value.value.is_archived()
     }
 }

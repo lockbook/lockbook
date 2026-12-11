@@ -65,6 +65,8 @@ pub(crate) fn file(id: Uuid, parent: Uuid, name: &str, file_type: FileType) -> F
         owner: String::new(),
         shares: vec![],
         size_bytes: 0,
+        color: None,
+        is_archived: false,
     }
 }
 

@@ -122,6 +122,8 @@ fn same_image_path_in_two_folders_shows_two_files() {
         owner: Default::default(),
         shares: vec![],
         size_bytes: 0,
+        color: None,
+        is_archived: false,
     };
     let files = [
         file(root, root, "root", FileType::Folder),

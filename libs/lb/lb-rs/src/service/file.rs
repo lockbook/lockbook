@@ -3,7 +3,7 @@ use crate::io::docs::LocalDocuments;
 use crate::io::server::Server;
 use crate::model::access_info::UserAccessMode;
 use crate::model::errors::{LbErrKind, LbResult};
-use crate::model::file::File;
+use crate::model::file::{File, FileColor};
 use crate::model::file_like::FileLike;
 use crate::model::file_metadata::{FileType, Owner};
 use crate::model::filename::{MAX_FILENAME_LENGTH, NameComponents};
@@ -217,6 +217,46 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let id = &tree.linked_by(id)?.unwrap_or(*id);
 
         tree.delete(id, &self.keychain)?;
+
+        tx.end();
+
+        self.events.meta_changed(Actor::User(None));
+
+        Ok(())
+    }
+
+    #[instrument(level = "debug", skip(self), err(Debug))]
+    pub async fn set_file_color(&self, id: &Uuid, color: Option<FileColor>) -> LbResult<()> {
+        let mut tx = self.begin_tx().await;
+        let db = tx.db();
+
+        let mut tree = (&db.base_metadata)
+            .to_staged(&mut db.local_metadata)
+            .to_lazy();
+
+        let id = &tree.linked_by(id)?.unwrap_or(*id);
+
+        tree.set_color(id, color, &self.keychain)?;
+
+        tx.end();
+
+        self.events.meta_changed(Actor::User(None));
+
+        Ok(())
+    }
+
+    #[instrument(level = "debug", skip(self), err(Debug))]
+    pub async fn set_file_archived(&self, id: &Uuid, archived: bool) -> LbResult<()> {
+        let mut tx = self.begin_tx().await;
+        let db = tx.db();
+
+        let mut tree = (&db.base_metadata)
+            .to_staged(&mut db.local_metadata)
+            .to_lazy();
+
+        let id = &tree.linked_by(id)?.unwrap_or(*id);
+
+        tree.set_archived(id, archived, &self.keychain)?;
 
         tx.end();
 

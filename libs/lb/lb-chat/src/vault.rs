@@ -102,7 +102,7 @@ impl VaultTools {
     fn text_of(&self, file: &File, path: &str) -> Result<String, String> {
         let bytes = self
             .lb
-            .read_document(file.id, false)
+            .read_document(file.id)
             .map_err(|e| e.to_string())?;
         if path.ends_with(".chat") {
             return Ok(chat_text(&Chat::parse(&bytes)));
@@ -125,7 +125,7 @@ impl VaultTools {
                 if !is_text(&path) || !self.territory.visible(&path) {
                     continue;
                 }
-                let Ok(bytes) = self.lb.read_document(id, false) else { continue };
+                let Ok(bytes) = self.lb.read_document(id) else { continue };
                 let text = if path.ends_with(".chat") {
                     Chat::parse(&bytes).text()
                 } else {
@@ -269,7 +269,7 @@ impl VaultTools {
             .ok_or("no provider that transcribes recordings is set up; OpenAI does")?;
         let bytes = self
             .lb
-            .read_document(file.id, false)
+            .read_document(file.id)
             .map_err(|e| e.to_string())?;
         let said = transcribe(&provider, model, &file.name, bytes)?;
         let note = self.lb.create_at_path(&beside).map_err(|e| e.to_string())?;
@@ -285,7 +285,7 @@ impl VaultTools {
         let file = self.visible_file(path)?;
         let bytes = self
             .lb
-            .read_document(file.id, false)
+            .read_document(file.id)
             .map_err(|e| e.to_string())?;
         if bytes.len() > PDF_MAX {
             let mb = bytes.len() / (1024 * 1024);
@@ -299,7 +299,7 @@ impl VaultTools {
         let file = self.visible_file(path)?;
         let bytes = self
             .lb
-            .read_document(file.id, false)
+            .read_document(file.id)
             .map_err(|e| e.to_string())?;
         let unreadable = || format!("{path} could not be read as a picture");
         if !path.to_lowercase().ends_with(".svg") {
@@ -459,7 +459,7 @@ impl VaultTools {
             return ToolOutcome::err(format!("{path} is not an editable note"));
         }
         for _ in 0..8 {
-            let (hmac, bytes) = match self.lb.read_document_with_hmac(file.id, false) {
+            let (hmac, bytes) = match self.lb.read_document_with_hmac(file.id) {
                 Ok(r) => r,
                 Err(e) => return ToolOutcome::err(e.to_string()),
             };
@@ -640,7 +640,7 @@ impl Tools for VaultTools {
             .filter_map(|folder| {
                 let path = format!("{folder}{INSTRUCTIONS}");
                 let file = self.lb.get_by_path(&path).ok()?;
-                let bytes = self.lb.read_document(file.id, false).ok()?;
+                let bytes = self.lb.read_document(file.id).ok()?;
                 let text = String::from_utf8(bytes).ok()?;
                 (!text.trim().is_empty()).then(|| (path, truncate(text.trim(), INSTRUCTIONS_CAP)))
             })

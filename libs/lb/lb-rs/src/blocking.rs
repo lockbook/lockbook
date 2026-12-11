@@ -3,6 +3,7 @@ use std::{future::Future, path::PathBuf};
 use tokio::sync::broadcast::Receiver;
 use uuid::Uuid;
 
+use crate::io::documents::history::DocHistory;
 use crate::io::network::Network;
 use crate::model::account::{Account, Username};
 use crate::model::api::{
@@ -13,7 +14,7 @@ use crate::model::api::{
 use crate::model::core_config::Config;
 use crate::model::crypto::DecryptedDocument;
 use crate::model::errors::{LbResult, Warning};
-use crate::model::file::{File, ShareMode};
+use crate::model::file::{File, FileColor, ShareMode};
 use crate::model::file_metadata::{DocumentHmac, FileType};
 use crate::model::path_ops::Filter;
 
@@ -190,6 +191,18 @@ impl Lb {
 
     pub fn delete_file(&self, id: &Uuid) -> LbResult<()> {
         self.block_on(self.lb.delete(id))
+    }
+
+    pub fn set_file_color(&self, id: &Uuid, color: Option<FileColor>) -> LbResult<()> {
+        self.block_on(self.lb.set_file_color(id, color))
+    }
+
+    pub fn set_file_archived(&self, id: &Uuid, archived: bool) -> LbResult<()> {
+        self.block_on(self.lb.set_file_archived(id, archived))
+    }
+
+    pub fn doc_history(&self, id: Uuid) -> LbResult<DocHistory> {
+        self.block_on(self.lb.doc_history(id))
     }
 
     pub fn duplicate_file(&self, id: &Uuid) -> LbResult<File> {

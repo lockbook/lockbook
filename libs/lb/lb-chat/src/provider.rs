@@ -379,7 +379,7 @@ fn split(selection: &str) -> (String, String) {
 
 fn read(lb: &Lb, path: &str) -> Result<Option<Vec<u8>>, String> {
     let Ok(file) = lb.get_by_path(path) else { return Ok(None) };
-    lb.read_document(file.id, false)
+    lb.read_document(file.id)
         .map(Some)
         .map_err(|e| format!("{path}: {e}"))
 }
