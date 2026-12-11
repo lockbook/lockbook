@@ -65,12 +65,7 @@ impl Drive {
         data.clear();
         for file in files {
             let id = file.id;
-            let size = self
-                .lb
-                .read_document(id, false)
-                .await
-                .unwrap_or_default()
-                .len() as u64;
+            let size = self.lb.read_document(id).await.unwrap_or_default().len() as u64;
             let entry = FileEntry::from_file(file, size);
             data.insert(entry.file.id.into(), entry);
         }

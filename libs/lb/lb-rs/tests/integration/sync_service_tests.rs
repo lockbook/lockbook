@@ -401,7 +401,7 @@ async fn concurrent_chat_appends_union_cleanly() {
             .count();
         assert_eq!(chats, 1, "expected line-union, found a conflict copy");
 
-        let merged = String::from_utf8(c.read_document(doc.id, false).await.unwrap()).unwrap();
+        let merged = String::from_utf8(c.read_document(doc.id).await.unwrap()).unwrap();
         assert_eq!(merged.matches("\"text\":\"one\"").count(), 1);
         assert_eq!(merged.matches("\"text\":\"two\"").count(), 1);
         assert_eq!(merged.matches("\"text\":\"hello\"").count(), 1);
@@ -453,6 +453,6 @@ async fn edit_and_delete_folder_of_note_moved_out_elsewhere() {
     delete_path(&other_device, "/notes/").await.unwrap();
     other_device.sync().await.unwrap();
     assert::all_paths(&other_device, &["/", "/note.md"]).await;
-    let content = other_device.read_document(note.id, false).await.unwrap();
+    let content = other_device.read_document(note.id).await.unwrap();
     assert_eq!(String::from_utf8_lossy(&content), "zero\none\ntwo");
 }

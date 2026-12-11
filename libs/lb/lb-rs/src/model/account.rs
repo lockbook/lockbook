@@ -1,6 +1,5 @@
-use crate::model::pubkey;
+use crate::model::pubkey::{self, PublicKey, SecretKey};
 use bip39_dict::Language;
-use libsecp256k1::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::fmt::Write;
@@ -151,7 +150,7 @@ impl Account {
         });
 
         let checksum: String =
-            sha2::Sha256::digest(&key)
+            sha2::Sha256::digest(key)
                 .into_iter()
                 .fold(String::new(), |mut out, byte| {
                     let _ = write!(out, "{byte:08b}");
@@ -246,7 +245,7 @@ impl Account {
 }
 
 pub mod secret_key_serializer {
-    use libsecp256k1::SecretKey;
+    use crate::model::pubkey::SecretKey;
     use serde::de::{Deserialize, Deserializer};
     use serde::ser::Serializer;
 
@@ -269,10 +268,10 @@ pub mod secret_key_serializer {
 
 #[cfg(test)]
 mod test_account_serialization {
-    use libsecp256k1::SecretKey;
     use rand::rngs::OsRng;
 
     use crate::model::account::Account;
+    use crate::model::pubkey::SecretKey;
 
     #[test]
     fn account_serialize_deserialize() {
@@ -364,10 +363,10 @@ mod test_account_serialization {
 
 #[cfg(test)]
 mod test_account_key_and_phrase {
-    use libsecp256k1::SecretKey;
     use rand::rngs::OsRng;
 
     use crate::model::account::Account;
+    use crate::model::pubkey::SecretKey;
 
     #[test]
     fn account_key_and_phrase_eq() {

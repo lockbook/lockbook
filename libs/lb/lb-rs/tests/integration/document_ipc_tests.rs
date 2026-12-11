@@ -11,23 +11,17 @@ async fn reads_catch_up_when_another_instance_replaces_the_document() {
     let writer = test_core_with_account().await;
     let id = writer.create_at_path("doc.md").await.unwrap().id;
     writer.write_document(id, b"old").await.unwrap();
-    let (old_hmac, _) = writer.read_document_with_hmac(id, false).await.unwrap();
+    let (old_hmac, _) = writer.read_document_with_hmac(id).await.unwrap();
     let reader = Lb::init(writer.config.clone()).await.unwrap();
     let reader_with_hmac = Lb::init(writer.config.clone()).await.unwrap();
 
     writer.write_document(id, b"new").await.unwrap();
-    let expected = writer.read_document_with_hmac(id, false).await.unwrap();
-    assert_eq!(reader.read_document(id, false).await.unwrap(), b"old");
+    let expected = writer.read_document_with_hmac(id).await.unwrap();
+    assert_eq!(reader.read_document(id).await.unwrap(), b"old");
     writer.docs.delete(id, old_hmac.unwrap()).await.unwrap();
 
-    assert_eq!(reader.read_document(id, false).await.unwrap(), b"new");
-    assert_eq!(
-        reader_with_hmac
-            .read_document_with_hmac(id, false)
-            .await
-            .unwrap(),
-        expected
-    );
+    assert_eq!(reader.read_document(id).await.unwrap(), b"new");
+    assert_eq!(reader_with_hmac.read_document_with_hmac(id).await.unwrap(), expected);
 }
 
 #[tokio::test]
@@ -38,13 +32,13 @@ async fn missing_version_catches_up_to_document_deletion() {
     let writer = test_core_with_account().await;
     let id = writer.create_at_path("doc.md").await.unwrap().id;
     writer.write_document(id, b"old").await.unwrap();
-    let (hmac, _) = writer.read_document_with_hmac(id, false).await.unwrap();
+    let (hmac, _) = writer.read_document_with_hmac(id).await.unwrap();
     let reader = Lb::init(writer.config.clone()).await.unwrap();
 
     writer.delete(&id).await.unwrap();
     writer.docs.delete(id, hmac.unwrap()).await.unwrap();
 
-    assert_eq!(reader.read_document(id, false).await.unwrap_err().kind, LbErrKind::FileNonexistent);
+    assert_eq!(reader.read_document(id).await.unwrap_err().kind, LbErrKind::FileNonexistent);
 }
 
 #[tokio::test]
@@ -56,8 +50,8 @@ async fn missing_version_is_fetched_from_the_server_after_catch_up() {
     let id = core.create_at_path("doc.md").await.unwrap().id;
     core.write_document(id, b"content").await.unwrap();
     core.sync().await.unwrap();
-    let (hmac, _) = core.read_document_with_hmac(id, false).await.unwrap();
+    let (hmac, _) = core.read_document_with_hmac(id).await.unwrap();
     core.docs.delete(id, hmac.unwrap()).await.unwrap();
 
-    assert_eq!(core.read_document(id, false).await.unwrap(), b"content");
+    assert_eq!(core.read_document(id).await.unwrap(), b"content");
 }

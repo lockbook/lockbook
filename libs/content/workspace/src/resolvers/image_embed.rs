@@ -126,7 +126,7 @@ impl EmbedResolver for ImageEmbedResolver {
             }
             return;
         }
-        let state = self.images.get_or_load(&key, false);
+        let state = self.images.get_or_load(&key);
         let image_state = state.lock().unwrap().deref().clone();
         match image_state {
             ImageState::Loading => {
@@ -153,7 +153,7 @@ impl EmbedResolver for ImageEmbedResolver {
 
     fn prefetch(&self, url: &str) {
         if let Some(key) = self.shown(url) {
-            self.images.get_or_load(&key, false);
+            self.images.get_or_load(&key);
         }
     }
 

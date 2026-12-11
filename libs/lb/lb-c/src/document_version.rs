@@ -39,7 +39,7 @@ pub extern "C" fn lb_document_version(lb: *mut Lb, id: LbUuid) -> LbDocumentVers
 pub unsafe extern "C" fn lb_read_document_versioned(
     lb: *mut Lb, id: LbUuid, version: *mut LbDocumentVersion,
 ) -> LbDocRes {
-    match rlb(lb).read_document_with_hmac(id.into(), false) {
+    match rlb(lb).read_document_with_hmac(id.into()) {
         Ok((hmac, doc)) => {
             version.write(hmac.into());
             let (doc, len) = carray(doc);
@@ -158,13 +158,13 @@ mod tests {
         assert!(!stale.err.is_null());
         assert!(matches!(unsafe { &(*stale.err).code }, LbEC::ReReadRequired));
         lb_free_err(stale.err);
-        assert_eq!(core.read_document(id, false).unwrap(), b"newer");
+        assert_eq!(core.read_document(id).unwrap(), b"newer");
 
         let latest = lb_document_version(&mut core, id.into());
         let empty =
             lb_write_document_versioned(&mut core, id.into(), latest.version, std::ptr::null(), 0);
         assert!(empty.err.is_null());
-        assert!(core.read_document(id, false).unwrap().is_empty());
+        assert!(core.read_document(id).unwrap().is_empty());
     }
 
     #[test]
@@ -198,7 +198,7 @@ mod tests {
         );
         assert!(merged.err.is_null());
         assert!(merged.merged);
-        let result = core.read_document(note, false).unwrap();
+        let result = core.read_document(note).unwrap();
         assert_eq!(result, b"from finder\none\ntwo\nthree\nfrom lockbook\n");
         assert_eq!(lb_document_version(&mut core, note.into()).version.hmac, merged.version.hmac);
 
@@ -212,7 +212,7 @@ mod tests {
         );
         assert!(written.err.is_null());
         assert!(!written.merged);
-        assert_eq!(core.read_document(unchanged, false).unwrap(), ours);
+        assert_eq!(core.read_document(unchanged).unwrap(), ours);
 
         peer.write_document(image, b"theirs").unwrap();
         let refused = lb_write_document_from_base(
@@ -225,13 +225,13 @@ mod tests {
         );
         assert!(matches!(unsafe { &(*refused.err).code }, LbEC::ReReadRequired));
         lb_free_err(refused.err);
-        assert_eq!(core.read_document(image, false).unwrap(), b"theirs");
+        assert_eq!(core.read_document(image).unwrap(), b"theirs");
 
         let copy = lb_save_copy_beside(&mut core, image.into(), ours.as_ptr(), ours.len());
         assert!(copy.err.is_null());
         let copy = core.get_file_by_id(copy.file.id.into()).unwrap();
         assert_eq!(copy.name, "image copy.png");
-        assert_eq!(core.read_document(copy.id, false).unwrap(), ours);
+        assert_eq!(core.read_document(copy.id).unwrap(), ours);
 
         let mergeable = |name: &str| lb_document_mergeable(CString::new(name).unwrap().as_ptr());
         assert!(mergeable("note.md") && mergeable("drawing.svg") && mergeable("data.json"));

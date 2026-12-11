@@ -71,7 +71,7 @@ impl Session {
             .t
             .ws
             .core
-            .read_document_with_hmac(self.note.id, false)
+            .read_document_with_hmac(self.note.id)
             .unwrap();
         if let Some(hmac) = hmac {
             self.versions

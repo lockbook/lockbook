@@ -77,7 +77,7 @@ pub fn lockbook_data(core: &Lb) -> Graph {
     for file in core.list_metadatas().unwrap() {
         if file.is_document() && file.name.ends_with(".md") {
             let file_id = file.id;
-            let doc = core.read_document(file.id, false).unwrap();
+            let doc = core.read_document(file.id).unwrap();
             let doc = String::from_utf8(doc).unwrap();
             let name = file.name;
             info.push((name, doc, file_id));
@@ -260,8 +260,6 @@ pub fn start_extraction_names() {
     // println!("{:?}\n", link_infos);
 }
 
-use reqwest;
-
 #[tracing::instrument(level = "debug", name = "egress", skip_all, fields(kind = "mind_map_title", url = %url))]
 async fn fetch_title(url: &str) -> Result<String, Box<dyn std::error::Error>> {
     // Normalize the URL: if it doesn't start with "http" or "https", add "http://"
@@ -271,7 +269,7 @@ async fn fetch_title(url: &str) -> Result<String, Box<dyn std::error::Error>> {
         format!("https://{url}")
     };
     // println!("{}", normalized_url);
-    let client = reqwest::Client::builder()
+    let client = lb_rs::io::network::client_builder()
         .timeout(Duration::from_secs(30))
         .user_agent(crate::egress::USER_AGENT)
         .build()?;

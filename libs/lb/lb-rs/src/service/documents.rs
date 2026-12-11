@@ -8,20 +8,19 @@ use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_like::FileLike;
 use crate::model::file_metadata::{DocumentHmac, FileType};
 use crate::model::filename::DocumentType;
+use crate::model::meta::Meta;
 use crate::model::secret_filename::HmacSha256;
 use crate::model::tree_like::TreeLike;
 use crate::model::{compression_service, symkey, validate};
-use hmac::{Mac, NewMac};
+use hmac::{KeyInit, Mac};
 use uuid::Uuid;
 
 use super::events::Actor;
 
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
     #[instrument(level = "debug", skip(self), err(Debug))]
-    pub async fn read_document(
-        &self, id: Uuid, user_activity: bool,
-    ) -> LbResult<DecryptedDocument> {
-        let (_, doc) = self.read_document_with_hmac(id, user_activity).await?;
+    pub async fn read_document(&self, id: Uuid) -> LbResult<DecryptedDocument> {
+        let (_, doc) = self.read_document_with_hmac(id).await?;
         Ok(doc)
     }
 
@@ -37,6 +36,12 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 FileType::Link { target } => target,
             };
             validate::is_document(tree.find(&id)?)?;
+            if matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. }) {
+                let key = tree.decrypt_key(&id, &self.keychain)?;
+                drop(tx);
+                self.doc_events_worker();
+                return self.write_v3(id, &key, None, content, true, None).map(drop);
+            }
             (id, tree.decrypt_key(&id, &self.keychain)?)
         };
 
@@ -64,7 +69,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
     #[instrument(level = "debug", skip(self), err(Debug))]
     pub async fn read_document_with_hmac(
-        &self, id: Uuid, user_activity: bool,
+        &self, id: Uuid,
     ) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
         // get info + on-disk bytes so we can decrypt without holding the lock
         let mut retried = false;
@@ -75,11 +80,17 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
             let file = tree.find(&id)?;
             validate::is_document(file)?;
-            let hmac = file.document_hmac().copied();
 
             if tree.calculate_deleted(&id)? {
                 return Err(LbErrKind::FileNonexistent.into());
             }
+            if matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. }) {
+                let key = tree.decrypt_key(&id, &self.keychain)?;
+                drop(tx);
+                self.doc_events_worker();
+                return self.read_v3(id, &key);
+            }
+            let hmac = tree.find(&id)?.document_hmac().copied();
 
             match hmac {
                 Some(hmac) => {
@@ -126,14 +137,20 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             let db = tx.db();
             let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
             let file = tree.find(&id)?;
-            if file.document_hmac() != old_hmac.as_ref() {
-                return Err(LbErrKind::ReReadRequired.into());
-            }
             let target_id = match file.file_type() {
                 FileType::Document | FileType::Folder => id,
                 FileType::Link { target } => target,
             };
             validate::is_document(tree.find(&target_id)?)?;
+            if matches!(tree.find(&target_id)?.timestamped_value.value, Meta::V3 { .. }) {
+                let key = tree.decrypt_key(&target_id, &self.keychain)?;
+                drop(tx);
+                self.doc_events_worker();
+                return self.write_v3(target_id, &key, Some(old_hmac), content, true, origin);
+            }
+            if file.document_hmac() != old_hmac.as_ref() {
+                return Err(LbErrKind::ReReadRequired.into());
+            }
             (target_id, tree.decrypt_key(&target_id, &self.keychain)?)
         };
 
@@ -180,7 +197,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     ) -> LbResult<(Option<DocumentHmac>, bool)> {
         let name = self.get_file_by_id(id).await?.name;
         loop {
-            let (hmac, theirs) = self.read_document_with_hmac(id, false).await?;
+            let (hmac, theirs) = self.read_document_with_hmac(id).await?;
             if theirs == ours || ours == base {
                 return Ok((hmac, false));
             }

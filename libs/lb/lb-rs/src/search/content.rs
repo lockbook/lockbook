@@ -60,7 +60,7 @@ impl ContentSearcher {
 
                         let id = meta.id;
                         let is_chat = meta.name.ends_with(".chat");
-                        let doc = lb.read_document(meta.id, false).ok().and_then(|bytes| {
+                        let doc = lb.read_document(meta.id).ok().and_then(|bytes| {
                             if is_chat {
                                 Some(crate::model::chat::Chat::parse(&bytes).text())
                             } else {

@@ -85,6 +85,7 @@ pub struct FeatureFlags {
     /// while also forcing clients, with `MIN_CORE_VERSION`, to upgrade to the version that
     /// introduced this flag.
     pub meta_v2: bool,
+    pub doc_logs_admins_only: bool,
 }
 
 impl FeatureFlags {
@@ -103,6 +104,10 @@ impl FeatureFlags {
                 .parse()
                 .unwrap(),
             meta_v2: lb_rs::ATTACHMENTS_FOLDERS,
+            doc_logs_admins_only: env::var("FEATURE_DOC_LOGS_ADMINS_ONLY")
+                .unwrap_or_else(|_| "true".to_string())
+                .parse()
+                .unwrap(),
         }
     }
 
@@ -112,6 +117,7 @@ impl FeatureFlags {
         match file.timestamped_value.value {
             Meta::V1 { .. } => false,
             Meta::V2 { .. } => !self.meta_v2,
+            Meta::V3 { .. } => true,
         }
     }
 }

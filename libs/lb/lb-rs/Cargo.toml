@@ -30,26 +30,28 @@ crossbeam = "0.8.1"
 db-rs-derive = "0.3.7"
 db-rs = "0.4.6"
 db-rs-old = { package = "db-rs", version = "=0.3.7" }
-flate2 = "1.0"
+flate2 = { version = "1.0", features = ["zlib-rs"] }
 futures = "0.3.30"
 getrandom = { version = "0.2", features = ["js"] }
 glam = "0.22.0"
-hmac = "0.11.0"
+hmac = "0.13.0"
 http = "0.2.6"
 indexmap = { version = "2.5.0", features = ["rayon"] }
-libsecp256k1 = "0.7.1"
+k256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa"] }
 qrcode-generator = "4.1.6"
 rand = "0.8.4"
-reqwest = { version = "0.11.1", default-features = false, features = [
+rayon = "1.10.0"
+reqwest = { version = "0.13", default-features = false, features = [
+    "http2",
     "json",
-    "rustls-tls",
+    "rustls",
     "socks",
     "stream",
 ] }
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = { version = "1.0.44", features = ["preserve_order"] }
-sha2 = "0.9.9"
+sha2 = "0.11.3"
 similar = { version = "2.6.0", features = ["unicode"] }
 time = "0.3.20"
 tracing-subscriber = "0.3.9"
@@ -64,11 +66,13 @@ strum_macros = "0.28"
 
 [target.'cfg(target_os = "android")'.dependencies]
 tracing-logcat = "=0.1.0"
+webpki-root-certs = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["system-proxy"] }
 windows-sys = { version = "0.59", features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
