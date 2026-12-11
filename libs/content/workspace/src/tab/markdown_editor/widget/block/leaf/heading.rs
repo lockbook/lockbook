@@ -235,8 +235,13 @@ impl<'ast> MdRender {
         let text_top_left =
             Pos2::new(top_left.x, text_top.map_or(top_left.y, |top| top_left.y.max(top)));
 
-        let (fold_button_size, fold_button_icon_size, fold_button_space) =
+        let (fold_button_size, fold_button_icon_size, mut fold_button_space) =
             Self::fold_button_size_icon_size_space(text_top_left, row_height, self.layout.indent);
+        if !self.diff_lines.is_empty() {
+            // Leave breathing clearance between the fold chevron and the left diff change rail.
+            let max_shift = (fold_button_space.left() - (ui.clip_rect().left() + 2.0)).clamp(0.0, 8.0);
+            fold_button_space = fold_button_space.translate(Vec2::new(-max_shift, 0.0));
+        }
         let show_fold_button = self.interactive
             && (self.touch_mode
                 || hovered

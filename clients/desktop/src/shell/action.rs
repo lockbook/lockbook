@@ -611,6 +611,8 @@ pub enum Action {
         from: Option<u64>,
         to: Option<u64>,
     },
+    /// Exit the active File History view back to the document in place.
+    CloseFileHistory(Uuid),
     /// Restore a document to historical bytes off-thread, offering Undo to `prev_bytes`.
     RestoreFileRevision {
         id: Uuid,
@@ -847,6 +849,7 @@ impl Action {
             Self::OpenFolderActivity(_) => "OpenFolderActivity",
             Self::OpenFolderMindMap(_) => "OpenFolderMindMap",
             Self::OpenFileHistory { .. } => "OpenFileHistory",
+            Self::CloseFileHistory(_) => "CloseFileHistory",
             Self::RestoreFileRevision { .. } => "RestoreFileRevision",
             Self::UndoFileRestore { .. } => "UndoFileRestore",
             Self::OpenParentFolder => "OpenParentFolder",

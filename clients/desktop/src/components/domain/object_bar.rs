@@ -418,7 +418,7 @@ pub fn show(
         );
         if activated(&resp) {
             if is_file_history {
-                queue.push(A::OpenFile(id));
+                queue.push(A::CloseFileHistory(id));
             } else {
                 queue.push(A::OpenFileHistory { id, from: None, to: None });
             }

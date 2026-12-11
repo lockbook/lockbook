@@ -1718,6 +1718,14 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 r.select_only(id);
             }
         }
+        A::CloseFileHistory(id) => {
+            app.workspace_view = None;
+            app.blur_sidebar(ctx);
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.close_file_history(id);
+                r.select_only(id);
+            }
+        }
         A::RestoreFileRevision { id, bytes, prev_bytes, label } => {
             start_file_restore(app, ctx, id, bytes, Some((prev_bytes, label)));
         }

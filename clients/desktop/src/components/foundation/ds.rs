@@ -614,6 +614,26 @@ pub fn show_tooltip_right(
     }
 }
 
+/// Show a Design System matched floating tooltip anchored below `resp.rect`
+/// (e.g. below a scrubber track so controls directly above it stay unobstructed).
+pub fn show_tooltip_below(
+    ctx: &Context, ds: &DesktopDs, resp: &Response, text: &str, shortcut: Option<&str>,
+) {
+    if resp.hovered() && should_show_tooltip_for_layer(ctx, resp.layer_id) {
+        show_floating_tooltip_placed(
+            ctx,
+            &ds.cs,
+            ds.el(),
+            ds.overlays,
+            resp.rect,
+            resp.id.with("ds_tip"),
+            text,
+            shortcut,
+            TooltipPlacement::PreferBelow,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unified Design-System Popup Menu Host (`MenuMotion::Paper` + `paint_menu_at`)
 // ---------------------------------------------------------------------------

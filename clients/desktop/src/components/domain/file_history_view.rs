@@ -669,6 +669,28 @@ fn summarize_session_diff(old_text: &str, new_text: &str, is_initial: bool) -> (
 
 fn clean_summary_snippet(line: &str) -> String {
     let mut s = line.trim();
+    // Skip pure Markdown table divider rows like `| --- | :---: |`.
+    if s.contains('|')
+        && s.chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    {
+        return String::new();
+    }
+    // Strip Markdown table pipes (`| col1 | col2 |` -> `col1 · col2`).
+    let table_joined;
+    if s.contains('|') {
+        let cells: Vec<&str> = s
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        if cells.is_empty() {
+            return String::new();
+        }
+        table_joined = cells.join(" · ");
+        s = &table_joined;
+    }
     // Strip common leading Markdown block syntax.
     s = s.trim_start_matches('#').trim_start();
     for p in ["- [x] ", "- [X] ", "- [ ] ", "- ", "* ", "+ ", "> "] {
@@ -681,7 +703,7 @@ fn clean_summary_snippet(line: &str) -> String {
     let cleaned: String = s
         .replace("**", "")
         .replace("__", "")
-        .replace('`', "")
+        .replace(['`', '|'], "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -1743,7 +1765,7 @@ fn paint_inline_context_strip(
         StrokeKind::Inside,
     );
     if activated(&done_resp) {
-        queue.push(A::OpenFile(file_id));
+        queue.push(A::CloseFileHistory(file_id));
     }
     rx = done_slot.left() - 8.0;
 
@@ -1796,22 +1818,10 @@ fn paint_inline_context_strip(
     lx += ts_m.box_rect.width() + 10.0;
 
     if comparing && lx + 80.0 < rx {
-        let vs_label = format!("vs {}", format_comparison_timestamp(from_rev.timestamp_ms, to_rev.timestamp_ms));
+        let now_local = Local::now();
         let add_str = (lines_added > 0).then(|| format!("+{lines_added}"));
         let rem_str = (lines_removed > 0).then(|| format!("−{lines_removed}"));
 
-        let (vs_sh, vs_m) = prepare_custom(
-            ui.ctx(),
-            &vs_label,
-            12.0,
-            16.0,
-            Weight::Regular,
-            ds.cs.neutral.text_high(),
-            (rx - lx - 60.0).max(40.0),
-            1,
-            false,
-            false,
-        );
         let add_p = add_str.as_deref().map(|s| {
             prepare_custom(
                 ui.ctx(),
@@ -1843,15 +1853,56 @@ fn paint_inline_context_strip(
 
         let icon_w = 14.0;
         let close_w = 18.0;
-        let mut inner_w = icon_w + 5.0 + vs_m.box_rect.width();
+        let mut fixed_inner_w = icon_w + 5.0 + 6.0 + close_w;
         if let Some((_, m)) = &add_p {
-            inner_w += 7.0 + m.box_rect.width();
+            fixed_inner_w += 7.0 + m.box_rect.width();
         }
         if let Some((_, m)) = &rem_p {
-            inner_w += 5.0 + m.box_rect.width();
+            fixed_inner_w += 5.0 + m.box_rect.width();
         }
-        inner_w += 6.0 + close_w;
-        let pill_w = (inner_w + 18.0).min((rx - lx).max(60.0));
+        let max_pill_w = (rx - lx).max(60.0);
+        let avail_vs_w = (max_pill_w - 18.0 - fixed_inner_w).max(32.0);
+
+        let full_vs = format!(
+            "vs {}",
+            format_comparison_timestamp(from_rev.timestamp_ms, to_rev.timestamp_ms, now_local)
+        );
+        let (full_sh, full_m) = prepare_custom(
+            ui.ctx(),
+            &full_vs,
+            12.0,
+            16.0,
+            Weight::Regular,
+            ds.cs.neutral.text_high(),
+            f32::INFINITY,
+            1,
+            false,
+            false,
+        );
+        // When narrow (e.g. 780pt), prefer a compact `vs Dec 10` chip so `+N −M` stats stay visible.
+        let (vs_sh, vs_m) = if full_m.box_rect.width() <= avail_vs_w {
+            (full_sh, full_m)
+        } else {
+            let compact_vs = format!(
+                "vs {}",
+                format_compact_comparison_timestamp(from_rev.timestamp_ms, to_rev.timestamp_ms)
+            );
+            prepare_custom(
+                ui.ctx(),
+                &compact_vs,
+                12.0,
+                16.0,
+                Weight::Regular,
+                ds.cs.neutral.text_high(),
+                avail_vs_w,
+                1,
+                false,
+                false,
+            )
+        };
+
+        let inner_w = fixed_inner_w + vs_m.box_rect.width();
+        let pill_w = (inner_w + 18.0).min(max_pill_w);
         let pill_r = Rect::from_center_size(pos2(lx + pill_w * 0.5, cy), vec2(pill_w, 26.0));
         let pill_fill = if ds.cs.mode == Mode::Dark {
             ds.cs.accent().ui_bg().gamma_multiply(0.85)
@@ -2447,7 +2498,7 @@ fn paint_compact_sc1_scrubber(
                         rev.author
                     )
                 };
-                ds::show_tooltip(ui.ctx(), ds, &track_resp, &tip, None);
+                ds::show_tooltip_below(ui.ctx(), ds, &track_resp, &tip, None);
             }
         }
     }
@@ -2901,13 +2952,10 @@ fn paint_centered_message(ui: &Ui, ds: &DesktopDs, rect: Rect, msg: &str) {
 // ---------------------------------------------------------------------------
 
 fn format_short_timestamp(ms: i64) -> String {
-    match Local.timestamp_millis_opt(ms).single() {
-        Some(dt) => dt.format("%b %-d, %-I:%M %p").to_string(),
-        None => "Unknown".to_string(),
-    }
+    format_session_timestamp(ms, Local::now())
 }
 
-fn format_comparison_timestamp(from_ms: i64, to_ms: i64) -> String {
+fn format_comparison_timestamp(from_ms: i64, to_ms: i64, now: chrono::DateTime<Local>) -> String {
     match (
         Local.timestamp_millis_opt(from_ms).single(),
         Local.timestamp_millis_opt(to_ms).single(),
@@ -2917,8 +2965,23 @@ fn format_comparison_timestamp(from_ms: i64, to_ms: i64) -> String {
         {
             a.format("%-I:%M %p").to_string()
         }
-        (Some(a), _) => a.format("%b %-d, %-I:%M %p").to_string(),
+        (Some(_), _) => format_session_timestamp(from_ms, now),
         _ => "previous".to_string(),
+    }
+}
+
+fn format_compact_comparison_timestamp(from_ms: i64, to_ms: i64) -> String {
+    match (
+        Local.timestamp_millis_opt(from_ms).single(),
+        Local.timestamp_millis_opt(to_ms).single(),
+    ) {
+        (Some(a), Some(b))
+            if a.year() == b.year() && a.month() == b.month() && a.day() == b.day() =>
+        {
+            a.format("%-I:%M %p").to_string()
+        }
+        (Some(a), _) => a.format("%b %-d").to_string(),
+        _ => "prev".to_string(),
     }
 }
 
@@ -3209,6 +3272,29 @@ pub struct DocEntry {
         let (r3, m3) = select_session_click(&sessions, 2, r2, m2, revs.len(), true);
         assert_eq!(r3, ScrubRange { from: 1, to: 4 });
         assert_eq!(m3, HistoryViewMode::Changes);
+    }
+
+    #[test]
+    fn clean_summary_snippet_strips_table_pipes_and_skips_dividers() {
+        assert_eq!(clean_summary_snippet("| --- | :---: | ---: |"), "");
+        assert_eq!(
+            clean_summary_snippet("| `documents_v3` | Chunked snapshots and WAL |"),
+            "documents_v3 · Chunked snapshots and WAL"
+        );
+        assert!(!clean_summary_snippet("| a | b |").contains('|'));
+    }
+
+    #[test]
+    fn timestamps_unify_today_and_compact_comparison_stays_short() {
+        let now = Local::now();
+        let now_ms = now.timestamp_millis();
+        assert_eq!(format_short_timestamp(now_ms), format_session_timestamp(now_ms, now));
+        assert!(format_short_timestamp(now_ms).starts_with("Today, "));
+
+        let earlier_day_ms = now_ms - 36 * 3_600_000;
+        let compact = format_compact_comparison_timestamp(earlier_day_ms, now_ms);
+        assert!(!compact.contains(':'), "compact cross-day label should drop time: {compact}");
+        assert!(compact.len() <= 8, "compact cross-day label should fit narrow chip: {compact}");
     }
 
     fn revisions_clone(r: &[HistoryRevision]) -> Vec<HistoryRevision> {

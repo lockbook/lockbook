@@ -946,6 +946,8 @@ pub enum TooltipPlacement {
     AutoVertical,
     /// Anchor to the right of `host` vertically centered (for collapsed icon rails).
     Right,
+    /// Anchor below `host`, flipping above only when there is no room below.
+    PreferBelow,
 }
 
 struct TooltipShape {
@@ -1146,6 +1148,26 @@ pub fn show_floating_tooltip(
     );
 }
 
+/// Show a floating chrome tooltip anchored below `host` (flipping above only if
+/// there is no room below), honoring `ov.tooltip_delay` and `ov.motion`.
+#[allow(clippy::too_many_arguments)]
+pub fn show_floating_tooltip_below(
+    ctx: &egui::Context, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle, host: Rect,
+    id: Id, text: &str, shortcut: Option<&str>,
+) {
+    show_floating_tooltip_placed(
+        ctx,
+        cs,
+        el,
+        ov,
+        host,
+        id,
+        text,
+        shortcut,
+        TooltipPlacement::PreferBelow,
+    );
+}
+
 /// Show a floating chrome tooltip with explicit [`TooltipPlacement`].
 #[allow(clippy::too_many_arguments)]
 pub fn show_floating_tooltip_placed(
@@ -1214,6 +1236,17 @@ pub fn show_floating_tooltip_placed(
                 host.top() - h - 6.0 + dy
             } else {
                 (host.bottom() + 6.0 - dy).min((screen.bottom() - h - 4.0).max(screen.top() + 4.0))
+            };
+            (x, y)
+        }
+        TooltipPlacement::PreferBelow => {
+            let x = (host.center().x - w * 0.5)
+                .min(screen.right() - w - 8.0)
+                .max(screen.left() + 8.0);
+            let y = if host.bottom() + (h + 8.0) <= screen.bottom() - 4.0 {
+                host.bottom() + 6.0 - dy
+            } else {
+                (host.top() - h - 6.0 + dy).max(screen.top() + 4.0)
             };
             (x, y)
         }

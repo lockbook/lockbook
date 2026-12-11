@@ -1442,6 +1442,33 @@ impl Workspace {
         }
     }
 
+    /// Exit a document's version history view back to the document itself in place.
+    ///
+    /// Navigates the active `Destination::FileHistory { id, .. }` slot back to
+    /// `Destination::File(id)` in place (stepping Back when the previous history entry
+    /// is already `Destination::File(id)`), never opening a second tab or stranding a
+    /// stale History tab.
+    pub fn close_file_history(&mut self, id: Uuid) {
+        if let Some(slot_idx) = self.current_slot_index() {
+            if matches!(
+                self.tab_strip[slot_idx].place.dest,
+                Destination::FileHistory { id: cur, .. } if cur == id
+            ) {
+                let back_is_file = self.tab_strip[slot_idx]
+                    .back
+                    .last()
+                    .is_some_and(|p| p.dest == Destination::File(id));
+                if back_is_file {
+                    self.back();
+                } else {
+                    self.navigate_to(Destination::File(id));
+                }
+                return;
+            }
+        }
+        self.open_file(id, true, false);
+    }
+
     /// Update the active `Destination::FileHistory` range in place (e.g. while scrubbing
     /// handles) so URLs, Copy Link, and session persistence stay in sync without flooding
     /// Back history on every drag frame.
@@ -4147,6 +4174,40 @@ mod tab_policy_tests {
             t.ws.current_dest(),
             Some(Destination::Search(st)) if st.browse == BrowseMode::Folder && st.scope_path == "/Engineering"
         ));
+    }
+
+    #[test]
+    fn close_file_history_returns_to_doc_in_place_without_stranding_tab() {
+        let mut t = TestWs::offline();
+        t.ws.desktop_tab_policy = true;
+        t.ws.cfg.set_open_in_new_tab(true);
+        let note = t.doc("architecture.md", "# Architecture\n");
+
+        // Round-trip from the doc tab multiple times: must always stay at exactly 1 tab.
+        t.ws.open_file(note, true, false);
+        assert_eq!(t.ws.tab_strip.len(), 1);
+        for _ in 0..3 {
+            t.ws.open_file_history(note, Some(1), Some(3), false);
+            assert_eq!(t.ws.tab_strip.len(), 1);
+            assert!(matches!(
+                t.ws.current_dest(),
+                Some(Destination::FileHistory { id, .. }) if *id == note
+            ));
+
+            t.ws.close_file_history(note);
+            assert_eq!(t.ws.tab_strip.len(), 1, "exiting History must never strand a History tab");
+            assert_eq!(t.ws.current_dest(), Some(&Destination::File(note)));
+        }
+
+        // Entering History from Folder Activity (where Back != File(note)) then closing
+        // still replaces the History slot in place with the doc tab (no second tab).
+        t.ws.open_browse_tab(BrowseMode::FolderActivity, "/Engineering".into(), false);
+        let tabs_before = t.ws.tab_strip.len();
+        t.ws.open_file_history(note, None, None, false);
+        assert_eq!(t.ws.tab_strip.len(), tabs_before);
+        t.ws.close_file_history(note);
+        assert_eq!(t.ws.tab_strip.len(), tabs_before);
+        assert_eq!(t.ws.current_dest(), Some(&Destination::File(note)));
     }
 }
 
