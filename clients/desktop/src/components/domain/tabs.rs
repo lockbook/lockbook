@@ -947,12 +947,19 @@ fn tab_button(
     let close_reserve = if show_close { CLOSE_SLOT + 2.0 } else { 0.0 };
     let text_max = (body.right() - TAB_PAD_X - close_reserve - cx).max(8.0);
     let name_lh = TypeRole::Body.line_height();
-    crate::components::paint_file_name(
-        ui,
-        label,
-        ink,
-        Rect::from_min_size(pos2(cx, cy - name_lh / 2.0), vec2(text_max, name_lh)),
-    );
+    let name_slot = Rect::from_min_size(pos2(cx, cy - name_lh / 2.0), vec2(text_max, name_lh));
+    if !active && !over && ds::kit::emoji_gray::contains_emoji(label) {
+        ds::kit::emoji_gray::paint_inactive_file_name(
+            ui,
+            label,
+            ink,
+            ds.cs.muted_text,
+            ds.cs.mode == workspace_rs::theme::palette_v2::Mode::Dark,
+            name_slot,
+        );
+    } else {
+        crate::components::paint_file_name(ui, label, ink, name_slot);
+    }
 
     let mut close = false;
     let mut close_over = false;

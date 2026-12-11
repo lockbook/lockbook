@@ -7,6 +7,7 @@ pub mod color;
 pub mod controls;
 pub mod dnd;
 pub mod elements;
+pub mod emoji_gray;
 pub mod feedback;
 pub mod file_icons;
 pub mod file_row;
