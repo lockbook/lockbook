@@ -248,27 +248,27 @@ impl CornerStyle {
     pub fn control_radius(self, height: f32) -> f32 {
         match self {
             Self::Sharp => {
-                if height <= 28.0 {
+                if height <= 30.0 {
                     3.0
-                } else if height >= 36.0 {
+                } else if height >= 38.0 {
                     5.0
                 } else {
                     4.0
                 }
             }
             Self::Crisp => {
-                if height <= 28.0 {
+                if height <= 30.0 {
                     5.0
-                } else if height >= 36.0 {
+                } else if height >= 38.0 {
                     8.0
                 } else {
                     6.0
                 }
             }
             Self::Soft => {
-                if height <= 28.0 {
+                if height <= 30.0 {
                     6.0
-                } else if height >= 36.0 {
+                } else if height >= 38.0 {
                     10.0
                 } else {
                     8.0

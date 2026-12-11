@@ -34,10 +34,12 @@ use crate::shell::titlebar::{
 };
 
 const TAB_PAD_X: f32 = 11.0;
-const TAB_MAX_W: f32 = 188.0;
+const TAB_MAX_W: f32 = 194.0;
 const TAB_MIN_W: f32 = 92.0;
+const TAB_ICON_W: f32 = 16.0;
+const TAB_ICON_GAP: f32 = 6.0;
 const CLOSE_SLOT: f32 = 18.0;
-const NEW_TAB_BTN_SLOT: f32 = 30.0;
+const NEW_TAB_BTN_SLOT: f32 = 32.0;
 /// Top air inside `HEADER_H` so attached canvas plates read as grounded tabs.
 const TAB_TOP_AIR: f32 = 5.0;
 /// Edge band + max speed for horizontal auto-scroll while reordering tabs.
@@ -403,7 +405,7 @@ pub fn tab_label(files: &FileCache, dest: &Destination) -> String {
 
 fn measure_tab_w(ui: &Ui, name: &str) -> f32 {
     let nw = crate::components::measure_file_name(ui, display_file_name(name));
-    let icon_w = TypeRole::Body.size() + Space::Xs.pts();
+    let icon_w = TAB_ICON_W + TAB_ICON_GAP;
     (TAB_PAD_X + icon_w + nw + Space::Xs.pts() + CLOSE_SLOT + TAB_PAD_X + 2.0)
         .ceil()
         .clamp(TAB_MIN_W, TAB_MAX_W)
@@ -557,11 +559,11 @@ fn tab_button(
 
     let cy = chrome.center().y;
     let mut cx = body.left() + TAB_PAD_X;
-    let icon_w = 14.0;
+    let icon_w = TAB_ICON_W;
 
     let tab_ds = ds.with_file_color(tab.effective_color);
     if tab.is_root_browse {
-        ds::paint_lockbook_mark(ui, ds, pos2(cx + icon_w * 0.5, cy), 15.0, !active);
+        ds::paint_lockbook_mark(ui, ds, pos2(cx + icon_w * 0.5, cy), 16.5, !active);
     } else {
         match &tab.place.dest {
             Destination::File(_) => {
@@ -570,7 +572,7 @@ fn tab_button(
                 ds::kit::file_row::paint_vault_icon(
                     ui,
                     icon_center,
-                    14.5,
+                    16.0,
                     icon,
                     ds.el(),
                     &tab_ds.cs,
@@ -588,7 +590,7 @@ fn tab_button(
                     ds::kit::file_icons::paint_thread_badge_dot(
                         ui,
                         icon_center,
-                        14.5,
+                        16.0,
                         tab.thread_badge,
                         tab_ground,
                         &ds.cs,
@@ -599,7 +601,7 @@ fn tab_button(
                 ds::kit::file_row::paint_vault_icon(
                     ui,
                     pos2(cx + icon_w * 0.5, cy),
-                    14.5,
+                    16.0,
                     ds::kit::file_icons::FileIcon::Folder,
                     ds.el(),
                     &tab_ds.cs,
@@ -622,7 +624,7 @@ fn tab_button(
                     ui.painter(),
                     pos2(cx + icon_w * 0.5, cy),
                     icon,
-                    13.5,
+                    15.0,
                     ds.el().icon_style,
                     if matches!(other, Destination::FileHistory { .. }) && active {
                         tab_ds.cs.accent().text_low()
@@ -633,7 +635,7 @@ fn tab_button(
             }
         }
     }
-    cx += icon_w + 6.0;
+    cx += icon_w + TAB_ICON_GAP;
 
     let label = if matches!(tab.place.dest, Destination::File(_)) {
         display_file_name(name)
@@ -672,7 +674,7 @@ fn tab_button(
         let x_color = ds.cs.muted_text.lerp_to_gamma(ds.cs.neutral.text_high(), close_h);
         let xg = ui.painter().layout_no_wrap(
             phosphor::X.into(),
-            egui::FontId::new(11.0, egui::FontFamily::Name(std::sync::Arc::from("phosphor"))),
+            egui::FontId::new(12.5, egui::FontFamily::Name(std::sync::Arc::from("phosphor"))),
             x_color,
         );
         ui.painter()

@@ -459,9 +459,9 @@ fn paint_split_new_button(
     queue: &mut Vec<Action>,
 ) -> f32 {
     // F1 split primary button: 1-click `✎ New note` on the left, `▾` menu cap on the right.
-    let h = 28.0;
-    let main_w = 96.0;
-    let drop_w = 26.0;
+    let h = ButtonSize::Compact.height();
+    let main_w = 104.0;
+    let drop_w = 28.0;
     let total_w = main_w + drop_w;
     let full_r = Rect::from_center_size(pos2(right_x - total_w * 0.5, cy), vec2(total_w, h));
     let main_r = Rect::from_min_size(full_r.min, vec2(main_w, h));
@@ -508,31 +508,31 @@ fn paint_split_new_button(
 
     paint_icon_centered(
         ui.painter(),
-        pos2(main_r.left() + 15.0, cy),
+        pos2(main_r.left() + 16.0, cy),
         phosphor::NOTE_PENCIL,
-        13.0,
+        15.0,
         ds.el().icon_style,
         ds.cs.neutral.text_high(),
     );
     let (lsh, lm) = prepare_custom(
         ui.ctx(),
         "New note",
-        12.0,
-        16.0,
+        ButtonSize::Compact.font_size(),
+        ButtonSize::Compact.line_height(),
         Weight::Strong,
         ds.cs.neutral.text_high(),
-        main_w - 28.0,
+        main_w - 30.0,
         1,
         false,
         false,
     );
-    paint_on_baseline(ui.painter(), lsh, lm, main_r.left() + 26.0, cy + lm.ascender_h * 0.5);
+    paint_on_baseline(ui.painter(), lsh, lm, main_r.left() + 28.0, cy + lm.ascender_h * 0.5);
 
     paint_icon_centered(
         ui.painter(),
         drop_r.center(),
         phosphor::CARET_DOWN,
-        11.0,
+        12.0,
         ds.el().icon_style,
         if drop_resp.hovered() || menu_open {
             ds.cs.neutral.text_high()
@@ -681,7 +681,8 @@ fn paint_single_horizon_header(
     } else {
         app.folder_view.layout
     };
-    let lay_r = Rect::from_center_size(pos2(right_edge - 14.0, cy), vec2(28.0, 28.0));
+    let btn_h = ButtonSize::Compact.height();
+    let lay_r = Rect::from_center_size(pos2(right_edge - btn_h * 0.5, cy), vec2(btn_h, btn_h));
     let (lay_resp, _) = place_at(ui, lay_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
         Button::icon_only(
             &ds.cs,
@@ -731,8 +732,8 @@ fn paint_single_horizon_header(
             };
             let sort_menu_id = Id::unique("l2_sort_menu");
             let sort_open = ds::is_popup_open(ui.ctx(), sort_menu_id);
-            let sort_w = 66.0;
-            let sort_r = Rect::from_center_size(pos2(right_edge - sort_w * 0.5, cy), vec2(sort_w, 28.0));
+            let sort_w = 72.0;
+            let sort_r = Rect::from_center_size(pos2(right_edge - sort_w * 0.5, cy), vec2(sort_w, btn_h));
             let (sort_resp, _) = place_at(ui, sort_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
                 Button::ghost(&ds.cs, sort_lbl)
                     .style(ds.btn)
@@ -780,8 +781,8 @@ fn paint_single_horizon_header(
                 };
                 let grp_menu_id = Id::unique("l2_shared_grp_menu");
                 let grp_open = ds::is_popup_open(ui.ctx(), grp_menu_id);
-                let grp_w = 88.0;
-                let grp_r = Rect::from_center_size(pos2(right_edge - grp_w * 0.5, cy), vec2(grp_w, 28.0));
+                let grp_w = 94.0;
+                let grp_r = Rect::from_center_size(pos2(right_edge - grp_w * 0.5, cy), vec2(grp_w, btn_h));
                 let (grp_resp, _) = place_at(ui, grp_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
                     Button::ghost(&ds.cs, grp_lbl)
                         .style(ds.btn)
@@ -827,8 +828,8 @@ fn paint_single_horizon_header(
             };
             let dir_menu_id = Id::unique("l2_shared_dir_menu");
             let dir_open = ds::is_popup_open(ui.ctx(), dir_menu_id);
-            let dir_w = 82.0;
-            let dir_r = Rect::from_center_size(pos2(right_edge - dir_w * 0.5, cy), vec2(dir_w, 28.0));
+            let dir_w = 88.0;
+            let dir_r = Rect::from_center_size(pos2(right_edge - dir_w * 0.5, cy), vec2(dir_w, btn_h));
             let (dir_resp, _) = place_at(ui, dir_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
                 Button::ghost(&ds.cs, dir_lbl)
                     .style(ds.btn)

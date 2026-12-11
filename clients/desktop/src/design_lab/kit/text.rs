@@ -27,16 +27,16 @@ pub enum TextRole {
     Title,
     /// 18 / 24pt (1.33×) — document section headings, H2.
     Heading,
-    /// 15 / 24pt (1.60× = 1 baseline unit) — notes, READMEs, sustained reading.
+    /// 16 / 26pt (1.625×) — notes, READMEs, sustained reading.
     Prose,
     /// 16 / 20pt (1.25×) — modal titles, sheet/pane headers, KPI headlines (UI sans).
     UiHeading,
     /// 14 / 20pt (1.43×) — chrome labels, list rows, controls (UI sans).
     Ui,
-    /// 12 / 16pt (1.33×) — secondary human prose, subtitles, callout bodies, helper copy (UI sans).
+    /// 12.5 / 18pt (1.44×) — secondary human prose, subtitles, callout bodies, helper copy (UI sans).
     Caption,
-    /// 11 / 14pt (1.27×) — tracked section kickers, compact pill labels, and shortcut caps (UI sans).
-    /// Explicit typographic floor for desktop UI; nothing in product chrome should render below 11pt.
+    /// 11.5 / 16pt (1.39×) — tracked section kickers, compact pill labels, and shortcut caps (UI sans).
+    /// Explicit typographic floor for desktop UI; nothing in product chrome should render below 11.5pt.
     Kicker,
     /// 12 / 16pt (1.33×) — paths, shortcuts, numeric telemetry, diagnostics (monospace).
     Code,
@@ -62,26 +62,26 @@ impl TextRole {
             Self::Display => 36.0,
             Self::Title => 24.0,
             Self::Heading => 18.0,
-            Self::Prose => 15.0,
+            Self::Prose => 16.0,
             Self::UiHeading => 16.0,
             Self::Ui => 14.0,
-            Self::Caption => 12.0,
-            Self::Kicker => 11.0,
+            Self::Caption => 12.5,
+            Self::Kicker => 11.5,
             Self::Code => 12.0,
         }
     }
 
-    /// Exact 4pt-grid-locked line-height (14pt for the 11pt Kicker floor).
+    /// Role-coupled line-height, tightening inversely as font size grows.
     pub const fn line_height(self) -> f32 {
         match self {
             Self::Display => 40.0,
             Self::Title => 28.0,
             Self::Heading => 24.0,
-            Self::Prose => 24.0,
+            Self::Prose => 26.0,
             Self::UiHeading => 20.0,
             Self::Ui => 20.0,
-            Self::Caption => 16.0,
-            Self::Kicker => 14.0,
+            Self::Caption => 18.0,
+            Self::Kicker => 16.0,
             Self::Code => 16.0,
         }
     }

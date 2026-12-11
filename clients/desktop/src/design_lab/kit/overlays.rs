@@ -558,8 +558,8 @@ fn paint_toast_card_alpha(
                 let (_, m) = prepare_custom(
                     ui.ctx(),
                     lbl,
-                    12.0,
-                    16.0,
+                    13.0,
+                    18.0,
                     Weight::Strong,
                     title_ink,
                     100.0,
@@ -585,7 +585,7 @@ fn paint_toast_card_alpha(
                     ui.painter(),
                     ir.center(),
                     item.tone.icon(),
-                    15.5,
+                    16.5,
                     el.icon_style,
                     icon_ink,
                 );
@@ -599,8 +599,8 @@ fn paint_toast_card_alpha(
                         let (t_sh, t_m) = prepare_custom(
                             ui.ctx(),
                             &item.title,
-                            13.0,
-                            17.5,
+                            13.5,
+                            18.0,
                             Weight::Strong,
                             title_ink,
                             text_w,
@@ -617,8 +617,8 @@ fn paint_toast_card_alpha(
                             let (d_sh, d_m) = prepare_custom(
                                 ui.ctx(),
                                 detail,
-                                11.5,
-                                15.0,
+                                TextRole::Caption.size(),
+                                TextRole::Caption.line_height(),
                                 Weight::Regular,
                                 detail_ink,
                                 text_w,
@@ -656,7 +656,7 @@ fn paint_toast_card_alpha(
                         ui.painter(),
                         xr.center(),
                         phosphor::X,
-                        11.5,
+                        13.0,
                         el.icon_style,
                         if x_resp.hovered() { title_ink } else { detail_ink },
                     );
@@ -670,8 +670,8 @@ fn paint_toast_card_alpha(
                             let (a_sh, a_m) = prepare_custom(
                                 ui.ctx(),
                                 lbl,
-                                12.0,
-                                16.0,
+                                13.0,
+                                18.0,
                                 Weight::Strong,
                                 title_ink,
                                 96.0,
@@ -724,8 +724,8 @@ fn paint_toast_card_alpha(
                         let (c_sh, c_m) = prepare_custom(
                             ui.ctx(),
                             &txt,
-                            11.0,
-                            14.0,
+                            TextRole::Kicker.size(),
+                            TextRole::Kicker.line_height(),
                             Weight::Strong,
                             badge_ink,
                             40.0,
@@ -967,8 +967,18 @@ fn shape_tooltip(
         .map(|(_, m)| 8.0 + m.box_rect.width() + 10.0)
         .unwrap_or(0.0);
     let text_room = (room - TOOLTIP_PAD_X * 2.0 - kbd_w).max(48.0);
-    let text =
-        prepare_custom(ctx, text, 12.0, 16.0, Weight::Regular, ink, text_room, 1, false, false);
+    let text = prepare_custom(
+        ctx,
+        text,
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
+        Weight::Regular,
+        ink,
+        text_room,
+        1,
+        false,
+        false,
+    );
     let w = (TOOLTIP_PAD_X * 2.0 + text.1.box_rect.width() + kbd_w).ceil();
     TooltipShape { text, kbd, w }
 }
@@ -1018,7 +1028,7 @@ fn paint_tooltip_inline_alpha(
     let TooltipShape { text: (t_sh, t_m), kbd, w } =
         shape_tooltip(ui.ctx(), text, shortcut, ink, kbd_ink, room);
     let pad_x = TOOLTIP_PAD_X;
-    let h = 26.0;
+    let h = 28.0;
     let rad = el.corner.control_radius(h).min(7.0);
 
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -1042,7 +1052,7 @@ fn paint_tooltip_inline_alpha(
     if let Some((k_sh, k_m)) = kbd {
         let kx = rect.left() + pad_x + t_m.box_rect.width() + 8.0;
         let kw = (k_m.box_rect.width() + 10.0).ceil();
-        let kr = Rect::from_center_size(pos2(kx + kw * 0.5, cy), vec2(kw, 17.0));
+        let kr = Rect::from_center_size(pos2(kx + kw * 0.5, cy), vec2(kw, 18.0));
         painter.rect_filled(kr, CornerRadius::same(4), kbd_bg);
         paint_on_baseline(
             painter,
@@ -1130,10 +1140,10 @@ pub fn show_floating_tooltip(
         .min(screen.right() - w - 8.0)
         .max(screen.left() + 8.0);
     // Flip below `host` when there isn't room above (e.g. titlebar buttons).
-    let y = if host.top() - 34.0 >= screen.top() + 4.0 {
-        host.top() - 32.0 + dy
+    let y = if host.top() - 36.0 >= screen.top() + 4.0 {
+        host.top() - 34.0 + dy
     } else {
-        (host.bottom() + 6.0 - dy).min(screen.bottom() - 30.0)
+        (host.bottom() + 6.0 - dy).min(screen.bottom() - 32.0)
     };
     // Always salt the Area id so passing a widget's `resp.id` never collides
     // with the widget itself in egui's `WidgetRects` / `Ui::new`.
@@ -1524,7 +1534,7 @@ fn paint_inspector_file_row(
     ui: &mut Ui, cs: &ColorSystem, _el: DesignElements, width: f32, name: &str, status: &str,
     tone: StatusTone,
 ) {
-    let h = 22.0;
+    let h = 24.0;
     let (r, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let cy = r.center().y;
     paint_status_dot(ui.painter(), pos2(r.left() + 4.0, cy), 3.0, cs, tone, false, None);
@@ -1532,8 +1542,8 @@ fn paint_inspector_file_row(
     let (n_sh, n_m) = prepare_custom(
         ui.ctx(),
         name,
-        12.5,
-        16.0,
+        13.0,
+        18.0,
         Weight::Regular,
         cs.neutral.text_high(),
         (width - 116.0).max(60.0),
@@ -1546,8 +1556,8 @@ fn paint_inspector_file_row(
     let (s_sh, s_m) = prepare_custom(
         ui.ctx(),
         status,
-        11.0,
-        14.0,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
         Weight::Regular,
         cs.muted_text,
         100.0,

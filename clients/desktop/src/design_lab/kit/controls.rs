@@ -358,17 +358,17 @@ impl MenuDensity {
 
     pub const fn row_h(self) -> f32 {
         match self {
-            Self::Compact => 26.0,
-            Self::Default => 28.0,
-            Self::Airy => 32.0,
+            Self::Compact => 28.0,
+            Self::Default => 30.0,
+            Self::Airy => 34.0,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Compact => "Compact · 26pt",
-            Self::Default => "Default · 28pt",
-            Self::Airy => "Airy · 32pt",
+            Self::Compact => "Compact · 28pt",
+            Self::Default => "Default · 30pt",
+            Self::Airy => "Airy · 34pt",
         }
     }
 }
@@ -791,8 +791,8 @@ fn step_scalar(ui: &Ui, id: Id, target: f32, secs: f32) -> f32 {
 // 4. Text helpers (control typography)
 // ---------------------------------------------------------------------------
 
-/// Control label metrics shared with compact buttons and compact inputs.
-pub(crate) const LABEL_SIZE: f32 = 13.0;
+/// Control label metrics shared with menus, choice rows, and compact inputs.
+pub(crate) const LABEL_SIZE: f32 = 13.5;
 pub(crate) const LABEL_LH: f32 = 18.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -947,7 +947,7 @@ pub enum CheckState {
 
 const MARK: f32 = 16.0;
 const MARK_GAP: f32 = 8.0;
-const CHOICE_ROW_H: f32 = 24.0;
+const CHOICE_ROW_H: f32 = 26.0;
 
 /// Shared layout for a 16pt mark followed by an optional label.
 fn choice_row(ui: &mut Ui, c: &Ctl, id: Id, label: &str) -> (Rect, Response) {
@@ -1484,7 +1484,7 @@ pub fn stepper(
             ui.painter(),
             pos2(cell.center().x, cell.center().y + hp.press_dy),
             glyph,
-            12.5,
+            14.0,
             el.icon_style,
             ghost.icon,
         );
@@ -1505,8 +1505,8 @@ pub fn stepper(
     line(
         ui,
         &txt,
-        12.0,
-        16.0,
+        13.0,
+        18.0,
         Weight::Strong,
         if c.disabled { cs.muted_text } else { cs.neutral.text_high() },
         val.center().x,
@@ -1968,8 +1968,8 @@ pub fn picker_trigger(
     }
     line(ui, label, font, lh, Weight::Regular, label_ink, x, cy, 240.0, false, HAlign::Left);
     let (glyph, glyph_size) = match kind {
-        PickerTrigger::Inline => (CARET_UP_DOWN, 12.0),
-        PickerTrigger::Button | PickerTrigger::Field => (phosphor::CARET_DOWN, 11.0),
+        PickerTrigger::Inline => (CARET_UP_DOWN, 13.0),
+        PickerTrigger::Button | PickerTrigger::Field => (phosphor::CARET_DOWN, 12.5),
     };
     paint_icon_centered(
         ui.painter(),
@@ -2137,8 +2137,8 @@ impl<'a> MenuRow<'a> {
 }
 
 pub(crate) const ROW_PAD_X: f32 = 8.0;
-pub(crate) const ROW_LEAD_W: f32 = 22.0;
-pub(crate) const ROW_CHECK_W: f32 = 20.0;
+pub(crate) const ROW_LEAD_W: f32 = 24.0;
+pub(crate) const ROW_CHECK_W: f32 = 22.0;
 
 /// Paint a menu row at `rect`. `hot` is the hovered / open-submenu highlight.
 pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
@@ -2266,13 +2266,13 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
 
     let leading_check = row.checked && c.ctrl.menu_check == MenuCheck::Leading;
     if row.lead_col || leading_check || !matches!(row.lead, RowLead::None) {
-        let lead_c = pos2(left + 7.0, cy);
+        let lead_c = pos2(left + 8.0, cy);
         if leading_check {
             paint_icon_centered(
                 ui.painter(),
                 lead_c,
                 phosphor::CHECK,
-                13.0,
+                14.5,
                 el.icon_style,
                 ink.check,
             );
@@ -2280,7 +2280,7 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
             match row.lead {
                 RowLead::None => {}
                 RowLead::Icon(glyph) => {
-                    paint_icon_centered(ui.painter(), lead_c, glyph, 14.0, el.icon_style, ink.icon);
+                    paint_icon_centered(ui.painter(), lead_c, glyph, 15.5, el.icon_style, ink.icon);
                 }
                 RowLead::Swatch(a, b) => paint_swatch(ui.painter(), cs, lead_c, (a, b)),
             }
@@ -2292,9 +2292,9 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
         if row.checked {
             paint_icon_centered(
                 ui.painter(),
-                pos2(right - 6.0, cy),
+                pos2(right - 7.0, cy),
                 phosphor::CHECK,
-                13.0,
+                14.5,
                 el.icon_style,
                 ink.check,
             );
@@ -2312,8 +2312,8 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
             line(
                 ui,
                 text,
-                11.5,
-                16.0,
+                TextRole::Caption.size(),
+                TextRole::Caption.line_height(),
                 Weight::Regular,
                 ink.meta,
                 right,
@@ -2328,7 +2328,7 @@ pub fn paint_menu_row(ui: &Ui, c: &Ctl, rect: Rect, row: &MenuRow, hot: bool) {
                 ui.painter(),
                 pos2(right - 4.0, cy),
                 phosphor::CARET_RIGHT,
-                11.0,
+                12.0,
                 el.icon_style,
                 ink.meta,
             );
@@ -2374,8 +2374,8 @@ fn paint_section_label(ui: &Ui, c: &Ctl, rect: Rect, title: &str) {
     line(
         ui,
         title,
-        10.5,
-        14.0,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
         Weight::Strong,
         c.cs.muted_text,
         rect.left() + ROW_PAD_X,
@@ -2400,7 +2400,7 @@ fn paint_separator(painter: &Painter, c: &Ctl, rect: Rect) {
     );
 }
 
-pub(crate) const SECTION_H: f32 = 22.0;
+pub(crate) const SECTION_H: f32 = 24.0;
 pub(crate) const SEPARATOR_H: f32 = 9.0;
 pub(crate) const MENU_SWATCH_ROW_H: f32 = 30.0;
 const MENU_SWATCH_CELL: f32 = 21.0;
@@ -3001,10 +3001,10 @@ fn paint_settings_row(
     let el = c.el();
     let tiles = c.ctrl.settings_group == SettingsGroup::Tiles;
     let row_h = match (detail.is_some(), tiles) {
-        (true, false) => 52.0,
-        (false, false) => 40.0,
-        (true, true) => 40.0,
-        (false, true) => 28.0,
+        (true, false) => 54.0,
+        (false, false) => 42.0,
+        (true, true) => 42.0,
+        (false, true) => 30.0,
     };
     let (slot, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
     let row_id = ui.make_persistent_id(("settings_row_reveal", label));
@@ -3042,8 +3042,8 @@ fn paint_settings_row(
         line(
             &row_ui,
             det,
-            12.0,
-            16.0,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Regular,
             cs.neutral.text_low(),
             rect.left(),

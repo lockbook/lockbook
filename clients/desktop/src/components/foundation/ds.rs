@@ -515,7 +515,7 @@ pub fn paint_lockbook_mark(ui: &Ui, ds: &DesktopDs, center: Pos2, size: f32, mut
 /// aligned with [`kit::file_row::FileRow`]'s left spine.
 pub fn paint_section_kicker(ui: &mut Ui, ds: &DesktopDs, h_pad: f32, title: &str) {
     let w = ui.available_width().max(1.0);
-    let h = 20.0;
+    let h = 22.0;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let upper = title.to_ascii_uppercase();
     let (sh, m) = prepare_custom(

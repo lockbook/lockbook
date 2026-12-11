@@ -286,12 +286,12 @@ pub fn split_display_name(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum FileRowDensity {
-    /// 26pt single / 40pt subtitle — tight IDE / Zed density.
+    /// 28pt single / 42pt subtitle — tight IDE / Zed density.
     Compact,
-    /// 30pt single / 46pt subtitle — balanced Finder / Linear / Craft density.
+    /// 32pt single / 48pt subtitle — balanced Finder / Linear / Craft density.
     #[default]
     Default,
-    /// 34pt single / 52pt subtitle — airy Bear / Notion density.
+    /// 36pt single / 54pt subtitle — airy Bear / Notion density.
     Roomy,
 }
 
@@ -300,41 +300,41 @@ impl FileRowDensity {
 
     pub const fn single_height(self) -> f32 {
         match self {
-            Self::Compact => 26.0,
-            Self::Default => 30.0,
-            Self::Roomy => 34.0,
+            Self::Compact => 28.0,
+            Self::Default => 32.0,
+            Self::Roomy => 36.0,
         }
     }
 
     pub const fn subtitle_height(self) -> f32 {
         match self {
-            Self::Compact => 40.0,
-            Self::Default => 46.0,
-            Self::Roomy => 52.0,
+            Self::Compact => 42.0,
+            Self::Default => 48.0,
+            Self::Roomy => 54.0,
         }
     }
 
     pub const fn icon_size(self) -> f32 {
         match self {
-            Self::Compact => 15.0,
-            Self::Default => 16.5,
-            Self::Roomy => 18.0,
+            Self::Compact => 16.0,
+            Self::Default => 17.5,
+            Self::Roomy => 19.0,
         }
     }
 
     pub const fn font_size(self) -> f32 {
         match self {
-            Self::Compact => 13.0,
-            Self::Default => 13.5,
-            Self::Roomy => 14.0,
+            Self::Compact => 13.5,
+            Self::Default => 14.0,
+            Self::Roomy => 14.5,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Compact => "Compact · 26 / 40pt",
-            Self::Default => "Default · 30 / 46pt",
-            Self::Roomy => "Roomy · 34 / 52pt",
+            Self::Compact => "Compact · 28 / 42pt",
+            Self::Default => "Default · 32 / 48pt",
+            Self::Roomy => "Roomy · 36 / 54pt",
         }
     }
 }
@@ -1339,7 +1339,7 @@ impl<'a> FileRow<'a> {
                 ui.painter(),
                 pos2(x + chevron_w * 0.5 - 1.0, cy),
                 glyph,
-                11.0,
+                12.0,
                 el.icon_style,
                 meta_col,
             );
@@ -1434,7 +1434,7 @@ impl<'a> FileRow<'a> {
                     ui.painter(),
                     ar.center(),
                     glyph,
-                    12.5,
+                    14.0,
                     el.icon_style,
                     action_ink,
                 );
@@ -1516,8 +1516,8 @@ impl<'a> FileRow<'a> {
                 let (m_sh, m_m) = prepare_custom(
                     ui.ctx(),
                     meta,
-                    11.0,
-                    14.0,
+                    TextRole::Kicker.size(),
+                    TextRole::Kicker.line_height(),
                     Weight::Regular,
                     meta_col,
                     96.0,
@@ -1541,7 +1541,7 @@ impl<'a> FileRow<'a> {
                     ui.painter(),
                     pos2(sh_x, cy),
                     phosphor::USERS,
-                    12.5,
+                    14.0,
                     el.icon_style,
                     meta_col,
                 );
@@ -1553,7 +1553,7 @@ impl<'a> FileRow<'a> {
                     ui.painter(),
                     pos2(pin_x, cy),
                     phosphor::PUSH_PIN,
-                    11.5,
+                    13.0,
                     el.icon_style,
                     meta_col,
                 );
@@ -1607,8 +1607,8 @@ impl<'a> FileRow<'a> {
             prepare_custom(
                 ui.ctx(),
                 sub,
-                11.5,
-                15.0,
+                TextRole::Caption.size(),
+                TextRole::Caption.line_height(),
                 Weight::Regular,
                 sub_col,
                 text_w,
@@ -1680,7 +1680,7 @@ impl<'a> FileChip<'a> {
     pub fn show(self, ui: &mut Ui, width: f32) -> Response {
         let cs = self.cs;
         let el = self.btn_style.elements;
-        let h: f32 = if self.folder.is_some() { 42.0 } else { 32.0 };
+        let h: f32 = if self.folder.is_some() { 44.0 } else { 34.0 };
         let radius = el.corner.control_radius(h.min(34.0));
         let id = self
             .id_salt
@@ -1814,7 +1814,7 @@ impl<'a> FileChip<'a> {
 
         let mut x = paint_rect.left() + Space::S8.pts();
         let cy = paint_rect.center().y + press_dy;
-        let icon_sz = 15.5;
+        let icon_sz = 16.5;
         paint_vault_icon(
             ui,
             pos2(x + icon_sz * 0.5, cy),
@@ -1836,14 +1836,14 @@ impl<'a> FileChip<'a> {
             Weight::Regular
         };
         let ext_m = ext.map(|e| {
-            prepare_custom(ui.ctx(), e, 12.5, 16.0, Weight::Regular, sub_col, 48.0, 1, false, false)
+            prepare_custom(ui.ctx(), e, 13.0, 18.0, Weight::Regular, sub_col, 48.0, 1, false, false)
         });
         let ext_w = ext_m.as_ref().map_or(0.0, |(_, m)| m.box_rect.width());
         let (sh, m) = prepare_custom(
             ui.ctx(),
             stem,
-            12.5,
-            16.0,
+            13.0,
+            18.0,
             w,
             title_col,
             (text_w - ext_w).max(16.0),
@@ -1855,8 +1855,8 @@ impl<'a> FileChip<'a> {
             prepare_custom(
                 ui.ctx(),
                 folder,
-                11.0,
-                14.0,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
                 Weight::Regular,
                 sub_col,
                 text_w,
@@ -2098,8 +2098,8 @@ impl<'a> FileCard<'a> {
         let (ex_sh, ex_m) = prepare_custom(
             ui.ctx(),
             self.excerpt,
-            12.5,
-            17.0,
+            13.0,
+            18.0,
             Weight::Regular,
             neu.text_low(),
             inner_w,
@@ -2120,8 +2120,8 @@ impl<'a> FileCard<'a> {
         let (f_sh, f_m) = prepare_custom(
             ui.ctx(),
             self.footer_meta,
-            11.0,
-            14.0,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
             Weight::Regular,
             cs.muted_text,
             inner_w - 18.0,
@@ -2135,7 +2135,7 @@ impl<'a> FileCard<'a> {
                 ui.painter(),
                 pos2(paint_rect.right() - pad - 6.0, foot_y - 4.0),
                 phosphor::USERS,
-                12.5,
+                13.5,
                 el.icon_style,
                 cs.muted_text,
             );

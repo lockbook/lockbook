@@ -441,7 +441,7 @@ fn menu_row(
                 ui.painter(),
                 pos2(rect.right() - control_space::PAD_X.pts() - 6.0, rect.center().y),
                 phosphor::CHECK,
-                12.5,
+                14.0,
                 el.icon_style,
                 check_ink,
             );

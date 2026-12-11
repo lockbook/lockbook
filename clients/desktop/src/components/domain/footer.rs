@@ -17,7 +17,7 @@ use crate::components::ds::{
     },
     kit::space::{Space, vgap},
     kit::surface::hairline,
-    kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
+    kit::text::{Ink, TextRole, Weight, paint_custom, paint_on_baseline, paint_role, prepare_custom},
 };
 use crate::components::{phosphor, ui_width};
 
@@ -97,7 +97,7 @@ impl SyncIndicator {
 
 const V_PAD: f32 = 6.0;
 const PAD_X: f32 = 8.0;
-const ROW_H: f32 = 28.0; // ButtonSize::Compact
+const ROW_H: f32 = ButtonSize::Compact.height();
 const BAR_H: f32 = 4.0;
 const BAR_WARN_FRAC: f32 = 0.7;
 
@@ -412,8 +412,18 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
     };
     let msg_max = (status_rect.right() - 6.0 - x).max(0.0);
     if msg_max > 8.0 {
-        let (sh, m) =
-            prepare_custom(ui.ctx(), &message, 12.5, 16.0, Weight::Regular, msg_ink, msg_max, 1, false, false);
+        let (sh, m) = prepare_custom(
+            ui.ctx(),
+            &message,
+            ButtonSize::Compact.font_size(),
+            ButtonSize::Compact.line_height(),
+            Weight::Regular,
+            msg_ink,
+            msg_max,
+            1,
+            false,
+            false,
+        );
         paint_on_baseline(ui.painter(), sh, m, x, cy + m.ascender_h * 0.5);
     }
 
@@ -497,7 +507,7 @@ fn show_sync_popover(
     }
     let (alpha, dy) = motion.enter_sample(u, 8.0);
 
-    let pop_w = (anchor_rect.width() - 16.0).clamp(188.0, 272.0);
+    let pop_w = (anchor_rect.width() - 16.0).clamp(204.0, 280.0);
     let pop_x = (anchor_rect.left() + 8.0)
         .min((ctx.content_rect().right() - pop_w - 8.0).max(8.0));
     let pad = 14.0;
@@ -571,15 +581,18 @@ fn show_sync_popover(
                                 1,
                             );
                             ui.add_space(2.0);
-                            paint_role(
+                            paint_custom(
                                 ui,
-                                &ds.cs,
-                                TextRole::Caption,
-                                Ink::Secondary,
-                                None,
                                 raw.durability_note(),
+                                13.0,
+                                18.0,
+                                Weight::Regular,
+                                Ink::Secondary.resolve(&ds.cs),
                                 tw,
                                 2,
+                                false,
+                                false,
+                                false,
                             );
                         });
                     });
@@ -594,15 +607,18 @@ fn show_sync_popover(
                         let usage_label = format!("{used} / {cap} ({pct}%)");
                         ui.horizontal(|ui| {
                             ui.set_width(w_in);
-                            paint_role(
+                            paint_custom(
                                 ui,
-                                &ds.cs,
-                                TextRole::Caption,
-                                Ink::Secondary,
-                                Some(Weight::Strong),
                                 "Storage",
-                                68.0,
+                                13.0,
+                                18.0,
+                                Weight::Strong,
+                                Ink::Secondary.resolve(&ds.cs),
+                                72.0,
                                 1,
+                                false,
+                                false,
+                                false,
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -631,15 +647,18 @@ fn show_sync_popover(
                     ui.horizontal(|ui| {
                         ui.set_width(w_in);
                         let handle = format!("@{username}");
-                        paint_role(
+                        paint_custom(
                             ui,
-                            &ds.cs,
-                            TextRole::Caption,
-                            Ink::Tertiary,
-                            None,
                             &handle,
+                            13.0,
+                            18.0,
+                            Weight::Regular,
+                            Ink::Tertiary.resolve(&ds.cs),
                             (w_in - 60.0).max(80.0),
                             1,
+                            false,
+                            false,
+                            false,
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             Badge::new(if tier_free { "FREE" } else { "PRO" })

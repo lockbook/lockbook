@@ -1,6 +1,7 @@
 //! Titleband geometry shared by the toolbar, tab strip, and sidebar min width.
 
-use crate::components::{Space, control_height};
+use crate::components::Space;
+use crate::components::ds::kit::button::ButtonSize;
 
 /// y-center of the title row (macOS traffic lights are aligned to this).
 pub const HEADER_CENTER: f32 = 20.0;
@@ -34,9 +35,9 @@ pub const LINUX_HIT_W: f32 = 36.0;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const LINUX_GAP: f32 = 2.0;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub const LINUX_WASH: f32 = 28.0;
+pub const LINUX_WASH: f32 = 30.0;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub const LINUX_GLYPH: f32 = 12.0;
+pub const LINUX_GLYPH: f32 = 13.5;
 /// Optical drop so the minimize dash sits low in the box (Adwaita / COSMIC).
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const LINUX_MIN_SHIFT: f32 = 3.0;
@@ -51,7 +52,7 @@ pub fn toolbar_gap() -> f32 {
 /// Hit / hover-wash size for titleband icons.
 pub fn icon_hit_size() -> f32 {
     let air = Space::Xs.pts() * 2.0;
-    (HEADER_H - air).min(control_height()).max(1.0)
+    (HEADER_H - air).min(ButtonSize::Compact.height()).max(1.0)
 }
 
 pub fn icon_size() -> f32 {

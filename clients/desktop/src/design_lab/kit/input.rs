@@ -17,7 +17,7 @@ use super::button::{AnimChannel, SurfaceGround, lerp_color};
 use super::color::ColorSystem;
 use super::elements::{DesignElements, KbdStyle, paint_focus_halo, paint_icon_centered};
 use super::space::Space;
-use super::text::{Weight, paint_on_baseline, prepare_custom};
+use super::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
 
 /// Container framing model for text inputs — saved per Light / Dark mode.
 #[derive(
@@ -145,7 +145,7 @@ pub struct InputStyle {
 /// Height & typographic scale for single-line text inputs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InputSize {
-    /// 28pt — Find & Replace bar, Picker filter, inline tree rename, 24-word cells.
+    /// 30pt — Find & Replace bar, Picker filter, inline tree rename, 24-word cells.
     Compact,
     /// 34pt — Standard modal / form fields (Create, Rename, Share, Onboarding, Settings).
     #[default]
@@ -159,7 +159,7 @@ impl InputSize {
 
     pub const fn height(self) -> f32 {
         match self {
-            Self::Compact => 28.0,
+            Self::Compact => 30.0,
             Self::Default => 34.0,
             Self::Command => 40.0,
         }
@@ -167,8 +167,8 @@ impl InputSize {
 
     pub const fn font_size(self) -> f32 {
         match self {
-            Self::Compact => 13.0,
-            Self::Default => 14.0,
+            Self::Compact => 13.5,
+            Self::Default => TextRole::Ui.size(),
             Self::Command => 15.0,
         }
     }
@@ -176,7 +176,7 @@ impl InputSize {
     pub const fn line_height(self) -> f32 {
         match self {
             Self::Compact => 18.0,
-            Self::Default => 20.0,
+            Self::Default => TextRole::Ui.line_height(),
             Self::Command => 22.0,
         }
     }
@@ -191,15 +191,15 @@ impl InputSize {
 
     pub const fn icon_size(self) -> f32 {
         match self {
-            Self::Compact => 13.0,
-            Self::Default => 14.5,
-            Self::Command => 16.0,
+            Self::Compact => 15.0,
+            Self::Default => 16.0,
+            Self::Command => 16.5,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Compact => "Compact · 28pt",
+            Self::Compact => "Compact · 30pt",
             Self::Default => "Default · 34pt",
             Self::Command => "Command · 40pt",
         }
@@ -610,8 +610,8 @@ impl<'a> TextInput<'a> {
             let (csh, cm) = prepare_custom(
                 ui.ctx(),
                 chip_lbl,
-                11.0,
-                14.0,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
                 Weight::Strong,
                 acc.text_low(),
                 max_chip_lbl_w,
@@ -662,7 +662,7 @@ impl<'a> TextInput<'a> {
                 ui.painter(),
                 close_r.center(),
                 phosphor::X,
-                9.5,
+                10.5,
                 el.icon_style,
                 if over_close { acc.text_high() } else { acc.text_low() },
             );
@@ -700,7 +700,7 @@ impl<'a> TextInput<'a> {
                 ui.painter(),
                 r.center(),
                 if show_check { phosphor::CHECK } else { phosphor::COPY },
-                13.0,
+                14.5,
                 el.icon_style,
                 if show_check {
                     ok.text_low()
@@ -734,7 +734,7 @@ impl<'a> TextInput<'a> {
                 ui.painter(),
                 r.center(),
                 glyph,
-                13.5,
+                15.0,
                 el.icon_style,
                 if a_resp.hovered() || **revealed { neu.text_high() } else { cs.muted_text },
             );
@@ -760,7 +760,7 @@ impl<'a> TextInput<'a> {
                 ui.painter(),
                 r.center(),
                 phosphor::X,
-                11.5,
+                13.0,
                 el.icon_style,
                 if a_resp.hovered() { neu.text_high() } else { cs.muted_text },
             );
@@ -791,8 +791,8 @@ impl<'a> TextInput<'a> {
                 let (m_sh, m_m) = prepare_custom(
                     ui.ctx(),
                     meta,
-                    11.0,
-                    14.0,
+                    TextRole::Kicker.size(),
+                    TextRole::Kicker.line_height(),
                     Weight::Regular,
                     cs.muted_text,
                     96.0,
@@ -1129,8 +1129,8 @@ pub(crate) fn measure_kbd(ui: &Ui, kbd: KbdStyle, tokens: &[&str], field_h: f32)
             prepare_custom(
                 ui.ctx(),
                 tok,
-                11.0,
-                14.0,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
                 Weight::Regular,
                 Color32::WHITE,
                 48.0,
@@ -1169,7 +1169,18 @@ pub(crate) fn paint_kbd_right_on(
     let shaped: Vec<_> = tokens
         .iter()
         .map(|tok| {
-            prepare_custom(ui.ctx(), tok, 11.0, 14.0, Weight::Regular, ink, 48.0, 1, false, false)
+            prepare_custom(
+                ui.ctx(),
+                tok,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
+                Weight::Regular,
+                ink,
+                48.0,
+                1,
+                false,
+                false,
+            )
         })
         .collect();
     let widths: Vec<f32> = shaped.iter().map(|(_, m)| m.box_rect.width()).collect();

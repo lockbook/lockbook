@@ -21,12 +21,12 @@ use crate::shell::action::Action;
 use crate::shell::commands::{CommandId, CommandScopeStack, Keymap, RankedCommand};
 
 const PALETTE_W: f32 = 468.0;
-const ANCHORED_W: f32 = 284.0;
+const ANCHORED_W: f32 = 296.0;
 const PALETTE_MAX_LIST_H: f32 = 300.0;
 const ANCHORED_MAX_LIST_H: f32 = 340.0;
-const ROW_H: f32 = 30.0;
+const ROW_H: f32 = 32.0;
 const ROW_GAP: f32 = 2.0;
-const GROUP_HEADER_H: f32 = 22.0;
+const GROUP_HEADER_H: f32 = 24.0;
 const SEP_H: f32 = 7.0;
 
 #[derive(Default)]
@@ -522,7 +522,7 @@ pub fn show(
                             Stroke::new(1.0, ds.cs.neutral.border_subtle()),
                         );
                         let (foot_r, _) =
-                            ui.allocate_exact_size(vec2(card_w, 26.0), Sense::hover());
+                            ui.allocate_exact_size(vec2(card_w, 28.0), Sense::hover());
                         let footer_txt = format!(
                             "↑↓ Navigate  ·  ⏎ Run  ·  Esc Close     {} action{}",
                             matches.len(),
@@ -618,7 +618,7 @@ fn paint_scope_pill(ui: &mut Ui, ds: &DesktopDs, label: &str) -> f32 {
         false,
     );
     let w = (m.box_rect.width() + 12.0).clamp(32.0, max_w + 12.0);
-    let (r, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
     ui.painter()
         .rect_filled(r, CornerRadius::same(5), ds.cs.accent().ui_bg());
     paint_on_baseline(
@@ -697,13 +697,13 @@ fn paint_command_row(
         };
         crate::components::ds::kit::elements::paint_icon_centered(
             ui.painter(),
-            pos2(x + 7.0, rect.center().y),
+            pos2(x + 8.0, rect.center().y),
             glyph,
-            14.0,
+            15.5,
             ds.el().icon_style,
             icon_ink,
         );
-        x += 22.0;
+        x += 24.0;
     }
 
     // Reserve right edge for shortcut badge (measure the actual formatted chord so
@@ -724,8 +724,8 @@ fn paint_command_row(
         );
         let kbd_w = (km.box_rect.width() + 10.0).ceil().max(22.0);
         let kbd_rect = Rect::from_min_size(
-            pos2(right_x - kbd_w, rect.center().y - 9.0),
-            vec2(kbd_w, 18.0),
+            pos2(right_x - kbd_w, rect.center().y - 9.5),
+            vec2(kbd_w, 19.0),
         );
         ui.painter().rect_filled(
             kbd_rect,
@@ -764,8 +764,8 @@ fn paint_command_row(
         let tw = (tm.box_rect.width() + 10.0).min(106.0);
         if right_x - tw > x + 60.0 {
             let tr = Rect::from_min_size(
-                pos2(right_x - tw, rect.center().y - 8.5),
-                vec2(tw, 17.0),
+                pos2(right_x - tw, rect.center().y - 9.0),
+                vec2(tw, 18.0),
             );
             ui.painter()
                 .rect_filled(tr, CornerRadius::same(4), ds.cs.neutral.subtle_bg());
@@ -784,8 +784,8 @@ fn paint_command_row(
     let (lsh, lm) = prepare_custom(
         ui.ctx(),
         &item.command.label,
-        12.5,
-        16.0,
+        13.5,
+        18.0,
         if selected { Weight::Strong } else { Weight::Regular },
         ink,
         lbl_w,

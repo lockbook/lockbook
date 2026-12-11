@@ -1,6 +1,6 @@
 //! Sidebar: full-height bleed column (`E` · Search-First + Smart Rows),
 //! `N4` equal-weight `Search ⌘O` + `+` pair, `Recents` / `Shared` smart rows,
-//! permanent Pinned + Files tree, `F1` quiet footer, and `44pt` Mirror Icon Rail
+//! permanent Pinned + Files tree, `F1` quiet footer, and `46pt` Mirror Icon Rail
 //! with flush hover-to-expand overlay — built on Lockbook's Design System
 //! (`design_lab::kit`).
 
@@ -44,7 +44,7 @@ pub use crate::components::domain::sidebar_resize::{
 };
 
 /// Resting width of the collapsed Mirror Icon Rail (`R1`).
-pub const RAIL_WIDTH: f32 = 44.0;
+pub const RAIL_WIDTH: f32 = 46.0;
 /// Left-edge hover strip width when `CollapsedSidebarStyle::Hidden` is chosen.
 const HIDDEN_EDGE_HIT_W: f32 = 14.0;
 /// Dwell before hovering the left edge strip expands the drawer in `Hidden` mode.
@@ -333,7 +333,7 @@ pub fn show_content(
 }
 
 /// SB3 top workspace header (no icon): clean `"Lockbook"` title on the left
-/// paired with quiet `28×28` Ghost `Search` (`⌘O`) and `New…` icon buttons on
+/// paired with quiet `30×30` Ghost `Search` (`⌘O`) and `New…` icon buttons on
 /// the right, replacing the input-like search button.
 fn paint_n4_action_row(
     ui: &mut Ui, ds: &DesktopDs, search_active: bool, id_tag: &'static str, queue: &mut Vec<Action>,
@@ -358,8 +358,8 @@ fn paint_n4_action_row(
     let (sh, m) = crate::components::ds::kit::text::prepare_custom(
         ui.ctx(),
         "Lockbook",
-        13.5,
-        18.0,
+        14.5,
+        20.0,
         crate::components::ds::kit::text::Weight::Strong,
         ds.cs.neutral.text_high(),
         max_title_w,
@@ -483,7 +483,7 @@ fn paint_smart_row(
     }
 }
 
-/// Collapsed `44pt` Mirror Icon Rail (`R1`): renders below `HEADER_H` so macOS
+/// Collapsed `46pt` Mirror Icon Rail (`R1`): renders below `HEADER_H` so macOS
 /// traffic lights stay completely unobstructed across the top band.
 pub fn show_collapsed_rail(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, queue: &mut Vec<Action>,
@@ -509,7 +509,7 @@ pub fn show_collapsed_rail(
         });
     let settings_on = matches!(app.modal, Some(crate::shell::Modal::Settings { .. }));
 
-    let btn_sz = ButtonSize::Compact.height(); // 28pt
+    let btn_sz = ButtonSize::Compact.height(); // 30pt
     let cx = rect.center().x;
     let mut y = rect.top() + Space::S8.pts();
     let search_kbd = ds::cmd_shortcut("O");
@@ -564,7 +564,7 @@ pub fn show_collapsed_rail(
         .hline((cx - 10.0)..=(cx + 10.0), y, Stroke::new(1.0, rule));
     y += Space::S8.pts() + 1.0;
 
-    // Lockbook Root, Recents, Shared & Archive icons on the collapsed 44pt Mirror Rail.
+    // Lockbook Root, Recents, Shared & Archive icons on the collapsed 46pt Mirror Rail.
     let (root_id_opt, root_active, rec_active, shared_active, archive_active) = app
         .session
         .ready()
@@ -600,7 +600,7 @@ pub fn show_collapsed_rail(
                 ds.cs.neutral.ui_bg_hover(),
             );
         }
-        ds::paint_lockbook_mark(ui, ds, r_root.center(), 16.5, false);
+        ds::paint_lockbook_mark(ui, ds, r_root.center(), 18.0, false);
         ds::show_tooltip(ui.ctx(), ds, &root_resp, "Home", None);
         if root_resp.clicked() {
             app.blur_sidebar(ui.ctx());

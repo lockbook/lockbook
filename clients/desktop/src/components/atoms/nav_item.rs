@@ -117,7 +117,7 @@ impl<'a> NavItem<'a> {
         }
 
         let cy = wash.center().y;
-        let icon_sz = 14.0;
+        let icon_sz = 15.5;
         let icon_x = wash.left() + pad_x + icon_sz * 0.5;
         paint_icon_centered(
             ui.painter(),
@@ -134,7 +134,7 @@ impl<'a> NavItem<'a> {
         let (sh, m) = prepare_custom(
             ui.ctx(),
             &self.label,
-            13.0,
+            13.5,
             18.0,
             weight,
             ink,

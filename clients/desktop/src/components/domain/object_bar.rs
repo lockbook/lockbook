@@ -1,4 +1,4 @@
-//! Universal Object Bar (`38pt`) rendered directly below the attached tab strip
+//! Universal Object Bar (`40pt`) rendered directly below the attached tab strip
 //! across Notes, Drawings, PDFs, Images, and Folder / Recents / Shared tabs.
 //!
 //! Combines clickable breadcrumbs (with the real Lockbook logo for Root), a
@@ -25,7 +25,7 @@ use crate::components::ds::{
     kit::file_icons::{FileIconVariant, paint_file_icon},
     kit::file_row::PresenceAvatar,
     kit::space::Space as DsSpace,
-    kit::text::{Weight, paint_on_baseline, prepare_custom},
+    kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
 };
 use crate::components::{STROKE_HAIRLINE, claim, display_file_name, phosphor};
 use crate::shell::ShellApp;
@@ -36,9 +36,9 @@ use crate::shell::commands::{
 use crate::shell::ops::is_pinned_item;
 use crate::shell::prefs::format_bytes;
 
-/// Subordinate to the `40pt` titleband above while giving uniform `28pt`
+/// Matches the `40pt` titleband cadence while giving uniform `30pt`
 /// `ButtonSize::Compact` controls `5pt` of clean vertical air on both sides.
-pub const OBJECT_BAR_H: f32 = 38.0;
+pub const OBJECT_BAR_H: f32 = 40.0;
 const BAR_BTN_H: f32 = ButtonSize::Compact.height();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,7 +435,7 @@ fn paint_breadcrumbs(
 ) {
     let mut x = bounds.left();
     let cy = bounds.center().y;
-    let sep_w = 14.0;
+    let sep_w = 15.0;
     let el = ds.el();
     let compact_root = crumbs.len() > 1;
 
@@ -447,13 +447,13 @@ fn paint_breadcrumbs(
             if seg.is_root && compact_root {
                 BAR_BTN_H
             } else {
-                let icon_reserve = if seg.is_root || seg.leading_icon.is_some() { 21.0 } else { 0.0 };
+                let icon_reserve = if seg.is_root || seg.leading_icon.is_some() { 22.0 } else { 0.0 };
                 let dot_reserve = if seg.origin_color.is_some() { 9.0 } else { 0.0 };
                 let (_, m) = prepare_custom(
                     ui.ctx(),
                     &seg.label,
-                    12.0,
-                    16.0,
+                    13.0,
+                    18.0,
                     if seg.is_leaf { Weight::Strong } else { Weight::Regular },
                     ds.cs.neutral.text_high(),
                     320.0,
@@ -510,7 +510,7 @@ fn paint_breadcrumbs(
                 ui.painter(),
                 pos2(x + sep_w * 0.5, cy),
                 phosphor::CARET_RIGHT,
-                10.0,
+                11.0,
                 el.icon_style,
                 ds.cs.muted_text,
             );
@@ -526,7 +526,7 @@ fn paint_breadcrumbs(
             || (seg.id.is_some()
                 && !(seg.is_leaf && (seg.is_root || read_only_leaf)));
 
-        // `L1`: When nested inside a folder or note, Root sits as a clean 28×28
+        // `L1`: When nested inside a folder or note, Root sits as a clean 30×30
         // icon-only Lockbook home button (`-0.5pt` optical y-nudge). When viewing
         // Root itself, pair the mark with `"Lockbook"`.
         if seg.is_root && compact_root {
@@ -543,7 +543,7 @@ fn paint_breadcrumbs(
                 ui.painter()
                     .rect_filled(pill_r, CornerRadius::same(r), ds.cs.neutral.ui_bg_hover());
             }
-            ds::paint_lockbook_mark(ui, global_ds, pos2(pill_r.center().x, cy - 0.5), 17.0, false);
+            ds::paint_lockbook_mark(ui, global_ds, pos2(pill_r.center().x, cy - 0.5), 18.0, false);
             ds::show_tooltip(ui.ctx(), ds, &resp, "Home", None);
             if resp.clicked() {
                 if let Some(id) = seg.id {
@@ -611,7 +611,7 @@ fn paint_breadcrumbs(
             }
         }
 
-        let icon_reserve = if seg.is_root || seg.leading_icon.is_some() { 21.0 } else { 0.0 };
+        let icon_reserve = if seg.is_root || seg.leading_icon.is_some() { 22.0 } else { 0.0 };
         let dot_reserve = if seg.origin_color.is_some() { 9.0 } else { 0.0 };
         let pad_x = 6.0;
         let max_text_w = (rem - pad_x * 2.0 - icon_reserve - dot_reserve).max(12.0);
@@ -620,8 +620,8 @@ fn paint_breadcrumbs(
         let (sh, m) = prepare_custom(
             ui.ctx(),
             &seg.label,
-            12.0,
-            16.0,
+            13.0,
+            18.0,
             weight,
             ink,
             max_text_w,
@@ -645,7 +645,7 @@ fn paint_breadcrumbs(
 
         let mut tx = pill_r.left() + pad_x;
         if seg.is_root {
-            ds::paint_lockbook_mark(ui, global_ds, pos2(tx + 7.5, cy - 0.5), 16.0, false);
+            ds::paint_lockbook_mark(ui, global_ds, pos2(tx + 8.0, cy - 0.5), 17.0, false);
             tx += icon_reserve;
         } else if let Some(glyph) = seg.leading_icon {
             ds::kit::elements::paint_icon_centered(
@@ -660,7 +660,7 @@ fn paint_breadcrumbs(
         }
         if let Some(col) = seg.origin_color {
             let dot_col = ds.cs.accent_scale(ds::accent_from_file_color(col)).solid();
-            ui.painter().circle_filled(pos2(tx + 2.0, cy), 1.75, dot_col);
+            ui.painter().circle_filled(pos2(tx + 2.0, cy), 2.0, dot_col);
             tx += dot_reserve;
         }
         paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
@@ -1150,7 +1150,7 @@ fn show_info_popover(
         .info_stats
         .get_or_spawn(app, ctx, id, &meta.name, meta.is_folder);
 
-    let pop_w = 312.0;
+    let pop_w = 324.0;
     let pad = 16.0;
     let inner_w = pop_w - pad * 2.0;
     let screen = ctx.content_rect();
@@ -1234,7 +1234,7 @@ fn paint_popover_identity(
     ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, meta: &ObjectMeta, inner_w: f32,
     queue: &mut Vec<Action>,
 ) {
-    let icon_col_w = 22.0;
+    let icon_col_w = 23.0;
     let gap = 10.0;
     let text_w = (inner_w - icon_col_w - gap).max(80.0);
     let title_str = if meta.is_root { "Home" } else { meta.name.as_str() };
@@ -1242,8 +1242,8 @@ fn paint_popover_identity(
     let (title_sh, title_m) = prepare_custom(
         ui.ctx(),
         title_str,
-        14.0,
-        18.0,
+        15.0,
+        20.0,
         Weight::Strong,
         ds.cs.neutral.text_high(),
         text_w,
@@ -1251,21 +1251,21 @@ fn paint_popover_identity(
         false,
         false,
     );
-    let title_h = title_m.box_rect.height().max(18.0);
+    let title_h = title_m.box_rect.height().max(20.0);
 
     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
         ui.spacing_mut().item_spacing = vec2(gap, 0.0);
 
         let (icon_slot, _) = ui.allocate_exact_size(vec2(icon_col_w, title_h), Sense::hover());
-        let icon_center = pos2(icon_slot.center().x, icon_slot.top() + 9.5);
+        let icon_center = pos2(icon_slot.center().x, icon_slot.top() + 10.0);
         if meta.is_root {
-            ds::paint_lockbook_mark(ui, global_ds, icon_center, 20.0, false);
+            ds::paint_lockbook_mark(ui, global_ds, icon_center, 21.0, false);
         } else {
             let icon = ds::file_icon_for(&meta.name, meta.is_folder, false);
             paint_file_icon(
                 ui,
                 icon_center,
-                20.0,
+                21.0,
                 icon,
                 FileIconVariant::LayeredSvg,
                 ds.el().file_icon_palette,
@@ -1295,8 +1295,8 @@ fn paint_popover_identity(
                 let (sh, m) = prepare_custom(
                     ui.ctx(),
                     "Vault Root",
-                    12.0,
-                    16.0,
+                    13.0,
+                    18.0,
                     Weight::Regular,
                     ds.cs.neutral.text_low(),
                     text_w,
@@ -1304,7 +1304,7 @@ fn paint_popover_identity(
                     false,
                     false,
                 );
-                let (sr, _) = ui.allocate_exact_size(vec2(text_w, 16.0), Sense::hover());
+                let (sr, _) = ui.allocate_exact_size(vec2(text_w, 18.0), Sense::hover());
                 paint_on_baseline(
                     ui.painter(),
                     sh,
@@ -1322,8 +1322,8 @@ fn paint_popover_identity(
 fn paint_wrapped_breadcrumbs(
     ui: &mut Ui, ds: &DesktopDs, ancestors: &[CrumbSeg], max_w: f32, queue: &mut Vec<Action>,
 ) {
-    let line_h = 17.0;
-    let sep_w = 13.0;
+    let line_h = 18.0;
+    let sep_w = 14.0;
     let dot_w = 10.0;
 
     struct PlacedSeg {
@@ -1343,7 +1343,7 @@ fn paint_wrapped_breadcrumbs(
         let (_, m) = prepare_custom(
             ui.ctx(),
             &seg.label,
-            12.0,
+            13.0,
             line_h,
             Weight::Regular,
             ds.cs.neutral.text_low(),
@@ -1386,7 +1386,7 @@ fn paint_wrapped_breadcrumbs(
                 ui.painter(),
                 pos2(rect.left() + sx + sep_w * 0.5, row_cy),
                 phosphor::CARET_RIGHT,
-                9.0,
+                10.0,
                 el.icon_style,
                 ds.cs.muted_text,
             );
@@ -1420,7 +1420,7 @@ fn paint_wrapped_breadcrumbs(
         let (sh, m) = prepare_custom(
             ui.ctx(),
             &seg.label,
-            12.0,
+            13.0,
             line_h,
             Weight::Regular,
             ink,
@@ -1529,7 +1529,7 @@ fn paint_popover_collaborators(
         ui.ctx(),
         "Share",
         13.0,
-        16.0,
+        18.0,
         Weight::Strong,
         ds.cs.accent().text_low(),
         80.0,
@@ -1537,7 +1537,7 @@ fn paint_popover_collaborators(
         false,
         false,
     );
-    let chevron_w = 12.0;
+    let chevron_w = 13.0;
     let share_pad_x = 4.0;
     let share_w = share_m.box_rect.width() + chevron_w + share_pad_x * 2.0;
     let share_rect = Rect::from_min_max(
@@ -1560,7 +1560,7 @@ fn paint_popover_collaborators(
         ui.ctx(),
         "Share",
         13.0,
-        16.0,
+        18.0,
         Weight::Strong,
         share_ink,
         80.0,
@@ -1579,7 +1579,7 @@ fn paint_popover_collaborators(
         ui.painter(),
         pos2(share_rect.right() - share_pad_x - 4.0, cy + 0.5),
         phosphor::CARET_RIGHT,
-        10.5,
+        11.5,
         el.icon_style,
         share_ink,
     );
@@ -1643,8 +1643,8 @@ fn paint_popover_collaborators(
     let (sum_sh, sum_m) = prepare_custom(
         ui.ctx(),
         &summary,
-        12.5,
-        16.0,
+        13.0,
+        18.0,
         Weight::Regular,
         ds.cs.neutral.text_low(),
         summary_max_w,
@@ -1739,8 +1739,8 @@ fn paint_popover_color_swatches(
         let (_, m) = prepare_custom(
             ui.ctx(),
             "Reset",
-            12.5,
-            16.0,
+            13.0,
+            18.0,
             Weight::Strong,
             ds.cs.accent().text_low(),
             avail_right,
@@ -1769,8 +1769,8 @@ fn paint_popover_color_swatches(
         let (sh, m) = prepare_custom(
             ui.ctx(),
             "Reset",
-            12.5,
-            16.0,
+            13.0,
+            18.0,
             Weight::Strong,
             ink,
             avail_right,
@@ -1798,8 +1798,8 @@ fn paint_popover_color_swatches(
         let (sh, m) = prepare_custom(
             ui.ctx(),
             &label,
-            12.0,
-            16.0,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Regular,
             ds.cs.neutral.text_low(),
             avail_right,
@@ -1821,8 +1821,8 @@ fn paint_popover_color_swatches(
         let (sh, m) = prepare_custom(
             ui.ctx(),
             "Default",
-            12.0,
-            16.0,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Regular,
             ds.cs.muted_text,
             avail_right,
@@ -1840,7 +1840,7 @@ fn paint_popover_hero_metrics(
     ui: &mut Ui, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, stats: Option<&InfoStats>,
     inner_w: f32, queue: &mut Vec<Action>,
 ) {
-    let metrics_h = 42.0;
+    let metrics_h = 44.0;
     let (rect, _) = ui.allocate_exact_size(vec2(inner_w, metrics_h), Sense::hover());
     let mid_x = rect.left() + inner_w * 0.5;
     let el = ds.el();
@@ -1895,8 +1895,8 @@ fn paint_popover_hero_metrics(
     let (llbl_sh, llbl_m) = prepare_custom(
         ui.ctx(),
         &left_lbl,
-        12.0,
-        16.0,
+        13.0,
+        18.0,
         Weight::Regular,
         ds.cs.neutral.text_low(),
         left_w,
@@ -1909,7 +1909,7 @@ fn paint_popover_hero_metrics(
         llbl_sh,
         llbl_m,
         rect.left(),
-        rect.top() + 25.0 + llbl_m.first_baseline_offset,
+        rect.top() + 26.0 + llbl_m.first_baseline_offset,
     );
 
     // ── Right column (clickable → FileHistory or FolderActivity) ──
@@ -1975,22 +1975,22 @@ fn paint_popover_hero_metrics(
     let (rlbl_sh, rlbl_m) = prepare_custom(
         ui.ctx(),
         right_lbl,
-        12.0,
-        16.0,
+        13.0,
+        18.0,
         Weight::Strong,
         accent_ink,
-        (right_text_w - 12.0).max(32.0),
+        (right_text_w - 13.0).max(32.0),
         1,
         false,
         false,
     );
-    let rlbl_baseline = rect.top() + 25.0 + rlbl_m.first_baseline_offset;
+    let rlbl_baseline = rect.top() + 26.0 + rlbl_m.first_baseline_offset;
     paint_on_baseline(ui.painter(), rlbl_sh, rlbl_m, rx, rlbl_baseline);
     ds::kit::elements::paint_icon_centered(
         ui.painter(),
-        pos2(rx + rlbl_m.box_rect.width() + 6.5, rlbl_baseline - rlbl_m.ascender_h * 0.42),
+        pos2(rx + rlbl_m.box_rect.width() + 7.0, rlbl_baseline - rlbl_m.ascender_h * 0.42),
         phosphor::CARET_RIGHT,
-        10.0,
+        11.0,
         el.icon_style,
         accent_ink,
     );
@@ -2011,8 +2011,8 @@ fn paint_popover_hero_metrics(
         let (ush, um) = prepare_custom(
             ui.ctx(),
             &updated_line,
-            12.0,
-            16.0,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Regular,
             ds.cs.muted_text,
             inner_w,
@@ -2020,7 +2020,7 @@ fn paint_popover_hero_metrics(
             false,
             false,
         );
-        let (ur, _) = ui.allocate_exact_size(vec2(inner_w, 16.0), Sense::hover());
+        let (ur, _) = ui.allocate_exact_size(vec2(inner_w, 18.0), Sense::hover());
         paint_on_baseline(ui.painter(), ush, um, ur.left(), ur.center().y + um.ascender_h * 0.5);
     }
 }

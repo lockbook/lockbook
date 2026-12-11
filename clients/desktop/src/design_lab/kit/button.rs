@@ -4,7 +4,7 @@
 //!
 //! Architecture:
 //! - Button-specific axes: [`Emphasis`] (`Primary`, `Secondary`, `Ghost`) ×
-//!   [`Tone`] (`Neutral`, `Accent`, `Danger`), [`ButtonSize`] (`28 / 32 / 36pt`),
+//!   [`Tone`] (`Neutral`, `Accent`, `Danger`), [`ButtonSize`] (`30 / 34 / 38pt`),
 //!   [`SurfaceGround`] (`Canvas`, `Chrome`, `Tinted`), plus [`PrimaryFill`] and
 //!   [`SecondaryStyle`].
 //! - Inherits all cross-cutting system tokens from [`DesignElements`] (icon
@@ -84,48 +84,48 @@ pub enum Tone {
     Danger,
 }
 
-/// 4pt-grid button heights.
+/// Optical-scale button heights (`30 / 34 / 38pt`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ButtonSize {
-    /// 28pt — toolbars, header triggers, dense chrome.
+    /// 30pt — toolbars, header triggers, dense chrome.
     Compact,
-    /// 32pt — default forms, dialogs, Folder Home actions.
+    /// 34pt — default forms, dialogs, Folder Home actions.
     #[default]
     Default,
-    /// 36pt — prominent / hero CTAs.
+    /// 38pt — prominent / hero CTAs.
     Large,
 }
 
 impl ButtonSize {
     pub const fn height(self) -> f32 {
         match self {
-            Self::Compact => 28.0,
-            Self::Default => 32.0,
-            Self::Large => 36.0,
+            Self::Compact => 30.0,
+            Self::Default => 34.0,
+            Self::Large => 38.0,
         }
     }
 
     pub const fn font_size(self) -> f32 {
         match self {
-            Self::Compact => 12.5,
+            Self::Compact => 13.0,
             Self::Default => TextRole::Ui.size(),
-            Self::Large => 14.5,
+            Self::Large => 15.0,
         }
     }
 
     pub const fn line_height(self) -> f32 {
         match self {
-            Self::Compact => 16.0,
+            Self::Compact => 18.0,
             Self::Default => TextRole::Ui.line_height(),
-            Self::Large => 20.0,
+            Self::Large => 22.0,
         }
     }
 
     pub const fn icon_size(self) -> f32 {
         match self {
-            Self::Compact => 14.5,
-            Self::Default => 15.5,
-            Self::Large => 17.0,
+            Self::Compact => 16.0,
+            Self::Default => 16.5,
+            Self::Large => 18.0,
         }
     }
 
@@ -625,7 +625,7 @@ impl<'a> Button<'a> {
         };
         let trail_w = self
             .trailing_icon
-            .map(|g| measure_icon_width(ui.painter(), g, 11.5, el.icon_style));
+            .map(|g| measure_icon_width(ui.painter(), g, 12.5, el.icon_style));
         let sc_tokens: Vec<&str> = self.shortcut.map(shortcut_tokens).unwrap_or_default();
         let sc_measured: Vec<f32> = sc_tokens
             .iter()
@@ -633,8 +633,8 @@ impl<'a> Button<'a> {
                 let (_, m) = prepare_custom(
                     ui.ctx(),
                     tok,
-                    11.5,
-                    16.0,
+                    TextRole::Kicker.size(),
+                    TextRole::Kicker.line_height(),
                     Weight::Regular,
                     Color32::WHITE,
                     80.0,
@@ -765,7 +765,7 @@ impl<'a> Button<'a> {
         };
         let trail_w = self
             .trailing_icon
-            .map(|g| measure_icon_width(ui.painter(), g, 11.5, el.icon_style));
+            .map(|g| measure_icon_width(ui.painter(), g, 12.5, el.icon_style));
         let sc_tokens: Vec<&str> = self.shortcut.map(shortcut_tokens).unwrap_or_default();
         let sc_shaped_measured: Vec<_> = sc_tokens
             .iter()
@@ -773,8 +773,8 @@ impl<'a> Button<'a> {
                 prepare_custom(
                     ui.ctx(),
                     tok,
-                    11.5,
-                    16.0,
+                    TextRole::Kicker.size(),
+                    TextRole::Kicker.line_height(),
                     Weight::Regular,
                     Color32::WHITE,
                     80.0,
@@ -1312,14 +1312,14 @@ impl<'a> Button<'a> {
             }
 
             if let Some(tg_glyph) = self.trailing_icon {
-                let tw = trail_w.unwrap_or(11.5);
+                let tw = trail_w.unwrap_or(12.5);
                 let tx = (paint_rect.right() - self.size.icon_pad_x() - tw).max(x + 4.0);
                 paint_icon_left(
                     ui.painter(),
                     tx,
                     cap_mid_y,
                     tg_glyph,
-                    11.5,
+                    12.5,
                     el.icon_style,
                     palette.icon,
                 );
@@ -2021,7 +2021,8 @@ mod tests {
         let cs = ColorSystem::derive(super::super::color::ThemeSeed::mnemonic(), Mode::Dark);
 
         let tight = Rect::from_min_size(pos2(10.0, 10.0), vec2(22.0, 22.0));
-        let standard = Rect::from_min_size(pos2(40.0, 10.0), vec2(28.0, 28.0));
+        let btn_h = ButtonSize::Compact.height();
+        let standard = Rect::from_min_size(pos2(40.0, 10.0), vec2(btn_h, btn_h));
         let mut r_tight = Rect::NOTHING;
         let mut r_std = Rect::NOTHING;
 
