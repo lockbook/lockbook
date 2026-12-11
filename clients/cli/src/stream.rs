@@ -27,7 +27,7 @@ pub async fn stdin(target: String, append: bool, base: Option<PathBuf>) -> CliRe
         let mut ours = vec![];
         io::stdin().lock().read_to_end(&mut ours)?;
         let id = find_file(lb, &target).await?.id;
-        if write_merging(lb, id, &base, ours).await? {
+        if write_merging(lb, id, &base, ours, false).await? {
             eprintln!("merged with changes made since the read");
         }
     } else {
@@ -53,10 +53,17 @@ async fn write_streaming(lb: &Lb, id: Uuid, append: bool) -> CliResult<()> {
     Ok(())
 }
 
-/// Writes as [Lb::write_from_base] does, refusing with a message to read again. Returns whether
-/// there were changes to merge.
-pub async fn write_merging(lb: &Lb, id: Uuid, base: &[u8], ours: Vec<u8>) -> CliResult<bool> {
-    match lb.write_from_base(id, base, ours, None).await {
+/// Writes as [Lb::write_from_base] does, or [Lb::write_from_base_diff] with `diff`, refusing with a
+/// message to read again. Returns whether there were changes to merge.
+pub async fn write_merging(
+    lb: &Lb, id: Uuid, base: &[u8], ours: Vec<u8>, diff: bool,
+) -> CliResult<bool> {
+    let written = if diff {
+        lb.write_from_base_diff(id, base, ours, None).await
+    } else {
+        lb.write_from_base(id, base, ours, None).await
+    };
+    match written {
         Ok((_, merged)) => Ok(merged),
         Err(err) if err.kind == LbErrKind::ReReadRequired => {
             let name = lb.get_file_by_id(id).await?.name;
