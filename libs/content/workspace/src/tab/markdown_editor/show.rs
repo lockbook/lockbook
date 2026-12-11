@@ -2037,12 +2037,27 @@ impl MdEdit {
 
                 let hit = Rect::from_center_size(center, egui::vec2(r * 2.0 + 4.0, r * 2.0 + 4.0));
                 let status = if peer.editing { "Editing" } else { "Viewing" };
-                ui.interact(
+                let resp = ui.interact(
                     hit,
                     ui.scope_id().with(("remote_peer_gutter", &peer.username, idx)),
                     Sense::hover(),
-                )
-                .on_hover_text(format!("@{} · {status}", peer.username));
+                );
+                let tip_label = format!("{} · {status}", peer.username);
+                crate::style::tip_card_beside_left(
+                    ui.ctx(),
+                    &resp,
+                    hit,
+                    220.0,
+                    crate::style::TIP_MARGIN,
+                    |ui| {
+                        let t = ui.ctx().get_lb_theme();
+                        ui.label(
+                            crate::style::TypeRole::Body
+                                .rich(&tip_label)
+                                .color(t.neutral_fg()),
+                        );
+                    },
+                );
             }
         }
     }

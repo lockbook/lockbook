@@ -69,6 +69,20 @@ pub fn tip_card_placed(
     show_anchored_at(ctx, hit.id, place, max_w.max(1.0), margin, add_contents);
 }
 
+/// Chrome tip placed beside `place`, preferring the left side of the gutter so
+/// adjacent prose on the right stays unobstructed (falling back above when the
+/// left edge has no room).
+pub fn tip_card_beside_left(
+    ctx: &Context, hit: &Response, place: egui::Rect, max_w: f32, margin: Margin,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    if !should_show_tip(ctx, hit) {
+        return;
+    }
+    note_tip_shown(ctx, hit.id);
+    show_area(ctx, hit.id, place, max_w.max(1.0), margin, TipAnchor::BesideLeft, add_contents);
+}
+
 /// A card tip the pointer can move onto to use what's on it, opened beside
 /// where the pointer rested so it takes the wheel without standing where
 /// the page scrolls. It stays while the pointer is on the card, inside the
@@ -124,7 +138,9 @@ pub fn tip_card_reachable(
     let screen = ctx.content_rect();
     let side = (screen.right() - anchor.x).max(anchor.x - screen.left());
     let width = max_w.min(side - Space::Xs.pts() - margin.sum().x).max(0.0);
-    show_area(ctx, hit.id, place, width, margin, Some(anchor), |ui| add_contents(ui, width));
+    show_area(ctx, hit.id, place, width, margin, TipAnchor::Reachable(anchor), |ui| {
+        add_contents(ui, width)
+    });
     if let Some(card) = ctx.memory(|m| m.area_rect(id)) {
         let frame = ctx.cumulative_frame_nr();
         ctx.data_mut(|d| d.insert_temp(Id::unique(CARD_SHOWN), (card, frame)));
@@ -315,29 +331,36 @@ fn show_anchored(ctx: &Context, resp: &Response, max_w: f32, add_contents: impl 
     show_anchored_at(ctx, resp.id, resp.rect, max_w, TIP_MARGIN, add_contents);
 }
 
+#[derive(Clone, Copy)]
+enum TipAnchor {
+    BelowOrAbove,
+    Reachable(Pos2),
+    BesideLeft,
+}
+
 fn show_anchored_at(
     ctx: &Context, host_id: Id, host: egui::Rect, max_w: f32, margin: Margin,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    show_area(ctx, host_id, host, max_w, margin, None, add_contents);
+    show_area(ctx, host_id, host, max_w, margin, TipAnchor::BelowOrAbove, add_contents);
 }
 
-/// `beside`: the card takes the pointer, above the page but under menus,
-/// and opens to a side of that point.
+/// `TipAnchor::Reachable`: the card takes the pointer, above the page but under
+/// menus, and opens to a side of that point.
 fn show_area(
-    ctx: &Context, host_id: Id, host: egui::Rect, max_w: f32, margin: Margin, beside: Option<Pos2>,
+    ctx: &Context, host_id: Id, host: egui::Rect, max_w: f32, margin: Margin, anchor: TipAnchor,
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let t = ctx.get_lb_theme();
     let screen = ctx.content_rect();
     let gap = Space::Xs.pts();
     let id = host_id.with("design_tip");
+    let reachable = matches!(anchor, TipAnchor::Reachable(_));
     // measured by the area's sizing pass before it's first seen
-    let size = ctx
-        .memory(|m| m.area_rect(id))
-        .map_or(vec2(max_w + margin.sum().x, 0.0), |r| r.size());
-    let (side, pos, pivot) = match beside {
-        Some(at) => {
+    let cached_rect = ctx.memory(|m| m.area_rect(id));
+    let size = cached_rect.map_or(vec2(max_w + margin.sum().x, 0.0), |r| r.size());
+    let (side, pos, pivot) = match anchor {
+        TipAnchor::Reachable(at) => {
             let (right, left) = (screen.right() - at.x - gap, at.x - screen.left() - gap);
             // right if it fits, else left if it fits, else the roomier side
             let y = (at.y - size.y / 2.0)
@@ -350,7 +373,33 @@ fn show_area(
                 (side, Pos2::new(side.right(), y), Align2::RIGHT_TOP)
             }
         }
-        None => {
+        TipAnchor::BesideLeft => {
+            let left = host.left() - screen.left() - gap;
+            let est_w = cached_rect
+                .map(|r| r.width())
+                .unwrap_or_else(|| (max_w + margin.sum().x).min(140.0));
+            if est_w <= left {
+                let side =
+                    Rect::from_min_max(screen.min, Pos2::new(host.left() - gap, screen.bottom()));
+                (side, Pos2::new(side.right(), host.center().y), Align2::RIGHT_CENTER)
+            } else {
+                let above = host.top() - screen.top() - gap;
+                if size.y <= above {
+                    let side = Rect::from_min_max(
+                        screen.min,
+                        Pos2::new(screen.right(), host.top() - gap),
+                    );
+                    (side, Pos2::new(host.left(), side.bottom()), Align2::LEFT_BOTTOM)
+                } else {
+                    let side = Rect::from_min_max(
+                        Pos2::new(screen.left(), host.bottom() + gap),
+                        screen.max,
+                    );
+                    (side, Pos2::new(host.left(), side.top()), Align2::LEFT_TOP)
+                }
+            }
+        }
+        TipAnchor::BelowOrAbove => {
             let (below, above) =
                 (screen.bottom() - host.bottom() - gap, host.top() - screen.top() - gap);
             // below if it fits, else above if it fits, else the roomier side
@@ -367,12 +416,12 @@ fn show_area(
     };
 
     Area::new(id)
-        .order(if beside.is_some() { Order::Foreground } else { Order::Tooltip })
+        .order(if reachable { Order::Foreground } else { Order::Tooltip })
         .fixed_pos(pos)
         .pivot(pivot)
         // a card too big for its side runs off the screen's edge, never over its host or pointer
         .constrain_to(side)
-        .interactable(beside.is_some())
+        .interactable(reachable)
         .default_size(vec2(0.0, 0.0))
         .fade_in(false)
         .show(ctx, |ui| {
@@ -637,5 +686,42 @@ mod tests {
         for s in shapes {
             assert!(s.clip_rect.contains_rect(shadow), "{:?} {shadow:?}", s.clip_rect);
         }
+    }
+
+    #[test]
+    fn beside_left_places_tip_left_of_gutter_without_overlapping_prose() {
+        let ctx = Context::default();
+        ctx.set_lb_theme(Theme::default(Mode::Dark));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        // Gutter avatar at x=280, with prose starting to its right (x=310).
+        let host = Rect::from_center_size(pos2(280.0, 200.0), vec2(20.0, 20.0));
+        let card_id = Id::unique("gutter_host").with("design_tip");
+        let mut last = None;
+        for frame in 0..30 {
+            let events = if frame == 0 { vec![Event::PointerMoved(host.center())] } else { vec![] };
+            let input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.1),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let resp = ui.interact(host, Id::unique("gutter_host"), Sense::hover());
+                tip_card_beside_left(ui.ctx(), &resp, host, 220.0, TIP_MARGIN, |ui| {
+                    ui.allocate_space(vec2(96.0, 18.0));
+                });
+            });
+            out.textures_delta.clear();
+            last = ctx.memory(|m| m.area_rect(card_id));
+        }
+        let card = last.expect("expected gutter tip to show");
+        assert!(
+            card.right() <= host.left(),
+            "gutter tip must open left of gutter, not over prose: card={card:?}, host={host:?}"
+        );
+        assert!(
+            (card.center().y - host.center().y).abs() <= 4.0,
+            "gutter tip should vertically align beside the avatar: card={card:?}, host={host:?}"
+        );
     }
 }
