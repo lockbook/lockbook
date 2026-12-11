@@ -317,6 +317,15 @@ impl Workspace {
                     return;
                 }
             }
+            if let (Some(tab), Destination::FileHistory { id, .. }) =
+                (self.tabs.get_mut(&tab_id), dest)
+            {
+                if matches!(tab.content, ContentState::Open(TabContent::FileHistory { id: cur }) if cur == *id)
+                {
+                    tab.destination = dest.clone();
+                    return;
+                }
+            }
             self.persist_tab_content(tab_id);
         }
         let file_id = dest.id();
@@ -1232,8 +1241,11 @@ impl Workspace {
         let dest = Destination::Search(state);
         if new_tab {
             self.open_place_with(Place::new(dest), true, TabAction::Create);
-        } else if matches!(self.current_dest(), Some(Destination::Search(_))) {
-            // Navigate the currently active folder/search tab so Back steps cleanly.
+        } else if matches!(
+            self.current_dest(),
+            Some(Destination::Search(_) | Destination::MindMap(_))
+        ) {
+            // Navigate the currently active folder/search/mind-map tab so Back steps cleanly.
             self.navigate_to(dest);
         } else if !self.cfg.get_open_in_new_tab() {
             self.navigate_to(dest);
@@ -1245,6 +1257,71 @@ impl Workspace {
             self.make_current(existing);
         } else {
             self.open_place_with(Place::new(dest), true, TabAction::Create);
+        }
+    }
+
+    /// Open a document's version history & diff viewer.
+    ///
+    /// Navigates in place when already viewing the file, its history, or folder activity
+    /// (so Back returns straight to the source), otherwise honors tab deduplication &
+    /// `open_in_new_tab` policy.
+    pub fn open_file_history(
+        &mut self, id: Uuid, from: Option<u64>, to: Option<u64>, in_new_tab: bool,
+    ) {
+        let dest = Destination::FileHistory { id, from, to };
+        if in_new_tab {
+            self.open_place_with(Place::new(dest), true, TabAction::Create);
+            return;
+        }
+        let nav_in_place = match self.current_dest() {
+            Some(Destination::File(cur)) if *cur == id => true,
+            Some(Destination::FileHistory { id: cur, .. }) if *cur == id => true,
+            Some(Destination::Search(st))
+                if st.browse == crate::search::BrowseMode::FolderActivity =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if nav_in_place {
+            self.navigate_to(dest);
+        } else {
+            self.open_dest_as_session(dest, true, false);
+        }
+    }
+
+    /// Update the active `Destination::FileHistory` range in place (e.g. while scrubbing
+    /// handles) so URLs, Copy Link, and session persistence stay in sync without flooding
+    /// Back history on every drag frame.
+    pub fn update_active_file_history(&mut self, id: Uuid, from: Option<u64>, to: Option<u64>) {
+        let Some(i) = self.current_slot_index() else { return };
+        let Destination::FileHistory { id: cur, .. } = &self.tab_strip[i].place.dest else {
+            return;
+        };
+        if *cur != id {
+            return;
+        }
+        let next = Destination::FileHistory { id, from, to };
+        if self.tab_strip[i].place.dest == next {
+            return;
+        }
+        self.tab_strip[i].place.dest = next.clone();
+        let tab_id = self.tab_strip[i].id;
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.destination = next;
+        }
+        self.out.tabs_changed = true;
+    }
+
+    /// Switch the active folder tab to Mind Map scoped to `folder_id` in place so
+    /// Back/Forward and the `Files | Activity | Mind Map` switcher transition seamlessly.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn open_folder_mind_map(&mut self, folder_id: Uuid) {
+        let dest = Destination::MindMap(folder_id);
+        if matches!(self.current_dest(), Some(Destination::Search(_) | Destination::MindMap(_))) {
+            self.navigate_to(dest);
+        } else {
+            self.open_dest_as_session(dest, true, false);
         }
     }
 
@@ -3506,5 +3583,54 @@ mod tab_policy_tests {
         t.ws.open_place(Place::at(Destination::File(a), Some(Fragment::Text(6..11))), true, true);
         assert_eq!(t.ws.tab_strip.len(), 3);
         assert_eq!(t.ws.tab_strip[2].place.fragment, Some(Fragment::Text(6..11)));
+    }
+
+    #[test]
+    fn file_history_and_folder_activity_navigation_and_titles() {
+        let mut t = TestWs::offline();
+        t.ws.desktop_tab_policy = true;
+        let note = t.doc("architecture.md", "# Architecture\n");
+
+        // Open note -> open history in place -> Back returns to note.
+        t.ws.open_file(note, true, false);
+        t.ws.open_file_history(note, Some(2), Some(5), false);
+        assert_eq!(t.ws.tab_strip.len(), 1);
+        assert_eq!(
+            t.ws.current_dest(),
+            Some(&Destination::FileHistory { id: note, from: Some(2), to: Some(5) })
+        );
+        let tab = t.ws.current_tab().unwrap();
+        assert_eq!(t.ws.tab_title(tab), "architecture.md · History");
+
+        // Scrubbing updates range in place without adding extra Back entries.
+        t.ws.update_active_file_history(note, Some(1), Some(4));
+        assert_eq!(
+            t.ws.current_dest(),
+            Some(&Destination::FileHistory { id: note, from: Some(1), to: Some(4) })
+        );
+        assert!(t.ws.can_back());
+        t.ws.back();
+        assert_eq!(t.ws.current_dest(), Some(&Destination::File(note)));
+        assert!(t.ws.can_forward());
+        t.ws.forward();
+        assert_eq!(
+            t.ws.current_dest(),
+            Some(&Destination::FileHistory { id: note, from: Some(1), to: Some(4) })
+        );
+
+        // Folder switcher modes: Files -> Activity -> MindMap -> Files all navigate cleanly.
+        let root_id = t.ws.files.read().unwrap().root.id;
+        t.ws.open_browse_tab(BrowseMode::Folder, "/Engineering".into(), true);
+        t.ws.open_browse_tab(BrowseMode::FolderActivity, "/Engineering".into(), false);
+        assert_eq!(t.ws.tab_strip.len(), 2);
+        let act_tab = t.ws.current_tab().unwrap();
+        assert_eq!(t.ws.tab_title(act_tab), "Engineering · Activity");
+        t.ws.open_folder_mind_map(root_id);
+        assert_eq!(t.ws.current_dest(), Some(&Destination::MindMap(root_id)));
+        t.ws.open_browse_tab(BrowseMode::Folder, "/Engineering".into(), false);
+        assert!(matches!(
+            t.ws.current_dest(),
+            Some(Destination::Search(st)) if st.browse == BrowseMode::Folder && st.scope_path == "/Engineering"
+        ));
     }
 }

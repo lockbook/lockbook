@@ -162,6 +162,9 @@ impl TabContent {
                     res.images.clone(),
                 )));
             }
+            Destination::FileHistory { id, .. } => {
+                return Ok(TabContent::FileHistory { id: *id });
+            }
         };
         if doc.is_none() && res.is_image(id) {
             return Ok(TabContent::Image(ImageViewer::new(id, res.images.clone())));

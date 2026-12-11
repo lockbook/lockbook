@@ -385,6 +385,12 @@ pub mod phosphor {
     pub const EYE: &str = "\u{e220}";
     /// Sidebar view toggles (Files / Recents / Shared / Archive).
     pub const CLOCK: &str = "\u{e19a}";
+    /// File revision history (`ph-clock-counter-clockwise`).
+    pub const CLOCK_COUNTER_CLOCKWISE: &str = "\u{e1a0}";
+    /// Folder activity pulse (`ph-pulse`).
+    pub const PULSE: &str = "\u{e000}";
+    /// Folder files grid (`ph-squares-four`).
+    pub const SQUARES_FOUR: &str = "\u{e464}";
     pub const USERS: &str = "\u{e4d6}";
     /// Archive box (`ph-archive`, IcoMoon 2.1).
     pub const ARCHIVE: &str = "\u{e00c}";
@@ -586,6 +592,7 @@ pub fn tab_icon(dest: &crate::tab::Destination, name: &str) -> &'static str {
         Destination::Diagram(_) => phosphor::FLOW_ARROW,
         Destination::Formula(_) => phosphor::FUNCTION,
         Destination::File(_) => file_row_icon(name, false),
+        Destination::FileHistory { .. } => phosphor::CLOCK_COUNTER_CLOCKWISE,
     }
 }
 

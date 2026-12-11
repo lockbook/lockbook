@@ -35,6 +35,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 resvg = "0.47.0"
 serde = { version = "1.0.140", features = ["derive"] }
 serde_json = "1.0.82"
+similar = "2.6.0"
 tokio = { version = "1", features = ["full"] }
 wgpu = "30.0.1"
 workspace = { path = "../../libs/content/workspace" }

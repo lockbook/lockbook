@@ -265,7 +265,7 @@ pub fn show(
                         .unwrap_or_else(|| "Archive".to_string())
                 }
             }
-            BrowseMode::Folder => {
+            BrowseMode::Folder | BrowseMode::FolderActivity => {
                 if folder_id == root_id {
                     "Home".to_string()
                 } else {
@@ -385,7 +385,7 @@ pub fn show(
             }
         }
         match next_state.browse {
-            BrowseMode::Folder => {
+            BrowseMode::Folder | BrowseMode::FolderActivity => {
                 show_folder_browse(
                     app,
                     ui,
@@ -868,7 +868,7 @@ fn paint_single_horizon_header(
             }
             right_edge = dir_r.left() - 8.0;
         }
-        BrowseMode::Recents | BrowseMode::Archive => {}
+        BrowseMode::Recents | BrowseMode::Archive | BrowseMode::FolderActivity => {}
     }
 
     let title_max_w = if stacked {
@@ -904,7 +904,7 @@ fn paint_single_horizon_header(
         BrowseMode::Recents => "Search recent…".to_string(),
         BrowseMode::Shared => "Search shared…".to_string(),
         BrowseMode::Archive => "Search archive…".to_string(),
-        BrowseMode::Folder => format!("Search {title}…"),
+        BrowseMode::Folder | BrowseMode::FolderActivity => format!("Search {title}…"),
     };
     let req_focus = std::mem::take(&mut app.folder_view.focus_search);
     let _ = place_at(ui, search_r, Layout::left_to_right(Align::Center), |ui| {
@@ -943,7 +943,7 @@ fn paint_search_bar_row(
             BrowseMode::Recents => "Search recent files…".to_string(),
             BrowseMode::Shared => "Search shared files…".to_string(),
             BrowseMode::Archive => "Search archive…".to_string(),
-            BrowseMode::Folder => "Search Lockbook…".to_string(),
+            BrowseMode::Folder | BrowseMode::FolderActivity => "Search Lockbook…".to_string(),
         }
     };
 

@@ -1571,14 +1571,30 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::OpenFolder(id) => {
             open_folder_in_tab(app, id, false);
         }
-        A::OpenFileHistory { id, from: _, to: _ } => {
-            app.workspace_view = None;
-            open_documents(app, ctx, &[id], false);
-            app.toasts.info("File history view will open here once enabled");
-        }
         A::OpenFolderActivity(id) => {
-            open_folder_in_tab(app, id, false);
-            app.toasts.info("Folder activity view will open here once enabled");
+            open_folder_activity_in_tab(app, id, false);
+        }
+        A::OpenFolderMindMap(id) => {
+            app.workspace_view = None;
+            app.blur_sidebar(ctx);
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.open_folder_mind_map(id);
+                r.select_only(id);
+            }
+        }
+        A::OpenFileHistory { id, from, to } => {
+            app.workspace_view = None;
+            app.blur_sidebar(ctx);
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.open_file_history(id, from, to, false);
+                r.select_only(id);
+            }
+        }
+        A::RestoreFileRevision { id, bytes, prev_bytes, label } => {
+            start_file_restore(app, ctx, id, bytes, Some((prev_bytes, label)));
+        }
+        A::UndoFileRestore { id, bytes } => {
+            start_file_restore(app, ctx, id, bytes, None);
         }
         A::OpenParentFolder => {
             app.blur_sidebar(ctx);
@@ -1586,9 +1602,15 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 let files = r.workspace.files.read().unwrap();
                 let root = files.root().id;
                 let current_id = match r.workspace.current_dest() {
-                    Some(Destination::File(id)) => Some(*id),
+                    Some(Destination::File(id))
+                    | Some(Destination::FileHistory { id, .. })
+                    | Some(Destination::MindMap(id)) => Some(*id),
                     Some(Destination::Search(st))
-                        if st.browse == workspace_rs::search::BrowseMode::Folder =>
+                        if matches!(
+                            st.browse,
+                            workspace_rs::search::BrowseMode::Folder
+                                | workspace_rs::search::BrowseMode::FolderActivity
+                        ) =>
                     {
                         if st.scope_path.is_empty() {
                             Some(root)
@@ -2271,6 +2293,95 @@ fn open_folder_in_tab(app: &mut ShellApp, id: Uuid, new_tab: bool) {
         r.workspace
             .open_browse_tab(workspace_rs::search::BrowseMode::Folder, path, new_tab);
         r.select_only(id);
+    }
+}
+
+fn open_folder_activity_in_tab(app: &mut ShellApp, id: Uuid, new_tab: bool) {
+    app.workspace_view = None;
+    app.sidebar_focused = false;
+    app.folder_view.reset_search_ui();
+    if let Some(r) = app.session.ready_mut() {
+        let path = {
+            let files = r.workspace.files.read().unwrap();
+            let root = files.root().id;
+            if id == root { String::new() } else { files.path(id) }
+        };
+        r.workspace.open_browse_tab(
+            workspace_rs::search::BrowseMode::FolderActivity,
+            path,
+            new_tab,
+        );
+        r.select_only(id);
+    }
+}
+
+pub(crate) struct FileRestoreDone {
+    pub id: Uuid,
+    pub display_name: String,
+    pub undo: Option<(Vec<u8>, String)>,
+    pub result: Result<(), String>,
+}
+
+fn start_file_restore(
+    app: &mut ShellApp, ctx: &Context, id: Uuid, bytes: Vec<u8>,
+    undo: Option<(Vec<u8>, String)>,
+) {
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let display_name = {
+        let files = r.workspace.files.read().unwrap();
+        files
+            .get_by_id(id)
+            .map(|f| crate::components::display_file_name(&f.name).to_string())
+            .unwrap_or_else(|| "Document".to_string())
+    };
+    let core = r.workspace.core.clone();
+    let ctx = ctx.clone();
+    let (tx, rx) = mpsc::channel();
+    app.file_restore_rx = Some(rx);
+    thread::spawn(move || {
+        let result = core.write_document(id, &bytes).map_err(|e| e.to_string());
+        let _ = tx.send(FileRestoreDone { id, display_name, undo, result });
+        ctx.request_repaint();
+    });
+}
+
+pub(crate) fn poll_file_restore(app: &mut ShellApp) {
+    let Some(rx) = &app.file_restore_rx else {
+        return;
+    };
+    let done = match rx.try_recv() {
+        Ok(done) => done,
+        Err(mpsc::TryRecvError::Empty) => return,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            app.file_restore_rx = None;
+            return;
+        }
+    };
+    app.file_restore_rx = None;
+
+    match done.result {
+        Ok(()) => {
+            if let Some(r) = app.session.ready_mut() {
+                note_files_changed(r);
+                r.workspace.open_file(done.id, true, false);
+                r.select_only(done.id);
+            }
+            if let Some((prev_bytes, label)) = done.undo {
+                app.toasts.info_action(
+                    format!("Restored \"{}\" to {label}", done.display_name),
+                    "Undo",
+                    A::UndoFileRestore { id: done.id, bytes: prev_bytes },
+                );
+            } else {
+                app.toasts
+                    .info(format!("Reverted restore of \"{}\"", done.display_name));
+            }
+        }
+        Err(err) => {
+            app.toasts.error(format!("Couldn’t restore document: {err}"));
+        }
     }
 }
 

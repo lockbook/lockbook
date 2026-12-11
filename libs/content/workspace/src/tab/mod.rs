@@ -38,6 +38,12 @@ pub mod thread;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Destination {
     File(Uuid),
+    /// Document version history & diff viewer (`to: None` = latest; `from: Some(f), to: Some(t)` = `[f..t]`).
+    FileHistory {
+        id: Uuid,
+        from: Option<u64>,
+        to: Option<u64>,
+    },
     MindMap(Uuid),
     SpaceInspector(Uuid),
     Search(SearchState),
@@ -50,7 +56,10 @@ pub enum Destination {
 impl Destination {
     pub fn id(&self) -> Uuid {
         match self {
-            Self::File(id) | Self::MindMap(id) | Self::SpaceInspector(id) => *id,
+            Self::File(id)
+            | Self::FileHistory { id, .. }
+            | Self::MindMap(id)
+            | Self::SpaceInspector(id) => *id,
             Self::Search(_) | Self::Diagram(_) | Self::Formula(_) => Uuid::nil(),
         }
     }
@@ -58,7 +67,10 @@ impl Destination {
     /// Underlying file id, if any (e.g. `None` for search).
     pub fn backing_file(&self) -> Option<Uuid> {
         match self {
-            Self::File(id) | Self::MindMap(id) | Self::SpaceInspector(id) => Some(*id),
+            Self::File(id)
+            | Self::FileHistory { id, .. }
+            | Self::MindMap(id)
+            | Self::SpaceInspector(id) => Some(*id),
             Self::Search(_) | Self::Diagram(_) | Self::Formula(_) => None,
         }
     }
@@ -72,6 +84,7 @@ impl Destination {
             Self::SpaceInspector(_) => 3,
             Self::Diagram(_) => 4,
             Self::Formula(_) => 5,
+            Self::FileHistory { .. } => 6,
         }
     }
 }
@@ -165,9 +178,16 @@ impl Place {
     }
 
     /// The place a link names: a file by its id link (`lb://<id>#heading`, or
-    /// the external URL), or a search: `lb://search?q=…&type=content&scope=/notes`.
+    /// the external URL), file history (`lb://<id>?history=10..14`), or a
+    /// search / folder view: `lb://search?q=…&type=content&scope=/notes`.
     pub fn from_url(url: &str) -> Option<Self> {
         if let Some(id) = link_id(url) {
+            if let Ok(parsed) = url::Url::parse(url) {
+                if let Some((_, hist)) = parsed.query_pairs().find(|(k, _)| k == "history") {
+                    let (from, to) = parse_history_query(&hist)?;
+                    return Some(Self::new(Destination::FileHistory { id, from, to }));
+                }
+            }
             let fragment = split_fragment(url).1.and_then(Fragment::from_url);
             return Some(Self::at(Destination::File(id), fragment));
         }
@@ -191,6 +211,7 @@ impl Place {
                 "view" | "browse" => {
                     state.browse = match &*value {
                         "folder" => crate::search::BrowseMode::Folder,
+                        "activity" => crate::search::BrowseMode::FolderActivity,
                         "recents" => crate::search::BrowseMode::Recents,
                         "shared" => crate::search::BrowseMode::Shared,
                         "archive" => crate::search::BrowseMode::Archive,
@@ -228,6 +249,16 @@ impl Place {
                 };
                 Some(format!("{}{fragment}", file_url(*id)?))
             }
+            Destination::FileHistory { id, from, to } => {
+                let base = file_url(*id)?;
+                let query = match (from, to) {
+                    (Some(f), Some(t)) => format!("{f}..{t}"),
+                    (None, Some(t)) => format!("{t}"),
+                    (Some(f), None) => format!("{f}..latest"),
+                    (None, None) => "latest".to_string(),
+                };
+                Some(format!("{base}?history={query}"))
+            }
             Destination::Search(state) => {
                 let mut query = url::form_urlencoded::Serializer::new(String::new());
                 if !state.query.is_empty() {
@@ -243,6 +274,9 @@ impl Place {
                 }
                 match state.browse {
                     crate::search::BrowseMode::Folder => {}
+                    crate::search::BrowseMode::FolderActivity => {
+                        query.append_pair("view", "activity");
+                    }
                     crate::search::BrowseMode::Recents => {
                         query.append_pair("view", "recents");
                     }
@@ -261,6 +295,19 @@ impl Place {
             | Destination::Formula(_) => None,
         }
     }
+}
+
+fn parse_history_query(raw: &str) -> Option<(Option<u64>, Option<u64>)> {
+    if raw == "latest" {
+        return Some((None, None));
+    }
+    if let Some((lhs, rhs)) = raw.split_once("..") {
+        let from = lhs.parse::<u64>().ok()?;
+        let to = if rhs == "latest" { None } else { Some(rhs.parse::<u64>().ok()?) };
+        return Some((Some(from), to));
+    }
+    let to = raw.parse::<u64>().ok()?;
+    Some((None, Some(to)))
 }
 
 /// A persistable navigation journey: the current place plus back/forward stacks.
@@ -682,6 +729,7 @@ impl Tab {
             ContentState::Open(TabContent::MindMap(_)) => "mind_map",
             ContentState::Open(TabContent::SpaceInspector(_)) => "space_inspector",
             ContentState::Open(TabContent::Search(_)) => "search",
+            ContentState::Open(TabContent::FileHistory { .. }) => "file_history",
         }
     }
 
@@ -842,7 +890,7 @@ impl Tab {
                     TabContent::SpaceInspector(sv) => {
                         sv.show(ui);
                     }
-                    TabContent::Search(_) => {}
+                    TabContent::Search(_) | TabContent::FileHistory { .. } => {}
                 }
                 resp
             }
@@ -877,6 +925,7 @@ pub enum TabContent {
     MindMap(MindMap),
     SpaceInspector(SpaceInspector),
     Search(Search),
+    FileHistory { id: Uuid },
 }
 
 impl std::fmt::Debug for TabContent {
@@ -892,6 +941,7 @@ impl std::fmt::Debug for TabContent {
             TabContent::MindMap(_) => write!(f, "TabContent::Graph"),
             TabContent::SpaceInspector(_) => write!(f, "TabContent::SpaceInspector"),
             TabContent::Search(_) => write!(f, "TabContent::Search"),
+            TabContent::FileHistory { .. } => write!(f, "TabContent::FileHistory"),
         }
     }
 }
@@ -905,6 +955,7 @@ impl TabContent {
             TabContent::Svg(svg) => Some(svg.open_file),
             TabContent::Image(image_viewer) => image_viewer.file(),
             TabContent::Pdf(pdf_viewer) => Some(pdf_viewer.id),
+            TabContent::FileHistory { id } => Some(*id),
             #[cfg(not(target_family = "wasm"))]
             TabContent::MindMap(_) => None,
             TabContent::SpaceInspector(_) => None,
@@ -1119,17 +1170,21 @@ impl Workspace {
     pub fn tab_title(&self, tab: &Tab) -> String {
         let files_arc = std::sync::Arc::clone(&self.files);
         let files_guard = files_arc.read().unwrap();
-        match tab.id() {
-            Some(id) => {
-                if let Some(file) = files_guard.get_by_id(id) {
-                    file.name.clone()
-                } else if let Ok(file) = self.core.get_file_by_id(id) {
-                    // read-through (can remove when we master cache refreshes)
-                    file.name.clone()
-                } else {
-                    "Unknown".into()
-                }
+        let file_name = |id: Uuid| -> String {
+            if let Some(file) = files_guard.get_by_id(id) {
+                file.name.clone()
+            } else if let Ok(file) = self.core.get_file_by_id(id) {
+                // read-through (can remove when we master cache refreshes)
+                file.name.clone()
+            } else {
+                "Unknown".into()
             }
+        };
+        if let Destination::FileHistory { id, .. } = &tab.destination {
+            return format!("{} · History", file_name(*id));
+        }
+        match tab.id() {
+            Some(id) => file_name(id),
             None => match &tab.content {
                 #[cfg(not(target_family = "wasm"))]
                 ContentState::Open(TabContent::MindMap(_)) => "Mind Map".into(),
@@ -1154,6 +1209,15 @@ impl Workspace {
                             } else {
                                 trimmed.rsplit('/').next().unwrap_or("Home").into()
                             }
+                        }
+                        crate::search::BrowseMode::FolderActivity => {
+                            let trimmed = st.scope_path.trim_matches('/');
+                            let name = if trimmed.is_empty() {
+                                "Home"
+                            } else {
+                                trimmed.rsplit('/').next().unwrap_or("Home")
+                            };
+                            format!("{name} · Activity")
                         }
                     }
                 }
@@ -1832,7 +1896,7 @@ mod nav_tests {
             &['a', 'f', '0', '9', '-', '_', ' ', '#', '=', '?', 'p', 'g', 'e', 'é', '日'];
         const ANY: &[char] =
             &['a', 'Z', '1', ' ', '/', '&', '=', '#', '%', '+', '?', ';', 'é', '日', '\0'];
-        if src.draw(2) == 0 {
+        if src.draw(3) == 0 {
             let fragment = match src.draw(4) {
                 0 => None,
                 1 => Some(Fragment::Heading(text(src, HEADING, 1))),
@@ -1841,13 +1905,19 @@ mod nav_tests {
             };
             return Place::at(Destination::File(id(src)), fragment);
         }
+        if src.draw(2) == 0 {
+            let from = (src.draw(2) == 1).then(|| src.draw(1000) as u64);
+            let to = (src.draw(2) == 1).then(|| src.draw(1000) as u64);
+            return Place::new(Destination::FileHistory { id: id(src), from, to });
+        }
         let search_type = [SearchType::Path, SearchType::Content][src.draw(2)];
         let browse = [
             crate::search::BrowseMode::Folder,
+            crate::search::BrowseMode::FolderActivity,
             crate::search::BrowseMode::Recents,
             crate::search::BrowseMode::Shared,
             crate::search::BrowseMode::Archive,
-        ][src.draw(4)];
+        ][src.draw(5)];
         let query = text(src, ANY, 0);
         let scope_path = text(src, ANY, 0);
         Place::new(Destination::Search(SearchState { search_type, scope_path, query, browse }))
@@ -1900,6 +1970,55 @@ mod nav_tests {
         assert_eq!(search("").kind_code(), 1);
         assert_eq!(Destination::MindMap(Uuid::nil()).kind_code(), 2);
         assert_eq!(Destination::SpaceInspector(Uuid::nil()).kind_code(), 3);
+        assert_eq!(
+            Destination::FileHistory { id: Uuid::nil(), from: None, to: None }.kind_code(),
+            6
+        );
+    }
+
+    #[test]
+    fn file_history_and_folder_activity_urls_round_trip() {
+        let id = Uuid::from_u128(42);
+        let latest = Place::new(Destination::FileHistory { id, from: None, to: None });
+        assert_eq!(latest.to_url(), Some(format!("lb://{id}?history=latest")));
+        assert_eq!(Place::from_url(&format!("lb://{id}?history=latest")), Some(latest));
+
+        let snap = Place::new(Destination::FileHistory { id, from: None, to: Some(14) });
+        assert_eq!(snap.to_url(), Some(format!("lb://{id}?history=14")));
+        assert_eq!(Place::from_url(&format!("lb://{id}?history=14")), Some(snap.clone()));
+
+        let range = Place::new(Destination::FileHistory { id, from: Some(10), to: Some(14) });
+        assert_eq!(range.to_url(), Some(format!("lb://{id}?history=10..14")));
+        assert_eq!(Place::from_url(&format!("lb://{id}?history=10..14")), Some(range.clone()));
+
+        let open_end = Place::new(Destination::FileHistory { id, from: Some(10), to: None });
+        assert_eq!(open_end.to_url(), Some(format!("lb://{id}?history=10..latest")));
+        assert_eq!(Place::from_url(&format!("lb://{id}?history=10..latest")), Some(open_end));
+
+        // External https link round-trips too.
+        let ext = range.to_url_with(|u| Some(format!("https://app.lockbook.net/open/{u}")));
+        assert_eq!(ext, Some(format!("https://app.lockbook.net/open/{id}?history=10..14")));
+        assert_eq!(Place::from_url(&ext.unwrap()), Some(range.clone()));
+
+        // Malformed history query is rejected cleanly.
+        assert_eq!(Place::from_url(&format!("lb://{id}?history=abc")), None);
+        assert_eq!(Place::from_url(&format!("lb://{id}?history=10..abc")), None);
+
+        // Backing file & id match the document.
+        assert_eq!(snap.dest.id(), id);
+        assert_eq!(snap.dest.backing_file(), Some(id));
+
+        // FolderActivity browse mode round-trips via `view=activity` and also accepts `browse=activity`.
+        let act = Place::new(Destination::Search(SearchState {
+            search_type: SearchType::Path,
+            scope_path: "/Engineering".into(),
+            query: String::new(),
+            browse: crate::search::BrowseMode::FolderActivity,
+        }));
+        let act_url = act.to_url().unwrap();
+        assert!(act_url.contains("view=activity"), "{act_url}");
+        assert_eq!(Place::from_url(&act_url), Some(act.clone()));
+        assert_eq!(Place::from_url("lb://search?browse=activity&scope=/Engineering"), Some(act));
     }
 
     #[test]

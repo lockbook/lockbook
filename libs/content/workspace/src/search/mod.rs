@@ -43,6 +43,7 @@ pub enum SearchType {
 pub enum BrowseMode {
     #[default]
     Folder,
+    FolderActivity,
     Recents,
     Shared,
     Archive,

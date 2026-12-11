@@ -78,17 +78,20 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                     let title = tab_label(&files, &slot.place.dest);
                     let active = current == Some(slot.id);
                     let file_id = match &slot.place.dest {
-                        Destination::File(id) => Some(*id),
+                        Destination::File(id) | Destination::FileHistory { id, .. } => Some(*id),
                         _ => None,
                     };
                     let folder_id = match &slot.place.dest {
-                        Destination::Search(st) if st.browse == BrowseMode::Folder => {
+                        Destination::Search(st)
+                            if matches!(st.browse, BrowseMode::Folder | BrowseMode::FolderActivity) =>
+                        {
                             if st.scope_path.is_empty() {
                                 Some(root)
                             } else {
                                 files.by_path(&st.scope_path).map(|f| f.id)
                             }
                         }
+                        Destination::MindMap(id) => Some(*id),
                         _ => None,
                     };
                     let pinned = file_id
@@ -325,11 +328,43 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
 /// Human-friendly tab label for any [`Destination`].
 pub fn tab_label(files: &FileCache, dest: &Destination) -> String {
     match dest {
-        Destination::File(id) | Destination::MindMap(id) | Destination::SpaceInspector(id) => files
+        Destination::File(id) | Destination::SpaceInspector(id) => files
             .get_by_id(*id)
             .map(|f| f.name.clone())
             .unwrap_or_else(|| "Unknown".into()),
+        Destination::FileHistory { id, .. } => {
+            let name = files
+                .get_by_id(*id)
+                .map(|f| display_file_name(&f.name).to_string())
+                .unwrap_or_else(|| "Unknown".into());
+            format!("{name} · History")
+        }
+        Destination::MindMap(id) => {
+            let name = files
+                .get_by_id(*id)
+                .map(|f| if f.is_root() { "Home".to_string() } else { f.name.clone() })
+                .unwrap_or_else(|| "Home".into());
+            format!("{name} · Mind Map")
+        }
         Destination::Search(st) => {
+            let folder_name = || {
+                if st.scope_path.is_empty() {
+                    "Home".to_string()
+                } else {
+                    files
+                        .by_path(&st.scope_path)
+                        .map(|f| if f.is_root() { "Home".to_string() } else { f.name.clone() })
+                        .unwrap_or_else(|| {
+                            st.scope_path
+                                .trim_matches('/')
+                                .rsplit('/')
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Home")
+                                .to_string()
+                        })
+                }
+            };
             let base = match st.browse {
                 BrowseMode::Recents => "Recents".to_string(),
                 BrowseMode::Shared => "Shared".to_string(),
@@ -351,30 +386,8 @@ pub fn tab_label(files: &FileCache, dest: &Destination) -> String {
                             })
                     }
                 }
-                BrowseMode::Folder => {
-                    if st.scope_path.is_empty() {
-                        "Home".to_string()
-                    } else {
-                        files
-                            .by_path(&st.scope_path)
-                            .map(|f| {
-                                if f.is_root() {
-                                    "Home".to_string()
-                                } else {
-                                    f.name.clone()
-                                }
-                            })
-                            .unwrap_or_else(|| {
-                                st.scope_path
-                                    .trim_matches('/')
-                                    .rsplit('/')
-                                    .next()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("Home")
-                                    .to_string()
-                            })
-                    }
-                }
+                BrowseMode::Folder => folder_name(),
+                BrowseMode::FolderActivity => format!("{} · Activity", folder_name()),
             };
             let q = st.query.trim();
             if q.is_empty() {
@@ -458,6 +471,11 @@ fn apply_tab_out(queue: &mut Vec<Action>, tab: &TabInfo, out: TabOut) {
             "move" => queue.extend(tab.file_id.map(|id| A::OpenMove(vec![id]))),
             "duplicate" => queue.extend(tab.file_id.map(|id| A::Duplicate(vec![id]))),
             "share" => queue.extend(tab.file_id.or(tab.folder_id).map(A::OpenShare)),
+            "view_history" => queue.extend(tab.file_id.map(|id| A::OpenFileHistory {
+                id,
+                from: None,
+                to: None,
+            })),
             "copy_link" => queue.push(A::CopyLink(tab.place.clone())),
             "export" => queue.extend(tab.file_id.map(|id| A::Export(vec![id]))),
             "export_pdf" => queue.extend(tab.file_id.map(A::ExportPdf)),
@@ -593,6 +611,7 @@ fn tab_button(
                 let icon = match other {
                     Destination::Search(st) => match st.browse {
                         BrowseMode::Folder => phosphor::FOLDER,
+                        BrowseMode::FolderActivity => phosphor::PULSE,
                         BrowseMode::Recents => phosphor::CLOCK,
                         BrowseMode::Shared => phosphor::USERS,
                         BrowseMode::Archive => phosphor::ARCHIVE,
@@ -605,14 +624,22 @@ fn tab_button(
                     icon,
                     13.5,
                     ds.el().icon_style,
-                    icon_ink,
+                    if matches!(other, Destination::FileHistory { .. }) && active {
+                        tab_ds.cs.accent().text_low()
+                    } else {
+                        icon_ink
+                    },
                 );
             }
         }
     }
     cx += icon_w + 6.0;
 
-    let label = if tab.file_id.is_some() { display_file_name(name) } else { name.as_str() };
+    let label = if matches!(tab.place.dest, Destination::File(_)) {
+        display_file_name(name)
+    } else {
+        name.as_str()
+    };
     let show_close = over || active;
     let close_reserve = if show_close { CLOSE_SLOT + 2.0 } else { 0.0 };
     let text_max = (body.right() - TAB_PAD_X - close_reserve - cx).max(8.0);
@@ -815,6 +842,15 @@ fn build_tab_menu(
             "Share…",
             None,
         ));
+        if matches!(tab.place.dest, Destination::File(_)) {
+            entries.push(MenuEntry::item(
+                "view_history",
+                Some(phosphor::CLOCK_COUNTER_CLOCKWISE),
+                true,
+                "View History",
+                None,
+            ));
+        }
     } else if tab.folder_id.is_some() && !tab.is_root_browse {
         let pin_kbd = keymap.label(CommandId::FilePin);
         entries.push(MenuEntry::item(

@@ -39,6 +39,7 @@ pub enum CommandId {
     FileDelete,
     FileNewAlongside,
     FileSetColor,
+    ViewHistory,
 
     // ── Folder View ──
     FolderOpenParent,
@@ -85,6 +86,7 @@ impl CommandId {
         Self::FileDuplicate,
         Self::FileShare,
         Self::FileCopyLink,
+        Self::ViewHistory,
         Self::FileExport,
         Self::FileExportPdf,
         Self::FileRevealInFiles,
@@ -130,7 +132,8 @@ impl CommandId {
             | Self::FileArchive
             | Self::FileDelete
             | Self::FileNewAlongside
-            | Self::FileSetColor => "Files",
+            | Self::FileSetColor
+            | Self::ViewHistory => "Files",
             Self::FolderOpenParent
             | Self::FolderNewNote
             | Self::FolderNewFolder
@@ -175,6 +178,7 @@ impl CommandId {
             Self::FileDelete => "Delete permanently…",
             Self::FileNewAlongside => "New note alongside",
             Self::FileSetColor => "Set color",
+            Self::ViewHistory => "View history",
             Self::FolderOpenParent => "Open parent folder",
             Self::FolderNewNote => "New note in folder",
             Self::FolderNewFolder => "New folder",
@@ -220,6 +224,7 @@ impl CommandId {
             Self::FileDelete => "file.delete",
             Self::FileNewAlongside => "file.new_alongside",
             Self::FileSetColor => "file.set_color",
+            Self::ViewHistory => "file.view_history",
             Self::FolderOpenParent => "folder.open_parent",
             Self::FolderNewNote => "folder.new_note",
             Self::FolderNewFolder => "folder.new_folder",
@@ -740,6 +745,14 @@ pub fn file_lifecycle_commands(
     }
 
     if !is_folder {
+        cmds.push(Command::new(
+            CommandId::ViewHistory,
+            "View History",
+            Some(phosphor::CLOCK_COUNTER_CLOCKWISE),
+            true,
+            "history versions revisions diff restore timeline blame",
+            Action::OpenFileHistory { id, from: None, to: None },
+        ));
         cmds.push(Command::new(
             CommandId::FileCopyLink,
             "Copy Link",

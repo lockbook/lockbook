@@ -193,6 +193,21 @@ pub fn show(
         has_canvas_group = true;
     }
 
+    // 1b) `SW2` Animated Hybrid Expansion Folder View Switcher (`Files | Activity | Mind Map`).
+    if let Some((folder_id, view_mode)) = super::view_switcher::active_folder_view(app, target) {
+        super::view_switcher::show_in_bar(
+            ui,
+            ds,
+            &mut right_x,
+            cy,
+            gap,
+            folder_id,
+            view_mode,
+            queue,
+        );
+        has_canvas_group = true;
+    }
+
     // 2) Outline toggle (only when the document has headings).
     if outline_offered {
         let kbd = keymap.label(CommandId::ViewToggleOutline);

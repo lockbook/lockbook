@@ -37,7 +37,8 @@ pub(crate) use apply::native_file_dialog_open;
 
 // Domain surfaces live in the component library; re-export for shell-local paths.
 pub use crate::components::domain::{
-    command_palette, folder_view, footer, object_bar, sync_dots, tabs, tree,
+    activity_view, command_palette, file_history_view, folder_view, footer, object_bar, sync_dots,
+    tabs, tree, view_switcher,
 };
 
 // OnboardStep / SettingsCat / Ready are used via module paths; re-export only what
@@ -142,6 +143,10 @@ pub struct ShellApp {
     pub sidebar_hover: sidebar::SidebarHoverState,
     /// Persistent state for the unified Folder / Recents / Shared / Search tab.
     pub folder_view: folder_view::FolderViewState,
+    /// Cached async state for the `FA2` Dominant-Folder Multi-Hue Activity View.
+    pub activity_view: activity_view::ActivityViewState,
+    /// Cached async state for the `SC1` Video-Crop File History Diff View.
+    pub file_history: file_history_view::FileHistoryViewState,
     /// Contextual command scopes collected innermost-first each frame for `⌘K`.
     pub command_scopes: commands::CommandScopeStack,
     /// Active `⌘K` Command Palette overlay state.
@@ -177,6 +182,8 @@ pub struct ShellApp {
     pub(crate) native_dialog_rx: Option<mpsc::Receiver<apply::NativeDialogResult>>,
     /// In-flight PDF export, once its destination is picked.
     pub(crate) pdf_export_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    /// In-flight off-thread history revision restore.
+    pub(crate) file_restore_rx: Option<mpsc::Receiver<apply::FileRestoreDone>>,
     /// Full-window onboarding state while signed out (Welcome / Create / Import / Look).
     pub onboard: Option<onboard::OnboardState>,
     /// Cached Markdown preview renderer for the `Choose a look` experiment step.
@@ -255,6 +262,8 @@ impl Default for ShellApp {
             docked_sidebar_w: 0.0,
             sidebar_hover: sidebar::SidebarHoverState::default(),
             folder_view: folder_view::FolderViewState::default(),
+            activity_view: activity_view::ActivityViewState::default(),
+            file_history: file_history_view::FileHistoryViewState::default(),
             command_scopes: commands::CommandScopeStack::default(),
             command_palette: command_palette::CommandPaletteState::default(),
             modal: None,
@@ -281,6 +290,7 @@ impl Default for ShellApp {
             toasts: ToastHost::default(),
             native_dialog_rx: None,
             pdf_export_rx: None,
+            file_restore_rx: None,
             onboard: None,
             onboard_look_label: None,
             onboard_worker_rx: None,
@@ -430,6 +440,7 @@ impl ShellApp {
         }
         apply::poll_native_dialog(self, ctx);
         apply::poll_pdf_export(self);
+        apply::poll_file_restore(self);
         apply::poll_incoming_link(self, ctx);
         apply::poll_upgrade(self, ctx);
         if let Session::Ready(r) = &self.session {
@@ -881,7 +892,11 @@ impl ShellApp {
             let active_id = match r.workspace.current_dest()? {
                 workspace_rs::tab::Destination::File(id) => Some(*id),
                 workspace_rs::tab::Destination::Search(st)
-                    if st.browse == workspace_rs::search::BrowseMode::Folder =>
+                    if matches!(
+                        st.browse,
+                        workspace_rs::search::BrowseMode::Folder
+                            | workspace_rs::search::BrowseMode::FolderActivity
+                    ) =>
                 {
                     if st.scope_path.is_empty() {
                         Some(files.root().id)

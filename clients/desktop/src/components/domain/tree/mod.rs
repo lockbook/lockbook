@@ -1316,6 +1316,11 @@ fn paint_row(
                     "move" => queue.push(Action::OpenMove(targets.clone())),
                     "duplicate" => queue.push(Action::Duplicate(targets.clone())),
                     "share" => queue.push(Action::OpenShare(row.id)),
+                    "view_history" => queue.push(Action::OpenFileHistory {
+                        id: row.id,
+                        from: None,
+                        to: None,
+                    }),
                     "copy_link" => {
                         queue.push(Action::CopyLink(Place::new(Destination::File(row.id))))
                     }
@@ -1354,6 +1359,15 @@ fn build_tree_row_menu(
             "Open in New Tab",
             None,
         ));
+        if !multi_sel {
+            entries.push(MenuEntry::item(
+                "view_history",
+                Some(phosphor::CLOCK_COUNTER_CLOCKWISE),
+                true,
+                "View History",
+                None,
+            ));
+        }
         entries.push(MenuEntry::Separator);
     }
     entries.push(MenuEntry::item(

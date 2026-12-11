@@ -596,14 +596,28 @@ pub enum Action {
     OpenWorkspaceView(WorkspaceSmartView),
     /// Open a folder directly in the workspace Folder View.
     OpenFolder(Uuid),
-    /// Open a document's version history timeline (optionally focused on `[from, to]`).
+    /// Open a folder's `FA2` Dominant-Folder Multi-Hue Activity View.
+    OpenFolderActivity(Uuid),
+    /// Open a folder's Mind Map view in-place from the `SW2` switcher.
+    OpenFolderMindMap(Uuid),
+    /// Open a document's Video-Crop File History Diff View (`Destination::FileHistory`).
     OpenFileHistory {
         id: Uuid,
         from: Option<u64>,
         to: Option<u64>,
     },
-    /// Open a folder's recent activity / edit sessions view.
-    OpenFolderActivity(Uuid),
+    /// Restore a document to historical bytes off-thread, offering Undo to `prev_bytes`.
+    RestoreFileRevision {
+        id: Uuid,
+        bytes: Vec<u8>,
+        prev_bytes: Vec<u8>,
+        label: String,
+    },
+    /// Undo a recent history restore back to the pre-restore bytes off-thread.
+    UndoFileRestore {
+        id: Uuid,
+        bytes: Vec<u8>,
+    },
     /// Jump up to the active document or folder's enclosing parent folder.
     OpenParentFolder,
     /// Toggle the persisted `Aa` formatting bar preference.
@@ -776,8 +790,11 @@ impl Action {
             Self::OpenCreateKind(_) => "OpenCreateKind",
             Self::OpenWorkspaceView(_) => "OpenWorkspaceView",
             Self::OpenFolder(_) => "OpenFolder",
-            Self::OpenFileHistory { .. } => "OpenFileHistory",
             Self::OpenFolderActivity(_) => "OpenFolderActivity",
+            Self::OpenFolderMindMap(_) => "OpenFolderMindMap",
+            Self::OpenFileHistory { .. } => "OpenFileHistory",
+            Self::RestoreFileRevision { .. } => "RestoreFileRevision",
+            Self::UndoFileRestore { .. } => "UndoFileRestore",
             Self::OpenParentFolder => "OpenParentFolder",
             Self::ToggleFormattingBar => "ToggleFormattingBar",
             Self::ToggleCommandPalette => "ToggleCommandPalette",

@@ -8,7 +8,9 @@ use workspace_rs::file_cache::FilesExt;
 use workspace_rs::search::BrowseMode;
 use workspace_rs::tab::{ContentState, Destination, TabContent};
 
-use crate::components::domain::{folder_view, object_bar, thread_view};
+use crate::components::domain::{
+    activity_view, file_history_view, folder_view, object_bar, thread_view,
+};
 use crate::components::ds::{
     self, DesktopDs,
     kit::button::{Button, ButtonSize, SurfaceGround, activated},
@@ -80,8 +82,12 @@ pub fn show(
     let active_color = app.session.ready().and_then(|r| {
         let files = r.workspace.files.read().unwrap();
         let id = match active_dest.as_ref()? {
-            Destination::File(id) => *id,
-            Destination::Search(st) if st.browse == BrowseMode::Folder => {
+            Destination::File(id)
+            | Destination::FileHistory { id, .. }
+            | Destination::MindMap(id) => *id,
+            Destination::Search(st)
+                if matches!(st.browse, BrowseMode::Folder | BrowseMode::FolderActivity) =>
+            {
                 if st.scope_path.is_empty() {
                     files.root().id
                 } else {
@@ -94,13 +100,39 @@ pub fn show(
     });
     let content_ds = ds.with_file_color(active_color);
 
-    // ── Case 1: Unified First-Class Folder / Recents / Shared / Mixed Search Tab ──
+    // ── Case 1: Unified First-Class Folder / Activity / Recents / Shared / Mixed Search Tab ──
     if let Some(Destination::Search(search_state)) = active_dest {
         if let Some(ready) = app.session.ready_mut() {
             ready.workspace.sidebar_open = app.sidebar_open;
             ready.workspace.show_markdown_toolbar = app.settings.show_formatting_bar;
             ready.workspace.begin_host_frame(ui.ctx());
         }
+
+        let (root_id, folder_id, folder_title) = app
+            .session
+            .ready()
+            .map(|r| {
+                let files = r.workspace.files.read().unwrap();
+                let root_id = files.root().id;
+                let fid = if search_state.scope_path.is_empty() {
+                    root_id
+                } else {
+                    files
+                        .by_path(&search_state.scope_path)
+                        .map(|f| f.id)
+                        .unwrap_or(root_id)
+                };
+                let title = if fid == root_id {
+                    "Home".to_string()
+                } else {
+                    files
+                        .get_by_id(fid)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| "Home".to_string())
+                };
+                (root_id, fid, title)
+            })
+            .unwrap_or_else(|| (Default::default(), Default::default(), "Home".to_string()));
 
         let (target, archived_folder_banner_id) = match search_state.browse {
             BrowseMode::Recents => (object_bar::ObjectBarTarget::Recents, None),
@@ -124,23 +156,8 @@ pub fn show(
                     }
                 }
             }
-            BrowseMode::Folder => {
-                let fid = app
-                    .session
-                    .ready()
-                    .map(|r| {
-                        let files = r.workspace.files.read().unwrap();
-                        if search_state.scope_path.is_empty() {
-                            files.root().id
-                        } else {
-                            files
-                                .by_path(&search_state.scope_path)
-                                .map(|f| f.id)
-                                .unwrap_or_else(|| files.root().id)
-                        }
-                    })
-                    .unwrap_or_default();
-                (object_bar::ObjectBarTarget::File(fid), None)
+            BrowseMode::Folder | BrowseMode::FolderActivity => {
+                (object_bar::ObjectBarTarget::File(folder_id), None)
             }
         };
 
@@ -161,7 +178,52 @@ pub fn show(
         }
 
         let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
-        folder_view::show(app, ui, ds, &content_ds, body_rect, search_state, queue);
+        if search_state.browse == BrowseMode::FolderActivity
+            && search_state.query.trim().is_empty()
+        {
+            activity_view::show(
+                app,
+                ui,
+                ds,
+                &content_ds,
+                body_rect,
+                folder_id,
+                root_id,
+                &folder_title,
+                queue,
+            );
+        } else {
+            folder_view::show(app, ui, ds, &content_ds, body_rect, search_state, queue);
+        }
+        restore_keyboard_events(ui.ctx(), saved_events);
+
+        let failures = if let Some(ready) = app.session.ready_mut() {
+            let out = ready.workspace.end_host_frame(ui.ctx());
+            if out.file_cache_updated {
+                super::ops::note_files_changed(ready);
+            }
+            out.failure_messages
+        } else {
+            Vec::new()
+        };
+        for msg in failures {
+            app.toasts.error(msg);
+        }
+
+        claim(ui, rest);
+        return;
+    }
+
+    // ── Case 1b: Video-Crop File History Diff View (`Destination::FileHistory`) ──
+    if let Some(Destination::FileHistory { id, from, to }) = active_dest {
+        if let Some(ready) = app.session.ready_mut() {
+            ready.workspace.sidebar_open = app.sidebar_open;
+            ready.workspace.show_markdown_toolbar = app.settings.show_formatting_bar;
+            ready.workspace.begin_host_frame(ui.ctx());
+        }
+
+        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
+        file_history_view::show(app, ui, ds, &content_ds, rest, id, from, to, queue);
         restore_keyboard_events(ui.ctx(), saved_events);
 
         let failures = if let Some(ready) = app.session.ready_mut() {
@@ -250,10 +312,10 @@ pub fn show(
         return;
     }
 
-    // ── Case 3: Document Tab (with Universal Object Bar directly above) or Empty Welcome ──
+    // ── Case 3: Document or Mind Map Tab (with Universal Object Bar directly above) or Empty Welcome ──
     let mut workspace_rect = rest;
     let mut force_read_only: Option<bool> = None;
-    if let Some(Destination::File(file_id)) = active_dest {
+    if let Some(Destination::File(file_id) | Destination::MindMap(file_id)) = active_dest {
         let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
         workspace_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
         let mut scopes = std::mem::take(&mut app.command_scopes);
