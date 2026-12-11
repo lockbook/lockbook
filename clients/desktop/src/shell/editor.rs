@@ -218,7 +218,7 @@ pub fn show(
         return;
     }
 
-    // ── Case 1b: Video-Crop File History Diff View (`Destination::FileHistory`) ──
+    // ── Case 1b: Pure `DH3` File History & Real-Editor Diff View (`Destination::FileHistory`) ──
     if let Some(Destination::FileHistory { id, from, to }) = active_dest {
         if let Some(ready) = app.session.ready_mut() {
             ready.workspace.sidebar_open = app.sidebar_open;
@@ -226,8 +226,35 @@ pub fn show(
             ready.workspace.begin_host_frame(ui.ctx());
         }
 
+        let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
+        let body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+
+        let mut scopes = std::mem::take(&mut app.command_scopes);
+        object_bar::show(
+            app,
+            ui,
+            ds,
+            &content_ds,
+            bar_rect,
+            object_bar::ObjectBarTarget::File(id),
+            &mut scopes,
+            queue,
+        );
+        app.command_scopes = scopes;
+
         let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
-        file_history_view::show(app, ui, ds, &content_ds, rest, id, from, to, queue);
+        file_history_view::show(
+            app,
+            ui,
+            ds,
+            &content_ds,
+            active_color,
+            body_rect,
+            id,
+            from,
+            to,
+            queue,
+        );
         restore_keyboard_events(ui.ctx(), saved_events);
 
         let failures = if let Some(ready) = app.session.ready_mut() {
@@ -372,24 +399,28 @@ pub fn show(
     let sidebar_focused = app.sidebar_focused;
     // Collect live remote collaborator cursors for the active Markdown document (`C2` gutter + carets).
     let remote_md_peers: Vec<workspace_rs::tab::markdown_editor::RemotePeerCursor> =
-        match (&active_dest, app.session.ready()) {
-            (Some(Destination::File(file_id)), Some(r)) => {
-                let files = r.workspace.files.read().unwrap();
-                app.presence
-                    .peers_on_file(&*files, *file_id)
-                    .into_iter()
-                    .filter_map(|p| {
-                        let offset = p.cursor_offset?;
-                        Some(workspace_rs::tab::markdown_editor::RemotePeerCursor {
-                            username: p.username.clone(),
-                            offset,
-                            selection_end: p.selection_end,
-                            editing: p.activity == lb::model::api::PresenceActivity::Editing,
+        if app.presence.is_empty() {
+            Vec::new()
+        } else {
+            match (&active_dest, app.session.ready()) {
+                (Some(Destination::File(file_id)), Some(r)) => {
+                    let files = r.workspace.files.read().unwrap();
+                    app.presence
+                        .peers_on_file(&*files, *file_id)
+                        .into_iter()
+                        .filter_map(|p| {
+                            let offset = p.cursor_offset?;
+                            Some(workspace_rs::tab::markdown_editor::RemotePeerCursor {
+                                username: p.username.clone(),
+                                offset,
+                                selection_end: p.selection_end,
+                                editing: p.activity == lb::model::api::PresenceActivity::Editing,
+                            })
                         })
-                    })
-                    .collect()
+                        .collect()
+                }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
         };
     let active_md_doc = match active_dest {
         Some(Destination::File(file_id))

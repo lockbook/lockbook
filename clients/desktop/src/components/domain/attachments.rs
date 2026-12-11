@@ -770,6 +770,13 @@ pub fn is_popover_open(ctx: &egui::Context, doc_id: Uuid) -> bool {
     })
 }
 
+pub fn is_any_popover_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<OpenAttachmentsPopover>(attachments_popover_id())
+            .is_some()
+    })
+}
+
 pub fn toggle_popover(ctx: &egui::Context, doc_id: Uuid) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
@@ -820,6 +827,7 @@ pub fn show_object_bar_control(
             .ground(SurfaceGround::Canvas)
             .icon(phosphor::PAPERCLIP)
             .selected(open)
+            .icon_morph(true)
             .id(ui.make_persistent_id(("obj_attachments_pill", doc_id)));
         let sz = btn.measure_size(ui);
         let h = ButtonSize::Compact.height();

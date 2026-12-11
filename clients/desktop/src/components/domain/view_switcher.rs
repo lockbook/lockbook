@@ -10,13 +10,12 @@ use egui::{CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui, po
 use lb::Uuid;
 use workspace_rs::search::BrowseMode;
 use workspace_rs::tab::Destination;
-use workspace_rs::theme::palette_v2::Mode;
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::ButtonSize,
-    kit::elements::paint_icon_centered,
-    kit::text::{Weight, paint_on_baseline, prepare_custom},
+    kit::button::{ButtonSize, keyboard_focus_visible},
+    kit::elements::{SelectionBorder, paint_icon_centered},
+    kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
 };
 use crate::components::{STROKE_HAIRLINE, phosphor};
 use crate::shell::ShellApp;
@@ -136,8 +135,8 @@ pub fn show_in_bar(
         let (sh, m) = prepare_custom(
             ctx,
             mode.label(),
-            12.0,
-            16.0,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Strong,
             ds.cs.accent().text_high(),
             120.0,
@@ -158,18 +157,11 @@ pub fn show_in_bar(
     let outer_radius = el.corner.control_radius(TRACK_H).clamp(6.0, 9.0);
     let inner_radius = (outer_radius - 2.0).max(4.0);
 
-    // Outer segmented track capsule.
-    let track_fill = if ds.cs.mode == Mode::Dark {
-        ds.cs.neutral.subtle_bg()
-    } else {
-        ds.cs.neutral.subtle_bg()
-    };
-    ui.painter().rect_filled(track_r, CornerRadius::same(outer_radius.round() as u8), track_fill);
-    ui.painter().rect_stroke(
+    // Outer segmented track capsule (borderless surface fill matching `SecondaryStyle::Plate`).
+    ui.painter().rect_filled(
         track_r,
         CornerRadius::same(outer_radius.round() as u8),
-        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
-        StrokeKind::Inside,
+        ds.cs.neutral.subtle_bg(),
     );
 
     // Compute per-segment rects inside the track.
@@ -196,19 +188,17 @@ pub fn show_in_bar(
     );
 
     let cap_corners = CornerRadius::same(inner_radius.round() as u8);
-    let cap_stroke_col = if ds.cs.mode == Mode::Dark {
-        ds.cs.accent().border_subtle()
-    } else {
-        ds.cs.accent().border()
-    };
     ui.painter()
         .rect_filled(cap_rect, cap_corners, ds.cs.accent().ui_bg());
-    ui.painter().rect_stroke(
-        cap_rect,
-        cap_corners,
-        Stroke::new(1.0, cap_stroke_col),
-        StrokeKind::Inside,
-    );
+    let cap_stroke = match el.selection_border {
+        SelectionBorder::None => Stroke::NONE,
+        SelectionBorder::Subtle => Stroke::new(1.0, ds.cs.accent().border_subtle()),
+        SelectionBorder::Crisp => Stroke::new(1.0, ds.cs.accent().border()),
+    };
+    if cap_stroke != Stroke::NONE {
+        ui.painter()
+            .rect_stroke(cap_rect, cap_corners, cap_stroke, StrokeKind::Inside);
+    }
 
     // Interact & paint each segment's icon + smoothly fading label.
     for (i, (mode, (sh, m))) in FolderViewMode::ALL
@@ -231,6 +221,9 @@ pub fn show_in_bar(
             ui.painter()
                 .rect_filled(seg_r, cap_corners, ds.cs.neutral.ui_bg_hover());
         }
+        if resp.has_focus() && keyboard_focus_visible(ctx) {
+            el.focus_ring.paint(ui.painter(), seg_r, inner_radius, &ds.cs);
+        }
 
         let icon_ink = if is_active {
             ds.cs.accent().text_high()
@@ -249,7 +242,7 @@ pub fn show_in_bar(
             pos2(icon_cx, seg_r.center().y),
             mode.icon(),
             ICON_SIZE,
-            el.icon_style,
+            el.icon_active.resolve(el.icon_style, is_active),
             icon_ink,
         );
 
@@ -264,8 +257,8 @@ pub fn show_in_bar(
                 let (faded_sh, faded_m) = prepare_custom(
                     ctx,
                     mode.label(),
-                    12.0,
-                    16.0,
+                    TextRole::Caption.size(),
+                    TextRole::Caption.line_height(),
                     Weight::Strong,
                     ds.cs.accent().text_high().gamma_multiply(label_alpha),
                     120.0,

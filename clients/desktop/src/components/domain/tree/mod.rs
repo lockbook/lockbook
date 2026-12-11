@@ -6,6 +6,7 @@
 //! `Paper`-motion popup menus, and `HoverGlow` drag & drop (`kit::dnd`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{Area, CursorIcon, DragAndDrop, Id, Order, PointerButton, Rect, Ui, pos2, vec2};
@@ -48,6 +49,32 @@ pub use folder::{
 };
 pub use recents::show_recents;
 pub use shared::show_shared;
+
+struct TreeFlatSnapshot {
+    key: (u64, (usize, u128, u128), (usize, u128, u128)),
+    root: Uuid,
+    flat: Vec<FlatRow>,
+    sticky_rows: Vec<StickyFlatRow>,
+}
+
+/// Per-epoch cache for the flattened sidebar Files tree so expanded large vaults
+/// avoid walking thousands of nodes and reallocating `nav_order`/`sticky_rows` every frame.
+#[derive(Default)]
+pub struct TreeFlatCache {
+    snap: Option<Arc<TreeFlatSnapshot>>,
+}
+
+fn uuid_set_fingerprint(ids: impl ExactSizeIterator<Item = Uuid>) -> (usize, u128, u128) {
+    let len = ids.len();
+    let mut xor = 0u128;
+    let mut sum = 0u128;
+    for id in ids {
+        let v = id.as_u128().wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+        xor ^= v;
+        sum = sum.wrapping_add(v);
+    }
+    (len, xor, sum)
+}
 
 /// Viewport edge band that drives auto-scroll while dragging.
 const DROP_EDGE_BAND: f32 = 28.0;
@@ -625,14 +652,15 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             });
         }
 
+        let home_plus_menu_id = Id::unique("shell_tree_root_plus_menu");
         if let Some(act_idx) = out.hover_action_clicked {
             app.focus_sidebar(ui.ctx());
             match act_idx {
-                0 => queue.push(Action::OpenCreate {
-                    folder: Some(root_id),
-                    alongside: None,
-                    is_folder: false,
-                }),
+                0 => {
+                    let trigger = out.hover_action_rect.unwrap_or(r);
+                    let anchor = pos2(trigger.left(), trigger.bottom() + 4.0);
+                    ds::toggle_popup(ui.ctx(), home_plus_menu_id, anchor, trigger);
+                }
                 1 => {
                     if !home_selected {
                         queue.push(Action::SelectFile(root_id));
@@ -666,6 +694,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                 .unwrap_or_else(|| r.center());
             ds::open_popup(ui.ctx(), home_menu_id, anchor);
         }
+        show_folder_create_popup(ui.ctx(), ds, home_plus_menu_id, root_id, queue);
         if ds::is_popup_open(ui.ctx(), home_menu_id) {
             let entries = [
                 MenuEntry::item(
@@ -683,11 +712,20 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                     None,
                 ),
                 MenuEntry::Separator,
+                MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
+                MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
                 MenuEntry::item(
-                    "create",
-                    Some(phosphor::NOTE_PENCIL),
-                    true,
-                    "Create…",
+                    "new_folder",
+                    Some(phosphor::FOLDER_PLUS),
+                    false,
+                    "New Folder",
+                    None,
+                ),
+                MenuEntry::item(
+                    "new_drawing",
+                    Some(phosphor::PAINT_BRUSH),
+                    false,
+                    "New Drawing",
                     None,
                 ),
                 MenuEntry::Separator,
@@ -710,10 +748,25 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                 match cmd {
                     "open_home" => queue.push(Action::OpenFolder(root_id)),
                     "open_home_tab" => queue.push(Action::OpenFolderNewTab(root_id)),
-                    "create" => queue.push(Action::OpenCreate {
+                    "new_note" => queue.push(Action::CreateAt {
                         folder: Some(root_id),
                         alongside: None,
-                        is_folder: false,
+                        kind: crate::shell::action::CreateKind::Note,
+                    }),
+                    "new_thread" => queue.push(Action::CreateAt {
+                        folder: Some(root_id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Thread,
+                    }),
+                    "new_folder" => queue.push(Action::CreateAt {
+                        folder: Some(root_id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Folder,
+                    }),
+                    "new_drawing" => queue.push(Action::CreateAt {
+                        folder: Some(root_id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Drawing,
                     }),
                     "expand_all" => queue.push(Action::ExpandSubtree(root_id)),
                     "collapse_all" => queue.push(Action::CollapseSubtree(root_id)),
@@ -726,37 +779,64 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         }
     }
 
-    let (root, flat) = {
+    let snap = {
         let Some(ready) = app.session.ready_mut() else {
             return;
         };
-        let files = ready.workspace.files.read().unwrap();
-        let root = files.root().id;
-        ready.expanded.insert(root);
-        let mut flat = Vec::new();
-        flatten(&*files, &ready.expanded, root, 0, &mut flat, true);
-        // Hide archived items (and any descendants of an archived folder) from the main tree.
-        let mut filtered = Vec::with_capacity(flat.len());
-        let mut skip_depth: Option<usize> = None;
-        for row in flat {
-            if let Some(d) = skip_depth {
-                if row.depth > d {
+        let root_id_known = root_id_opt;
+        if let Some(rid) = root_id_known {
+            ready.expanded.insert(rid);
+        }
+        let exp_fp = uuid_set_fingerprint(ready.expanded.iter().copied());
+        let arch_fp = uuid_set_fingerprint(app.settings.local_archived.iter().copied());
+        let key = (ready.files_epoch, exp_fp, arch_fp);
+
+        if let Some(hit) = app.tree_flat_cache.snap.as_ref().filter(|s| s.key == key) {
+            Arc::clone(hit)
+        } else {
+            let files = ready.workspace.files.read().unwrap();
+            let root = files.root().id;
+            ready.expanded.insert(root);
+            let mut flat = Vec::new();
+            flatten(&*files, &ready.expanded, root, 0, &mut flat, true);
+            // Hide archived items (and any descendants of an archived folder) from the main tree.
+            let mut filtered = Vec::with_capacity(flat.len());
+            let mut skip_depth: Option<usize> = None;
+            for row in flat {
+                if let Some(d) = skip_depth {
+                    if row.depth > d {
+                        continue;
+                    }
+                    skip_depth = None;
+                }
+                let archived = app.settings.local_archived.contains(&row.id)
+                    || files.get_by_id(row.id).is_some_and(|f| f.is_archived);
+                if archived {
+                    skip_depth = Some(row.depth);
                     continue;
                 }
-                skip_depth = None;
+                filtered.push(row);
             }
-            let archived = app.settings.local_archived.contains(&row.id)
-                || files.get_by_id(row.id).is_some_and(|f| f.is_archived);
-            if archived {
-                skip_depth = Some(row.depth);
-                continue;
-            }
-            filtered.push(row);
+            let flat = filtered;
+            ready.nav_order = flat.iter().map(|r| r.id).collect();
+            let sticky_rows: Vec<StickyFlatRow> = flat
+                .iter()
+                .enumerate()
+                .map(|(i, r)| StickyFlatRow { id: i as u32, depth: r.depth, is_folder: r.is_folder })
+                .collect();
+            let key = (
+                ready.files_epoch,
+                uuid_set_fingerprint(ready.expanded.iter().copied()),
+                arch_fp,
+            );
+            let built = Arc::new(TreeFlatSnapshot { key, root, flat, sticky_rows });
+            app.tree_flat_cache.snap = Some(Arc::clone(&built));
+            built
         }
-        let flat = filtered;
-        ready.nav_order = flat.iter().map(|r| r.id).collect();
-        (root, flat)
     };
+    let root = snap.root;
+    let flat = &snap.flat;
+    let sticky_rows = &snap.sticky_rows;
 
     if flat.is_empty() {
         empty_state(ui, ds, "No files yet");
@@ -772,11 +852,6 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
     let row_h = ds.file.density.single_height();
     let row_gap = ds.file.row_gap.pts();
     let geom = RowGeom::uniform_with_gap(flat.len(), row_h, row_gap);
-    let sticky_rows: Vec<StickyFlatRow> = flat
-        .iter()
-        .enumerate()
-        .map(|(i, r)| StickyFlatRow { id: i as u32, depth: r.depth, is_folder: r.is_folder })
-        .collect();
 
     let band_w = ui_width(ui);
     let band_h = remaining_height(ui).max(row_h);
@@ -928,27 +1003,32 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
 
     ui.ctx().data_mut(|d| d.insert_temp(last_y_id, vout.offset));
 
-    let expand_id = if let Some(ready) = app.session.ready() {
-        let expanded = ready.expanded.clone();
-        let files = ready.workspace.files.read().unwrap();
-        finish_tree_drop(
-            ui,
-            ds,
-            queue,
-            &files,
-            &app.settings.local_file_colors,
-            &flat,
-            &sticky_rows,
-            &geom,
-            &drop_hits,
-            home_row_rect,
-            vout.offset,
-            vout.viewport_rect,
-            pad,
-            content_total,
-            &expanded,
-            root,
-        )
+    let expand_id = if dragging {
+        if let Some(ready) = app.session.ready() {
+            let expanded = ready.expanded.clone();
+            let files = ready.workspace.files.read().unwrap();
+            finish_tree_drop(
+                ui,
+                ds,
+                queue,
+                &files,
+                &app.settings.local_file_colors,
+                flat,
+                sticky_rows,
+                &geom,
+                &drop_hits,
+                home_row_rect,
+                vout.offset,
+                vout.viewport_rect,
+                pad,
+                content_total,
+                &expanded,
+                root,
+            )
+        } else {
+            clear_drop_dwell(ui.ctx());
+            None
+        }
     } else {
         clear_drop_dwell(ui.ctx());
         None
@@ -973,13 +1053,12 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         ds::open_popup(ui.ctx(), bg_menu_id, anchor);
     }
     if ds::is_popup_open(ui.ctx(), bg_menu_id) {
-        let mut bg_entries = vec![MenuEntry::item(
-            "create",
-            Some(phosphor::NOTE_PENCIL),
-            true,
-            "Create…",
-            None,
-        )];
+        let mut bg_entries = vec![
+            MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
+            MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+            MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), false, "New Folder", None),
+            MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), false, "New Drawing", None),
+        ];
         if flat.iter().any(|r| r.is_folder) {
             bg_entries.push(MenuEntry::Separator);
             bg_entries.push(MenuEntry::item(
@@ -999,15 +1078,56 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         }
         if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, bg_menu_id, 176.0, &bg_entries) {
             match cmd {
-                "create" => queue.push(Action::OpenCreate {
+                "new_note" => queue.push(Action::CreateAt {
                     folder: Some(root),
                     alongside: None,
-                    is_folder: false,
+                    kind: crate::shell::action::CreateKind::Note,
+                }),
+                "new_thread" => queue.push(Action::CreateAt {
+                    folder: Some(root),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Thread,
+                }),
+                "new_folder" => queue.push(Action::CreateAt {
+                    folder: Some(root),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Folder,
+                }),
+                "new_drawing" => queue.push(Action::CreateAt {
+                    folder: Some(root),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Drawing,
                 }),
                 "expand_all" => queue.push(Action::ExpandSubtree(root)),
                 "collapse_all" => queue.push(Action::CollapseSubtree(root)),
                 _ => {}
             }
+        }
+    }
+}
+
+fn show_folder_create_popup(
+    ctx: &egui::Context, ds: &DesktopDs, popup_id: Id, folder_id: Uuid, queue: &mut Vec<Action>,
+) {
+    if !ds::is_popup_open(ctx, popup_id) {
+        return;
+    }
+    let entries = [
+        MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
+        MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+        MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), false, "New Folder", None),
+        MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), false, "New Drawing", None),
+    ];
+    if let Some(cmd) = ds::show_popup_menu(ctx, ds, popup_id, 172.0, &entries) {
+        let kind = match cmd {
+            "new_note" => Some(crate::shell::action::CreateKind::Note),
+            "new_thread" => Some(crate::shell::action::CreateKind::Thread),
+            "new_folder" => Some(crate::shell::action::CreateKind::Folder),
+            "new_drawing" => Some(crate::shell::action::CreateKind::Drawing),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            queue.push(Action::CreateAt { folder: Some(folder_id), alongside: None, kind });
         }
     }
 }
@@ -1190,6 +1310,7 @@ fn paint_row(
         });
     }
 
+    let plus_menu_id = Id::unique(("shell_tree_plus_menu", row.id));
     // Interactions: drag start, hover action buttons, chevron, click, middle-click, right-click.
     if out.resp.drag_started_by(PointerButton::Primary) && out.hover_action_clicked.is_none() {
         let ids =
@@ -1198,11 +1319,16 @@ fn paint_row(
     } else if let Some(act_idx) = out.hover_action_clicked {
         app.focus_sidebar(ui.ctx());
         match (row.is_folder, act_idx) {
-            (true, 0) => queue.push(Action::OpenCreate {
-                folder: Some(row.id),
-                alongside: None,
-                is_folder: false,
-            }),
+            (true, 0) => {
+                let trigger = out.hover_action_rect.unwrap_or(rctx.paint_rect);
+                let anchor = out
+                    .hover_action_rect
+                    .map(|ar| pos2(ar.left(), ar.bottom() + 4.0))
+                    .unwrap_or_else(|| {
+                        pos2(rctx.paint_rect.right() - 8.0, rctx.paint_rect.bottom() + 4.0)
+                    });
+                ds::toggle_popup(ui.ctx(), plus_menu_id, anchor, trigger);
+            }
             (false, 0) => queue.push(Action::TogglePin(row.id)),
             (_, 1) => {
                 if !selected {
@@ -1261,6 +1387,10 @@ fn paint_row(
         ds::open_popup(ui.ctx(), menu_id, anchor);
     }
 
+    if row.is_folder {
+        show_folder_create_popup(ui.ctx(), ds, plus_menu_id, row.id, queue);
+    }
+
     if ds::is_popup_open(ui.ctx(), menu_id) {
         let targets =
             if multi.len() > 1 && multi.contains(&row.id) { multi.clone() } else { vec![row.id] };
@@ -1288,18 +1418,24 @@ fn paint_row(
                     "open_tab" => {
                         queue.push(Action::OpenDocuments { ids: targets.clone(), new_tab: true })
                     }
-                    "create" => {
+                    "new_note" | "new_thread" | "new_folder" | "new_drawing" => {
+                        let kind = match cmd {
+                            "new_thread" => crate::shell::action::CreateKind::Thread,
+                            "new_folder" => crate::shell::action::CreateKind::Folder,
+                            "new_drawing" => crate::shell::action::CreateKind::Drawing,
+                            _ => crate::shell::action::CreateKind::Note,
+                        };
                         if row.is_folder {
-                            queue.push(Action::OpenCreate {
+                            queue.push(Action::CreateAt {
                                 folder: Some(row.id),
                                 alongside: None,
-                                is_folder: false,
+                                kind,
                             });
                         } else {
-                            queue.push(Action::OpenCreate {
+                            queue.push(Action::CreateAt {
                                 folder: None,
                                 alongside: Some(row.id),
-                                is_folder: false,
+                                kind,
                             });
                         }
                     }
@@ -1370,13 +1506,24 @@ fn build_tree_row_menu(
         }
         entries.push(MenuEntry::Separator);
     }
-    entries.push(MenuEntry::item(
-        "create",
-        Some(phosphor::NOTE_PENCIL),
-        true,
-        "Create…",
-        None,
-    ));
+    entries.push(MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None));
+    entries.push(MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None));
+    if is_folder {
+        entries.push(MenuEntry::item(
+            "new_folder",
+            Some(phosphor::FOLDER_PLUS),
+            false,
+            "New Folder",
+            None,
+        ));
+        entries.push(MenuEntry::item(
+            "new_drawing",
+            Some(phosphor::PAINT_BRUSH),
+            false,
+            "New Drawing",
+            None,
+        ));
+    }
     if is_folder && !kids_empty {
         entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::item(

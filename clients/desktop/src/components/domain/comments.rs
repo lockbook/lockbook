@@ -376,6 +376,16 @@ impl CommentsCache {
         };
         let epoch = ready.files_epoch;
 
+        // Fast path: already loaded or in flight for this epoch (avoids acquiring `files.read()`).
+        {
+            let guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&doc_id) {
+                if entry.epoch == epoch || entry.loading {
+                    return;
+                }
+            }
+        }
+
         // Read comment attachment file ids strictly from in-memory FileCache.
         let comment_files: Vec<(Uuid, String)> = {
             let files = ready.workspace.files.read().unwrap();
@@ -568,6 +578,13 @@ impl CommentsState {
 
     pub fn is_comments_open(&self) -> bool {
         self.sidecar_open && self.active_tab == SidecarTab::Comments
+    }
+
+    pub fn close(&mut self) {
+        self.sidecar_open = false;
+        self.focused_thread = None;
+        self.drafting_new = None;
+        self.composer_focus_requested = false;
     }
 
     pub fn toggle_outline(&mut self) {
@@ -768,7 +785,13 @@ pub fn show_object_bar_control(
 ) -> bool {
     app.comments.cache.ensure_loaded(app, ui.ctx(), doc_id);
     let count = app.comments.cache.open_count(doc_id);
-    let open = app.comments.is_comments_open();
+    let in_file_history = app.session.ready().is_some_and(|r| {
+        matches!(
+            r.workspace.current_dest(),
+            Some(workspace_rs::tab::Destination::FileHistory { .. })
+        )
+    });
+    let open = !in_file_history && app.comments.is_comments_open();
 
     let count_str = count.to_string();
     let btn = if count > 0 {
@@ -778,6 +801,7 @@ pub fn show_object_bar_control(
             .ground(SurfaceGround::Canvas)
             .icon(phosphor::CHAT)
             .selected(open)
+            .icon_morph(true)
             .id(ui.make_persistent_id(("obj_comments_btn", doc_id)))
     } else {
         Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::CHAT)
@@ -785,6 +809,7 @@ pub fn show_object_bar_control(
             .size(ButtonSize::Compact)
             .ground(SurfaceGround::Canvas)
             .selected(open)
+            .icon_morph(true)
             .id(ui.make_persistent_id(("obj_comments_btn", doc_id)))
     };
 

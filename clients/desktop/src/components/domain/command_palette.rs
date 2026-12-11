@@ -706,46 +706,32 @@ fn paint_command_row(
         x += 24.0;
     }
 
-    // Reserve right edge for shortcut badge (measure the actual formatted chord so
-    // Linux `Ctrl+Shift+T` labels never truncate).
+    // Reserve right edge for shortcut hint obeying the DS `KbdStyle` (`Inline` in production).
     let mut right_x = rect.right() - 10.0;
     if let Some(kbd) = keymap.label(item.command.id) {
-        let (ksh, km) = prepare_custom(
-            ui.ctx(),
-            &kbd,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
-            ds.cs.neutral.text_low(),
-            140.0,
-            1,
-            true,
-            false,
+        let tokens = crate::components::ds::kit::button::shortcut_tokens(&kbd);
+        let kbd_ink = if selected {
+            if item.command.destructive {
+                ds.cs.danger().text_low()
+            } else {
+                ds.cs.accent().text_low()
+            }
+        } else {
+            ds.cs.muted_text
+        };
+        let kbd_w = crate::components::ds::kit::input::paint_kbd_right(
+            ui,
+            &ds.cs,
+            ds.el().kbd,
+            &tokens,
+            right_x,
+            rect.center().y,
+            ROW_H,
+            kbd_ink,
         );
-        let kbd_w = (km.box_rect.width() + 10.0).ceil().max(22.0);
-        let kbd_rect = Rect::from_min_size(
-            pos2(right_x - kbd_w, rect.center().y - 9.5),
-            vec2(kbd_w, 19.0),
-        );
-        ui.painter().rect_filled(
-            kbd_rect,
-            CornerRadius::same(4),
-            ds.cs.neutral.subtle_bg(),
-        );
-        ui.painter().rect_stroke(
-            kbd_rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
-            StrokeKind::Inside,
-        );
-        paint_on_baseline(
-            ui.painter(),
-            ksh,
-            km,
-            kbd_rect.center().x - km.box_rect.width() * 0.5,
-            kbd_rect.center().y + km.ascender_h * 0.5,
-        );
-        right_x = kbd_rect.left() - 8.0;
+        if kbd_w > 0.0 {
+            right_x -= kbd_w + 10.0;
+        }
     }
 
     if show_scope_tag && !item.scope_tag.is_empty() {

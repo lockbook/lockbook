@@ -105,18 +105,25 @@ impl Options {
     }
 }
 
-/// This device's name: `LOCKBOOK_DEVICE` where set, otherwise its hostname.
+/// This device's name: `LOCKBOOK_DEVICE` where set, otherwise its hostname (cached per process).
 pub fn device_name() -> String {
-    let named = std::env::var("LOCKBOOK_DEVICE").ok();
-    let hostname = || {
-        let output = std::process::Command::new("hostname").output().ok()?;
-        let name = String::from_utf8(output.stdout).ok()?;
-        Some(name.trim().trim_end_matches(".local").to_string())
-    };
-    named
-        .or_else(hostname)
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "unknown device".into())
+    if let Ok(named) = std::env::var("LOCKBOOK_DEVICE") {
+        if !named.is_empty() {
+            return named;
+        }
+    }
+    static HOSTNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|name| name.trim().trim_end_matches(".local").to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "unknown device".into())
+        })
+        .clone()
 }
 
 /// What [`send`] reports as it goes.

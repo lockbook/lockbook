@@ -334,14 +334,13 @@ pub fn show(
     // 5) Pin toggle (active documents & non-root folders in Files).
     if let Some(id) = meta.id.filter(|_| !meta.is_root && meta.in_files && !meta.is_archived) {
         let kbd = keymap.label(CommandId::FilePin);
-        let mut btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PUSH_PIN)
+        let btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PUSH_PIN)
             .style(ds.btn)
             .size(ButtonSize::Compact)
             .ground(SurfaceGround::Canvas)
+            .selected(meta.pinned)
+            .icon_morph(true)
             .id(ui.make_persistent_id("obj_pin_btn"));
-        if meta.pinned {
-            btn = btn.icon_tint(ds.cs.warning().text_low());
-        }
         let (_, resp) = show_bar_button(
             ui,
             ds,
@@ -354,6 +353,46 @@ pub fn show(
         );
         if activated(&resp) {
             queue.push(A::TogglePin(id));
+        }
+    }
+
+    // 5b) Version History toggle (`IconStyle::Duotone` with accent tint while
+    //     inspecting `Destination::FileHistory`, matching `DH3`).
+    if let Some(id) = meta.id.filter(|_| !meta.is_folder && !meta.is_root && !meta.is_archived) {
+        let is_file_history = app.session.ready().is_some_and(|r| {
+            matches!(
+                r.workspace.current_dest(),
+                Some(workspace_rs::tab::Destination::FileHistory { id: cur, .. }) if *cur == id
+            )
+        });
+        let mut hist_style = ds.btn;
+        if is_file_history {
+            hist_style.elements.icon_active = ds::kit::elements::IconActiveStyle::Duotone;
+            hist_style.elements.selection_border = ds::kit::elements::SelectionBorder::Subtle;
+        }
+        let btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::CLOCK_COUNTER_CLOCKWISE)
+            .style(hist_style)
+            .size(ButtonSize::Compact)
+            .ground(SurfaceGround::Canvas)
+            .selected(is_file_history)
+            .icon_morph(true)
+            .id(ui.make_persistent_id(("obj_history_btn", id)));
+        let (_, resp) = show_bar_button(
+            ui,
+            ds,
+            &mut right_x,
+            cy,
+            gap,
+            btn,
+            if is_file_history { "Close version history" } else { "Version history" },
+            None,
+        );
+        if activated(&resp) {
+            if is_file_history {
+                queue.push(A::OpenFile(id));
+            } else {
+                queue.push(A::OpenFileHistory { id, from: None, to: None });
+            }
         }
     }
 
@@ -411,6 +450,7 @@ pub fn show(
                     .size(ButtonSize::Compact)
                     .ground(SurfaceGround::Canvas)
                     .selected(open)
+                    .icon_morph(true)
                     .id(ui.make_persistent_id("obj_share_info_btn")),
                 "Share & info",
                 None,
@@ -746,14 +786,20 @@ fn show_bar_button(
     (slot, resp)
 }
 
+fn avatar_colors(ds: &DesktopDs, name: &str) -> (Color32, Color32) {
+    let scale = ds.cs.scale(ds::peer_hue(name));
+    (scale.solid(), scale.on_solid)
+}
+
+#[cfg(test)]
 fn avatar_color(ds: &DesktopDs, name: &str) -> Color32 {
-    ds.cs.scale(ds::peer_hue(name)).solid()
+    avatar_colors(ds, name).0
 }
 
 fn paint_avatar_circle(
     ui: &Ui, ds: &DesktopDs, center: Pos2, radius: f32, username: &str,
 ) {
-    let bg = avatar_color(ds, username);
+    let (bg, fg) = avatar_colors(ds, username);
     ui.painter().circle_filled(center, radius, bg);
     ui.painter()
         .circle_stroke(center, radius, Stroke::new(1.5, ds.cs.neutral.app_bg()));
@@ -768,7 +814,7 @@ fn paint_avatar_circle(
         radius * 1.05,
         radius * 1.3,
         Weight::Strong,
-        Color32::WHITE,
+        fg,
         radius * 2.0,
         1,
         false,
@@ -952,22 +998,22 @@ fn collect_folder_descendant_docs(
     files: &impl FilesExt, folder_id: Uuid, fallback_user: &str,
     is_archived: impl Fn(&lb::model::file::File) -> bool,
 ) -> Vec<(Uuid, bool, String)> {
-    let mut stack = vec![folder_id];
+    let root_shared = crate::shell::dev_sidecar::PresenceStore::is_file_shared(files, folder_id);
+    let mut stack = vec![(folder_id, root_shared)];
     let mut visited = HashSet::new();
     visited.insert(folder_id);
     let mut docs: Vec<(Uuid, u64, bool, String)> = Vec::new();
 
-    while let Some(cur) = stack.pop() {
+    while let Some((cur, cur_shared)) = stack.pop() {
         for child in files.children(cur) {
             if child.id == cur || child.is_root() || !visited.insert(child.id) || is_archived(child)
             {
                 continue;
             }
+            let is_shared = cur_shared || !child.shares.is_empty();
             if child.is_folder() {
-                stack.push(child.id);
+                stack.push((child.id, is_shared));
             } else {
-                let is_shared =
-                    crate::shell::dev_sidecar::PresenceStore::is_file_shared(files, child.id);
                 let author = if !child.last_modified_by.trim().is_empty() {
                     child.last_modified_by.clone()
                 } else if !fallback_user.is_empty() {
@@ -980,8 +1026,11 @@ fn collect_folder_descendant_docs(
         }
     }
 
+    if docs.len() > MAX_FOLDER_STATS_DOCS {
+        docs.select_nth_unstable_by(MAX_FOLDER_STATS_DOCS, |a, b| b.1.cmp(&a.1));
+        docs.truncate(MAX_FOLDER_STATS_DOCS);
+    }
     docs.sort_by(|a, b| b.1.cmp(&a.1));
-    docs.truncate(MAX_FOLDER_STATS_DOCS);
     docs.into_iter()
         .map(|(id, _, is_shared, author)| (id, is_shared, author))
         .collect()
@@ -1197,7 +1246,7 @@ fn is_info_popover_open(ctx: &egui::Context, file_id: Uuid) -> bool {
     })
 }
 
-fn toggle_info_popover(ctx: &egui::Context, file_id: Uuid) {
+pub(crate) fn toggle_info_popover(ctx: &egui::Context, file_id: Uuid) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
         if d.get_temp::<OpenInfoPopover>(info_popover_id())
@@ -2430,7 +2479,9 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 0
             };
 
-            let mut live_peers: Vec<lb::model::api::PeerPresence> = if is_folder {
+            let mut live_peers: Vec<lb::model::api::PeerPresence> = if app.presence.is_empty() {
+                Vec::new()
+            } else if is_folder {
                 app.presence
                     .peers_under_folder(&*files, id)
                     .into_iter()
@@ -2571,7 +2622,23 @@ fn build_object_commands(
                 Some(phosphor::NOTE_PENCIL),
                 true,
                 "create note document",
-                A::OpenCreate { folder: Some(id), alongside: None, is_folder: false },
+                A::CreateAt {
+                    folder: Some(id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Note,
+                },
+            ),
+            Command::new(
+                CommandId::FolderNewThread,
+                "New Thread",
+                Some(phosphor::CHATS),
+                true,
+                "create thread agent chat session",
+                A::CreateAt {
+                    folder: Some(id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Thread,
+                },
             ),
             Command::new(
                 CommandId::FolderNewFolder,
@@ -2579,7 +2646,23 @@ fn build_object_commands(
                 Some(phosphor::FOLDER_PLUS),
                 false,
                 "create folder directory",
-                A::OpenCreate { folder: Some(id), alongside: None, is_folder: true },
+                A::CreateAt {
+                    folder: Some(id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Folder,
+                },
+            ),
+            Command::new(
+                CommandId::FolderNewDrawing,
+                "New Drawing",
+                Some(phosphor::PAINT_BRUSH),
+                false,
+                "create drawing sketch svg",
+                A::CreateAt {
+                    folder: Some(id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Drawing,
+                },
             ),
             Command::new(
                 CommandId::FolderImport,
@@ -2799,6 +2882,32 @@ mod tests {
         for name in ["travis", "parth", "smail", "adam", "alice", "bob"] {
             let expected = ds.cs.scale(Hue::from_palette(username_color(name))).solid();
             assert_eq!(avatar_color(&ds, name), expected);
+        }
+    }
+
+    #[test]
+    fn avatar_initial_ink_uses_on_solid_for_high_contrast_on_yellow() {
+        use crate::components::ds::kit::color::{ColorSystem, Hue, ThemeSeed};
+        use workspace_rs::theme::palette_v2::Mode;
+
+        // Find a username that hashes to `Hue::Yellow` so we test the exact S2 failure case.
+        let yellow_user = (0..256)
+            .map(|i| format!("user_{i}"))
+            .find(|name| ds::peer_hue(name) == Hue::Yellow)
+            .expect("should find a username hashing to Hue::Yellow");
+
+        for mode in [Mode::Dark, Mode::Light] {
+            let ds =
+                DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), mode));
+            let scale = ds.cs.scale(Hue::Yellow);
+            let (bg, fg) = avatar_colors(&ds, &yellow_user);
+            assert_eq!(bg, scale.solid());
+            assert_eq!(fg, scale.on_solid);
+            assert_ne!(
+                fg,
+                Color32::WHITE,
+                "Yellow avatar solid must use dark on_solid ink, never hardcoded WHITE"
+            );
         }
     }
 }

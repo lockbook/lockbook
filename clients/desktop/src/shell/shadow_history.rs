@@ -16,7 +16,7 @@
 //!   content hash so `dev_sidecar` sees neither plaintext nor unkeyed plaintext
 //!   digests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -183,6 +183,37 @@ impl ShadowHistoryStore {
         match &*guard {
             ShadowBackend::Disk(dir) => !read_disk_records(dir, file_id).is_empty(),
             ShadowBackend::Memory(map) => map.get(&file_id).is_some_and(|v| !v.is_empty()),
+        }
+    }
+
+    /// Return the set of file IDs that currently have a local shadow history file/entry,
+    /// using a single directory scan so batch queries skip non-existent files without
+    /// thousands of per-file `open()` syscalls.
+    pub fn existing_file_ids(&self) -> HashSet<Uuid> {
+        let guard = self.backend.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            ShadowBackend::Disk(dir) => {
+                let mut ids = HashSet::new();
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for ent in rd.flatten() {
+                        let path = ent.path();
+                        if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                            if let Some(id) = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .and_then(|s| Uuid::parse_str(s).ok())
+                            {
+                                ids.insert(id);
+                            }
+                        }
+                    }
+                }
+                ids
+            }
+            ShadowBackend::Memory(map) => map
+                .iter()
+                .filter_map(|(&id, v)| (!v.is_empty()).then_some(id))
+                .collect(),
         }
     }
 
@@ -798,6 +829,30 @@ pub fn load_unified_revisions(
     merge_revisions(native_revs, local_revs, remote_revs)
 }
 
+/// Scan `<writeable_path>/documents_v3` once so batch history queries skip v1-only
+/// documents without calling `core.doc_history(id)` (and acquiring DB transactions)
+/// thousands of times. Returns `None` when `writeable_path` is empty (in-memory tests).
+fn v3_history_file_ids(core: &lb::blocking::Lb) -> Option<HashSet<Uuid>> {
+    let wp = core.get_config().writeable_path;
+    if wp.trim().is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(wp).join("documents_v3");
+    let mut ids = HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            if let Some(id) = ent
+                .file_name()
+                .to_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    Some(ids)
+}
+
 /// Load lightweight unified history summaries for a batch of documents (native v3 + local shadow
 /// + ONE batched `POST /dev/doc-history-summary` call strictly for shared files).
 ///
@@ -824,32 +879,46 @@ pub fn load_unified_summaries(
         None => HashMap::new(),
     };
 
-    let mut out = HashMap::with_capacity(docs.len());
+    // Pre-scan local v3 and shadow directories once per batch so large v1 vaults
+    // never do thousands of redundant DB/filesystem lookups.
+    let v3_ids = v3_history_file_ids(core);
+    let shadow_ids = store.existing_file_ids();
+
+    let mut out = HashMap::new();
     for (file_id, is_shared, fallback_author) in docs {
+        let has_v3 = v3_ids.as_ref().is_none_or(|set| set.contains(file_id));
+        let has_shadow = shadow_ids.contains(file_id);
+        let has_remote = *is_shared && remote_map.contains_key(file_id);
+        if !has_v3 && !has_shadow && !has_remote {
+            continue;
+        }
+
         let mut native_inputs = Vec::new();
-        if let Ok(hist) = core.doc_history(*file_id) {
-            if !hist.entries.is_empty() {
-                let snapshots = reconstruct_all_snapshots(&hist);
-                for (replayed, bytes) in hist.entries.iter().zip(snapshots) {
-                    let author = if !replayed.name.trim().is_empty() {
-                        replayed.name.clone()
-                    } else {
-                        fallback_author.clone()
-                    };
-                    let (added, removed) = count_v3_edit_lines(&replayed.edits);
-                    native_inputs.push(RawSummaryInput {
-                        timestamp_ms: replayed.entry.version.timestamped_value.timestamp,
-                        author,
-                        content_hash: content_hash(&bytes),
-                        remote_hash: None,
-                        lines_added: added,
-                        lines_removed: removed,
-                    });
+        if has_v3 {
+            if let Ok(hist) = core.doc_history(*file_id) {
+                if !hist.entries.is_empty() {
+                    let snapshots = reconstruct_all_snapshots(&hist);
+                    for (replayed, bytes) in hist.entries.iter().zip(snapshots) {
+                        let author = if !replayed.name.trim().is_empty() {
+                            replayed.name.clone()
+                        } else {
+                            fallback_author.clone()
+                        };
+                        let (added, removed) = count_v3_edit_lines(&replayed.edits);
+                        native_inputs.push(RawSummaryInput {
+                            timestamp_ms: replayed.entry.version.timestamped_value.timestamp,
+                            author,
+                            content_hash: content_hash(&bytes),
+                            remote_hash: None,
+                            lines_added: added,
+                            lines_removed: removed,
+                        });
+                    }
                 }
             }
         }
 
-        let local_records = store.load_records(*file_id);
+        let local_records = if has_shadow { store.load_records(*file_id) } else { Vec::new() };
         let mut local_inputs = Vec::with_capacity(local_records.len());
         let mut prev_text: Option<String> = None;
         for rec in local_records {
@@ -1236,5 +1305,29 @@ mod tests {
         );
         // Local line delta preserved even though Remote tied on timestamp 10_000.
         assert_eq!(summaries[0].lines_added, 3);
+    }
+
+    #[test]
+    fn existing_file_ids_lists_memory_and_disk_entries() {
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+
+        let mem = ShadowHistoryStore::in_memory();
+        assert!(mem.existing_file_ids().is_empty());
+        mem.append(id_a, "travis".into(), 1_000, b"hello", None).unwrap();
+        let mem_ids = mem.existing_file_ids();
+        assert!(mem_ids.contains(&id_a));
+        assert!(!mem_ids.contains(&id_b));
+
+        let tmp = std::env::temp_dir().join(format!("lb_shadow_ids_{}", Uuid::new_v4()));
+        let disk = ShadowHistoryStore::open(tmp.clone());
+        disk.append(id_b, "travis".into(), 2_000, b"world", None).unwrap();
+        // Non-UUID files must be ignored safely.
+        let _ = std::fs::write(tmp.join("not-a-uuid.jsonl"), b"ignore");
+        let _ = std::fs::write(tmp.join(format!("{id_a}.tmp")), b"ignore");
+        let disk_ids = disk.existing_file_ids();
+        assert!(disk_ids.contains(&id_b));
+        assert!(!disk_ids.contains(&id_a));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

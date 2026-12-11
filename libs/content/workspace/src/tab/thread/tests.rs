@@ -795,3 +795,51 @@ fn a_thread_of_lockbooks_own_agent_needs_no_folder_and_has_no_host() {
     assert_eq!(tab.error(), None);
     assert_eq!(ended(tab), [Some(Outcome::Done), Some(Outcome::Done)]);
 }
+
+#[test]
+fn thread_sticky_prefs_never_mismatch_harness_and_model_across_tabs() {
+    // Pure reconciliation checks (no server needed):
+    let mut mismatched = ThreadPrefs {
+        harness: Some("claude_code".into()),
+        model: Some("fable".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    Thread::sanitize_prefs_for_harness(Harness::Antigravity, true, &mut mismatched);
+    assert_eq!(mismatched.harness.as_deref(), Some("antigravity"));
+    assert_eq!(
+        mismatched.model, None,
+        "Claude model must be cleared when session harness is Antigravity"
+    );
+
+    let mut mismatched_back = ThreadPrefs {
+        harness: Some("antigravity".into()),
+        model: Some("gemini-4-neon".into()),
+        ..Default::default()
+    };
+    Thread::sanitize_prefs_for_harness(Harness::ClaudeCode, true, &mut mismatched_back);
+    assert_eq!(mismatched_back.harness.as_deref(), Some("claude_code"));
+    assert_eq!(
+        mismatched_back.model, None,
+        "Antigravity model must be cleared when session harness is Claude Code"
+    );
+
+    // Valid models stay intact for their harness.
+    let mut valid_ag = ThreadPrefs {
+        harness: Some("claude_code".into()),
+        model: Some("gemini-4-neon".into()),
+        ..Default::default()
+    };
+    Thread::sanitize_prefs_for_harness(Harness::Antigravity, true, &mut valid_ag);
+    assert_eq!(valid_ag.harness.as_deref(), Some("antigravity"));
+    assert_eq!(valid_ag.model.as_deref(), Some("gemini-4-neon"));
+
+    assert!(Thread::model_belongs_to_harness(Harness::ClaudeCode, "fable"));
+    assert!(!Thread::model_belongs_to_harness(Harness::ClaudeCode, "gemini-4-neon"));
+    assert!(Thread::model_belongs_to_harness(Harness::Antigravity, "gemini-4-neon"));
+    assert!(!Thread::model_belongs_to_harness(Harness::Antigravity, "fable"));
+    assert!(Thread::model_belongs_to_harness(Harness::GrokBuild, "grok-4.7"));
+    assert!(!Thread::model_belongs_to_harness(Harness::GrokBuild, "fable"));
+    assert!(Thread::model_belongs_to_harness(Harness::Pi, "openai/gpt-oss-120b"));
+    assert!(!Thread::model_belongs_to_harness(Harness::Pi, "fable"));
+}

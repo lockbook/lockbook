@@ -105,11 +105,88 @@ pub struct FolderLegendEntry {
     pub total_edits: usize,
 }
 
+const TIMELINE_SEP_H: f32 = 16.0;
+const TIMELINE_KICKER_H: f32 = 26.0;
+const TIMELINE_ROW_H: f32 = 44.0;
+
+#[derive(Clone, Debug)]
+enum TimelineRowKind {
+    Separator,
+    BucketHeader(String),
+    Session(usize),
+}
+
+#[derive(Clone, Debug)]
+struct TimelineRow {
+    y: f32,
+    height: f32,
+    kind: TimelineRowKind,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TimelineLayout {
+    rows: Vec<TimelineRow>,
+    total_height: f32,
+}
+
+impl TimelineLayout {
+    fn build(
+        sessions: &[ActivitySession], dates: &[Option<NaiveDate>], today: NaiveDate,
+        filter_day: Option<NaiveDate>,
+    ) -> Self {
+        let mut rows = Vec::new();
+        let mut y = 0.0f32;
+        let mut current_bucket: Option<String> = None;
+
+        for (idx, session) in sessions.iter().enumerate() {
+            let date = dates.get(idx).copied().flatten();
+            if let Some(day) = filter_day {
+                if date != Some(day) {
+                    continue;
+                }
+            }
+            let bucket = bucket_label_from_date(date, today);
+            if current_bucket.as_deref() != Some(bucket.as_str()) {
+                if current_bucket.is_some() {
+                    rows.push(TimelineRow {
+                        y,
+                        height: TIMELINE_SEP_H,
+                        kind: TimelineRowKind::Separator,
+                    });
+                    y += TIMELINE_SEP_H;
+                }
+                rows.push(TimelineRow {
+                    y,
+                    height: TIMELINE_KICKER_H,
+                    kind: TimelineRowKind::BucketHeader(bucket.clone()),
+                });
+                y += TIMELINE_KICKER_H;
+                current_bucket = Some(bucket);
+            }
+            rows.push(TimelineRow {
+                y,
+                height: TIMELINE_ROW_H,
+                kind: TimelineRowKind::Session(idx),
+            });
+            y += TIMELINE_ROW_H;
+            let _ = session;
+        }
+        Self { rows, total_height: y }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct ActivityDataset {
     sessions: Vec<ActivitySession>,
+    session_dates: Vec<Option<NaiveDate>>,
     grid: Vec<DayActivityCell>,
     legend: Vec<FolderLegendEntry>,
+    all_timeline: TimelineLayout,
+    built_day: Option<NaiveDate>,
 }
 
 /// Cached asynchronous activity state stored on [`ShellApp`].
@@ -117,9 +194,10 @@ pub struct ActivityViewState {
     cached_key: Option<(Uuid, u64, u64)>,
     gen: Arc<AtomicU64>,
     loading: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<(u64, ActivityDataset)>>>,
-    dataset: ActivityDataset,
+    result: Arc<Mutex<Option<(u64, Arc<ActivityDataset>)>>>,
+    dataset: Arc<ActivityDataset>,
     selected_day: Option<NaiveDate>,
+    filtered_timeline: Option<(NaiveDate, TimelineLayout)>,
 }
 
 impl Default for ActivityViewState {
@@ -129,8 +207,9 @@ impl Default for ActivityViewState {
             gen: Arc::new(AtomicU64::new(0)),
             loading: Arc::new(AtomicBool::new(false)),
             result: Arc::new(Mutex::new(None)),
-            dataset: ActivityDataset::default(),
+            dataset: Arc::new(ActivityDataset::default()),
             selected_day: None,
+            filtered_timeline: None,
         }
     }
 }
@@ -152,6 +231,7 @@ impl ActivityViewState {
             if let Some((done_gen, data)) = guard.take() {
                 if done_gen == active_gen {
                     self.dataset = data;
+                    self.filtered_timeline = None;
                 }
             }
         }
@@ -164,6 +244,7 @@ impl ActivityViewState {
         self.cached_key = Some(key);
         if folder_changed {
             self.selected_day = None;
+            self.filtered_timeline = None;
         }
 
         let next_gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -202,7 +283,7 @@ impl ActivityViewState {
                 return;
             }
 
-            let mut sessions = Vec::new();
+            let mut sessions = Vec::with_capacity(docs.len());
             for doc in docs {
                 if gen_ref.load(Ordering::SeqCst) != next_gen {
                     return;
@@ -259,10 +340,23 @@ impl ActivityViewState {
             });
 
             let today = Local::now().date_naive();
+            let session_dates: Vec<Option<NaiveDate>> = sessions
+                .iter()
+                .map(|s| local_date_from_ms(s.ended_at_ms))
+                .collect();
             let (grid, legend) = build_dominant_folder_grid(&sessions, today, GRID_WEEKS);
+            let all_timeline = TimelineLayout::build(&sessions, &session_dates, today, None);
             if gen_ref.load(Ordering::SeqCst) == next_gen {
+                let dataset = Arc::new(ActivityDataset {
+                    sessions,
+                    session_dates,
+                    grid,
+                    legend,
+                    all_timeline,
+                    built_day: Some(today),
+                });
                 if let Ok(mut guard) = result_ref.lock() {
-                    *guard = Some((next_gen, ActivityDataset { sessions, grid, legend }));
+                    *guard = Some((next_gen, dataset));
                 }
                 loading_ref.store(false, Ordering::SeqCst);
                 ctx.request_repaint();
@@ -276,109 +370,102 @@ fn collect_descendant_doc_inputs(
     local_archived: &BTreeSet<Uuid>, folder_id: Uuid, fallback_user: &str,
 ) -> Vec<DocActivityInput> {
     let root_id = files.root().id;
-    let mut archived_dirs: HashSet<Uuid> = HashSet::new();
-    let mut pending_share_ids: HashSet<Uuid> = HashSet::new();
-    if folder_id == root_id {
-        for sr in &files.shared_roots {
-            pending_share_ids.insert(sr.id);
-            for d in files.descendents(sr.id) {
-                pending_share_ids.insert(d.id);
-            }
-        }
-    }
+    let pending_share_roots: HashSet<Uuid> = if folder_id == root_id {
+        files.shared_roots.iter().map(|sr| sr.id).collect()
+    } else {
+        HashSet::new()
+    };
 
     let is_archived = |f: &lb::model::file::File| f.is_archived || local_archived.contains(&f.id);
-    for f in files.descendents(folder_id) {
-        if f.is_folder() && is_archived(f) {
-            archived_dirs.insert(f.id);
-        }
-    }
 
     let folder_name = files
         .get_by_id(folder_id)
         .map(|f| if f.is_root() { "Home".to_string() } else { f.name.clone() })
         .unwrap_or_else(|| "Home".to_string());
+    let folder_eff_color = ds::effective_file_color(files, local_colors, folder_id);
+    let folder_shared = crate::shell::dev_sidecar::PresenceStore::is_file_shared(files, folder_id);
+
+    struct Frame {
+        dir_id: Uuid,
+        rel_path: String,
+        gov_id: Uuid,
+        gov_name: String,
+        gov_color: Option<FileColor>,
+        eff_color: Option<FileColor>,
+        is_shared: bool,
+        at_root_level: bool,
+    }
+
+    let mut stack = vec![Frame {
+        dir_id: folder_id,
+        rel_path: String::new(),
+        gov_id: folder_id,
+        gov_name: folder_name,
+        gov_color: folder_eff_color,
+        eff_color: folder_eff_color,
+        is_shared: folder_shared,
+        at_root_level: true,
+    }];
+    let mut visited = HashSet::new();
+    visited.insert(folder_id);
 
     let mut out = Vec::new();
-    for f in files.descendents(folder_id) {
-        if f.file_type != FileType::Document
-            || is_archived(f)
-            || pending_share_ids.contains(&f.id)
-        {
-            continue;
-        }
-        // Walk from doc.parent up to folder_id to build relative path, check archived ancestors,
-        // and locate the top-level subfolder under `folder_id`.
-        let mut chain = Vec::new();
-        let mut cur = f.parent;
-        let mut hidden = false;
-        for _ in 0..64 {
-            if cur == folder_id {
-                break;
+    while let Some(frame) = stack.pop() {
+        for f in files.children(frame.dir_id) {
+            if f.id == frame.dir_id
+                || !visited.insert(f.id)
+                || is_archived(f)
+                || pending_share_roots.contains(&f.id)
+            {
+                continue;
             }
-            if archived_dirs.contains(&cur) {
-                hidden = true;
-                break;
-            }
-            let Some(anc) = files.get_by_id(cur) else {
-                break;
-            };
-            if is_archived(anc) {
-                hidden = true;
-                break;
-            }
-            chain.push((anc.id, anc.name.clone()));
-            if anc.parent == anc.id {
-                break;
-            }
-            cur = anc.parent;
-        }
-        if hidden {
-            continue;
-        }
-        chain.reverse();
-        let rel_path = chain
-            .iter()
-            .map(|(_, n)| n.as_str())
-            .collect::<Vec<_>>()
-            .join(" / ");
+            let own_color = ds::own_file_color(f, local_colors);
+            let eff_color = own_color.or(frame.eff_color);
+            let is_shared = frame.is_shared || !f.shares.is_empty();
 
-        let file_color = ds::effective_file_color(files, local_colors, f.id);
-        let (gov_id, gov_name, gov_color) = if let Some((sub_id, sub_name)) = chain.first() {
-            (
-                *sub_id,
-                sub_name.clone(),
-                ds::effective_file_color(files, local_colors, *sub_id).or(file_color),
-            )
-        } else {
-            (
-                folder_id,
-                folder_name.clone(),
-                ds::effective_file_color(files, local_colors, folder_id).or(file_color),
-            )
-        };
-
-        let author = if !f.last_modified_by.trim().is_empty() {
-            f.last_modified_by.clone()
-        } else if !fallback_user.is_empty() {
-            fallback_user.to_string()
-        } else {
-            "you".to_string()
-        };
-
-        let is_shared = crate::shell::dev_sidecar::PresenceStore::is_file_shared(files, f.id);
-        out.push(DocActivityInput {
-            id: f.id,
-            name: f.name.clone(),
-            rel_path,
-            last_modified_ms: f.last_modified as i64,
-            last_modified_by: author,
-            is_shared,
-            file_color,
-            governing_folder_id: gov_id,
-            governing_folder_name: gov_name,
-            governing_folder_color: gov_color,
-        });
+            if f.is_folder() {
+                let child_rel = if frame.rel_path.is_empty() {
+                    f.name.clone()
+                } else {
+                    format!("{} / {}", frame.rel_path, f.name)
+                };
+                let (gov_id, gov_name, gov_color) = if frame.at_root_level {
+                    (f.id, f.name.clone(), eff_color)
+                } else {
+                    (frame.gov_id, frame.gov_name.clone(), frame.gov_color)
+                };
+                stack.push(Frame {
+                    dir_id: f.id,
+                    rel_path: child_rel,
+                    gov_id,
+                    gov_name,
+                    gov_color,
+                    eff_color,
+                    is_shared,
+                    at_root_level: false,
+                });
+            } else if f.file_type == FileType::Document {
+                let author = if !f.last_modified_by.trim().is_empty() {
+                    f.last_modified_by.clone()
+                } else if !fallback_user.is_empty() {
+                    fallback_user.to_string()
+                } else {
+                    "you".to_string()
+                };
+                out.push(DocActivityInput {
+                    id: f.id,
+                    name: f.name.clone(),
+                    rel_path: frame.rel_path.clone(),
+                    last_modified_ms: f.last_modified as i64,
+                    last_modified_by: author,
+                    is_shared,
+                    file_color: eff_color,
+                    governing_folder_id: frame.gov_id,
+                    governing_folder_name: frame.gov_name.clone(),
+                    governing_folder_color: frame.gov_color.or(eff_color),
+                });
+            }
+        }
     }
     out
 }
@@ -633,9 +720,7 @@ pub fn show(
     }
 
     let is_loading = app.activity_view.loading.load(Ordering::SeqCst);
-    let sessions = app.activity_view.dataset.sessions.clone();
-    let grid = app.activity_view.dataset.grid.clone();
-    let legend = app.activity_view.dataset.legend.clone();
+    let dataset = Arc::clone(&app.activity_view.dataset);
     let mut selected_day = app.activity_view.selected_day;
     let is_root = folder_id == root_id;
 
@@ -697,10 +782,10 @@ pub fn show(
                 );
                 paint_on_baseline(ui.painter(), t_sh, t_m, tx, cy + t_m.ascender_h * 0.5);
 
-                let status_label = if is_loading && sessions.is_empty() {
+                let status_label = if is_loading && dataset.sessions.is_empty() {
                     "Loading activity…".to_string()
                 } else {
-                    let n = sessions.len();
+                    let n = dataset.sessions.len();
                     format!("{n} {} · {GRID_WEEKS} weeks", if n == 1 { "session" } else { "sessions" })
                 };
                 let (s_sh, s_m) = prepare_custom(
@@ -730,8 +815,8 @@ pub fn show(
                     rect.width(),
                     left_pad,
                     inner_w,
-                    &grid,
-                    &legend,
+                    &dataset.grid,
+                    &dataset.legend,
                     &mut selected_day,
                     &mut hovered_day,
                 );
@@ -792,15 +877,31 @@ pub fn show(
                     }
                 }
 
-                // ── Social-Timeline Activity Feed ──
-                let filtered: Vec<&ActivitySession> = sessions
-                    .iter()
-                    .filter(|s| {
-                        selected_day.is_none_or(|d| local_date_from_ms(s.ended_at_ms) == Some(d))
-                    })
-                    .collect();
+                // ── Social-Timeline Activity Feed (viewport-culled O(visible rows)) ──
+                let active_timeline: &TimelineLayout = if let Some(day) = selected_day {
+                    if app
+                        .activity_view
+                        .filtered_timeline
+                        .as_ref()
+                        .is_none_or(|(d, _)| *d != day)
+                    {
+                        let today = dataset
+                            .built_day
+                            .unwrap_or_else(|| Local::now().date_naive());
+                        let built = TimelineLayout::build(
+                            &dataset.sessions,
+                            &dataset.session_dates,
+                            today,
+                            Some(day),
+                        );
+                        app.activity_view.filtered_timeline = Some((day, built));
+                    }
+                    &app.activity_view.filtered_timeline.as_ref().unwrap().1
+                } else {
+                    &dataset.all_timeline
+                };
 
-                if filtered.is_empty() {
+                if active_timeline.is_empty() {
                     let (empty_r, _) =
                         ui.allocate_exact_size(vec2(rect.width(), 96.0), Sense::hover());
                     let msg = if is_loading {
@@ -836,7 +937,8 @@ pub fn show(
                         rect.width(),
                         left_pad,
                         inner_w,
-                        &filtered,
+                        &dataset.sessions,
+                        active_timeline,
                         queue,
                     );
                 }
@@ -845,7 +947,12 @@ pub fn show(
             });
     });
 
-    app.activity_view.selected_day = selected_day;
+    if app.activity_view.selected_day != selected_day {
+        app.activity_view.selected_day = selected_day;
+        if selected_day.is_none() {
+            app.activity_view.filtered_timeline = None;
+        }
+    }
     claim(ui, rect);
 }
 
@@ -976,19 +1083,21 @@ fn paint_heatmap_section(
             );
         }
 
-        let tip = if cell.edit_count == 0 {
-            format!("{} · No edits", cell.date.format("%b %-d"))
-        } else {
-            let folder = cell.dominant_folder_name.as_deref().unwrap_or("Folder");
-            format!(
-                "{} · {} {} · {}",
-                cell.date.format("%b %-d"),
-                cell.edit_count,
-                if cell.edit_count == 1 { "edit" } else { "edits" },
-                folder
-            )
-        };
-        ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
+        if resp.hovered() {
+            let tip = if cell.edit_count == 0 {
+                format!("{} · No edits", cell.date.format("%b %-d"))
+            } else {
+                let folder = cell.dominant_folder_name.as_deref().unwrap_or("Folder");
+                format!(
+                    "{} · {} {} · {}",
+                    cell.date.format("%b %-d"),
+                    cell.edit_count,
+                    if cell.edit_count == 1 { "edit" } else { "edits" },
+                    folder
+                )
+            };
+            ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
+        }
     }
 
     // Live day readout (hovered > selected > most recent active day).
@@ -1102,8 +1211,8 @@ fn intensity_step(edits: usize, max_edits: usize) -> u8 {
     }
 }
 
-fn bucket_label(ts_ms: i64, today: NaiveDate) -> String {
-    let Some(date) = local_date_from_ms(ts_ms) else {
+fn bucket_label_from_date(date: Option<NaiveDate>, today: NaiveDate) -> String {
+    let Some(date) = date else {
         return "EARLIER".to_string();
     };
     let days_ago = today.signed_duration_since(date).num_days();
@@ -1129,150 +1238,180 @@ fn format_session_duration(started_ms: i64, ended_ms: i64) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_session_timeline(
     ui: &mut Ui, ds: &DesktopDs, full_w: f32, left_pad: f32, inner_w: f32,
-    sessions: &[&ActivitySession], queue: &mut Vec<Action>,
+    sessions: &[ActivitySession], timeline: &TimelineLayout, queue: &mut Vec<Action>,
 ) {
-    let today = Local::now().date_naive();
-    let mut current_bucket: Option<String> = None;
+    let (area_r, _) = ui.allocate_exact_size(vec2(full_w, timeline.total_height), Sense::hover());
+    let clip = ui.clip_rect().expand(80.0);
+    let vis_top = clip.top() - area_r.top();
+    let vis_bot = clip.bottom() - area_r.top();
 
-    for (idx, session) in sessions.iter().enumerate() {
-        let bucket = bucket_label(session.ended_at_ms, today);
-        if current_bucket.as_deref() != Some(bucket.as_str()) {
-            if current_bucket.is_some() {
-                let (sep_r, _) = ui.allocate_exact_size(vec2(full_w, 16.0), Sense::hover());
+    let first_idx = timeline
+        .rows
+        .partition_point(|r| r.y + r.height < vis_top);
+
+    for row in &timeline.rows[first_idx..] {
+        if row.y > vis_bot {
+            break;
+        }
+        let top_y = area_r.top() + row.y;
+        match &row.kind {
+            TimelineRowKind::Separator => {
+                let cy = top_y + row.height * 0.5;
                 ui.painter().hline(
-                    (sep_r.left() + left_pad)..=(sep_r.left() + left_pad + inner_w),
-                    sep_r.center().y,
+                    (area_r.left() + left_pad)..=(area_r.left() + left_pad + inner_w),
+                    cy,
                     Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
                 );
             }
-            let (kr, _) = ui.allocate_exact_size(vec2(full_w, 26.0), Sense::hover());
-            let _ = place_at(
-                ui,
-                Rect::from_min_size(pos2(kr.left() + left_pad, kr.top() + 6.0), vec2(inner_w, 16.0)),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    paint_role(
-                        ui,
-                        &ds.cs,
-                        TextRole::Kicker,
-                        Ink::Tertiary,
-                        Some(Weight::Strong),
-                        &bucket,
-                        inner_w,
-                        1,
-                    );
-                },
-            );
-            current_bucket = Some(bucket);
-        }
-
-        let row_h = 44.0;
-        let (outer_r, _) = ui.allocate_exact_size(vec2(full_w, row_h), Sense::hover());
-        let row_r = Rect::from_min_size(pos2(outer_r.left() + left_pad, outer_r.top()), vec2(inner_w, row_h));
-        let resp = ui.interact(
-            row_r,
-            ui.scope_id().with(("fa2_session_row", idx, session.file_id, session.ended_at_ms)),
-            Sense::click(),
-        );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-
-        let ground = if resp.hovered() {
-            let rad = ds.el().corner.control_radius(row_h).min(8.0).round() as u8;
-            let fill = ds.cs.neutral.ui_bg_hover();
-            ui.painter()
-                .rect_filled(row_r.expand2(vec2(8.0, 0.0)), CornerRadius::same(rad), fill);
-            fill
-        } else {
-            ds.cs.neutral.app_bg()
-        };
-
-        let cy = row_r.center().y;
-        let mut x = row_r.left() + 4.0;
-
-        // 1) Collaborator `O1` ring avatar using canonical `username_color`.
-        paint_username_ring_avatar(ui, ds, pos2(x + 10.0, cy), 10.0, &session.author, ground);
-        x += 28.0;
-
-        // 2) File icon painted in its effective file color.
-        let file_ds = ds.with_file_color(session.file_color);
-        let file_icon = ds::file_icon_for(&session.file_name, false, false);
-        paint_vault_icon(ui, pos2(x + 8.0, cy), 15.0, file_icon, ds.el(), &file_ds.cs, false, None);
-        x += 24.0;
-
-        // Right-aligned timestamp first so we know exact remaining width for the summary.
-        let ts_label = relative_modified(session.ended_at_ms);
-        let (tsh, tm) = prepare_custom(
-            ui.ctx(),
-            &ts_label,
-            11.5,
-            16.0,
-            Weight::Regular,
-            ds.cs.muted_text,
-            110.0,
-            1,
-            false,
-            false,
-        );
-        let ts_x = row_r.right() - tm.box_rect.width() - 4.0;
-        paint_on_baseline(ui.painter(), tsh, tm, ts_x, cy + tm.ascender_h * 0.5);
-
-        // Main summary line: `<author> edited <file> · <rel_path> · <duration> +N -M`
-        let max_summary_right = (ts_x - 12.0).max(x + 40.0);
-        let display_name = display_file_name(&session.file_name);
-        let verb = if session.is_legacy { " updated " } else { " edited " };
-
-        let paint_seg = |ui: &Ui, cur_x: &mut f32, text: &str, weight: Weight, col: Color32| {
-            let rem = (max_summary_right - *cur_x).max(0.0);
-            if rem < 10.0 || text.is_empty() {
-                return;
+            TimelineRowKind::BucketHeader(bucket) => {
+                let _ = place_at(
+                    ui,
+                    Rect::from_min_size(
+                        pos2(area_r.left() + left_pad, top_y + 6.0),
+                        vec2(inner_w, 16.0),
+                    ),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        paint_role(
+                            ui,
+                            &ds.cs,
+                            TextRole::Kicker,
+                            Ink::Tertiary,
+                            Some(Weight::Strong),
+                            bucket,
+                            inner_w,
+                            1,
+                        );
+                    },
+                );
             }
-            let (sh, m) = prepare_custom(
-                ui.ctx(),
-                text,
-                13.0,
-                18.0,
-                weight,
-                col,
-                rem,
-                1,
-                false,
-                false,
-            );
-            paint_on_baseline(ui.painter(), sh, m, *cur_x, cy + m.ascender_h * 0.5);
-            *cur_x += m.box_rect.width();
-        };
+            TimelineRowKind::Session(session_idx) => {
+                let session = &sessions[*session_idx];
+                let row_h = TIMELINE_ROW_H;
+                let row_r =
+                    Rect::from_min_size(pos2(area_r.left() + left_pad, top_y), vec2(inner_w, row_h));
+                let resp = ui.interact(
+                    row_r,
+                    ui.scope_id().with((
+                        "fa2_session_row",
+                        *session_idx,
+                        session.file_id,
+                        session.ended_at_ms,
+                    )),
+                    Sense::click(),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
 
-        paint_seg(ui, &mut x, &session.author, Weight::Strong, ds.cs.neutral.text_high());
-        paint_seg(ui, &mut x, verb, Weight::Regular, ds.cs.neutral.text_low());
-        paint_seg(ui, &mut x, display_name, Weight::Strong, ds.cs.neutral.text_high());
+                let ground = if resp.hovered() {
+                    let rad = ds.el().corner.control_radius(row_h).min(8.0).round() as u8;
+                    let fill = ds.cs.neutral.ui_bg_hover();
+                    ui.painter()
+                        .rect_filled(row_r.expand2(vec2(8.0, 0.0)), CornerRadius::same(rad), fill);
+                    fill
+                } else {
+                    ds.cs.neutral.app_bg()
+                };
 
-        if !session.rel_path.is_empty() {
-            let crumb = format!(" · {}", session.rel_path);
-            paint_seg(ui, &mut x, &crumb, Weight::Regular, ds.cs.muted_text);
-        }
-        if let Some(dur) = format_session_duration(session.started_at_ms, session.ended_at_ms) {
-            let dur_s = format!(" · {dur}");
-            paint_seg(ui, &mut x, &dur_s, Weight::Regular, ds.cs.muted_text);
-        }
-        if session.lines_added > 0 {
-            let add_s = format!("  +{}", session.lines_added);
-            paint_seg(ui, &mut x, &add_s, Weight::Strong, ds.cs.success().text_low());
-        }
-        if session.lines_removed > 0 {
-            let del_s = format!(" -{}", session.lines_removed);
-            paint_seg(ui, &mut x, &del_s, Weight::Strong, ds.cs.danger().text_low());
-        }
+                let cy = row_r.center().y;
+                let mut x = row_r.left() + 4.0;
 
-        if resp.clicked() {
-            queue.push(A::OpenFileHistory {
-                id: session.file_id,
-                from: session.from_seq,
-                to: session.to_seq,
-            });
+                // 1) Collaborator `O1` ring avatar using canonical `username_color`.
+                paint_username_ring_avatar(ui, ds, pos2(x + 10.0, cy), 10.0, &session.author, ground);
+                x += 28.0;
+
+                // 2) File icon painted in its effective file color.
+                let file_ds = ds.with_file_color(session.file_color);
+                let file_icon = ds::file_icon_for(&session.file_name, false, false);
+                paint_vault_icon(
+                    ui,
+                    pos2(x + 8.0, cy),
+                    15.0,
+                    file_icon,
+                    ds.el(),
+                    &file_ds.cs,
+                    false,
+                    None,
+                );
+                x += 24.0;
+
+                // Right-aligned timestamp first so we know exact remaining width for the summary.
+                let ts_label = relative_modified(session.ended_at_ms);
+                let (tsh, tm) = prepare_custom(
+                    ui.ctx(),
+                    &ts_label,
+                    11.5,
+                    16.0,
+                    Weight::Regular,
+                    ds.cs.muted_text,
+                    110.0,
+                    1,
+                    false,
+                    false,
+                );
+                let ts_x = row_r.right() - tm.box_rect.width() - 4.0;
+                paint_on_baseline(ui.painter(), tsh, tm, ts_x, cy + tm.ascender_h * 0.5);
+
+                // Main summary line: `<author> edited <file> · <rel_path> · <duration> +N -M`
+                let max_summary_right = (ts_x - 12.0).max(x + 40.0);
+                let display_name = display_file_name(&session.file_name);
+                let verb = if session.is_legacy { " updated " } else { " edited " };
+
+                let paint_seg = |ui: &Ui, cur_x: &mut f32, text: &str, weight: Weight, col: Color32| {
+                    let rem = (max_summary_right - *cur_x).max(0.0);
+                    if rem < 10.0 || text.is_empty() {
+                        return;
+                    }
+                    let (sh, m) = prepare_custom(
+                        ui.ctx(),
+                        text,
+                        13.0,
+                        18.0,
+                        weight,
+                        col,
+                        rem,
+                        1,
+                        false,
+                        false,
+                    );
+                    paint_on_baseline(ui.painter(), sh, m, *cur_x, cy + m.ascender_h * 0.5);
+                    *cur_x += m.box_rect.width();
+                };
+
+                paint_seg(ui, &mut x, &session.author, Weight::Strong, ds.cs.neutral.text_high());
+                paint_seg(ui, &mut x, verb, Weight::Regular, ds.cs.neutral.text_low());
+                paint_seg(ui, &mut x, display_name, Weight::Strong, ds.cs.neutral.text_high());
+
+                if !session.rel_path.is_empty() {
+                    let crumb = format!(" · {}", session.rel_path);
+                    paint_seg(ui, &mut x, &crumb, Weight::Regular, ds.cs.muted_text);
+                }
+                if let Some(dur) = format_session_duration(session.started_at_ms, session.ended_at_ms)
+                {
+                    let dur_s = format!(" · {dur}");
+                    paint_seg(ui, &mut x, &dur_s, Weight::Regular, ds.cs.muted_text);
+                }
+                if session.lines_added > 0 {
+                    let add_s = format!("  +{}", session.lines_added);
+                    paint_seg(ui, &mut x, &add_s, Weight::Strong, ds.cs.success().text_low());
+                }
+                if session.lines_removed > 0 {
+                    let del_s = format!(" -{}", session.lines_removed);
+                    paint_seg(ui, &mut x, &del_s, Weight::Strong, ds.cs.danger().text_low());
+                }
+
+                if resp.clicked() {
+                    queue.push(A::OpenFileHistory {
+                        id: session.file_id,
+                        from: session.from_seq,
+                        to: session.to_seq,
+                    });
+                }
+            }
         }
     }
 }
@@ -1393,5 +1532,54 @@ mod tests {
 
         assert_eq!(legend[0].name, "Secrets");
         assert_eq!(legend[0].total_edits, 9);
+    }
+
+    #[test]
+    fn timeline_layout_tracks_monotonic_bounds_and_day_filter() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let yday = today - ChronoDuration::days(1);
+        let mk_ts = |d: NaiveDate, h: u32| {
+            Local
+                .from_local_datetime(&d.and_hms_opt(h, 0, 0).unwrap())
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+        let mk = |ts| ActivitySession {
+            file_id: Uuid::from_u128(1),
+            file_name: "doc.md".into(),
+            rel_path: "Sub".into(),
+            author: "travis".into(),
+            from_seq: Some(1),
+            to_seq: Some(2),
+            started_at_ms: ts,
+            ended_at_ms: ts,
+            edit_count: 1,
+            lines_added: 1,
+            lines_removed: 0,
+            governing_folder_id: Uuid::from_u128(2),
+            governing_folder_name: "Sub".into(),
+            governing_folder_color: None,
+            file_color: None,
+            is_legacy: false,
+        };
+
+        let sessions = vec![mk(mk_ts(today, 14)), mk(mk_ts(today, 10)), mk(mk_ts(yday, 9))];
+        let dates: Vec<Option<NaiveDate>> = vec![Some(today), Some(today), Some(yday)];
+
+        let full = TimelineLayout::build(&sessions, &dates, today, None);
+        assert_eq!(full.rows.len(), 6); // 2 day headers + 1 separator + 3 sessions
+        assert!(matches!(full.rows[3].kind, TimelineRowKind::Separator));
+        let mut cursor = 0.0_f32;
+        for row in &full.rows {
+            assert!(row.y >= cursor, "timeline rows must be strictly monotonic");
+            assert!(row.height > 0.0);
+            cursor = row.y + row.height;
+        }
+        assert!((full.total_height - cursor).abs() < 0.01);
+
+        let filtered = TimelineLayout::build(&sessions, &dates, today, Some(yday));
+        assert_eq!(filtered.rows.len(), 2); // 1 day header + 1 session
+        assert!(matches!(filtered.rows[1].kind, TimelineRowKind::Session(2)));
     }
 }

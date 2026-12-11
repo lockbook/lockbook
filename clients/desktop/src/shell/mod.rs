@@ -169,6 +169,8 @@ pub struct ShellApp {
     pub recents_cache: RecentsCache,
     /// Derived Shared lists; same epoch rule.
     pub shared_cache: SharedCache,
+    /// Cached flattened sidebar tree rows; rebuilt only on epoch / expand / archive changes.
+    pub tree_flat_cache: tree::TreeFlatCache,
     theme_applied: bool,
     /// Debounced per-file sync dots (Files tree only).
     pub sync_dots: sync_dots::SyncDots,
@@ -299,6 +301,7 @@ impl Default for ShellApp {
             lb_rx: None,
             recents_cache: RecentsCache::default(),
             shared_cache: SharedCache::default(),
+            tree_flat_cache: tree::TreeFlatCache::default(),
             theme_applied: false,
             sync_dots: sync_dots::SyncDots::default(),
             sync_footer: footer::SyncFooterState::default(),
@@ -593,6 +596,7 @@ impl ShellApp {
             self.sync_footer.popover_open = false;
             sheets::show_modals(self, ctx, &t, &mut queue);
         }
+        ds::set_sync_popover_open(ctx, self.sync_footer.popover_open);
 
         if self.modal.is_some() || self.command_palette.is_modal() {
             ctx.root_ui(|root| root.disable());
@@ -744,11 +748,35 @@ impl ShellApp {
             ),
             Command::new(
                 CommandId::AppNewNote,
-                "New Note…",
+                "New Note",
                 Some(phosphor::NOTE_PENCIL),
                 true,
-                "create new note document",
+                "create new note document markdown",
                 A::Create,
+            ),
+            Command::new(
+                CommandId::AppNewThread,
+                "New Thread",
+                Some(phosphor::CHATS),
+                true,
+                "create new thread agent chat session",
+                A::OpenCreateKind(action::CreateKind::Thread),
+            ),
+            Command::new(
+                CommandId::AppNewFolder,
+                "New Folder",
+                Some(phosphor::FOLDER_PLUS),
+                false,
+                "create new folder directory",
+                A::OpenCreateKind(action::CreateKind::Folder),
+            ),
+            Command::new(
+                CommandId::AppNewDrawing,
+                "New Drawing",
+                Some(phosphor::PAINT_BRUSH),
+                false,
+                "create new drawing sketch canvas svg",
+                A::OpenCreateKind(action::CreateKind::Drawing),
             ),
             Command::new(
                 CommandId::ViewToggleSidebar,
@@ -1613,9 +1641,18 @@ impl ShellApp {
         {
             let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
             // Global chrome shortcuts — safe while editing.
-            // Check shifted chords (e.g. `⌘⇧T` formatting bar) before unshifted `⌘T`!
+            // Check shifted chords (e.g. `⌘⇧N` new thread, `⌘⇧T` formatting bar) before unshifted!
             if keymap.consume(ctx, commands::CommandId::ViewToggleFormattingBar) {
                 self.queue.push(A::ToggleFormattingBar);
+            }
+            if keymap.consume(ctx, commands::CommandId::AppNewThread) {
+                self.queue.push(A::OpenCreateKind(action::CreateKind::Thread));
+            }
+            if keymap.consume(ctx, commands::CommandId::AppNewFolder) {
+                self.queue.push(A::OpenCreateKind(action::CreateKind::Folder));
+            }
+            if keymap.consume(ctx, commands::CommandId::AppNewDrawing) {
+                self.queue.push(A::OpenCreateKind(action::CreateKind::Drawing));
             }
             if keymap.consume(ctx, commands::CommandId::AppNewNote) {
                 self.queue.push(A::Create);

@@ -152,7 +152,16 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::ToggleSidecar => {
-            if app
+            let history_doc = app.session.ready().and_then(|r| match r.workspace.current_dest() {
+                Some(Destination::FileHistory { id, .. }) => Some(*id),
+                _ => None,
+            });
+            if let Some(id) = history_doc {
+                open_documents(app, ctx, &[id], false);
+                app.comments.sidecar_open = true;
+                app.comments.active_tab =
+                    crate::components::domain::comments::SidecarTab::Outline;
+            } else if app
                 .session
                 .ready()
                 .and_then(|r| r.workspace.current_tab_markdown())
@@ -749,6 +758,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::ShareRemove(user) => share_remove(app, &user),
         A::OpenCreate { folder, alongside, is_folder } => {
             let kind = if is_folder { CreateKind::Folder } else { CreateKind::Note };
+            instant_create(app, ctx, folder, alongside, kind);
+        }
+        A::CreateAt { folder, alongside, kind } => {
             instant_create(app, ctx, folder, alongside, kind);
         }
         A::CreateSetKind(kind) => {
@@ -1698,6 +1710,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::OpenFileHistory { id, from, to } => {
             app.workspace_view = None;
+            app.comments.close();
             app.blur_sidebar(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.open_file_history(id, from, to, false);
@@ -1845,7 +1858,16 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             crate::components::domain::attachments::toggle_popover(ctx, doc_id);
         }
         A::ToggleComments => {
-            if app
+            let history_doc = app.session.ready().and_then(|r| match r.workspace.current_dest() {
+                Some(Destination::FileHistory { id, .. }) => Some(*id),
+                _ => None,
+            });
+            if let Some(id) = history_doc {
+                open_documents(app, ctx, &[id], false);
+                app.comments.sidecar_open = true;
+                app.comments.active_tab =
+                    crate::components::domain::comments::SidecarTab::Comments;
+            } else if app
                 .session
                 .ready()
                 .and_then(|r| r.workspace.current_tab_markdown())
@@ -1988,12 +2010,23 @@ fn instant_create(
 
         let active_folder_tab: Option<Uuid> = match r.workspace.current_dest() {
             Some(Destination::Search(st))
-                if st.browse == workspace_rs::search::BrowseMode::Folder =>
+                if matches!(
+                    st.browse,
+                    workspace_rs::search::BrowseMode::Folder
+                        | workspace_rs::search::BrowseMode::FolderActivity
+                ) =>
             {
                 if st.scope_path.is_empty() {
                     Some(root)
                 } else {
                     files.by_path(&st.scope_path).map(|f| f.id).or(Some(root))
+                }
+            }
+            Some(Destination::MindMap(id)) => {
+                if files.get_by_id(*id).is_some_and(|f| f.is_folder()) {
+                    Some(*id)
+                } else {
+                    None
                 }
             }
             _ => None,

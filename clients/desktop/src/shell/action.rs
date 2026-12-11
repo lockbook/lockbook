@@ -403,6 +403,11 @@ pub enum Action {
         alongside: Option<Uuid>,
         is_folder: bool,
     },
+    CreateAt {
+        folder: Option<Uuid>,
+        alongside: Option<Uuid>,
+        kind: CreateKind,
+    },
     CreateSetKind(CreateKind),
     CreateSetLoc(CreateLoc),
     /// Expand/collapse the full folder browser under Location.
@@ -719,6 +724,7 @@ impl Action {
             Self::ShareUnstage(_) => "ShareUnstage",
             Self::ShareRemove(_) => "ShareRemove",
             Self::OpenCreate { .. } => "OpenCreate",
+            Self::CreateAt { .. } => "CreateAt",
             Self::CreateSetKind(_) => "CreateSetKind",
             Self::CreateSetLoc(_) => "CreateSetLoc",
             Self::CreateSetPicking(_) => "CreateSetPicking",
