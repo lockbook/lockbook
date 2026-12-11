@@ -709,8 +709,20 @@ fn load_attachments_snapshot(
 
     for item in inputs {
         let is_img = is_image_attachment(&item.name);
-        let need_bytes = item.cached_size_bytes == 0 || (is_img && item.cached_size_bytes as usize <= MAX_THUMB_BYTES);
+        let is_thread = DocType::from_name(&item.name) == DocType::Thread;
+        let need_bytes = item.cached_size_bytes == 0
+            || is_thread
+            || (is_img && item.cached_size_bytes as usize <= MAX_THUMB_BYTES);
         let bytes = if need_bytes { core.read_document(item.id).ok() } else { None };
+        // Also exclude any `.thread` attachment containing a comment `Anchor` line,
+        // even if it doesn't follow the `.comment-<uuid>.thread` naming convention.
+        if is_thread
+            && bytes
+                .as_deref()
+                .is_some_and(|b| lb::model::thread::Buffer::new(b).anchor().is_some())
+        {
+            continue;
+        }
         let size_bytes = bytes
             .as_ref()
             .map(|b| b.len() as u64)

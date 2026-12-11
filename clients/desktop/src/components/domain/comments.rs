@@ -1,13 +1,14 @@
-//! `U1` Document Comments & Unified Multi-Mode Right Sidecar (`Outline | Comments`).
+//! `U1` Document & Thread Comments + Unified Multi-Mode Right Sidecar (`Outline | Comments`).
 //!
-//! - Attachment-backed storage: each comment thread is stored as `.comment-<uuid>.lbcomment`
-//!   inside the document's companion attachment folder (reusing `AT1`'s hidden companion folder
-//!   and `dev_sidecar` `attachment_of` bridge — never touching `lb-rs`'s `ATTACHMENTS_FOLDERS`).
-//! - Zero UI-thread IO: off-thread [`CommentsCache`] loads/parses `.lbcomment` files and
-//!   persists creates/replies/resolves asynchronously while updating optimistic state immediately.
-//! - W3C Text-Fragment anchors (`Fragment::TextFragment`): survives edits gracefully, highlights
-//!   in warm amber inside the Markdown canvas, and offers an unboxed `Original text changed ·
-//!   View at #seq →` (`Destination::FileHistory`) link when anchored text was edited away.
+//! - Append-only `.thread` JSONL storage: each comment thread is stored as
+//!   `.comment-<uuid>.thread` inside the subject file's companion attachment folder
+//!   (so `lb-rs` sync automatically merges concurrent replies via `thread::Buffer::merge`!),
+//!   with graceful read fallback & upgrade for legacy `.comment-<uuid>.lbcomment` files.
+//! - Zero UI-thread IO: off-thread [`CommentsCache`] loads/parses comment threads and
+//!   appends new `Line`s via `Buffer::merge` asynchronously while updating optimistic state.
+//! - W3C Text-Fragment anchors (`Fragment::TextFragment`) for Markdown docs and permanent
+//!   turn anchors (`CommentTarget::ThreadMessage` / `Fragment::Message`) for `.thread` files,
+//!   with `ShadowHistoryStore` fallback for `created_at_seq` on v1 vaults.
 //! - `U1` GitHub Pure-Whitespace Aside: zero wall, zero tint, zero boxed cards — separated from
 //!   prose by a `48pt` horizontal whitespace gutter (falling back to a `24pt`-inset `1px`
 //!   vertical breath-rule only when too narrow for a `32pt` gutter).
@@ -25,6 +26,7 @@ use lb::Uuid;
 use lb::blocking::Lb;
 use lb::model::file::File;
 use lb::model::file_metadata::FileType;
+use lb::model::thread::{Body as ThreadBody, Buffer as ThreadBuffer, CommentTarget, Line as ThreadLine};
 use serde::{Deserialize, Serialize};
 use workspace_rs::tab::markdown_editor::{CommentSpanHighlight, OutlineHeading};
 use workspace_rs::tab::{Fragment, build_text_fragment, resolve_text_fragment};
@@ -43,9 +45,11 @@ use crate::components::ds::{
 use crate::components::{STROKE_HAIRLINE, phosphor};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
+use crate::shell::shadow_history::ShadowHistoryStore;
 
 pub const COMMENT_FILE_PREFIX: &str = ".comment-";
-pub const COMMENT_FILE_EXT: &str = ".lbcomment";
+pub const COMMENT_FILE_EXT: &str = ".thread";
+pub const LEGACY_COMMENT_FILE_EXT: &str = ".lbcomment";
 
 const SIDECAR_TARGET_W: f32 = 312.0;
 const SIDECAR_MIN_W: f32 = 256.0;
@@ -62,27 +66,58 @@ const OTHER_BUBBLE_CORNERS: CornerRadius = CornerRadius { nw: 12, ne: 12, sw: 4,
 // Data Model & Pure Anchor / Sorting Helpers
 // ---------------------------------------------------------------------------
 
-/// Canonical filename for a comment thread inside a document's companion attachment folder.
+/// Canonical filename for a comment thread inside a subject file's companion attachment folder.
 pub fn comment_attachment_filename(thread_id: Uuid) -> String {
     format!("{COMMENT_FILE_PREFIX}{thread_id}{COMMENT_FILE_EXT}")
 }
 
-/// True when `name` is an internal `.lbcomment` thread file that must be hidden
-/// from user-facing media attachment counts and popovers.
+/// True when `name` is an internal comment thread file (`.comment-*.thread` or
+/// legacy `*.lbcomment`) that must be hidden from user-facing `[📎 N]` media attachments.
 pub fn is_comment_attachment_name(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with(COMMENT_FILE_EXT)
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(LEGACY_COMMENT_FILE_EXT)
+        || (lower.starts_with(COMMENT_FILE_PREFIX) && lower.ends_with(COMMENT_FILE_EXT))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommentAnchor {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    pub text_start: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text_end: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix: Option<String>,
-    pub display_quote: String,
+fn is_legacy_comment_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(LEGACY_COMMENT_FILE_EXT)
+}
+
+fn parse_comment_thread_id_from_name(name: &str) -> Option<Uuid> {
+    let rest = name
+        .strip_prefix(COMMENT_FILE_PREFIX)
+        .or_else(|| name.strip_prefix(".COMMENT-"))?;
+    let stem = rest
+        .strip_suffix(COMMENT_FILE_EXT)
+        .or_else(|| rest.strip_suffix(LEGACY_COMMENT_FILE_EXT))?;
+    Uuid::parse_str(stem).ok()
+}
+
+fn local_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "desktop".to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommentAnchor {
+    /// W3C Text-Fragment anchor inside a Markdown document.
+    TextFragment {
+        prefix: Option<String>,
+        text_start: String,
+        text_end: Option<String>,
+        suffix: Option<String>,
+        display_quote: String,
+    },
+    /// Turn anchor inside a `.thread` conversation.
+    ThreadMessage {
+        turn: Uuid,
+        quote_offset: Option<usize>,
+        display_quote: String,
+    },
 }
 
 impl CommentAnchor {
@@ -100,47 +135,97 @@ impl CommentAnchor {
             Fragment::TextFragment { prefix, text_start, text_end, suffix }
                 if !text_start.is_empty() =>
             {
-                Some(Self { prefix, text_start, text_end, suffix, display_quote })
+                Some(Self::TextFragment { prefix, text_start, text_end, suffix, display_quote })
             }
             _ => None,
         }
     }
 
-    /// Resolve this anchor against current `doc` text into a UTF-8 byte range.
-    /// Returns `None` when the anchored text was edited away or deleted.
-    pub fn resolve(&self, doc: &str) -> Option<Range<usize>> {
-        resolve_text_fragment(
-            doc,
-            self.prefix.as_deref(),
-            &self.text_start,
-            self.text_end.as_deref(),
-            self.suffix.as_deref(),
-        )
+    /// Anchor a comment thread to a specific turn (`Start.turn`) in a `.thread` file.
+    pub fn for_thread_turn(turn: Uuid, raw_quote: &str, quote_offset: Option<usize>) -> Self {
+        Self::ThreadMessage {
+            turn,
+            quote_offset,
+            display_quote: compact_quote(raw_quote, 120),
+        }
     }
 
-    /// Convert back to a W3C [`Fragment::TextFragment`] for deep-linking or reveal.
+    /// Resolve a Markdown text-fragment anchor against current `doc` text into a UTF-8 byte range.
+    /// Returns `None` for non-text anchors or when the anchored text was edited away or deleted.
+    pub fn resolve(&self, doc: &str) -> Option<Range<usize>> {
+        match self {
+            Self::TextFragment { prefix, text_start, text_end, suffix, .. } => {
+                resolve_text_fragment(
+                    doc,
+                    prefix.as_deref(),
+                    text_start,
+                    text_end.as_deref(),
+                    suffix.as_deref(),
+                )
+            }
+            Self::ThreadMessage { .. } => None,
+        }
+    }
+
+    pub fn turn_id(&self) -> Option<Uuid> {
+        match self {
+            Self::ThreadMessage { turn, .. } => Some(*turn),
+            Self::TextFragment { .. } => None,
+        }
+    }
+
+    pub fn display_quote(&self) -> &str {
+        match self {
+            Self::TextFragment { display_quote, .. }
+            | Self::ThreadMessage { display_quote, .. } => display_quote.as_str(),
+        }
+    }
+
+    /// Convert back to a deep-link [`Fragment`] (`Fragment::TextFragment` or `Fragment::Message`).
     pub fn to_fragment(&self) -> Fragment {
-        Fragment::TextFragment {
-            prefix: self.prefix.clone(),
-            text_start: self.text_start.clone(),
-            text_end: self.text_end.clone(),
-            suffix: self.suffix.clone(),
+        match self {
+            Self::TextFragment { prefix, text_start, text_end, suffix, .. } => {
+                Fragment::TextFragment {
+                    prefix: prefix.clone(),
+                    text_start: text_start.clone(),
+                    text_end: text_end.clone(),
+                    suffix: suffix.clone(),
+                }
+            }
+            Self::ThreadMessage { turn, display_quote, .. } => Fragment::Message {
+                id: turn.to_string(),
+                quote: (!display_quote.is_empty()).then(|| display_quote.clone()),
+            },
+        }
+    }
+
+    fn to_thread_target(&self) -> (CommentTarget, String) {
+        match self {
+            Self::TextFragment { prefix, text_start, text_end, suffix, display_quote } => (
+                CommentTarget::TextFragment {
+                    text_start: text_start.clone(),
+                    text_end: text_end.clone(),
+                    prefix: prefix.clone(),
+                    suffix: suffix.clone(),
+                },
+                display_quote.clone(),
+            ),
+            Self::ThreadMessage { turn, quote_offset, display_quote } => (
+                CommentTarget::ThreadMessage { turn: *turn, quote_offset: *quote_offset },
+                display_quote.clone(),
+            ),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommentThread {
     pub id: Uuid,
     pub doc_id: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<CommentAnchor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_seq: Option<u64>,
     pub created_at_ms: i64,
-    #[serde(default)]
     pub resolved: bool,
-    #[serde(default)]
     pub messages: Vec<CommentMessage>,
 }
 
@@ -150,6 +235,197 @@ pub struct CommentMessage {
     pub author: String,
     pub timestamp_ms: i64,
     pub body: String,
+}
+
+/// Legacy `.comment-<uuid>.lbcomment` single-JSON-blob schema kept for seamless read fallback.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct LegacyCommentAnchor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
+    text_start: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text_end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suffix: Option<String>,
+    display_quote: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct LegacyCommentThread {
+    id: Uuid,
+    doc_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<LegacyCommentAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at_seq: Option<u64>,
+    created_at_ms: i64,
+    #[serde(default)]
+    resolved: bool,
+    #[serde(default)]
+    messages: Vec<CommentMessage>,
+}
+
+impl From<LegacyCommentThread> for CommentThread {
+    fn from(legacy: LegacyCommentThread) -> Self {
+        Self {
+            id: legacy.id,
+            doc_id: legacy.doc_id,
+            anchor: legacy.anchor.map(|a| CommentAnchor::TextFragment {
+                prefix: a.prefix,
+                text_start: a.text_start,
+                text_end: a.text_end,
+                suffix: a.suffix,
+                display_quote: a.display_quote,
+            }),
+            created_at_seq: legacy.created_at_seq,
+            created_at_ms: legacy.created_at_ms,
+            resolved: legacy.resolved,
+            messages: legacy.messages,
+        }
+    }
+}
+
+/// Encode a full [`CommentThread`] as append-only `.thread` JSONL lines (`Anchor`, `Message`..., optional `Resolved`).
+pub fn encode_comment_thread_as_jsonl(
+    thread: &CommentThread, author: &str, device: &str,
+) -> Vec<u8> {
+    let mut buf = ThreadBuffer::default();
+    for line in thread_creation_lines(thread, author, device) {
+        buf.push(line);
+    }
+    buf.serialize()
+}
+
+fn thread_creation_lines(thread: &CommentThread, author: &str, device: &str) -> Vec<ThreadLine> {
+    let mut lines = Vec::with_capacity(thread.messages.len() + 2);
+    let (target, quote) = match &thread.anchor {
+        Some(a) => a.to_thread_target(),
+        None => (CommentTarget::Document, String::new()),
+    };
+    let anchor_by = thread
+        .messages
+        .first()
+        .map(|m| m.author.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(author)
+        .to_string();
+    lines.push(ThreadLine {
+        id: thread.id,
+        ts: thread.created_at_ms,
+        by: anchor_by,
+        device: device.to_string(),
+        body: ThreadBody::Anchor {
+            target,
+            quote,
+            created_at_seq: thread.created_at_seq,
+        },
+    });
+    for msg in &thread.messages {
+        lines.push(ThreadLine {
+            id: msg.id,
+            ts: msg.timestamp_ms,
+            by: msg.author.clone(),
+            device: device.to_string(),
+            body: ThreadBody::Message { text: msg.body.clone() },
+        });
+    }
+    if thread.resolved {
+        lines.push(ThreadLine {
+            id: Uuid::new_v4(),
+            ts: thread
+                .messages
+                .last()
+                .map(|m| m.timestamp_ms)
+                .unwrap_or(thread.created_at_ms),
+            by: author.to_string(),
+            device: device.to_string(),
+            body: ThreadBody::Resolved { resolved: true },
+        });
+    }
+    lines
+}
+
+/// Append `new_lines` onto `existing_bytes` using `lb::model::thread::Buffer::merge` so
+/// concurrent replies from other devices are never clobbered or duplicated.
+pub fn merge_comment_lines(existing_bytes: &[u8], new_lines: &[ThreadLine]) -> Vec<u8> {
+    let mut delta = ThreadBuffer::default();
+    for line in new_lines {
+        delta.push(line.clone());
+    }
+    ThreadBuffer::merge(b"", &delta.serialize(), existing_bytes)
+}
+
+/// Parse a comment attachment file (`.comment-<uuid>.thread` JSONL or legacy `.lbcomment` JSON).
+pub fn parse_comment_bytes(doc_id: Uuid, filename: &str, bytes: &[u8]) -> Option<CommentThread> {
+    if is_legacy_comment_name(filename) {
+        return serde_json::from_slice::<LegacyCommentThread>(bytes)
+            .ok()
+            .map(|mut l| {
+                if l.doc_id.is_nil() {
+                    l.doc_id = doc_id;
+                }
+                CommentThread::from(l)
+            });
+    }
+
+    let buf = ThreadBuffer::new(bytes);
+    let anchor_line = buf.anchor();
+    let msg_lines = buf.messages();
+    if anchor_line.is_none() && msg_lines.is_empty() {
+        // Fallback: if a `.thread` file somehow holds legacy JSON (unlikely), try it;
+        // otherwise return None so ordinary agent `.thread` attachments are never misread.
+        return None;
+    }
+
+    let id = parse_comment_thread_id_from_name(filename)
+        .or_else(|| anchor_line.as_ref().map(|a| a.line.id))
+        .or_else(|| msg_lines.first().map(|m| m.line.id))?;
+
+    let (anchor, created_at_seq, created_at_ms) = match anchor_line {
+        Some(a) => {
+            let parsed_anchor = match a.target {
+                CommentTarget::Document => None,
+                CommentTarget::TextFragment { text_start, text_end, prefix, suffix } => {
+                    Some(CommentAnchor::TextFragment {
+                        prefix: prefix.clone(),
+                        text_start: text_start.clone(),
+                        text_end: text_end.clone(),
+                        suffix: suffix.clone(),
+                        display_quote: a.quote.to_string(),
+                    })
+                }
+                CommentTarget::ThreadMessage { turn, quote_offset } => {
+                    Some(CommentAnchor::ThreadMessage {
+                        turn: *turn,
+                        quote_offset: *quote_offset,
+                        display_quote: a.quote.to_string(),
+                    })
+                }
+            };
+            (parsed_anchor, a.created_at_seq, a.line.ts)
+        }
+        None => (None, None, msg_lines.first().map(|m| m.line.ts).unwrap_or(0)),
+    };
+
+    let messages: Vec<CommentMessage> = msg_lines
+        .into_iter()
+        .map(|m| CommentMessage {
+            id: m.line.id,
+            author: m.line.by.clone(),
+            timestamp_ms: m.line.ts,
+            body: m.text.to_string(),
+        })
+        .collect();
+
+    Some(CommentThread {
+        id,
+        doc_id,
+        anchor,
+        created_at_seq,
+        created_at_ms,
+        resolved: buf.is_resolved(),
+        messages,
+    })
 }
 
 /// Live anchor resolution state for a thread against the current document text.
@@ -282,8 +558,8 @@ struct CachedDocComments {
     epoch: u64,
     loading: bool,
     threads: Vec<CommentThread>,
-    /// `thread_id -> attachment File.id` for direct in-place rewrites.
-    file_ids: HashMap<Uuid, Uuid>,
+    /// `thread_id -> (attachment File.id, is_legacy_lbcomment)`.
+    file_ids: HashMap<Uuid, (Uuid, bool)>,
     /// Optimistic thread states waiting for off-thread persistence to finish.
     pending_writes: HashMap<Uuid, CommentThread>,
 }
@@ -327,8 +603,8 @@ impl CommentsCache {
             .count()
     }
 
-    /// Existing attachment file id for `thread_id`, if already persisted.
-    pub fn file_id_for(&self, doc_id: Uuid, thread_id: Uuid) -> Option<Uuid> {
+    /// Existing attachment file id + legacy flag for `thread_id`, if already persisted.
+    pub fn file_meta_for(&self, doc_id: Uuid, thread_id: Uuid) -> Option<(Uuid, bool)> {
         let guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .get(&doc_id)
@@ -349,7 +625,7 @@ impl CommentsCache {
         let mut guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(doc_id).or_default();
         if let Some((file_id, thread)) = persisted {
-            entry.file_ids.insert(thread_id, file_id);
+            entry.file_ids.insert(thread_id, (file_id, false));
             if let Some(existing) = entry.threads.iter_mut().find(|t| t.id == thread_id) {
                 *existing = thread.clone();
             } else {
@@ -386,13 +662,16 @@ impl CommentsCache {
             }
         }
 
-        // Read comment attachment file ids strictly from in-memory FileCache.
+        // Read candidate comment attachment file ids strictly from in-memory FileCache.
         let comment_files: Vec<(Uuid, String)> = {
             let files = ready.workspace.files.read().unwrap();
             files
                 .attachment_files(doc_id)
                 .into_iter()
-                .filter(|f| is_comment_attachment_name(&f.name))
+                .filter(|f| {
+                    is_comment_attachment_name(&f.name)
+                        || f.name.to_ascii_lowercase().ends_with(COMMENT_FILE_EXT)
+                })
                 .map(|f| (f.id, f.name.clone()))
                 .collect()
         };
@@ -423,15 +702,27 @@ impl CommentsCache {
         let spawned = std::thread::Builder::new()
             .name("comments-load".into())
             .spawn(move || {
-                let mut loaded_threads = Vec::new();
-                let mut file_ids = HashMap::new();
-                for (file_id, _name) in comment_files {
+                let mut by_id: HashMap<Uuid, (CommentThread, Uuid, bool)> = HashMap::new();
+                for (file_id, name) in comment_files {
+                    let is_legacy = is_legacy_comment_name(&name);
                     if let Ok(bytes) = core.read_document(file_id) {
-                        if let Ok(thread) = serde_json::from_slice::<CommentThread>(&bytes) {
-                            file_ids.insert(thread.id, file_id);
-                            loaded_threads.push(thread);
+                        if let Some(thread) = parse_comment_bytes(doc_id, &name, &bytes) {
+                            // Prefer `.thread` over legacy `.lbcomment` if both exist during migration.
+                            let replace = match by_id.get(&thread.id) {
+                                None => true,
+                                Some((_, _, existing_legacy)) => *existing_legacy && !is_legacy,
+                            };
+                            if replace {
+                                by_id.insert(thread.id, (thread, file_id, is_legacy));
+                            }
                         }
                     }
+                }
+                let mut loaded_threads = Vec::with_capacity(by_id.len());
+                let mut file_ids = HashMap::with_capacity(by_id.len());
+                for (tid, (thread, fid, is_legacy)) in by_id {
+                    file_ids.insert(tid, (fid, is_legacy));
+                    loaded_threads.push(thread);
                 }
                 {
                     let mut guard = docs.lock().unwrap_or_else(|e| e.into_inner());
@@ -464,54 +755,152 @@ fn merged_threads(
     by_id.into_values().collect()
 }
 
+/// Append-only comment write operation persisted off-thread via `thread::Buffer::merge`.
+#[derive(Clone, Debug)]
+pub enum CommentWriteOp {
+    Create {
+        thread: CommentThread,
+        author: String,
+        device: String,
+        capture_seq: bool,
+    },
+    AppendMessage {
+        thread_id: Uuid,
+        message: CommentMessage,
+        device: String,
+    },
+    SetResolved {
+        thread_id: Uuid,
+        resolved: bool,
+        author: String,
+        device: String,
+    },
+}
+
+impl CommentWriteOp {
+    fn thread_id(&self) -> Uuid {
+        match self {
+            Self::Create { thread, .. } => thread.id,
+            Self::AppendMessage { thread_id, .. } | Self::SetResolved { thread_id, .. } => {
+                *thread_id
+            }
+        }
+    }
+}
+
 /// Completion packet emitted by a background `"comments-write"` thread back to `ShellApp`.
 pub struct CommentWriteResult {
     pub doc_id: Uuid,
     pub thread_id: Uuid,
+    pub deleted_legacy_id: Option<Uuid>,
     pub result: Result<(File, File, CommentThread), String>,
 }
 
-/// Off-thread worker: persist a [`CommentThread`] as `.comment-<uuid>.lbcomment`
-/// inside `doc_id`'s companion attachment folder.
+/// Off-thread worker: append new `Line`s to `.comment-<uuid>.thread` inside `doc_id`'s
+/// companion attachment folder via `thread::Buffer::merge` (never blindly overwriting
+/// concurrent remote replies), upgrading any legacy `.lbcomment` file seamlessly.
 ///
 /// Must ONLY be called off the UI thread.
-fn persist_comment_thread_off_thread(
-    core: &Lb, doc_id: Uuid, mut thread: CommentThread, existing_file_id: Option<Uuid>,
-    known_folder_id: Option<Uuid>, capture_seq: bool,
-) -> Result<(File, File, CommentThread), String> {
-    let doc = core
-        .get_file_by_id(doc_id)
-        .map_err(|e| format!("Could not find note for comment: {e}"))?;
+fn persist_comment_op_off_thread(
+    core: &Lb, shadow_store: &ShadowHistoryStore, doc_id: Uuid, op: CommentWriteOp,
+    optimistic_fallback: CommentThread, existing_file: Option<(Uuid, bool)>,
+    known_folder_id: Option<Uuid>,
+) -> (Option<Uuid>, Result<(File, File, CommentThread), String>) {
+    let doc = match core.get_file_by_id(doc_id) {
+        Ok(d) => d,
+        Err(e) => return (None, Err(format!("Could not find file for comment: {e}"))),
+    };
     if !doc.is_document() {
-        return Err("Comments can only be added to documents".to_string());
+        return (None, Err("Comments can only be added to documents".to_string()));
     }
 
-    if capture_seq && thread.created_at_seq.is_none() {
-        thread.created_at_seq = core
-            .doc_history(doc_id)
-            .ok()
-            .and_then(|h| h.entries.last().map(|e| e.entry.seq));
-    }
-
-    let (folder, _) =
-        attachments::resolve_or_create_attachment_folder(core, &doc, known_folder_id)?;
-
-    let filename = comment_attachment_filename(thread.id);
-    let file = if let Some(fid) = existing_file_id {
-        match core.get_file_by_id(fid) {
-            Ok(f) => f,
-            Err(_) => find_or_create_comment_file(core, folder.id, &filename)?,
-        }
-    } else {
-        find_or_create_comment_file(core, folder.id, &filename)?
+    let (folder, _) = match attachments::resolve_or_create_attachment_folder(core, &doc, known_folder_id) {
+        Ok(f) => f,
+        Err(e) => return (None, Err(e)),
     };
 
-    let bytes = serde_json::to_vec_pretty(&thread)
-        .map_err(|e| format!("Could not serialize comment thread: {e}"))?;
-    core.write_document(file.id, &bytes)
-        .map_err(|e| format!("Could not save comment thread: {e}"))?;
+    let thread_id = op.thread_id();
+    let filename = comment_attachment_filename(thread_id);
 
-    Ok((folder, file, thread))
+    // If an existing file is already `.thread`, reuse it; if it was legacy `.lbcomment`,
+    // migrate its lines into a new `.comment-<uuid>.thread` file and clean up the legacy blob.
+    let (legacy_id_to_migrate, file) = match existing_file {
+        Some((fid, false)) => match core.get_file_by_id(fid) {
+            Ok(f) => (None, f),
+            Err(_) => match find_or_create_comment_file(core, folder.id, &filename) {
+                Ok(f) => (None, f),
+                Err(e) => return (None, Err(e)),
+            },
+        },
+        Some((legacy_fid, true)) => match find_or_create_comment_file(core, folder.id, &filename) {
+            Ok(f) => (Some(legacy_fid), f),
+            Err(e) => return (None, Err(e)),
+        },
+        None => match find_or_create_comment_file(core, folder.id, &filename) {
+            Ok(f) => (None, f),
+            Err(e) => return (None, Err(e)),
+        },
+    };
+
+    // Read current bytes on disk so we merge append-only rather than blind-overwriting.
+    let mut existing_bytes = core.read_document(file.id).unwrap_or_default();
+    if existing_bytes.is_empty() {
+        if let Some(legacy_fid) = legacy_id_to_migrate {
+            if let Ok(legacy_bytes) = core.read_document(legacy_fid) {
+                if let Some(legacy_thread) = parse_comment_bytes(doc_id, LEGACY_COMMENT_FILE_EXT, &legacy_bytes) {
+                    let author = legacy_thread
+                        .messages
+                        .first()
+                        .map(|m| m.author.as_str())
+                        .unwrap_or("unknown");
+                    existing_bytes = encode_comment_thread_as_jsonl(&legacy_thread, author, &local_device_name());
+                }
+            }
+        }
+    }
+
+    let new_lines: Vec<ThreadLine> = match op {
+        CommentWriteOp::Create { mut thread, author, device, capture_seq } => {
+            if capture_seq && thread.created_at_seq.is_none() {
+                thread.created_at_seq = core
+                    .doc_history(doc_id)
+                    .ok()
+                    .and_then(|h| h.entries.last().map(|e| e.entry.seq))
+                    .or_else(|| shadow_store.load_records(doc_id).last().map(|r| r.seq));
+            }
+            thread_creation_lines(&thread, &author, &device)
+        }
+        CommentWriteOp::AppendMessage { message, device, .. } => vec![ThreadLine {
+            id: message.id,
+            ts: message.timestamp_ms,
+            by: message.author,
+            device,
+            body: ThreadBody::Message { text: message.body },
+        }],
+        CommentWriteOp::SetResolved { resolved, author, device, .. } => vec![ThreadLine {
+            id: Uuid::new_v4(),
+            ts: now_unix_ms(),
+            by: author,
+            device,
+            body: ThreadBody::Resolved { resolved },
+        }],
+    };
+
+    let merged_bytes = merge_comment_lines(&existing_bytes, &new_lines);
+    if let Err(e) = core.write_document(file.id, &merged_bytes) {
+        return (None, Err(format!("Could not save comment thread: {e}")));
+    }
+
+    let mut deleted_legacy_id = None;
+    if let Some(legacy_fid) = legacy_id_to_migrate {
+        if legacy_fid != file.id && core.delete_file(&legacy_fid).is_ok() {
+            deleted_legacy_id = Some(legacy_fid);
+        }
+    }
+
+    let persisted = parse_comment_bytes(doc_id, &filename, &merged_bytes)
+        .unwrap_or(optimistic_fallback);
+    (deleted_legacy_id, Ok((folder, file, persisted)))
 }
 
 fn find_or_create_comment_file(core: &Lb, folder_id: Uuid, filename: &str) -> Result<File, String> {
@@ -645,19 +1034,20 @@ impl CommentsState {
     }
 }
 
-/// Spawn an off-thread comment persistence job after applying optimistic state.
-pub fn submit_thread_write(
-    app: &mut ShellApp, ctx: &egui::Context, doc_id: Uuid, thread: CommentThread,
-    capture_seq: bool,
+/// Spawn an off-thread append-only comment write job after applying optimistic state.
+pub fn submit_comment_op(
+    app: &mut ShellApp, ctx: &egui::Context, doc_id: Uuid, op: CommentWriteOp,
+    optimistic: CommentThread,
 ) {
-    let thread_id = thread.id;
-    app.comments.cache.apply_optimistic(doc_id, thread.clone());
+    let thread_id = op.thread_id();
+    app.comments.cache.apply_optimistic(doc_id, optimistic.clone());
 
     let Some(ready) = app.session.ready() else {
         return;
     };
     let core = ready.workspace.core.clone();
-    let existing_file_id = app.comments.cache.file_id_for(doc_id, thread_id);
+    let shadow_store = app.shadow_history_store();
+    let existing_file = app.comments.cache.file_meta_for(doc_id, thread_id);
     let known_folder_id = {
         let files = ready.workspace.files.read().unwrap();
         attachments::companion_attachment_folder(
@@ -672,15 +1062,16 @@ pub fn submit_thread_write(
     let spawned = std::thread::Builder::new()
         .name("comments-write".into())
         .spawn(move || {
-            let result = persist_comment_thread_off_thread(
+            let (deleted_legacy_id, result) = persist_comment_op_off_thread(
                 &core,
+                &shadow_store,
                 doc_id,
-                thread,
-                existing_file_id,
+                op,
+                optimistic,
+                existing_file,
                 known_folder_id,
-                capture_seq,
             );
-            let _ = tx.send(CommentWriteResult { doc_id, thread_id, result });
+            let _ = tx.send(CommentWriteResult { doc_id, thread_id, deleted_legacy_id, result });
             ctx.request_repaint();
         });
     if spawned.is_ok() {
@@ -711,8 +1102,12 @@ pub fn poll_comment_workers(app: &mut ShellApp, ctx: &egui::Context) {
     let mut settings_changed = false;
     let mut sidecar_folders: Vec<(Uuid, Uuid)> = Vec::new();
     let mut created_files: Vec<File> = Vec::new();
+    let mut deleted_legacy_ids: Vec<Uuid> = Vec::new();
 
     for packet in completed {
+        if let Some(legacy_id) = packet.deleted_legacy_id {
+            deleted_legacy_ids.push(legacy_id);
+        }
         match packet.result {
             Ok((folder, file, thread)) => {
                 if app
@@ -757,12 +1152,18 @@ pub fn poll_comment_workers(app: &mut ShellApp, ctx: &egui::Context) {
             }
         }
     }
-    if !created_files.is_empty() {
+    if !created_files.is_empty() || !deleted_legacy_ids.is_empty() {
         if let Some(r) = app.session.ready_mut() {
             {
                 let mut files = r.workspace.files.write().unwrap();
                 for f in created_files {
                     files.insert_created_file(f);
+                }
+                if !deleted_legacy_ids.is_empty() {
+                    let updated = files.after(&workspace_rs::file_cache::Change::Delete {
+                        ids: deleted_legacy_ids,
+                    });
+                    files.replace(updated);
                 }
             }
             crate::shell::ops::note_files_changed(r);
@@ -1018,7 +1419,7 @@ pub fn show_for_markdown(
 
     let mut jump_to_range: Option<Range<usize>> = None;
     let mut jump_to_heading: Option<(String, (lb::model::text::offset_types::Grapheme, lb::model::text::offset_types::Grapheme))> = None;
-    let mut pending_write: Option<(CommentThread, bool)> = None;
+    let mut pending_write: Option<(CommentWriteOp, CommentThread)> = None;
 
     ui.scope_builder(UiBuilder::new().max_rect(sidecar_rect), |ui| {
         ui.set_clip_rect(sidecar_rect.intersect(ui.clip_rect()));
@@ -1099,8 +1500,8 @@ pub fn show_for_markdown(
         }
         ui.ctx().request_repaint();
     }
-    if let Some((thread, capture_seq)) = pending_write {
-        submit_thread_write(app, ui.ctx(), doc_id, thread, capture_seq);
+    if let Some((op, optimistic)) = pending_write {
+        submit_comment_op(app, ui.ctx(), doc_id, op, optimistic);
     }
 }
 
@@ -1693,7 +2094,7 @@ fn paint_comment_list_row(
         Stroke::new(2.0, rail_col),
     );
     let quote_text = match &thread.anchor {
-        Some(a) => format!("\"{}\"", a.display_quote),
+        Some(a) => format!("\"{}\"", a.display_quote()),
         None => "General comment".to_string(),
     };
     let quote_ink = if is_stale {
@@ -1916,7 +2317,7 @@ fn paint_comment_list_row(
 fn paint_focused_thread_or_draft(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, rect: Rect,
     threads: &[CommentThread], doc_text: &str, current_user: &str,
-    jump_to_range: &mut Option<Range<usize>>, pending_write: &mut Option<(CommentThread, bool)>,
+    jump_to_range: &mut Option<Range<usize>>, pending_write: &mut Option<(CommentWriteOp, CommentThread)>,
     queue: &mut Vec<Action>,
 ) {
     let width = rect.width();
@@ -2047,7 +2448,18 @@ fn paint_focused_thread_or_draft(
         if activated(&rresp) {
             let mut updated = cur.thread.clone();
             updated.resolved = !updated.resolved;
-            *pending_write = Some((updated, false));
+            let author = if current_user.is_empty() {
+                "you".to_string()
+            } else {
+                current_user.to_string()
+            };
+            let op = CommentWriteOp::SetResolved {
+                thread_id: updated.id,
+                resolved: updated.resolved,
+                author,
+                device: local_device_name(),
+            };
+            *pending_write = Some((op, updated));
             if !is_resolved {
                 // Resolving an open thread returns cleanly to the list.
                 app.comments.focused_thread = None;
@@ -2169,7 +2581,7 @@ fn paint_focused_thread_or_draft(
         Stroke::new(2.0, rail_col),
     );
     let q_str = match anchor_opt {
-        Some(a) => format!("\"{}\"", a.display_quote),
+        Some(a) => format!("\"{}\"", a.display_quote()),
         None => "General comment".to_string(),
     };
     let q_ink = ds.cs.neutral.text_low();
@@ -2287,12 +2699,18 @@ fn paint_focused_thread_or_draft(
 
             if let Some(cur) = active_resolved {
                 let mut updated = cur.thread.clone();
-                updated.messages.push(msg);
-                *pending_write = Some((updated, false));
+                updated.messages.push(msg.clone());
+                let op = CommentWriteOp::AppendMessage {
+                    thread_id: updated.id,
+                    message: msg,
+                    device: local_device_name(),
+                };
+                *pending_write = Some((op, updated));
                 app.comments.composer_text.clear();
                 app.comments.scroll_to_bottom = true;
             } else if let Some(draft_anchor) = app.comments.drafting_new.take() {
                 let new_id = Uuid::new_v4();
+                let author = msg.author.clone();
                 let new_thread = CommentThread {
                     id: new_id,
                     doc_id,
@@ -2302,7 +2720,13 @@ fn paint_focused_thread_or_draft(
                     resolved: false,
                     messages: vec![msg],
                 };
-                *pending_write = Some((new_thread, true));
+                let op = CommentWriteOp::Create {
+                    thread: new_thread.clone(),
+                    author,
+                    device: local_device_name(),
+                    capture_seq: true,
+                };
+                *pending_write = Some((op, new_thread));
                 app.comments.focused_thread = Some(new_id);
                 app.comments.composer_text.clear();
                 app.comments.scroll_to_bottom = true;
@@ -2578,13 +3002,25 @@ mod tests {
     }
 
     #[test]
-    fn comment_thread_json_serialization_round_trip() {
+    fn comment_thread_jsonl_round_trip_and_concurrent_merge() {
         let doc_id = Uuid::new_v4();
         let thread_id = Uuid::new_v4();
         let doc = "Clients push encrypted deltas via server-ordered sequence numbers rather than local clocks.";
         let start = doc.find("server-ordered sequence numbers").unwrap();
         let anchor = CommentAnchor::from_doc_range(doc, start..(start + 31)).unwrap();
 
+        let m1 = CommentMessage {
+            id: Uuid::new_v4(),
+            author: "parth".to_string(),
+            timestamp_ms: 1_760_000_000_000,
+            body: "Should sequence IDs reset per epoch?".to_string(),
+        };
+        let m2 = CommentMessage {
+            id: Uuid::new_v4(),
+            author: "travis".to_string(),
+            timestamp_ms: 1_760_000_120_000,
+            body: "Monotonic per file.".to_string(),
+        };
         let thread = CommentThread {
             id: thread_id,
             doc_id,
@@ -2592,29 +3028,93 @@ mod tests {
             created_at_seq: Some(38),
             created_at_ms: 1_760_000_000_000,
             resolved: false,
-            messages: vec![
-                CommentMessage {
-                    id: Uuid::new_v4(),
-                    author: "parth".to_string(),
-                    timestamp_ms: 1_760_000_000_000,
-                    body: "Should sequence IDs reset per epoch?".to_string(),
-                },
-                CommentMessage {
-                    id: Uuid::new_v4(),
-                    author: "travis".to_string(),
-                    timestamp_ms: 1_760_000_120_000,
-                    body: "Monotonic per file.".to_string(),
-                },
-            ],
+            messages: vec![m1.clone()],
         };
 
-        let json = serde_json::to_string_pretty(&thread).unwrap();
-        let parsed: CommentThread = serde_json::from_str(&json).unwrap();
+        let filename = comment_attachment_filename(thread_id);
+        assert_eq!(filename, format!(".comment-{thread_id}.thread"));
+
+        let base_bytes = encode_comment_thread_as_jsonl(&thread, "parth", "parth-mac");
+        let parsed = parse_comment_bytes(doc_id, &filename, &base_bytes).expect("parse jsonl");
         assert_eq!(parsed, thread);
-        assert_eq!(
-            comment_attachment_filename(thread_id),
-            format!(".comment-{thread_id}.lbcomment")
-        );
+
+        // Append reply + resolve via append-only `merge_comment_lines` without clobbering existing lines.
+        let reply_line = ThreadLine {
+            id: m2.id,
+            ts: m2.timestamp_ms,
+            by: m2.author.clone(),
+            device: "travis-mac".into(),
+            body: ThreadBody::Message { text: m2.body.clone() },
+        };
+        let resolve_line = ThreadLine {
+            id: Uuid::new_v4(),
+            ts: m2.timestamp_ms + 5_000,
+            by: "travis".into(),
+            device: "travis-mac".into(),
+            body: ThreadBody::Resolved { resolved: true },
+        };
+        let after_reply = merge_comment_lines(&base_bytes, &[reply_line.clone(), resolve_line]);
+        // Re-merging an already-present line ID must not duplicate it.
+        let idempotent = merge_comment_lines(&after_reply, &[reply_line]);
+        let parsed_after = parse_comment_bytes(doc_id, &filename, &idempotent).expect("parse merged");
+        assert_eq!(parsed_after.messages, vec![m1, m2]);
+        assert!(parsed_after.resolved);
+        assert_eq!(parsed_after.created_at_seq, Some(38));
+
+        // ThreadMessage anchor round-trip.
+        let turn_id = Uuid::new_v4();
+        let turn_thread_id = Uuid::new_v4();
+        let turn_thread = CommentThread {
+            id: turn_thread_id,
+            doc_id,
+            anchor: Some(CommentAnchor::for_thread_turn(turn_id, "server epoch watermark", Some(4))),
+            created_at_seq: None,
+            created_at_ms: 1_760_000_200_000,
+            resolved: false,
+            messages: vec![CommentMessage {
+                id: Uuid::new_v4(),
+                author: "parth".into(),
+                timestamp_ms: 1_760_000_200_000,
+                body: "Cap watermark lag at 30 days?".into(),
+            }],
+        };
+        let turn_file = comment_attachment_filename(turn_thread_id);
+        let turn_bytes = encode_comment_thread_as_jsonl(&turn_thread, "parth", "parth-mac");
+        let turn_parsed = parse_comment_bytes(doc_id, &turn_file, &turn_bytes).expect("parse turn thread");
+        assert_eq!(turn_parsed, turn_thread);
+    }
+
+    #[test]
+    fn legacy_lbcomment_json_still_reads_gracefully() {
+        let doc_id = Uuid::new_v4();
+        let thread_id = Uuid::new_v4();
+        let legacy = LegacyCommentThread {
+            id: thread_id,
+            doc_id,
+            anchor: Some(LegacyCommentAnchor {
+                prefix: Some("before ".into()),
+                text_start: "legacy quote".into(),
+                text_end: None,
+                suffix: None,
+                display_quote: "legacy quote".into(),
+            }),
+            created_at_seq: Some(14),
+            created_at_ms: 1_750_000_000_000,
+            resolved: false,
+            messages: vec![CommentMessage {
+                id: Uuid::new_v4(),
+                author: "travis".into(),
+                timestamp_ms: 1_750_000_000_000,
+                body: "Old format message".into(),
+            }],
+        };
+        let bytes = serde_json::to_vec_pretty(&legacy).unwrap();
+        let parsed = parse_comment_bytes(doc_id, &format!(".comment-{thread_id}.lbcomment"), &bytes)
+            .expect("legacy parse");
+        assert_eq!(parsed.id, thread_id);
+        assert_eq!(parsed.created_at_seq, Some(14));
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.anchor.as_ref().unwrap().display_quote(), "legacy quote");
     }
 
     #[test]
@@ -2637,7 +3137,7 @@ mod tests {
         let t_stale = CommentThread {
             id: Uuid::from_u128(2),
             doc_id,
-            anchor: Some(CommentAnchor {
+            anchor: Some(CommentAnchor::TextFragment {
                 prefix: Some("before ".into()),
                 text_start: "optimistic lease expiry after 90s".into(),
                 text_end: None,
@@ -2686,14 +3186,16 @@ mod tests {
     }
 
     #[test]
-    fn lbcomment_files_are_filtered_out_of_user_attachments() {
+    fn thread_and_legacy_comment_files_are_filtered_out_of_user_attachments() {
         let root = Uuid::new_v4();
         let note = Uuid::new_v4();
         let att_dir = Uuid::new_v4();
         let img = Uuid::new_v4();
         let pdf = Uuid::new_v4();
-        let comment = Uuid::new_v4();
+        let comment_thread = Uuid::new_v4();
+        let comment_legacy = Uuid::new_v4();
         let thread_id = Uuid::new_v4();
+        let legacy_id = Uuid::new_v4();
 
         let mut cache = FileCache::from_owned_and_shared(
             mk_file(root, root, "root", FileType::Folder),
@@ -2708,9 +3210,15 @@ mod tests {
                 mk_file(img, att_dir, "hero.png", FileType::Document),
                 mk_file(pdf, att_dir, "spec.pdf", FileType::Document),
                 mk_file(
-                    comment,
+                    comment_thread,
                     att_dir,
                     &comment_attachment_filename(thread_id),
+                    FileType::Document,
+                ),
+                mk_file(
+                    comment_legacy,
+                    att_dir,
+                    &format!(".comment-{legacy_id}.lbcomment"),
                     FileType::Document,
                 ),
             ],
@@ -2718,17 +3226,20 @@ mod tests {
         );
         cache.set_overlay_attachment_folders([(att_dir, note)]);
 
-        // Raw attachment_files contains all 3 companion files (so lifecycle moves/deletes include comments).
-        assert_eq!(cache.attachment_files(note).len(), 3);
+        // Raw attachment_files contains all 4 companion files (so lifecycle moves/deletes include comments).
+        assert_eq!(cache.attachment_files(note).len(), 4);
 
-        // User-facing attachments exclude `.lbcomment` threads cleanly.
+        // User-facing attachments exclude BOTH `.comment-*.thread` and `.comment-*.lbcomment`.
         let user_atts = attachments::user_attachment_files(&cache, note);
         let ids: Vec<Uuid> = user_atts.iter().map(|f| f.id).collect();
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&img));
         assert!(ids.contains(&pdf));
-        assert!(!ids.contains(&comment));
+        assert!(!ids.contains(&comment_thread));
+        assert!(!ids.contains(&comment_legacy));
         assert!(is_comment_attachment_name(&comment_attachment_filename(thread_id)));
+        assert!(is_comment_attachment_name(&format!(".comment-{legacy_id}.lbcomment")));
+        assert!(!is_comment_attachment_name("regular-session.thread"));
         assert!(!is_comment_attachment_name("hero.png"));
     }
 }
