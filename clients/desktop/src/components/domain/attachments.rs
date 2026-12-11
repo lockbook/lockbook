@@ -32,7 +32,7 @@ use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
 use crate::shell::prefs::format_bytes;
 
-const POPOVER_W: f32 = 336.0;
+const POPOVER_W: f32 = 368.0;
 const ROW_H: f32 = 48.0;
 const MAX_VISIBLE_ROWS: usize = 6;
 const MAX_THUMB_BYTES: usize = 8 * 1024 * 1024;
@@ -188,9 +188,103 @@ pub struct AttachResult {
 pub struct AttachWorkerResult {
     pub doc_id: Uuid,
     pub insert_link: bool,
+    pub restored: bool,
     pub attached: Vec<AttachResult>,
     pub skipped_dirs: usize,
     pub errors: Vec<String>,
+}
+
+/// Snapshot of a deleted attachment captured off-thread before removal so the
+/// `[Undo]` toast can restore the file with its original name, bytes, and folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeletedAttachmentBackup {
+    pub doc_id: Uuid,
+    pub parent_folder_id: Option<Uuid>,
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Result of capturing off-thread attachment backups prior to deleting them.
+#[derive(Clone, Debug)]
+pub struct DeleteAttachmentsBackupResult {
+    pub doc_id: Uuid,
+    pub ids: Vec<Uuid>,
+    pub backups: Vec<DeletedAttachmentBackup>,
+    pub is_unused_batch: bool,
+}
+
+/// Capture filename, parent folder, and bytes for each attachment id off the UI thread
+/// before deletion so an `[Undo]` toast can restore them losslessly.
+///
+/// Must ONLY be called off the UI thread.
+pub fn capture_attachment_backups(
+    core: &Lb, doc_id: Uuid, ids: &[Uuid], is_unused_batch: bool,
+) -> DeleteAttachmentsBackupResult {
+    let mut backups = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let Ok(file) = core.get_file_by_id(id) else {
+            continue;
+        };
+        let Ok(bytes) = core.read_document(id) else {
+            continue;
+        };
+        backups.push(DeletedAttachmentBackup {
+            doc_id,
+            parent_folder_id: Some(file.parent),
+            name: file.name,
+            bytes,
+        });
+    }
+    DeleteAttachmentsBackupResult { doc_id, ids: ids.to_vec(), backups, is_unused_batch }
+}
+
+/// Restore previously deleted attachments off the UI thread into their original
+/// companion folder (recreating it if needed).
+///
+/// Must ONLY be called off the UI thread.
+pub fn restore_deleted_attachments(
+    core: &Lb, backups: &[DeletedAttachmentBackup],
+) -> AttachWorkerResult {
+    let doc_id = backups.first().map(|b| b.doc_id).unwrap_or_else(Uuid::nil);
+    let mut attached = Vec::with_capacity(backups.len());
+    let mut errors = Vec::new();
+    let mut folder_id: Option<Uuid> = None;
+
+    for backup in backups {
+        let target_folder = backup.parent_folder_id.or(folder_id);
+        match attach_bytes_to_doc(core, backup.doc_id, &backup.name, &backup.bytes, target_folder) {
+            Ok(res) => {
+                folder_id = Some(res.folder.id);
+                attached.push(res);
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    AttachWorkerResult {
+        doc_id,
+        insert_link: false,
+        restored: true,
+        attached,
+        skipped_dirs: 0,
+        errors,
+    }
+}
+
+/// Prepend a separating space (for inline links) or newline (for image embeds) when
+/// inserting an attachment link immediately after non-whitespace text.
+pub fn format_attachment_insertion(doc_text: &str, start_byte: usize, markdown: &str) -> String {
+    let clamped = start_byte.min(doc_text.len());
+    let prev = doc_text.get(..clamped).and_then(|s| s.chars().next_back());
+    if prev.is_some_and(|c| !c.is_whitespace()) {
+        if markdown.starts_with("![") {
+            format!("\n{markdown}")
+        } else {
+            format!(" {markdown}")
+        }
+    } else {
+        markdown.to_string()
+    }
 }
 
 /// Attach `bytes` as `filename` to `doc_id` using a regular v1 sibling folder
@@ -288,7 +382,7 @@ pub fn attach_paths_to_doc(
         }
     }
 
-    AttachWorkerResult { doc_id, insert_link, attached, skipped_dirs, errors }
+    AttachWorkerResult { doc_id, insert_link, restored: false, attached, skipped_dirs, errors }
 }
 
 // ---------------------------------------------------------------------------
@@ -408,60 +502,106 @@ impl OsDropTarget {
     }
 }
 
+/// Geometry for painting the OS drop target outline and floating pill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OsDropVisual {
+    /// Exact target rect to outline (hovered sidebar folder row, sidebar, or canvas).
+    pub highlight_rect: Rect,
+    /// True when highlighting a single sidebar tree row (compact radius, no 10pt shrink).
+    pub is_row_highlight: bool,
+    /// Container within which the `"Attach to …"` / `"Import to …"` pill is positioned.
+    pub pill_container: Rect,
+    /// Anchor the pill near the bottom of `pill_container` so sidebar rows under the
+    /// pointer remain completely visible.
+    pub pill_at_bottom: bool,
+}
+
 /// Classify where an OS file drop at `pointer_pos` should land.
 ///
 /// Priority:
-/// 1. Hovering inside the sidebar → `ImportToFolder(default_import_folder)`
+/// 1. Hovering inside the sidebar → `ImportToFolder` targeting the hovered sidebar row's
+///    folder (highlighting that exact row, pill anchored near bottom of sidebar), or
+///    `default_import_folder` when over empty sidebar space.
 /// 2. Hovering inside an open document canvas (or unknown pointer with a document open) → `AttachToDoc`
 /// 3. Hovering a folder browse tab → `ImportToFolder(folder_canvas)`
-/// 4. Fallback → `ImportToFolder(default_import_folder)`
+/// 4. Over any non-droppable view (Archive, Recents, Shared, History, Tab Strip) → `None`
 pub fn classify_os_drop_target(
     pointer_pos: Option<Pos2>,
     sidebar_rect: Option<Rect>,
+    hovered_sidebar_folder: Option<(Uuid, String, Rect)>,
     doc_canvas: Option<(Uuid, String, Rect)>,
     folder_canvas: Option<(Uuid, String, Rect)>,
     default_import_folder: (Uuid, String),
-) -> (OsDropTarget, Option<Rect>) {
+) -> Option<(OsDropTarget, OsDropVisual)> {
     if let (Some(pos), Some(sb_rect)) = (pointer_pos, sidebar_rect) {
         if sb_rect.contains(pos) {
-            return (
-                OsDropTarget::ImportToFolder {
-                    folder_id: default_import_folder.0,
-                    folder_name: default_import_folder.1,
-                },
-                Some(sb_rect),
-            );
+            return if let Some((folder_id, folder_name, row_rect)) = hovered_sidebar_folder {
+                Some((
+                    OsDropTarget::ImportToFolder { folder_id, folder_name },
+                    OsDropVisual {
+                        highlight_rect: row_rect,
+                        is_row_highlight: true,
+                        pill_container: sb_rect,
+                        pill_at_bottom: true,
+                    },
+                ))
+            } else {
+                Some((
+                    OsDropTarget::ImportToFolder {
+                        folder_id: default_import_folder.0,
+                        folder_name: default_import_folder.1,
+                    },
+                    OsDropVisual {
+                        highlight_rect: sb_rect,
+                        is_row_highlight: false,
+                        pill_container: sb_rect,
+                        pill_at_bottom: true,
+                    },
+                ))
+            };
         }
     }
 
     if let Some((doc_id, doc_name, doc_rect)) = doc_canvas {
         if pointer_pos.is_none_or(|p| doc_rect.contains(p)) {
-            return (OsDropTarget::AttachToDoc { doc_id, doc_name }, Some(doc_rect));
+            return Some((
+                OsDropTarget::AttachToDoc { doc_id, doc_name },
+                OsDropVisual {
+                    highlight_rect: doc_rect,
+                    is_row_highlight: false,
+                    pill_container: doc_rect,
+                    pill_at_bottom: false,
+                },
+            ));
         }
     }
 
     if let Some((folder_id, folder_name, folder_rect)) = folder_canvas {
-        return (OsDropTarget::ImportToFolder { folder_id, folder_name }, Some(folder_rect));
+        if pointer_pos.is_none_or(|p| folder_rect.contains(p)) {
+            return Some((
+                OsDropTarget::ImportToFolder { folder_id, folder_name },
+                OsDropVisual {
+                    highlight_rect: folder_rect,
+                    is_row_highlight: false,
+                    pill_container: folder_rect,
+                    pill_at_bottom: false,
+                },
+            ));
+        }
     }
 
-    (
-        OsDropTarget::ImportToFolder {
-            folder_id: default_import_folder.0,
-            folder_name: default_import_folder.1,
-        },
-        None,
-    )
+    None
 }
 
-/// Paint the calm centered drop cue pill (`Attach to <NoteName>` or `Import to <FolderName>`)
-/// with a subtle accent border wash around `highlight_rect`.
+/// Paint the calm drop cue pill (`Attach to <NoteName>` or `Import to <FolderName>`)
+/// with a subtle accent border wash around `visual.highlight_rect`.
 pub fn paint_os_drop_overlay(
-    ctx: &egui::Context, ds: &DesktopDs, target: &OsDropTarget, highlight_rect: Rect,
+    ctx: &egui::Context, ds: &DesktopDs, target: &OsDropTarget, visual: OsDropVisual,
 ) {
     let el = ds.el();
     let accent = ds.cs.accent().solid();
-    let wash = accent.gamma_multiply(0.08);
-    let border = accent.gamma_multiply(0.65);
+    let wash = accent.gamma_multiply(0.10);
+    let border = accent.gamma_multiply(0.70);
     let card_fill = el.surface.card_fill(&ds.cs);
     let label = target.pill_label();
     let icon = match target {
@@ -469,25 +609,42 @@ pub fn paint_os_drop_overlay(
         OsDropTarget::ImportToFolder { .. } => phosphor::FOLDER,
     };
 
+    let bounds = visual.highlight_rect.union(visual.pill_container);
     Area::new(Id::unique("shell_os_drop_disambiguation"))
         .order(Order::Tooltip)
         .interactable(false)
-        .fixed_pos(highlight_rect.min)
+        .fixed_pos(bounds.min)
         .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(highlight_rect.size(), Sense::hover());
-            let inset_rect = rect.shrink(10.0);
-            if inset_rect.width() > 32.0 && inset_rect.height() > 32.0 {
-                let r = CornerRadius::same(12);
-                ui.painter().rect_filled(inset_rect, r, wash);
-                ui.painter().rect_stroke(
-                    inset_rect,
-                    r,
-                    Stroke::new(1.5, border),
-                    egui::StrokeKind::Inside,
-                );
+            let _ = ui.allocate_exact_size(bounds.size(), Sense::hover());
+
+            if visual.is_row_highlight {
+                let hr = visual.highlight_rect;
+                if hr.width() > 8.0 && hr.height() > 8.0 {
+                    let r = CornerRadius::same(7);
+                    ui.painter().rect_filled(hr, r, wash);
+                    ui.painter().rect_stroke(
+                        hr,
+                        r,
+                        Stroke::new(1.5, border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            } else {
+                let inset_rect = visual.highlight_rect.shrink(10.0);
+                if inset_rect.width() > 32.0 && inset_rect.height() > 32.0 {
+                    let r = CornerRadius::same(12);
+                    ui.painter().rect_filled(inset_rect, r, wash);
+                    ui.painter().rect_stroke(
+                        inset_rect,
+                        r,
+                        Stroke::new(1.5, border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
 
-            let max_text_w = (rect.width() - 96.0).clamp(120.0, 420.0);
+            let container = visual.pill_container;
+            let max_text_w = (container.width() - 72.0).clamp(96.0, 420.0);
             let (sh, m) = prepare_custom(
                 ctx,
                 &label,
@@ -502,10 +659,19 @@ pub fn paint_os_drop_overlay(
             );
             let icon_w = 18.0;
             let gap = 8.0;
-            let pad_x = 18.0;
+            let pad_x = if visual.pill_at_bottom { 14.0 } else { 18.0 };
             let pill_h = 40.0;
-            let pill_w = (pad_x * 2.0 + icon_w + gap + m.box_rect.width()).min(rect.width() - 24.0);
-            let pill_rect = Rect::from_center_size(rect.center(), vec2(pill_w, pill_h));
+            let pill_w = (pad_x * 2.0 + icon_w + gap + m.box_rect.width())
+                .min((container.width() - 20.0).max(80.0));
+            let pill_center = if visual.pill_at_bottom {
+                pos2(
+                    container.center().x,
+                    (container.bottom() - 16.0 - pill_h * 0.5).max(container.top() + pill_h * 0.5 + 8.0),
+                )
+            } else {
+                container.center()
+            };
+            let pill_rect = Rect::from_center_size(pill_center, vec2(pill_w, pill_h));
             let pill_radius = 12.0;
             let corners = CornerRadius::same(pill_radius as u8);
 
@@ -1256,15 +1422,15 @@ fn paint_attachment_row(
         );
     }
 
-    // Right side: hover actions OR quiet `Unused` status badge.
-    let mut text_right = rect.right() - pad_x;
+    // Right side: hover actions + persistent quiet `Unused` status badge beside them (`L17`).
+    let mut rx = rect.right() - pad_x;
     let mut action_clicked = false;
 
     if row_hovered {
         let btn_h = 24.0;
         let icon_w = 24.0;
         let btn_gap = 2.0;
-        let mut rx = rect.right() - 6.0;
+        rx = rect.right() - 6.0;
 
         // Delete
         let del_slot = Rect::from_center_size(pos2(rx - icon_w * 0.5, cy), vec2(icon_w, btn_h));
@@ -1378,9 +1544,9 @@ fn paint_attachment_row(
             }
             rx = ins_slot.left() - 6.0;
         }
+    }
 
-        text_right = rx;
-    } else if !row.referenced {
+    if !row.referenced {
         let (_, m) = prepare_custom(
             ui.ctx(),
             "Unused",
@@ -1396,10 +1562,8 @@ fn paint_attachment_row(
         let badge_pad_x = 7.0;
         let badge_w = m.box_rect.width() + badge_pad_x * 2.0;
         let badge_h = 20.0;
-        let badge_rect = Rect::from_center_size(
-            pos2(rect.right() - pad_x - badge_w * 0.5, cy),
-            vec2(badge_w, badge_h),
-        );
+        let badge_rect =
+            Rect::from_center_size(pos2(rx - badge_w * 0.5, cy), vec2(badge_w, badge_h));
         ui.painter()
             .rect_filled(badge_rect, CornerRadius::same(6), ds.cs.warning().ui_bg());
         let (sh, m) = prepare_custom(
@@ -1421,8 +1585,10 @@ fn paint_attachment_row(
             badge_rect.left() + badge_pad_x,
             cy + m.ascender_h * 0.5,
         );
-        text_right = badge_rect.left() - 8.0;
+        rx = badge_rect.left() - 8.0;
     }
+
+    let text_right = rx;
 
     // Middle two-line metadata (filename + `<size> · <kind>`).
     let text_left = thumb_rect.right() + 10.0;
@@ -1629,55 +1795,164 @@ mod tests {
     fn os_drop_classification_disambiguates_canvas_vs_sidebar_and_folder() {
         let doc_id = Uuid::new_v4();
         let folder_id = Uuid::new_v4();
+        let journal_id = Uuid::new_v4();
         let root_id = Uuid::new_v4();
 
         let sidebar = Rect::from_min_max(pos2(0.0, 0.0), pos2(240.0, 800.0));
+        let journal_row = Rect::from_min_max(pos2(8.0, 286.0), pos2(232.0, 314.0));
         let canvas = Rect::from_min_max(pos2(240.0, 78.0), pos2(1200.0, 800.0));
 
         // Hovering over open document canvas -> Attach to <NoteName> (no subtitle).
-        let (target, rect) = classify_os_drop_target(
+        let (target, visual) = classify_os_drop_target(
             Some(pos2(600.0, 400.0)),
             Some(sidebar),
+            None,
             Some((doc_id, "Q4 Roadmap".into(), canvas)),
             None,
             (folder_id, "Engineering".into()),
-        );
+        )
+        .expect("doc canvas drop target");
         assert_eq!(
             target,
             OsDropTarget::AttachToDoc { doc_id, doc_name: "Q4 Roadmap".into() }
         );
         assert_eq!(target.pill_label(), "Attach to Q4 Roadmap");
         assert!(!target.pill_label().contains('\n'));
-        assert_eq!(rect, Some(canvas));
+        assert_eq!(visual.highlight_rect, canvas);
+        assert!(!visual.is_row_highlight);
+        assert!(!visual.pill_at_bottom);
 
-        // Hovering over sidebar while note is open -> Import to <FolderName>.
-        let (target, rect) = classify_os_drop_target(
+        // Hovering over a specific folder row in the sidebar -> targets THAT folder row,
+        // NOT the cursor's default folder (`M11`), with pill anchored near bottom of sidebar.
+        let (target, visual) = classify_os_drop_target(
             Some(pos2(120.0, 300.0)),
             Some(sidebar),
+            Some((journal_id, "Journal".into(), journal_row)),
             Some((doc_id, "Q4 Roadmap".into(), canvas)),
             None,
             (folder_id, "Engineering".into()),
+        )
+        .expect("sidebar hovered folder drop target");
+        assert_eq!(
+            target,
+            OsDropTarget::ImportToFolder { folder_id: journal_id, folder_name: "Journal".into() }
         );
+        assert_eq!(target.pill_label(), "Import to Journal");
+        assert_eq!(visual.highlight_rect, journal_row);
+        assert!(visual.is_row_highlight);
+        assert_eq!(visual.pill_container, sidebar);
+        assert!(visual.pill_at_bottom);
+
+        // Hovering over empty sidebar space -> falls back to default folder with bottom pill.
+        let (target, visual) = classify_os_drop_target(
+            Some(pos2(120.0, 700.0)),
+            Some(sidebar),
+            None,
+            Some((doc_id, "Q4 Roadmap".into(), canvas)),
+            None,
+            (folder_id, "Engineering".into()),
+        )
+        .expect("sidebar fallback drop target");
         assert_eq!(
             target,
             OsDropTarget::ImportToFolder { folder_id, folder_name: "Engineering".into() }
         );
-        assert_eq!(target.pill_label(), "Import to Engineering");
-        assert_eq!(rect, Some(sidebar));
+        assert_eq!(visual.highlight_rect, sidebar);
+        assert!(!visual.is_row_highlight);
+        assert!(visual.pill_at_bottom);
 
         // Hovering over folder browse tab -> Import to <FolderName>.
-        let (target, rect) = classify_os_drop_target(
+        let (target, visual) = classify_os_drop_target(
             Some(pos2(600.0, 400.0)),
             Some(sidebar),
             None,
+            None,
             Some((folder_id, "Engineering".into(), canvas)),
             (root_id, "Home".into()),
-        );
+        )
+        .expect("folder canvas drop target");
         assert_eq!(
             target,
             OsDropTarget::ImportToFolder { folder_id, folder_name: "Engineering".into() }
         );
         assert_eq!(target.pill_label(), "Import to Engineering");
-        assert_eq!(rect, Some(canvas));
+        assert_eq!(visual.highlight_rect, canvas);
+
+        // Hovering over a non-droppable view (e.g. Archive or tab strip) -> None (`L18`).
+        let archive_drop = classify_os_drop_target(
+            Some(pos2(600.0, 400.0)),
+            Some(sidebar),
+            None,
+            None,
+            None,
+            (root_id, "Home".into()),
+        );
+        assert!(archive_drop.is_none());
+
+        let tab_strip_drop = classify_os_drop_target(
+            Some(pos2(600.0, 20.0)),
+            Some(sidebar),
+            None,
+            Some((doc_id, "Q4 Roadmap".into(), canvas)),
+            None,
+            (root_id, "Home".into()),
+        );
+        assert!(tab_strip_drop.is_none());
+    }
+
+    #[test]
+    fn attachment_insertion_separates_non_whitespace_preceding_text() {
+        let link = "[old-diagram.svg](lb://123)";
+        let img = "![hero.png](lb://456)";
+
+        assert_eq!(
+            format_attachment_insertion("See them.", 9, link),
+            " [old-diagram.svg](lb://123)"
+        );
+        assert_eq!(
+            format_attachment_insertion("See them. ", 10, link),
+            "[old-diagram.svg](lb://123)"
+        );
+        assert_eq!(format_attachment_insertion("", 0, link), "[old-diagram.svg](lb://123)");
+        assert_eq!(
+            format_attachment_insertion("Paragraph ends.", 15, img),
+            "\n![hero.png](lb://456)"
+        );
+        assert_eq!(
+            format_attachment_insertion("Line one\n", 9, img),
+            "![hero.png](lb://456)"
+        );
+    }
+
+    #[test]
+    fn deleted_attachment_undo_restore_payload_round_trips_in_vault() {
+        let h = crate::shell::test_harness::HeadlessShell::new();
+        let core = h.ready().workspace.core.clone();
+        let note_id = h.vault.spec_id;
+        let original_bytes = b"threat model notes payload\n".to_vec();
+        let attached =
+            attach_bytes_to_doc(&core, note_id, "threat-model-notes.txt", &original_bytes, None)
+                .expect("attach file");
+
+        // Capture undo restore payload off-thread before deletion (`M10`).
+        let captured = capture_attachment_backups(&core, note_id, &[attached.file.id], false);
+        assert_eq!(captured.backups.len(), 1);
+        assert_eq!(captured.backups[0].doc_id, note_id);
+        assert_eq!(captured.backups[0].parent_folder_id, Some(attached.folder.id));
+        assert_eq!(captured.backups[0].name, "threat-model-notes.txt");
+        assert_eq!(captured.backups[0].bytes, original_bytes);
+
+        // Delete the file, then restore from the captured undo payload.
+        core.delete_file(&attached.file.id).expect("delete attachment");
+        assert!(core.get_children(&attached.folder.id).unwrap().is_empty());
+
+        let restored = restore_deleted_attachments(&core, &captured.backups);
+        assert!(restored.restored);
+        assert!(restored.errors.is_empty());
+        assert_eq!(restored.attached.len(), 1);
+        let recreated = &restored.attached[0];
+        assert_eq!(recreated.folder.id, attached.folder.id);
+        assert_eq!(recreated.file.name, "threat-model-notes.txt");
+        assert_eq!(core.read_document(recreated.file.id).unwrap(), original_bytes);
     }
 }

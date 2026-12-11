@@ -20,6 +20,7 @@ use crate::components::ds::{
     kit::space::Space as DsSpace,
     kit::text::{Ink, TextRole, paint_role},
 };
+use crate::components::domain::attachments::DeletedAttachmentBackup;
 use super::action::Action;
 
 const LIFETIME: Duration = Duration::from_secs(4);
@@ -33,9 +34,14 @@ pub enum ToastKind {
     Info,
 }
 
+enum ToastCallback {
+    Action(Action),
+    RestoreAttachments(Vec<DeletedAttachmentBackup>),
+}
+
 struct ToastAction {
     label: String,
-    action: Action,
+    callback: ToastCallback,
 }
 
 struct ToastItem {
@@ -105,7 +111,21 @@ impl ToastHost {
         self.push(
             ToastKind::Info,
             message.into(),
-            Some(ToastAction { label: label.into(), action }),
+            Some(ToastAction { label: label.into(), callback: ToastCallback::Action(action) }),
+        );
+    }
+
+    pub fn info_restore_attachments(
+        &mut self, message: impl Into<String>, label: impl Into<String>,
+        backups: Vec<DeletedAttachmentBackup>,
+    ) {
+        self.push(
+            ToastKind::Info,
+            message.into(),
+            Some(ToastAction {
+                label: label.into(),
+                callback: ToastCallback::RestoreAttachments(backups),
+            }),
         );
     }
 
@@ -131,7 +151,13 @@ impl ToastHost {
     }
 
     /// Drain worker inbox, expire old toasts, paint DS toast stack at bottom-center.
-    pub fn show(&mut self, ctx: &egui::Context, _t: &Theme, queue: &mut Vec<Action>) {
+    ///
+    /// `bottom_clearance` lifts the stack cleanly above bottom docks (such as a
+    /// `.thread` composer dock) so toasts never obscure dock chips (`L20`).
+    pub fn show(
+        &mut self, ctx: &egui::Context, _t: &Theme, bottom_clearance: f32, queue: &mut Vec<Action>,
+    ) -> Vec<Vec<DeletedAttachmentBackup>> {
+        let mut restores = Vec::new();
         for (kind, message) in self.inbox.drain() {
             self.push(kind, message, None);
         }
@@ -140,7 +166,7 @@ impl ToastHost {
         self.items
             .retain(|it| now.duration_since(it.born) < it.lifetime);
         if self.items.is_empty() {
-            return;
+            return restores;
         }
 
         ctx.request_repaint_after(Duration::from_millis(60));
@@ -155,7 +181,10 @@ impl ToastHost {
         let radius = el.corner.surface_radius().min(10.0);
         let corners = CornerRadius::same(radius.round() as u8);
         let travel = ds.overlays.motion.toast_offset_pts();
-        let mut bottom_y = screen.bottom() - DsSpace::S24.pts();
+        let base_bottom_pad = DsSpace::S24
+            .pts()
+            .max(if bottom_clearance > 0.0 { bottom_clearance + DsSpace::S12.pts() } else { 0.0 });
+        let mut bottom_y = screen.bottom() - base_bottom_pad;
         let mut dismiss_ids: Vec<u64> = Vec::new();
 
         for it in self.items.iter().rev() {
@@ -239,7 +268,12 @@ impl ToastHost {
                                         .id(ui.make_persistent_id(("toast_act", it.id)))
                                         .show(ui);
                                     if activated(&btn) {
-                                        queue.push(act.action.clone());
+                                        match &act.callback {
+                                            ToastCallback::Action(a) => queue.push(a.clone()),
+                                            ToastCallback::RestoreAttachments(backups) => {
+                                                restores.push(backups.clone());
+                                            }
+                                        }
                                         dismiss_ids.push(it.id);
                                     }
                                 }
@@ -276,5 +310,6 @@ impl ToastHost {
         if !dismiss_ids.is_empty() {
             self.items.retain(|it| !dismiss_ids.contains(&it.id));
         }
+        restores
     }
 }

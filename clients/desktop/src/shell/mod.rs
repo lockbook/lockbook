@@ -221,6 +221,9 @@ pub struct ShellApp {
     pub comments: comments::CommentsState,
     /// In-flight background attachment worker threads (file drops, pastes, picker).
     pub(crate) attach_workers: Vec<mpsc::Receiver<attachments::AttachWorkerResult>>,
+    /// In-flight background attachment-backup captures prior to deletion (`M10` Undo toast).
+    pub(crate) delete_attachment_workers:
+        Vec<mpsc::Receiver<attachments::DeleteAttachmentsBackupResult>>,
     /// True once persisted `local_attachment_folders` have been installed into `FileCache`.
     pub(crate) attachment_overlay_synced: bool,
     /// Last rendered open-document canvas rect `(doc_id, rect)` for OS drop disambiguation.
@@ -229,6 +232,8 @@ pub struct ShellApp {
     pub(crate) last_folder_canvas_rect: Option<(Uuid, egui::Rect)>,
     /// Last rendered sidebar rect for OS drop disambiguation.
     pub(crate) last_sidebar_rect: Option<egui::Rect>,
+    /// Extra bottom clearance for toasts when a `.thread` composer dock is visible (`L20`).
+    pub(crate) toast_bottom_clearance: f32,
     /// Optional background `dev_sidecar` client for presence + temporary meta overlay sync.
     pub dev_sidecar: Option<dev_sidecar::DevSidecarClient>,
     /// Local shadow document history store (disk-backed `<writeable_path>/shadow_history`).
@@ -335,10 +340,12 @@ impl Default for ShellApp {
             attachments_cache: attachments::AttachmentsPopoverCache::default(),
             comments: comments::CommentsState::default(),
             attach_workers: Vec::new(),
+            delete_attachment_workers: Vec::new(),
             attachment_overlay_synced: false,
             last_doc_canvas_rect: None,
             last_folder_canvas_rect: None,
             last_sidebar_rect: None,
+            toast_bottom_clearance: 0.0,
             dev_sidecar: None,
             shadow_history: None,
             shadow_recorder: None,
@@ -477,6 +484,7 @@ impl ShellApp {
         }
         apply::poll_native_dialog(self, ctx);
         apply::poll_attach_workers(self, ctx);
+        apply::poll_delete_attachment_workers(self, ctx);
         comments::poll_comment_workers(self, ctx);
         apply::poll_pdf_export(self);
         apply::poll_file_restore(self);
@@ -513,6 +521,7 @@ impl ShellApp {
         self.last_sidebar_rect = None;
         self.last_doc_canvas_rect = None;
         self.last_folder_canvas_rect = None;
+        self.toast_bottom_clearance = 0.0;
 
         // Close window: save workspace tabs and clear live presence cleanly.
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -601,6 +610,11 @@ impl ShellApp {
         if self.modal.is_some() || self.command_palette.is_modal() {
             ctx.root_ui(|root| root.disable());
         }
+
+        // Suppress hover highlights across sidebar, editor, and chrome during active OS file drags (`L18`).
+        let os_file_drag = self.product_open() && ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let saved_drag_pointer =
+            os_file_drag.then(|| ctx.input_mut(|i| std::mem::take(&mut i.pointer)));
 
         // Rebuild per-frame contextual command scopes (surfaces push inner scopes;
         // outer app scope is appended last).
@@ -723,15 +737,25 @@ impl ShellApp {
             self.queue.extend(tray_queue);
         }
 
+        // Restore pointer state hidden during OS file drag so drop hit-testing & overlays work.
+        if let Some(ptr) = saved_drag_pointer {
+            ctx.input_mut(|i| i.pointer = ptr);
+        }
+
         // OS drag-and-drop hover cue (`Attach to <NoteName>` vs. `Import to <FolderName>`).
-        if self.product_open() && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-            if let Some((target, highlight_rect)) = self.resolve_os_drop_target(ctx) {
-                attachments::paint_os_drop_overlay(ctx, &ds, &target, highlight_rect);
+        if os_file_drag {
+            if let Some((target, visual)) = self.resolve_os_drop_target(ctx) {
+                attachments::paint_os_drop_overlay(ctx, &ds, &target, visual);
             }
         }
 
         // After apply so same-frame failures (rename, share, …) paint this pass.
-        self.toasts.show(ctx, &t, &mut self.queue);
+        let restores = self
+            .toasts
+            .show(ctx, &t, self.toast_bottom_clearance, &mut self.queue);
+        for backups in restores {
+            apply::spawn_restore_attachments(self, ctx, backups);
+        }
     }
 
     fn push_app_command_scope(&mut self) {
@@ -2124,9 +2148,181 @@ impl ShellApp {
         }
     }
 
-    fn resolve_os_drop_target(
+    fn resolve_hovered_sidebar_folder(
+        &self, ctx: &egui::Context, files: &workspace_rs::file_cache::FileCache, ready: &ReadyState,
+        root_id: Uuid, sb_rect: egui::Rect, pos: egui::Pos2,
+    ) -> Option<(Uuid, String, egui::Rect)> {
+        use crate::components::ds::{
+            DesktopDs,
+            kit::sticky::{RowGeom, StickyFlatRow, sticky_layout},
+        };
+
+        let home_rect =
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("shell_tree_root_row_rect")))?;
+        if home_rect.contains(pos) {
+            return Some((root_id, "Home".to_string(), home_rect));
+        }
+
+        if ready.nav_order.is_empty() {
+            return None;
+        }
+
+        let ds = DesktopDs::resolve(ctx);
+        let row_h = ds.file.density.single_height();
+        let row_gap = ds.file.row_gap.pts();
+        let tree_top = home_rect.bottom() + row_gap;
+        if pos.y < tree_top {
+            return None;
+        }
+
+        // Locate the tree `ScrollView`'s full-width background rect (`sticky.rs`: allocated
+        // at `content_min = (sb_rect.left(), view_top - offset)` and clipped to `view_rect`)
+        // to read the exact scroll offset and viewport bounds without touching `tree/mod.rs`.
+        let find_tree_viewport = |widgets: &egui::WidgetRects| -> Option<(egui::Rect, f32)> {
+            for (_, rects) in widgets.layers() {
+                for w in rects {
+                    if w.sense.senses_click()
+                        && !w.sense.senses_drag()
+                        && (w.rect.left() - sb_rect.left()).abs() <= 2.0
+                        && (w.rect.width() - sb_rect.width()).abs() <= 2.0
+                        && (w.interact_rect.top() - tree_top).abs() <= 4.0
+                        && w.interact_rect.height() >= row_h
+                    {
+                        let offset = (w.interact_rect.top() - w.rect.top()).max(0.0);
+                        return Some((w.interact_rect, offset));
+                    }
+                }
+            }
+            None
+        };
+
+        let (view_rect, offset) = ctx
+            .viewport(|v| {
+                find_tree_viewport(&v.this_pass.widgets)
+                    .or_else(|| find_tree_viewport(&v.prev_pass.widgets))
+            })
+            .unwrap_or_else(|| {
+                let fallback_view = egui::Rect::from_min_max(
+                    egui::pos2(sb_rect.left(), tree_top),
+                    sb_rect.max,
+                );
+                (fallback_view, 0.0)
+            });
+
+        if !view_rect.contains(pos) {
+            return None;
+        }
+
+        let geom = RowGeom::uniform_with_gap(ready.nav_order.len(), row_h, row_gap);
+        let depth_of = |mut id: Uuid| -> usize {
+            let mut depth = 0usize;
+            while let Some(f) = files.get_by_id(id) {
+                if f.parent == root_id || f.parent == f.id {
+                    break;
+                }
+                depth += 1;
+                id = f.parent;
+                if depth > 64 {
+                    break;
+                }
+            }
+            depth
+        };
+        let sticky_rows: Vec<StickyFlatRow> = ready
+            .nav_order
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| StickyFlatRow {
+                id: i as u32,
+                depth: depth_of(id),
+                is_folder: files.get_by_id(id).is_some_and(|f| f.is_folder()),
+            })
+            .collect();
+        let sticky =
+            sticky_layout(&sticky_rows, &geom, offset, view_rect.height(), ds.file.sticky_folders);
+
+        let content_top = view_rect.top() - offset;
+        let row_rect_for_index = |idx: usize| -> egui::Rect {
+            let top = content_top + geom.top(idx);
+            egui::Rect::from_min_size(
+                egui::pos2(home_rect.left(), top),
+                egui::vec2(home_rect.width(), geom.height(idx)),
+            )
+            .intersect(view_rect)
+        };
+
+        // Sticky folder headers paint on top of in-flow rows; check them first.
+        let mut hit: Option<(Uuid, egui::Rect)> = None;
+        for s in sticky.iter().rev() {
+            let sr = egui::Rect::from_min_size(
+                egui::pos2(home_rect.left(), view_rect.top() + s.vy),
+                egui::vec2(home_rect.width(), s.h),
+            )
+            .intersect(view_rect);
+            if sr.contains(pos) {
+                if let Some(&id) = ready.nav_order.get(s.row.id as usize) {
+                    hit = Some((id, sr));
+                    break;
+                }
+            }
+        }
+        if hit.is_none() {
+            let content_y = pos.y - content_top;
+            if let Some(idx) = geom.index_at_y(content_y) {
+                let rr = row_rect_for_index(idx);
+                if rr.contains(pos) {
+                    if let Some(&id) = ready.nav_order.get(idx) {
+                        hit = Some((id, rr));
+                    }
+                }
+            }
+        }
+
+        let (hit_id, hit_rect) = hit?;
+        let file = files.get_by_id(hit_id)?;
+        if file.is_folder() {
+            let name = if file.id == root_id { "Home".to_string() } else { file.name.clone() };
+            return Some((file.id, name, hit_rect));
+        }
+
+        // Hovering a file row resolves to its parent folder and highlights that parent row if visible.
+        let parent_id = file.parent;
+        let parent_name = if parent_id == root_id {
+            "Home".to_string()
+        } else {
+            files
+                .get_by_id(parent_id)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "Home".to_string())
+        };
+        let parent_rect = if parent_id == root_id {
+            home_rect
+        } else {
+            sticky
+                .iter()
+                .find_map(|s| {
+                    let id = *ready.nav_order.get(s.row.id as usize)?;
+                    (id == parent_id).then(|| {
+                        egui::Rect::from_min_size(
+                            egui::pos2(home_rect.left(), view_rect.top() + s.vy),
+                            egui::vec2(home_rect.width(), s.h),
+                        )
+                        .intersect(view_rect)
+                    })
+                })
+                .or_else(|| {
+                    let idx = ready.nav_order.iter().position(|&id| id == parent_id)?;
+                    let rr = row_rect_for_index(idx);
+                    (rr.height() > 2.0).then_some(rr)
+                })
+                .unwrap_or(hit_rect)
+        };
+        Some((parent_id, parent_name, parent_rect))
+    }
+
+    pub(crate) fn resolve_os_drop_target(
         &self, ctx: &egui::Context,
-    ) -> Option<(attachments::OsDropTarget, egui::Rect)> {
+    ) -> Option<(attachments::OsDropTarget, attachments::OsDropVisual)> {
         let ready = self.session.ready()?;
         let files = ready.workspace.files.read().unwrap();
         let root_id = files.root().id;
@@ -2169,15 +2365,22 @@ impl ShellApp {
         });
 
         let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
-        let (target, rect) = attachments::classify_os_drop_target(
+        let hovered_sidebar_folder = pointer_pos.and_then(|pos| {
+            self.last_sidebar_rect
+                .filter(|sb| sb.contains(pos))
+                .and_then(|sb| {
+                    self.resolve_hovered_sidebar_folder(ctx, &files, ready, root_id, sb, pos)
+                })
+        });
+
+        attachments::classify_os_drop_target(
             pointer_pos,
             self.last_sidebar_rect,
+            hovered_sidebar_folder,
             doc_canvas,
             folder_canvas,
             (default_folder_id, default_folder_name),
-        );
-        let highlight = rect.unwrap_or_else(|| ctx.content_rect());
-        Some((target, highlight))
+        )
     }
 
     fn process_drops(&mut self, ctx: &egui::Context) {
@@ -2189,6 +2392,7 @@ impl ShellApp {
         if paths.is_empty() {
             return;
         }
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
         match self.resolve_os_drop_target(ctx) {
             Some((attachments::OsDropTarget::AttachToDoc { doc_id, .. }, _)) => {
                 self.queue
@@ -2197,9 +2401,10 @@ impl ShellApp {
             Some((attachments::OsDropTarget::ImportToFolder { folder_id, .. }, _)) => {
                 self.queue.push(A::ImportPaths { paths, parent: folder_id });
             }
-            None => {
+            None if pointer_pos.is_none() => {
                 self.queue.push(A::OpenImportParent { paths });
             }
+            None => {}
         }
     }
 }
@@ -2485,5 +2690,72 @@ pub(crate) mod test_harness {
         pub fn ready_mut(&mut self) -> &mut Ready {
             self.app.session.ready_mut().expect("ready session")
         }
+    }
+
+    #[test]
+    fn os_drop_over_sidebar_resolves_actual_hovered_folder_and_skips_archive() {
+        let mut h = HeadlessShell::new();
+        let projects_id = h.vault.projects_id;
+        let journal_id = h.vault.journal_id;
+        let spec_id = h.vault.spec_id;
+
+        // Expand `Projects` and select it as cursor so default folder != Journal.
+        h.ready_mut().expanded.insert(projects_id);
+        h.ready_mut().select_only(projects_id);
+        h.step(vec![]);
+        h.step(vec![]);
+
+        let journal_rect = h
+            .ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::unique(("shell_tree_row_rect", journal_id))))
+            .expect("Journal row rect recorded");
+        let spec_rect = h
+            .ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::unique(("shell_tree_row_rect", spec_id))))
+            .expect("Spec.md row rect recorded");
+
+        // Hover over `Journal` in sidebar -> must resolve to `Journal` (NOT cursor `Projects`),
+        // with exact row highlight and bottom-anchored pill (`M11`).
+        h.step(vec![Event::PointerMoved(journal_rect.center())]);
+        let (target, visual) = h
+            .app
+            .resolve_os_drop_target(&h.ctx)
+            .expect("hovered Journal row drop target");
+        assert_eq!(
+            target,
+            super::attachments::OsDropTarget::ImportToFolder {
+                folder_id: journal_id,
+                folder_name: "Journal".into(),
+            }
+        );
+        assert!(visual.is_row_highlight);
+        assert!(visual.pill_at_bottom);
+        assert!(visual.highlight_rect.contains(journal_rect.center()));
+
+        // Hover over `Spec.md` (inside `Projects`) -> resolves to parent `Projects`.
+        h.step(vec![Event::PointerMoved(spec_rect.center())]);
+        let (target, visual) = h
+            .app
+            .resolve_os_drop_target(&h.ctx)
+            .expect("hovered Spec.md parent drop target");
+        assert_eq!(
+            target,
+            super::attachments::OsDropTarget::ImportToFolder {
+                folder_id: projects_id,
+                folder_name: "Projects".into(),
+            }
+        );
+        assert!(visual.is_row_highlight);
+
+        // Open Archive smart view and hover over its canvas -> no drop target (`L18`).
+        h.app.push(super::action::Action::OpenWorkspaceView(
+            super::action::WorkspaceSmartView::Archive,
+        ));
+        h.step(vec![]);
+        h.step(vec![Event::PointerMoved(egui::pos2(700.0, 400.0))]);
+        assert!(
+            h.app.resolve_os_drop_target(&h.ctx).is_none(),
+            "Archive view must not advertise a full-window drop target"
+        );
     }
 }

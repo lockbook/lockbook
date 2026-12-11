@@ -1253,6 +1253,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 let core = &r.workspace.core;
                 if let Some(url) = place.to_url_with(|id| core.get_file_link_url(id).ok()) {
                     ctx.copy_text(url);
+                    app.toasts.info("Link copied");
                 }
             }
         }
@@ -1803,6 +1804,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 Some(super::attachments::attachment_markdown_link(f))
             });
             if let Some(link) = link {
+                crate::components::domain::attachments::close_popover(ctx);
                 if !insert_markdown_into_open_doc(app, ctx, doc_id, &link) {
                     ctx.copy_text(link);
                     app.toasts.info("Copied attachment link to clipboard");
@@ -1810,45 +1812,13 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::DeleteAttachment { doc_id, attachment_id } => {
-            let name = app
-                .session
-                .ready()
-                .and_then(|r| {
-                    r.workspace
-                        .files
-                        .read()
-                        .unwrap()
-                        .get_by_id(attachment_id)
-                        .map(|f| f.name.clone())
-                })
-                .unwrap_or_else(|| "attachment".to_string());
-            if let Some(r) = app.session.ready_mut() {
-                r.workspace.close_tabs_for_dest(attachment_id);
-                r.workspace
-                    .make_change(Change::Delete { ids: vec![attachment_id] }, false);
-                note_files_changed(r);
-            }
-            app.attachments_cache.invalidate_doc(doc_id);
-            app.toasts.info(format!("Removed \"{name}\""));
+            spawn_delete_attachments(app, ctx, doc_id, vec![attachment_id], false);
         }
         A::RemoveUnusedAttachments { doc_id, ids } => {
             if ids.is_empty() {
                 return;
             }
-            let n = ids.len();
-            if let Some(r) = app.session.ready_mut() {
-                for &att_id in &ids {
-                    r.workspace.close_tabs_for_dest(att_id);
-                }
-                r.workspace.make_change(Change::Delete { ids }, false);
-                note_files_changed(r);
-            }
-            app.attachments_cache.invalidate_doc(doc_id);
-            app.toasts.info(if n == 1 {
-                "Removed 1 unused attachment".to_string()
-            } else {
-                format!("Removed {n} unused attachments")
-            });
+            spawn_delete_attachments(app, ctx, doc_id, ids, true);
         }
         A::ToggleAttachmentsPopover(doc_id) => {
             crate::components::ds::close_popup(ctx);
@@ -1914,6 +1884,13 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 Some((doc_id, anchor))
             });
             if let Some((doc_id, anchor)) = md_target {
+                if let Some(md) = app
+                    .session
+                    .ready_mut()
+                    .and_then(|r| r.workspace.current_tab_markdown_mut())
+                {
+                    md.surrender_focus(ctx);
+                }
                 app.comments.start_new_comment(doc_id, anchor);
             } else {
                 let thread_target = app.session.ready().and_then(|r| {
@@ -3043,6 +3020,7 @@ fn spawn_attach_bytes(
             Ok(item) => super::attachments::AttachWorkerResult {
                 doc_id,
                 insert_link,
+                restored: false,
                 attached: vec![item],
                 skipped_dirs: 0,
                 errors: Vec::new(),
@@ -3050,6 +3028,7 @@ fn spawn_attach_bytes(
             Err(err) => super::attachments::AttachWorkerResult {
                 doc_id,
                 insert_link,
+                restored: false,
                 attached: Vec::new(),
                 skipped_dirs: 0,
                 errors: vec![err],
@@ -3135,9 +3114,16 @@ pub(crate) fn poll_attach_workers(app: &mut ShellApp, ctx: &Context) {
                 let _ = insert_markdown_into_open_doc(app, ctx, batch.doc_id, &joined);
             }
 
-            let msg = match batch.attached.as_slice() {
-                [one] => format!("Attached \"{}\"", one.file.name),
-                many => format!("Attached {} files", many.len()),
+            let msg = if batch.restored {
+                match batch.attached.as_slice() {
+                    [one] => format!("Restored \"{}\"", one.file.name),
+                    many => format!("Restored {} attachments", many.len()),
+                }
+            } else {
+                match batch.attached.as_slice() {
+                    [one] => format!("Attached \"{}\"", one.file.name),
+                    many => format!("Attached {} files", many.len()),
+                }
             };
             app.toasts.info(msg);
         }
@@ -3160,6 +3146,124 @@ pub(crate) fn poll_attach_workers(app: &mut ShellApp, ctx: &Context) {
     }
 }
 
+/// Capture attachment bytes off-thread before deleting them so `[Undo]` on the toast
+/// can losslessly restore the removed file(s) (`M10`).
+fn spawn_delete_attachments(
+    app: &mut ShellApp, ctx: &Context, doc_id: Uuid, ids: Vec<Uuid>, is_unused_batch: bool,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let core = r.workspace.core.clone();
+    let ctx = ctx.clone();
+    let (tx, rx) = mpsc::channel();
+    app.delete_attachment_workers.push(rx);
+    let _ = thread::Builder::new()
+        .name("delete-attachments".into())
+        .spawn(move || {
+            let res = super::attachments::capture_attachment_backups(
+                &core,
+                doc_id,
+                &ids,
+                is_unused_batch,
+            );
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+}
+
+/// Poll finished attachment-backup capture jobs, perform the delete, and show a calm
+/// `[Undo]` toast holding the captured restore payload (`M10`).
+pub(crate) fn poll_delete_attachment_workers(app: &mut ShellApp, ctx: &Context) {
+    if app.delete_attachment_workers.is_empty() {
+        return;
+    }
+    let mut completed = Vec::new();
+    let mut still_running = Vec::new();
+    for rx in app.delete_attachment_workers.drain(..) {
+        match rx.try_recv() {
+            Ok(res) => completed.push(res),
+            Err(mpsc::TryRecvError::Empty) => still_running.push(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+    app.delete_attachment_workers = still_running;
+
+    for res in completed {
+        let fallback_name = app
+            .session
+            .ready()
+            .and_then(|r| {
+                let files = r.workspace.files.read().unwrap();
+                res.ids
+                    .first()
+                    .and_then(|id| files.get_by_id(*id))
+                    .map(|f| f.name.clone())
+            })
+            .unwrap_or_else(|| "attachment".to_string());
+
+        let count = res.ids.len();
+        if let Some(r) = app.session.ready_mut() {
+            for &att_id in &res.ids {
+                r.workspace.close_tabs_for_dest(att_id);
+            }
+            r.workspace
+                .make_change(Change::Delete { ids: res.ids }, false);
+            note_files_changed(r);
+        }
+        app.attachments_cache.invalidate_doc(res.doc_id);
+
+        let msg = if res.is_unused_batch {
+            if count == 1 {
+                "Removed 1 unused attachment".to_string()
+            } else {
+                format!("Removed {count} unused attachments")
+            }
+        } else {
+            let name = res
+                .backups
+                .first()
+                .map(|b| b.name.as_str())
+                .unwrap_or(fallback_name.as_str());
+            format!("Removed \"{name}\"")
+        };
+
+        if !res.backups.is_empty() {
+            app.toasts
+                .info_restore_attachments(msg, "Undo", res.backups);
+        } else {
+            app.toasts.info(msg);
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// Recreate deleted attachment file(s) off-thread from an `[Undo]` toast payload (`M10`).
+pub(crate) fn spawn_restore_attachments(
+    app: &mut ShellApp, ctx: &Context, backups: Vec<super::attachments::DeletedAttachmentBackup>,
+) {
+    if backups.is_empty() {
+        return;
+    }
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let core = r.workspace.core.clone();
+    let ctx = ctx.clone();
+    let (tx, rx) = mpsc::channel();
+    app.attach_workers.push(rx);
+    let _ = thread::Builder::new()
+        .name("restore-attachments".into())
+        .spawn(move || {
+            let res = super::attachments::restore_deleted_attachments(&core, &backups);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+}
+
 /// Push a Markdown text insertion into `doc_id` if it is the active writable Markdown tab.
 fn insert_markdown_into_open_doc(
     app: &ShellApp, ctx: &Context, doc_id: Uuid, markdown: &str,
@@ -3167,19 +3271,29 @@ fn insert_markdown_into_open_doc(
     use workspace_rs::tab::ExtendedInput as _;
     use workspace_rs::tab::markdown_editor::{Event, Syntax, input::Region};
 
-    let can_insert = app.session.ready().is_some_and(|r| {
-        r.workspace.current_tab_markdown().is_some_and(|md| {
-            md.edit.file_id == doc_id
-                && !md.edit.renderer.readonly
-                && md.edit.renderer.kind == Syntax::Markdown
-        })
+    let formatted = app.session.ready().and_then(|r| {
+        let md = r.workspace.current_tab_markdown()?;
+        if md.edit.file_id != doc_id
+            || md.edit.renderer.readonly
+            || md.edit.renderer.kind != Syntax::Markdown
+        {
+            return None;
+        }
+        let buf = &md.edit.renderer.buffer.current;
+        let lo = buf.selection.0.min(buf.selection.1);
+        let start_byte = buf.segs.offset_to_byte(lo).0;
+        Some(super::attachments::format_attachment_insertion(
+            &buf.text,
+            start_byte,
+            markdown,
+        ))
     });
-    if !can_insert {
+    let Some(text) = formatted else {
         return false;
-    }
+    };
     ctx.push_markdown_event(Event::Replace {
         region: Region::Selection,
-        text: markdown.to_string(),
+        text,
         advance_cursor: true,
     });
     ctx.request_repaint();
