@@ -7,6 +7,33 @@ use lb_rs::model::text::offset_types::{Grapheme, RangeExt as _};
 use crate::tab::markdown_editor::MdRender;
 
 impl<'ast> MdRender {
+    /// The room between `node` and the block before it, with `blank` blank lines drawn
+    /// between them. A heading stands further from what's above it than from what it heads,
+    /// so it reads as belonging to the latter. Blank lines set blocks apart already.
+    pub fn block_gap(&self, node: &'ast AstNode<'ast>, blank: usize) -> f32 {
+        let Some(prev) = node.previous_sibling() else { return 0. };
+        let spacing = self.layout.block_spacing;
+        if blank > 0 || self.layout.compact_card {
+            return spacing;
+        }
+        if let NodeValue::Heading(heading) = &node.data.borrow().value {
+            // more above the two levels that open sections
+            return if heading.level <= 2 { (spacing * 8. / 3.).round() } else { spacing * 2. };
+        }
+        match &prev.data.borrow().value {
+            // a ruled title's rule is its room below
+            NodeValue::Heading(heading) if !self.heading_rule(heading.level) => {
+                (spacing * 2. / 3.).round()
+            }
+            _ => spacing,
+        }
+    }
+
+    /// The blank lines of `lines` that are drawn.
+    fn blank_lines(&self, lines: &Range<usize>) -> usize {
+        if self.layout.close_blank_lines { 0 } else { lines.end.saturating_sub(lines.start) }
+    }
+
     /// Converts an optional source line index range to a doc char offset range.
     pub fn spacing_range(&self, line_range: &Option<Range<usize>>) -> (Grapheme, Grapheme) {
         match line_range {
@@ -75,9 +102,7 @@ impl<'ast> MdRender {
             return 0.;
         };
         let mut result = 0.;
-        if node.previous_sibling().is_some() {
-            result += self.layout.block_spacing;
-        }
+        result += self.block_gap(node, self.blank_lines(&line_range));
         if self.layout.close_blank_lines {
             return result;
         }
@@ -108,9 +133,7 @@ impl<'ast> MdRender {
         let row_height = self.layout.row_height;
         let mut result = 0.;
 
-        if node.previous_sibling().is_some() {
-            result += self.layout.block_spacing;
-        }
+        result += self.block_gap(node, self.blank_lines(&line_range));
         if self.layout.close_blank_lines {
             return result;
         }
@@ -144,9 +167,7 @@ impl<'ast> MdRender {
         if self.layout.close_blank_lines {
             return;
         }
-        if node.previous_sibling().is_some() {
-            top_left.y += self.layout.block_spacing;
-        }
+        top_left.y += self.block_gap(node, self.blank_lines(&line_range));
 
         for line_idx in line_range {
             let line = self.bounds.source_lines[line_idx];

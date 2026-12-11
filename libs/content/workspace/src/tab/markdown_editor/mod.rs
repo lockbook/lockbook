@@ -874,6 +874,8 @@ pub struct MdLayout {
     /// blank lines are written between them. For text that is read and not typed in, written
     /// by something that puts a blank line between every block, as markdown elsewhere asks.
     pub close_blank_lines: bool,
+    /// A first-level heading has a rule under it, as a note's title does.
+    pub title_rule: bool,
 }
 
 impl MdLayout {
@@ -897,6 +899,7 @@ impl MdLayout {
             completion_corner_radius: 4,
             compact_card: false,
             close_blank_lines: false,
+            title_rule: true,
         }
     }
 
@@ -920,6 +923,7 @@ impl MdLayout {
             completion_corner_radius: 4,
             compact_card: false,
             close_blank_lines: false,
+            title_rule: true,
         }
     }
 
@@ -946,6 +950,7 @@ impl MdLayout {
             completion_corner_radius: 3,
             compact_card: true,
             close_blank_lines: false,
+            title_rule: false,
         }
     }
 }
@@ -2636,8 +2641,8 @@ impl Editor {
                         // an embed scrolls only by what its host hands it; a hover card takes the
                         // wheel, while compact folder-grid cards pass scroll & clicks to the grid.
                         self.edit.scroll_area.touch_scroll = touch_scroll && !self.embedded;
-                        self.edit.scroll_area.wheel =
-                            !self.embedded || (self.in_card && !self.edit.renderer.layout.compact_card);
+                        self.edit.scroll_area.wheel = !self.embedded
+                            || (self.in_card && !self.edit.renderer.layout.compact_card);
                         // An armed touch reorder owns the gesture — don't
                         // scroll the body under the dragged item.
                         self.edit.scroll_area.suppress_body_drag = matches!(
@@ -3104,9 +3109,13 @@ impl Editor {
         let root = self.edit.renderer.reparse(&arena);
         let caret = self.edit.renderer.buffer.current.selection.1;
         let canvas = self.painted_canvas;
-        let caret_shown = self.edit.renderer.fragment_at_offset(caret).is_some_and(|f| {
-            !f.far && f.rect.bottom() > canvas.top() && f.rect.top() < canvas.bottom()
-        });
+        let caret_shown = self
+            .edit
+            .renderer
+            .fragment_at_offset(caret)
+            .is_some_and(|f| {
+                !f.far && f.rect.bottom() > canvas.top() && f.rect.top() < canvas.bottom()
+            });
         let typing = self.outline_follows_caret && caret_shown;
         let current = if typing {
             self.outline_rows(root)
@@ -3145,7 +3154,13 @@ impl Editor {
             return None;
         }
         let (lo, hi) = if sel.0 <= sel.1 { (sel.0, sel.1) } else { (sel.1, sel.0) };
-        let (s, e) = self.edit.renderer.buffer.current.segs.range_to_byte((lo, hi));
+        let (s, e) = self
+            .edit
+            .renderer
+            .buffer
+            .current
+            .segs
+            .range_to_byte((lo, hi));
         (e.0 > s.0).then_some(s.0..e.0)
     }
 

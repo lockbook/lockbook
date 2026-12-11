@@ -4,6 +4,8 @@ Headings, lists, quotes, code, tables, and the rest. Lists, quotes, and tasks ar
 ## Headings
 ATX only — setext is off because a hyphen-bullet under a paragraph briefly became a heading ([dialect](dialect.md)). We would take setext back if that interactive moment could be nailed. Headings fold ([folding](folding.md)).
 
+Most notes use three levels, so three have sizes: twice the text's, one and a half, one and a quarter, as rendered markdown has them elsewhere. The rest are the text's size. All are semibold, lighter than bold text, and the sixth is muted to tell it from the two above. A heading stands further from what is above it than from what it heads, so it reads as the start of something; a blank line above it does that already and adds nothing to it. A title has a rule under it in a note, and not in an answer in a thread, where a line across the column would read as the message's end.
+
 ## Lists and tasks
 Bullets, numbers, and tasks. Tight vs loose is undistinguished.
 

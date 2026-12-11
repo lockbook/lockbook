@@ -3241,3 +3241,56 @@ fn only_an_editable_markdown_note_offers_a_placeholder() {
     ws.enter_frame();
     assert!(!offered(&ws));
 }
+
+/// An editor of nothing, with the layout a note has on the desktop.
+fn note() -> crate::tab::markdown_editor::MdEdit {
+    use crate::theme::palette_v2::{Mode, Theme, ThemeExt as _};
+    let ctx = super::super::test_egui_ctx();
+    ctx.set_lb_theme(Theme::default(Mode::Light));
+    crate::tab::markdown_editor::MdEdit::empty(ctx)
+}
+
+/// How tall `md` draws in a note 600 wide.
+fn note_height(md: &str) -> f32 {
+    let mut edit = note();
+    edit.set_text(md);
+    edit.measure_height(600.)
+}
+
+#[test]
+fn headings_step_down_to_the_size_of_text_by_the_fourth() {
+    let edit = note();
+    let sizes: Vec<f32> = (1..=6)
+        .map(|level| edit.renderer.heading_row_height(level))
+        .collect();
+    assert_eq!(sizes, [32., 24., 20., 16., 16., 16.]);
+}
+
+#[test]
+fn a_heading_stands_nearer_what_it_heads_than_what_is_above_it() {
+    let text = note_height("text");
+    for (heading, above, below) in [("## Head", 32., 8.), ("### Head", 24., 8.)] {
+        let head = note_height(heading);
+        let over = note_height(&format!("text\n{heading}")) - text - head;
+        let under = note_height(&format!("{heading}\ntext")) - text - head;
+        assert_eq!((over, under), (above, below), "{heading}");
+    }
+
+    // a blank line sets a heading apart as it does any block, and not by both
+    let blank = note_height("text\n\ntext") - text;
+    assert_eq!(note_height("text\n\n## Head") - note_height("## Head"), blank);
+}
+
+#[test]
+fn a_title_is_ruled_in_a_note_and_not_where_a_layout_says() {
+    let mut edit = note();
+    edit.set_text("# Title\ntext");
+    let ruled = edit.measure_height(600.);
+    let rule = edit.renderer.layout.block_spacing;
+
+    let mut edit = note();
+    edit.renderer.layout.title_rule = false;
+    edit.set_text("# Title\ntext");
+    // the rule's room goes, and the text draws up to the title as under any heading
+    assert_eq!(ruled - edit.measure_height(600.), rule + rule / 3.);
+}

@@ -21,6 +21,7 @@ impl<'ast> MdRender {
         Format {
             family: self.text_family(),
             bold: false,
+            semibold: false,
             italic: false,
             color: self.ctx.get_lb_theme().neutral_fg(),
             underline: false,

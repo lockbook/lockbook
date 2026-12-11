@@ -265,7 +265,16 @@ impl<'ast> MdRender {
             NodeValue::CodeBlock(_) => self.text_format_code_block(parent()),
             NodeValue::DescriptionDetails => unimplemented!("extension disabled"),
             NodeValue::DescriptionTerm => unimplemented!("extension disabled"),
-            NodeValue::Heading(_) => parent_text_format(),
+            // the last level, the size and weight of the two above it, is set apart by color
+            NodeValue::Heading(heading) => Format {
+                semibold: true,
+                color: if heading.level == 6 {
+                    self.ctx.get_lb_theme().neutral_fg_secondary()
+                } else {
+                    parent_text_format().color
+                },
+                ..parent_text_format()
+            },
             NodeValue::HtmlBlock(_) => self.text_format_html_block(parent()),
             NodeValue::Paragraph => parent_text_format(),
             NodeValue::TableCell => parent_text_format(),
@@ -301,6 +310,7 @@ impl<'ast> MdRender {
         Format {
             family: FontFamily::Mono,
             bold: false,
+            semibold: false,
             italic: false,
             color: self.ctx.get_lb_theme().neutral_fg_secondary(),
             underline: false,

@@ -484,6 +484,33 @@ fn add_fallback(db: &mut Database, family: &Family) {
         }
         db.push_face_info(face.clone());
     }
+    stand_in_semibold(db, family.name);
+}
+
+/// A heading's text asks for semibold, which few script fonts have, and script
+/// fallback takes only a face of the exact weight: each style `family` has gets a
+/// semibold copy of its face nearest that weight, where it lacks one.
+fn stand_in_semibold(db: &mut Database, family: &str) {
+    use glyphon::fontdb::{Style, Weight};
+    let named = |f: &&glyphon::fontdb::FaceInfo| f.families.iter().any(|(n, _)| n == family);
+    for style in [Style::Normal, Style::Italic, Style::Oblique] {
+        let of_style: Vec<glyphon::fontdb::FaceInfo> = db
+            .faces()
+            .filter(named)
+            .filter(|f| f.style == style)
+            .cloned()
+            .collect();
+        if of_style.iter().any(|f| f.weight == Weight::SEMIBOLD) {
+            continue;
+        }
+        let nearest = of_style
+            .into_iter()
+            .min_by_key(|f| (f.weight.0.abs_diff(Weight::SEMIBOLD.0), f.weight < Weight::SEMIBOLD));
+        if let Some(mut face) = nearest {
+            face.weight = Weight::SEMIBOLD;
+            db.push_face_info(face);
+        }
+    }
 }
 
 fn has_family(db: &Database, family: &str) -> bool {
@@ -565,13 +592,13 @@ pub fn load_listed_fallbacks(db: &mut Database) {
     }
 }
 
-/// Text asks for regular, bold, and their italics, and the font system takes
+/// Text asks for regular, semibold, bold, and their italics, and the font system takes
 /// only a face of that exact weight and style, else another family's: each
 /// one `family` lacks gets a copy of its nearest face.
 fn stand_in_styles(db: &mut Database, family: &str) {
     use glyphon::fontdb::{Style, Weight};
     let named = |f: &&glyphon::fontdb::FaceInfo| f.families.iter().any(|(n, _)| n == family);
-    for weight in [Weight::NORMAL, Weight::BOLD] {
+    for weight in [Weight::NORMAL, Weight::SEMIBOLD, Weight::BOLD] {
         for style in [Style::Normal, Style::Italic] {
             if db
                 .faces()

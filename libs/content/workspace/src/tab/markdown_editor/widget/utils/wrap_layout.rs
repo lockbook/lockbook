@@ -100,6 +100,8 @@ impl FontFamily {
 pub struct Format {
     pub family: FontFamily,
     pub bold: bool,
+    /// A heading's weight, between regular and bold. Bold wins where both are set.
+    pub semibold: bool,
     pub italic: bool,
     pub color: egui::Color32,
 
@@ -109,6 +111,18 @@ pub struct Format {
     pub spoiler: bool,
     pub superscript: bool,
     pub subscript: bool,
+}
+
+impl Format {
+    pub fn weight(&self) -> glyphon::Weight {
+        if self.bold {
+            glyphon::Weight::BOLD
+        } else if self.semibold {
+            glyphon::Weight::SEMIBOLD
+        } else {
+            glyphon::Weight::NORMAL
+        }
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════
@@ -661,6 +675,7 @@ impl MdRender {
         let body = Format {
             family: self.text_family(),
             bold: false,
+            semibold: false,
             italic: false,
             color: egui::Color32::PLACEHOLDER,
             underline: false,
@@ -1211,6 +1226,7 @@ fn shape_cache_key(text: &str, format: &Format, metric: f32, width_px: f32) -> G
         key_metric.to_bits(),
         width_px.to_bits() ^ 1,
     )
+    .semibold(format.semibold)
 }
 
 /// Per-source-grapheme advances read from a pre-shaped chunk
@@ -1271,6 +1287,7 @@ fn default_format() -> Format {
     Format {
         family: FontFamily::Sans,
         bold: false,
+        semibold: false,
         italic: false,
         color: egui::Color32::WHITE,
         underline: false,
@@ -1450,7 +1467,7 @@ fn format_to_attrs(format: &Format, base_row_height: f32) -> glyphon::AttrsOwned
     let mut attrs = crate::font::attrs()
         .color(color)
         .family(family)
-        .weight(if format.bold { glyphon::Weight::BOLD } else { glyphon::Weight::NORMAL })
+        .weight(format.weight())
         .style(if format.italic { glyphon::Style::Italic } else { glyphon::Style::Normal });
     let adjust = format.family.size_adjust();
     if format.superscript || format.subscript {

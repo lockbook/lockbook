@@ -16,6 +16,8 @@ pub struct GlyphonCacheSpan {
     pub text: String,
     pub family: GlyphonFontFamily,
     pub bold: bool,
+    /// Between regular and bold; bold wins where both are set.
+    pub semibold: bool,
     pub italic: bool,
     pub color: Option<[u8; 4]>,
 }
@@ -34,12 +36,27 @@ impl GlyphonCacheKey {
         color: Option<[u8; 4]>, font_size_bits: u32, line_height_bits: u32, width_bits: u32,
     ) -> Self {
         Self {
-            spans: vec![GlyphonCacheSpan { text: text.into(), family, bold, italic, color }],
+            spans: vec![GlyphonCacheSpan {
+                text: text.into(),
+                family,
+                bold,
+                semibold: false,
+                italic,
+                color,
+            }],
             font_size_bits,
             line_height_bits,
             width_bits,
             centered: false,
         }
+    }
+
+    /// The same, its spans semibold or not.
+    pub fn semibold(mut self, semibold: bool) -> Self {
+        for span in &mut self.spans {
+            span.semibold = semibold;
+        }
+        self
     }
 }
 

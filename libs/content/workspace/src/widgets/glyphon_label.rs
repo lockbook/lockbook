@@ -602,6 +602,7 @@ impl<'a> GlyphonLabel<'a> {
                         (false, None) => GlyphonFontFamily::SansSerif,
                     },
                     bold: style.bold,
+                    semibold: false,
                     italic: false,
                     color: style.color.map(|c| c.to_array()),
                 })

@@ -379,7 +379,7 @@ pub fn mono_family() -> Option<&'static str> {
 /// Appends the system's text and monospace faces after everything in `db`,
 /// where the system supplies them; scripts and symbols come as text needs
 /// them, from [`super::Fallback`]. Linux gives the bundled symbol fonts bold
-/// copies, as fallback takes only faces of the weight asked for.
+/// and semibold copies, as fallback takes only faces of the weight asked for.
 pub fn load(db: &mut Database) {
     #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "android"))))]
     bold_symbols(db);
@@ -391,6 +391,8 @@ pub fn load(db: &mut Database) {
 fn bold_symbols(db: &mut Database) {
     use glyphon::fontdb::Weight;
     let family = |f: &FaceInfo| f.families[0].0.clone();
+    // a family with a bold of its own is a text family, whose weights stand in for one
+    // another where it's added
     let bold: Vec<String> = db
         .faces()
         .filter(|f| f.weight == Weight::BOLD)
@@ -401,9 +403,12 @@ fn bold_symbols(db: &mut Database) {
         .filter(|f| SYMBOLS.contains(&family(f).as_str()) && !bold.contains(&family(f)))
         .cloned()
         .collect();
-    for mut face in copies {
-        face.weight = Weight::BOLD;
-        db.push_face_info(face);
+    for weight in [Weight::SEMIBOLD, Weight::BOLD] {
+        for face in &copies {
+            let mut face = face.clone();
+            face.weight = weight;
+            db.push_face_info(face);
+        }
     }
 }
 

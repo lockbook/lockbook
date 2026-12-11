@@ -906,14 +906,15 @@ impl MdRender {
             font_size.to_bits(),
             line_height.to_bits(),
             width_bits,
-        );
+        )
+        .semibold(format.semibold);
 
         let fs = Arc::clone(&font_system);
         let mut cache = glyphon_cache.lock().unwrap();
         cache.get_or_shape(key, move || {
             let attrs = crate::font::attrs()
                 .family(format.family.glyphon_family())
-                .weight(if format.bold { glyphon::Weight::BOLD } else { glyphon::Weight::NORMAL })
+                .weight(format.weight())
                 .style(if format.italic { glyphon::Style::Italic } else { glyphon::Style::Normal });
             let metrics =
                 glyphon::Metrics::new(font_size * format.family.size_adjust(), line_height);

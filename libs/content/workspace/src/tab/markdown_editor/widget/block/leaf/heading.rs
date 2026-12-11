@@ -22,6 +22,11 @@ use crate::widgets::GlyphonLabel;
 const COPIED_SECS: f32 = 1.5;
 
 impl<'ast> MdRender {
+    /// Whether a heading of `level` has a rule under it: a title, where titles are ruled.
+    pub fn heading_rule(&self, level: u8) -> bool {
+        level == 1 && self.layout.title_rule
+    }
+
     pub fn heading_row_height(&self, level: u8) -> f32 {
         let mult = if self.layout.compact_card {
             match level {
@@ -33,13 +38,13 @@ impl<'ast> MdRender {
                 _ => 1.32,
             }
         } else {
+            // three sizes for the levels most notes use, as rendered markdown has them
+            // elsewhere; the rest are body-sized, and a heading by weight and the room above
             match level {
-                6 => 1.2,
-                5 => 1.4,
-                4 => 1.6,
-                3 => 1.8,
-                2 => 2.0,
-                _ => 2.4,
+                1 => 2.0,
+                2 => 1.5,
+                3 => 1.25,
+                _ => 1.0,
             }
         };
         self.layout.row_height * mult
@@ -48,7 +53,7 @@ impl<'ast> MdRender {
     pub fn height_heading(&self, node: &'ast AstNode<'ast>, level: u8, setext: bool) -> f32 {
         let text_height =
             if setext { self.height_setext_heading(node) } else { self.height_atx_heading(node) };
-        text_height + if level == 1 && !self.layout.compact_card { self.layout.block_spacing } else { 0. }
+        text_height + if self.heading_rule(level) { self.layout.block_spacing } else { 0. }
     }
 
     /// Build `Layout` for a setext heading's content line (non-underline
@@ -368,7 +373,7 @@ impl<'ast> MdRender {
         }
 
         top_left.y -= self.layout.row_spacing;
-        if level == 1 && !self.layout.compact_card {
+        if self.heading_rule(level) {
             self.show_heading_rule(ui, top_left, width);
         }
         trailing
@@ -392,7 +397,7 @@ impl<'ast> MdRender {
         let trailing = self.row_trailing(top_left, &result);
 
         top_left.y += height;
-        if level == 1 && !self.layout.compact_card {
+        if self.heading_rule(level) {
             self.show_heading_rule(ui, top_left, width);
         }
         trailing

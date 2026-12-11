@@ -131,21 +131,28 @@ pub(super) fn is_cjk(family: &str) -> bool {
         .any(|group| group.contains(&family))
 }
 
-/// Appends a CJK family's `faces` to `db`: a regular and a bold, as script
-/// fallback only takes exact weights of static faces.
+/// Appends a CJK family's `faces` to `db`: a regular, a semibold, and a bold, as
+/// script fallback only takes exact weights of static faces. The semibold is the
+/// face nearest it, which is the bold where the family has no other.
 pub(super) fn add(db: &mut Database, faces: &[FaceInfo]) {
     let upright: Vec<&FaceInfo> = faces.iter().filter(|f| f.style == Style::Normal).collect();
     let nearest = |w: u16| {
         upright
             .iter()
-            .min_by_key(|f| f.weight.0.abs_diff(w))
+            // the heavier of two as near, so a semibold between a medium and a
+            // bold is the bold, as it is in a family with no medium
+            .min_by_key(|f| (f.weight.0.abs_diff(w), f.weight.0 < w))
             .copied()
     };
-    let (Some(regular), Some(bold)) = (nearest(400), nearest(700)) else { return };
-    for (face, weight) in [(regular, Weight::NORMAL), (bold, Weight::BOLD)] {
+    let (Some(regular), Some(semibold), Some(bold)) = (nearest(400), nearest(600), nearest(700))
+    else {
+        return;
+    };
+    let faces = [(regular, Weight::NORMAL), (semibold, Weight::SEMIBOLD), (bold, Weight::BOLD)];
+    for (face, weight) in faces {
         let mut info = face.clone();
         info.weight = weight;
-        if weight == Weight::BOLD {
+        if weight != Weight::NORMAL {
             info.families
                 .push((BOLD_ALIAS.into(), Language::English_UnitedStates));
         }
@@ -153,9 +160,9 @@ pub(super) fn add(db: &mut Database, faces: &[FaceInfo]) {
     }
 }
 
-/// Marks the bold copies, which the last-resort fallback must not take:
-/// they'd outrank the other fonts for bold symbols. Bold CJK text reaches
-/// them by family name.
+/// Marks the bold and semibold copies, which the last-resort fallback must not
+/// take: they'd outrank the other fonts for symbols of their weight. CJK text of
+/// those weights reaches them by family name.
 pub(super) const BOLD_ALIAS: &str = ".lockbook CJK bold";
 
 #[cfg(test)]

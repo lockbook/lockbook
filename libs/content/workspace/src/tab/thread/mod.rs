@@ -244,7 +244,9 @@ impl Thread {
                         permission: sticky.permission,
                         harness: Some(session.harness.to_string()),
                         model: last_turn.as_ref().and_then(|t| t.model.map(str::to_string)),
-                        effort: last_turn.as_ref().and_then(|t| t.effort.map(str::to_string)),
+                        effort: last_turn
+                            .as_ref()
+                            .and_then(|t| t.effort.map(str::to_string)),
                     }
                 } else {
                     sticky
@@ -578,7 +580,14 @@ impl Thread {
 
     /// What's typed in the message box, taken out of it to send.
     pub fn take_message(&mut self) -> String {
-        let text = self.composer.renderer.buffer.current.text.trim().to_string();
+        let text = self
+            .composer
+            .renderer
+            .buffer
+            .current
+            .text
+            .trim()
+            .to_string();
         self.composer.set_text("");
         self.flush_draft();
         text
@@ -893,6 +902,8 @@ impl Selectable {
         edit.clip_to_host = true;
         // what's written for it puts a blank line between every block, which isn't a row here
         edit.renderer.layout.close_blank_lines = true;
+        // a rule across the column would read as the end of the message
+        edit.renderer.layout.title_rule = false;
         Self { edit, rect: Rect::NOTHING }
     }
 

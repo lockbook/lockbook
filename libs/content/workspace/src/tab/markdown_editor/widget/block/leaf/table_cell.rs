@@ -77,7 +77,7 @@ impl<'ast> MdRender {
                 link.url.hash(&mut hasher);
             }
         }
-        (format.family, format.bold, format.italic).hash(&mut hasher);
+        (format.family, format.bold, format.semibold, format.italic).hash(&mut hasher);
         (loaded, self.revealed_spoilers.len()).hash(&mut hasher);
         // an image is sized to the note and the viewport
         let room = [self.width, self.viewport_height].map(f32::to_bits);

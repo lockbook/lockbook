@@ -91,6 +91,7 @@ fn bench_shape() {
     let format = Format {
         family: FontFamily::Sans,
         bold: false,
+        semibold: false,
         italic: false,
         color: egui::Color32::WHITE,
         underline: false,
