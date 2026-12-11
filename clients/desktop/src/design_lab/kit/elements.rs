@@ -16,7 +16,7 @@
 //!    `PerKey`) and keyboard-only `Accent 8` focus ring style.
 //! 6. **Motion & Press Feel** — hover timing curve and physical press feedback.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -30,6 +30,9 @@ use super::color::ColorSystem;
 static WEIGHTS_LOADED: AtomicBool = AtomicBool::new(false);
 static DUOTONE_LOADED: AtomicBool = AtomicBool::new(false);
 
+const BUNDLED_PHOSPHOR_DUOTONE: &[u8] =
+    include_bytes!("../../../assets/fonts/Phosphor-Duotone.ttf");
+
 const PHOSPHOR_THIN: &str = "phosphor-thin";
 const PHOSPHOR_LIGHT: &str = "phosphor-light";
 const PHOSPHOR_REGULAR: &str = "phosphor";
@@ -37,29 +40,32 @@ const PHOSPHOR_BOLD: &str = "phosphor-bold";
 const PHOSPHOR_FILL: &str = "phosphor-fill";
 const PHOSPHOR_DUOTONE: &str = "phosphor-duotone";
 
-/// Register optional Phosphor 2.1 weight fonts (`Thin`, `Light`, `Bold`, `Fill`,
-/// `Duotone`) from `{data_dir}/egui/phosphor/` at startup (before the UI loop).
-/// Falls back seamlessly to the bundled `Regular` (`"phosphor"`) face if any
-/// weight file is not present on disk.
+/// Register Phosphor 2.1 icon weight fonts at startup (before the UI loop).
+///
+/// `Duotone` (`"phosphor-duotone"`) is bundled unconditionally inside
+/// `clients/desktop` so active-state Duotone icon morphs always work (including
+/// fresh vaults and headless tests), while still honoring a disk override if
+/// `{data_dir}/egui/phosphor/Phosphor-Duotone.ttf` exists. Optional `Thin`,
+/// `Light`, `Bold`, and `Fill` weights load from `{data_dir}/egui/phosphor/`
+/// when present and fall back seamlessly to the bundled `Regular` face.
 pub fn register_phosphor_weights(fonts: &mut FontDefinitions) {
     let dir = crate::util::data_dir()
         .ok()
         .map(|d| PathBuf::from(d).join("egui").join("phosphor"));
+    register_phosphor_weights_from(fonts, dir.as_deref());
+}
 
-    let specs = [
+fn register_phosphor_weights_from(fonts: &mut FontDefinitions, dir: Option<&Path>) {
+    let optional_specs = [
         (PHOSPHOR_THIN, "Phosphor-Thin.ttf"),
         (PHOSPHOR_LIGHT, "Phosphor-Light.ttf"),
         (PHOSPHOR_BOLD, "Phosphor-Bold.ttf"),
         (PHOSPHOR_FILL, "Phosphor-Fill.ttf"),
-        (PHOSPHOR_DUOTONE, "Phosphor-Duotone.ttf"),
     ];
 
     let mut loaded_any = false;
-    let mut loaded_duotone = false;
-    for (family_name, filename) in specs {
-        let bytes = dir
-            .as_ref()
-            .and_then(|d| std::fs::read(d.join(filename)).ok());
+    for (family_name, filename) in optional_specs {
+        let bytes = dir.and_then(|d| std::fs::read(d.join(filename)).ok());
         if let Some(bytes) = bytes {
             fonts
                 .font_data
@@ -69,9 +75,6 @@ pub fn register_phosphor_weights(fonts: &mut FontDefinitions) {
                 vec![family_name.to_owned(), PHOSPHOR_REGULAR.to_owned()],
             );
             loaded_any = true;
-            if family_name == PHOSPHOR_DUOTONE {
-                loaded_duotone = true;
-            }
         } else {
             fonts.families.insert(
                 FontFamily::Name(Arc::from(family_name)),
@@ -79,8 +82,23 @@ pub fn register_phosphor_weights(fonts: &mut FontDefinitions) {
             );
         }
     }
+
+    // Always register `PHOSPHOR_DUOTONE`: allow a disk override if present, else
+    // use the MIT-licensed Phosphor 2.1 Duotone font bundled with the binary.
+    let duotone_data = dir
+        .and_then(|d| std::fs::read(d.join("Phosphor-Duotone.ttf")).ok())
+        .map(FontData::from_owned)
+        .unwrap_or_else(|| FontData::from_static(BUNDLED_PHOSPHOR_DUOTONE));
+    fonts
+        .font_data
+        .insert(PHOSPHOR_DUOTONE.to_owned(), duotone_data.into());
+    fonts.families.insert(
+        FontFamily::Name(Arc::from(PHOSPHOR_DUOTONE)),
+        vec![PHOSPHOR_DUOTONE.to_owned(), PHOSPHOR_REGULAR.to_owned()],
+    );
+
     WEIGHTS_LOADED.store(loaded_any, Ordering::Relaxed);
-    DUOTONE_LOADED.store(loaded_duotone, Ordering::Relaxed);
+    DUOTONE_LOADED.store(true, Ordering::Relaxed);
 }
 
 /// Returns `true` if the additional Phosphor weight TTFs were loaded at startup.
@@ -1259,5 +1277,30 @@ pub fn paint_icon_left(
         let h = g.size().y;
         painter.galley(pos2(x, cy - h * 0.5), g, color);
         w
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_phosphor_weights_always_loads_bundled_duotone_without_disk_files() {
+        let mut fonts = FontDefinitions::default();
+        register_phosphor_weights_from(&mut fonts, None);
+
+        assert!(
+            phosphor_duotone_loaded(),
+            "PHOSPHOR_DUOTONE must be loaded from bundled bytes even when no disk files exist"
+        );
+        assert!(
+            fonts.font_data.contains_key(PHOSPHOR_DUOTONE),
+            "FontDefinitions must contain bundled phosphor-duotone font data"
+        );
+        let fam = fonts
+            .families
+            .get(&FontFamily::Name(Arc::from(PHOSPHOR_DUOTONE)))
+            .expect("phosphor-duotone family registered");
+        assert_eq!(fam.first().map(String::as_str), Some(PHOSPHOR_DUOTONE));
     }
 }

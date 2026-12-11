@@ -551,11 +551,6 @@ fn tab_button(
     } else {
         ds.cs.neutral.text_low().lerp_to_gamma(ds.cs.neutral.text_high(), hover_t * 0.75)
     };
-    let icon_ink = if active && matches!(&tab.place.dest, Destination::Search(_)) {
-        ds.cs.accent().text_low()
-    } else {
-        ink
-    };
 
     let cy = chrome.center().y;
     let mut cx = body.left() + TAB_PAD_X;
@@ -620,17 +615,15 @@ fn tab_button(
                     },
                     _ => tab_icon(other, name),
                 };
+                let icon_style = tab_ds.el().icon_active.resolve(tab_ds.el().icon_style, tab.active);
+                let glyph_ink = if tab.active { tab_ds.cs.accent().text_high() } else { ink };
                 ds::kit::elements::paint_icon_centered(
                     ui.painter(),
                     pos2(cx + icon_w * 0.5, cy),
                     icon,
                     15.0,
-                    ds.el().icon_style,
-                    if matches!(other, Destination::FileHistory { .. }) && active {
-                        tab_ds.cs.accent().text_low()
-                    } else {
-                        icon_ink
-                    },
+                    icon_style,
+                    glyph_ink,
                 );
             }
         }
@@ -672,13 +665,14 @@ fn tab_button(
                 .rect_filled(close_vis, Radius::Sm.corner(), fill);
         }
         let x_color = ds.cs.muted_text.lerp_to_gamma(ds.cs.neutral.text_high(), close_h);
-        let xg = ui.painter().layout_no_wrap(
-            phosphor::X.into(),
-            egui::FontId::new(12.5, egui::FontFamily::Name(std::sync::Arc::from("phosphor"))),
+        ds::kit::elements::paint_icon_centered(
+            ui.painter(),
+            close_vis.center(),
+            phosphor::X,
+            12.5,
+            ds.el().icon_style,
             x_color,
         );
-        ui.painter()
-            .galley(close_vis.center() - xg.size() / 2.0, xg, x_color);
         if close_resp.clicked() {
             close = true;
         }

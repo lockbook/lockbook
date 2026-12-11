@@ -788,6 +788,7 @@ pub fn show_object_bar_control(
             .ground(SurfaceGround::Canvas)
             .icon(phosphor::CHAT)
             .selected(open)
+            .icon_morph(true)
             .id(ui.make_persistent_id(("obj_comments_btn", doc_id)))
     } else {
         Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::CHAT)
@@ -795,6 +796,7 @@ pub fn show_object_bar_control(
             .size(ButtonSize::Compact)
             .ground(SurfaceGround::Canvas)
             .selected(open)
+            .icon_morph(true)
             .id(ui.make_persistent_id(("obj_comments_btn", doc_id)))
     };
 

@@ -1425,6 +1425,7 @@ impl<'a> FileRow<'a> {
                         .rect_filled(*ar, el.corner.control_radius(action_vis), hov_fill);
                 }
                 let glyph = self.hover_actions[*idx];
+                let is_tinted = matches!(self.hover_action_tint, Some((ti, _)) if ti == *idx);
                 let action_ink = match self.hover_action_tint {
                     Some((ti, col)) if ti == *idx => col,
                     _ if *a_hov => title_col,
@@ -1435,7 +1436,7 @@ impl<'a> FileRow<'a> {
                     ar.center(),
                     glyph,
                     14.0,
-                    el.icon_style,
+                    el.icon_active.resolve(el.icon_style, is_tinted),
                     action_ink,
                 );
                 right_edge = right_edge.min(ar.left() - 6.0);
@@ -1554,7 +1555,7 @@ impl<'a> FileRow<'a> {
                     pos2(pin_x, cy),
                     phosphor::PUSH_PIN,
                     13.0,
-                    el.icon_style,
+                    el.icon_active.resolve(el.icon_style, true),
                     meta_col,
                 );
                 right_edge -= 18.0;
