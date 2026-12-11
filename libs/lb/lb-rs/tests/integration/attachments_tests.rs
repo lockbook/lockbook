@@ -1,7 +1,7 @@
 use lb_rs::io::server::Server;
 use lb_rs::model::ValidationFailure;
 use lb_rs::model::account::Account;
-use lb_rs::model::api::UpsertRequestV2;
+use lb_rs::model::api::{GetUpdatesRequestV2, UpsertRequestV2};
 use lb_rs::model::core_config::Config;
 use lb_rs::model::errors::LbErrKind;
 use lb_rs::model::file::ShareMode;
@@ -10,6 +10,7 @@ use lb_rs::model::file_metadata::{FileDiff, FileType};
 use lb_rs::model::meta::Meta;
 use lb_rs::model::signed_meta::SignedMeta;
 use lb_rs::model::tree_like::TreeLike;
+use test_utils::lockbook_server_lib::{RequestContext, ServerError, ServerState};
 use test_utils::*;
 
 #[tokio::test]
@@ -800,4 +801,31 @@ async fn notes_written_before_creation_turned_on_get_folders_on_sync() {
             .id,
         folder.id
     );
+}
+
+#[tokio::test]
+async fn a_client_older_than_a_meta_it_would_receive_is_told_to_update() {
+    let plain = test_core_with_account().await;
+    plain.create_at_path("/plan.md").await.unwrap();
+    plain.sync().await.unwrap();
+
+    let attached = test_core_with_attachments().await;
+    let doc = attached.create_at_path("/plan.md").await.unwrap();
+    attached.create_attachments_folder(&doc.id).await.unwrap();
+    attached.sync().await.unwrap();
+
+    let updates = |core: &Lb, version: &str| {
+        let context = RequestContext {
+            request: GetUpdatesRequestV2 { since_metadata_version: 0 },
+            public_key: core.get_account().unwrap().public_key(),
+            ip: None,
+            client_version: version.parse().unwrap(),
+        };
+        let server = core.client.clone();
+        async move { ServerState::get_updates_v2(&server, context).await }
+    };
+
+    assert!(updates(&plain, "0.1.0").await.is_ok());
+    assert!(matches!(updates(&attached, "26.11.23").await, Err(ServerError::ClientUpdateRequired)));
+    assert!(updates(&attached, "26.11.24").await.is_ok());
 }

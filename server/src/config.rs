@@ -2,7 +2,7 @@ use crate::config::Environment::{Local, Prod, Unknown};
 use lb_rs::model::account::Username;
 use lb_rs::model::meta::Meta;
 use lb_rs::model::signed_meta::SignedMeta;
-use semver::VersionReq;
+use semver::{Version, VersionReq};
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::net::SocketAddr;
@@ -119,6 +119,14 @@ impl FeatureFlags {
             Meta::V2 { .. } => !self.meta_v2,
             Meta::V3 { .. } => true,
         }
+    }
+}
+
+pub fn required_version(file: &SignedMeta) -> Option<Version> {
+    match file.timestamped_value.value {
+        Meta::V1 { .. } => None,
+        Meta::V2 { .. } => Some(Version::new(26, 11, 24)),
+        Meta::V3 { .. } => Some(Version::new(26, 12, 20)),
     }
 }
 

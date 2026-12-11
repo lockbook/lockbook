@@ -233,6 +233,10 @@ where
                         request: request.signed_request.timestamped_value.value,
                         public_key,
                         ip,
+                        client_version: version
+                            .as_deref()
+                            .and_then(|version| version.parse().ok())
+                            .unwrap_or(semver::Version::new(0, 0, 0)),
                     };
 
                     async move {
@@ -240,6 +244,9 @@ where
                             Ok(response) => (Ok(response), StatusCode::OK),
                             Err(ServerError::ClientError(e)) => {
                                 (Err(ErrorWrapper::Endpoint(e)), StatusCode::BAD_REQUEST)
+                            }
+                            Err(ServerError::ClientUpdateRequired) => {
+                                (Err(ErrorWrapper::ClientUpdateRequired), StatusCode::BAD_REQUEST)
                             }
                             Err(ServerError::InternalError(e)) => {
                                 error!("internal: {e}");
@@ -490,7 +497,9 @@ where
                             | ServerError::ClientError(StripeWebhookError::ParseError(_)) => {
                                 StatusCode::BAD_REQUEST
                             }
-                            ServerError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                            ServerError::InternalError(_) | ServerError::ClientUpdateRequired => {
+                                StatusCode::INTERNAL_SERVER_ERROR
+                            }
                         };
 
                         warp::reply::with_status("".to_string(), status_code)
@@ -555,7 +564,10 @@ where
                                 GooglePlayWebhookError::CannotRetrievePublicKey,
                             )
                             | ServerError::ClientError(GooglePlayWebhookError::CannotParseTime)
-                            | ServerError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                            | ServerError::InternalError(_)
+                            | ServerError::ClientUpdateRequired => {
+                                StatusCode::INTERNAL_SERVER_ERROR
+                            }
                         };
 
                         warp::reply::with_status("".to_string(), status_code)
@@ -605,7 +617,9 @@ where
                         ServerError::ClientError(AppStoreNotificationError::InvalidJWS) => {
                             StatusCode::BAD_REQUEST
                         }
-                        ServerError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                        ServerError::InternalError(_) | ServerError::ClientUpdateRequired => {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
                     };
 
                     warp::reply::with_status("".to_string(), status_code)

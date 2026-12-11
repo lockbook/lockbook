@@ -228,7 +228,12 @@ impl DocumentService for InMemDocuments {
 }
 
 fn context<T>(account: &Account, request: T) -> RequestContext<T> {
-    RequestContext { request, public_key: account.public_key(), ip: None }
+    RequestContext {
+        request,
+        public_key: account.public_key(),
+        ip: None,
+        client_version: lb_rs::get_code_version().parse().expect("crate version"),
+    }
 }
 
 fn api_error<E: Debug>(err: ServerError<E>) -> ApiError<E> {
@@ -238,6 +243,7 @@ fn api_error<E: Debug>(err: ServerError<E>) -> ApiError<E> {
             tracing::error!("internal: {e}");
             ApiError::InternalError
         }
+        ServerError::ClientUpdateRequired => ApiError::ClientUpdateRequired,
     }
 }
 
