@@ -241,10 +241,12 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             if matches!(app.modal, Some(Modal::Settings { .. })) {
                 app.close_account_panel();
+                super::settings::clear_shortcuts_capture(ctx);
             }
             app.modal = None;
         }
         A::SetSettingsCat(cat) => {
+            super::settings::clear_shortcuts_capture(ctx);
             if let Some(Modal::Settings { cat: c }) = &mut app.modal {
                 *c = cat;
             }
@@ -552,7 +554,23 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
             }
         }
-        A::OpenHelp => app.modal = Some(Modal::Help),
+        A::OpenHelp => app.modal = Some(Modal::Settings { cat: SettingsCat::Shortcuts }),
+        A::SetShortcut(cmd, chord) => {
+            if chord == cmd.default_chord() {
+                app.settings.keymap.remove(&cmd);
+            } else {
+                app.settings.keymap.insert(cmd, chord);
+            }
+            let _ = app.settings.to_file();
+        }
+        A::ResetShortcut(cmd) => {
+            app.settings.keymap.remove(&cmd);
+            let _ = app.settings.to_file();
+        }
+        A::ResetAllShortcuts => {
+            app.settings.keymap.clear();
+            let _ = app.settings.to_file();
+        }
         A::OnboardSetStep(step) => {
             let leaving_look = app
                 .onboard
@@ -624,6 +642,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if let Some(r) = app.session.ready() {
                 if let Ok(key) = r.workspace.core.export_account_private_key() {
                     ctx.copy_text(key);
+                    app.clipboard_clear_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                    app.toasts.info("Key copied — clipboard clears in 60s.");
                     if let Some(Modal::BackupKey(s)) = &mut app.modal {
                         s.compact_key_copied = true;
                     }
@@ -645,6 +666,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if let Some(r) = app.session.ready() {
                 if let Ok(p) = r.workspace.core.export_account_phrase() {
                     ctx.copy_text(p);
+                    app.clipboard_clear_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                    app.toasts.info("Phrase copied — clipboard clears in 60s.");
                     if let Some(Modal::BackupKey(s)) = &mut app.modal {
                         s.phrase_copied = true;
                     }

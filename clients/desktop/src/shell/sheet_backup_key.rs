@@ -92,53 +92,61 @@ pub fn show_backup_key(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue
         });
 }
 
-fn show_rules_plate(ui: &mut Ui, t: &Theme) {
+fn show_rules_plate(ui: &mut Ui, _t: &Theme) {
+    use crate::components::ds::DesktopDs;
+
+    let ds = DesktopDs::resolve(ui.ctx());
     let w = ui_width(ui).max(1.0);
-    plate_content_shadow(
-        ui,
-        t.neutral_bg_secondary(),
-        egui::Shadow::NONE,
-        Radius::Control.corner(),
-        |ui| {
-            ui.set_width(w);
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            with_pad_fit(ui, Space::Md, |ui| {
-                let max_w = ui_width(ui).max(1.0);
-                let fs = TypeRole::Body.size();
-                let lh = TypeRole::Body.line_height();
-                ui.add(
-                    GlyphonLabel::new_rich(
-                        vec![
-                            ("1. Keep it secret. ", true),
-                            (
-                                "Anyone with your key can read, edit, or delete your files. The Lockbook team will never ask for it.",
-                                false,
-                            ),
-                        ],
-                        t.neutral_fg(),
-                    )
-                    .font_size(fs)
-                    .line_height(lh)
-                    .max_width(max_w),
-                );
-                ui.add(Spacer::new(Space::Sm));
-                ui.add(
-                    GlyphonLabel::new_rich(
-                        vec![
-                            ("2. Don’t lose it. ", true),
-                            (
-                                "We don’t have your key and can’t recover your files without it. The easy way is to sign in on another device.",
-                                false,
-                            ),
-                        ],
-                        t.neutral_fg(),
-                    )
-                    .font_size(fs)
-                    .line_height(lh)
-                    .max_width(max_w),
-                );
-            });
-        },
+    let warn = ds.cs.warning();
+    let bg = warn.ui_bg();
+    let rail = warn.solid();
+    let radius = Radius::Control.corner();
+    let resp = plate_content_shadow(ui, bg, egui::Shadow::NONE, radius, |ui| {
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        with_pad_fit(ui, Space::Md, |ui| {
+            let max_w = (ui_width(ui) - 4.0).max(1.0);
+            let fs = TypeRole::Body.size();
+            let lh = TypeRole::Body.line_height();
+            ui.add(
+                GlyphonLabel::new_rich(
+                    vec![
+                        ("1. Keep it secret. ", true),
+                        (
+                            "Anyone with your key can read, edit, or delete your files. The Lockbook team will never ask for it.",
+                            false,
+                        ),
+                    ],
+                    ds.cs.neutral.text_high(),
+                )
+                .font_size(fs)
+                .line_height(lh)
+                .max_width(max_w),
+            );
+            ui.add(Spacer::new(Space::Sm));
+            ui.add(
+                GlyphonLabel::new_rich(
+                    vec![
+                        ("2. Don’t lose it. ", true),
+                        (
+                            "We don’t have your key and can’t recover your files without it. The easy way is to sign in on another device.",
+                            false,
+                        ),
+                    ],
+                    ds.cs.neutral.text_high(),
+                )
+                .font_size(fs)
+                .line_height(lh)
+                .max_width(max_w),
+            );
+        });
+    });
+    // AccentRail leading bar matching the Design System callout token.
+    let rail_rect = Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height()));
+    ui.painter().rect_filled(
+        rail_rect,
+        egui::CornerRadius { nw: radius.nw, sw: radius.sw, ne: 0, se: 0 },
+        rail,
     );
 }
 
@@ -393,6 +401,12 @@ fn show_backup_footer(
             },
         );
     });
+    ui.add(Spacer::new(Space::Xs));
+    ui.label(
+        TypeRole::Caption
+            .rich("Copied keys clear from your clipboard automatically after 60 seconds.")
+            .color(t.neutral_fg_secondary()),
+    );
 }
 
 #[cfg(test)]

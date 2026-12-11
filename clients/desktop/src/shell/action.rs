@@ -26,18 +26,26 @@ impl WorkspaceSmartView {
     }
 }
 
-/// Settings rail — Account · Storage · App · Editor · Debug.
+/// Settings rail — Account · Storage · App · Editor · Shortcuts · Debug.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsCat {
     Account,
     Storage,
     App,
     Editor,
+    Shortcuts,
     Debug,
 }
 
 impl SettingsCat {
-    pub const ALL: [Self; 5] = [Self::Account, Self::Storage, Self::App, Self::Editor, Self::Debug];
+    pub const ALL: [Self; 6] = [
+        Self::Account,
+        Self::Storage,
+        Self::App,
+        Self::Editor,
+        Self::Shortcuts,
+        Self::Debug,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -45,6 +53,7 @@ impl SettingsCat {
             Self::Storage => "Storage",
             Self::App => "App",
             Self::Editor => "Editor",
+            Self::Shortcuts => "Shortcuts",
             Self::Debug => "Debug",
         }
     }
@@ -56,6 +65,7 @@ impl SettingsCat {
             Self::Storage => phosphor::CHART_PIE_SLICE,
             Self::App => phosphor::GEAR,
             Self::Editor => phosphor::MARKDOWN_LOGO,
+            Self::Shortcuts => phosphor::COMMAND,
             Self::Debug => phosphor::CODE,
         }
     }
@@ -172,7 +182,6 @@ pub enum Modal {
         planning:
             Option<std::sync::mpsc::Receiver<Result<workspace_rs::import::ImportPlan, String>>>,
     },
-    Help,
     /// Unified secret-key backup sheet (QR code | 24 words).
     BackupKey(BackupKeyState),
 }
@@ -400,6 +409,12 @@ pub enum Action {
     /// Confirmed decline (delete pending share link only).
     ConfirmDeclineShare(Uuid),
     OpenHelp,
+    /// Customize or unbind a command shortcut (`None` unbinds).
+    SetShortcut(super::commands::CommandId, Option<super::commands::KeyChord>),
+    /// Restore a single command shortcut to its default.
+    ResetShortcut(super::commands::CommandId),
+    /// Restore all customized keyboard shortcuts to defaults.
+    ResetAllShortcuts,
     OnboardSetStep(OnboardStep),
     /// Toggle between 24-word grid and single-field compact key mode on Sign in.
     OnboardToggleCompact(bool),
@@ -607,6 +622,9 @@ impl Action {
             Self::OpenDeclineShare { .. } => "OpenDeclineShare",
             Self::ConfirmDeclineShare(_) => "ConfirmDeclineShare",
             Self::OpenHelp => "OpenHelp",
+            Self::SetShortcut(_, _) => "SetShortcut",
+            Self::ResetShortcut(_) => "ResetShortcut",
+            Self::ResetAllShortcuts => "ResetAllShortcuts",
             Self::OnboardSetStep(_) => "OnboardSetStep",
             Self::OnboardToggleCompact(_) => "OnboardToggleCompact",
             Self::OnboardVerifyUname => "OnboardVerifyUname",

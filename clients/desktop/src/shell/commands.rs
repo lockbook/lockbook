@@ -35,6 +35,7 @@ pub enum CommandId {
     FileExport,
     FileExportPdf,
     FileRevealInFiles,
+    FileArchive,
     FileDelete,
     FileNewAlongside,
 
@@ -69,6 +70,131 @@ pub enum CommandId {
 }
 
 impl CommandId {
+    /// Ordered list of commands shown in Settings → Shortcuts (`K1`).
+    pub const ALL: [Self; 37] = [
+        Self::NavCommandPalette,
+        Self::NavSearch,
+        Self::AppNewNote,
+        Self::FileOpen,
+        Self::FileOpenNewTab,
+        Self::FilePin,
+        Self::FileRename,
+        Self::FileMove,
+        Self::FileDuplicate,
+        Self::FileShare,
+        Self::FileCopyLink,
+        Self::FileExport,
+        Self::FileExportPdf,
+        Self::FileRevealInFiles,
+        Self::FileArchive,
+        Self::FileDelete,
+        Self::FileNewAlongside,
+        Self::FolderOpenParent,
+        Self::FolderNewNote,
+        Self::FolderNewFolder,
+        Self::FolderNewDrawing,
+        Self::FolderImport,
+        Self::FolderToggleLayout,
+        Self::ViewToggleSidebar,
+        Self::ViewToggleFormattingBar,
+        Self::ViewToggleOutline,
+        Self::ViewToggleSource,
+        Self::NavRecents,
+        Self::NavShared,
+        Self::NavBack,
+        Self::NavForward,
+        Self::TabClose,
+        Self::TabReopenClosed,
+        Self::AppSaveAll,
+        Self::AppSyncNow,
+        Self::AppSettings,
+        Self::AppHelp,
+    ];
+
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::FileOpen
+            | Self::FileOpenNewTab
+            | Self::FilePin
+            | Self::FileRename
+            | Self::FileMove
+            | Self::FileDuplicate
+            | Self::FileShare
+            | Self::FileCopyLink
+            | Self::FileExport
+            | Self::FileExportPdf
+            | Self::FileRevealInFiles
+            | Self::FileArchive
+            | Self::FileDelete
+            | Self::FileNewAlongside => "Files",
+            Self::FolderOpenParent
+            | Self::FolderNewNote
+            | Self::FolderNewFolder
+            | Self::FolderNewDrawing
+            | Self::FolderImport
+            | Self::FolderToggleLayout => "Folder",
+            Self::ViewToggleSidebar
+            | Self::ViewToggleFormattingBar
+            | Self::ViewToggleOutline
+            | Self::ViewToggleSource => "View",
+            Self::NavSearch
+            | Self::NavRecents
+            | Self::NavShared
+            | Self::NavCommandPalette
+            | Self::NavBack
+            | Self::NavForward
+            | Self::TabClose
+            | Self::TabReopenClosed
+            | Self::AppNewNote
+            | Self::AppSaveAll
+            | Self::AppSyncNow
+            | Self::AppSettings
+            | Self::AppHelp => "Navigation & App",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::FileOpen => "Open",
+            Self::FileOpenNewTab => "Open in new tab",
+            Self::FilePin => "Pin / Unpin",
+            Self::FileRename => "Rename",
+            Self::FileMove => "Move…",
+            Self::FileDuplicate => "Duplicate",
+            Self::FileShare => "Share…",
+            Self::FileCopyLink => "Copy link",
+            Self::FileExport => "Export…",
+            Self::FileExportPdf => "Export as PDF…",
+            Self::FileRevealInFiles => "Reveal in Files",
+            Self::FileArchive => "Archive",
+            Self::FileDelete => "Delete permanently…",
+            Self::FileNewAlongside => "New note alongside",
+            Self::FolderOpenParent => "Open parent folder",
+            Self::FolderNewNote => "New note in folder",
+            Self::FolderNewFolder => "New folder",
+            Self::FolderNewDrawing => "New drawing",
+            Self::FolderImport => "Import files…",
+            Self::FolderToggleLayout => "Switch grid / list view",
+            Self::ViewToggleSidebar => "Toggle sidebar",
+            Self::ViewToggleFormattingBar => "Toggle formatting bar",
+            Self::ViewToggleOutline => "Toggle outline",
+            Self::ViewToggleSource => "Toggle Markdown source",
+            Self::NavSearch => "Search vault",
+            Self::NavRecents => "Open Recents",
+            Self::NavShared => "Open Shared with me",
+            Self::NavCommandPalette => "Actions palette",
+            Self::NavBack => "Navigate back",
+            Self::NavForward => "Navigate forward",
+            Self::TabClose => "Close tab",
+            Self::TabReopenClosed => "Reopen closed tab",
+            Self::AppNewNote => "New note",
+            Self::AppSaveAll => "Save all",
+            Self::AppSyncNow => "Sync now",
+            Self::AppSettings => "Settings",
+            Self::AppHelp => "Customize shortcuts",
+        }
+    }
+
     /// Static menu key string so `MenuEntry` items round-trip directly back to `CommandId`.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -83,6 +209,7 @@ impl CommandId {
             Self::FileExport => "file.export",
             Self::FileExportPdf => "file.export_pdf",
             Self::FileRevealInFiles => "file.reveal_in_files",
+            Self::FileArchive => "file.archive",
             Self::FileDelete => "file.delete",
             Self::FileNewAlongside => "file.new_alongside",
             Self::FolderOpenParent => "folder.open_parent",
@@ -114,9 +241,11 @@ impl CommandId {
     pub fn default_chord(self) -> Option<KeyChord> {
         match self {
             Self::FilePin => Some(KeyChord::cmd_shift("P")),
+            Self::FileRename => Some(KeyChord::bare("F2")),
             Self::FileMove => Some(KeyChord::cmd_shift("M")),
             Self::FileCopyLink => Some(KeyChord::cmd_shift("C")),
-            Self::FileDelete => Some(KeyChord::cmd("Backspace")),
+            Self::FileArchive => Some(KeyChord::bare("Backspace")),
+            Self::FileDelete => Some(KeyChord::cmd_shift("Backspace")),
             Self::FolderOpenParent => Some(KeyChord::cmd("ArrowUp")),
             Self::ViewToggleSidebar => Some(KeyChord::cmd("Backslash")),
             Self::ViewToggleFormattingBar => Some(KeyChord::cmd_shift("T")),
@@ -160,6 +289,10 @@ pub struct KeyChord {
 }
 
 impl KeyChord {
+    pub fn bare(key: &str) -> Self {
+        Self { key: key.to_string(), cmd: false, shift: false, alt: false }
+    }
+
     pub fn cmd(key: &str) -> Self {
         Self { key: key.to_string(), cmd: true, shift: false, alt: false }
     }
@@ -170,6 +303,16 @@ impl KeyChord {
 
     pub fn alt(key: &str) -> Self {
         Self { key: key.to_string(), cmd: false, shift: false, alt: true }
+    }
+
+    /// Capture a pressed key + modifiers into a serializable `KeyChord`.
+    pub fn from_egui_key(key: Key, modifiers: Modifiers) -> Self {
+        Self {
+            key: key.name().to_string(),
+            cmd: modifiers.command,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+        }
     }
 
     pub fn modifiers(&self) -> Modifiers {

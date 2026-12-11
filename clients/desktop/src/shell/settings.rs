@@ -332,6 +332,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
                                 }
                                 SettingsCat::App => page_app(app, ui, t, queue),
                                 SettingsCat::Editor => page_editor(app, ui, t, queue),
+                                SettingsCat::Shortcuts => page_shortcuts(app, ui, t, queue),
                                 SettingsCat::Debug => page_debug(app, ui, t, queue),
                             }
                         });
@@ -390,7 +391,8 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                 queue.push(A::PreviewThemeFamily((want != saved).then_some(want)));
             }
         }
-        const HUES: [Palette; 6] = [
+        const ACCENTS: [Palette; 7] = [
+            Palette::Black,
             Palette::Red,
             Palette::Yellow,
             Palette::Green,
@@ -400,11 +402,18 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
         ];
         let ds = DesktopDs::resolve(ui.ctx());
         let ctl = Ctl::new(&ds.cs, ds.btn, ds.input, ds.controls).on_card();
-        let sw_list: [Swatch; 6] = HUES.map(|p| {
-            let sc = ds.cs.scale(Hue::from_palette(p));
+        let sw_list: [Swatch; 7] = ACCENTS.map(|p| {
+            let sc = match p {
+                Palette::Black | Palette::White => ds.cs.ink_accent,
+                other => ds.cs.scale(Hue::from_palette(other)),
+            };
             Swatch { solid: sc.solid(), on_solid: sc.on_solid, tint: sc.ui_bg(), ink: sc.text_low() }
         });
-        let mut hue = HUES.iter().position(|&p| p == t.accent_hue).unwrap_or(4);
+        let cur_palette = match t.accent_hue {
+            Palette::White => Palette::Black,
+            other => other,
+        };
+        let mut hue = ACCENTS.iter().position(|&p| p == cur_palette).unwrap_or(5);
         form_row(ui, t, "Accent", |ui| {
             if swatch_group(
                 ui,
@@ -413,7 +422,7 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                 &sw_list,
                 &mut hue,
             ) {
-                queue.push(A::SetThemeAccent(HUES[hue]));
+                queue.push(A::SetThemeAccent(ACCENTS[hue]));
             }
         });
         if let Some(family) = text_font_picker(ui, t, &app.settings.text_font) {
@@ -785,6 +794,199 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
             );
         }
     }
+}
+
+fn shortcuts_capture_key() -> Id {
+    Id::unique("settings_shortcuts_capturing")
+}
+
+fn shortcuts_filter_key() -> Id {
+    Id::unique("settings_shortcuts_filter")
+}
+
+/// True while Settings → Shortcuts is capturing a new key chord (Esc cancels capture, not modal).
+pub(crate) fn shortcuts_capturing(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<Option<super::commands::CommandId>>(shortcuts_capture_key())
+            .flatten()
+            .is_some()
+    })
+}
+
+/// Cancel an in-progress shortcut capture (e.g. when closing Settings).
+pub(crate) fn clear_shortcuts_capture(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp::<Option<super::commands::CommandId>>(shortcuts_capture_key(), None);
+    });
+}
+
+/// Searchable, customizable keymap (`K1` — replaces static Help modal).
+fn page_shortcuts(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
+    use super::commands::{CommandId, KeyChord, Keymap};
+    use crate::components::Field;
+
+    let mut capturing = ui
+        .ctx()
+        .data(|d| {
+            d.get_temp::<Option<CommandId>>(shortcuts_capture_key())
+                .flatten()
+        });
+    let mut filter: String = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(shortcuts_filter_key()))
+        .unwrap_or_default();
+
+    // Capture incoming key event when a row is armed.
+    if let Some(target_cmd) = capturing {
+        let mut finished = false;
+        let events: Vec<egui::Event> = ui.ctx().input(|i| i.events.clone());
+        for ev in events {
+            if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = ev {
+                if key == egui::Key::Escape {
+                    capturing = None;
+                    finished = true;
+                    break;
+                }
+                if (key == egui::Key::Backspace || key == egui::Key::Delete)
+                    && !modifiers.command
+                    && !modifiers.shift
+                    && !modifiers.alt
+                {
+                    queue.push(A::SetShortcut(target_cmd, None));
+                    capturing = None;
+                    finished = true;
+                    break;
+                }
+                let chord = KeyChord::from_egui_key(key, modifiers);
+                queue.push(A::SetShortcut(target_cmd, Some(chord)));
+                capturing = None;
+                finished = true;
+                break;
+            }
+        }
+        if finished {
+            ui.ctx().input_mut(|i| {
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::Key { pressed: true, .. }));
+            });
+        }
+    }
+
+    // Filter bar + Reset all (when customized).
+    let has_overrides = !app.settings.keymap.is_empty();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(Space::Sm.pts(), 0.0);
+        let reset_w = if has_overrides { 88.0 } else { 0.0 };
+        let field_w = (ui_width(ui) - reset_w - if has_overrides { Space::Sm.pts() } else { 0.0 })
+            .max(120.0);
+        ui.allocate_ui_with_layout(
+            vec2(field_w, control_height()),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let _ = Field::new(t, &mut filter)
+                    .hint("Filter commands…")
+                    .leading(phosphor::SEARCH)
+                    .clearable(true)
+                    .id(Id::unique("settings_shortcuts_filter_field"))
+                    .show(ui);
+            },
+        );
+        if has_overrides
+            && Button::quiet(t, "Reset all")
+                .height(control_height())
+                .show(ui)
+                .clicked()
+        {
+            capturing = None;
+            queue.push(A::ResetAllShortcuts);
+        }
+    });
+
+    ui.add(Spacer::new(Space::Sm));
+    ui.label(
+        TypeRole::Body
+            .rich("Click any shortcut to rebind. Press Backspace to clear, or Esc to cancel.")
+            .color(t.neutral_fg_secondary()),
+    );
+    ui.add(Spacer::new(Space::Md));
+
+    let q = filter.trim().to_ascii_lowercase();
+    let keymap = Keymap::with_overrides(&app.settings.keymap);
+    let categories = ["Navigation & App", "Files", "Folder", "View"];
+    let mut any_shown = false;
+
+    for cat in categories {
+        let rows: Vec<CommandId> = CommandId::ALL
+            .iter()
+            .copied()
+            .filter(|cmd| cmd.category() == cat)
+            .filter(|cmd| {
+                if q.is_empty() {
+                    return true;
+                }
+                let chord_match = keymap
+                    .label(*cmd)
+                    .is_some_and(|l| l.to_ascii_lowercase().contains(&q));
+                cmd.title().to_ascii_lowercase().contains(&q)
+                    || cmd.category().to_ascii_lowercase().contains(&q)
+                    || chord_match
+            })
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        if any_shown {
+            ui.add(Spacer::new(Space::Lg));
+        }
+        any_shown = true;
+        section_label(ui, t, cat);
+        form_group(ui, t, |ui| {
+            for cmd in rows {
+                let is_recording = capturing == Some(cmd);
+                let is_custom = app.settings.keymap.contains_key(&cmd);
+                let label = if is_recording {
+                    "Press keys…".to_owned()
+                } else {
+                    keymap.label(cmd).unwrap_or_else(|| "Unbound".to_owned())
+                };
+                form_row(ui, t, cmd.title(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(Space::Xs.pts(), 0.0);
+                        if is_custom
+                            && !is_recording
+                            && Button::quiet(t, "Reset")
+                                .height(26.0)
+                                .show(ui)
+                                .clicked()
+                        {
+                            queue.push(A::ResetShortcut(cmd));
+                        }
+                        let btn = if is_recording {
+                            Button::primary(t, &label).height(26.0).show(ui)
+                        } else {
+                            Button::secondary(t, &label).height(26.0).show(ui)
+                        };
+                        if btn.clicked() {
+                            capturing = if is_recording { None } else { Some(cmd) };
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    if !any_shown {
+        ui.label(
+            TypeRole::Body
+                .rich("No matching commands.")
+                .color(t.neutral_fg_secondary()),
+        );
+    }
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(shortcuts_capture_key(), capturing);
+        d.insert_temp(shortcuts_filter_key(), filter);
+    });
 }
 
 struct DebugSnapshot {

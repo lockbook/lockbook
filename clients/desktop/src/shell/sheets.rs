@@ -5,8 +5,8 @@ use lb::Uuid;
 use workspace_rs::file_cache::{Change, FilesExt};
 
 use crate::components::{
-    Button, Field, SheetFooterOpts, Space, Spacer, Theme, TypeRole, display_file_name, phosphor,
-    sheet_dim, sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
+    Field, SheetFooterOpts, Space, Spacer, Theme, TypeRole, display_file_name, sheet_dim,
+    sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
 };
 
 use super::ShellApp;
@@ -61,7 +61,6 @@ enum ModalKind {
     AcceptShare,
     DeclineShare,
     ImportParent,
-    Help,
     BackupKey,
 }
 
@@ -77,7 +76,6 @@ pub fn show_modals(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &m
         Some(Modal::AcceptShare { .. }) => ModalKind::AcceptShare,
         Some(Modal::DeclineShare { .. }) => ModalKind::DeclineShare,
         Some(Modal::ImportParent { .. }) => ModalKind::ImportParent,
-        Some(Modal::Help) => ModalKind::Help,
         Some(Modal::BackupKey(_)) => ModalKind::BackupKey,
     };
 
@@ -134,7 +132,6 @@ pub fn show_modals(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &m
                 planning,
             );
         }
-        ModalKind::Help => show_help(ctx, t, queue),
         ModalKind::BackupKey => super::sheet_backup_key::show_backup_key(app, ctx, t, queue),
     }
 }
@@ -548,122 +545,6 @@ fn show_rename(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut V
                 }
             });
         });
-}
-
-fn show_help(ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>) {
-    let layer = egui::LayerId::new(Order::Foreground, Id::unique("shell_help"));
-    if sheet_dim(ctx, Id::unique("shell_help_dim"), layer) {
-        queue.push(A::CloseModal);
-    }
-
-    // Keep in lockstep with `ShellApp::process_keys`. Product chrome only —
-    // no Esc/⌘↩ (sheet chrome shows those), no tree keys (editor owns focus).
-    let rows = [
-        ("⌘N", "Create"),
-        ("⌘O", "Search"),
-        ("⌘,", "Settings"),
-        ("⌘/", "Shortcuts"),
-        ("⌘\\", "Toggle sidebar"),
-        ("⌥⌘U", "Toggle source"),
-    ];
-
-    Area::new(Id::unique("shell_help"))
-        .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            // Title · Md · key rows (control pitch) · Lg · Quiet dismiss.
-            // Keys use body-size type in kbd plates — Mono 12pt was too small
-            // for the primary content of this sheet.
-            sheet_panel_fit(ui, t, 360.0, |ui| {
-                if sheet_title_muted(ui, t, "Shortcuts") {
-                    queue.push(A::CloseModal);
-                }
-                ui.add(Spacer::new(Space::Md));
-                for (i, (key, label)) in rows.iter().enumerate() {
-                    if i > 0 {
-                        ui.add(Spacer::new(Space::Sm));
-                    }
-                    help_shortcut_row(ui, t, key, label);
-                }
-                ui.add(Spacer::new(Space::Lg));
-                // Single dismiss (not Cancel/Primary — help is not a decision).
-                if Button::quiet(t, "Close")
-                    .shortcut(crate::components::shortcut_esc())
-                    .max_width(crate::components::ui_width(ui))
-                    .show(ui)
-                    .clicked()
-                {
-                    queue.push(A::CloseModal);
-                }
-            });
-        });
-}
-
-/// One shortcuts row: kbd plate (left) · action label (right), control height.
-///
-/// Chord parts match button badges: Phosphor ⌘ + mono letter with
-/// `PART_GAP` (Xxs / 2pt) — not a single `⌘N` string (those glue tight).
-fn help_shortcut_row(ui: &mut egui::Ui, t: &Theme, key: &str, label: &str) {
-    let row_h = crate::components::control_height();
-    let max_w = crate::components::ui_width(ui).max(1.0);
-    let (row, _) = ui.allocate_exact_size(egui::vec2(max_w, row_h), egui::Sense::hover());
-    let ink = t.neutral_fg();
-
-    // All product help chords are ⌘ + one char (N, O, ,, /, E, R).
-    let rest = key.trim_start_matches('⌘');
-    let cmd_g = ui.painter().layout_no_wrap(
-        phosphor::COMMAND.into(),
-        crate::components::phosphor_ui_font_id(),
-        ink,
-    );
-    let letter_font = egui::FontId::new(TypeRole::Body.size(), egui::FontFamily::Monospace);
-    let letter_g = ui
-        .painter()
-        .layout_no_wrap(rest.to_owned(), letter_font, ink);
-    // Same as button kbd parts (`control::PART_GAP` / `PAD_X`).
-    let part_gap = Space::Xxs.pts();
-    let kbd_pad_x = Space::Sm.pts();
-    let cmd_w = cmd_g.size().x;
-    let cmd_h = cmd_g.size().y;
-    let letter_w = letter_g.size().x;
-    let letter_h = letter_g.size().y;
-    let content_w = cmd_w + part_gap + letter_w;
-    let kbd_w = (content_w + kbd_pad_x * 2.0).max(row_h);
-    let kbd_rect = egui::Rect::from_min_size(
-        egui::pos2(row.left(), row.center().y - row_h / 2.0),
-        egui::vec2(kbd_w, row_h),
-    );
-    ui.painter().rect(
-        kbd_rect,
-        crate::components::Radius::Control.corner(),
-        t.neutral_bg_secondary(),
-        egui::Stroke::new(crate::components::STROKE_HAIRLINE, t.neutral()),
-        egui::StrokeKind::Inside,
-    );
-    // Center the ⌘ + gap + letter block in the plate. Both parts use
-    // layout-box **mid** (⌘↩ energy) — not button mono bottom-align, which
-    // is for tiny `esc` next to a body label and sits the letter low here.
-    let mut x = kbd_rect.center().x - content_w / 2.0;
-    let cy = kbd_rect.center().y;
-    ui.painter()
-        .galley(egui::pos2(x, cy - cmd_h / 2.0), cmd_g, ink);
-    x += cmd_w + part_gap;
-    ui.painter()
-        .galley(egui::pos2(x, cy - letter_h / 2.0), letter_g, ink);
-
-    // Action name — body fg, vertically mid on the row.
-    let label_galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), TypeRole::Body.font_id(), ink);
-    let label_x = row.right() - label_galley.size().x;
-    ui.painter().galley(
-        egui::pos2(
-            label_x.max(kbd_rect.right() + Space::Sm.pts()),
-            cy - label_galley.size().y / 2.0,
-        ),
-        label_galley,
-        ink,
-    );
 }
 
 #[cfg(test)]

@@ -147,6 +147,8 @@ pub struct ShellApp {
     pub(crate) import_after_upgrade: Option<(Vec<std::path::PathBuf>, Uuid, u64)>,
     pub(crate) billing: apply_account::BillingState,
     pub(crate) storage: settings_storage::StorageView,
+    /// Deadline to wipe a copied account secret key from the clipboard (60s after copy).
+    pub(crate) clipboard_clear_at: Option<std::time::Instant>,
 }
 
 /// Dev harness: bounce Ready ↔ SignedOut without clicking UI.
@@ -226,6 +228,7 @@ impl Default for ShellApp {
             import_after_upgrade: None,
             billing: apply_account::BillingState::default(),
             storage: Default::default(),
+            clipboard_clear_at: None,
         }
     }
 }
@@ -383,6 +386,16 @@ impl ShellApp {
         if let Some(job) = &self.import_job {
             if job.view().phase != workspace_rs::import::Phase::Done {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        if let Some(deadline) = self.clipboard_clear_at {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                self.clipboard_clear_at = None;
+                ctx.copy_text(String::new());
+                self.toasts.info("Clipboard cleared.");
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
             }
         }
 
@@ -626,10 +639,10 @@ impl ShellApp {
             ),
             Command::new(
                 CommandId::AppHelp,
-                "Keyboard Shortcuts & Help",
-                Some(phosphor::QUESTION),
+                "Customize shortcuts…",
+                Some(phosphor::COMMAND),
                 false,
-                "help shortcuts keymap",
+                "help shortcuts keymap keys rebind",
                 A::OpenHelp,
             ),
         ];
@@ -761,7 +774,8 @@ impl ShellApp {
         // An open menu or sync popover takes Escape first.
         let any_overlay_open = egui::Popup::is_any_open(ctx)
             || ds::is_any_popup_open(ctx)
-            || self.sync_footer.popover_open;
+            || self.sync_footer.popover_open
+            || settings::shortcuts_capturing(ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && (self.modal.is_some() || self.onboard.is_some() || self.workspace_view.is_some())
             && !any_overlay_open
@@ -933,7 +947,12 @@ impl ShellApp {
             if !self.command_palette.open && keymap.consume(ctx, commands::CommandId::AppHelp) {
                 match &self.modal {
                     None => self.queue.push(A::OpenHelp),
-                    Some(Modal::Help) => self.queue.push(A::CloseModal),
+                    Some(Modal::Settings { cat: action::SettingsCat::Shortcuts }) => {
+                        self.queue.push(A::CloseModal)
+                    }
+                    Some(Modal::Settings { .. }) => {
+                        self.queue.push(A::SetSettingsCat(action::SettingsCat::Shortcuts))
+                    }
                     Some(_) => {}
                 }
             }
@@ -1065,7 +1084,6 @@ impl ShellApp {
                             }
                         }
                         Modal::Share { .. } => unreachable!(),
-                        _ => {}
                     }
                 }
             }
