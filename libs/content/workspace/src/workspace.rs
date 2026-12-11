@@ -2742,6 +2742,22 @@ pub struct WsPersistentStore {
     pub path: PathBuf,
     pub data: Arc<RwLock<WsPresistentData>>,
     enabled: bool,
+    #[cfg(not(target_family = "wasm"))]
+    writer: Arc<PersistWriter>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct PersistWriter {
+    state: std::sync::Mutex<PersistWriterState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct PersistWriterState {
+    dirty: bool,
+    running: bool,
 }
 
 /// Content for `dest`, or why it failed to open.
@@ -2953,6 +2969,8 @@ impl WsPersistentStore {
             path: PathBuf::new(),
             data: Arc::new(RwLock::new(WsPresistentData::default())),
             enabled: false,
+            #[cfg(not(target_family = "wasm"))]
+            writer: Arc::new(PersistWriter::default()),
         }
     }
 
@@ -2965,16 +2983,38 @@ impl WsPersistentStore {
             fs::remove_file(&path).log_and_ignore();
         }
 
-        let store = match fs::File::open(&path) {
-            Ok(f) => WsPersistentStore {
-                path,
-                data: Arc::new(RwLock::new(serde_json::from_reader(f).unwrap_or(default))),
-                enabled,
+        let loaded = match fs::File::open(&path) {
+            Ok(f) => match serde_json::from_reader(f) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let bak_path = backup_path_for(&path);
+                    match fs::copy(&path, &bak_path) {
+                        Ok(_) => warn!(
+                            ?path,
+                            ?bak_path,
+                            "ws persistence file unreadable ({err}); copied to backup before falling back to defaults"
+                        ),
+                        Err(copy_err) => warn!(
+                            ?path,
+                            ?bak_path,
+                            "ws persistence file unreadable ({err}); failed to copy backup ({copy_err:?}); falling back to defaults"
+                        ),
+                    }
+                    default
+                }
             },
             Err(err) => {
                 error!("Could not open ws presistance file: {:#?}", err);
-                WsPersistentStore { path, data: Arc::new(RwLock::new(default)), enabled }
+                default
             }
+        };
+
+        let store = WsPersistentStore {
+            path,
+            data: Arc::new(RwLock::new(loaded)),
+            enabled,
+            #[cfg(not(target_family = "wasm"))]
+            writer: Arc::new(PersistWriter::default()),
         };
 
         if !store.enabled {
@@ -3002,6 +3042,7 @@ impl WsPersistentStore {
             .current_tab_index
             .and_then(|i| tab_strip.get(i))
             .map(|s| s.place.dest.clone());
+        drop(data_lock);
         self.write_to_file();
     }
 
@@ -3047,6 +3088,7 @@ impl WsPersistentStore {
     pub fn set_canvas_settings(&mut self, canvas_settings: CanvasSettings) {
         let mut data_lock = self.data.write().unwrap();
         data_lock.canvas = canvas_settings;
+        drop(data_lock);
         self.write_to_file();
     }
 
@@ -3057,6 +3099,7 @@ impl WsPersistentStore {
     pub fn set_markdown(&mut self, value: MdPersistence) {
         let mut data_lock = self.data.write().unwrap();
         data_lock.markdown = value;
+        drop(data_lock);
         self.write_to_file();
     }
 
@@ -3071,6 +3114,7 @@ impl WsPersistentStore {
     pub fn set_auto_sync(&mut self, auto_sync: bool) {
         let mut data_lock = self.data.write().unwrap();
         data_lock.auto_sync = auto_sync;
+        drop(data_lock);
         self.write_to_file();
     }
 
@@ -3081,6 +3125,7 @@ impl WsPersistentStore {
     pub fn set_auto_save(&mut self, auto_save: bool) {
         let mut data_lock = self.data.write().unwrap();
         data_lock.auto_save = auto_save;
+        drop(data_lock);
         self.write_to_file();
     }
 
@@ -3091,6 +3136,7 @@ impl WsPersistentStore {
     pub fn set_landing_page(&mut self, landing_page: LandingPage) {
         let mut data_lock = self.data.write().unwrap();
         data_lock.landing_page = landing_page;
+        drop(data_lock);
         self.write_to_file();
     }
 
@@ -3262,6 +3308,7 @@ impl WsPersistentStore {
     pub fn set_zoom_factor(&mut self, zoom_factor: f32) {
         let mut data_lock = self.data.write().unwrap();
         data_lock.zoom_factor = zoom_factor;
+        drop(data_lock);
         self.write_to_file();
     }
 
@@ -3291,24 +3338,90 @@ impl WsPersistentStore {
     }
 
     pub fn write_to_file(&self) {
-        if !self.enabled {
+        if !self.enabled || self.path.as_os_str().is_empty() {
             return;
         }
 
-        let data = self.data.clone();
-        let path = self.path.clone();
-        spawn!({
-            persist_ws_file(&data, &path);
-        });
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut st = self.writer.state.lock().unwrap();
+            st.dirty = true;
+            if st.running {
+                return;
+            }
+            st.running = true;
+            drop(st);
+
+            let data = self.data.clone();
+            let path = self.path.clone();
+            let writer = self.writer.clone();
+            spawn!({
+                loop {
+                    {
+                        let mut st = writer.state.lock().unwrap();
+                        if !st.dirty {
+                            st.running = false;
+                            writer.cv.notify_all();
+                            break;
+                        }
+                        st.dirty = false;
+                    }
+                    persist_ws_file(&data, &path);
+                    {
+                        let mut st = writer.state.lock().unwrap();
+                        if !st.dirty {
+                            st.running = false;
+                            writer.cv.notify_all();
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        #[cfg(target_family = "wasm")]
+        {
+            let data = self.data.clone();
+            let path = self.path.clone();
+            spawn!({
+                persist_ws_file(&data, &path);
+            });
+        }
     }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    fn flush_writes(&self) {
+        let mut st = self.writer.state.lock().unwrap();
+        while st.running || st.dirty {
+            st = self.writer.cv.wait(st).unwrap();
+        }
+    }
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
 }
 
 #[instrument(name = "WsPersistentStore::write_to_file", level = "trace", skip_all)]
 fn persist_ws_file(data: &Arc<RwLock<WsPresistentData>>, path: &Path) {
     let data = data.read().unwrap().clone(); // clone to avoid holding lock during serialization or file write
     let content = serde_json::to_string(&data).unwrap();
-    if let Err(err) = fs::write(path, content) {
-        error!(?path, "ws persistence write failed: {err:?}");
+    let tmp_path = temp_path_for(path);
+    if let Err(err) = fs::write(&tmp_path, content) {
+        error!(?tmp_path, "ws persistence temp write failed: {err:?}");
+        return;
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        error!(?tmp_path, ?path, "ws persistence atomic rename failed: {err:?}");
+        let _ = fs::remove_file(&tmp_path);
     }
 }
 
@@ -4034,5 +4147,126 @@ mod tab_policy_tests {
             t.ws.current_dest(),
             Some(Destination::Search(st)) if st.browse == BrowseMode::Folder && st.scope_path == "/Engineering"
         ));
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod persistence_tests {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use lb_rs::Uuid;
+
+    use super::{ThreadPrefs, WsPersistentStore, WsPresistentData, backup_path_for, temp_path_for};
+
+    #[test]
+    fn rapid_concurrent_setters_never_tear_json_or_lose_latest_update() {
+        let dir = std::env::temp_dir().join(format!("lb_ws_persist_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ws_persistence.json");
+
+        let store = WsPersistentStore::new(false, path.clone(), true);
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let reader_path = path.clone();
+        let reader_flag = Arc::clone(&reader_stop);
+
+        // Continuously read & parse the file on disk while concurrent setters hammer the store.
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !reader_flag.load(Ordering::Relaxed) {
+                match fs::read_to_string(&reader_path) {
+                    Ok(text) => {
+                        let parsed: Result<WsPresistentData, _> = serde_json::from_str(&text);
+                        assert!(
+                            parsed.is_ok(),
+                            "observed torn/invalid JSON on disk during concurrent writes: {text:?}"
+                        );
+                        reads += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("unexpected read error: {e:?}"),
+                }
+            }
+            reads
+        });
+
+        let thread_a = Uuid::new_v4();
+        let thread_b = Uuid::new_v4();
+        let mut s1 = store.clone();
+        let mut s2 = store.clone();
+        let mut s3 = store.clone();
+
+        let t1 = std::thread::spawn(move || {
+            for i in 0..80 {
+                s1.set_thread_draft(thread_a, &format!("draft-a-{i}"));
+                s1.set_column_width(700.0 + i as f32);
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..80 {
+                s2.set_thread_prefs(
+                    thread_b,
+                    &ThreadPrefs {
+                        model: Some(format!("model-{i}")),
+                        effort: Some("high".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+        });
+        let t3 = std::thread::spawn(move || {
+            for i in 0..80 {
+                let mut unseen = HashSet::new();
+                if i % 2 == 1 {
+                    unseen.insert(thread_a);
+                }
+                unseen.insert(thread_b);
+                s3.set_unseen_threads(&unseen);
+                s3.set_region_height(format!("k-{i}"), 100.0 + i as f32);
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+        store.flush_writes();
+        reader_stop.store(true, Ordering::Relaxed);
+        let _ = reader.join().unwrap();
+
+        // Reload fresh from disk and assert the exact latest values survived cleanly.
+        assert!(!temp_path_for(&path).exists(), "temp file should be renamed away");
+        let raw = fs::read_to_string(&path).unwrap();
+        let _: WsPresistentData =
+            serde_json::from_str(&raw).expect("final file on disk must be valid JSON");
+        let reloaded = WsPersistentStore::new(false, path.clone(), true);
+        assert_eq!(reloaded.get_thread_draft(thread_a), "draft-a-79");
+        assert_eq!(reloaded.get_column_width(), 779.0);
+        assert_eq!(reloaded.get_saved_thread_prefs(thread_b).unwrap().model.as_deref(), Some("model-79"));
+        let unseen = reloaded.get_unseen_threads();
+        assert!(unseen.contains(&thread_a));
+        assert!(unseen.contains(&thread_b));
+        assert_eq!(reloaded.region_height("k-79"), Some(179.0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_persistence_file_is_backed_up_before_falling_back_to_defaults() {
+        let dir = std::env::temp_dir().join(format!("lb_ws_persist_bak_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ws_persistence.json");
+        let corrupt = b"{\"open_tabs\":[truncated";
+        fs::write(&path, corrupt).unwrap();
+
+        let store = WsPersistentStore::new(false, path.clone(), true);
+        assert_eq!(store.get_column_width(), 900.0);
+
+        let bak = backup_path_for(&path);
+        assert!(bak.exists(), "expected corrupt persistence file to be copied to .bak");
+        assert_eq!(fs::read(&bak).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
