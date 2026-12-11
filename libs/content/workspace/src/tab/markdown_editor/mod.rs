@@ -132,6 +132,41 @@ pub struct CommentSpanHighlight {
     pub active: bool,
 }
 
+/// Inline semantic diff span highlight painted behind prose inside a read-only
+/// Markdown editor (`Destination::FileHistory`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffSpanKind {
+    Added,
+    Removed,
+}
+
+/// UTF-8 byte range in the rendered buffer decorated with a semantic diff wash
+/// (and subtle strikethrough when [`DiffSpanKind::Removed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffSpanOverlay {
+    pub range: std::ops::Range<usize>,
+    pub kind: DiffSpanKind,
+}
+
+/// Semantic change rail for a source line or block in the diff editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffRailKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+/// Per-source-line diff decoration: prose lines draw a quiet `2.5px` left-gutter
+/// rail; lines inside fenced code blocks draw a full-row tint + inner bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLineOverlay {
+    /// 0-based source line index in the rendered buffer (`bounds.source_lines`).
+    pub line_idx: usize,
+    pub kind: DiffRailKind,
+    /// True when this line is inside a fenced code block (or source-mode code file).
+    pub is_code_line: bool,
+}
+
 /// Lightweight heading item exposed by [`Editor::headings`] for host-owned
 /// sidecars (e.g. Desktop's unified `U1` `Outline | Comments` aside).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +284,9 @@ pub struct MdRender {
     /// Per-frame: each line of a scrolled code block, as the rect it shows
     /// in and its source.
     pub code_line_clips: Vec<(Rect, (Grapheme, Grapheme))>,
+    /// Per-source-line diff overlays (keyed by 0-based line index) for read-only
+    /// file-history diff rendering (code block full-row tints + prose left rails).
+    pub diff_lines: std::collections::BTreeMap<usize, DiffLineOverlay>,
     /// [`crate::font::chosen_seq`] the layout cache was measured at
     font_seq: u64,
     /// Per-renderer text font override `(family, size_adjust)`, used by
@@ -582,6 +620,9 @@ pub struct MdEdit {
     pub remote_peers: Vec<RemotePeerCursor>,
     /// Open document comment spans painted behind text in warm amber.
     pub comment_spans: Vec<CommentSpanHighlight>,
+    /// Inline diff spans painted behind text in semantic green/red (with
+    /// strikethrough on removed spans) for `Destination::FileHistory`.
+    pub diff_spans: Vec<DiffSpanOverlay>,
     /// Set for one frame when the user clicks directly on a highlighted comment span
     /// (without dragging a selection), so the host opens/focuses that thread.
     pub clicked_comment_thread: Option<Uuid>,
@@ -648,6 +689,7 @@ impl MdEdit {
             caret_moved: false,
             remote_peers: Vec::new(),
             comment_spans: Vec::new(),
+            diff_spans: Vec::new(),
             clicked_comment_thread: None,
             content_left_x: None,
         }
@@ -962,6 +1004,7 @@ impl MdRender {
             row_scrollers: Default::default(),
             wheel: Default::default(),
             code_line_clips: Default::default(),
+            diff_lines: Default::default(),
             font_seq: crate::font::chosen_seq(),
             text_family_override: None,
             code_copied: None,
@@ -1092,6 +1135,7 @@ impl MdRender {
             row_scrollers: Default::default(),
             wheel: Default::default(),
             code_line_clips: Default::default(),
+            diff_lines: Default::default(),
             font_seq: crate::font::chosen_seq(),
             text_family_override: None,
             code_copied: None,
@@ -1362,6 +1406,7 @@ impl Editor {
             row_scrollers: Default::default(),
             wheel: Default::default(),
             code_line_clips: Default::default(),
+            diff_lines: Default::default(),
             font_seq: crate::font::chosen_seq(),
             text_family_override: None,
             code_copied: None,
@@ -1484,6 +1529,7 @@ impl Editor {
                 caret_moved: false,
                 remote_peers: Vec::new(),
                 comment_spans: Vec::new(),
+                diff_spans: Vec::new(),
                 clicked_comment_thread: None,
                 content_left_x: None,
             },
@@ -1537,6 +1583,48 @@ impl Editor {
 
             next_resp: Default::default(),
         }
+    }
+
+    /// Construct a standalone read-only `Editor` backed by existing workspace
+    /// [`crate::tab::TabResources`] (used by File History clean-version &
+    /// inline-diff views). Never reads or writes persisted scroll/selection,
+    /// suppresses toolbar/outline chrome, and forces rich Markdown rendering
+    /// for `.md` files.
+    pub fn new_readonly_from_resources(
+        md: &str, file_id: Uuid, ext: String, salt: Id, res: &crate::tab::TabResources,
+    ) -> Self {
+        let resolver =
+            crate::resolvers::FileCacheLinkResolver::new(Arc::clone(&res.files), file_id)
+                .creating_notes(false);
+        let mut editor = Self::new(
+            md,
+            file_id,
+            None,
+            MdResources {
+                ctx: res.ctx.clone(),
+                previews: res.previews.clone(),
+                core: res.core.clone(),
+                persistence: res.persistence.clone(),
+                link_resolver: Box::new(resolver),
+                files: Arc::clone(&res.files),
+                embeds: Box::new(crate::resolvers::image_embed::ImageEmbedResolver::new(
+                    res.images.clone(),
+                    file_id,
+                )),
+            },
+            MdConfig { readonly: true, ext },
+        );
+        editor.set_salt(salt);
+        editor.in_preview = true;
+        editor.suppress_builtin_outline = true;
+        editor.show_desktop_toolbar = false;
+        editor.initialized = true;
+        editor.edit.renderer.tab_embeds.res = Some(res.clone());
+        editor.edit.renderer.tab_embeds.path = vec![file_id];
+        if editor.edit.renderer.kind == Syntax::Markdown {
+            editor.edit.renderer.view = View::Rendered;
+        }
+        editor
     }
 
     #[cfg(test)]
@@ -1810,7 +1898,11 @@ impl Editor {
             }
         }
 
-        let view = view_for(self.edit.renderer.kind, &self.persistence);
+        let view = if self.in_preview && self.edit.renderer.kind == Syntax::Markdown {
+            View::Rendered
+        } else {
+            view_for(self.edit.renderer.kind, &self.persistence)
+        };
         if view != self.edit.renderer.view {
             self.switch_view(view);
             resp.scroll_updated = true;
@@ -2078,8 +2170,8 @@ impl Editor {
                 self.edit.renderer.front_matter_collapsed =
                     self.persistence.get_markdown().front_matter_collapsed;
             }
-            // persistence: read on first frame; an embed keeps none
-            if !self.initialized && !self.embedded {
+            // persistence: read on first frame; an embed or preview keeps none
+            if !self.initialized && !self.embedded && !self.in_preview {
                 let persisted = self
                     .persistence
                     .get_markdown()
@@ -2238,7 +2330,7 @@ impl Editor {
         // against stored state rather than a within-frame change.
         let mut persistence_updated = false;
         let current_selection = self.edit.renderer.buffer.current.selection;
-        if !self.embedded {
+        if !self.embedded && !self.in_preview {
             let mut persistence = self.persistence.data.write().unwrap();
             let entry = persistence
                 .markdown
@@ -2261,6 +2353,7 @@ impl Editor {
             if unprocessed_scroll.elapsed() > Duration::from_millis(100)
                 && editor_shown
                 && !self.embedded
+                && !self.in_preview
             {
                 let arena = Arena::new();
                 let root = self.edit.renderer.reparse(&arena);
@@ -2315,7 +2408,9 @@ impl Editor {
         // focus editor when first shown or when nothing else has focus — not
         // while the menu covers it: egui re-drops the unshown editor's focus,
         // and the flip-flop repaint-loops and flickers the menu (#4896)
-        let grabs = !self.embedded && (!self.initialized || ui.memory(|m| m.focused().is_none()));
+        let grabs = !self.embedded
+            && !self.in_preview
+            && (!self.initialized || ui.memory(|m| m.focused().is_none()));
         if editor_shown && grabs {
             self.focus(ui.ctx());
         }

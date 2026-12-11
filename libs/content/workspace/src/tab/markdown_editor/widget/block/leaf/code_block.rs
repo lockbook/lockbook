@@ -26,6 +26,7 @@ const UNBOUNDED: f32 = 100_000.0;
 
 /// A line of a code block as laid out to paint, `top` its top edge.
 struct CodeRow {
+    line_idx: usize,
     line: (Grapheme, Grapheme),
     top: f32,
     layout: WrapUnitLayout,
@@ -185,13 +186,25 @@ impl<'ast> MdRender {
                         self.text_format_syntax(),
                     );
                     y += layout.height;
-                    rows.push(CodeRow { line, top: y - layout.height, layout, scrolls: false });
+                    rows.push(CodeRow {
+                        line_idx,
+                        line,
+                        top: y - layout.height,
+                        layout,
+                        scrolls: false,
+                    });
                 }
             } else {
                 y += self.layout.row_spacing;
                 let layout = self.code_row_layout(node, node_code_block, line, false);
                 y += layout.height;
-                rows.push(CodeRow { line, top: y - layout.height, layout, scrolls: true });
+                rows.push(CodeRow {
+                    line_idx,
+                    line,
+                    top: y - layout.height,
+                    layout,
+                    scrolls: true,
+                });
             }
         }
         self.error_marks
@@ -287,7 +300,7 @@ impl<'ast> MdRender {
                 self.code_row_layout(node, node_code_block, line, synthetic)
             };
             let h = layout.height;
-            rows.push(CodeRow { line, top: y, layout, scrolls: true });
+            rows.push(CodeRow { line_idx, line, top: y, layout, scrolls: true });
             y += h + self.layout.row_spacing;
         }
         self.show_code_rows(ui, node, rect, rows);
@@ -354,7 +367,41 @@ impl<'ast> MdRender {
         let clip = Rect::from_x_y_ranges(clip, ui.clip_rect().y_range());
         let mut clipped = ui.new_child(UiBuilder::new().max_rect(rect));
         clipped.set_clip_rect(clip);
+        let half_spacing = self.layout.row_spacing * 0.5;
+        let dark = theme.dark();
         for row in &rows {
+            if row.scrolls && !self.diff_lines.is_empty() {
+                if let Some(ov) = self.diff_lines.get(&row.line_idx) {
+                    let band_top = (row.top - half_spacing).max(inside.top());
+                    let band_bot = (row.top + row.layout.height + half_spacing).min(inside.bottom());
+                    if band_bot > band_top {
+                        let band = Rect::from_min_max(
+                            Pos2::new(inside.left(), band_top),
+                            Pos2::new(inside.right(), band_bot),
+                        );
+                        let (wash, bar) = match ov.kind {
+                            crate::tab::markdown_editor::DiffRailKind::Added => (
+                                theme.fg().green.gamma_multiply(if dark { 0.18 } else { 0.16 }),
+                                theme.fg().green,
+                            ),
+                            crate::tab::markdown_editor::DiffRailKind::Removed => (
+                                theme.fg().red.gamma_multiply(if dark { 0.20 } else { 0.17 }),
+                                theme.fg().red,
+                            ),
+                            crate::tab::markdown_editor::DiffRailKind::Modified => (
+                                theme.accent().gamma_multiply(if dark { 0.16 } else { 0.14 }),
+                                theme.accent(),
+                            ),
+                        };
+                        ui.painter().rect_filled(band, 0.0, wash);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(band.min, Vec2::new(2.5, band.height())),
+                            0.0,
+                            bar,
+                        );
+                    }
+                }
+            }
             let top_left = Pos2::new(text_left, row.top);
             if row.scrolls && scrolls {
                 self.show_wrap_layout(&mut clipped, top_left - Vec2::new(scroll, 0.), &row.layout);

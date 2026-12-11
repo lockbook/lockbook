@@ -55,6 +55,9 @@ enum EditorMenuCmd {
 /// Hand-off between [`MdEdit::pre_render`] and [`MdEdit::post_render`].
 pub struct PreRenderState {
     focused: bool,
+    /// Painter slot reserved before block rendering so inline diff washes and
+    /// left-gutter change rails paint cleanly behind text and selection.
+    diff_highlight_shape: egui::layers::ShapeIdx,
     /// Painter slot reserved before block rendering so open document comment
     /// washes paint behind text and selection highlights. Filled in `post_render`.
     comment_highlight_shape: egui::layers::ShapeIdx,
@@ -1385,11 +1388,18 @@ impl MdEdit {
             .map(|selection| self.renderer.snap_selection_into_table_cells(selection));
 
         // Reserved before block content so highlights sit behind text & markers.
+        let diff_highlight_shape = ui.painter().add(egui::Shape::Noop);
         let comment_highlight_shape = ui.painter().add(egui::Shape::Noop);
         let remote_selection_shape = ui.painter().add(egui::Shape::Noop);
         let selection_shape = ui.painter().add(egui::Shape::Noop);
 
-        PreRenderState { focused, comment_highlight_shape, selection_shape, remote_selection_shape }
+        PreRenderState {
+            focused,
+            diff_highlight_shape,
+            comment_highlight_shape,
+            selection_shape,
+            remote_selection_shape,
+        }
     }
 
     /// Per-frame teardown that runs after block rendering: cursor /
@@ -1486,6 +1496,9 @@ impl MdEdit {
             }
         }
 
+        // Inline diff washes & left-gutter change rails (behind text) + strikethroughs (over text).
+        let diff_over_text = self.paint_diff_overlays(ui, rect, pre.diff_highlight_shape);
+
         // Document comment span washes (behind text) + active 1.5px warm-amber underlines.
         let active_comment_underlines =
             self.paint_comment_spans(ui, rect, pre.comment_highlight_shape);
@@ -1536,6 +1549,9 @@ impl MdEdit {
         // strikethroughs and underlines painted on top of text
         for deco in std::mem::take(&mut self.renderer.deco_lines) {
             deco.paint(ui.painter());
+        }
+        for shape in diff_over_text {
+            ui.painter().add(shape);
         }
         for shape in active_comment_underlines {
             ui.painter().add(shape);
@@ -1758,6 +1774,158 @@ impl MdEdit {
         underlines
     }
 
+    /// Paint inline diff washes and left-gutter change rails behind prose,
+    /// returning crisp strikethrough shapes for [`super::DiffSpanKind::Removed`]
+    /// spans to paint cleanly over the glyphs.
+    fn paint_diff_overlays(
+        &self, ui: &Ui, rect: Rect, diff_highlight_shape: egui::layers::ShapeIdx,
+    ) -> Vec<egui::Shape> {
+        if (self.diff_spans.is_empty() && self.renderer.diff_lines.is_empty())
+            || self.renderer.layout.compact_card
+        {
+            return Vec::new();
+        }
+        let segs = &self.renderer.buffer.current.segs;
+        let last = segs.last_cursor_position();
+        let theme = self.renderer.ctx.get_lb_theme();
+        let dark = theme.dark();
+        let green = theme.fg().green;
+        let red = theme.fg().red;
+        let accent = theme.accent();
+
+        let add_wash = green.gamma_multiply(if dark { 0.22 } else { 0.18 });
+        let rem_wash = red.gamma_multiply(if dark { 0.24 } else { 0.19 });
+        let rem_strike = egui::Stroke::new(
+            1.1,
+            red.gamma_multiply(if dark { 0.78 } else { 0.68 }),
+        );
+
+        let mut behind: Vec<egui::Shape> = Vec::new();
+        let mut over_text: Vec<egui::Shape> = Vec::new();
+
+        // 1) Inline word/span washes + strikethrough on removed runs.
+        for span in &self.diff_spans {
+            if span.range.start >= span.range.end {
+                continue;
+            }
+            let start_g = segs
+                .byte_to_char_floor(lb_rs::model::text::offset_types::Byte(span.range.start))
+                .clamp(0.into(), last);
+            let end_g = segs
+                .byte_to_char_ceil(lb_rs::model::text::offset_types::Byte(span.range.end))
+                .clamp(0.into(), last);
+            if start_g >= end_g {
+                continue;
+            }
+            let raw_rects = self.range_rects((start_g, end_g));
+            let merged = merge_visual_line_rects(&raw_rects);
+            let fill = match span.kind {
+                super::DiffSpanKind::Added => add_wash,
+                super::DiffSpanKind::Removed => rem_wash,
+            };
+            for r in merged {
+                if r.bottom() < rect.top() || r.top() > rect.bottom() {
+                    continue;
+                }
+                let pill = r.expand2(egui::vec2(2.0, 1.0));
+                behind.push(egui::Shape::rect_filled(pill, 3.0, fill));
+                if span.kind == super::DiffSpanKind::Removed {
+                    let y = r.center().y + 0.5;
+                    over_text.push(egui::Shape::line_segment(
+                        [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
+                        rem_strike,
+                    ));
+                }
+            }
+        }
+
+        // 2) Left-gutter `2.5px` change rails for prose blocks (and full-row tints
+        //    when rendering non-Markdown code/plain-text files in `View::Source`).
+        if !self.renderer.diff_lines.is_empty() {
+            let is_source_view = self.renderer.view == super::View::Source;
+            let content_left = self.content_left_x.unwrap_or(rect.left() + 24.0);
+            let col_w = self.renderer.width;
+            let rail_x = (content_left - 12.0).max(rect.left() + 3.0);
+            let merge_gap =
+                self.renderer.layout.row_spacing + self.renderer.layout.block_spacing * 0.75;
+
+            let mut active_rail: Option<(super::DiffRailKind, f32, f32)> = None;
+            let flush_rail =
+                |rail: &mut Option<(super::DiffRailKind, f32, f32)>, out: &mut Vec<egui::Shape>| {
+                    if let Some((kind, top, bot)) = rail.take() {
+                        if bot > top {
+                            let col = match kind {
+                                super::DiffRailKind::Added => green,
+                                super::DiffRailKind::Removed => red,
+                                super::DiffRailKind::Modified => accent,
+                            };
+                            let bar = Rect::from_min_max(
+                                Pos2::new(rail_x, top),
+                                Pos2::new(rail_x + 2.5, bot),
+                            );
+                            out.push(egui::Shape::rect_filled(bar, 1.25, col));
+                        }
+                    }
+                };
+
+            for (&line_idx, ov) in &self.renderer.diff_lines {
+                // Fenced code lines in Rendered Markdown view are painted inside
+                // `show_code_rows` flush with the code block border.
+                if ov.is_code_line && !is_source_view {
+                    flush_rail(&mut active_rail, &mut behind);
+                    continue;
+                }
+                let Some(&line_range) = self.renderer.bounds.source_lines.get(line_idx) else {
+                    continue;
+                };
+                let rects = self.range_rects(line_range);
+                let mut min_top = f32::INFINITY;
+                let mut max_bot = f32::NEG_INFINITY;
+                for r in rects {
+                    if r.bottom() < rect.top() || r.top() > rect.bottom() {
+                        continue;
+                    }
+                    min_top = min_top.min(r.top());
+                    max_bot = max_bot.max(r.bottom());
+                }
+                if !min_top.is_finite() || !max_bot.is_finite() {
+                    flush_rail(&mut active_rail, &mut behind);
+                    continue;
+                }
+
+                if is_source_view && ov.is_code_line {
+                    let wash = match ov.kind {
+                        super::DiffRailKind::Added => green.gamma_multiply(if dark { 0.16 } else { 0.14 }),
+                        super::DiffRailKind::Removed => red.gamma_multiply(if dark { 0.18 } else { 0.15 }),
+                        super::DiffRailKind::Modified => accent.gamma_multiply(if dark { 0.14 } else { 0.12 }),
+                    };
+                    let half_sp = self.renderer.layout.row_spacing * 0.5;
+                    let row_band = Rect::from_min_max(
+                        Pos2::new(content_left - 4.0, min_top - half_sp),
+                        Pos2::new(content_left + col_w + 4.0, max_bot + half_sp),
+                    );
+                    behind.push(egui::Shape::rect_filled(row_band, 2.0, wash));
+                }
+
+                if let Some((prev_kind, _, prev_bot)) = &mut active_rail {
+                    if *prev_kind == ov.kind && min_top <= *prev_bot + merge_gap {
+                        *prev_bot = prev_bot.max(max_bot);
+                        continue;
+                    }
+                }
+                flush_rail(&mut active_rail, &mut behind);
+                active_rail = Some((ov.kind, min_top, max_bot));
+            }
+            flush_rail(&mut active_rail, &mut behind);
+        }
+
+        if !behind.is_empty() {
+            ui.painter()
+                .set(diff_highlight_shape, egui::Shape::Vec(behind));
+        }
+        over_text
+    }
+
     /// Paint remote collaborator selection washes, clean flagless `1.8px` vertical carets,
     /// and `C2` Notion-style `16pt` (`r = 8.0pt`) live-ring margin gutter avatars.
     fn paint_remote_peers(
@@ -1894,4 +2062,37 @@ fn ime_owns(event: &egui::Event) -> bool {
             | Key::ArrowRight
     );
     !modifiers.command && !modifiers.ctrl && (*repeat || edits)
+}
+
+/// Coalesce adjacent fragment rects that sit on the same visual line so inline
+/// diff spans covering mixed styles (e.g. text + inline `code` chip + bold)
+/// draw as one smooth continuous highlight pill instead of fragmented boxes.
+fn merge_visual_line_rects(rects: &[Rect]) -> Vec<Rect> {
+    if rects.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<Rect> = rects.to_vec();
+    sorted.sort_by(|a, b| {
+        let same_row = (a.center().y - b.center().y).abs() <= a.height().min(b.height()) * 0.5 + 2.0;
+        if same_row {
+            a.min.x.total_cmp(&b.min.x)
+        } else {
+            a.min.y.total_cmp(&b.min.y)
+        }
+    });
+
+    let mut merged: Vec<Rect> = Vec::with_capacity(sorted.len());
+    for r in sorted {
+        if let Some(last) = merged.last_mut() {
+            let vertical_overlap = (last.bottom().min(r.bottom()) - last.top().max(r.top()))
+                >= last.height().min(r.height()) * 0.35;
+            let horiz_close = r.left() <= last.right() + 6.0 && r.right() >= last.left() - 6.0;
+            if vertical_overlap && horiz_close {
+                *last = last.union(r);
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
 }
