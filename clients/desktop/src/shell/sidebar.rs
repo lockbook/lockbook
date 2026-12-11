@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use egui::{
-    Align, Area, Color32, DragAndDrop, Frame, Id, Layout, Order, Rect, Sense, Stroke, Ui,
-    UiBuilder, pos2, vec2,
+    Align, Area, DragAndDrop, Frame, Id, Layout, Order, Rect, Sense, Stroke, Ui, UiBuilder, pos2,
+    vec2,
 };
 use workspace_rs::style::layout::PadContent;
 use workspace_rs::tab::Destination;
@@ -385,6 +385,7 @@ fn paint_n4_action_row(
                 .size(ButtonSize::Compact)
                 .ground(ds.sidebar_ground())
                 .selected(search_active)
+                .icon_morph(true)
                 .id(ui.make_persistent_id(("n4_search_btn", id_tag)))
                 .show(ui)
         },
@@ -404,6 +405,7 @@ fn paint_n4_action_row(
                 .size(ButtonSize::Compact)
                 .ground(ds.sidebar_ground())
                 .selected(menu_open)
+                .icon_morph(true)
                 .id(ui.make_persistent_id(("n4_plus_btn", id_tag)))
                 .show(ui)
         },
@@ -531,7 +533,7 @@ pub fn show_collapsed_rail(
         Emphasis::Secondary,
         phosphor::SEARCH,
         search_active,
-        false,
+        true,
         "rail_search_btn",
         "Search vault",
         Some(&search_kbd),
@@ -550,7 +552,7 @@ pub fn show_collapsed_rail(
         Emphasis::Secondary,
         phosphor::PLUS,
         ds::is_popup_open(ui.ctx(), plus_menu_id),
-        false,
+        true,
         "rail_plus_btn",
         "New",
         None,
@@ -581,7 +583,8 @@ pub fn show_collapsed_rail(
                 Some(Destination::Search(st)) => (
                     Some(root_id),
                     st.browse == workspace_rs::search::BrowseMode::Folder
-                        && st.scope_path.is_empty(),
+                        && st.scope_path.is_empty()
+                        && st.query.trim().is_empty(),
                     st.browse == workspace_rs::search::BrowseMode::Recents,
                     st.browse == workspace_rs::search::BrowseMode::Shared,
                     st.browse == workspace_rs::search::BrowseMode::Archive,
@@ -594,12 +597,17 @@ pub fn show_collapsed_rail(
     if let Some(root_id) = root_id_opt {
         let r_root = Rect::from_center_size(pos2(cx, y + btn_sz * 0.5), vec2(btn_sz, btn_sz));
         let root_resp = ui.interact(r_root, ui.make_persistent_id("rail_root_btn"), Sense::click());
+        if root_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         if root_active {
-            ui.painter().rect_filled(
-                r_root,
-                ds.el().corner.control_radius(btn_sz),
-                ds.cs.accent().subtle_bg(),
-            );
+            let fill = if root_resp.hovered() {
+                ds.cs.accent().ui_bg_hover()
+            } else {
+                ds.cs.accent().ui_bg()
+            };
+            ui.painter()
+                .rect_filled(r_root, ds.el().corner.control_radius(btn_sz), fill);
         } else if root_resp.hovered() {
             ui.painter().rect_filled(
                 r_root,
@@ -833,12 +841,10 @@ pub fn show_hover_drawer(
         pos2(screen.left() + drawer_w, screen.bottom()),
     );
 
-    let shadow_alpha = match ds.cs.mode {
-        workspace_rs::theme::palette_v2::Mode::Dark => 0.34,
-        workspace_rs::theme::palette_v2::Mode::Light => 0.11,
+    let drawer_surface = ds::kit::elements::SurfaceStyle {
+        shadow: ds::kit::elements::SurfaceShadow::Ambient,
+        ..ds.el().surface
     };
-    let shadow_steps = 6;
-    let shadow_span = 18.0;
 
     // Flush full-height drawer (`left = 0`, square corners, 1px top & right hairlines)
     // on `Order::Middle`: above the workspace (`Background`), cleanly below titlebar,
@@ -851,30 +857,14 @@ pub fn show_hover_drawer(
             ui.set_min_size(drawer_rect.size());
             ui.set_max_size(drawer_rect.size());
 
-            // Soft rightward cast shadow on the drawer's own Middle layer so it never
-            // paints over Foreground popups, sync popover, or toasts.
+            // Soft rightward cast shadow on the drawer's own Middle layer using the DS
+            // surface shadow token so it never paints over Foreground popups or toasts.
             let shadow_clip = Rect::from_min_max(
                 drawer_rect.min,
-                pos2((drawer_rect.right() + shadow_span).min(screen.right()), drawer_rect.bottom()),
+                pos2((drawer_rect.right() + 24.0).min(screen.right()), drawer_rect.bottom()),
             );
             let shadow_painter = ui.painter().with_clip_rect(shadow_clip);
-            for i in 0..shadow_steps {
-                let f = i as f32 / shadow_steps as f32;
-                let a = ((1.0 - f).powi(2) * shadow_alpha * hover_t * 255.0) as u8;
-                if a > 0 {
-                    let x0 = drawer_rect.right() + f * shadow_span;
-                    let x1 = drawer_rect.right()
-                        + ((i + 1) as f32 / shadow_steps as f32) * shadow_span;
-                    shadow_painter.rect_filled(
-                        Rect::from_min_max(
-                            pos2(x0, drawer_rect.top()),
-                            pos2(x1, drawer_rect.bottom()),
-                        ),
-                        0.0,
-                        Color32::from_black_alpha(a),
-                    );
-                }
-            }
+            drawer_surface.paint_shadow(&shadow_painter, drawer_rect, 0.0, &ds.cs);
 
             ui.set_clip_rect(drawer_rect);
             ui.painter().rect_filled(drawer_rect, 0.0, side_fill);

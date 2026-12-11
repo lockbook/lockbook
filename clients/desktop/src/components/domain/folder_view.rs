@@ -40,9 +40,9 @@ use workspace_rs::show::DocType;
 use workspace_rs::workspace::ThreadBadge;
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::button::{Button, ButtonSize, Emphasis, SecondaryStyle, SurfaceGround, activated},
     kit::controls::MenuEntry,
-    kit::elements::{IconStyle, paint_icon_centered},
+    kit::elements::{SelectionBorder, SurfaceShadow, SurfaceStyle, paint_icon_centered},
     kit::file_icons::{FileIcon, paint_thread_badge_dot},
     kit::file_row::{paint_vault_icon, split_display_name},
     kit::input::{InputSize, TextInput},
@@ -556,12 +556,14 @@ fn paint_split_new_button(
             ds.cs.neutral.ui_bg_hover(),
         );
     }
-    ui.painter().rect_stroke(
-        full_r,
-        corners,
-        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
-        egui::StrokeKind::Inside,
-    );
+    if ds.btn.secondary != SecondaryStyle::Plate {
+        ui.painter().rect_stroke(
+            full_r,
+            corners,
+            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            egui::StrokeKind::Inside,
+        );
+    }
     ui.painter().vline(
         main_r.right(),
         (full_r.top() + 6.0)..=(full_r.bottom() - 6.0),
@@ -1577,50 +1579,52 @@ fn paint_folder_chips(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
+        let item_ds = global_ds.with_file_color(f.effective_color);
+        let el = ds.el();
+        let chip_r = CornerRadius::same(el.corner.control_radius(tile_h).round() as u8);
         let fill = if kb_selected {
-            ds.cs.accent().subtle_bg()
+            item_ds.cs.accent().ui_bg()
         } else if hovered {
             ds.cs.neutral.ui_bg_hover()
         } else {
             ds.cs.neutral.subtle_bg()
         };
-        ui.painter().rect_filled(r, CornerRadius::same(10), fill);
+        ui.painter().rect_filled(r, chip_r, fill);
         if kb_selected {
-            ui.painter().rect_stroke(
-                r,
-                CornerRadius::same(10),
-                Stroke::new(1.5, ds.cs.accent().border()),
-                egui::StrokeKind::Inside,
-            );
+            let sel_stroke = match el.selection_border {
+                SelectionBorder::None => Stroke::NONE,
+                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border_subtle()),
+                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border()),
+            };
+            if sel_stroke != Stroke::NONE {
+                ui.painter()
+                    .rect_stroke(r, chip_r, sel_stroke, egui::StrokeKind::Inside);
+            }
         }
 
         let cy = r.center().y;
-        let item_ds = global_ds.with_file_color(f.effective_color);
         paint_vault_icon(
             ui,
             pos2(r.left() + 24.0, cy),
             20.0,
             FileIcon::Folder,
-            ds.el(),
+            el,
             &item_ds.cs,
             false,
             None,
         );
 
         let mut right_edge = r.right() - 14.0;
-        let count_str = if f.child_count == 1 {
-            "1 item".to_string()
-        } else {
-            format!("{}", f.child_count)
-        };
+        let count_str = format_item_count(f.child_count);
+        let count_ink = if kb_selected { item_ds.cs.accent().text_low() } else { ds.cs.muted_text };
         let (csh, cm) = prepare_custom(
             ui.ctx(),
             &count_str,
-            11.0,
-            14.0,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
             Weight::Regular,
-            ds.cs.muted_text,
-            48.0,
+            count_ink,
+            64.0,
             1,
             false,
             false,
@@ -1660,22 +1664,24 @@ fn paint_folder_chips(
                 ui.painter(),
                 pos2(right_edge - 6.0, cy),
                 phosphor::PUSH_PIN,
-                11.0,
-                ds.el().icon_style,
-                ds.cs.warning().text_low(),
+                12.5,
+                el.icon_active.resolve(el.icon_style, true),
+                item_ds.cs.accent().text_low(),
             );
-            right_edge -= 16.0;
+            right_edge -= 18.0;
         }
 
         let name_x = r.left() + 42.0;
         let name_w = (right_edge - name_x).max(32.0);
+        let name_ink =
+            if kb_selected { item_ds.cs.accent().text_high() } else { ds.cs.neutral.text_high() };
         let (sh, m) = prepare_custom(
             ui.ctx(),
             &f.name,
-            12.5,
-            16.0,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Strong,
-            ds.cs.neutral.text_high(),
+            name_ink,
             name_w,
             1,
             false,
@@ -1973,28 +1979,36 @@ fn paint_card_grid(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let border_col = if is_selected {
-            ds.cs.accent().solid()
-        } else if kb_selected {
-            ds.cs.accent().border()
-        } else if hovered {
-            ds.cs.neutral.border_hover()
+        let el = ds.el();
+        let item_ds = global_ds.with_file_color(item.effective_color);
+        let selected = is_selected || kb_selected;
+        let card_radius = el.corner.surface_radius();
+        let card_rad_u8 = card_radius.round() as u8;
+        let card_corners = CornerRadius::same(card_rad_u8);
+        let card_surface = if hovered || selected {
+            SurfaceStyle { shadow: SurfaceShadow::Ambient, ..el.surface }
         } else {
-            ds.cs.neutral.border_subtle()
+            el.surface
         };
-        let border_w = if is_selected || kb_selected { 1.5 } else { 1.0 };
-        ui.painter()
-            .rect_filled(card_r, CornerRadius::same(10), ds.cs.neutral.subtle_bg());
+        card_surface.paint_shadow(ui.painter(), card_r, card_radius, &ds.cs);
+
+        let vp_bg = el.surface.card_fill(&ds.cs);
+        let footer_bg = if selected {
+            item_ds.cs.accent().ui_bg()
+        } else if hovered {
+            el.surface.card_hover_fill(&ds.cs)
+        } else {
+            ds.cs.neutral.subtle_bg()
+        };
+        ui.painter().rect_filled(card_r, card_corners, footer_bg);
 
         // Live Presentation::Card preview stage: full-bleed for visual media (drawings/images),
         // crisp 14×13pt inset + 28pt soft bottom fade for miniature Markdown/text documents.
-        let vp_bg = ds.cs.neutral.app_bg();
         ui.painter().rect_filled(
             vp_r,
-            CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 },
+            CornerRadius { nw: card_rad_u8, ne: card_rad_u8, sw: 0, se: 0 },
             vp_bg,
         );
-        let item_ds = global_ds.with_file_color(item.effective_color);
         let painted_live = if !item.is_folder {
             if let Some(ready) = app.session.ready_mut() {
                 let content_vp = if is_visual_media {
@@ -2071,6 +2085,7 @@ fn paint_card_grid(
         let resp = ui.interact(card_r, ui.scope_id().with(("fcard", item.id)), Sense::click());
 
         // Hover quick-actions pill (`Restore` + `•••` in Archive, else `Pin` + `•••`)
+        let chip_rad = CornerRadius::same(el.corner.control_radius(act_sz).round() as u8);
         let mut quick_action_clicked = false;
         if is_archived {
             if hovered {
@@ -2079,29 +2094,24 @@ fn paint_card_grid(
                     ui.scope_id().with(("fcard_restore", item.id)),
                     Sense::click(),
                 );
-                let res_fill = if res_resp.hovered() || ds::is_popup_open(ui.ctx(), restore_menu_id) {
+                let res_hot = res_resp.hovered() || ds::is_popup_open(ui.ctx(), restore_menu_id);
+                let res_fill = if res_hot {
                     ds.cs.neutral.ui_bg_hover()
                 } else {
-                    ds.cs.neutral.subtle_bg()
+                    ds.cs.neutral.ui_bg()
                 };
-                let res_ink = if res_resp.hovered() {
+                let res_ink = if res_hot {
                     ds.cs.neutral.text_high()
                 } else {
                     ds.cs.neutral.text_low()
                 };
-                ui.painter().rect_filled(pin_r, CornerRadius::same(6), res_fill);
-                ui.painter().rect_stroke(
-                    pin_r,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0, ds.cs.neutral.border()),
-                    egui::StrokeKind::Inside,
-                );
+                ui.painter().rect_filled(pin_r, chip_rad, res_fill);
                 paint_icon_centered(
                     ui.painter(),
                     pin_r.center(),
                     phosphor::ARROW_COUNTER_CLOCKWISE,
                     12.5,
-                    ds.el().icon_style,
+                    el.icon_style,
                     res_ink,
                 );
                 if res_resp.hovered() {
@@ -2124,31 +2134,31 @@ fn paint_card_grid(
         } else if hovered {
             let pin_resp =
                 ui.interact(pin_r, ui.scope_id().with(("fcard_pin", item.id)), Sense::click());
-            let pin_fill = if pin_resp.hovered() {
+            let pin_fill = if item.pinned {
+                if pin_resp.hovered() {
+                    item_ds.cs.accent().ui_bg_hover()
+                } else {
+                    item_ds.cs.accent().ui_bg()
+                }
+            } else if pin_resp.hovered() {
                 ds.cs.neutral.ui_bg_hover()
             } else {
-                ds.cs.neutral.subtle_bg()
+                ds.cs.neutral.ui_bg()
             };
             let pin_ink = if item.pinned {
-                ds.cs.accent().text_low()
+                item_ds.cs.accent().text_high()
             } else if pin_resp.hovered() {
                 ds.cs.neutral.text_high()
             } else {
                 ds.cs.neutral.text_low()
             };
-            ui.painter().rect_filled(pin_r, CornerRadius::same(6), pin_fill);
-            ui.painter().rect_stroke(
-                pin_r,
-                CornerRadius::same(6),
-                Stroke::new(1.0, ds.cs.neutral.border()),
-                egui::StrokeKind::Inside,
-            );
+            ui.painter().rect_filled(pin_r, chip_rad, pin_fill);
             paint_icon_centered(
                 ui.painter(),
                 pin_r.center(),
                 phosphor::PUSH_PIN,
                 13.0,
-                if item.pinned { IconStyle::Duotone } else { ds.el().icon_style },
+                el.icon_active.resolve(el.icon_style, item.pinned),
                 pin_ink,
             );
             if pin_resp.hovered() {
@@ -2168,25 +2178,20 @@ fn paint_card_grid(
         if hovered {
             let more_resp =
                 ui.interact(more_r, ui.scope_id().with(("fcard_more", item.id)), Sense::click());
-            let more_fill = if more_resp.hovered() || ds::is_popup_open(ui.ctx(), menu_id) {
+            let more_hot = more_resp.hovered() || ds::is_popup_open(ui.ctx(), menu_id);
+            let more_fill = if more_hot {
                 ds.cs.neutral.ui_bg_hover()
             } else {
-                ds.cs.neutral.subtle_bg()
+                ds.cs.neutral.ui_bg()
             };
-            ui.painter().rect_filled(more_r, CornerRadius::same(6), more_fill);
-            ui.painter().rect_stroke(
-                more_r,
-                CornerRadius::same(6),
-                Stroke::new(1.0, ds.cs.neutral.border()),
-                egui::StrokeKind::Inside,
-            );
+            ui.painter().rect_filled(more_r, chip_rad, more_fill);
             paint_icon_centered(
                 ui.painter(),
                 more_r.center(),
                 phosphor::DOTS_THREE,
                 13.5,
-                ds.el().icon_style,
-                if more_resp.hovered() || ds::is_popup_open(ui.ctx(), menu_id) {
+                el.icon_style,
+                if more_hot {
                     ds.cs.neutral.text_high()
                 } else {
                     ds.cs.neutral.text_low()
@@ -2218,7 +2223,7 @@ fn paint_card_grid(
             footer_icon_center,
             16.5,
             icon,
-            ds.el(),
+            el,
             &item_ds.cs,
             false,
             None,
@@ -2233,7 +2238,7 @@ fn paint_card_grid(
                 footer_icon_center,
                 16.5,
                 thread_badge,
-                ds.cs.neutral.subtle_bg(),
+                footer_bg,
                 &ds.cs,
             );
         }
@@ -2278,8 +2283,8 @@ fn paint_card_grid(
                 pos2(right_edge - 6.0, cy),
                 phosphor::PUSH_PIN,
                 12.5,
-                IconStyle::Duotone,
-                ds.cs.accent().text_low(),
+                el.icon_active.resolve(el.icon_style, true),
+                item_ds.cs.accent().text_low(),
             );
             right_edge -= 18.0;
         }
@@ -2288,13 +2293,18 @@ fn paint_card_grid(
         let max_meta_w = (card_w * 0.44).clamp(48.0, 140.0);
         if !meta_str.is_empty() {
             let meta_is_ro = extra.is_some_and(|ex| ex.read_only);
-            let meta_ink =
-                if meta_is_ro { ds.cs.warning().text_low() } else { ds.cs.muted_text };
+            let meta_ink = if meta_is_ro {
+                ds.cs.warning().text_low()
+            } else if selected {
+                item_ds.cs.accent().text_low()
+            } else {
+                ds.cs.muted_text
+            };
             let (msh, mm) = prepare_custom(
                 ui.ctx(),
                 &meta_str,
-                11.0,
-                14.0,
+                TextRole::Kicker.size(),
+                TextRole::Kicker.line_height(),
                 Weight::Regular,
                 meta_ink,
                 max_meta_w,
@@ -2312,8 +2322,8 @@ fn paint_card_grid(
                     let (hsh, hm) = prepare_custom(
                         ui.ctx(),
                         &meta_str,
-                        11.0,
-                        14.0,
+                        TextRole::Kicker.size(),
+                        TextRole::Kicker.line_height(),
                         Weight::Regular,
                         ds.cs.accent().text_low(),
                         max_meta_w,
@@ -2348,7 +2358,7 @@ fn paint_card_grid(
                         cy,
                         7.0,
                         &avatars,
-                        ds.cs.neutral.subtle_bg(),
+                        footer_bg,
                         Some(ui.scope_id().with(("fcard_presence", item.id))),
                     );
                     right_edge -= pw + 8.0;
@@ -2359,13 +2369,15 @@ fn paint_card_grid(
         let name_x = cap_r.left() + 34.0;
         let name_w = (right_edge - name_x).max(24.0);
         let disp_name = if item.is_folder { item.name.as_str() } else { display_file_name(&item.name) };
+        let name_ink =
+            if selected { item_ds.cs.accent().text_high() } else { ds.cs.neutral.text_high() };
         let (nsh, nm) = prepare_custom(
             ui.ctx(),
             disp_name,
-            12.0,
-            15.0,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
             Weight::Strong,
-            ds.cs.neutral.text_high(),
+            name_ink,
             name_w,
             1,
             false,
@@ -2373,12 +2385,27 @@ fn paint_card_grid(
         );
         paint_on_baseline(ui.painter(), nsh, nm, name_x, cy + nm.ascender_h * 0.5);
 
-        ui.painter().rect_stroke(
-            card_r,
-            CornerRadius::same(10),
-            Stroke::new(border_w, border_col),
-            egui::StrokeKind::Inside,
-        );
+        let card_stroke = if selected {
+            match el.selection_border {
+                SelectionBorder::None => Stroke::NONE,
+                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border_subtle()),
+                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border()),
+            }
+        } else {
+            el.surface.stroke(if hovered {
+                ds.cs.neutral.border_hover()
+            } else {
+                ds.cs.neutral.border_subtle()
+            })
+        };
+        if card_stroke != Stroke::NONE {
+            ui.painter().rect_stroke(
+                card_r,
+                card_corners,
+                card_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
 
         if resp.clicked() && !crumb_clicked && !quick_action_clicked {
             let (cmd, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
@@ -2497,24 +2524,37 @@ fn paint_file_list(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        // Subtle 8px rounded hover / selection surface; completely clean at rest.
-        let row_fill = if is_selected || kb_selected {
-            ds.cs.accent().subtle_bg()
+        let el = ds.el();
+        let item_ds = global_ds.with_file_color(item.effective_color);
+        let selected = is_selected || kb_selected;
+        let row_corners = CornerRadius::same(el.corner.control_radius(row_h.min(34.0)).round() as u8);
+
+        // SelectionSurface::AccentTint (Step 3 wash scoped to the item's effective color),
+        // SelectionBorder::None (zero resting stroke); completely clean at rest.
+        let row_fill = if selected {
+            if hovered {
+                item_ds.cs.accent().ui_bg_hover()
+            } else {
+                item_ds.cs.accent().ui_bg()
+            }
         } else if hovered {
             ds.cs.neutral.subtle_bg()
         } else {
             Color32::TRANSPARENT
         };
         if row_fill != Color32::TRANSPARENT {
-            ui.painter().rect_filled(r, CornerRadius::same(8), row_fill);
+            ui.painter().rect_filled(r, row_corners, row_fill);
         }
-        if is_selected || kb_selected {
-            ui.painter().rect_stroke(
-                r,
-                CornerRadius::same(8),
-                Stroke::new(1.0, ds.cs.accent().border()),
-                egui::StrokeKind::Inside,
-            );
+        if selected {
+            let sel_stroke = match el.selection_border {
+                SelectionBorder::None => Stroke::NONE,
+                SelectionBorder::Subtle => Stroke::new(1.0, item_ds.cs.accent().border_subtle()),
+                SelectionBorder::Crisp => Stroke::new(1.0, item_ds.cs.accent().border()),
+            };
+            if sel_stroke != Stroke::NONE {
+                ui.painter()
+                    .rect_stroke(r, row_corners, sel_stroke, egui::StrokeKind::Inside);
+            }
         }
         let ground_bg = if row_fill == Color32::TRANSPARENT {
             ds.cs.neutral.app_bg()
@@ -2524,9 +2564,8 @@ fn paint_file_list(
 
         // Left: vertically centered accented file/folder icon + ThreadBadge::Unseen dot.
         let icon = ds::file_icon_for(&item.name, item.is_folder, false);
-        let item_ds = global_ds.with_file_color(item.effective_color);
         let icon_center = pos2(r.left() + pad_x + icon_sz * 0.5, r.center().y);
-        paint_vault_icon(ui, icon_center, icon_sz, icon, ds.el(), &item_ds.cs, false, None);
+        paint_vault_icon(ui, icon_center, icon_sz, icon, el, &item_ds.cs, false, None);
 
         let (thread_badge, row_presence) = if is_archived {
             (ThreadBadge::None, Vec::new())
@@ -2571,6 +2610,7 @@ fn paint_file_list(
         let cy = r.center().y;
 
         if hovered {
+            let act_corners = CornerRadius::same(el.corner.control_radius(act_sz).round() as u8);
             let more_r = Rect::from_center_size(
                 pos2(right_edge - act_sz * 0.5, cy),
                 vec2(act_sz, act_sz),
@@ -2586,20 +2626,13 @@ fn paint_file_list(
             } else {
                 ds.cs.neutral.ui_bg()
             };
-            ui.painter()
-                .rect_filled(more_r, CornerRadius::same(7), more_fill);
-            ui.painter().rect_stroke(
-                more_r,
-                CornerRadius::same(7),
-                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
-                egui::StrokeKind::Inside,
-            );
+            ui.painter().rect_filled(more_r, act_corners, more_fill);
             paint_icon_centered(
                 ui.painter(),
                 more_r.center(),
                 phosphor::DOTS_THREE,
                 14.0,
-                ds.el().icon_style,
+                el.icon_style,
                 if more_hot { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
             );
             if more_resp.hovered() {
@@ -2633,20 +2666,13 @@ fn paint_file_list(
                 } else {
                     ds.cs.neutral.ui_bg()
                 };
-                ui.painter()
-                    .rect_filled(res_r, CornerRadius::same(7), res_fill);
-                ui.painter().rect_stroke(
-                    res_r,
-                    CornerRadius::same(7),
-                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
-                    egui::StrokeKind::Inside,
-                );
+                ui.painter().rect_filled(res_r, act_corners, res_fill);
                 paint_icon_centered(
                     ui.painter(),
                     res_r.center(),
                     phosphor::ARROW_COUNTER_CLOCKWISE,
                     14.0,
-                    ds.el().icon_style,
+                    el.icon_style,
                     if res_hot { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
                 );
                 if res_resp.hovered() {
@@ -2720,13 +2746,17 @@ fn paint_file_list(
         // Line 1: Crisp title (14pt medium) honoring user extension preference.
         let line1_max_w = (right_edge - tx).max(40.0);
         let (stem, ext) = split_display_name(&item.name, item.is_folder, ds.file.extension);
+        let title_ink =
+            if selected { item_ds.cs.accent().text_high() } else { ds.cs.neutral.text_high() };
+        let sub_ink =
+            if selected { item_ds.cs.accent().text_low() } else { ds.cs.muted_text };
         let (tsh, tm) = prepare_custom(
             ui.ctx(),
             stem,
             14.0,
             18.0,
             Weight::Strong,
-            ds.cs.neutral.text_high(),
+            title_ink,
             line1_max_w,
             1,
             false,
@@ -2743,7 +2773,7 @@ fn paint_file_list(
                     14.0,
                     18.0,
                     Weight::Strong,
-                    ds.cs.neutral.text_high(),
+                    title_ink,
                     ext_rem,
                     1,
                     false,
@@ -2763,7 +2793,7 @@ fn paint_file_list(
                 12.0,
                 16.0,
                 Weight::Regular,
-                ds.cs.muted_text,
+                sub_ink,
                 line2_w,
                 1,
                 false,
