@@ -854,9 +854,15 @@ impl Workspace {
     /// markdown document's editor. Lets the `UITextInput` FFI bridge target
     /// whichever editor is current without caring which kind of tab owns it.
     pub fn focused_mdedit_mut(&mut self) -> Option<&mut MdEdit> {
-        self.current_tab_mut()?
-            .markdown_mut()
-            .map(|md| &mut md.edit)
+        let tab = self.current_tab_mut()?;
+        if tab.markdown().is_some() {
+            return tab.markdown_mut().map(|md| &mut md.edit);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
+            return Some(thread.composer_mut());
+        }
+        None
     }
 
     /// A text field of the editor's chrome (find, replace) has focus, so a

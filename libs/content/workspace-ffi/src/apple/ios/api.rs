@@ -1229,6 +1229,10 @@ pub unsafe extern "C" fn ios_crawl(obj: *mut c_void, dy: f32) {
 #[no_mangle]
 pub unsafe extern "C" fn ios_text_traits(obj: *mut c_void) -> CTextTraits {
     let obj = unsafe { &mut *(obj as *mut WgpuWorkspace) };
+    // a thread's message box sends on a keyboard's Return
+    let send_on_return = obj.workspace.current_tab().is_some_and(|tab| {
+        matches!(tab.content, ContentState::Open(TabContent::Thread(_)))
+    });
     match obj.workspace.focused_mdedit_mut() {
         Some(md) => CTextTraits {
             valid: true,
@@ -1236,8 +1240,7 @@ pub unsafe extern "C" fn ios_text_traits(obj: *mut c_void) -> CTextTraits {
             secure: md.renderer.mask,
             single_line: md.renderer.single_line,
             completions: md.emoji_completions.active || md.link_completions.active,
-            // no tab has a field that sends on Return
-            send_on_return: false,
+            send_on_return,
         },
         None => CTextTraits::default(),
     }

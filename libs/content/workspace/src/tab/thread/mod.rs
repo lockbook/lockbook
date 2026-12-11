@@ -146,6 +146,11 @@ pub struct Thread {
     buffer: Buffer,
     rows: Vec<Row>,
     composer: MdEdit,
+    /// Where the message box's text was drawn this frame, which is where a platform's text
+    /// system takes touches and keys; `None` while there is no box.
+    text_rect: Option<egui::Rect>,
+    /// The message box's selection and text as last reported to the platform's text system.
+    reported: (usize, u64),
     prefs: ThreadPrefs,
     /// Cached snapshot of this thread's live session inside [`ThreadSupervisor`].
     queue: VecDeque<String>,
@@ -239,6 +244,8 @@ impl Thread {
             buffer: Buffer::new(bytes),
             rows: Vec::new(),
             composer,
+            text_rect: None,
+            reported: (0, 0),
             prefs: res.persistence.get_thread_prefs(id),
             queue: VecDeque::new(),
             is_running: false,

@@ -58,8 +58,32 @@ enum Pick {
     Effort(Option<&'static str>),
 }
 
+/// What a frame of the thread tells a platform's text system about the message box.
+#[derive(Default)]
+pub struct Shown {
+    /// Where the text is, which is all of the tab that text system takes touches on.
+    pub text_rect: Option<Rect>,
+    pub selection_updated: bool,
+    pub text_updated: bool,
+}
+
 impl Thread {
-    pub fn show(&mut self, ui: &mut Ui) {
+    pub fn show(&mut self, ui: &mut Ui) -> Shown {
+        self.text_rect = None;
+        self.show_frame(ui);
+        // sending empties the box and a kept draft fills it without a key from the platform,
+        // whose text view would otherwise go on holding what it had
+        let now =
+            (self.composer.renderer.buffer.current.seq, self.composer.renderer.text_seq);
+        let was = std::mem::replace(&mut self.reported, now);
+        Shown {
+            text_rect: self.text_rect,
+            selection_updated: now.0 != was.0,
+            text_updated: now.1 != was.1,
+        }
+    }
+
+    fn show_frame(&mut self, ui: &mut Ui) {
         if let Some(forked) = self.pump_frame() {
             ui.ctx().open_file(forked, true);
         }
@@ -267,6 +291,7 @@ impl Thread {
             vec2(rect.width() - 2.0 * BOX_PAD, text_height + gap),
         );
         self.composer.show(ui, text_rect, composer_id);
+        self.text_rect = Some(text_rect);
         let typed = !self.composer.renderer.buffer.current.text.trim().is_empty();
         if self.composer.renderer.buffer.current.text.is_empty() {
             let row = self.composer.row_height();
@@ -334,19 +359,38 @@ impl Thread {
         }
 
         // where turns run and with what, at the left
+        // up to stop while it's there, and to send otherwise
+        let beside = if running { stop_rect } else { send_rect };
         let pickers =
-            Rect::from_min_max(bar.min, pos2(stop_rect.left() - Space::Sm.pts(), bar.max.y));
+            Rect::from_min_max(bar.min, pos2(beside.left() - Space::Sm.pts(), bar.max.y));
         let prefs = self.prefs.clone();
         let folder = dir.as_ref().map(|dir| {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
+        let chosen = |options: &[(&'static str, Option<&'static str>)], now: &Option<String>| {
+            let found = options.iter().find(|(_, value)| *value == now.as_deref());
+            found
+                .filter(|(_, value)| value.is_some())
+                .map(|(label, _)| *label)
+        };
+        let models = self.models();
+        // a narrow box has no room for long names beside send: they give way, longest first
+        let [folder_label, harness_label, model_label, effort_label] = fit(
+            ui,
+            pickers.width(),
+            [
+                (folder.as_deref().unwrap_or("Choose folder"), true),
+                (harness.label(), false),
+                (chosen(models, &prefs.model).unwrap_or("Model"), false),
+                (chosen(&EFFORTS, &prefs.effort).unwrap_or("Thinking"), false),
+            ],
+        );
         let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
             let mut picked = None;
 
             let ink = if folder.is_some() { t.neutral_fg_secondary() } else { t.accent() };
-            let label = folder.as_deref().unwrap_or("Choose folder");
-            let resp = chip(ui, t, Some(phosphor::FOLDER), label, ink);
+            let resp = chip(ui, t, Some(phosphor::FOLDER), &folder_label, ink);
             let tip = match &dir {
                 Some(dir) if !harness.hosted() => {
                     format!("Lockbook's agent works on the notes in {}", dir.display())
@@ -382,15 +426,8 @@ impl Thread {
             });
             picked = picked.or(choice.flatten());
 
-            let chosen = |options: &[(&'static str, Option<&'static str>)],
-                          now: &Option<String>| {
-                let found = options.iter().find(|(_, value)| *value == now.as_deref());
-                found
-                    .filter(|(_, value)| value.is_some())
-                    .map(|(label, _)| *label)
-            };
             // a session stays with the harness that began it
-            let resp = chip(ui, t, None, harness.label(), t.neutral_fg_secondary());
+            let resp = chip(ui, t, None, &harness_label, t.neutral_fg_secondary());
             if begun {
                 tip_text(
                     ui.ctx(),
@@ -412,9 +449,7 @@ impl Thread {
                 picked = picked.or(choice);
             }
 
-            let models = self.models();
-            let label = chosen(models, &prefs.model).unwrap_or("Model");
-            let resp = chip(ui, t, None, label, t.neutral_fg_secondary());
+            let resp = chip(ui, t, None, &model_label, t.neutral_fg_secondary());
             let choice = context_menu::show_click(&resp, t, |entries| {
                 for (label, value) in models.iter().copied() {
                     match prefs.model.as_deref() == value {
@@ -425,8 +460,7 @@ impl Thread {
             });
             picked = picked.or(choice);
 
-            let label = chosen(&EFFORTS, &prefs.effort).unwrap_or("Thinking");
-            let resp = chip(ui, t, None, label, t.neutral_fg_secondary());
+            let resp = chip(ui, t, None, &effort_label, t.neutral_fg_secondary());
             let choice = context_menu::show_click(&resp, t, |entries| {
                 for (label, value) in EFFORTS {
                     match prefs.effort.as_deref() == value {
@@ -515,13 +549,53 @@ impl Thread {
 }
 
 /// A picker in the message box: what's chosen, and a caret.
+/// A chip's width around a label, as [`chip`] lays it out.
+fn chip_width(ui: &Ui, label: &str, icon: bool) -> f32 {
+    let ink = Color32::PLACEHOLDER;
+    let painter = ui.painter();
+    let wide = |text: &str, font: FontId| painter.layout_no_wrap(text.into(), font, ink).size().x;
+    let (pad, gap) = (Space::Sm.pts(), Space::Xs.pts());
+    let lead = if icon { wide(phosphor::FOLDER, phosphor_font_id(14.0)) + gap } else { 0.0 };
+    let caret = wide(phosphor::CARET_DOWN, phosphor_font_id(10.0));
+    pad + lead + wide(label, FontId::proportional(TRACE_SIZE)) + gap + caret + pad
+}
+
+/// The labels of a row of chips, cut to fit `width` between them: a name with its provider
+/// loses the provider first, then the longest label loses its end, a letter at a time.
+fn fit<const N: usize>(ui: &Ui, width: f32, labels: [(&str, bool); N]) -> [String; N] {
+    let icons = labels.map(|(_, icon)| icon);
+    let mut labels = labels.map(|(label, _)| match label.chars().count() > 28 {
+        true => label.chars().take(27).chain(['…']).collect(),
+        false => label.to_string(),
+    });
+    let over = |labels: &[String; N]| {
+        let row: f32 = (0..N).map(|at| chip_width(ui, &labels[at], icons[at])).sum();
+        row > width
+    };
+    if over(&labels) {
+        for label in &mut labels {
+            if let Some((name, _provider)) = label.split_once(" · ") {
+                *label = name.to_string();
+            }
+        }
+    }
+    while over(&labels) {
+        let longest = (0..N)
+            .max_by_key(|at| labels[*at].chars().count())
+            .unwrap_or_default();
+        let kept = labels[longest].chars().count().saturating_sub(2);
+        if kept < 3 {
+            break;
+        }
+        labels[longest] = labels[longest].chars().take(kept).chain(['…']).collect();
+    }
+    labels
+}
+
 fn chip(ui: &mut Ui, t: &Theme, icon: Option<&'static str>, label: &str, ink: Color32) -> Response {
     let pad = Space::Sm.pts();
     let gap = Space::Xs.pts();
-    let label: String = match label.chars().count() > 28 {
-        true => label.chars().take(27).chain(['…']).collect(),
-        false => label.to_string(),
-    };
+    let label = label.to_string();
     let painter = ui.painter().clone();
     let icon = icon.map(|icon| painter.layout_no_wrap(icon.into(), phosphor_font_id(14.0), ink));
     let text = painter.layout_no_wrap(label, FontId::proportional(TRACE_SIZE), ink);

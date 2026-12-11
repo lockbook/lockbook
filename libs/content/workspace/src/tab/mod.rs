@@ -1314,8 +1314,13 @@ impl Tab {
                 match content {
                     #[cfg(not(target_family = "wasm"))]
                     TabContent::Thread(thread) => {
-                        thread.show(ui);
+                        let shown = thread.show(ui);
                         resp.left_fragment = thread.user_scrolled;
+                        resp.text_updated = shown.text_updated;
+                        resp.selection_updated = shown.selection_updated;
+                        // with no message box there is no text, and the rect is empty
+                        resp.text_interaction_rect =
+                            Some(shown.text_rect.unwrap_or(egui::Rect::ZERO));
                     }
                     TabContent::Markdown(md) => {
                         let initialized = md.initialized;
