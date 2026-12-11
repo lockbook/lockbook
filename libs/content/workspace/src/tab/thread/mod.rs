@@ -83,6 +83,9 @@ mod view;
 /// How long a turn on another device can go without a word before it reads as gone quiet. A
 /// long build passes without one, so this is a guess at when to stop saying "working".
 const QUIET_MS: i64 = 10 * 60 * 1000;
+/// How long what's typed in the message box can go unkept. Keeping it writes a file, so typing
+/// keeps it this often rather than on every key.
+const DRAFT_SECS: f64 = 0.8;
 
 pub struct Thread {
     pub id: Uuid,
@@ -125,6 +128,11 @@ pub struct Thread {
     forked_from: Option<(Uuid, Option<String>)>,
     /// The view sat at the newest line last frame.
     following: bool,
+    /// What's typed in the message box as this device last kept it, so that closing the tab or
+    /// the app doesn't lose it.
+    draft_kept: String,
+    /// When what's typed first differed from what's kept.
+    draft_changed: Option<f64>,
 }
 
 pub struct Row {
@@ -168,6 +176,8 @@ impl Thread {
         composer.renderer.link_resolver =
             Box::new(FileCacheLinkResolver::new(Arc::clone(&res.files), id));
         composer.file_id = id;
+        let draft = res.persistence.get_thread_draft(id);
+        fill(&mut composer, &draft);
 
         let mut thread = Self {
             id,
@@ -200,6 +210,8 @@ impl Thread {
             picking: None,
             forked_from: None,
             following: true,
+            draft_kept: draft,
+            draft_changed: None,
         };
         thread.forked_from = thread.buffer.fork().map(|fork| {
             let name = res.core.get_file_by_id(fork.thread).ok().map(|file| {
@@ -215,12 +227,13 @@ impl Thread {
 
     /// Pull the latest runtime snapshot and any live lines from [`ThreadSupervisor`].
     pub fn sync_from_supervisor(&mut self) {
-        let (snap, new_lines) = {
-            let sup = self.supervisor.lock().unwrap();
+        let (snap, new_lines, returned) = {
+            let mut sup = self.supervisor.lock().unwrap();
             let snap = sup.snapshot(self.id);
             let lines = sup.live_lines_since(self.id, self.synced_lines_version);
-            (snap, lines)
+            (snap, lines, sup.take_returned(self.id))
         };
+        self.unqueue(returned);
         self.is_running = snap.is_running;
         self.running_turn = snap.running_turn;
         self.is_forking = snap.is_forking;
@@ -416,15 +429,74 @@ impl Thread {
         let completing = self.composer.emoji_completions.active
             || self.composer.link_completions.active
             || self.composer.language_completions.active;
-        let send = ctx.memory(|m| m.has_focus(composer_id))
+        let focused = ctx.memory(|m| m.has_focus(composer_id));
+        let send = focused
             && ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
                     || (!completing && i.consume_key_exact(egui::Modifiers::NONE, egui::Key::Enter))
             });
+        // Enter sends, so Shift+Enter is this editor's Enter: it continues a list or a quote as
+        // Enter does in a note, where a note's Shift+Enter would only break the line
+        if focused {
+            ctx.input_mut(|i| {
+                for event in &mut i.events {
+                    if let egui::Event::Key { key: egui::Key::Enter, modifiers, .. } = event {
+                        modifiers.shift = false;
+                    }
+                }
+            });
+        }
         let events = self.composer.drain_workspace_events(ctx);
         self.composer.event.internal_events.extend(events);
         let _ = self.composer.handle_input(ctx, composer_id);
+        self.keep_draft(ctx);
         send
+    }
+
+    /// What's typed in the message box, taken out of it to send.
+    pub fn take_message(&mut self) -> String {
+        let text = self.composer.renderer.buffer.current.text.trim().to_string();
+        self.composer.set_text("");
+        self.flush_draft();
+        text
+    }
+
+    /// Keeps what's typed once it has differed from what's kept for a moment.
+    fn keep_draft(&mut self, ctx: &egui::Context) {
+        if self.composer.renderer.buffer.current.text == self.draft_kept {
+            self.draft_changed = None;
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let waited = now - *self.draft_changed.get_or_insert(now);
+        if waited >= DRAFT_SECS {
+            self.flush_draft();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(DRAFT_SECS - waited));
+        }
+    }
+
+    fn flush_draft(&mut self) {
+        self.draft_changed = None;
+        let text = &self.composer.renderer.buffer.current.text;
+        if *text != self.draft_kept {
+            self.draft_kept = text.clone();
+            self.persistence.set_thread_draft(self.id, text);
+        }
+    }
+
+    /// Puts the messages that waited behind a turn back in the message box, ahead of what's
+    /// typed there: they won't be sent now, and they were typed all the same.
+    fn unqueue(&mut self, mut parts: Vec<String>) {
+        if parts.is_empty() {
+            return;
+        }
+        let typed = self.composer.renderer.buffer.current.text.trim();
+        if !typed.is_empty() {
+            parts.push(typed.to_string());
+        }
+        fill(&mut self.composer, &parts.join("\n\n"));
+        self.flush_draft();
     }
 
     pub fn rows_len(&self) -> usize {
@@ -527,6 +599,13 @@ impl Thread {
     }
 }
 
+/// Puts `text` in a message box with the cursor after it.
+fn fill(composer: &mut MdEdit, text: &str) {
+    composer.set_text(text);
+    let end = composer.renderer.buffer.current.segs.last_cursor_position();
+    composer.renderer.buffer.current.selection = (end, end);
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Host {
     /// No session yet: whoever sends first begins it.
@@ -544,4 +623,11 @@ pub enum State {
     /// Never ended, and nothing is heard from it.
     Quiet,
     Ended(Outcome),
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // what's typed outlasts the tab
+        self.flush_draft();
+    }
 }

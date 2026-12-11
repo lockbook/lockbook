@@ -69,6 +69,9 @@ enum Ran {
 struct ThreadSession {
     /// Messages sent while a turn of mine runs, each sent as the one before it ends.
     queue: VecDeque<String>,
+    /// Messages that waited behind a turn which was stopped or failed. They aren't sent, and
+    /// they were typed all the same: the thread's tab takes them back into its message box.
+    returned: Vec<String>,
     run: Option<Run>,
     /// The part of the reply being written now.
     writing: Option<Writing>,
@@ -216,10 +219,11 @@ impl ThreadSupervisor {
         }
     }
 
-    /// Explicitly stop an active run and clear any queued follow-ups for `id`.
+    /// Explicitly stop an active run for `id`. What was queued behind it isn't sent; it goes
+    /// back to the message box.
     pub fn stop(&mut self, id: Uuid) {
         if let Some(session) = self.sessions.get_mut(&id) {
-            session.queue.clear();
+            session.returned.extend(session.queue.drain(..));
             session.user_stopped = true;
             if let Some(run) = &session.run {
                 // a permit, so a stop that comes before the turn listens for one still lands
@@ -301,6 +305,14 @@ impl ThreadSupervisor {
         if let Some(session) = self.sessions.get_mut(&id) {
             session.error = None;
         }
+    }
+
+    /// The messages that a stopped or failed turn left unsent, once.
+    pub(crate) fn take_returned(&mut self, id: Uuid) -> Vec<String> {
+        self.sessions
+            .get_mut(&id)
+            .map(|session| std::mem::take(&mut session.returned))
+            .unwrap_or_default()
     }
 
     pub(crate) fn remove_queued(&mut self, id: Uuid, index: usize) {
@@ -431,7 +443,7 @@ impl ThreadSupervisor {
                 let next = match &result {
                     Ok(_) => session.queue.pop_front(),
                     Err(_) => {
-                        session.queue.clear();
+                        session.returned.extend(session.queue.drain(..));
                         None
                     }
                 };

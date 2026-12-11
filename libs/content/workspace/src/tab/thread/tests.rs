@@ -462,15 +462,67 @@ fn a_message_sent_during_my_turn_waits_for_it() {
 }
 
 #[test]
-fn stop_ends_my_turn_and_drops_what_waited_behind_it() {
+fn stop_ends_my_turn_and_returns_what_waited_behind_it_to_the_message_box() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     thread(&mut t).send("sleep:20000".into());
     thread(&mut t).send("never sent".into());
+    fill(&mut thread(&mut t).composer, "being typed");
     until(&mut t, "the turn begins", |thread| thread.running_turn().is_some());
     thread(&mut t).stop();
     until(&mut t, "the turn ends", |thread| !thread.is_running());
 
-    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Stopped)]);
+    let thread = thread(&mut t);
+    assert_eq!(ended(thread), [Some(Outcome::Stopped)]);
+    // not sent, and not lost: it waits to be sent again, ahead of what was typed after it
+    assert!(thread.queue.is_empty());
+    assert_eq!(typed(thread), "never sent\n\nbeing typed");
+}
+
+fn typed(thread: &Thread) -> &str {
+    &thread.composer.renderer.buffer.current.text
+}
+
+#[test]
+fn whats_typed_outlasts_its_tab_and_goes_once_sent() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    fill(&mut thread(&mut t).composer, "half a thought");
+    t.frame();
+    // kept a moment after it's typed, not on every key
+    assert_eq!(t.ws.cfg.get_thread_draft(id), "");
+    t.frame_after(DRAFT_SECS + 0.1, vec![]);
+    assert_eq!(t.ws.cfg.get_thread_draft(id), "half a thought");
+
+    // typed since, and the tab closes before the moment is up
+    fill(&mut thread(&mut t).composer, "half a thought, finished");
+    t.frame();
+    t.ws.close_tab(0);
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    assert_eq!(typed(thread(&mut t)), "half a thought, finished");
+
+    assert_eq!(thread(&mut t).take_message(), "half a thought, finished");
+    assert_eq!(t.ws.cfg.get_thread_draft(id), "");
+}
+
+#[test]
+fn shift_enter_in_the_message_box_continues_a_list() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.frame();
+    fill(&mut thread(&mut t).composer, "- one");
+    let enter = egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    };
+    t.frame_with(vec![enter]);
+    t.frame();
+
+    let thread = thread(&mut t);
+    // Enter alone would have sent it; with Shift it's the Enter a note has
+    assert!(thread.rows.is_empty() && !thread.is_running());
+    assert_eq!(typed(thread), "- one\n- ");
 }
 
 #[test]
@@ -602,7 +654,7 @@ fn supervisor_keeps_turn_running_across_navigation_and_close_and_tracks_unseen()
         t.ws.thread_badge(thread_id) == ThreadBadge::Unseen
     });
 
-    // Explicit stop cancels an active run and drops queued follow-ups.
+    // Explicit stop cancels an active run; queued follow-ups go unsent.
     t.ws.open_file(thread_id, true, true);
     t.idle(thread_id);
     t.frame();

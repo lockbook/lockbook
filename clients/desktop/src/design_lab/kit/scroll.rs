@@ -565,6 +565,9 @@ struct ViewState {
     last_active: f64,
     /// Where in the thumb the pointer holds it, while dragging.
     grab: Option<f32>,
+    /// The view sat at its end when last drawn; one that sticks there stays
+    /// there as its content or its own length changes.
+    at_end: bool,
 }
 
 impl Default for ViewState {
@@ -577,6 +580,7 @@ impl Default for ViewState {
             pending: None,
             last_active: f64::NEG_INFINITY,
             grab: None,
+            at_end: false,
         }
     }
 }
@@ -692,6 +696,7 @@ pub struct ScrollView<'a> {
     reveal: Option<(f32, f32)>,
     frozen: Option<Frozen>,
     keyboard_nav: bool,
+    stick_end: bool,
 }
 
 impl<'a> ScrollView<'a> {
@@ -724,6 +729,7 @@ impl<'a> ScrollView<'a> {
             reveal: None,
             frozen: None,
             keyboard_nav: true,
+            stick_end: false,
         }
     }
 
@@ -780,6 +786,14 @@ impl<'a> ScrollView<'a> {
     /// the unit of tail room.
     pub fn row(mut self, len: f32) -> Self {
         self.row = len.max(1.0);
+        self
+    }
+
+    /// A view that starts at its end and, while it sits there, stays there
+    /// as content is added: a transcript being written. Scrolling away lets
+    /// go, and scrolling back to the end takes hold again.
+    pub fn stick_end(mut self, stick: bool) -> Self {
+        self.stick_end = stick;
         self
     }
 
@@ -863,6 +877,12 @@ impl<'a> ScrollView<'a> {
             if content_len <= view_len + 0.5 { 0.0 } else { content_len + tail - view_len }
         };
         let mut limit = if len_known { limit_for(st.content_len) } else { f32::INFINITY };
+        // A view at its end follows it: the end moves when the view's own
+        // length changes, as well as when its content's does.
+        let stuck = live && self.stick_end && (st.at_end || !st.measured);
+        if stuck && limit.is_finite() {
+            st.offset = limit;
+        }
         st.offset = st.offset.clamp(0.0, limit);
 
         let (view_lo, view_hi) = axis.span(view);
@@ -1045,6 +1065,10 @@ impl<'a> ScrollView<'a> {
             }
         }
 
+        // Where input left the view: at its end, it goes where layout puts
+        // the end.
+        let ended = !limit.is_finite() || st.offset >= limit - 0.5;
+
         // ── Layout: content, translated by the offset ──
         let origin = view_lo - st.offset;
         let content_rect = axis.rect((origin, f32::INFINITY), (cross_lo, cross_hi - gutter));
@@ -1072,6 +1096,14 @@ impl<'a> ScrollView<'a> {
         st.content_len = content_len;
         st.measured = true;
         limit = limit_for(content_len);
+        if live && self.stick_end {
+            if ended && st.anim.is_none() && st.offset < limit {
+                // This frame drew the old end, the next draws the new one.
+                st.offset = limit;
+                ctx.request_repaint();
+            }
+            st.at_end = st.offset >= limit - 0.5;
+        }
         if st.offset > limit {
             // The content shrank under the view: this frame drew the old
             // offset, the next draws the clamped one.
@@ -1372,6 +1404,52 @@ mod tests {
         assert_eq!(reveal(Center, (980.0, 1000.0), 0.0, 0.0), 800.0);
         // A target longer than the view keeps its start in sight.
         assert_eq!(reveal(Nearest, (300.0, 700.0), 0.0, 0.0), 300.0);
+    }
+
+    #[test]
+    fn a_view_that_sticks_follows_its_end_until_moved_off_it() {
+        let ctx = egui::Context::default();
+        crate::components::install(&ctx);
+        let _ = workspace_rs::register_font_system(&ctx);
+        let ds = crate::components::ds::DesktopDs::resolve(&ctx);
+        // A frame with the view `view_len` long over `content_len` of content.
+        let frame = |view_len: f32, content_len: f32, to: Option<f32>| {
+            let mut shown = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let slot = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(300.0, view_len));
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+                let out = ScrollView::vertical(&ds.cs, ds.el(), Id::unique("sticks"))
+                    .tail(false)
+                    .stick_end(true)
+                    .scroll_to(to)
+                    .show(&mut ui, |ui, _| {
+                        ui.allocate_exact_size(vec2(100.0, content_len), Sense::hover());
+                    });
+                shown = Some((out.offset, out.limit));
+            });
+            out.textures_delta.clear();
+            shown.unwrap()
+        };
+
+        // It starts at its end.
+        assert_eq!(frame(200.0, 1000.0, None), (800.0, 800.0));
+        // Content is added: the end moves, and the view with it.
+        assert_eq!(frame(200.0, 1300.0, None), (1100.0, 1100.0));
+        // The view itself gets shorter, as under a composer that grows.
+        frame(150.0, 1300.0, None);
+        assert_eq!(frame(150.0, 1300.0, None), (1150.0, 1150.0));
+        // Both at once.
+        frame(200.0, 1500.0, None);
+        assert_eq!(frame(200.0, 1500.0, None), (1300.0, 1300.0));
+
+        // Moved off its end, it stays where it was put as content is added.
+        assert_eq!(frame(200.0, 1500.0, Some(400.0)).0, 400.0);
+        assert_eq!(frame(200.0, 1900.0, None), (400.0, 1700.0));
+        assert_eq!(frame(200.0, 1900.0, None).0, 400.0);
+
+        // Put back at its end, even as content arrives, it follows again.
+        assert_eq!(frame(200.0, 2000.0, Some(f32::INFINITY)), (1800.0, 1800.0));
+        assert_eq!(frame(200.0, 2400.0, None), (2200.0, 2200.0));
     }
 
     #[test]

@@ -64,6 +64,8 @@ const COMPOSER_PAD_X: f32 = 14.0;
 const COMPOSER_PAD_TOP: f32 = 12.0;
 const COMPOSER_PAD_BOTTOM: f32 = 8.0;
 const COMPOSER_TEXT_MAX: f32 = 200.0;
+/// Between the composer's text and its toolbar.
+const COMPOSER_TEXT_GAP: f32 = 8.0;
 const TOOLBAR_H: f32 = 30.0;
 const NOTE_GAP: f32 = 6.0;
 const QUEUED_DOCK_GAP: f32 = 6.0;
@@ -112,6 +114,9 @@ fn status_strips_layout(
     let turns_bottom = (strips_top - TURNS_BOTTOM_CUSHION).max(rect_top + 80.0);
     StripsLayout { strips_h, strips_top, turns_bottom }
 }
+
+/// Room the folder chip leaves for the model and thinking chips that follow it.
+const PICKER_CHIPS_AFTER_FOLDER: f32 = 190.0;
 
 #[derive(Clone, Copy)]
 enum PickerAction {
@@ -163,7 +168,7 @@ pub fn show(
     let dock_h = if elsewhere {
         56.0
     } else {
-        COMPOSER_PAD_TOP + text_h + 8.0 + TOOLBAR_H + COMPOSER_PAD_BOTTOM
+        COMPOSER_PAD_TOP + text_h + COMPOSER_TEXT_GAP + TOOLBAR_H + COMPOSER_PAD_BOTTOM
     };
     let dock_rect = Rect::from_min_size(
         pos2(col_left, rect.bottom() - 16.0 - dock_h),
@@ -189,6 +194,10 @@ pub fn show(
 
     thread.user_scrolled = ui.rect_contains_pointer(turns_rect)
         && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
+    // A message just sent is what its sender wants to see, wherever they had scrolled to.
+    let to_newest = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<bool>(thread.salt.with("ds_thread_to_newest")));
 
     let mut scroll_out_at_bottom = following;
     ui.scope_builder(UiBuilder::new().max_rect(turns_rect), |ui| {
@@ -200,6 +209,8 @@ pub fn show(
             .edges(Edge::Open, Edge::Open)
             .tail(false)
             .keyboard_nav(false)
+            .stick_end(true)
+            .scroll_to(to_newest.map(|_| f32::INFINITY))
             .show(ui, |ui, _| {
                 let mut areas: Vec<TextBufferArea> = Vec::new();
                 ui.add_space(20.0);
@@ -998,12 +1009,17 @@ fn paint_composer_dock(
         );
     }
 
-    // Multi-line Markdown composer
+    // Multi-line Markdown composer. The rect it is shown in is also its clip, so that runs on
+    // through the gap above the toolbar: ending at the last line's box, it cut that line's
+    // descenders.
     let text_rect = Rect::from_min_size(
         pos2(rect.left() + COMPOSER_PAD_X, rect.top() + COMPOSER_PAD_TOP),
         vec2((rect.width() - COMPOSER_PAD_X * 2.0).max(80.0), text_h),
     );
-    thread.composer_mut().show(ui, text_rect, composer_id);
+    // (Text taller than the composer gets scrolls within its own rect, and is cut at its edge.)
+    let gap = if text_h < COMPOSER_TEXT_MAX { COMPOSER_TEXT_GAP } else { 0.0 };
+    let clip_rect = text_rect.with_max_y(text_rect.bottom() + gap);
+    thread.composer_mut().show(ui, clip_rect, composer_id);
 
     let is_empty = thread.composer_mut().renderer.buffer.current.text.is_empty();
     let typed = !thread
@@ -1141,6 +1157,8 @@ fn paint_composer_dock(
                 f_label,
                 f_accent,
                 ds::is_popup_open(ui.ctx(), f_menu_id),
+                // the model and thinking chips after it
+                PICKER_CHIPS_AFTER_FOLDER,
             );
             let f_tip = match &dir {
                 Some(d) if begun => format!("Session folder: {}", d.display()),
@@ -1251,6 +1269,7 @@ fn paint_composer_dock(
                 m_label,
                 false,
                 ds::is_popup_open(ui.ctx(), m_menu_id),
+                0.0,
             );
             if m_resp.clicked() {
                 ds::toggle_popup(
@@ -1298,6 +1317,7 @@ fn paint_composer_dock(
                 e_label,
                 false,
                 ds::is_popup_open(ui.ctx(), e_menu_id),
+                0.0,
             );
             if e_resp.clicked() {
                 ds::toggle_popup(
@@ -1365,16 +1385,10 @@ fn paint_composer_dock(
 
     if send_key || send_resp.clicked() {
         if can_send {
-            let text = thread
-                .composer_mut()
-                .renderer
-                .buffer
-                .current
-                .text
-                .trim()
-                .to_string();
-            thread.composer_mut().set_text("");
+            let text = thread.take_message();
             thread.send(text);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(thread.salt.with("ds_thread_to_newest"), true));
         } else if typed {
             thread.set_error("Choose a working folder before sending.".into());
         }
@@ -1468,33 +1482,32 @@ fn paint_fork_dock(
     );
 }
 
+/// `reserve` is the room to leave in the row for what follows the chip: its label is cut only
+/// where the row can't hold all of it.
 fn paint_picker_chip(
     ui: &mut Ui, ds: &DesktopDs, _id: Id, icon: Option<&'static str>, label: &str, accent: bool,
-    open: bool,
+    open: bool, reserve: f32,
 ) -> Response {
     let el = ds.el();
-    let short: String = if label.chars().count() > 24 {
-        label.chars().take(23).chain(['…']).collect()
-    } else {
-        label.to_string()
-    };
+    let pad_x = 8.0;
+    let lead_w = if icon.is_some() { 18.0 } else { 0.0 };
+    let caret_w = 14.0;
+    let label_room =
+        (ui.available_width() - reserve - pad_x * 2.0 - lead_w - caret_w).clamp(48.0, 360.0);
     let ink = if accent { ds.cs.accent().text_low() } else { ds.cs.neutral.text_low() };
     let (l_sh, l_m) = prepare_custom(
         ui.ctx(),
-        &short,
+        label,
         TextRole::Caption.size(),
         TextRole::Caption.line_height(),
         if accent { Weight::Strong } else { Weight::Regular },
         ink,
-        170.0,
+        label_room,
         1,
         false,
         false,
     );
 
-    let pad_x = 8.0;
-    let lead_w = if icon.is_some() { 18.0 } else { 0.0 };
-    let caret_w = 14.0;
     let w = (pad_x + lead_w + l_m.box_rect.width() + caret_w + pad_x).max(44.0);
     let h = 26.0;
     let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());

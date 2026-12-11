@@ -16,6 +16,7 @@ use egui::{
 };
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
+use workspace_rs::widgets::ShapedLabel;
 
 use super::button::{AnimChannel, Button, ButtonSize, ButtonStyle, SurfaceGround, activated};
 use super::color::ColorSystem;
@@ -27,7 +28,9 @@ use super::feedback::{
 };
 use super::space::{Space, vgap};
 use super::surface::hairline;
-use super::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom};
+use super::text::{
+    Ink, MeasuredText, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom,
+};
 
 // ---------------------------------------------------------------------------
 // 1. Style options
@@ -925,12 +928,54 @@ pub fn paint_tooltip_inline(
     ui: &mut Ui, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle, text: &str,
     shortcut: Option<&str>,
 ) -> Rect {
-    paint_tooltip_inline_alpha(ui, cs, el, ov, text, shortcut, 1.0)
+    paint_tooltip_inline_alpha(ui, cs, el, ov, text, shortcut, 1.0, TOOLTIP_INLINE_ROOM)
+}
+
+const TOOLTIP_PAD_X: f32 = 9.0;
+/// The room a tooltip drawn in place, outside any window's bounds, shapes
+/// to. A floating one has its window's width, and is cut only at its edge.
+const TOOLTIP_INLINE_ROOM: f32 = 640.0;
+
+struct TooltipShape {
+    text: (ShapedLabel, MeasuredText),
+    kbd: Option<(ShapedLabel, MeasuredText)>,
+    /// The whole tooltip's width.
+    w: f32,
+}
+
+/// A tooltip's text and shortcut cap, shaped to fit `room` points across.
+fn shape_tooltip(
+    ctx: &egui::Context, text: &str, shortcut: Option<&str>, ink: Color32, kbd_ink: Color32,
+    room: f32,
+) -> TooltipShape {
+    let kbd = shortcut.map(|s| {
+        prepare_custom(
+            ctx,
+            s,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Regular,
+            kbd_ink,
+            140.0,
+            1,
+            true,
+            false,
+        )
+    });
+    let kbd_w = kbd
+        .as_ref()
+        .map(|(_, m)| 8.0 + m.box_rect.width() + 10.0)
+        .unwrap_or(0.0);
+    let text_room = (room - TOOLTIP_PAD_X * 2.0 - kbd_w).max(48.0);
+    let text =
+        prepare_custom(ctx, text, 12.0, 16.0, Weight::Regular, ink, text_room, 1, false, false);
+    let w = (TOOLTIP_PAD_X * 2.0 + text.1.box_rect.width() + kbd_w).ceil();
+    TooltipShape { text, kbd, w }
 }
 
 fn paint_tooltip_inline_alpha(
     ui: &mut Ui, cs: &ColorSystem, el: DesignElements, ov: OverlayStyle, text: &str,
-    shortcut: Option<&str>, alpha: f32,
+    shortcut: Option<&str>, alpha: f32, room: f32,
 ) -> Rect {
     let alpha = alpha.clamp(0.0, 1.0);
     let (fill, stroke, ink, kbd_bg, kbd_ink) = match ov.tooltip_surface {
@@ -970,40 +1015,10 @@ fn paint_tooltip_inline_alpha(
     let kbd_bg = kbd_bg.gamma_multiply(alpha);
     let kbd_ink = kbd_ink.gamma_multiply(alpha);
 
-    let (t_sh, t_m) = prepare_custom(
-        ui.ctx(),
-        text,
-        12.0,
-        16.0,
-        Weight::Regular,
-        ink,
-        340.0,
-        1,
-        false,
-        false,
-    );
-    let kbd = shortcut.map(|s| {
-        prepare_custom(
-            ui.ctx(),
-            s,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
-            kbd_ink,
-            140.0,
-            1,
-            true,
-            false,
-        )
-    });
-    let kbd_w = kbd
-        .as_ref()
-        .map(|(_, m)| 8.0 + m.box_rect.width() + 10.0)
-        .unwrap_or(0.0);
-
-    let pad_x = 9.0;
+    let TooltipShape { text: (t_sh, t_m), kbd, w } =
+        shape_tooltip(ui.ctx(), text, shortcut, ink, kbd_ink, room);
+    let pad_x = TOOLTIP_PAD_X;
     let h = 26.0;
-    let w = (pad_x * 2.0 + t_m.box_rect.width() + kbd_w).ceil();
     let rad = el.corner.control_radius(h).min(7.0);
 
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -1106,10 +1121,14 @@ pub fn show_floating_tooltip(
         };
         (enter_t, dy)
     };
-    let est_w = (text.len() as f32 * 6.5 + shortcut.map_or(0.0, |s| s.len() as f32 * 7.5 + 18.0) + 22.0)
-        .clamp(64.0, 380.0);
+    // Placed by the width it will draw at, and cut only where the window is
+    // narrower than what it says.
     let screen = ctx.content_rect();
-    let x = (host.center().x - est_w * 0.5).clamp(screen.left() + 8.0, screen.right() - est_w - 8.0);
+    let room = (screen.width() - 16.0).max(64.0);
+    let w = shape_tooltip(ctx, text, shortcut, Color32::PLACEHOLDER, Color32::PLACEHOLDER, room).w;
+    let x = (host.center().x - w * 0.5)
+        .min(screen.right() - w - 8.0)
+        .max(screen.left() + 8.0);
     // Flip below `host` when there isn't room above (e.g. titlebar buttons).
     let y = if host.top() - 34.0 >= screen.top() + 4.0 {
         host.top() - 32.0 + dy
@@ -1124,7 +1143,7 @@ pub fn show_floating_tooltip(
         .fade_in(false)
         .fixed_pos(pos2(x, y))
         .show(ctx, |ui| {
-            paint_tooltip_inline_alpha(ui, cs, el, ov, text, shortcut, alpha);
+            paint_tooltip_inline_alpha(ui, cs, el, ov, text, shortcut, alpha, room);
         });
 }
 

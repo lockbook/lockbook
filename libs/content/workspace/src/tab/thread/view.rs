@@ -6,14 +6,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use egui::{
-    Align, Color32, FontId, Key, Layout, Modifiers, Pos2, Response, ScrollArea, Sense, Shape,
+    Align, Color32, FontId, Layout, Pos2, Response, ScrollArea, Sense, Shape,
     Stroke, Ui, UiBuilder, pos2, vec2,
 };
 use lb_thread::render::{Step, Tool, duration, model_name};
 
 use super::*;
 use crate::TextBufferArea;
-use crate::show::InputStateExt as _;
 use crate::style::{
     Radius, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole, context_menu, paint_plate, phosphor,
     phosphor_font_id, place_at, sense_click, tip_card_placed, tip_text,
@@ -85,18 +84,7 @@ impl Thread {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
-            let completing = self.composer.emoji_completions.active
-                || self.composer.link_completions.active
-                || self.composer.language_completions.active;
-            // Enter sends and Shift+Enter breaks the line; a completion takes Enter first
-            send = ui.memory(|m| m.has_focus(composer_id))
-                && ui.ctx().input_mut(|i| {
-                    i.consume_key(Modifiers::COMMAND, Key::Enter)
-                        || (!completing && i.consume_key_exact(Modifiers::NONE, Key::Enter))
-                });
-            let events = self.composer.drain_workspace_events(ui.ctx());
-            self.composer.event.internal_events.extend(events);
-            let _ = self.composer.handle_input(ui.ctx(), composer_id);
+            send = self.handle_composer_input(ui.ctx(), composer_id);
         }
         self.initialized = true;
 
@@ -263,9 +251,13 @@ impl Thread {
     ) {
         paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
 
+        // the text's rect is also its clip, so it runs on through the gap above the toolbar:
+        // ending at the last line's box, it cut that line's descenders
+        // (text taller than the box gets scrolls within its own rect, and is cut at its edge)
+        let gap = if text_height < BOX_TEXT_MAX { Space::Sm.pts() } else { 0.0 };
         let text_rect = Rect::from_min_size(
             rect.min + vec2(BOX_PAD, BOX_PAD),
-            vec2(rect.width() - 2.0 * BOX_PAD, text_height),
+            vec2(rect.width() - 2.0 * BOX_PAD, text_height + gap),
         );
         self.composer.show(ui, text_rect, composer_id);
         let typed = !self.composer.renderer.buffer.current.text.trim().is_empty();
@@ -454,15 +446,7 @@ impl Thread {
 
         if send_key || send_resp.clicked() {
             if can_send {
-                let text = self
-                    .composer
-                    .renderer
-                    .buffer
-                    .current
-                    .text
-                    .trim()
-                    .to_string();
-                self.composer.set_text("");
+                let text = self.take_message();
                 self.send(text);
             } else if typed {
                 self.set_error("Choose a folder for turns to run in.".into());
