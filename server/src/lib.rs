@@ -46,6 +46,7 @@ where
     /// Stamps metadata versions and `as_of_metadata_version`.
     pub clock: Arc<clock::Clock>,
     pub doc_events: doc_events::DocEvents,
+    pub doc_live: doc_live::DocLive,
 }
 
 #[derive(Clone)]
@@ -111,6 +112,7 @@ pub mod config;
 pub mod debug_info;
 pub mod defense;
 pub mod doc_events;
+pub mod doc_live;
 pub mod doc_log_service;
 pub mod document_service;
 pub mod error_handler;

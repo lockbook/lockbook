@@ -8,7 +8,6 @@ use lb_rs::model::errors::{LbErr, LbErrKind, Unexpected};
 use lb_rs::model::file::File;
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::filename::NameComponents;
-use lb_rs::model::svg::buffer::Buffer;
 use lb_rs::service::events::{self, Actor, Event};
 use lb_rs::{Uuid, spawn};
 use serde::{Deserialize, Serialize};
@@ -34,7 +33,7 @@ use crate::tab::markdown_editor::{Editor as Markdown, MdEdit, MdPersistence};
 use crate::tab::svg_editor::{CanvasSettings, SVGEditor};
 use crate::tab::{
     ContentState, Destination, ExtendedInput as _, Fragment, Place, Reveal, Session, SessionId,
-    Tab, TabAction, TabContent, TabFailure, TabSaveContent, index_of_dest_to_activate,
+    Tab, TabAction, TabContent, TabFailure, index_of_dest_to_activate,
     session_is_disposable_search, tab_action_for_open,
 };
 use crate::task_manager;
@@ -657,6 +656,7 @@ impl Workspace {
         self.tabs
             .iter()
             .filter(|(_, tab)| matches!(tab.content, ContentState::Open(_)))
+            .filter(|(_, tab)| tab.live.is_none())
             .filter(|(_, tab)| tab.is_dirty(&self.tasks))
             .filter_map(|(&origin, tab)| Some(SaveRequest { id: tab.id()?, origin }))
             .collect()
@@ -672,7 +672,9 @@ impl Workspace {
     /// Every edit is on disk: no save waits and none is needed. Quitting
     /// waits for this.
     pub fn saves_settled(&self) -> bool {
-        self.tasks.saves_idle() && self.unsaved().is_empty()
+        self.tasks.saves_idle()
+            && self.unsaved().is_empty()
+            && !self.tabs.values().any(|tab| tab.live_unsettled())
     }
 
     pub fn save_tab(&mut self, i: usize) {
@@ -681,8 +683,10 @@ impl Workspace {
     }
 
     fn queue_save_for_session(&mut self, tab_id: SessionId) {
-        if let Some(tab) = self.tabs.get(&tab_id) {
-            if let Some(id) = tab.id() {
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            if tab.live.is_some() {
+                tab.commit_live(true);
+            } else if let Some(id) = tab.id() {
                 if tab.is_dirty(&self.tasks) {
                     self.tasks.queue_save(SaveRequest { id, origin: tab_id });
                 }
@@ -1250,6 +1254,12 @@ impl Workspace {
         }
     }
 
+    fn is_live(&self, session: SessionId) -> bool {
+        self.tabs
+            .get_any(&session)
+            .is_some_and(|tab| tab.live.is_some())
+    }
+
     pub fn process_lb_updates(&mut self) {
         loop {
             match self.lb_rx.try_recv() {
@@ -1269,6 +1279,9 @@ impl Workspace {
                                     continue;
                                 }
                                 if event_origin == Some(session.id.as_uuid()) {
+                                    continue;
+                                }
+                                if self.is_live(session.id) {
                                     continue;
                                 }
                                 self.tasks.queue_load(LoadRequest {
@@ -1298,6 +1311,9 @@ impl Workspace {
                         Event::IpcChangesApplied => {
                             self.images.reload_files();
                             for session in &self.tab_strip {
+                                if self.is_live(session.id) {
+                                    continue;
+                                }
                                 if let Some(id) = session.place.dest.backing_file() {
                                     self.tasks.queue_load(LoadRequest {
                                         id,
@@ -1459,19 +1475,31 @@ impl Workspace {
 
                     // a reload keeps the open editor and its unsaved edits;
                     // bytes the open path would refuse reopen the tab instead
-                    let reloaded = !tab_created
-                        && content_reloads(&tab.content, &file.name, &bytes, &res.guard, id)
-                        && match &mut tab.content {
-                            ContentState::Open(content) => content.reload(hmac, &bytes),
-                            _ => false,
-                        };
+                    let kept_live = !tab_created
+                        && tab.live.is_some()
+                        && matches!(tab.content, ContentState::Open(_));
+                    let reloaded = kept_live
+                        || !tab_created
+                            && content_reloads(&tab.content, &file.name, &bytes, &res.guard, id)
+                            && match &mut tab.content {
+                                ContentState::Open(content) => content.reload(hmac, &bytes),
+                                _ => false,
+                            };
                     if !reloaded {
                         let doc = crate::tab::Doc { name: file.name, hmac, bytes };
                         let dest = tab.destination.clone();
                         tab.content = open_content(&dest, Some(doc), &res, tab.salt, tab.read_only);
+                        tab.live = None;
                         if matches!(tab.content, ContentState::Failed(TabFailure::Refused(_))) {
                             self.out.tabs_changed |= !is_preview;
                             continue;
+                        }
+                    }
+                    if !is_preview && tab.live.is_none() && core.is_v3(id).unwrap_or(false) {
+                        let ctx = self.ctx.clone();
+                        match core.open_live_doc(id, Arc::new(move || ctx.request_repaint())) {
+                            Ok(doc) => tab.live = Some(crate::tab::live::Live::new(doc)),
+                            Err(err) => error!("failed to open {id} live: {err:?}"),
                         }
                     }
                     tab.first_draw = true;
@@ -1529,25 +1557,7 @@ impl Workspace {
                         match new_hmac_result {
                             Ok(hmac) => {
                                 tab.last_saved = started_at;
-                                if let Some(md) = tab.markdown_mut() {
-                                    if let TabSaveContent::String(content) = content {
-                                        md.saved(hmac, content);
-                                    }
-                                } else if let Some(svg) = tab.svg_mut() {
-                                    if let TabSaveContent::Svg(content) = content {
-                                        svg.open_file_hmac = Some(hmac);
-                                        // The merge base must match the representation written
-                                        // to disk (including baked element stroke scaling).
-                                        svg.opened_content = Buffer::new(&content.serialize());
-                                    }
-                                } else {
-                                    #[cfg(not(target_family = "wasm"))]
-                                    if let Some(chat) = tab.chat_mut() {
-                                        if let TabSaveContent::Bytes(content) = content {
-                                            chat.saved(hmac, content);
-                                        }
-                                    }
-                                }
+                                tab.saved(hmac, content);
                             }
                             Err(err) => {
                                 if err.kind == LbErrKind::ReReadRequired {
@@ -1575,6 +1585,15 @@ impl Workspace {
         }
         drop(_saves);
         start.warn_after("processing completed saves", Duration::from_millis(100));
+
+        let commit = self.cfg.get_auto_save();
+        for tab in self.tabs.values_mut() {
+            let driven = tab.drive_live(commit);
+            self.out.tabs_changed |= driven.changed;
+            if let Some(wait) = driven.wait {
+                self.ctx.request_repaint_after(wait);
+            }
+        }
 
         // background work: queue
         let now = Instant::now();
