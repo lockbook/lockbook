@@ -1,6 +1,8 @@
 //! What a thread's lines show a reader. One line renders on its own, so a turn in progress and a
 //! thread followed from another device read the same.
 
+use std::collections::HashMap;
+
 use lb_rs::model::thread::{self, Body, Buffer, Checkout, Detail, Line, Outcome};
 use uuid::Uuid;
 
@@ -116,28 +118,32 @@ impl Tool {
 
 /// Every turn of the thread, in the order they began.
 pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
+    let mut requested: Vec<Option<String>> = Vec::new();
     let mut views: Vec<TurnView> = buffer
         .turns()
         .into_iter()
-        .map(|turn| TurnView {
-            id: turn.id,
-            by: turn.start.by.clone(),
-            device: turn.start.device.clone(),
-            prompt: turn.prompt.to_string(),
-            started: turn.start.ts,
-            ended: turn.end.map(|(line, outcome)| Ended {
-                at: line.ts,
-                outcome,
-                detail: match &line.body {
-                    Body::End { detail, .. } => detail.clone(),
-                    _ => None,
-                },
-            }),
-            last_activity: turn.last_activity,
-            model: turn.model.map(str::to_string),
-            effort: turn.effort.map(str::to_string),
-            steps: Vec::new(),
-            answer: String::new(),
+        .map(|turn| {
+            requested.push(turn.model.map(str::to_string));
+            TurnView {
+                id: turn.id,
+                by: turn.start.by.clone(),
+                device: turn.start.device.clone(),
+                prompt: turn.prompt.to_string(),
+                started: turn.start.ts,
+                ended: turn.end.map(|(line, outcome)| Ended {
+                    at: line.ts,
+                    outcome,
+                    detail: match &line.body {
+                        Body::End { detail, .. } => detail.clone(),
+                        _ => None,
+                    },
+                }),
+                last_activity: turn.last_activity,
+                model: turn.model.map(str::to_string),
+                effort: turn.effort.map(str::to_string),
+                steps: Vec::new(),
+                answer: String::new(),
+            }
         })
         .collect();
     let mut answered: Vec<bool> = vec![false; views.len()];
@@ -147,6 +153,7 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
         let Some(at) = views.iter().position(|view| view.id == *turn) else { continue };
         answered[at] |= follow(&mut views[at], item, answered[at]);
     }
+    resolve_unanswered_models(&mut views, &requested, &answered);
     for view in &mut views {
         let said = view
             .steps
@@ -167,6 +174,67 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
     views
 }
 
+/// Upgrades turns that haven't received a resolved model ID yet (e.g. still thinking/running tools,
+/// stopped early, or tool-only) using the resolved model IDs already observed in the same thread so
+/// sibling turns don't mix bare aliases (`"Fable"`) with resolved versions (`"Fable 5.2"`).
+fn resolve_unanswered_models(
+    views: &mut [TurnView], requested: &[Option<String>], answered: &[bool],
+) {
+    let mut alias_map: HashMap<String, String> = HashMap::new();
+    let mut family_map: HashMap<String, String> = HashMap::new();
+    let mut default_resolved: Option<String> = None;
+
+    for (i, view) in views.iter().enumerate() {
+        if !answered[i] {
+            continue;
+        }
+        let Some(resolved) = view.model.as_deref() else { continue };
+        match requested[i].as_deref() {
+            Some(req) if !req.eq_ignore_ascii_case(resolved) => {
+                alias_map.insert(req.to_ascii_lowercase(), resolved.to_string());
+            }
+            None => {
+                default_resolved = Some(resolved.to_string());
+            }
+            _ => {}
+        }
+        if let Some(family) = claude_family(resolved) {
+            family_map.insert(family, resolved.to_string());
+        }
+    }
+
+    for (i, view) in views.iter_mut().enumerate() {
+        if answered[i] {
+            continue;
+        }
+        match view.model.as_deref() {
+            Some(req) => {
+                let key = req.to_ascii_lowercase();
+                if let Some(resolved) = alias_map.get(&key).or_else(|| family_map.get(&key)) {
+                    view.model = Some(resolved.clone());
+                }
+            }
+            None => {
+                if let Some(resolved) = &default_resolved {
+                    view.model = Some(resolved.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Extracts the bare family alias (e.g. `"fable"`, `"sonnet"`, `"haiku"`, `"opus"`) from a
+/// resolved Claude model ID such as `"claude-fable-5-2"` or `"claude-3-5-haiku-20241022"`.
+fn claude_family(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("claude-")?;
+    let base = rest.split('[').next().unwrap_or(rest);
+    let words: Vec<&str> = base
+        .split('-')
+        .filter(|part| !part.is_empty() && !part.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    if words.len() == 1 { Some(words[0].to_ascii_lowercase()) } else { None }
+}
+
 /// Adds what `item` shows to `view`. Returns whether the item named the model that answered.
 fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
     let tool = |id: &str, name: &str, target: &str| {
@@ -183,11 +251,12 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
     match item {
         thread::Item::Said { text, model } => {
             // a harness that doesn't say which model answered leaves the one asked for
-            if !answered && !model.is_empty() {
+            let named = !model.is_empty();
+            if !answered && named {
                 view.model = Some(model.clone());
             }
             view.steps.push(Step::Said(text.clone()));
-            return true;
+            return named;
         }
         thread::Item::Thought { text } => view.steps.push(Step::Thought(text.clone())),
         thread::Item::Call { call, name, title } => view.steps.push(tool(call, name, title)),
@@ -227,10 +296,11 @@ pub fn model_name(id: &str) -> String {
         });
         return words.collect::<Vec<_>>().join(" ");
     }
-    let parts: Vec<&str> = id
+    let base = id.split('[').next().unwrap_or(id);
+    let parts: Vec<&str> = base
         .trim_start_matches("claude-")
         .split('-')
-        // a release date, or a variant tag such as `[1m]`
+        // drop 8-digit release dates such as `20241022`
         .filter(|part| !(part.len() == 8 && part.chars().all(|c| c.is_ascii_digit())))
         .collect();
     let numeric = |part: &str| part.chars().all(|c| c.is_ascii_digit());
@@ -379,6 +449,7 @@ mod tests {
     #[test]
     fn names_models_and_lengths_of_time() {
         assert_eq!(model_name("claude-sonnet-5-5"), "Sonnet 5.5");
+        assert_eq!(model_name("claude-fable-5-2[1m]"), "Fable 5.2");
         assert_eq!(model_name("claude-3-5-haiku-20241022"), "Haiku 3.5");
         assert_eq!(model_name("opus"), "Opus");
         assert_eq!(model_name("gemini-4-neon-high"), "Gemini 4 Neon High");
@@ -386,5 +457,91 @@ mod tests {
         assert_eq!(duration(72_000), "1m 12s");
         assert_eq!(duration(7_500_000), "2h 5m");
         assert_eq!(duration(-5), "0s");
+    }
+
+    #[test]
+    fn unanswered_and_empty_model_turns_resolve_consistently_within_thread() {
+        let t1 = Uuid::new_v4();
+        let t2 = Uuid::new_v4();
+        let t3 = Uuid::new_v4();
+        let t4 = Uuid::new_v4();
+        let mut buffer = Buffer::default();
+
+        // Turn 1: requested "fable", stopped before answering (tool-only)
+        buffer.push(Line {
+            ts: 1_000,
+            ..line(Body::Start {
+                turn: t1,
+                prompt: "first".into(),
+                checkout: None,
+                model: Some("fable".into()),
+                effort: None,
+            })
+        });
+        buffer.push(line(Body::Item {
+            turn: t1,
+            agent: None,
+            item: call("c1", "Bash", "ls"),
+        }));
+        buffer.push(Line {
+            ts: 2_000,
+            ..line(Body::End { turn: t1, outcome: Outcome::Stopped, detail: None })
+        });
+
+        // Turn 2: requested Default (None), emits an empty-model Said then resolved claude-fable-5-2
+        buffer.push(Line {
+            ts: 3_000,
+            ..line(Body::Start {
+                turn: t2,
+                prompt: "second".into(),
+                checkout: None,
+                model: None,
+                effort: None,
+            })
+        });
+        buffer.push(line(Body::Item {
+            turn: t2,
+            agent: None,
+            item: thread::Item::Said { text: "preamble".into(), model: String::new() },
+        }));
+        buffer.push(line(Body::Item {
+            turn: t2,
+            agent: None,
+            item: thread::Item::Said { text: "done".into(), model: "claude-fable-5-2".into() },
+        }));
+        buffer.push(Line {
+            ts: 4_000,
+            ..line(Body::End { turn: t2, outcome: Outcome::Done, detail: None })
+        });
+
+        // Turn 3: in-flight Default (None) turn (no Said yet)
+        buffer.push(Line {
+            ts: 5_000,
+            ..line(Body::Start {
+                turn: t3,
+                prompt: "third".into(),
+                checkout: None,
+                model: None,
+                effort: None,
+            })
+        });
+
+        // Turn 4: explicitly requested "opus" (different family) — must stay "opus"
+        buffer.push(Line {
+            ts: 6_000,
+            ..line(Body::Start {
+                turn: t4,
+                prompt: "fourth".into(),
+                checkout: None,
+                model: Some("opus".into()),
+                effort: None,
+            })
+        });
+
+        let views = turns(&buffer);
+        assert_eq!(views[0].model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(views[1].model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(views[2].model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(views[3].model.as_deref(), Some("opus"));
     }
 }
