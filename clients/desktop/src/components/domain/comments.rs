@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{
-    Color32, CornerRadius, CursorIcon, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind,
-    TextEdit, Ui, UiBuilder, pos2, vec2,
+    Area, Color32, CornerRadius, CursorIcon, Id, Key, Modifiers, Order, Pos2, Rect, Sense, Shape,
+    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 use lb::Uuid;
 use lb::blocking::Lb;
@@ -68,6 +68,83 @@ const OTHER_BUBBLE_CORNERS: CornerRadius = CornerRadius { nw: 12, ne: 12, sw: 4,
 // ---------------------------------------------------------------------------
 // Data Model & Pure Anchor / Sorting Helpers
 // ---------------------------------------------------------------------------
+
+/// Strip raw inline Markdown syntax (backticks, `**`, `*`, `~~`, `[label](url)`)
+/// so quote chips and work-trace reasoning previews read as clean prose (`L19`, `L20`).
+pub fn strip_inline_markdown(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+
+    while i < n {
+        // Inline link `[label](url)` -> `label` (or image `![alt](url)` -> `alt`).
+        if chars[i] == '[' || (chars[i] == '!' && i + 1 < n && chars[i + 1] == '[') {
+            if let Some((label, next_idx)) = parse_inline_md_link(&chars, i) {
+                out.push_str(&strip_inline_markdown(&label));
+                i = next_idx;
+                continue;
+            }
+        }
+        // Backticks (single or fenced inline code spans).
+        if chars[i] == '`' {
+            i += 1;
+            continue;
+        }
+        // Bold / italic asterisks (`***`, `**`, `*`).
+        if chars[i] == '*' {
+            i += 1;
+            continue;
+        }
+        // Strikethrough (`~~`).
+        if chars[i] == '~' && i + 1 < n && chars[i + 1] == '~' {
+            i += 2;
+            continue;
+        }
+        // Double underscore bold (`__`) at non-alphanumeric boundaries (preserve snake_case).
+        if chars[i] == '_' && i + 1 < n && chars[i + 1] == '_' {
+            let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+            let next_alnum = i + 2 < n && chars[i + 2].is_alphanumeric();
+            if !(prev_alnum && next_alnum) {
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn parse_inline_md_link(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let open_bracket = if chars[start] == '!' { start + 1 } else { start };
+    if chars.get(open_bracket) != Some(&'[') {
+        return None;
+    }
+    let mut j = open_bracket + 1;
+    while j < chars.len() && chars[j] != ']' {
+        if chars[j] == '\n' {
+            return None;
+        }
+        j += 1;
+    }
+    if j >= chars.len() || chars.get(j + 1) != Some(&'(') {
+        return None;
+    }
+    let label: String = chars[open_bracket + 1..j].iter().collect();
+    let mut k = j + 2;
+    while k < chars.len() && chars[k] != ')' {
+        if chars[k] == '\n' {
+            return None;
+        }
+        k += 1;
+    }
+    if k >= chars.len() {
+        return None;
+    }
+    Some((label, k + 1))
+}
 
 /// Canonical filename for a comment thread inside a subject file's companion attachment folder.
 pub fn comment_attachment_filename(thread_id: Uuid) -> String {
@@ -182,6 +259,12 @@ impl CommentAnchor {
             Self::TextFragment { display_quote, .. }
             | Self::ThreadMessage { display_quote, .. } => display_quote.as_str(),
         }
+    }
+
+    /// Plain-text quote with raw inline Markdown delimiters (`` ` ``, `**`, `*`, `~~`,
+    /// inline links) stripped for quote chips (`L19`).
+    pub fn clean_display_quote(&self) -> String {
+        strip_inline_markdown(self.display_quote())
     }
 
     /// Convert back to a deep-link [`Fragment`] (`Fragment::TextFragment` or `Fragment::Message`).
@@ -1331,11 +1414,16 @@ pub fn show_object_bar_control(
 // ---------------------------------------------------------------------------
 
 /// Computed geometry for the active Markdown document + `U1` right sidecar.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct MarkdownSidecarLayout {
     pub full_rect: Rect,
     pub editor_rect: Rect,
     pub sidecar_rect: Option<Rect>,
+    /// Outer drawer frame when presenting as an elevated overlay on narrow viewports (`M13`).
+    pub drawer_rect: Option<Rect>,
+    /// True when the viewport is narrower than `THREAD_SIDECAR_MIN_W` (`840pt`) and the
+    /// sidecar floats as an elevated right-aligned overlay drawer instead of squishing the editor.
+    pub is_overlay: bool,
     /// `Some(x)` only when the window is too narrow for a `32pt` pure-whitespace gutter.
     pub breath_rule_x: Option<f32>,
 }
@@ -1398,11 +1486,39 @@ pub fn prepare_markdown_frame(
 }
 
 fn compute_sidecar_layout(workspace_rect: Rect, sidecar_open: bool) -> MarkdownSidecarLayout {
-    if !sidecar_open || workspace_rect.width() < 520.0 {
+    if !sidecar_open || workspace_rect.width() < 260.0 {
         return MarkdownSidecarLayout {
             full_rect: workspace_rect,
             editor_rect: workspace_rect,
             sidecar_rect: None,
+            drawer_rect: None,
+            is_overlay: false,
+            breath_rule_x: None,
+        };
+    }
+
+    // Narrow-window fallback (`M13`, matching `THREAD_SIDECAR_MIN_W = 840pt`): keep the
+    // Markdown editor at full canvas width and present the sidecar as an elevated
+    // right-aligned overlay drawer (`max_w ~312pt` clamped to viewport).
+    if workspace_rect.width() < THREAD_SIDECAR_MIN_W {
+        let drawer_w = SIDECAR_TARGET_W
+            .min((workspace_rect.width() - 24.0).max(240.0))
+            .min(workspace_rect.width());
+        let drawer_rect = Rect::from_min_max(
+            pos2(workspace_rect.right() - drawer_w, workspace_rect.top()),
+            workspace_rect.max,
+        );
+        let pad_x = 16.0;
+        let sidecar_rect = Rect::from_min_max(
+            pos2(drawer_rect.left() + pad_x, drawer_rect.top()),
+            pos2((drawer_rect.right() - pad_x).max(drawer_rect.left() + pad_x + 40.0), drawer_rect.bottom()),
+        );
+        return MarkdownSidecarLayout {
+            full_rect: workspace_rect,
+            editor_rect: workspace_rect,
+            sidecar_rect: Some(sidecar_rect),
+            drawer_rect: Some(drawer_rect),
+            is_overlay: true,
             breath_rule_x: None,
         };
     }
@@ -1433,6 +1549,8 @@ fn compute_sidecar_layout(workspace_rect: Rect, sidecar_open: bool) -> MarkdownS
         full_rect: workspace_rect,
         editor_rect,
         sidecar_rect: Some(sidecar_rect),
+        drawer_rect: None,
+        is_overlay: false,
         breath_rule_x,
     }
 }
@@ -1465,6 +1583,13 @@ pub fn show_for_markdown(
     };
 
     if let Some(range) = requested_range {
+        if let Some(md) = app
+            .session
+            .ready_mut()
+            .and_then(|r| r.workspace.current_tab_markdown_mut())
+        {
+            md.surrender_focus(ui.ctx());
+        }
         let anchor = CommentAnchor::from_doc_range(&doc_text, range);
         app.comments.start_new_comment(doc_id, anchor);
         ui.ctx().request_repaint();
@@ -1492,29 +1617,17 @@ pub fn show_for_markdown(
         return;
     };
 
-    // 3. Open state (`U1` GitHub Pure-Whitespace Aside): paint `app_bg` over the gutter + aside.
-    let aside_cover = Rect::from_min_max(
-        pos2(layout.editor_rect.right(), layout.full_rect.top()),
-        layout.full_rect.max,
-    );
-    ui.painter().rect_filled(aside_cover, 0.0, ds.cs.neutral.app_bg());
-
-    if let Some(rule_x) = layout.breath_rule_x {
-        let top = (layout.full_rect.top() + BREATH_RULE_INSET_Y).min(layout.full_rect.center().y);
-        let bot =
-            (layout.full_rect.bottom() - BREATH_RULE_INSET_Y).max(layout.full_rect.center().y);
-        ui.painter().vline(
-            rule_x,
-            top..=bot,
-            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
-        );
-    }
-
     let mut jump_to_range: Option<Range<usize>> = None;
     let mut jump_to_heading: Option<(String, (lb::model::text::offset_types::Grapheme, lb::model::text::offset_types::Grapheme))> = None;
     let mut pending_write: Option<(CommentWriteOp, CommentThread)> = None;
 
-    ui.scope_builder(UiBuilder::new().max_rect(sidecar_rect), |ui| {
+    let surface_bg = if layout.is_overlay {
+        ds.el().surface.card_fill(&ds.cs)
+    } else {
+        ds.cs.neutral.app_bg()
+    };
+
+    let mut render_sidecar_body = |ui: &mut Ui| {
         ui.set_clip_rect(sidecar_rect.intersect(ui.clip_rect()));
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
@@ -1528,6 +1641,7 @@ pub fn show_for_markdown(
                 ds,
                 doc_id,
                 sidecar_rect,
+                surface_bg,
                 &threads,
                 &doc_text,
                 &current_user,
@@ -1549,6 +1663,7 @@ pub fn show_for_markdown(
                         ds,
                         doc_id,
                         body_rect,
+                        surface_bg,
                         &headings,
                         current_heading,
                         &mut jump_to_heading,
@@ -1561,6 +1676,7 @@ pub fn show_for_markdown(
                         ds,
                         doc_id,
                         body_rect,
+                        surface_bg,
                         &threads,
                         &doc_text,
                         &current_user,
@@ -1570,7 +1686,52 @@ pub fn show_for_markdown(
                 }
             }
         }
-    });
+    };
+
+    if let (true, Some(drawer_rect)) = (layout.is_overlay, layout.drawer_rect) {
+        // Narrow-window elevated overlay drawer (`M13`): `SurfaceShadow::Ambient` + crisp left hairline.
+        let el = ds.el();
+        Area::new(Id::unique(("u1_comments_overlay_drawer", doc_id)))
+            .order(Order::Foreground)
+            .fixed_pos(drawer_rect.min)
+            .show(ui.ctx(), |ui| {
+                let (dr, _) = ui.allocate_exact_size(drawer_rect.size(), Sense::click());
+                ui.painter().add(Shape::Vec(vec![
+                    el.surface.overlay_shadow_shape(dr, 0.0, &ds.cs),
+                    Shape::rect_filled(dr, 0.0, surface_bg),
+                ]));
+                ui.painter().vline(
+                    dr.left() + 0.5,
+                    dr.top()..=dr.bottom(),
+                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                );
+                ui.scope_builder(UiBuilder::new().max_rect(sidecar_rect), |ui| {
+                    render_sidecar_body(ui);
+                });
+            });
+    } else {
+        // Wide open state (`U1` GitHub Pure-Whitespace Aside): paint `app_bg` over the gutter + aside.
+        let aside_cover = Rect::from_min_max(
+            pos2(layout.editor_rect.right(), layout.full_rect.top()),
+            layout.full_rect.max,
+        );
+        ui.painter().rect_filled(aside_cover, 0.0, surface_bg);
+
+        if let Some(rule_x) = layout.breath_rule_x {
+            let top = (layout.full_rect.top() + BREATH_RULE_INSET_Y).min(layout.full_rect.center().y);
+            let bot =
+                (layout.full_rect.bottom() - BREATH_RULE_INSET_Y).max(layout.full_rect.center().y);
+            ui.painter().vline(
+                rule_x,
+                top..=bot,
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+            );
+        }
+
+        ui.scope_builder(UiBuilder::new().max_rect(sidecar_rect), |ui| {
+            render_sidecar_body(ui);
+        });
+    }
 
     // Apply post-render editor scroll jumps & off-thread comment writes.
     if let Some(range) = jump_to_range {
@@ -1763,16 +1924,18 @@ fn paint_sidecar_header(
     }
     rx = close_slot.left() - 2.0;
 
-    let plus_slot = Rect::from_center_size(pos2(rx - btn_sz * 0.5, cy), vec2(btn_sz, btn_sz));
-    let plus_resp = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PLUS)
-        .style(ds.btn)
-        .size(ButtonSize::Compact)
-        .ground(SurfaceGround::Canvas)
-        .id(ui.make_persistent_id("u1_sidecar_new_comment"))
-        .show_in(ui, plus_slot);
-    ds::show_tooltip(ui.ctx(), ds, &plus_resp, "New document comment", None);
-    if activated(&plus_resp) {
-        app.comments.start_new_comment(doc_id, None);
+    if app.comments.active_tab == SidecarTab::Comments {
+        let plus_slot = Rect::from_center_size(pos2(rx - btn_sz * 0.5, cy), vec2(btn_sz, btn_sz));
+        let plus_resp = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PLUS)
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(SurfaceGround::Canvas)
+            .id(ui.make_persistent_id("u1_sidecar_new_comment"))
+            .show_in(ui, plus_slot);
+        ds::show_tooltip(ui.ctx(), ds, &plus_resp, "New document comment", None);
+        if activated(&plus_resp) {
+            app.comments.start_new_comment(doc_id, None);
+        }
     }
 
     // Left inline tabs: `Outline` | `Comments N` with 2px accent underline on active tab.
@@ -1881,9 +2044,10 @@ fn paint_inline_tab(
 // `Outline` Tab (Borderless Indented Heading List)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn paint_outline_tab(
-    ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, rect: Rect, headings: &[OutlineHeading],
-    current_heading: Option<usize>,
+    ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, rect: Rect, surface_bg: Color32,
+    headings: &[OutlineHeading], current_heading: Option<usize>,
     jump_to_heading: &mut Option<(String, (lb::model::text::offset_types::Grapheme, lb::model::text::offset_types::Grapheme))>,
 ) {
     let visible: Vec<(usize, &OutlineHeading)> = headings
@@ -1918,7 +2082,7 @@ fn paint_outline_tab(
         ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
             .extent(Extent::Fill)
             .cross(rect.width())
-            .ground(ds.cs.neutral.app_bg())
+            .ground(surface_bg)
             .edges(Edge::Bare, Edge::Open)
             .tail(false)
             .show(ui, |ui, _| {
@@ -1994,7 +2158,7 @@ fn paint_outline_tab(
 #[allow(clippy::too_many_arguments)]
 fn paint_comments_list_tab(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, rect: Rect,
-    threads: &[CommentThread], doc_text: &str, current_user: &str,
+    surface_bg: Color32, threads: &[CommentThread], doc_text: &str, current_user: &str,
     jump_to_range: &mut Option<Range<usize>>, queue: &mut Vec<Action>,
 ) {
     let resolved_all = resolve_and_sort_threads(threads, doc_text);
@@ -2018,24 +2182,20 @@ fn paint_comments_list_tab(
         ScrollView::vertical(&ds.cs, ds.el(), scroll_id)
             .extent(Extent::Fill)
             .cross(rect.width())
-            .ground(ds.cs.neutral.app_bg())
+            .ground(surface_bg)
             .edges(Edge::Bare, Edge::Open)
             .tail(false)
             .show(ui, |ui, _| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(14.0);
 
-                // Quiet inline `Open` | `Resolved N` filter links.
+                // Consistent inline `Open (N)` | `Resolved (N)` filter links (`L19`).
                 let (filt_r, _) = ui.allocate_exact_size(vec2(rect.width(), 22.0), Sense::hover());
                 let fcy = filt_r.center().y;
                 let mut fx = filt_r.left();
 
                 let open_active = app.comments.filter == CommentsFilter::Open;
-                let open_lbl = if open_count > 0 && !open_active {
-                    format!("Open {open_count}")
-                } else {
-                    "Open".to_string()
-                };
+                let open_lbl = format!("Open ({open_count})");
                 let (o_w, o_clicked) = paint_filter_link(
                     ui,
                     ds,
@@ -2052,11 +2212,7 @@ fn paint_comments_list_tab(
                 fx += o_w + 14.0;
 
                 let res_active = app.comments.filter == CommentsFilter::Resolved;
-                let res_lbl = if resolved_count > 0 {
-                    format!("Resolved {resolved_count}")
-                } else {
-                    "Resolved".to_string()
-                };
+                let res_lbl = format!("Resolved ({resolved_count})");
                 let (_, r_clicked) = paint_filter_link(
                     ui,
                     ds,
@@ -2175,6 +2331,42 @@ fn paint_comment_list_row(
     let amber = warm_amber(ds);
 
     let start_pos = ui.cursor().min;
+
+    // Pre-shape the optional body preview so we know the exact row height up front and
+    // register the whole-row `ui.interact` BEFORE inner links (`M12`: `"View at #seq →"`
+    // sits on top in egui hit order and fires `Action::OpenFileHistory` instead of opening
+    // the thread).
+    let body_prepared = thread.messages.first().map(|first| {
+        prepare_custom(
+            ui.ctx(),
+            &first.body,
+            13.0,
+            19.0,
+            Weight::Regular,
+            ds.cs.neutral.text_high().gamma_multiply(0.92),
+            width,
+            2,
+            false,
+            false,
+        )
+    });
+    let reply_count = thread.messages.len().saturating_sub(1);
+    let mut est_h = 18.0; // quote row
+    if is_stale {
+        est_h += 6.0 + 18.0;
+    }
+    if let Some((_, ref bm)) = body_prepared {
+        est_h += 9.0 + 18.0 + 6.0 + bm.box_rect.height().max(19.0);
+    }
+    if reply_count > 0 {
+        est_h += 8.0 + 16.0;
+    }
+    let row_rect = Rect::from_min_size(start_pos, vec2(width, est_h));
+    let row_resp = ui.interact(row_rect, Id::unique(("u1_thread_row", thread.id)), Sense::click());
+    if row_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
     let mut history_clicked = false;
 
     // 1. Anchor quote row (`2px` warm-amber vertical rail + quoted span + subtle hover chevron).
@@ -2187,7 +2379,7 @@ fn paint_comment_list_row(
         Stroke::new(2.0, rail_col),
     );
     let quote_text = match &thread.anchor {
-        Some(a) => format!("\"{}\"", a.display_quote()),
+        Some(a) => format!("\"{}\"", a.clean_display_quote()),
         None => "General comment".to_string(),
     };
     let quote_ink = if is_stale {
@@ -2275,7 +2467,7 @@ fn paint_comment_list_row(
     }
 
     // 3. Author header (`O1` ring avatar + `@author · time`).
-    if let Some(first) = thread.messages.first() {
+    if let (Some(first), Some((b_sh, b_m))) = (thread.messages.first(), body_prepared) {
         ui.add_space(9.0);
         let (auth_r, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
         let acy = auth_r.center().y;
@@ -2320,25 +2512,12 @@ fn paint_comment_list_row(
 
         // 4. 2-line body preview.
         ui.add_space(6.0);
-        let (b_sh, b_m) = prepare_custom(
-            ui.ctx(),
-            &first.body,
-            13.0,
-            19.0,
-            Weight::Regular,
-            ds.cs.neutral.text_high().gamma_multiply(0.92),
-            width,
-            2,
-            false,
-            false,
-        );
         let (body_r, _) =
             ui.allocate_exact_size(vec2(width, b_m.box_rect.height().max(19.0)), Sense::hover());
         b_sh.paint(ui.painter(), body_r.min);
     }
 
     // 5. Reply count + participants (`2 replies · parth, you, smail`).
-    let reply_count = thread.messages.len().saturating_sub(1);
     if reply_count > 0 {
         ui.add_space(8.0);
         let (rep_r, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
@@ -2384,11 +2563,7 @@ fn paint_comment_list_row(
         );
     }
 
-    let end_y = ui.cursor().min.y;
-    let row_rect = Rect::from_min_max(start_pos, pos2(start_pos.x + width, end_y));
-    let row_resp = ui.interact(row_rect, Id::unique(("u1_thread_row", thread.id)), Sense::click());
     if row_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         paint_icon_centered(
             ui.painter(),
             pos2(quote_r.right() - 6.0, qcy),
@@ -2409,7 +2584,7 @@ fn paint_comment_list_row(
 #[allow(clippy::too_many_arguments)]
 fn paint_focused_thread_or_draft(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, rect: Rect,
-    threads: &[CommentThread], doc_text: &str, current_user: &str,
+    surface_bg: Color32, threads: &[CommentThread], doc_text: &str, current_user: &str,
     jump_to_range: &mut Option<Range<usize>>, pending_write: &mut Option<(CommentWriteOp, CommentThread)>,
     queue: &mut Vec<Action>,
 ) {
@@ -2674,7 +2849,7 @@ fn paint_focused_thread_or_draft(
         Stroke::new(2.0, rail_col),
     );
     let q_str = match anchor_opt {
-        Some(a) => format!("\"{}\"", a.display_quote()),
+        Some(a) => format!("\"{}\"", a.clean_display_quote()),
         None => "General comment".to_string(),
     };
     let q_ink = ds.cs.neutral.text_low();
@@ -2733,7 +2908,7 @@ fn paint_focused_thread_or_draft(
         ScrollView::vertical(&ds.cs, ds.el(), conv_scroll_id)
             .extent(Extent::Fill)
             .cross(conv_rect.width())
-            .ground(ds.cs.neutral.app_bg())
+            .ground(surface_bg)
             .edges(Edge::Bare, Edge::Open)
             .tail(false)
             .stick_end(true)
@@ -3286,17 +3461,13 @@ fn paint_thread_sidecar_list(
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(14.0);
 
-                // Quiet inline `Open` | `Resolved N` filter links.
+                // Consistent inline `Open (N)` | `Resolved (N)` filter links (`L19`).
                 let (filt_r, _) = ui.allocate_exact_size(vec2(rect.width(), 22.0), Sense::hover());
                 let fcy = filt_r.center().y;
                 let mut fx = filt_r.left();
 
                 let open_active = app.comments.filter == CommentsFilter::Open;
-                let open_lbl = if open_count > 0 && !open_active {
-                    format!("Open {open_count}")
-                } else {
-                    "Open".to_string()
-                };
+                let open_lbl = format!("Open ({open_count})");
                 let (o_w, o_clicked) = paint_filter_link(
                     ui,
                     ds,
@@ -3313,11 +3484,7 @@ fn paint_thread_sidecar_list(
                 fx += o_w + 14.0;
 
                 let res_active = app.comments.filter == CommentsFilter::Resolved;
-                let res_lbl = if resolved_count > 0 {
-                    format!("Resolved {resolved_count}")
-                } else {
-                    "Resolved".to_string()
-                };
+                let res_lbl = format!("Resolved ({resolved_count})");
                 let (_, r_clicked) = paint_filter_link(
                     ui,
                     ds,
@@ -3435,9 +3602,11 @@ fn paint_thread_comment_list_row(
     }
     let quote_suffix = match (&thread.anchor, turn_info) {
         (Some(a), Some(_)) if !a.display_quote().is_empty() => {
-            format!(" · \"{}\"", a.display_quote())
+            format!(" · \"{}\"", a.clean_display_quote())
         }
-        (Some(a), None) if !a.display_quote().is_empty() => format!("\"{}\"", a.display_quote()),
+        (Some(a), None) if !a.display_quote().is_empty() => {
+            format!("\"{}\"", a.clean_display_quote())
+        }
         (None, _) => "General comment".to_string(),
         _ => String::new(),
     };
@@ -3827,9 +3996,11 @@ fn paint_thread_sidecar_focused(
     }
     let q_str = match (anchor_opt, turn_info) {
         (Some(a), Some(_)) if !a.display_quote().is_empty() => {
-            format!(" · \"{}\"", a.display_quote())
+            format!(" · \"{}\"", a.clean_display_quote())
         }
-        (Some(a), None) if !a.display_quote().is_empty() => format!("\"{}\"", a.display_quote()),
+        (Some(a), None) if !a.display_quote().is_empty() => {
+            format!("\"{}\"", a.clean_display_quote())
+        }
         (None, _) => "General comment".to_string(),
         _ => String::new(),
     };
@@ -4126,13 +4297,20 @@ fn paint_thread_bottom_composer(
     let rsz = reply_btn.measure_size(ui);
     let rslot = Rect::from_center_size(pos2(rx - rsz.x * 0.5, fcy), vec2(rsz.x, btn_h));
     let rresp = reply_btn.show_in(ui, rslot);
-    ds::show_tooltip(
-        ui.ctx(),
-        ds,
-        &rresp,
-        "Post human-only reply · Enter",
-        None,
-    );
+    if rresp.hovered() && !ds::is_any_popup_open(ui.ctx()) {
+        // Anchor above the composer hairline so the tooltip never covers the reply input (`L20`).
+        let tip_host = Rect::from_min_max(pos2(rslot.left(), rect.top() - 2.0), rslot.max);
+        ds::kit::overlays::show_floating_tooltip(
+            ui.ctx(),
+            &ds.cs,
+            ds.el(),
+            ds.overlays,
+            tip_host,
+            rresp.id.with("ds_tip"),
+            "Post human-only reply · Enter",
+            None,
+        );
+    }
     if can_send && activated(&rresp) {
         submit = true;
     }
@@ -4149,13 +4327,20 @@ fn paint_thread_bottom_composer(
     let ssz = stage_btn.measure_size(ui);
     let sslot = Rect::from_center_size(pos2(rx - ssz.x * 0.5, fcy), vec2(ssz.x, btn_h));
     let sresp = stage_btn.show_in(ui, sslot);
-    ds::show_tooltip(
-        ui.ctx(),
-        ds,
-        &sresp,
-        "Quote this comment in the thread composer (does not auto-send)",
-        None,
-    );
+    if sresp.hovered() && !ds::is_any_popup_open(ui.ctx()) {
+        // Anchor above the composer hairline so the tooltip never covers the reply input (`L20`).
+        let tip_host = Rect::from_min_max(pos2(sslot.left(), rect.top() - 2.0), sslot.max);
+        ds::kit::overlays::show_floating_tooltip(
+            ui.ctx(),
+            &ds.cs,
+            ds.el(),
+            ds.overlays,
+            tip_host,
+            sresp.id.with("ds_tip"),
+            "Quote this comment in the thread composer (does not auto-send)",
+            None,
+        );
+    }
     if can_stage && activated(&sresp) {
         stage_clicked = true;
     }
@@ -4855,6 +5040,157 @@ mod tests {
         assert_eq!(
             staged.format_prompt_prefix(),
             "> Context from team comment (@parth on #4): \"Cap watermark lag at 30 days so tombstones stay bounded?\"\n\n"
+        );
+    }
+
+    #[test]
+    fn strip_inline_markdown_cleans_backticks_and_emphasis_preserving_identifiers() {
+        assert_eq!(
+            strip_inline_markdown("`sync_epoch` uses **atomic** *CAS* and [docs](lb://123)"),
+            "sync_epoch uses atomic CAS and docs"
+        );
+        assert_eq!(
+            strip_inline_markdown("~~legacy~~ __bold__ foo_bar_baz"),
+            "legacy bold foo_bar_baz"
+        );
+        let anchor = CommentAnchor::for_thread_turn(
+            Uuid::new_v4(),
+            "Check `SyncModel.kt` **retry** loop",
+            None,
+        );
+        assert_eq!(anchor.clean_display_quote(), "Check SyncModel.kt retry loop");
+    }
+
+    #[test]
+    fn narrow_markdown_sidecar_falls_back_to_overlay_drawer() {
+        let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 720.0));
+        let wide_layout = compute_sidecar_layout(wide, true);
+        assert!(!wide_layout.is_overlay);
+        assert!(wide_layout.drawer_rect.is_none());
+        assert!(wide_layout.sidecar_rect.is_some());
+        assert!(wide_layout.editor_rect.width() < wide.width());
+
+        // Below `THREAD_SIDECAR_MIN_W = 840pt`, keep editor full-width and present overlay drawer (`M13`).
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(780.0, 720.0));
+        let narrow_layout = compute_sidecar_layout(narrow, true);
+        assert!(narrow_layout.is_overlay);
+        assert_eq!(narrow_layout.editor_rect, narrow);
+        let drawer = narrow_layout.drawer_rect.expect("overlay drawer rect");
+        assert!(drawer.width() <= SIDECAR_TARGET_W + 0.5);
+        assert_eq!(drawer.right(), narrow.right());
+        assert!(narrow_layout.sidecar_rect.is_some());
+
+        // Closed sidecar returns no drawer and full editor rect.
+        let closed_layout = compute_sidecar_layout(narrow, false);
+        assert!(!closed_layout.is_overlay);
+        assert!(closed_layout.sidecar_rect.is_none());
+        assert_eq!(closed_layout.editor_rect, narrow);
+    }
+
+    #[test]
+    fn stale_anchor_view_at_seq_link_dispatches_open_file_history() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        workspace_rs::register_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        let _font_system = workspace_rs::register_font_system(&ctx);
+        let doc_id = Uuid::from_u128(0xABCD);
+        let thread = CommentThread {
+            id: Uuid::from_u128(0x1234),
+            doc_id,
+            anchor: Some(CommentAnchor::TextFragment {
+                prefix: None,
+                text_start: "old deleted clause".into(),
+                text_end: None,
+                suffix: None,
+                display_quote: "old deleted clause".into(),
+            }),
+            created_at_seq: Some(3),
+            created_at_ms: 1_700_000_000_000,
+            resolved: false,
+            messages: vec![CommentMessage {
+                id: Uuid::from_u128(0x5678),
+                author: "parth".into(),
+                timestamp_ms: 1_700_000_000_000,
+                body: "Was this clause removed intentionally?".into(),
+            }],
+        };
+        let resolved = ResolvedThread { thread: &thread, state: AnchorState::Stale };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let link_id = Id::unique(("u1_stale_hist", thread.id));
+
+        let run_frame = |events: Vec<egui::Event>, time: f64| -> (bool, Vec<Action>) {
+            let mut opened_thread = false;
+            let mut queue = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ds = DesktopDs::resolve(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| {
+                    opened_thread = paint_comment_list_row(
+                        ui,
+                        &ds,
+                        doc_id,
+                        300.0,
+                        &resolved,
+                        "travis",
+                        1_700_000_060_000,
+                        &mut queue,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            (opened_thread, queue)
+        };
+
+        // Pass 1: lay out and locate the `"View at #3 →"` link rect.
+        let _ = run_frame(vec![], 0.0);
+        let link_rect = ctx
+            .read_response(link_id)
+            .expect("stale history link registered")
+            .rect;
+        let click_pos = link_rect.center();
+
+        // Pass 2 & 3: press and release directly on `"View at #3 →"`.
+        let _ = run_frame(
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.1,
+        );
+        let (opened_thread, queue) = run_frame(
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.2,
+        );
+
+        assert!(
+            !opened_thread,
+            "clicking 'View at #3 →' must not open the comment thread"
+        );
+        assert!(
+            queue.iter().any(|a| matches!(
+                a,
+                A::OpenFileHistory { id, from: None, to: Some(3) } if *id == doc_id
+            )),
+            "expected Action::OpenFileHistory {{ id, from: None, to: Some(3) }}, got {queue:?}"
         );
     }
 }

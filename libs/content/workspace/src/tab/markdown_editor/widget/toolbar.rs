@@ -1924,6 +1924,7 @@ impl Editor {
         &mut self, ui: &mut Ui, root: &'a AstNode<'a>, canvas_rect: Rect,
     ) {
         self.comment_requested_range = None;
+        let editor_focused = ui.ctx().memory(|m| m.has_focus(self.id()));
         let r = &self.edit.renderer;
         let eligible = !r.touch_mode
             && !r.readonly
@@ -1931,6 +1932,7 @@ impl Editor {
             && !self.in_preview
             && r.interactive
             && r.kind == markdown_editor::Syntax::Markdown
+            && editor_focused
             && !crate::style::context_menu::is_any_open(ui.ctx());
 
         let selection = r.buffer.current.selection;
@@ -2160,6 +2162,7 @@ impl Editor {
                             if e.0 > s.0 {
                                 self.comment_requested_range = Some(s.0..e.0);
                                 self.toolbar.sel_menu_popup = SelectionPopup::None;
+                                self.surrender_focus(ui.ctx());
                                 ui.ctx().request_repaint();
                             }
                         }
@@ -2387,11 +2390,75 @@ fn sel_menu_divider(ui: &mut Ui, t: &crate::style::Theme) {
     );
 }
 
+fn sel_menu_tip_above(ctx: &egui::Context, resp: &Response, text: &str) {
+    if text.is_empty() || !resp.hovered() || resp.clicked() {
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let delay = ctx.global_style().interaction.tooltip_delay;
+    let state_id = egui::Id::unique("sel_menu_tip_above_gate");
+    #[derive(Clone, Copy, Default)]
+    struct Gate {
+        host: Option<egui::Id>,
+        since: f64,
+        warm_until: f64,
+        last_pass: u64,
+    }
+    let mut gate = ctx.data(|d| d.get_temp::<Gate>(state_id)).unwrap_or_default();
+    let fresh = gate.host != Some(resp.id) || pass.saturating_sub(gate.last_pass) > 2;
+    if fresh {
+        let warm = now <= gate.warm_until;
+        gate.host = Some(resp.id);
+        gate.since = if warm || delay <= 0.001 { now - f64::from(delay) } else { now };
+    }
+    gate.last_pass = pass;
+    let elapsed = (now - gate.since) as f32;
+    if elapsed < delay {
+        ctx.request_repaint_after_secs((delay - elapsed).max(0.016));
+        ctx.data_mut(|d| d.insert_temp(state_id, gate));
+        return;
+    }
+    gate.warm_until = now + 0.30;
+    ctx.data_mut(|d| d.insert_temp(state_id, gate));
+
+    let t = ctx.get_lb_theme();
+    let screen = ctx.content_rect();
+    let gap = crate::style::Space::Xs.pts();
+    let host = resp.rect;
+    // Always prefer ABOVE the floating selection toolbar so tooltips never cover selected text (`L19`).
+    let place_above = host.top() - 36.0 >= screen.top() + 4.0;
+    let (pos, pivot) = if place_above {
+        (Pos2::new(host.center().x, host.top() - gap), egui::Align2::CENTER_BOTTOM)
+    } else {
+        (Pos2::new(host.center().x, host.bottom() + gap), egui::Align2::CENTER_TOP)
+    };
+    egui::Area::new(resp.id.with("sel_menu_tip_above"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fade_in(false)
+        .pivot(pivot)
+        .fixed_pos(pos)
+        .constrain_to(screen.shrink(4.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(t.neutral_bg_secondary())
+                .stroke(Stroke::new(1.0, t.neutral_bg_tertiary()))
+                .corner_radius(crate::style::Radius::Sm.corner())
+                .inner_margin(crate::style::TIP_MARGIN)
+                .shadow(crate::style::pin_shadow(&t))
+                .show(ui, |ui| {
+                    ui.set_max_width(280.0);
+                    ui.label(crate::style::TypeRole::Body.rich(text).color(t.neutral_fg()));
+                });
+        });
+}
+
 fn sel_menu_icon_btn_resp(
     ui: &mut Ui, t: &crate::style::Theme, glyph: &'static str, applied: bool, tip: &str,
 ) -> Response {
     let r = icon_button_glyph(ui, t, glyph, applied, t.neutral_bg_secondary(), 30.0, 16.5);
-    tip_text(ui.ctx(), &r, tip);
+    sel_menu_tip_above(ui.ctx(), &r, tip);
     r
 }
 
@@ -2434,7 +2501,7 @@ fn sel_menu_dropdown_btn(
         caret,
         if open { t.accent() } else { t.neutral_fg_secondary() },
     );
-    tip_text(ui.ctx(), &resp, tip);
+    sel_menu_tip_above(ui.ctx(), &resp, tip);
     resp
 }
 
@@ -2467,7 +2534,7 @@ fn sel_menu_comment_btn(ui: &mut Ui, t: &crate::style::Theme, tip: &str) -> bool
         ui.painter(),
         Pos2::new(rect.left() + 8.0 + icon_sz.x + 6.0, rect.center().y - lbl_sz.y * 0.5),
     );
-    tip_text(ui.ctx(), &resp, tip);
+    sel_menu_tip_above(ui.ctx(), &resp, tip);
     resp.clicked()
 }
 
