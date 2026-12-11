@@ -14,13 +14,16 @@ use egui::{Align2, Area, Color32, CornerRadius, Id, Order, Rect, Sense, Shape, S
 use crate::components::Theme;
 use crate::components::ds::{
     DesktopDs,
+    kit::button::{Button as DsButton, ButtonSize, Emphasis, SurfaceGround, activated},
     kit::elements::paint_icon_centered,
     kit::feedback::StatusTone,
     kit::space::Space as DsSpace,
     kit::text::{Ink, TextRole, paint_role},
 };
+use super::action::Action;
 
 const LIFETIME: Duration = Duration::from_secs(4);
+const ACTION_LIFETIME: Duration = Duration::from_secs(6);
 const MAX_VISIBLE: usize = 3;
 const MAX_QUEUE: usize = 8;
 
@@ -30,11 +33,18 @@ pub enum ToastKind {
     Info,
 }
 
+struct ToastAction {
+    label: String,
+    action: Action,
+}
+
 struct ToastItem {
     id: u64,
     kind: ToastKind,
     message: String,
+    action: Option<ToastAction>,
     born: Instant,
+    lifetime: Duration,
 }
 
 /// Thread-safe queue for background workers (import, etc.).
@@ -82,14 +92,24 @@ impl Default for ToastHost {
 
 impl ToastHost {
     pub fn error(&mut self, message: impl Into<String>) {
-        self.push(ToastKind::Error, message.into());
+        self.push(ToastKind::Error, message.into(), None);
     }
 
     pub fn info(&mut self, message: impl Into<String>) {
-        self.push(ToastKind::Info, message.into());
+        self.push(ToastKind::Info, message.into(), None);
     }
 
-    fn push(&mut self, kind: ToastKind, message: String) {
+    pub fn info_action(
+        &mut self, message: impl Into<String>, label: impl Into<String>, action: Action,
+    ) {
+        self.push(
+            ToastKind::Info,
+            message.into(),
+            Some(ToastAction { label: label.into(), action }),
+        );
+    }
+
+    fn push(&mut self, kind: ToastKind, message: String, action: Option<ToastAction>) {
         let message = message.trim();
         if message.is_empty() {
             return;
@@ -99,23 +119,26 @@ impl ToastHost {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
+        let lifetime = if action.is_some() { ACTION_LIFETIME } else { LIFETIME };
         self.items.push_back(ToastItem {
             id,
             kind,
             message: message.to_owned(),
+            action,
             born: Instant::now(),
+            lifetime,
         });
     }
 
     /// Drain worker inbox, expire old toasts, paint DS toast stack at bottom-center.
-    pub fn show(&mut self, ctx: &egui::Context, _t: &Theme) {
+    pub fn show(&mut self, ctx: &egui::Context, _t: &Theme, queue: &mut Vec<Action>) {
         for (kind, message) in self.inbox.drain() {
-            self.push(kind, message);
+            self.push(kind, message, None);
         }
 
         let now = Instant::now();
         self.items
-            .retain(|it| now.duration_since(it.born) < LIFETIME);
+            .retain(|it| now.duration_since(it.born) < it.lifetime);
         if self.items.is_empty() {
             return;
         }
@@ -125,7 +148,7 @@ impl ToastHost {
         let ds = DesktopDs::resolve(ctx);
         let el = ds.el();
         let screen = ctx.content_rect();
-        let max_w = (screen.width() - DsSpace::S24.pts() * 2.0).clamp(220.0, 420.0);
+        let max_w = (screen.width() - DsSpace::S24.pts() * 2.0).clamp(220.0, 440.0);
         let pad_x = 12.0;
         let pad_y = 10.0;
         let gap = 8.0;
@@ -133,12 +156,12 @@ impl ToastHost {
         let corners = CornerRadius::same(radius.round() as u8);
         let travel = ds.overlays.motion.toast_offset_pts();
         let mut bottom_y = screen.bottom() - DsSpace::S24.pts();
+        let mut dismiss_ids: Vec<u64> = Vec::new();
 
-        let items: Vec<_> = self.items.iter().collect();
-        for it in items.iter().rev() {
+        for it in self.items.iter().rev() {
             let age = now.duration_since(it.born);
             let age_s = age.as_secs_f32();
-            let life_s = LIFETIME.as_secs_f32();
+            let life_s = it.lifetime.as_secs_f32();
             let rem_frac = (1.0 - age_s / life_s).clamp(0.0, 1.0);
 
             let enter_dur = ds.overlays.motion.duration_secs(el).max(0.001);
@@ -165,6 +188,7 @@ impl ToastHost {
                 ToastKind::Error => Stroke::new(1.0, tone.border_subtle(&ds.cs)),
                 ToastKind::Info => el.overlay_stroke(&ds.cs),
             };
+            let has_action = it.action.is_some();
 
             let id = Id::unique(("shell_toast", it.id));
             let resp = Area::new(id)
@@ -173,7 +197,7 @@ impl ToastHost {
                     Align2::CENTER_BOTTOM,
                     vec2(0.0, -(screen.bottom() - bottom_y) + dy),
                 )
-                .interactable(false)
+                .interactable(has_action)
                 .sense(Sense::hover())
                 .show(ctx, |ui| {
                     ui.set_opacity(alpha);
@@ -183,7 +207,8 @@ impl ToastHost {
                         .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8))
                         .show(ui, |ui| {
                             let content_w = (max_w - pad_x * 2.0).max(160.0);
-                            ui.horizontal_top(|ui| {
+                            let act_reserve = if has_action { 78.0 } else { 0.0 };
+                            ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
                                 let (ic_r, _) =
                                     ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
@@ -202,9 +227,22 @@ impl ToastHost {
                                     text_ink,
                                     None,
                                     &it.message,
-                                    (content_w - 24.0).max(80.0),
+                                    (content_w - 24.0 - act_reserve).max(80.0),
                                     3,
                                 );
+                                if let Some(act) = &it.action {
+                                    let btn = DsButton::new(&ds.cs, Emphasis::Secondary)
+                                        .label(&act.label)
+                                        .style(ds.btn)
+                                        .size(ButtonSize::Compact)
+                                        .ground(SurfaceGround::Chrome)
+                                        .id(ui.make_persistent_id(("toast_act", it.id)))
+                                        .show(ui);
+                                    if activated(&btn) {
+                                        queue.push(act.action.clone());
+                                        dismiss_ids.push(it.id);
+                                    }
+                                }
                             });
                         })
                         .response;
@@ -234,6 +272,9 @@ impl ToastHost {
                 });
 
             bottom_y -= resp.response.rect.height().max(38.0) + gap;
+        }
+        if !dismiss_ids.is_empty() {
+            self.items.retain(|it| !dismiss_ids.contains(&it.id));
         }
     }
 }

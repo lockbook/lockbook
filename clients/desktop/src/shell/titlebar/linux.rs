@@ -2,7 +2,9 @@
 
 use egui::{Align, Area, Id, Layout, Order, Rect, Sense, Ui, pos2, vec2};
 
-use crate::components::{FG_HOVER, Theme, claim, phosphor, phosphor_font_id, place_at};
+use workspace_rs::style::chrome::phosphor_font_id;
+
+use crate::components::{FG_HOVER, Theme, claim, phosphor, place_at};
 
 use super::block_window_drag;
 use super::metrics::{

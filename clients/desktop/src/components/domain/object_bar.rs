@@ -81,7 +81,7 @@ fn info_popover_id() -> Id {
 /// Paint the Universal Object Bar inside `rect` and push the active object's
 /// [`CommandScope`] onto `scopes`.
 pub fn show(
-    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, target: ObjectBarTarget,
+    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, target: ObjectBarTarget,
     scopes: &mut CommandScopeStack, queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
@@ -327,12 +327,20 @@ pub fn show(
         }
     }
 
-    // ── Left cluster: interactive breadcrumbs ──
+    // ── Left cluster: interactive breadcrumbs (with `C1`/`R1` inline leaf title edit) ──
     let crumbs_rect = Rect::from_min_max(
         pos2(rect.left() + h_pad, rect.top()),
         pos2((right_x - 8.0).max(rect.left() + h_pad + 40.0), rect.bottom()),
     );
-    paint_breadcrumbs(ui, ds, &keymap, crumbs_rect, &meta.crumbs, queue);
+    paint_breadcrumbs(
+        &mut app.inline_rename,
+        ui,
+        ds,
+        &keymap,
+        crumbs_rect,
+        &meta.crumbs,
+        queue,
+    );
 
     // ── Render Collaborator & Info Popover if open ──
     if let (Some(id), Some(anchor), Some(trigger)) = (meta.id, popover_anchor, popover_trigger) {
@@ -343,8 +351,8 @@ pub fn show(
 }
 
 fn paint_breadcrumbs(
-    ui: &mut Ui, ds: &DesktopDs, keymap: &Keymap<'_>, bounds: Rect, crumbs: &[CrumbSeg],
-    queue: &mut Vec<Action>,
+    inline_rename: &mut Option<crate::shell::InlineRenameState>, ui: &mut Ui, ds: &DesktopDs,
+    keymap: &Keymap<'_>, bounds: Rect, crumbs: &[CrumbSeg], queue: &mut Vec<Action>,
 ) {
     let mut x = bounds.left();
     let cy = bounds.center().y;
@@ -352,7 +360,62 @@ fn paint_breadcrumbs(
     let el = ds.el();
     let compact_root = crumbs.len() > 1;
 
-    for (i, seg) in crumbs.iter().enumerate() {
+    // Middle-elide intermediate ancestor segments when the trail would otherwise
+    // squeeze out the active file/folder leaf at narrow widths.
+    let mut visible_crumbs: Vec<CrumbSeg> = crumbs.to_vec();
+    if visible_crumbs.len() > 2 {
+        let est_seg_w = |seg: &CrumbSeg| -> f32 {
+            if seg.is_root && compact_root {
+                BAR_BTN_H
+            } else {
+                let icon_reserve = if seg.is_root { 21.0 } else { 0.0 };
+                let (_, m) = prepare_custom(
+                    ui.ctx(),
+                    &seg.label,
+                    12.0,
+                    16.0,
+                    if seg.is_leaf { Weight::Strong } else { Weight::Regular },
+                    ds.cs.neutral.text_high(),
+                    320.0,
+                    1,
+                    false,
+                    false,
+                );
+                icon_reserve + m.box_rect.width() + 12.0
+            }
+        };
+        let total_w = |list: &[CrumbSeg]| -> f32 {
+            list.iter().map(est_seg_w).sum::<f32>()
+                + sep_w * list.len().saturating_sub(1) as f32
+        };
+        if total_w(&visible_crumbs) > bounds.width() {
+            let mut collapsed = false;
+            while visible_crumbs.len() > 3 && total_w(&visible_crumbs) > bounds.width() {
+                visible_crumbs.remove(1);
+                collapsed = true;
+            }
+            if collapsed {
+                visible_crumbs.insert(
+                    1,
+                    CrumbSeg {
+                        label: "…".to_owned(),
+                        id: None,
+                        is_root: false,
+                        is_leaf: false,
+                    },
+                );
+            } else if visible_crumbs.len() == 3 && total_w(&visible_crumbs) > bounds.width() {
+                visible_crumbs[1] = CrumbSeg {
+                    label: "…".to_owned(),
+                    id: None,
+                    is_root: false,
+                    is_leaf: false,
+                };
+            }
+        }
+    }
+
+    for (i, seg) in visible_crumbs.iter().enumerate() {
         if i > 0 {
             if x + sep_w > bounds.right() {
                 break;
@@ -401,6 +464,63 @@ fn paint_breadcrumbs(
             }
             x += BAR_BTN_H;
             continue;
+        }
+
+        // `C1` / `R1`: Direct inline title edit right in the leaf breadcrumb slot.
+        if seg.is_leaf
+            && !seg.is_root
+            && seg.id.is_some()
+            && inline_rename.as_ref().is_some_and(|r| Some(r.id) == seg.id)
+        {
+            if let Some(ren) = inline_rename.as_mut() {
+                let edit_w = rem.clamp(120.0, 260.0);
+                let slot = Rect::from_center_size(
+                    pos2(x + edit_w * 0.5, cy),
+                    vec2(edit_w, BAR_BTN_H),
+                );
+                let host_id = Id::unique(("obj_inline_rename", ren.id));
+                let req_focus = ren.need_focus;
+                let (out, _) = crate::components::place_at(
+                    ui,
+                    slot,
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        crate::components::ds::kit::input::TextInput::new(
+                            &ds.cs,
+                            el,
+                            ds.input,
+                            &mut ren.stem,
+                        )
+                        .id(host_id)
+                        .size(crate::components::ds::kit::input::InputSize::Compact)
+                        .ground(SurfaceGround::Canvas)
+                        .hint("Untitled")
+                        .request_focus(req_focus)
+                        .show(ui, edit_w)
+                    },
+                );
+                if req_focus && ui.memory(|m| m.has_focus(out.edit_id)) {
+                    ren.need_focus = false;
+                    // Select the entire editable stem on initial focus so typing replaces immediately.
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), out.edit_id) {
+                        let len = ren.stem.chars().count();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(len),
+                        )));
+                        state.store(ui.ctx(), out.edit_id);
+                    }
+                }
+                if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    queue.push(A::CancelInlineRename);
+                } else if out.submitted
+                    || (!ren.need_focus && out.resp.lost_focus())
+                {
+                    queue.push(A::CommitInlineRename);
+                }
+                x += edit_w;
+                continue;
+            }
         }
 
         let icon_reserve = if seg.is_root { 21.0 } else { 0.0 };

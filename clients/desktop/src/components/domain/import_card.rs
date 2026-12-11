@@ -289,3 +289,293 @@ fn rich(text: &str, width: f32, color: Color32, rows: usize) -> LayoutJob {
     }
     job
 }
+
+/// Non-blocking bottom-right Transfer Tray (`I2`):
+/// - Shows background import planning progress without blocking the canvas.
+/// - Surfaces colliding files with inline `Replace` / `Keep` choices + `Import`.
+/// - When the sidebar is collapsed, hosts the active/finished `ImportCard` so
+///   progress stays visible in Zen / IconRail mode too.
+pub fn show_import_tray(
+    app: &crate::shell::ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<A>,
+) {
+    use crate::components::ds::kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
+    use crate::shell::ImportTrayState;
+    use egui::{Align2, Area, Id, Margin, Order, Sense, Shape};
+
+    let show_floating_job = !app.sidebar_open && app.import_job.is_some();
+    if app.import_tray.is_none() && !show_floating_job {
+        return;
+    }
+
+    let ds = DesktopDs::resolve(ctx);
+    let el = ds.el();
+    let radius = el.corner.surface_radius().min(10.0);
+    let corners = CornerRadius::same(radius.round() as u8);
+    let card_fill = el.surface.card_fill(&ds.cs);
+    let card_stroke = el.overlay_stroke(&ds.cs);
+    let tray_w = 344.0_f32.min((ctx.content_rect().width() - 32.0).max(240.0));
+
+    Area::new(Id::unique("shell_import_tray"))
+        .order(Order::Foreground)
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
+        .show(ctx, |ui| {
+            ui.set_width(tray_w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+
+            if let Some(tray) = &app.import_tray {
+                let bg_idx = ui.painter().add(Shape::Noop);
+                let inner = egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        let inner_w = (tray_w - 24.0).max(180.0);
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+
+                        match tray {
+                            ImportTrayState::Planning { dest_label, paths, .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.add_space(6.0);
+                                    let msg = format!(
+                                        "Preparing {} {} for {dest_label}…",
+                                        paths.len(),
+                                        if paths.len() == 1 { "item" } else { "items" }
+                                    );
+                                    let (sh, m) = prepare_custom(
+                                        ui.ctx(),
+                                        &msg,
+                                        TextRole::Ui.size(),
+                                        TextRole::Ui.line_height(),
+                                        Weight::Strong,
+                                        ds.cs.neutral.text_high(),
+                                        inner_w - 54.0,
+                                        1,
+                                        false,
+                                        false,
+                                    );
+                                    let (tr, _) = ui.allocate_exact_size(
+                                        vec2(inner_w - 54.0, 22.0),
+                                        Sense::hover(),
+                                    );
+                                    paint_on_baseline(
+                                        ui.painter(),
+                                        sh,
+                                        m,
+                                        tr.left(),
+                                        tr.center().y + m.ascender_h * 0.5,
+                                    );
+                                    let cancel = DsButton::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
+                                        .style(ds.btn)
+                                        .size(ButtonSize::Compact)
+                                        .ground(SurfaceGround::Chrome)
+                                        .id(ui.make_persistent_id("tray_plan_cancel"))
+                                        .show(ui);
+                                    if activated(&cancel) {
+                                        queue.push(A::ImportTrayCancel);
+                                    }
+                                });
+                            }
+                            ImportTrayState::Conflicts { plan, dest_label, replace } => {
+                                let conflicts: Vec<(std::path::PathBuf, String)> = plan
+                                    .plan
+                                    .entries
+                                    .iter()
+                                    .filter(|e| {
+                                        matches!(
+                                            e.action,
+                                            lb::service::import_export::Action::Replace(_)
+                                        )
+                                    })
+                                    .map(|e| (e.disk_path.clone(), e.name()))
+                                    .collect();
+                                let new_count = plan.summary().new;
+
+                                ui.horizontal(|ui| {
+                                    let title = format!(
+                                        "{} already in {dest_label}",
+                                        if conflicts.len() == 1 {
+                                            "1 file".to_owned()
+                                        } else {
+                                            format!("{} files", conflicts.len())
+                                        }
+                                    );
+                                    let (sh, m) = prepare_custom(
+                                        ui.ctx(),
+                                        &title,
+                                        TextRole::Ui.size(),
+                                        TextRole::Ui.line_height(),
+                                        Weight::Strong,
+                                        ds.cs.neutral.text_high(),
+                                        inner_w - 30.0,
+                                        1,
+                                        false,
+                                        false,
+                                    );
+                                    let (tr, _) = ui.allocate_exact_size(
+                                        vec2(inner_w - 30.0, 22.0),
+                                        Sense::hover(),
+                                    );
+                                    paint_on_baseline(
+                                        ui.painter(),
+                                        sh,
+                                        m,
+                                        tr.left(),
+                                        tr.center().y + m.ascender_h * 0.5,
+                                    );
+                                    let x_btn = DsButton::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
+                                        .style(ds.btn)
+                                        .size(ButtonSize::Compact)
+                                        .ground(SurfaceGround::Chrome)
+                                        .id(ui.make_persistent_id("tray_conflict_close"))
+                                        .show(ui);
+                                    if activated(&x_btn) {
+                                        queue.push(A::ImportTrayCancel);
+                                    }
+                                });
+
+                                // Per-file inline Replace / Keep rows (up to 5 shown directly).
+                                for (idx, (path, name)) in conflicts.iter().take(5).enumerate() {
+                                    let is_replace = replace.get(path).copied().unwrap_or(false);
+                                    let (rr, _) =
+                                        ui.allocate_exact_size(vec2(inner_w, 28.0), Sense::hover());
+                                    let btn_area_w = 114.0;
+                                    let name_w = (inner_w - btn_area_w - 8.0).max(60.0);
+                                    let (sh, m) = prepare_custom(
+                                        ui.ctx(),
+                                        name,
+                                        12.0,
+                                        16.0,
+                                        Weight::Regular,
+                                        ds.cs.neutral.text_high(),
+                                        name_w,
+                                        1,
+                                        false,
+                                        false,
+                                    );
+                                    paint_on_baseline(
+                                        ui.painter(),
+                                        sh,
+                                        m,
+                                        rr.left(),
+                                        rr.center().y + m.ascender_h * 0.5,
+                                    );
+                                    let keep_r = Rect::from_min_size(
+                                        pos2(rr.right() - 50.0, rr.center().y - 12.0),
+                                        vec2(50.0, 24.0),
+                                    );
+                                    let rep_r = Rect::from_min_size(
+                                        pos2(keep_r.left() - 60.0, rr.center().y - 12.0),
+                                        vec2(56.0, 24.0),
+                                    );
+                                    let rep_btn = DsButton::new(
+                                        &ds.cs,
+                                        if is_replace { Emphasis::Secondary } else { Emphasis::Ghost },
+                                    )
+                                    .label("Replace")
+                                    .style(ds.btn)
+                                    .size(ButtonSize::Compact)
+                                    .ground(SurfaceGround::Chrome)
+                                    .selected(is_replace)
+                                    .id(ui.make_persistent_id(("tray_rep", idx)))
+                                    .show_in(ui, rep_r);
+                                    if activated(&rep_btn) {
+                                        queue.push(A::ImportTraySetReplace {
+                                            path: path.clone(),
+                                            replace: true,
+                                        });
+                                    }
+                                    let keep_btn = DsButton::new(
+                                        &ds.cs,
+                                        if !is_replace { Emphasis::Secondary } else { Emphasis::Ghost },
+                                    )
+                                    .label("Keep")
+                                    .style(ds.btn)
+                                    .size(ButtonSize::Compact)
+                                    .ground(SurfaceGround::Chrome)
+                                    .selected(!is_replace)
+                                    .id(ui.make_persistent_id(("tray_keep", idx)))
+                                    .show_in(ui, keep_r);
+                                    if activated(&keep_btn) {
+                                        queue.push(A::ImportTraySetReplace {
+                                            path: path.clone(),
+                                            replace: false,
+                                        });
+                                    }
+                                }
+                                if conflicts.len() > 5 {
+                                    let more = format!("+ {} more colliding files", conflicts.len() - 5);
+                                    let (sh, m) = prepare_custom(
+                                        ui.ctx(),
+                                        &more,
+                                        TextRole::Caption.size(),
+                                        TextRole::Caption.line_height(),
+                                        Weight::Regular,
+                                        ds.cs.muted_text,
+                                        inner_w,
+                                        1,
+                                        false,
+                                        false,
+                                    );
+                                    let (mr, _) = ui.allocate_exact_size(vec2(inner_w, 16.0), Sense::hover());
+                                    paint_on_baseline(ui.painter(), sh, m, mr.left(), mr.center().y + m.ascender_h * 0.5);
+                                }
+
+                                let replacing_n =
+                                    replace.values().filter(|&&v| v).count();
+                                let will_write = new_count + replacing_n;
+                                let cta = if will_write == 0 {
+                                    "Done".to_owned()
+                                } else if will_write == 1 {
+                                    "Import 1 file".to_owned()
+                                } else {
+                                    format!("Import {will_write} files")
+                                };
+                                ui.horizontal(|ui| {
+                                    let cancel = DsButton::new(&ds.cs, Emphasis::Ghost)
+                                        .label("Cancel")
+                                        .style(ds.btn)
+                                        .size(ButtonSize::Compact)
+                                        .ground(SurfaceGround::Chrome)
+                                        .id(ui.make_persistent_id("tray_cancel_btn"))
+                                        .show(ui);
+                                    if activated(&cancel) {
+                                        queue.push(A::ImportTrayCancel);
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let go = DsButton::primary(&ds.cs, &cta)
+                                            .style(ds.btn)
+                                            .size(ButtonSize::Compact)
+                                            .ground(SurfaceGround::Chrome)
+                                            .id(ui.make_persistent_id("tray_confirm_btn"))
+                                            .show(ui);
+                                        if activated(&go) {
+                                            queue.push(A::ImportTrayConfirm);
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    })
+                    .response;
+                let r = inner.rect;
+                let mut shapes = vec![
+                    el.surface.overlay_shadow_shape(r, radius, &ds.cs),
+                    Shape::rect_filled(r, corners, card_fill),
+                ];
+                if card_stroke != Stroke::NONE {
+                    shapes.push(Shape::rect_stroke(r, corners, card_stroke, StrokeKind::Inside));
+                }
+                ui.painter().set(bg_idx, Shape::Vec(shapes));
+            }
+
+            if show_floating_job {
+                if let Some(job) = &app.import_job {
+                    let mut card = ImportCard { view: job.view(), t, queue };
+                    let h = card.measure(ui, tray_w);
+                    let (r, _) = ui.allocate_exact_size(vec2(tray_w, h), Sense::hover());
+                    card.place(ui, r);
+                }
+            }
+        });
+}

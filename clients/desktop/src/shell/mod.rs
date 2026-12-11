@@ -82,6 +82,51 @@ pub enum AccountQrCache {
     Err(String),
 }
 
+/// Active inline title edit inside the Universal Object Bar (`C1` / `R1`).
+#[derive(Clone, Debug)]
+pub struct InlineRenameState {
+    pub id: Uuid,
+    pub stem: String,
+    pub ext: Option<String>,
+    pub need_focus: bool,
+    /// True when started immediately after `C1` instant create (so Enter drops focus cleanly).
+    pub from_create: bool,
+}
+
+/// Snapshot of a document rewritten during a rename's backlink update, used by `R1` Undo.
+#[derive(Clone, Debug)]
+pub struct RenameUndoDoc {
+    pub id: Uuid,
+    /// Entry count in v3 `DocHistory` immediately before the rename mend was written.
+    pub prev_v3_entries: Option<usize>,
+    /// Pre-rename document bytes fallback for legacy v1/v2 documents.
+    pub fallback_bytes: Vec<u8>,
+}
+
+/// Undo record for the most recent rename (`R1`), backed by v3 `DocHistory` when available.
+#[derive(Clone, Debug)]
+pub struct RenameUndo {
+    pub id: Uuid,
+    pub old_name: String,
+    pub rewritten_docs: Vec<RenameUndoDoc>,
+}
+
+/// Non-blocking bottom-corner Transfer Tray state (`I2`) for file drops & imports.
+pub enum ImportTrayState {
+    Planning {
+        dest: Uuid,
+        dest_label: String,
+        paths: Vec<std::path::PathBuf>,
+        rx: mpsc::Receiver<Result<workspace_rs::import::ImportPlan, String>>,
+    },
+    Conflicts {
+        plan: workspace_rs::import::ImportPlan,
+        dest_label: String,
+        /// Per colliding `disk_path`: `true` = Replace existing vault file, `false` = Keep existing.
+        replace: std::collections::HashMap<std::path::PathBuf, bool>,
+    },
+}
+
 /// Full-window product shell.
 pub struct ShellApp {
     pub session: Session,
@@ -143,6 +188,12 @@ pub struct ShellApp {
     pub nudges: Option<nudge::Nudges>,
     /// The import running or just finished, drawn above the sync footer.
     pub import_job: Option<workspace_rs::import::ImportJob>,
+    /// Non-blocking bottom-corner Transfer Tray (`I2`) for background planning & collision resolution.
+    pub import_tray: Option<ImportTrayState>,
+    /// Active inline rename inside the Universal Object Bar (`C1` / `R1`).
+    pub inline_rename: Option<InlineRenameState>,
+    /// Undo record for the most recent rename (`R1`), powered by v3 `DocHistory` when available.
+    pub last_rename_undo: Option<RenameUndo>,
     /// An import waiting on an upgrade: its paths, its folder, and the cap it must outgrow.
     pub(crate) import_after_upgrade: Option<(Vec<std::path::PathBuf>, Uuid, u64)>,
     pub(crate) billing: apply_account::BillingState,
@@ -225,6 +276,9 @@ impl Default for ShellApp {
             incoming_link: None,
             nudges: None,
             import_job: None,
+            import_tray: None,
+            inline_rename: None,
+            last_rename_undo: None,
             import_after_upgrade: None,
             billing: apply_account::BillingState::default(),
             storage: Default::default(),
@@ -383,6 +437,7 @@ impl ShellApp {
         if let Some(a) = apply::import_event(self) {
             self.queue.push(a);
         }
+        apply::poll_import_tray(self, ctx);
         if let Some(job) = &self.import_job {
             if job.view().phase != workspace_rs::import::Phase::Done {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -565,8 +620,20 @@ impl ShellApp {
 
         // Do **not** call `core.status()` every frame.
 
+        // Non-blocking bottom-corner Transfer Tray (`I2`) — always visible even when sidebar is collapsed.
+        if self.product_open() {
+            let mut tray_queue = Vec::new();
+            crate::components::domain::import_card::show_import_tray(
+                self,
+                ctx,
+                &t,
+                &mut tray_queue,
+            );
+            self.queue.extend(tray_queue);
+        }
+
         // After apply so same-frame failures (rename, share, …) paint this pass.
-        self.toasts.show(ctx, &t);
+        self.toasts.show(ctx, &t, &mut self.queue);
     }
 
     fn push_app_command_scope(&mut self) {
@@ -653,6 +720,11 @@ impl ShellApp {
         });
     }
 
+    /// True if `file` is archived in v3 metadata or in the local v1/v2 dogfood fallback.
+    pub(crate) fn is_archived_file(&self, file: &lb::model::file::File) -> bool {
+        file.is_archived || self.settings.local_archived.contains(&file.id)
+    }
+
     /// Rebuild Recents rows only when the file cache epoch advanced.
     pub(crate) fn ensure_recents_cache(&mut self) {
         let Some(ready) = self.session.ready() else {
@@ -663,11 +735,25 @@ impl ShellApp {
             return;
         }
         let pinned = ready.pinned.clone();
+        let local_archived = &self.settings.local_archived;
         let mut rows = {
             let files = ready.workspace.files.read().unwrap();
+            let mut pending_share_ids: std::collections::HashSet<Uuid> =
+                std::collections::HashSet::new();
+            for root in &files.shared_roots {
+                pending_share_ids.insert(root.id);
+                for desc in files.descendents(root.id) {
+                    pending_share_ids.insert(desc.id);
+                }
+            }
             files
                 .iter_files()
-                .filter(|f| f.file_type == lb::model::file_metadata::FileType::Document)
+                .filter(|f| {
+                    f.file_type == lb::model::file_metadata::FileType::Document
+                        && !f.is_archived
+                        && !local_archived.contains(&f.id)
+                        && !pending_share_ids.contains(&f.id)
+                })
                 .map(|f| {
                     let crumbs = {
                         let mut parts = Vec::new();
@@ -965,13 +1051,26 @@ impl ShellApp {
             }
         }
 
-        if self.modal.is_none() && !self.command_palette.open && self.product_open() {
+        if self.modal.is_none()
+            && !self.command_palette.open
+            && self.inline_rename.is_none()
+            && self.product_open()
+        {
             let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
             // Global chrome shortcuts — safe while editing.
+            // Check shifted chords (e.g. `⌘⇧T` formatting bar) before unshifted `⌘T`!
+            if keymap.consume(ctx, commands::CommandId::ViewToggleFormattingBar) {
+                self.queue.push(A::ToggleFormattingBar);
+            }
             if keymap.consume(ctx, commands::CommandId::AppNewNote) {
                 self.queue.push(A::Create);
             }
-            if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::T)) {
+            if ctx.input_mut(|i| {
+                i.modifiers.command
+                    && !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && i.consume_key(CMD, egui::Key::T)
+            }) {
                 self.queue.push(A::NewFolderTab);
             }
             if ctx.input_mut(|i| i.consume_key(CMD | egui::Modifiers::SHIFT, egui::Key::W)) {
@@ -984,9 +1083,6 @@ impl ShellApp {
             }
             if keymap.consume(ctx, commands::CommandId::ViewToggleSidebar) {
                 self.queue.push(A::ToggleSidebar);
-            }
-            if keymap.consume(ctx, commands::CommandId::ViewToggleFormattingBar) {
-                self.queue.push(A::ToggleFormattingBar);
             }
             if keymap.consume(ctx, commands::CommandId::ViewToggleOutline) {
                 self.queue.push(A::ToggleSidecar);
@@ -1012,6 +1108,78 @@ impl ShellApp {
             if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2)) {
                 self.queue.push(A::NavForward);
             }
+
+            // Active file/folder target: sidebar selection when sidebar has focus,
+            // otherwise the active file or non-root folder tab.
+            let active_targets: Vec<Uuid> = self
+                .session
+                .ready()
+                .map(|r| {
+                    let root_id = r.workspace.files.read().unwrap().root().id;
+                    if self.sidebar_focused {
+                        let sel: Vec<Uuid> = r
+                            .selected
+                            .iter()
+                            .copied()
+                            .filter(|&id| id != root_id)
+                            .collect();
+                        if !sel.is_empty() {
+                            return sel;
+                        }
+                    }
+                    if let Some(id) = r.workspace.current_tab_id() {
+                        if id != root_id {
+                            return vec![id];
+                        }
+                    }
+                    Vec::new()
+                })
+                .unwrap_or_default();
+
+            let text_editing = ctx.memory(|m| m.focused().is_some())
+                || ctx.egui_wants_keyboard_input();
+
+            if !active_targets.is_empty() {
+                let primary = active_targets[0];
+                if keymap.consume(ctx, commands::CommandId::FilePin) {
+                    self.queue.push(A::TogglePin(primary));
+                }
+                if keymap.consume(ctx, commands::CommandId::FileMove) {
+                    self.queue.push(A::OpenMove(active_targets.clone()));
+                }
+                if keymap.consume(ctx, commands::CommandId::FileCopyLink) {
+                    self.queue.push(A::CopyLink(workspace_rs::tab::Place::new(
+                        workspace_rs::tab::Destination::File(primary),
+                    )));
+                }
+                if keymap.consume(ctx, commands::CommandId::FileRename) {
+                    self.queue.push(A::OpenRename(primary));
+                }
+                if keymap.consume(ctx, commands::CommandId::FileDelete) {
+                    self.queue.push(A::OpenDelete(active_targets.clone()));
+                } else {
+                    // D1: Bare Backspace/Delete archives only when a file/folder selection has
+                    // focus and no text input owns keyboard focus; if the user rebound Archive
+                    // to a modified chord (cmd/alt), honor it globally on the active file too.
+                    let archive_has_mod = keymap
+                        .chord(commands::CommandId::FileArchive)
+                        .is_some_and(|c| c.cmd || c.alt);
+                    if archive_has_mod {
+                        if keymap.consume(ctx, commands::CommandId::FileArchive) {
+                            self.queue.push(A::ArchiveFiles(active_targets));
+                        }
+                    } else if self.sidebar_focused && !text_editing {
+                        if keymap.consume(ctx, commands::CommandId::FileArchive)
+                            || ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                                    || i.consume_key(CMD, egui::Key::Backspace)
+                            })
+                        {
+                            self.queue.push(A::ArchiveFiles(active_targets));
+                        }
+                    }
+                }
+            }
         }
 
         if let Some(modal) = &self.modal {
@@ -1030,6 +1198,9 @@ impl ShellApp {
             }
 
             // Share: ⏎ stages the field token; ⌘⏎ / Ctrl+⏎ commits Share.
+            // Move / AcceptShare: handled directly inside the M1 fuzzy destination palette.
+            // Delete: requires ⌘⏎ / Ctrl+⏎ to match its shortcut badge and prevent accidental
+            // permanent deletion when the user only wants Archive.
             // Other sheets: either modifier form commits the primary action.
             if matches!(modal, Modal::Share { .. }) {
                 let cmd_enter = ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Enter));
@@ -1040,6 +1211,12 @@ impl ShellApp {
                 } else if plain_enter {
                     self.queue.push(A::ShareStageField);
                 }
+            } else if matches!(modal, Modal::Move { .. } | Modal::AcceptShare { .. }) {
+                // M1 palette owns Up / Down / Enter for both folder rows and "+ New folder".
+            } else if matches!(modal, Modal::Delete { .. }) {
+                if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Enter)) {
+                    self.queue.push(A::ConfirmDelete);
+                }
             } else {
                 // Other primaries: ⏎ or ⌘⏎.
                 let cmd_enter = ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Enter));
@@ -1048,9 +1225,9 @@ impl ShellApp {
                 let commit = cmd_enter || plain_enter;
                 if commit {
                     match modal {
-                        Modal::Delete { .. } => self.queue.push(A::ConfirmDelete),
+                        Modal::Delete { .. } => unreachable!(),
                         Modal::Create { .. } => self.queue.push(A::ConfirmCreate),
-                        Modal::Move { .. } => self.queue.push(A::ConfirmMove),
+                        Modal::Move { .. } | Modal::AcceptShare { .. } => unreachable!(),
                         Modal::Rename { id, name, ext } => {
                             // Match sheet primary_enabled — do not dismiss on Enter
                             // when live validation says the name cannot commit.
@@ -1059,7 +1236,6 @@ impl ShellApp {
                                 self.queue.push(A::ConfirmRename);
                             }
                         }
-                        Modal::AcceptShare { .. } => self.queue.push(A::ConfirmAcceptShare),
                         Modal::DeclineShare { id, .. } => {
                             self.queue.push(A::ConfirmDeclineShare(*id));
                         }

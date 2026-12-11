@@ -98,7 +98,10 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.workspace_view = None;
             app.folder_view.record_opened(id);
             if let Some(r) = app.session.ready_mut() {
-                r.workspace.open_file_at_range(id, range, new_tab);
+                // `open_link_at` uses `Fragment::Text` (jumps + highlights without popping
+                // the floating formatting menu) and navigates in-place when `!new_tab` so
+                // Back returns cleanly to Search instead of leaving an orphaned search tab.
+                r.workspace.open_link_at(id, range, new_tab);
                 r.select_only(id);
                 super::reveal_and_scroll(r, id);
             }
@@ -243,6 +246,12 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 app.close_account_panel();
                 super::settings::clear_shortcuts_capture(ctx);
             }
+            if matches!(app.modal, Some(Modal::Move { .. })) {
+                super::sheet_folder::clear_fuzzy_palette_state(ctx, "shell_move_palette");
+            }
+            if matches!(app.modal, Some(Modal::AcceptShare { .. })) {
+                super::sheet_folder::clear_fuzzy_palette_state(ctx, "shell_accept_palette");
+            }
             app.modal = None;
         }
         A::SetSettingsCat(cat) => {
@@ -276,6 +285,67 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     }
                 }
             }
+        }
+        A::ArchiveFiles(ids) => {
+            if ids.is_empty() {
+                return;
+            }
+            let summary = match ids.as_slice() {
+                [one] => format!("Archived \"{}\"", super::sheets::file_name(app, *one)),
+                many => format!("Archived {} items", many.len()),
+            };
+            let mut local_changed = false;
+            if let Some(r) = app.session.ready_mut() {
+                let root_id = r.workspace.files.read().unwrap().root().id;
+                for &id in &ids {
+                    if id == root_id {
+                        continue;
+                    }
+                    // Use native v3 metadata when available; fall back to local desktop
+                    // archive set for legacy v1/v2 metas until the vault upgrades to v3.
+                    if r.workspace.core.set_file_archived(&id, true).is_err() {
+                        if app.settings.local_archived.insert(id) {
+                            local_changed = true;
+                        }
+                    }
+                    r.selected.remove(&id);
+                    r.workspace.close_tabs_for_dest(id);
+                }
+                r.files_epoch = r.files_epoch.wrapping_add(1);
+                if let Some(id) = r.workspace.current_tab_id() {
+                    r.select_only(id);
+                } else {
+                    r.cursor = None;
+                }
+            }
+            if local_changed {
+                let _ = app.settings.to_file();
+            }
+            app.toasts
+                .info_action(summary, "Undo", A::UnarchiveFiles(ids));
+        }
+        A::UnarchiveFiles(ids) => {
+            if ids.is_empty() {
+                return;
+            }
+            let summary = match ids.as_slice() {
+                [one] => format!("Restored \"{}\"", super::sheets::file_name(app, *one)),
+                many => format!("Restored {} items", many.len()),
+            };
+            let mut local_changed = false;
+            if let Some(r) = app.session.ready_mut() {
+                for &id in &ids {
+                    let _ = r.workspace.core.set_file_archived(&id, false);
+                    if app.settings.local_archived.remove(&id) {
+                        local_changed = true;
+                    }
+                }
+                r.files_epoch = r.files_epoch.wrapping_add(1);
+            }
+            if local_changed {
+                let _ = app.settings.to_file();
+            }
+            app.toasts.info(summary);
         }
         A::OpenShare(id) => {
             if let Some(r) = app.session.ready_mut() {
@@ -314,7 +384,8 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::ShareInvite => share_invite(app, ctx),
         A::ShareRemove(user) => share_remove(app, &user),
         A::OpenCreate { folder, alongside, is_folder } => {
-            open_create_sheet(app, ctx, folder, alongside, is_folder)
+            let kind = if is_folder { CreateKind::Folder } else { CreateKind::Note };
+            instant_create(app, ctx, folder, alongside, kind);
         }
         A::CreateSetKind(kind) => {
             let (parent, dirty) = match &app.modal {
@@ -443,6 +514,26 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
             }
         }
+        A::MoveToNewFolder { ids, parent, name } => {
+            app.modal = None;
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(r) = app.session.ready_mut() {
+                match r.workspace.core.create_file(trimmed, &parent, FileType::Folder) {
+                    Ok(folder) => {
+                        let update = r.workspace.cfg.get_update_links();
+                        r.workspace.make_change(Change::Move { ids, to: folder.id }, update);
+                        r.expanded.insert(parent);
+                        r.expanded.insert(folder.id);
+                    }
+                    Err(e) => {
+                        app.toasts.error(format!("Couldn’t create folder: {e}"));
+                    }
+                }
+            }
+        }
         A::OpenRename(id) => {
             let (stem, ext) = app
                 .session
@@ -456,46 +547,55 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                         .map(|f| rename_split_stem_ext(&f.name, f.is_folder()))
                 })
                 .unwrap_or_else(|| (String::new(), None));
-            // Drop markdown focus so the next frame's rename field can claim keys
-            // (editor re-grabs only when nothing else is focused).
+            let is_active_in_object_bar = app.session.ready().is_some_and(|r| {
+                if r.workspace.current_tab_id() == Some(id) {
+                    return true;
+                }
+                if let Some(Destination::Search(st)) = r.workspace.current_dest() {
+                    if st.browse == workspace_rs::search::BrowseMode::Folder
+                        && !st.scope_path.is_empty()
+                    {
+                        let files = r.workspace.files.read().unwrap();
+                        return files.by_path(&st.scope_path).is_some_and(|f| f.id == id);
+                    }
+                }
+                false
+            });
+            // Drop markdown focus so the rename field can claim keys cleanly.
             if let Some(r) = app.session.ready_mut() {
                 if let Some(md) = r.workspace.current_tab_markdown_mut() {
                     md.surrender_focus(ctx);
                 }
             }
-            app.modal = Some(Modal::Rename { id, name: stem, ext });
-            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("shell_rename_need_focus"), true));
+            if is_active_in_object_bar {
+                // R1: Direct inline edit right in the Universal Object Bar leaf crumb.
+                app.inline_rename = Some(super::InlineRenameState {
+                    id,
+                    stem,
+                    ext,
+                    need_focus: true,
+                    from_create: false,
+                });
+            } else {
+                app.modal = Some(Modal::Rename { id, name: stem, ext });
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("shell_rename_need_focus"), true));
+            }
+        }
+        A::CommitInlineRename => {
+            if let Some(ren) = app.inline_rename.take() {
+                commit_rename(app, ctx, ren.id, &ren.stem, ren.ext.as_deref(), ren.from_create);
+            }
+        }
+        A::CancelInlineRename => {
+            app.inline_rename = None;
         }
         A::ConfirmRename => {
             if let Some(Modal::Rename { id, name, ext }) = app.modal.take() {
-                let full = rename_join_name(name.trim(), ext.as_deref());
-                // Primary is disabled when invalid; Enter is gated the same way.
-                // If we still get here, toast instead of silently no-op.
-                if full.is_empty() || rename_validate_name(&full).is_err() {
-                    app.toasts.error("Invalid name");
-                    return;
-                }
-                if let Some(r) = app.session.ready_mut() {
-                    let unchanged = r
-                        .workspace
-                        .files
-                        .read()
-                        .unwrap()
-                        .get_by_id(id)
-                        .is_some_and(|f| f.name == full);
-                    if unchanged {
-                        return;
-                    }
-                    if rename_name_taken(r, id, &full) {
-                        app.toasts.error("A file with that name already exists");
-                        return;
-                    }
-                    // Core failure lands on workspace.failure_messages → toast in editor.
-                    let update = r.workspace.cfg.get_update_links();
-                    r.workspace
-                        .make_change(Change::Rename { id, name: full }, update);
-                }
+                commit_rename(app, ctx, id, &name, ext.as_deref(), false);
             }
+        }
+        A::UndoLastRename => {
+            undo_last_rename(app);
         }
         A::OpenAcceptShare { id, name } => {
             let dest = app
@@ -535,6 +635,33 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                         Err(e) => {
                             app.toasts.error(format!("Couldn’t accept share: {e}"));
                         }
+                    }
+                }
+            }
+        }
+        A::AcceptShareToNewFolder { id, share_name, parent, folder_name } => {
+            app.modal = None;
+            let trimmed = folder_name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(r) = app.session.ready_mut() {
+                match r.workspace.core.create_file(trimmed, &parent, FileType::Folder) {
+                    Ok(folder) => match r.workspace.core.create_file(
+                        &share_name,
+                        &folder.id,
+                        FileType::Link { target: id },
+                    ) {
+                        Ok(_) => {
+                            r.expanded.insert(parent);
+                            r.expanded.insert(folder.id);
+                        }
+                        Err(e) => {
+                            app.toasts.error(format!("Couldn’t accept share: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        app.toasts.error(format!("Couldn’t create folder: {e}"));
                     }
                 }
             }
@@ -734,10 +861,37 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::Import => import_pick(app, ctx),
         A::ImportPaths { paths, parent } => {
-            open_import_parent_sheet(app, ctx, paths);
-            apply(app, ctx, A::ImportParentSelect(parent));
+            start_import_tray(app, ctx, paths, Some(parent));
         }
-        A::OpenImportParent { paths } => open_import_parent_sheet(app, ctx, paths),
+        A::OpenImportParent { paths } => {
+            start_import_tray(app, ctx, paths, None);
+        }
+        A::ImportTraySetReplace { path, replace } => {
+            if let Some(super::ImportTrayState::Conflicts { replace: map, .. }) = &mut app.import_tray {
+                map.insert(path, replace);
+            }
+        }
+        A::ImportTrayConfirm => {
+            if let Some(super::ImportTrayState::Conflicts { mut plan, replace, .. }) =
+                app.import_tray.take()
+            {
+                for entry in &mut plan.plan.entries {
+                    if matches!(entry.action, lb::service::import_export::Action::Replace(_)) {
+                        let do_replace = replace.get(&entry.disk_path).copied().unwrap_or(false);
+                        entry.skip = !do_replace;
+                    }
+                }
+                let updated = plan.plan.summary();
+                if updated.new + updated.changed == 0 {
+                    app.toasts.info("Kept existing files — nothing imported.");
+                } else {
+                    import_plan(app, ctx, plan);
+                }
+            }
+        }
+        A::ImportTrayCancel => {
+            app.import_tray = None;
+        }
         A::ImportParentSelect(id) => {
             if let Some(Modal::ImportParent { dest, .. }) = &mut app.modal {
                 *dest = Some(id);
@@ -809,28 +963,42 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 replan_import(app, ctx);
             }
         }
-        A::OpenSearch(_search_type) => {
+        A::OpenSearch(search_type) => {
             app.workspace_view = None;
             app.sidebar_focused = false;
             app.folder_view.focus_search = true;
             app.folder_view.preview_active = false;
+            // Sidebar "Search vault" / `⌘K` "Search Vault…" passes `None` → always vault-wide.
+            let vault_wide = search_type.is_none();
+            if vault_wide {
+                app.folder_view.scope_cleared = true;
+            }
             let already_browse = app.session.ready().is_some_and(|r| {
                 matches!(r.workspace.current_dest(), Some(Destination::Search(_)))
             });
             if !already_browse {
-                let scope_path = app
-                    .session
-                    .ready()
-                    .map(|r| {
-                        let files = r.workspace.files.read().unwrap();
-                        let root = files.root().id;
-                        r.workspace
-                            .current_tab_id()
-                            .and_then(|id| files.get_by_id(id))
-                            .map(|f| if f.parent == root { String::new() } else { files.path(f.parent) })
-                            .unwrap_or_default()
-                    })
-                    .unwrap_or_default();
+                let scope_path = if vault_wide {
+                    String::new()
+                } else {
+                    app.session
+                        .ready()
+                        .map(|r| {
+                            let files = r.workspace.files.read().unwrap();
+                            let root = files.root().id;
+                            r.workspace
+                                .current_tab_id()
+                                .and_then(|id| files.get_by_id(id))
+                                .map(|f| {
+                                    if f.parent == root {
+                                        String::new()
+                                    } else {
+                                        files.path(f.parent)
+                                    }
+                                })
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default()
+                };
                 if let Some(r) = app.session.ready_mut() {
                     r.workspace.open_browse_tab(
                         workspace_rs::search::BrowseMode::Folder,
@@ -1089,14 +1257,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::Create => {
-            // Sidebar Create / ⌘N — open tab (not tree selection).
-            open_create_sheet(app, ctx, None, None, false);
+            // C1: Instant Create + Inline Title — creates immediately in the active folder context.
+            instant_create(app, ctx, None, None, CreateKind::Note);
         }
         A::OpenCreateKind(kind) => {
-            open_create_sheet(app, ctx, None, None, kind == CreateKind::Folder);
-            if kind != CreateKind::Note && kind != CreateKind::Folder {
-                apply(app, ctx, A::CreateSetKind(kind));
-            }
+            instant_create(app, ctx, None, None, kind);
         }
         A::OpenWorkspaceView(view) => {
             app.workspace_view = None;
@@ -1267,6 +1432,261 @@ fn create_sheet_plan(
     CreateSheetPlan { loc, parent, alongside, chosen }
 }
 
+/// `C1` Instant Create + Inline Title: creates the document or folder immediately in the
+/// active folder context, opens it, starts inline title edit in the Universal Object Bar,
+/// and shows a quiet `"Created in <folder>"` + `[Move…]` toast only when created outside
+/// an explicit folder view.
+fn instant_create(
+    app: &mut ShellApp, ctx: &Context, explicit_folder: Option<Uuid>, alongside_file: Option<Uuid>,
+    kind: CreateKind,
+) {
+    let (parent_id, parent_label, in_explicit_folder) = {
+        let Some(r) = app.session.ready() else {
+            return;
+        };
+        let files = r.workspace.files.read().unwrap();
+        let root = files.root().id;
+
+        let active_folder_tab: Option<Uuid> = match r.workspace.current_dest() {
+            Some(Destination::Search(st))
+                if st.browse == workspace_rs::search::BrowseMode::Folder =>
+            {
+                if st.scope_path.is_empty() {
+                    Some(root)
+                } else {
+                    files.by_path(&st.scope_path).map(|f| f.id).or(Some(root))
+                }
+            }
+            _ => None,
+        };
+
+        let (pid, explicit) = if let Some(f) = explicit_folder {
+            (f, true)
+        } else if let Some(f) = active_folder_tab {
+            (f, true)
+        } else if let Some((p, _)) = alongside_file
+            .and_then(|id| file_alongside(r, id))
+            .or_else(|| open_doc_alongside(r))
+        {
+            (p, false)
+        } else {
+            (root, false)
+        };
+
+        let lbl = if pid == root {
+            "Home".to_owned()
+        } else {
+            files
+                .get_by_id(pid)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "Home".to_owned())
+        };
+        (pid, lbl, explicit)
+    };
+
+    let stem = suggested_create_name(app, Some(parent_id), kind);
+    let is_folder = kind == CreateKind::Folder;
+    let full_name = match kind.ext() {
+        Some(ext) if !stem.ends_with(ext) => format!("{stem}{ext}"),
+        _ => stem.clone(),
+    };
+
+    let created = {
+        let Some(r) = app.session.ready_mut() else {
+            return;
+        };
+        let file_type = if is_folder { FileType::Folder } else { FileType::Document };
+        let update = r.workspace.cfg.get_update_links();
+        r.workspace
+            .create_file_at(parent_id, &full_name, file_type, update)
+    };
+
+    match created {
+        Ok(file) => {
+            if let Some(r) = app.session.ready_mut() {
+                note_files_changed(r);
+                r.expanded.insert(parent_id);
+                r.select_only(file.id);
+                if !is_folder {
+                    r.workspace.open_file(file.id, true, false);
+                    if let Some(md) = r.workspace.current_tab_markdown_mut() {
+                        md.surrender_focus(ctx);
+                    }
+                }
+            }
+            if is_folder {
+                open_folder_in_tab(app, file.id, false);
+            } else {
+                app.workspace_view = None;
+            }
+            let (edit_stem, ext) = rename_split_stem_ext(&file.name, is_folder);
+            app.inline_rename = Some(super::InlineRenameState {
+                id: file.id,
+                stem: edit_stem,
+                ext,
+                need_focus: true,
+                from_create: true,
+            });
+            if !in_explicit_folder {
+                app.toasts.info_action(
+                    format!("Created in {parent_label}"),
+                    "Move…",
+                    A::OpenMove(vec![file.id]),
+                );
+            }
+        }
+        Err(e) => {
+            app.toasts.error(format!("Couldn’t create: {e}"));
+        }
+    }
+}
+
+/// Commit a rename (`R1`), snapshotting any rewritten wiki-link documents (preferring v3
+/// `DocHistory` entry counts with byte-snapshot fallback for v1/v2 docs) and popping a
+/// calm `[Undo]` toast.
+fn commit_rename(
+    app: &mut ShellApp, ctx: &Context, id: Uuid, raw_stem: &str, ext: Option<&str>,
+    from_create: bool,
+) {
+    let full = rename_join_name(raw_stem.trim(), ext);
+    if full.is_empty() || rename_validate_name(&full).is_err() {
+        if !from_create {
+            app.toasts.error("Invalid name");
+        }
+        return;
+    }
+
+    let rename_result = {
+        let Some(r) = app.session.ready_mut() else {
+            return;
+        };
+        let old_name = r
+            .workspace
+            .files
+            .read()
+            .unwrap()
+            .get_by_id(id)
+            .map(|f| f.name.clone());
+        let Some(old_name) = old_name else {
+            return;
+        };
+        if old_name == full {
+            // Focus drops cleanly into the new note body after accepting default name.
+            let _ = ctx;
+            return;
+        }
+        if rename_name_taken(r, id, &full) {
+            app.toasts.error("A file with that name already exists");
+            return;
+        }
+
+        let update = r.workspace.cfg.get_update_links();
+        let change = Change::Rename { id, name: full.clone() };
+        let plan = r.workspace.link_plan(&change);
+        let mended_count = if update { plan.mends.len() } else { 0 };
+        let rewritten_docs: Vec<super::RenameUndoDoc> = if update {
+            plan.mended_notes()
+                .into_iter()
+                .filter_map(|doc_id| {
+                    let prev_v3_entries = r
+                        .workspace
+                        .core
+                        .doc_history(doc_id)
+                        .ok()
+                        .filter(|h| !h.entries.is_empty())
+                        .map(|h| h.entries.len());
+                    let fallback_bytes = r
+                        .workspace
+                        .core
+                        .read_document(doc_id)
+                        .unwrap_or_default();
+                    Some(super::RenameUndoDoc { id: doc_id, prev_v3_entries, fallback_bytes })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        r.workspace.make_change(change, update);
+        note_files_changed(r);
+        Some((old_name, mended_count, rewritten_docs))
+    };
+
+    if let Some((old_name, mended_count, rewritten_docs)) = rename_result {
+        app.last_rename_undo = Some(super::RenameUndo { id, old_name, rewritten_docs });
+        if !from_create || mended_count > 0 {
+            let msg = if mended_count > 0 {
+                format!(
+                    "Renamed · updated {} {}",
+                    mended_count,
+                    if mended_count == 1 { "link" } else { "links" }
+                )
+            } else {
+                format!("Renamed to \"{}\"", crate::components::display_file_name(&full))
+            };
+            app.toasts.info_action(msg, "Undo", A::UndoLastRename);
+        }
+    }
+}
+
+/// Invert a sequence of `DocHistory` edit slices on `content` in reverse order.
+fn rewind_edit_slices<'a>(
+    content: &[u8], slices: impl DoubleEndedIterator<Item = &'a [lb::io::documents::history::Edit]>,
+) -> Option<Vec<u8>> {
+    let mut buf = content.to_vec();
+    for edits in slices.rev() {
+        for edit in edits.iter().rev() {
+            let end = edit.at.checked_add(edit.inserted.len())?;
+            if end > buf.len() || &buf[edit.at..end] != edit.inserted.as_slice() {
+                return None;
+            }
+            buf.splice(edit.at..end, edit.removed.iter().copied());
+        }
+    }
+    Some(buf)
+}
+
+/// Invert `hist.entries[target_len..]` on `hist.content` to recover the exact document
+/// bytes before the rewrite straight from v3 `DocHistory`.
+fn rewind_doc_history_to(
+    hist: &lb::io::documents::history::DocHistory, target_len: usize,
+) -> Option<Vec<u8>> {
+    if hist.entries.len() <= target_len {
+        return None;
+    }
+    rewind_edit_slices(
+        &hist.content,
+        hist.entries[target_len..].iter().map(|e| e.edits.as_slice()),
+    )
+}
+
+fn undo_last_rename(app: &mut ShellApp) {
+    let Some(undo) = app.last_rename_undo.take() else {
+        return;
+    };
+    let display = crate::components::display_file_name(&undo.old_name).to_owned();
+    if let Some(r) = app.session.ready_mut() {
+        r.workspace
+            .make_change(Change::Rename { id: undo.id, name: undo.old_name.clone() }, false);
+        for doc in &undo.rewritten_docs {
+            let restored = doc
+                .prev_v3_entries
+                .and_then(|target_len| {
+                    r.workspace
+                        .core
+                        .doc_history(doc.id)
+                        .ok()
+                        .and_then(|h| rewind_doc_history_to(&h, target_len))
+                })
+                .unwrap_or_else(|| doc.fallback_bytes.clone());
+            let _ = r.workspace.core.write_document(doc.id, &restored);
+        }
+        note_files_changed(r);
+    }
+    app.toasts.info(format!("Restored \"{display}\""));
+}
+
+#[allow(dead_code)]
 fn open_create_sheet(
     app: &mut ShellApp, ctx: &Context, folder: Option<Uuid>, alongside_file: Option<Uuid>,
     prefer_folder: bool,
@@ -1955,8 +2375,97 @@ fn import_pick(app: &mut ShellApp, ctx: &Context) {
     spawn_native_dialog(app, ctx, move || NativeDialogResult::Import(pick()));
 }
 
+/// Start `I2` non-blocking Transfer Tray planning in the background without opening a modal.
+/// Clean drops/imports start automatically; colliding files surface inline Replace / Keep
+/// rows in the bottom-right Transfer Tray; over-cap imports fall back to the capacity sheet.
+fn start_import_tray(
+    app: &mut ShellApp, ctx: &Context, paths: Vec<PathBuf>, explicit_dest: Option<Uuid>,
+) {
+    let Some((core, status, dest, dest_label)) = app.session.ready().map(|r| {
+        let dest = explicit_dest.unwrap_or_else(|| dest_folder_for_import(r));
+        let files = r.workspace.files.read().unwrap();
+        let root = files.root().id;
+        let lbl = if dest == root {
+            "Home".to_owned()
+        } else {
+            files
+                .get_by_id(dest)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "Home".to_owned())
+        };
+        (r.workspace.core.clone(), r.status.clone(), dest, lbl)
+    }) else {
+        return;
+    };
+    app.import_after_upgrade = None;
+    let rx = workspace_rs::import::plan_in_background(core, paths.clone(), dest, status, ctx.clone());
+    app.import_tray = Some(super::ImportTrayState::Planning { dest, dest_label, paths, rx });
+}
+
+/// Poll background `I2` Transfer Tray planning and either start clean imports immediately,
+/// reveal inline collision rows, or escalate over-cap imports to the upgrade sheet.
+pub(crate) fn poll_import_tray(app: &mut ShellApp, ctx: &Context) {
+    let finished = match &app.import_tray {
+        Some(super::ImportTrayState::Planning { rx, .. }) => rx.try_recv().ok(),
+        _ => None,
+    };
+    let Some(res) = finished else {
+        return;
+    };
+    let Some(super::ImportTrayState::Planning { dest, dest_label, paths, .. }) =
+        app.import_tray.take()
+    else {
+        return;
+    };
+
+    match res {
+        Err(e) => {
+            eprintln!("import plan: {e}");
+            app.toasts.error("The import couldn’t be read.");
+        }
+        Ok(plan) => {
+            if plan.over_cap().is_some() {
+                // Escalate over-cap imports to the full capacity/skip/upgrade modal.
+                app.modal = Some(Modal::ImportParent {
+                    paths,
+                    dest: Some(dest),
+                    plan: Some(plan),
+                    planning: None,
+                });
+                return;
+            }
+            if plan.writes() == 0 {
+                let msg = if plan.found_anything() {
+                    "Already up to date."
+                } else {
+                    "Nothing to import."
+                };
+                app.toasts.info(msg);
+                return;
+            }
+            let collisions: std::collections::HashMap<PathBuf, bool> = plan
+                .plan
+                .entries
+                .iter()
+                .filter(|e| matches!(e.action, lb::service::import_export::Action::Replace(_)))
+                .map(|e| (e.disk_path.clone(), false))
+                .collect();
+            if collisions.is_empty() {
+                import_plan(app, ctx, plan);
+            } else {
+                app.import_tray = Some(super::ImportTrayState::Conflicts {
+                    plan,
+                    dest_label,
+                    replace: collisions,
+                });
+            }
+        }
+    }
+}
+
 /// Open the Import folder-picker sheet. Seeds `dest` from tree selection
 /// (folder, or parent of a selected file), then the open tab, then home.
+#[allow(dead_code)]
 fn open_import_parent_sheet(app: &mut ShellApp, ctx: &Context, paths: Vec<PathBuf>) {
     let dest = app.session.ready().map(dest_folder_for_import);
     ctx.data_mut(|d| {
@@ -2128,6 +2637,22 @@ mod import_dest_tests {
     fn home_when_no_context() {
         let (root, _, _) = ids();
         assert_eq!(import_dest_id(root, None, None), root);
+    }
+}
+
+#[cfg(test)]
+mod rename_undo_tests {
+    #[test]
+    fn rewind_doc_history_to_inverts_rename_link_mend_cleanly() {
+        use lb::io::documents::history::Edit;
+        let orig = b"See [[Old Name]] for details.\n".to_vec();
+        let after = b"See [[New Name]] for details.\n".to_vec();
+        let edits = vec![Edit {
+            at: 6,
+            removed: b"Old Name".to_vec(),
+            inserted: b"New Name".to_vec(),
+        }];
+        assert_eq!(super::rewind_edit_slices(&after, std::iter::once(edits.as_slice())), Some(orig));
     }
 }
 

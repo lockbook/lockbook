@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{fs, io, path::PathBuf};
 
 use crate::components::{ModePreference, ThemeFamily};
@@ -30,6 +30,8 @@ pub struct Settings {
     pub show_formatting_bar: bool,
     /// Desktop-pinned folder ids (merged with `lb-rs`'s document pins in the sidebar).
     pub pinned_folders: Vec<lb::Uuid>,
+    /// Local archive fallback for legacy v1/v2 metas (v3 metas persist `is_archived` natively).
+    pub local_archived: BTreeSet<lb::Uuid>,
     /// User keyboard shortcut overrides (`None` unbinds a default).
     pub keymap: BTreeMap<CommandId, Option<KeyChord>>,
     pub zen_mode: bool, // hide side panel and maximize the content workspace
@@ -104,6 +106,7 @@ impl Default for Settings {
             collapsed_sidebar: CollapsedSidebarStyle::default(),
             show_formatting_bar: false,
             pinned_folders: Vec::new(),
+            local_archived: BTreeSet::new(),
             keymap: BTreeMap::new(),
             path: "".to_string(),
             zen_mode: false,

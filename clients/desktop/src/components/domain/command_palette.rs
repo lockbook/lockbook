@@ -12,7 +12,7 @@ use egui::{
 use crate::components::ds::{
     DesktopDs,
     kit::button::SurfaceGround,
-    kit::input::{InputSize, TextInput, measure_kbd},
+    kit::input::{InputSize, TextInput},
     kit::scroll::{Edge, Extent, ScrollView},
     kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
@@ -253,20 +253,25 @@ pub fn show(
                         egui::Frame::new()
                             .inner_margin(Margin { left: 10, right: 0, top: 0, bottom: 0 })
                             .show(ui, |ui| {
-                                ui.horizontal_centered(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                                    let pill_w = paint_scope_pill(ui, ds, &target_label);
-                                    let edit_w = (card_w - 10.0 - pill_w - 2.0).max(100.0);
-                                    let _ = TextInput::new(&ds.cs, el, ds.input, &mut state.query)
-                                        .id(input_id)
-                                        .size(InputSize::Command)
-                                        .ground(SurfaceGround::Chrome)
-                                        .borderless(true)
-                                        .clearable(true)
-                                        .hint("Type an action…")
-                                        .request_focus(req_focus)
-                                        .show(ui, edit_w);
-                                });
+                                // Fixed-height row so an unbounded `Area` never expands to full viewport height.
+                                ui.allocate_ui_with_layout(
+                                    vec2((card_w - 10.0).max(120.0), InputSize::Command.height()),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                                        let pill_w = paint_scope_pill(ui, ds, &target_label);
+                                        let edit_w = (card_w - 10.0 - pill_w - 2.0).max(100.0);
+                                        let _ = TextInput::new(&ds.cs, el, ds.input, &mut state.query)
+                                            .id(input_id)
+                                            .size(InputSize::Command)
+                                            .ground(SurfaceGround::Chrome)
+                                            .borderless(true)
+                                            .clearable(true)
+                                            .hint("Type an action…")
+                                            .request_focus(req_focus)
+                                            .show(ui, edit_w);
+                                    },
+                                );
                             });
                     }
                     if state.query != prev_query {
@@ -551,11 +556,23 @@ fn paint_command_row(
         x += 22.0;
     }
 
-    // Reserve right edge for shortcut badge.
+    // Reserve right edge for shortcut badge (measure the actual formatted chord so
+    // Linux `Ctrl+Shift+T` labels never truncate).
     let mut right_x = rect.right() - 10.0;
     if let Some(kbd) = keymap.label(item.command.id) {
-        let tokens = crate::components::ds::kit::button::shortcut_tokens(&kbd);
-        let kbd_w = measure_kbd(ui, ds.el().kbd, &tokens, ROW_H);
+        let (ksh, km) = prepare_custom(
+            ui.ctx(),
+            &kbd,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            140.0,
+            1,
+            true,
+            false,
+        );
+        let kbd_w = (km.box_rect.width() + 10.0).ceil().max(22.0);
         let kbd_rect = Rect::from_min_size(
             pos2(right_x - kbd_w, rect.center().y - 9.0),
             vec2(kbd_w, 18.0),
@@ -570,18 +587,6 @@ fn paint_command_row(
             CornerRadius::same(4),
             Stroke::new(1.0, ds.cs.neutral.border_subtle()),
             StrokeKind::Inside,
-        );
-        let (ksh, km) = prepare_custom(
-            ui.ctx(),
-            &kbd,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
-            ds.cs.neutral.text_low(),
-            kbd_w,
-            1,
-            true,
-            false,
         );
         paint_on_baseline(
             ui.painter(),

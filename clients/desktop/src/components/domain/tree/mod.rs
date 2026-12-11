@@ -585,6 +585,25 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         ready.expanded.insert(root);
         let mut flat = Vec::new();
         flatten(&*files, &ready.expanded, root, 0, &mut flat, true);
+        // Hide archived items (and any descendants of an archived folder) from the main tree.
+        let mut filtered = Vec::with_capacity(flat.len());
+        let mut skip_depth: Option<usize> = None;
+        for row in flat {
+            if let Some(d) = skip_depth {
+                if row.depth > d {
+                    continue;
+                }
+                skip_depth = None;
+            }
+            let archived = app.settings.local_archived.contains(&row.id)
+                || files.get_by_id(row.id).is_some_and(|f| f.is_archived);
+            if archived {
+                skip_depth = Some(row.depth);
+                continue;
+            }
+            filtered.push(row);
+        }
+        let flat = filtered;
         ready.nav_order = flat.iter().map(|r| r.id).collect();
         (root, flat)
     };
@@ -1078,6 +1097,7 @@ fn paint_row(
                 "share" => queue.push(Action::OpenShare(row.id)),
                 "copy_link" => queue.push(Action::CopyLink(Place::new(Destination::File(row.id)))),
                 "export" => queue.push(Action::Export(targets.clone())),
+                "archive" => queue.push(Action::ArchiveFiles(targets.clone())),
                 "delete" => queue.push(Action::OpenDelete(targets.clone())),
                 _ => {}
             }
@@ -1174,6 +1194,13 @@ fn build_tree_row_menu(
             None,
         ));
     } else {
+        entries.push(MenuEntry::item(
+            "archive",
+            Some(phosphor::FOLDER_MINUS),
+            true,
+            "Archive",
+            Some(if cfg!(target_os = "macos") { "⌫" } else { "Bksp" }),
+        ));
         entries.push(MenuEntry::danger("delete", Some(phosphor::TRASH), "Delete…", None));
     }
     entries

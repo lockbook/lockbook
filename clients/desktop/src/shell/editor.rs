@@ -197,6 +197,8 @@ pub fn show(
 
     let sidebar_open = app.sidebar_open;
     let show_formatting_bar = app.settings.show_formatting_bar;
+    let overlay_blocks_keyboard =
+        app.modal.is_some() || app.command_palette.open || app.inline_rename.is_some();
     let failures = {
         let Some(ready) = app.session.ready_mut() else {
             return;
@@ -209,9 +211,40 @@ pub fn show(
         ready.workspace.trackpad_history_swipe = trackpad_history_swipe();
         ready.workspace.focused_parent = ready.workspace.current_tab_id();
 
+        // When a modal sheet or the command palette is open, hide keyboard / text /
+        // clipboard events from the underlying workspace editor so typing in the
+        // overlay never leaks into the open document, then restore events immediately
+        // afterward so overlays rendered later in the pass (e.g. `⌘K`) still read them.
+        let saved_events = if overlay_blocks_keyboard {
+            ui.ctx().input_mut(|i| {
+                let mut kept = Vec::with_capacity(i.events.len());
+                let mut withheld = Vec::new();
+                for ev in i.events.drain(..) {
+                    match ev {
+                        egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Cut
+                        | egui::Event::Copy
+                        | egui::Event::Ime(_) => withheld.push(ev),
+                        other => kept.push(other),
+                    }
+                }
+                i.events = kept;
+                withheld
+            })
+        } else {
+            Vec::new()
+        };
+
         let (out, _) = place_at(ui, workspace_rect, Layout::top_down(Align::Min), |ui| {
             ready.workspace.show(ui)
         });
+
+        if !saved_events.is_empty() {
+            ui.ctx().input_mut(|i| i.events.extend(saved_events));
+        }
+
         claim(ui, rest);
 
         if out.file_cache_updated {

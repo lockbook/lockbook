@@ -1058,7 +1058,7 @@ fn paint_composer_dock(
             let f_tip = match &dir {
                 Some(d) if begun => format!("Session folder: {}", d.display()),
                 Some(d) => format!("Will run in {}", d.display()),
-                None => "Choose the folder on this device where the harness runs".into(),
+                None => "Choose folder where the harness runs".into(),
             };
             ds::show_tooltip(ui.ctx(), ds, &f_resp, &f_tip, None);
             if f_resp.clicked() {

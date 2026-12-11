@@ -294,25 +294,19 @@ pub(crate) fn show_move(
     app: &ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>, ids: &[Uuid],
     dest: Option<Uuid>, _unused: bool,
 ) {
-    // Identity lives in the summary under the tree (create/delete style), not a
-    // second title line — keeps the plate quiet while selection is clear.
-    folder_picker_sheet(
+    let subject = match ids {
+        [one] => format!("\"{}\"", super::sheets::file_name(app, *one)),
+        many => format!("{} items", many.len()),
+    };
+    show_fuzzy_destination_palette(
         app,
         ctx,
         t,
         queue,
-        "shell_move",
-        "Move",
-        "",
-        // Same register as create location (“Choose a folder for the new file.”)
-        // — concrete noun + purpose, not abstract “destination”.
-        "Choose a folder to move to.",
-        "Move",
+        "shell_move_palette",
+        &format!("Move {subject} to…"),
         dest,
-        ids,
-        FolderPickKind::Move,
-        None,
-        false,
+        FuzzyMoveTarget::Move(ids),
     );
 }
 
@@ -320,25 +314,472 @@ pub(crate) fn show_accept_share(
     app: &ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>, id: Uuid, name: &str,
     dest: Option<Uuid>,
 ) {
-    // Identity only in the commit summary (Move-style) — no subject under title.
-    folder_picker_sheet(
+    let shown = display_file_name(name);
+    show_fuzzy_destination_palette(
         app,
         ctx,
         t,
         queue,
-        "shell_accept",
-        "Save",
-        name, // summary only; not painted as a second title line
-        // Parallel Move / Create: concrete folder + purpose.
-        "Choose a folder to save into.",
-        "Save",
+        "shell_accept_palette",
+        &format!("Save \"{shown}\" to…"),
         dest,
-        &[],
-        FolderPickKind::AcceptShare,
-        None,
-        false,
+        FuzzyMoveTarget::AcceptShare { id, name },
     );
-    let _ = id;
+}
+
+enum FuzzyMoveTarget<'a> {
+    Move(&'a [Uuid]),
+    AcceptShare { id: Uuid, name: &'a str },
+}
+
+#[derive(Clone)]
+struct FolderCandidate {
+    id: Uuid,
+    label: String,
+    parent_trail: String,
+    search_text: String,
+    is_root: bool,
+}
+
+/// M1 Fuzzy Destination Palette — reuses `⌘K` muscle memory for Move & filing incoming shares,
+/// with fuzzy folder path matching, keyboard navigation, and inline `+ New folder` creation.
+#[allow(clippy::too_many_arguments)]
+fn show_fuzzy_destination_palette(
+    app: &ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>, key: &'static str,
+    placeholder: &str, initial_dest: Option<Uuid>, target: FuzzyMoveTarget<'_>,
+) {
+    use crate::components::ds::{
+        self, DesktopDs,
+        kit::button::SurfaceGround,
+        kit::elements::paint_icon_centered,
+        kit::file_icons::{FileIcon, FileIconVariant, paint_file_icon},
+        kit::input::{InputSize, TextInput},
+        kit::scroll::{Edge, Extent, ScrollView},
+        kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
+    };
+    use crate::components::phosphor;
+    use egui::{Align2, Color32, CornerRadius, Key, Modifiers, Sense, Stroke, StrokeKind, pos2, vec2};
+
+    let ds = DesktopDs::resolve(ctx);
+    let el = ds.el();
+
+    let layer = egui::LayerId::new(Order::Foreground, Id::unique(key));
+    if sheet_dim(ctx, Id::unique((key, "dim")), layer) {
+        clear_fuzzy_palette_state(ctx, key);
+        queue.push(A::CloseModal);
+        return;
+    }
+
+    let query_id = Id::unique((key, "query"));
+    let idx_id = Id::unique((key, "idx"));
+    let focus_id = Id::unique((key, "need_focus"));
+
+    let mut query: String = ctx.data(|d| d.get_temp(query_id)).unwrap_or_default();
+    let mut selected_idx: usize = ctx.data(|d| d.get_temp(idx_id)).unwrap_or(0);
+    let need_focus: bool = ctx.data(|d| d.get_temp(focus_id)).unwrap_or(true);
+
+    // Collect valid destination folders (excluding moved folders & their descendants to prevent cycles).
+    let (root_id, candidates) = {
+        let Some(r) = app.session.ready() else {
+            return;
+        };
+        let files = r.workspace.files.read().unwrap();
+        let root_id = files.root().id;
+        let excluded: std::collections::HashSet<Uuid> = match target {
+            FuzzyMoveTarget::Move(ids) => {
+                let mut ex = std::collections::HashSet::new();
+                for &id in ids {
+                    ex.insert(id);
+                    for d in files.descendents(id) {
+                        ex.insert(d.id);
+                    }
+                }
+                ex
+            }
+            FuzzyMoveTarget::AcceptShare { .. } => std::collections::HashSet::new(),
+        };
+
+        let mut folders: Vec<FolderCandidate> = Vec::new();
+        for f in files.iter_files() {
+            if !f.is_folder() || excluded.contains(&f.id) || app.is_archived_file(f) {
+                continue;
+            }
+            let is_root = f.id == root_id;
+            if is_root {
+                folders.push(FolderCandidate {
+                    id: f.id,
+                    label: "Home".to_owned(),
+                    parent_trail: String::new(),
+                    search_text: "home root".to_owned(),
+                    is_root: true,
+                });
+            } else {
+                let raw = files.path(f.id);
+                let trimmed = raw.trim_matches('/');
+                let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+                let label = segs.last().copied().unwrap_or(f.name.as_str()).to_owned();
+                let parent_trail = if segs.len() <= 1 {
+                    "Home".to_owned()
+                } else {
+                    segs[..segs.len() - 1].join(" / ")
+                };
+                let search_text = if segs.is_empty() {
+                    label.clone()
+                } else {
+                    segs.join(" / ")
+                };
+                folders.push(FolderCandidate {
+                    id: f.id,
+                    label,
+                    parent_trail,
+                    search_text,
+                    is_root: false,
+                });
+            }
+        }
+        folders.sort_by(|a, b| {
+            b.is_root
+                .cmp(&a.is_root)
+                .then_with(|| a.search_text.to_ascii_lowercase().cmp(&b.search_text.to_ascii_lowercase()))
+        });
+        (root_id, folders)
+    };
+
+    let q_trim = query.trim();
+    let mut matched: Vec<FolderCandidate> = if q_trim.is_empty() {
+        // Put initial_dest (current parent) & Home at the top when empty.
+        let mut list = candidates;
+        if let Some(pref) = initial_dest {
+            if let Some(pos) = list.iter().position(|c| c.id == pref) {
+                let item = list.remove(pos);
+                list.insert(0, item);
+            }
+        }
+        list
+    } else {
+        let mut scored: Vec<(i32, FolderCandidate)> = candidates
+            .into_iter()
+            .filter_map(|c| {
+                let s_lbl = super::commands::fuzzy_score(q_trim, &c.label);
+                let s_path = (super::commands::fuzzy_score(q_trim, &c.search_text) * 4) / 5;
+                let score = s_lbl.max(s_path);
+                (score > 0).then_some((score, c))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.search_text.cmp(&b.1.search_text)));
+        scored.into_iter().map(|(_, c)| c).collect()
+    };
+    matched.truncate(40);
+
+    // Inline "+ New folder <query>" option when query is a valid folder name not already exact-matched.
+    let new_folder_name = (!q_trim.is_empty()
+        && !q_trim.contains('/')
+        && !matched.iter().any(|c| c.label.eq_ignore_ascii_case(q_trim)))
+    .then(|| q_trim.to_owned());
+    let total_rows = matched.len() + usize::from(new_folder_name.is_some());
+    if total_rows > 0 {
+        selected_idx = selected_idx.min(total_rows - 1);
+    } else {
+        selected_idx = 0;
+    }
+
+    // Keyboard nav inside the palette.
+    if total_rows > 0 {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            selected_idx = (selected_idx + 1) % total_rows;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            selected_idx = (selected_idx + total_rows - 1) % total_rows;
+        }
+    }
+    let enter_pressed = ctx.input_mut(|i| {
+        i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::COMMAND, Key::Enter)
+    });
+
+    let mut commit_existing: Option<Uuid> = None;
+    let mut commit_new_folder: Option<(Uuid, String)> = None;
+    if enter_pressed && total_rows > 0 {
+        if let Some(cand) = matched.get(selected_idx) {
+            commit_existing = Some(cand.id);
+        } else if let Some(new_name) = &new_folder_name {
+            let parent = matched.first().map(|c| c.id).or(initial_dest).unwrap_or(root_id);
+            commit_new_folder = Some((parent, new_name.clone()));
+        }
+    }
+
+    let screen = ctx.content_rect();
+    let pal_w = (screen.width() - 32.0).clamp(300.0, 440.0);
+    let radius = el.corner.surface_radius().min(12.0);
+    let corners = CornerRadius::same(radius.round() as u8);
+    let bg = el.surface.card_fill(&ds.cs);
+    let stroke = el.overlay_stroke(&ds.cs);
+
+    Area::new(Id::unique(key))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_TOP, vec2(0.0, 84.0))
+        .show(ctx, |ui| {
+            let frame_idx = ui.painter().add(egui::Shape::Noop);
+            let inner = egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(pal_w - 20.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                    let input_id = Id::unique((key, "input"));
+                    let prev_q = query.clone();
+                    let inp_resp = TextInput::new(&ds.cs, el, ds.input, &mut query)
+                        .id(input_id)
+                        .size(InputSize::Compact)
+                        .ground(SurfaceGround::Chrome)
+                        .leading(phosphor::FOLDERS)
+                        .hint(placeholder)
+                        .clearable(true)
+                        .request_focus(need_focus)
+                        .show(ui, pal_w - 20.0);
+                    if need_focus && ui.memory(|m| m.has_focus(inp_resp.edit_id)) {
+                        ui.ctx().data_mut(|d| d.insert_temp(focus_id, false));
+                    }
+                    if query != prev_q {
+                        selected_idx = 0;
+                    }
+
+                    ui.add_space(6.0);
+                    let row_h = 32.0;
+                    let visible = total_rows.clamp(1, 7) as f32;
+                    let list_h = visible * row_h + 4.0;
+                    let list_w = ui.available_width().max(120.0);
+
+                    ScrollView::vertical(&ds.cs, el, Id::unique((key, "scroll")))
+                        .extent(Extent::Fixed(list_h))
+                        .cross(list_w)
+                        .ground(bg)
+                        .edges(Edge::Open, Edge::Open)
+                        .show(ui, |ui, _| {
+                            ui.set_width(list_w);
+                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                            if total_rows == 0 {
+                                let (r, _) = ui.allocate_exact_size(vec2(list_w, row_h), Sense::hover());
+                                let (sh, m) = prepare_custom(
+                                    ui.ctx(),
+                                    "No matching folders",
+                                    TextRole::Ui.size(),
+                                    TextRole::Ui.line_height(),
+                                    Weight::Regular,
+                                    ds.cs.muted_text,
+                                    list_w - 16.0,
+                                    1,
+                                    false,
+                                    false,
+                                );
+                                paint_on_baseline(
+                                    ui.painter(),
+                                    sh,
+                                    m,
+                                    r.left() + 8.0,
+                                    r.center().y + m.ascender_h * 0.5,
+                                );
+                            }
+                            for (i, cand) in matched.iter().enumerate() {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(list_w, row_h), Sense::click());
+                                if resp.hovered() {
+                                    selected_idx = i;
+                                }
+                                let is_sel = i == selected_idx;
+                                if is_sel {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(6),
+                                        ds.cs.accent().ui_bg(),
+                                    );
+                                }
+                                let icon_center = pos2(r.left() + 16.0, r.center().y);
+                                if cand.is_root {
+                                    ds::paint_lockbook_mark(ui, &ds, icon_center, 15.0, !is_sel);
+                                } else {
+                                    let variant = if is_sel {
+                                        FileIconVariant::LayeredSvg
+                                    } else {
+                                        FileIconVariant::LayeredSvgNeutral
+                                    };
+                                    paint_file_icon(
+                                        ui,
+                                        icon_center,
+                                        15.0,
+                                        FileIcon::Folder,
+                                        variant,
+                                        el.file_icon_palette,
+                                        &ds.cs,
+                                    );
+                                }
+
+                                // Trailing muted parent trail
+                                let trail_w = if cand.parent_trail.is_empty() {
+                                    0.0
+                                } else {
+                                    let (t_sh, t_m) = prepare_custom(
+                                        ui.ctx(),
+                                        &cand.parent_trail,
+                                        TextRole::Caption.size(),
+                                        TextRole::Caption.line_height(),
+                                        Weight::Regular,
+                                        ds.cs.muted_text,
+                                        (list_w * 0.42).max(60.0),
+                                        1,
+                                        false,
+                                        false,
+                                    );
+                                    let tw = t_m.box_rect.width();
+                                    paint_on_baseline(
+                                        ui.painter(),
+                                        t_sh,
+                                        t_m,
+                                        r.right() - 8.0 - tw,
+                                        r.center().y + t_m.ascender_h * 0.5,
+                                    );
+                                    tw + 12.0
+                                };
+
+                                let text_w = (list_w - 32.0 - trail_w - 8.0).max(40.0);
+                                let (sh, m) = prepare_custom(
+                                    ui.ctx(),
+                                    &cand.label,
+                                    TextRole::Ui.size(),
+                                    TextRole::Ui.line_height(),
+                                    if is_sel { Weight::Strong } else { Weight::Regular },
+                                    ds.cs.neutral.text_high(),
+                                    text_w,
+                                    1,
+                                    false,
+                                    false,
+                                );
+                                paint_on_baseline(
+                                    ui.painter(),
+                                    sh,
+                                    m,
+                                    r.left() + 30.0,
+                                    r.center().y + m.ascender_h * 0.5,
+                                );
+
+                                if resp.clicked() {
+                                    commit_existing = Some(cand.id);
+                                }
+                            }
+
+                            if let Some(new_name) = &new_folder_name {
+                                let row_i = matched.len();
+                                let parent =
+                                    matched.first().map(|c| c.id).or(initial_dest).unwrap_or(root_id);
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(list_w, row_h), Sense::click());
+                                if resp.hovered() {
+                                    selected_idx = row_i;
+                                }
+                                let is_sel = row_i == selected_idx;
+                                if is_sel {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::same(6),
+                                        ds.cs.accent().ui_bg(),
+                                    );
+                                }
+                                paint_icon_centered(
+                                    ui.painter(),
+                                    pos2(r.left() + 16.0, r.center().y),
+                                    phosphor::FOLDER_PLUS,
+                                    14.5,
+                                    el.icon_style,
+                                    ds.cs.accent().solid(),
+                                );
+                                let label = format!("New folder \"{new_name}\"");
+                                let (sh, m) = prepare_custom(
+                                    ui.ctx(),
+                                    &label,
+                                    TextRole::Ui.size(),
+                                    TextRole::Ui.line_height(),
+                                    Weight::Strong,
+                                    ds.cs.accent().text_low(),
+                                    (list_w - 40.0).max(40.0),
+                                    1,
+                                    false,
+                                    false,
+                                );
+                                paint_on_baseline(
+                                    ui.painter(),
+                                    sh,
+                                    m,
+                                    r.left() + 30.0,
+                                    r.center().y + m.ascender_h * 0.5,
+                                );
+                                if resp.clicked() {
+                                    commit_new_folder = Some((parent, new_name.clone()));
+                                }
+                            }
+                        });
+
+                    // Quiet link-update note for Move when wiki-links are affected.
+                    if let FuzzyMoveTarget::Move(ids) = target {
+                        if let Some(cand) = matched.get(selected_idx) {
+                            let change = Change::Move { ids: ids.to_vec(), to: cand.id };
+                            super::sheet_links::show_link_plan(app, ui, t, queue, &change);
+                        }
+                    }
+                })
+                .response;
+
+            let r = inner.rect;
+            let mut shapes = vec![
+                el.surface.overlay_shadow_shape(r, radius, &ds.cs),
+                egui::Shape::rect_filled(r, corners, bg),
+            ];
+            if stroke != Stroke::NONE {
+                shapes.push(egui::Shape::rect_stroke(r, corners, stroke, StrokeKind::Inside));
+            }
+            ui.painter().set(frame_idx, egui::Shape::Vec(shapes));
+        });
+
+    if let Some(dest_id) = commit_existing {
+        clear_fuzzy_palette_state(ctx, key);
+        match target {
+            FuzzyMoveTarget::Move(_) => {
+                queue.push(A::MoveSelect(dest_id));
+                queue.push(A::ConfirmMove);
+            }
+            FuzzyMoveTarget::AcceptShare { .. } => {
+                queue.push(A::AcceptShareDest(dest_id));
+                queue.push(A::ConfirmAcceptShare);
+            }
+        }
+    } else if let Some((parent, folder_name)) = commit_new_folder {
+        clear_fuzzy_palette_state(ctx, key);
+        match target {
+            FuzzyMoveTarget::Move(ids) => {
+                queue.push(A::MoveToNewFolder { ids: ids.to_vec(), parent, name: folder_name });
+            }
+            FuzzyMoveTarget::AcceptShare { id, name } => {
+                queue.push(A::AcceptShareToNewFolder {
+                    id,
+                    share_name: name.to_owned(),
+                    parent,
+                    folder_name,
+                });
+            }
+        }
+    } else {
+        ctx.data_mut(|d| {
+            d.insert_temp(query_id, query);
+            d.insert_temp(idx_id, selected_idx);
+        });
+    }
+}
+
+pub(crate) fn clear_fuzzy_palette_state(ctx: &egui::Context, key: &'static str) {
+    ctx.data_mut(|d| {
+        d.remove::<String>(Id::unique((key, "query")));
+        d.remove::<usize>(Id::unique((key, "idx")));
+        d.remove::<bool>(Id::unique((key, "need_focus")));
+    });
 }
 
 pub(crate) fn show_decline_share(
@@ -436,6 +877,7 @@ fn kind_is_import(kind: FolderPickKind) -> bool {
     matches!(kind, FolderPickKind::ImportParent)
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 enum FolderPickKind {
     Move,

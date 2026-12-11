@@ -148,12 +148,19 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
     let reserve_add = if app.product_open() { NEW_TAB_BTN_SLOT + 4.0 } else { 0.0 };
     let scroll_w = tab_scroll_w(bar_w, left, right + reserve_add, content_w);
 
-    // Track active tab index so newly opened / switched tabs scroll cleanly into view.
+    // Track active tab index AND strip width so newly opened, switched, or narrowed tabs
+    // stay scrolled cleanly into view.
     let active_idx = tabs.iter().position(|t| t.active);
     let last_active_id = Id::unique("shell_tab_strip_last_active");
+    let last_width_id = Id::unique("shell_tab_strip_last_scroll_w");
     let prev_active: Option<usize> = ui.ctx().data(|d| d.get_temp(last_active_id)).flatten();
-    let active_changed = active_idx.is_some() && active_idx != prev_active;
-    ui.ctx().data_mut(|d| d.insert_temp(last_active_id, active_idx));
+    let prev_scroll_w: f32 = ui.ctx().data(|d| d.get_temp(last_width_id)).unwrap_or(scroll_w);
+    let width_changed = (scroll_w - prev_scroll_w).abs() > 1.0;
+    let scroll_active_into_view = active_idx.is_some() && (active_idx != prev_active || width_changed);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(last_active_id, active_idx);
+        d.insert_temp(last_width_id, scroll_w);
+    });
 
     if tab_count > 0 && scroll_w > 0.5 {
         let scroll_rect = Rect::from_min_size(pos2(mid_left, top_left.y), vec2(scroll_w, HEADER_H));
@@ -187,7 +194,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                         x += TAB_GAP;
                     }
                     let tab_r = Rect::from_min_size(pos2(x, strip_tl.y), vec2(w, HEADER_H));
-                    if active_changed && tab.active {
+                    if scroll_active_into_view && tab.active {
                         ui.scroll_to_rect(tab_r, None);
                     }
                     let (out, _) = place_at(ui, tab_r, Layout::top_down(Align::Min), |ui| {
@@ -198,6 +205,19 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                 }
                 claim(ui, Rect::from_min_size(strip_tl, vec2(content_w.max(1.0), HEADER_H)));
             });
+
+            // Translate vertical mouse-wheel over the tab strip into horizontal scroll.
+            let max_off = (out.content_size.x - scroll_w).max(0.0);
+            if max_off > 0.5 && ui.rect_contains_pointer(scroll_rect) {
+                let wheel = ui.input(|i| i.smooth_scroll_delta);
+                if wheel.y.abs() > 0.5 && wheel.x.abs() < 0.5 {
+                    let next_off = (out.state.clamped_offset().x - wheel.y).clamp(0.0, max_off);
+                    if (next_off - out.state.clamped_offset().x).abs() > 0.25 {
+                        ui.ctx().data_mut(|d| d.insert_temp(tab_edge_scroll_id(), next_off));
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
 
             if DragAndDrop::has_payload_of_type::<TabReorder>(ui.ctx()) {
                 if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {

@@ -111,6 +111,9 @@ struct ContentFileMatch {
 struct MixedSearchState {
     epoch: u64,
     path_searcher: Option<PathSearcher>,
+    /// Cached `ContentSearcher` reused across keystrokes until `files_epoch` changes,
+    /// avoiding repeated full-vault decryption/reads on every typed character.
+    content_searcher: Arc<Mutex<Option<(u64, lb::search::ContentSearcher)>>>,
     last_query: String,
     last_scope: String,
     content_gen: Arc<AtomicU64>,
@@ -123,6 +126,7 @@ impl Default for MixedSearchState {
         Self {
             epoch: u64::MAX,
             path_searcher: None,
+            content_searcher: Arc::new(Mutex::new(None)),
             last_query: String::new(),
             last_scope: String::new(),
             content_gen: Arc::new(AtomicU64::new(0)),
@@ -234,14 +238,23 @@ pub fn show(
 
     let nav_search_kbd = Keymap::with_overrides(&app.settings.keymap).label(CommandId::NavSearch);
     let editor_max_w = editor_column_max_w(app);
+    let (_, header_inner_w) = folder_column_metrics(rect.width(), editor_max_w);
+    let stacked_header = !searching && header_inner_w < 540.0;
 
-    // ── Header + Search Bar (Single Horizon when browsing; compacts cleanly on type!) ──
-    let header_h = if searching { 56.0 } else { 76.0 };
+    // ── Header + Search Bar (Single Horizon when wide; stacks cleanly when narrow; compacts on type!) ──
+    let header_h = if searching {
+        56.0
+    } else if stacked_header {
+        112.0
+    } else {
+        76.0
+    };
     let header_rect = Rect::from_min_size(rect.min, vec2(rect.width(), header_h));
     let body_rect = Rect::from_min_max(pos2(rect.left(), header_rect.bottom()), rect.max);
 
     let search_edit_id = Id::unique("folder_tab_search_input");
     let query_before = next_state.query.clone();
+    let mut search_submitted = false;
 
     let _ = place_at(ui, header_rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(header_rect.width());
@@ -251,8 +264,8 @@ pub fn show(
 
         if !searching {
             let row_r = Rect::from_min_size(
-                pos2(header_rect.left() + h_pad, header_rect.top() + 26.0),
-                vec2(inner_w, 34.0),
+                pos2(header_rect.left() + h_pad, header_rect.top() + if stacked_header { 20.0 } else { 26.0 }),
+                vec2(inner_w, if stacked_header { 80.0 } else { 34.0 }),
             );
             paint_single_horizon_header(
                 app,
@@ -260,6 +273,7 @@ pub fn show(
                 ds,
                 nav_search_kbd.as_deref(),
                 row_r,
+                stacked_header,
                 search_edit_id,
                 &mut next_state,
                 folder_id,
@@ -272,7 +286,7 @@ pub fn show(
                 pos2(header_rect.left() + h_pad, header_rect.top() + 11.0),
                 vec2(inner_w, 34.0),
             );
-            paint_search_bar_row(
+            search_submitted = paint_search_bar_row(
                 app,
                 ui,
                 ds,
@@ -309,6 +323,7 @@ pub fn show(
             ds,
             body_rect,
             search_edit_id.with("edit"),
+            search_submitted,
             &mut next_state,
             root_id,
             folder_id,
@@ -479,31 +494,20 @@ fn paint_split_new_button(
 
 /// Single-horizon header (`L2`): `[Logo] Home` on the left; compact search +
 /// quiet ghost sort/layout controls + split `New note | ▾` button on the right.
+/// When `stacked` is true (narrow viewport), search drops cleanly onto row 2.
 #[allow(clippy::too_many_arguments)]
 fn paint_single_horizon_header(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, nav_search_kbd: Option<&str>, rect: Rect,
-    host_id: Id, state: &mut SearchState, folder_id: Uuid, is_root: bool, title: &str,
-    queue: &mut Vec<Action>,
+    stacked: bool, host_id: Id, state: &mut SearchState, folder_id: Uuid, is_root: bool,
+    title: &str, queue: &mut Vec<Action>,
 ) {
-    let cy = rect.center().y;
+    let row1_h = 34.0;
+    let cy = rect.top() + row1_h * 0.5;
     let mut tx = rect.left();
     if state.browse == BrowseMode::Folder && is_root {
         ds::paint_lockbook_mark(ui, ds, pos2(tx + 11.0, cy), 22.0, false);
         tx += 30.0;
     }
-    let (sh, m) = prepare_custom(
-        ui.ctx(),
-        title,
-        24.0,
-        30.0,
-        Weight::Strong,
-        ds.cs.neutral.text_high(),
-        220.0,
-        1,
-        false,
-        false,
-    );
-    paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
 
     let mut right_edge = rect.right();
     if state.browse == BrowseMode::Folder {
@@ -528,6 +532,17 @@ fn paint_single_horizon_header(
         .id(ui.make_persistent_id("l2_layout_btn"))
         .show(ui)
     });
+    ds::show_tooltip(
+        ui.ctx(),
+        ds,
+        &lay_resp,
+        if app.folder_view.layout == FolderLayout::Grid {
+            "Switch to list view"
+        } else {
+            "Switch to grid view"
+        },
+        None,
+    );
     if activated(&lay_resp) {
         app.folder_view.layout = if app.folder_view.layout == FolderLayout::Grid {
             FolderLayout::List
@@ -543,7 +558,9 @@ fn paint_single_horizon_header(
                 FolderSort::Alphabetical => "A–Z",
                 FolderSort::Recent => "Recent",
             };
-            let sort_w = 60.0;
+            let sort_menu_id = Id::unique("l2_sort_menu");
+            let sort_open = ds::is_popup_open(ui.ctx(), sort_menu_id);
+            let sort_w = 66.0;
             let sort_r = Rect::from_center_size(pos2(right_edge - sort_w * 0.5, cy), vec2(sort_w, 28.0));
             let (sort_resp, _) = place_at(ui, sort_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
                 Button::ghost(&ds.cs, sort_lbl)
@@ -551,15 +568,36 @@ fn paint_single_horizon_header(
                     .size(ButtonSize::Compact)
                     .ground(SurfaceGround::Canvas)
                     .trailing_icon(phosphor::CARET_DOWN)
+                    .selected(sort_open)
                     .id(ui.make_persistent_id("l2_sort_btn"))
                     .show(ui)
             });
             if activated(&sort_resp) {
-                app.folder_view.sort = if app.folder_view.sort == FolderSort::Alphabetical {
-                    FolderSort::Recent
-                } else {
-                    FolderSort::Alphabetical
-                };
+                ds::toggle_popup(ui.ctx(), sort_menu_id, pos2(sort_r.left(), sort_r.bottom() + 4.0), sort_r);
+            }
+            if sort_open {
+                let entries = vec![
+                    MenuEntry::item(
+                        "az",
+                        (app.folder_view.sort == FolderSort::Alphabetical).then_some(phosphor::CHECK),
+                        true,
+                        "Alphabetical (A–Z)",
+                        None,
+                    ),
+                    MenuEntry::item(
+                        "recent",
+                        (app.folder_view.sort == FolderSort::Recent).then_some(phosphor::CHECK),
+                        true,
+                        "Recently modified",
+                        None,
+                    ),
+                ];
+                if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, sort_menu_id, 176.0, &entries) {
+                    app.folder_view.sort = match cmd {
+                        "recent" => FolderSort::Recent,
+                        _ => FolderSort::Alphabetical,
+                    };
+                }
             }
             right_edge = sort_r.left() - 8.0;
         }
@@ -569,6 +607,8 @@ fn paint_single_horizon_header(
                     SharedGroup::Recent => "Recent",
                     SharedGroup::ByPerson => "By person",
                 };
+                let grp_menu_id = Id::unique("l2_shared_grp_menu");
+                let grp_open = ds::is_popup_open(ui.ctx(), grp_menu_id);
                 let grp_w = 88.0;
                 let grp_r = Rect::from_center_size(pos2(right_edge - grp_w * 0.5, cy), vec2(grp_w, 28.0));
                 let (grp_resp, _) = place_at(ui, grp_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
@@ -577,14 +617,36 @@ fn paint_single_horizon_header(
                         .size(ButtonSize::Compact)
                         .ground(SurfaceGround::Canvas)
                         .trailing_icon(phosphor::CARET_DOWN)
+                        .selected(grp_open)
                         .id(ui.make_persistent_id("l2_shared_grp_btn"))
                         .show(ui)
                 });
                 if activated(&grp_resp) {
-                    app.folder_view.shared_group = match app.folder_view.shared_group {
-                        SharedGroup::Recent => SharedGroup::ByPerson,
-                        SharedGroup::ByPerson => SharedGroup::Recent,
-                    };
+                    ds::toggle_popup(ui.ctx(), grp_menu_id, pos2(grp_r.left(), grp_r.bottom() + 4.0), grp_r);
+                }
+                if grp_open {
+                    let entries = vec![
+                        MenuEntry::item(
+                            "recent",
+                            (app.folder_view.shared_group == SharedGroup::Recent).then_some(phosphor::CHECK),
+                            true,
+                            "Recent",
+                            None,
+                        ),
+                        MenuEntry::item(
+                            "person",
+                            (app.folder_view.shared_group == SharedGroup::ByPerson).then_some(phosphor::CHECK),
+                            true,
+                            "By person",
+                            None,
+                        ),
+                    ];
+                    if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, grp_menu_id, 148.0, &entries) {
+                        app.folder_view.shared_group = match cmd {
+                            "person" => SharedGroup::ByPerson,
+                            _ => SharedGroup::Recent,
+                        };
+                    }
                 }
                 right_edge = grp_r.left() - 4.0;
             }
@@ -592,6 +654,8 @@ fn paint_single_horizon_header(
                 SharedDirection::WithMe => "With me",
                 SharedDirection::ByMe => "By me",
             };
+            let dir_menu_id = Id::unique("l2_shared_dir_menu");
+            let dir_open = ds::is_popup_open(ui.ctx(), dir_menu_id);
             let dir_w = 82.0;
             let dir_r = Rect::from_center_size(pos2(right_edge - dir_w * 0.5, cy), vec2(dir_w, 28.0));
             let (dir_resp, _) = place_at(ui, dir_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
@@ -600,22 +664,71 @@ fn paint_single_horizon_header(
                     .size(ButtonSize::Compact)
                     .ground(SurfaceGround::Canvas)
                     .trailing_icon(phosphor::CARET_DOWN)
+                    .selected(dir_open)
                     .id(ui.make_persistent_id("l2_shared_dir_btn"))
                     .show(ui)
             });
             if activated(&dir_resp) {
-                app.folder_view.shared_dir = match app.folder_view.shared_dir {
-                    SharedDirection::WithMe => SharedDirection::ByMe,
-                    SharedDirection::ByMe => SharedDirection::WithMe,
-                };
+                ds::toggle_popup(ui.ctx(), dir_menu_id, pos2(dir_r.left(), dir_r.bottom() + 4.0), dir_r);
+            }
+            if dir_open {
+                let entries = vec![
+                    MenuEntry::item(
+                        "with_me",
+                        (app.folder_view.shared_dir == SharedDirection::WithMe).then_some(phosphor::CHECK),
+                        true,
+                        "Shared with me",
+                        None,
+                    ),
+                    MenuEntry::item(
+                        "by_me",
+                        (app.folder_view.shared_dir == SharedDirection::ByMe).then_some(phosphor::CHECK),
+                        true,
+                        "Shared by me",
+                        None,
+                    ),
+                ];
+                if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, dir_menu_id, 160.0, &entries) {
+                    app.folder_view.shared_dir = match cmd {
+                        "by_me" => SharedDirection::ByMe,
+                        _ => SharedDirection::WithMe,
+                    };
+                }
             }
             right_edge = dir_r.left() - 8.0;
         }
         BrowseMode::Recents => {}
     }
 
-    let search_w = (right_edge - (tx + m.box_rect.width() + 20.0)).clamp(120.0, 220.0);
-    let search_r = Rect::from_center_size(pos2(right_edge - search_w * 0.5, cy), vec2(search_w, 30.0));
+    let title_max_w = if stacked {
+        (right_edge - tx - 8.0).max(60.0)
+    } else {
+        (right_edge - tx - 140.0).clamp(60.0, 220.0)
+    };
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        title,
+        24.0,
+        30.0,
+        Weight::Strong,
+        ds.cs.neutral.text_high(),
+        title_max_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
+
+    let (search_r, search_w) = if stacked {
+        let w = rect.width().max(120.0);
+        let r = Rect::from_min_size(pos2(rect.left(), rect.top() + row1_h + 12.0), vec2(w, 30.0));
+        (r, w)
+    } else {
+        let avail = (right_edge - (tx + m.box_rect.width() + 20.0)).max(96.0);
+        let w = avail.min(220.0);
+        let r = Rect::from_center_size(pos2(right_edge - w * 0.5, cy), vec2(w, 30.0));
+        (r, w)
+    };
     let hint = match state.browse {
         BrowseMode::Recents => "Search recent…".to_string(),
         BrowseMode::Shared => "Search shared…".to_string(),
@@ -645,7 +758,7 @@ fn paint_single_horizon_header(
 fn paint_search_bar_row(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, host_id: Id,
     state: &mut SearchState, folder_title: &str, is_root: bool,
-) {
+) -> bool {
     let show_scope_chip =
         state.browse == BrowseMode::Folder && !is_root && !app.folder_view.scope_cleared;
     let scope_chip_lbl = format!("in {folder_title}");
@@ -661,6 +774,7 @@ fn paint_search_bar_row(
 
     let req_focus = std::mem::take(&mut app.folder_view.focus_search);
     let input_w = rect.width().max(120.0);
+    let mut submitted = false;
 
     let _ = place_at(ui, rect, Layout::left_to_right(Align::Center), |ui| {
         let mut inp = TextInput::new(&ds.cs, ds.el(), ds.input, &mut state.query)
@@ -675,6 +789,9 @@ fn paint_search_bar_row(
             inp = inp.leading_chip(&scope_chip_lbl);
         }
         let out = inp.show(ui, input_w);
+        if out.submitted {
+            submitted = true;
+        }
         if out.chip_dismissed {
             app.folder_view.scope_cleared = true;
             app.folder_view.selected_idx = 0;
@@ -683,6 +800,7 @@ fn paint_search_bar_row(
             app.folder_view.reset_search_ui();
         }
     });
+    submitted
 }
 
 // ---------------------------------------------------------------------------
@@ -714,9 +832,20 @@ fn show_folder_browse(
         let mut docs = Vec::new();
         let mut readme = None;
         for f in files.children(folder_id) {
+            if app.is_archived_file(f) {
+                continue;
+            }
             let pinned = is_pinned_item(app, f.id);
             let shared = !f.shares.is_empty();
-            let child_count = if f.is_folder() { files.children(f.id).len() } else { 0 };
+            let child_count = if f.is_folder() {
+                files
+                    .children(f.id)
+                    .into_iter()
+                    .filter(|c| !app.is_archived_file(c))
+                    .count()
+            } else {
+                0
+            };
             let entry = FolderEntry {
                 id: f.id,
                 name: f.name.clone(),
@@ -1527,12 +1656,15 @@ fn paint_empty_folder(
 ) {
     ui.add_space(48.0);
     let title = if is_root { "Your vault is empty" } else { "This folder is empty" };
-    let sub = "Create a note, drawing, or subfolder — or press ⌘K for actions.";
+    let sub = format!(
+        "Create a note, drawing, or subfolder — or press {} for actions.",
+        crate::components::ds::cmd_shortcut("K")
+    );
     ui.vertical_centered(|ui| {
         ui.set_width(width);
         paint_role(ui, &ds.cs, TextRole::Heading, Ink::Primary, None, title, width, 1);
         ui.add_space(4.0);
-        paint_role(ui, &ds.cs, TextRole::Ui, Ink::Tertiary, None, sub, width, 2);
+        paint_role(ui, &ds.cs, TextRole::Ui, Ink::Tertiary, None, &sub, width, 2);
         ui.add_space(14.0);
         let resp = Button::secondary(&ds.cs, "+ New Note")
             .style(ds.btn)
@@ -2062,8 +2194,8 @@ fn paint_scope_divider(ui: &mut Ui, ds: &DesktopDs, width: f32, label: &str) {
 #[allow(clippy::too_many_arguments)]
 fn show_mixed_search_stage(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, search_edit_id: Id,
-    state: &mut SearchState, root_id: Uuid, folder_id: Uuid, folder_title: &str,
-    queue: &mut Vec<Action>,
+    search_submitted: bool, state: &mut SearchState, root_id: Uuid, folder_id: Uuid,
+    folder_title: &str, queue: &mut Vec<Action>,
 ) {
     let query = state.query.trim().to_string();
     let is_scoped =
@@ -2117,12 +2249,15 @@ fn show_mixed_search_stage(
         app.folder_view.selected_idx = flat.len() - 1;
     }
 
-    // Keyboard navigation when palette/modals are closed
+    // Keyboard navigation when palette/modals are closed.
+    // `search_submitted` captures Enter already consumed by the search TextInput so
+    // the very first Return opens the top/highlighted result immediately.
     if app.modal.is_none() && !app.command_palette.open {
         let down = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
         let up = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp));
         let cmd_enter = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
-        let enter = !cmd_enter && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let enter = search_submitted
+            || (!cmd_enter && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)));
         let esc = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
 
         if down && !flat.is_empty() {
@@ -2385,23 +2520,19 @@ fn show_mixed_search_stage(
                         head_r.left() + 14.0,
                         head_r.center().y + m.ascender_h * 0.5,
                     );
+                    let open_btn = Button::secondary(&ds.cs, "Open ⏎")
+                        .style(ds.btn)
+                        .size(ButtonSize::Compact)
+                        .ground(SurfaceGround::Chrome)
+                        .id(ui.make_persistent_id("search_preview_open_btn"));
+                    let open_sz = open_btn.measure_size(ui);
+                    let open_w = open_sz.x.max(72.0);
+                    let open_h = open_sz.y.max(24.0);
                     let open_r = Rect::from_center_size(
-                        pos2(head_r.right() - 44.0, head_r.center().y),
-                        vec2(64.0, 22.0),
+                        pos2(head_r.right() - 10.0 - open_w * 0.5, head_r.center().y),
+                        vec2(open_w, open_h),
                     );
-                    let (oresp, _) = place_at(
-                        ui,
-                        open_r,
-                        Layout::centered_and_justified(egui::Direction::TopDown),
-                        |ui| {
-                            Button::secondary(&ds.cs, "Open ⏎")
-                                .style(ds.btn)
-                                .size(ButtonSize::Compact)
-                                .ground(SurfaceGround::Chrome)
-                                .id(ui.make_persistent_id("search_preview_open_btn"))
-                                .show(ui)
-                        },
-                    );
+                    let oresp = open_btn.show_in(ui, open_r);
                     if activated(&oresp) {
                         activate_now = Some((FlatSearchTarget::File { id, range }, false));
                     }
@@ -2702,11 +2833,8 @@ fn paint_search_result_group(
             }
 
             let icon = ds::file_icon_for(&f.name, false, false);
-            let (icon_sz, icon_cx, tx) = if has_snip {
-                (24.0, r.left() + 20.0, r.left() + 40.0)
-            } else {
-                (16.0, r.left() + 16.0, r.left() + 30.0)
-            };
+            // Unified vertical spine across both 1-line and 2-line search results.
+            let (icon_sz, icon_cx, tx) = (20.0, r.left() + 20.0, r.left() + 38.0);
             paint_vault_icon(
                 ui,
                 pos2(icon_cx, r.center().y),
@@ -2966,16 +3094,33 @@ fn sync_mixed_search(app: &mut ShellApp, ctx: &egui::Context, query: &str, scope
         engine.last_query = query.to_string();
         engine.last_scope = scope_path.to_string();
 
-        // Dispatch ContentSearcher off the UI thread with generation cancellation.
+        // Dispatch ContentSearcher off the UI thread with generation cancellation,
+        // reusing the cached ContentSearcher across keystrokes until `files_epoch` changes.
         let gen = engine.content_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let gen_ref = Arc::clone(&engine.content_gen);
         let res_ref = Arc::clone(&engine.content_results);
         let loading_ref = Arc::clone(&engine.content_loading);
+        let cached_cs_ref = Arc::clone(&engine.content_searcher);
         let q = query.to_string();
         let ctx_c = ctx.clone();
         loading_ref.store(true, Ordering::SeqCst);
         std::thread::spawn(move || {
-            let mut cs = core.content_searcher();
+            if gen_ref.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let Ok(mut cs_slot) = cached_cs_ref.lock() else {
+                return;
+            };
+            if gen_ref.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let cs = match cs_slot.as_mut() {
+                Some((cached_ep, cs)) if *cached_ep == epoch => cs,
+                _ => {
+                    *cs_slot = Some((epoch, core.content_searcher()));
+                    &mut cs_slot.as_mut().unwrap().1
+                }
+            };
             cs.update_filter(filter);
             cs.query(&q);
             if gen_ref.load(Ordering::SeqCst) != gen {
@@ -2992,16 +3137,11 @@ fn sync_mixed_search(app: &mut ShellApp, ctx: &egui::Context, query: &str, scope
                         .take(8)
                         .filter_map(|cm| {
                             let (pre, mat, suf) = cs.snippet(r.id, &cm.range, 32)?;
-                            let clean = |s: &str| {
-                                s.chars()
-                                    .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-                                    .collect::<String>()
-                            };
                             Some(SnippetHit {
                                 range: cm.range.clone(),
-                                prefix: clean(pre),
-                                matched: clean(mat),
-                                suffix: clean(suf),
+                                prefix: clean_snippet_fragment(pre, true),
+                                matched: clean_snippet_fragment(mat, false),
+                                suffix: clean_snippet_fragment(suf, false),
                             })
                         })
                         .collect();
@@ -3013,6 +3153,7 @@ fn sync_mixed_search(app: &mut ShellApp, ctx: &egui::Context, query: &str, scope
                     }
                 })
                 .collect();
+            drop(cs_slot);
             if gen_ref.load(Ordering::SeqCst) == gen {
                 if let Ok(mut guard) = res_ref.lock() {
                     *guard = (gen, hits);
@@ -3024,7 +3165,38 @@ fn sync_mixed_search(app: &mut ShellApp, ctx: &egui::Context, query: &str, scope
     }
 }
 
-fn collect_mixed_hits(app: &ShellApp, _query: &str) -> (Vec<MixedFolderHit>, Vec<MixedFileHit>) {
+/// Normalize newlines and strip raw Markdown heading/emphasis punctuation from
+/// search snippets so previews read cleanly instead of exposing `# ` / `**`.
+fn clean_snippet_fragment(s: &str, strip_leading_md: bool) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = if strip_leading_md {
+        flat.trim_start_matches(|c: char| matches!(c, '#' | '*' | '>' | '-' | ' '))
+    } else {
+        flat.as_str()
+    };
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_space = false;
+    for ch in trimmed.chars() {
+        if matches!(ch, '*' | '`') {
+            continue;
+        }
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn collect_mixed_hits(app: &ShellApp, query: &str) -> (Vec<MixedFolderHit>, Vec<MixedFileHit>) {
     let Some(ready) = app.session.ready() else {
         return (Vec::new(), Vec::new());
     };
@@ -3040,6 +3212,9 @@ fn collect_mixed_hits(app: &ShellApp, _query: &str) -> (Vec<MixedFolderHit>, Vec
                 .iter()
                 .take(40)
                 .map(|r| (r.id, r.filename.clone(), r.parent_path.clone(), r.is_folder))
+                .filter(|(id, _, _, _)| {
+                    files.get_by_id(*id).is_none_or(|f| !app.is_archived_file(f))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -3049,21 +3224,63 @@ fn collect_mixed_hits(app: &ShellApp, _query: &str) -> (Vec<MixedFolderHit>, Vec
         .search_engine
         .content_results
         .lock()
-        .map(|g| g.1.clone())
+        .map(|g| {
+            g.1.iter()
+                .filter(|c| files.get_by_id(c.id).is_none_or(|f| !app.is_archived_file(f)))
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
 
-    merge_mixed_hits(&path_hits, content_hits, |id| {
+    merge_mixed_hits(query, &path_hits, content_hits, |id| {
         files.get_by_id(id).map(|f| f.last_modified as i64).unwrap_or(0)
     })
 }
 
+/// Rank how strongly a filename/path matches `q_low` so real substring/prefix title
+/// matches and body content hits always outrank scattered subsequence noise.
+fn path_match_tier(q_low: &str, name: &str, parent_path: &str) -> u8 {
+    if q_low.is_empty() {
+        return 3;
+    }
+    let stem = display_file_name(name).to_ascii_lowercase();
+    let full_name = name.to_ascii_lowercase();
+    if stem == q_low || stem.starts_with(q_low) || full_name.starts_with(q_low) {
+        return 4;
+    }
+    if stem.contains(q_low) || full_name.contains(q_low) {
+        return 3;
+    }
+    let full_path = format!("{}/{}", parent_path.trim_matches('/'), full_name).to_ascii_lowercase();
+    if full_path.contains(q_low) {
+        return 2;
+    }
+    // For 3+ char queries, require at least one contiguous 2-char bigram inside the
+    // filename to keep weak fuzzy hits; otherwise drop scattered-char path noise.
+    if q_low.len() >= 3 {
+        let chars: Vec<char> = q_low.chars().collect();
+        let has_bigram = chars.windows(2).any(|w| {
+            let mut bi = String::with_capacity(8);
+            bi.push(w[0]);
+            bi.push(w[1]);
+            stem.contains(&bi)
+        });
+        if !has_bigram {
+            return 0;
+        }
+    }
+    1
+}
+
 /// Merge path (title/folder) hits and content hits into a single interleaved,
-/// deduplicated feed: matching folders first, then title-matched files
-/// (enriched with any body snippets), followed by body-matched files.
+/// deduplicated feed ranked by relevance:
+/// 4: exact/prefix title match · 3: substring title or dual title+content ·
+/// 2: content body match (or full-path substring) · 1: weak fuzzy filename match.
 fn merge_mixed_hits(
-    path_hits: &[(Uuid, String, String, bool)], content_hits: Vec<ContentFileMatch>,
+    query: &str, path_hits: &[(Uuid, String, String, bool)], content_hits: Vec<ContentFileMatch>,
     modified_of: impl Fn(Uuid) -> i64,
 ) -> (Vec<MixedFolderHit>, Vec<MixedFileHit>) {
+    let q_low = query.trim().to_ascii_lowercase();
     let mut content_map: HashMap<Uuid, ContentFileMatch> = HashMap::new();
     let mut content_order: Vec<Uuid> = Vec::new();
     for hit in content_hits {
@@ -3071,47 +3288,84 @@ fn merge_mixed_hits(
         content_map.insert(hit.id, hit);
     }
 
-    let mut folder_hits = Vec::new();
-    let mut file_hits = Vec::new();
+    let mut folder_hits: Vec<(u8, usize, MixedFolderHit)> = Vec::new();
+    let mut file_hits: Vec<(u8, usize, MixedFileHit)> = Vec::new();
     let mut seen_files: HashSet<Uuid> = HashSet::new();
 
-    for (id, name, parent_path, is_folder) in path_hits {
+    for (ord, (id, name, parent_path, is_folder)) in path_hits.iter().enumerate() {
+        let tier = path_match_tier(&q_low, name, parent_path);
         if *is_folder {
-            folder_hits.push(MixedFolderHit {
-                id: *id,
-                name: name.clone(),
-                parent_path: parent_path.clone(),
-            });
+            if tier > 0 {
+                folder_hits.push((
+                    tier,
+                    ord,
+                    MixedFolderHit {
+                        id: *id,
+                        name: name.clone(),
+                        parent_path: parent_path.clone(),
+                    },
+                ));
+            }
         } else if seen_files.insert(*id) {
             let snippets = content_map
                 .remove(id)
                 .map(|c| c.snippets)
                 .unwrap_or_default();
-            file_hits.push(MixedFileHit {
-                id: *id,
-                name: name.clone(),
-                parent_path: parent_path.clone(),
-                snippets,
-                last_modified: modified_of(*id),
-            });
+            let has_content = !snippets.is_empty();
+            // Drop pure scattered-character path noise when there is no content hit.
+            if tier == 0 && !has_content {
+                continue;
+            }
+            let effective_tier = if tier >= 4 {
+                4
+            } else if tier == 3 || (tier >= 1 && has_content) {
+                3
+            } else if has_content {
+                2
+            } else {
+                // Weak fuzzy path-only hits rank strictly below real content hits.
+                1
+            };
+            file_hits.push((
+                effective_tier,
+                ord,
+                MixedFileHit {
+                    id: *id,
+                    name: name.clone(),
+                    parent_path: parent_path.clone(),
+                    snippets,
+                    last_modified: modified_of(*id),
+                },
+            ));
         }
     }
 
-    for id in content_order {
+    let base_ord = path_hits.len();
+    for (idx, id) in content_order.into_iter().enumerate() {
         if seen_files.insert(id) {
             if let Some(c) = content_map.remove(&id) {
-                file_hits.push(MixedFileHit {
-                    id: c.id,
-                    name: c.filename,
-                    parent_path: c.parent_path,
-                    snippets: c.snippets,
-                    last_modified: modified_of(id),
-                });
+                file_hits.push((
+                    2,
+                    base_ord + idx,
+                    MixedFileHit {
+                        id: c.id,
+                        name: c.filename,
+                        parent_path: c.parent_path,
+                        snippets: c.snippets,
+                        last_modified: modified_of(id),
+                    },
+                ));
             }
         }
     }
 
-    (folder_hits, file_hits)
+    folder_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    file_hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    (
+        folder_hits.into_iter().map(|(_, _, h)| h).collect(),
+        file_hits.into_iter().map(|(_, _, h)| h).collect(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3329,7 +3583,7 @@ mod tests {
             },
         ];
 
-        let (folders, files) = merge_mixed_hits(&path_hits, content_hits, |_| 42);
+        let (folders, files) = merge_mixed_hits("Q4", &path_hits, content_hits, |_| 42);
         assert_eq!(folders.len(), 1);
         assert_eq!(folders[0].id, folder_id);
         // Dual-matched file appears once, keeps title-first position, and retains its snippet.
@@ -3338,6 +3592,22 @@ mod tests {
         assert_eq!(files[0].snippets.len(), 1);
         assert!(files[1].snippets.is_empty());
         assert_eq!(files[2].snippets.len(), 1);
+    }
+
+    #[test]
+    fn content_matches_outrank_scattered_path_subsequence_noise() {
+        let noisy_id = Uuid::new_v4();
+        let body_id = Uuid::new_v4();
+        let path_hits = vec![(noisy_id, "Archive Notes.md".into(), "/Work/Old".into(), false)];
+        let content_hits = vec![ContentFileMatch {
+            id: body_id,
+            filename: "Quarterly Plan.md".into(),
+            parent_path: "/Work".into(),
+            snippets: vec![snippet("ship roadmap milestone")],
+        }];
+        let (_folders, files) = merge_mixed_hits("roadmap", &path_hits, content_hits, |_| 10);
+        let ids: Vec<Uuid> = files.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![body_id]);
     }
 
     #[test]

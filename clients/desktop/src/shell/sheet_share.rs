@@ -80,28 +80,73 @@ pub(crate) fn show_share(
     let share_names = share_summary_names(&staged, q_for_debounce.as_str(), &lookup, &lookup_for);
     let show_summary = !share_names.is_empty();
 
-    // Five full PersonRows: measure pitch, then lock the viewport (empty slots OK).
-    const ACCESS_VISIBLE: f32 = 5.0;
+    // S4 Audit-First Access Card: default to auditing existing collaborators when
+    // others already have access; expand the invite form on "+ Invite" (or immediately
+    // when only the owner has access or usernames are staged/typed).
+    let invite_open_key = Id::unique(("shell_share_invite_open", id));
+    let has_others = access.iter().any(|r| !r.is_owner);
+    let mut invite_open = ctx
+        .data(|d| d.get_temp::<bool>(invite_open_key))
+        .unwrap_or(!has_others);
+    if !q_for_debounce.is_empty() || !staged.is_empty() {
+        invite_open = true;
+    }
+
+    // Compact audit height when collapsed; generous list when expanded.
+    let access_visible = (access_n.clamp(1, 5)) as f32;
 
     Area::new(Id::unique("shell_share"))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, 380.0, |ui| {
-                // Title only — file name lives in the commit summary, not the chrome.
-                if sheet_title_muted(ui, t, "Share") {
-                    queue.push(A::CloseModal);
-                }
+                // Header: "People with access" + "+ Invite" toggle + close ×.
+                use crate::components::{Button, control_height, ui_width};
+                let head_w = ui_width(ui);
+                let head_h = control_height();
+                ui.horizontal(|ui| {
+                    ui.set_min_height(head_h);
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    let title = if access_n > 1 {
+                        format!("People with access ({access_n})")
+                    } else {
+                        "People with access".to_owned()
+                    };
+                    let lbl = ui.label(TypeRole::Heading.rich(title).color(t.neutral_fg()));
+                    let right_w = (head_w - lbl.rect.width() - Space::Sm.pts()).max(96.0);
+                    ui.add(Spacer::new(Space::Sm).fill_cross(head_h));
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, head_h),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(Space::Xs.pts(), 0.0);
+                            if crate::components::icon_button(ui, t, phosphor::X, false, t.neutral_bg())
+                                .clicked()
+                            {
+                                queue.push(A::CloseModal);
+                            }
+                            let toggle_label = if invite_open { "Hide invite" } else { "+ Invite" };
+                            let btn = if invite_open {
+                                Button::quiet(t, toggle_label).height(26.0).show(ui)
+                            } else {
+                                Button::secondary(t, toggle_label).height(26.0).show(ui)
+                            };
+                            if btn.clicked() {
+                                invite_open = !invite_open;
+                                if invite_open {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(Id::unique("shell_share_need_focus"), true);
+                                    });
+                                }
+                            }
+                        },
+                    );
+                });
+                let _ = sheet_title_muted;
 
-                // ── 1. Who already has access ────────────────────────────
-                ui.add(Spacer::new(Space::Md));
-                ui.label(
-                    TypeRole::Body
-                        .rich(format!("People with access ({access_n})"))
-                        .color(t.neutral_fg_secondary()),
-                );
-                ui.add(Spacer::new(Space::Xs));
-                let access_list_h = ACCESS_VISIBLE * person_row_height(ui, true);
+                // ── 1. Who already has access (audit first) ──────────────
+                ui.add(Spacer::new(Space::Sm));
+                let access_list_h = access_visible * person_row_height(ui, true);
                 fixed_height_list(ui, t, Id::unique("shell_share_access"), access_list_h, |ui| {
                     if access.is_empty() {
                         ui.label(
@@ -148,11 +193,25 @@ pub(crate) fn show_share(
                     }
                 });
 
-                // ── 2. Add people (comma / paste multi-stage) ─────────────
+                if !invite_open {
+                    ui.add(Spacer::new(Space::Md));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if Button::secondary(t, "Done")
+                            .height(control_height())
+                            .show(ui)
+                            .clicked()
+                        {
+                            queue.push(A::CloseModal);
+                        }
+                    });
+                    return;
+                }
+
+                // ── 2. Add people (expanded via + Invite) ────────────────
                 ui.add(Spacer::new(Space::Md));
                 ui.label(
                     TypeRole::Body
-                        .rich("Add people")
+                        .rich("Invite")
                         .color(t.neutral_fg_secondary()),
                 );
                 ui.add(Spacer::new(Space::Xs));
@@ -280,6 +339,7 @@ pub(crate) fn show_share(
                 }
             });
         });
+    ctx.data_mut(|d| d.insert_temp(invite_open_key, invite_open));
 }
 
 /// Ghost after the typed buffer: remainder of `full` once `query` is a

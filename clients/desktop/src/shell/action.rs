@@ -360,6 +360,10 @@ pub enum Action {
     SetSettingsCat(SettingsCat),
     OpenDelete(Vec<Uuid>),
     ConfirmDelete,
+    /// Archive files/folders immediately with Undo toast (`D1`).
+    ArchiveFiles(Vec<Uuid>),
+    /// Restore archived files/folders back to their original location.
+    UnarchiveFiles(Vec<Uuid>),
     OpenShare(Uuid),
     /// Field text already on `Modal::Share.query`; stage commas + local-known stamp.
     ShareQuery,
@@ -391,8 +395,20 @@ pub enum Action {
     OpenMove(Vec<Uuid>),
     MoveSelect(Uuid),
     ConfirmMove,
+    /// Create a new subfolder under `parent` and move `ids` directly into it (`M1`).
+    MoveToNewFolder {
+        ids: Vec<Uuid>,
+        parent: Uuid,
+        name: String,
+    },
     OpenRename(Uuid),
     ConfirmRename,
+    /// Commit active Object Bar inline rename (`R1`).
+    CommitInlineRename,
+    /// Cancel active Object Bar inline rename (`R1`).
+    CancelInlineRename,
+    /// Undo the most recent rename and restore any rewritten backlinks via v3 version history (`R1`).
+    UndoLastRename,
     OpenAcceptShare {
         id: Uuid,
         name: String,
@@ -401,6 +417,13 @@ pub enum Action {
     /// Shared with me is on screen: clears the titlebar dot.
     MarkSharesSeen,
     ConfirmAcceptShare,
+    /// Create a new subfolder under `parent` and file an incoming share into it (`M1`).
+    AcceptShareToNewFolder {
+        id: Uuid,
+        share_name: String,
+        parent: Uuid,
+        folder_name: String,
+    },
     /// Open decline confirm sheet.
     OpenDeclineShare {
         id: Uuid,
@@ -478,6 +501,15 @@ pub enum Action {
     /// Reveal the folder an import made.
     ImportShow(Uuid),
     ImportDismiss,
+    /// Toggle Replace vs Keep for a colliding file in the non-blocking `I2` Transfer Tray.
+    ImportTraySetReplace {
+        path: PathBuf,
+        replace: bool,
+    },
+    /// Commit the resolved `I2` Transfer Tray import plan.
+    ImportTrayConfirm,
+    /// Cancel a pending `I2` Transfer Tray plan or conflict resolution.
+    ImportTrayCancel,
     /// `None` keeps the last search's mode.
     OpenSearch(Option<workspace_rs::search::SearchType>),
     /// Open cancel-subscription confirm.
@@ -596,6 +628,8 @@ impl Action {
             Self::SetSettingsCat(_) => "SetSettingsCat",
             Self::OpenDelete(_) => "OpenDelete",
             Self::ConfirmDelete => "ConfirmDelete",
+            Self::ArchiveFiles(_) => "ArchiveFiles",
+            Self::UnarchiveFiles(_) => "UnarchiveFiles",
             Self::OpenShare(_) => "OpenShare",
             Self::ShareQuery => "ShareQuery",
             Self::ShareMode(_) => "ShareMode",
@@ -613,12 +647,17 @@ impl Action {
             Self::OpenMove(_) => "OpenMove",
             Self::MoveSelect(_) => "MoveSelect",
             Self::ConfirmMove => "ConfirmMove",
+            Self::MoveToNewFolder { .. } => "MoveToNewFolder",
             Self::OpenRename(_) => "OpenRename",
             Self::ConfirmRename => "ConfirmRename",
+            Self::CommitInlineRename => "CommitInlineRename",
+            Self::CancelInlineRename => "CancelInlineRename",
+            Self::UndoLastRename => "UndoLastRename",
             Self::OpenAcceptShare { .. } => "OpenAcceptShare",
             Self::AcceptShareDest(_) => "AcceptShareDest",
             Self::MarkSharesSeen => "MarkSharesSeen",
             Self::ConfirmAcceptShare => "ConfirmAcceptShare",
+            Self::AcceptShareToNewFolder { .. } => "AcceptShareToNewFolder",
             Self::OpenDeclineShare { .. } => "OpenDeclineShare",
             Self::ConfirmDeclineShare(_) => "ConfirmDeclineShare",
             Self::OpenHelp => "OpenHelp",
@@ -660,6 +699,9 @@ impl Action {
             Self::ImportResume => "ImportResume",
             Self::ImportShow(_) => "ImportShow",
             Self::ImportDismiss => "ImportDismiss",
+            Self::ImportTraySetReplace { .. } => "ImportTraySetReplace",
+            Self::ImportTrayConfirm => "ImportTrayConfirm",
+            Self::ImportTrayCancel => "ImportTrayCancel",
             Self::OpenSearch(_) => "OpenSearch",
             Self::CancelSubscription => "CancelSubscription",
             Self::ConfirmCancelSub => "ConfirmCancelSub",

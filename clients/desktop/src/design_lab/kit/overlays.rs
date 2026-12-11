@@ -977,7 +977,7 @@ fn paint_tooltip_inline_alpha(
         16.0,
         Weight::Regular,
         ink,
-        240.0,
+        340.0,
         1,
         false,
         false,
@@ -990,7 +990,7 @@ fn paint_tooltip_inline_alpha(
             TextRole::Kicker.line_height(),
             Weight::Regular,
             kbd_ink,
-            60.0,
+            140.0,
             1,
             true,
             false,
@@ -1107,7 +1107,7 @@ pub fn show_floating_tooltip(
         (enter_t, dy)
     };
     let est_w = (text.len() as f32 * 6.5 + shortcut.map_or(0.0, |s| s.len() as f32 * 7.5 + 18.0) + 22.0)
-        .clamp(64.0, 260.0);
+        .clamp(64.0, 380.0);
     let screen = ctx.content_rect();
     let x = (host.center().x - est_w * 0.5).clamp(screen.left() + 8.0, screen.right() - est_w - 8.0);
     // Flip below `host` when there isn't room above (e.g. titlebar buttons).

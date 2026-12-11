@@ -189,20 +189,59 @@ fn show_delete(
                 let change = Change::Delete { ids: ids.to_vec() };
                 super::sheet_links::show_link_plan(app, ui, t, queue, &change);
                 ui.add(Spacer::new(Space::Md));
-                let foot = sheet_footer(
-                    ui,
-                    t,
-                    if remove_only { "Remove" } else { "Delete" },
-                    SheetFooterOpts::default()
-                        .danger(!remove_only)
-                        .divider(false)
-                        .primary_shortcut(shortcut_return()),
-                );
-                if foot.cancel {
-                    queue.push(A::CloseModal);
-                }
-                if foot.primary {
-                    queue.push(A::ConfirmDelete);
+                if remove_only {
+                    let foot = sheet_footer(
+                        ui,
+                        t,
+                        "Remove",
+                        SheetFooterOpts::default()
+                            .danger(false)
+                            .divider(false)
+                            .primary_shortcut(shortcut_return()),
+                    );
+                    if foot.cancel {
+                        queue.push(A::CloseModal);
+                    }
+                    if foot.primary {
+                        queue.push(A::ConfirmDelete);
+                    }
+                } else {
+                    // D1: calm Delete footer with Cancel on left and Archive off-ramp + Delete on right.
+                    use crate::components::{Button, control_height, ui_width};
+                    let row_w = ui_width(ui);
+                    let row_h = control_height();
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(row_h);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        let cancel = Button::quiet(t, "Cancel").height(row_h).show(ui);
+                        if cancel.clicked() {
+                            queue.push(A::CloseModal);
+                        }
+                        let right_w = (row_w - cancel.rect.width() - Space::Sm.pts()).max(140.0);
+                        ui.add(Spacer::new(Space::Sm).fill_cross(row_h));
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(right_w, row_h),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                                if Button::primary(t, "Delete")
+                                    .danger()
+                                    .shortcut(shortcut_return())
+                                    .height(row_h)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    queue.push(A::ConfirmDelete);
+                                }
+                                ui.add(Spacer::new(Space::Sm).fill_cross(row_h));
+                                if Button::secondary(t, "Archive").height(row_h).show(ui).clicked()
+                                {
+                                    queue.push(A::CloseModal);
+                                    queue.push(A::ArchiveFiles(ids.to_vec()));
+                                }
+                            },
+                        );
+                    });
                 }
             });
         });
@@ -308,12 +347,11 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
 
     match (names.len(), any_folder, cascade) {
         (1, false, _) => {
-            // **Linux** will be permanently deleted (12.4 MB).
             if let Some(n) = names.first() {
                 spans.push((n.clone(), true));
-                spans.push((" will be permanently deleted".into(), false));
+                spans.push((" will be removed from your vault".into(), false));
             } else {
-                spans.push(("This file will be permanently deleted".into(), false));
+                spans.push(("This file will be removed from your vault".into(), false));
             }
             if !size.is_empty() {
                 spans.push((size.clone(), true));
@@ -321,12 +359,11 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
             spans.push((".".into(), false));
         }
         (1, true, 1) => {
-            // **Notes** will be permanently deleted. (empty folder)
             if let Some(n) = names.first() {
                 spans.push((n.clone(), true));
-                spans.push((" will be permanently deleted".into(), false));
+                spans.push((" will be removed from your vault".into(), false));
             } else {
-                spans.push(("This empty folder will be permanently deleted".into(), false));
+                spans.push(("This empty folder will be removed from your vault".into(), false));
             }
             if !size.is_empty() {
                 spans.push((size.clone(), true));
@@ -334,7 +371,6 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
             spans.push((".".into(), false));
         }
         (1, true, _) => {
-            // **Notes** and **12 items** in it will be permanently deleted.
             if let Some(n) = names.first() {
                 spans.push((n.clone(), true));
                 spans.push((" and ".into(), false));
@@ -342,7 +378,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
                 spans.push(("This folder and ".into(), false));
             }
             spans.push((delete_count_noun(inside, "item", "items"), true));
-            spans.push((" in it will be permanently deleted".into(), false));
+            spans.push((" in it will be removed from your vault".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
@@ -351,7 +387,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
         // Few named roots, no cascade (docs and/or empty folders): list names.
         (n, _, c) if n <= 4 && c == names.len() && names.len() == n => {
             delete_push_name_list(&mut spans, &names);
-            spans.push((" will be permanently deleted".into(), false));
+            spans.push((" will be removed from your vault".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
@@ -360,7 +396,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
         // Docs-only multi (too many to name): **3 files** …
         (_, false, n) => {
             spans.push((delete_count_noun(n, "file", "files"), true));
-            spans.push((" will be permanently deleted".into(), false));
+            spans.push((" will be removed from your vault".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
@@ -369,16 +405,16 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
         // Multi with folder(s), no extra descendants.
         (_, true, n) if n == names.len() => {
             spans.push((delete_count_noun(n, "item", "items"), true));
-            spans.push((" will be permanently deleted".into(), false));
+            spans.push((" will be removed from your vault".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
             spans.push((".".into(), false));
         }
-        // Cascade: **8 items** will be permanently deleted, including folder contents.
+        // Cascade: **8 items** will be removed from your vault, including folder contents.
         (_, true, n) => {
             spans.push((delete_count_noun(n, "item", "items"), true));
-            spans.push((" will be permanently deleted, including folder contents".into(), false));
+            spans.push((" will be removed from your vault, including folder contents".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
@@ -386,8 +422,8 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
         }
     }
 
-    spans.push((" ".into(), false));
-    spans.push((undo.into(), false));
+    let _ = undo;
+    spans.push((" Archive instead to keep it recoverable.".into(), false));
     DeleteParts { owned_ids, owned: spans, shares }
 }
 

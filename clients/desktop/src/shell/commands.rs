@@ -760,6 +760,19 @@ pub fn file_lifecycle_commands(
     }
 
     if !is_root {
+        if !is_saved_share {
+            cmds.push(
+                Command::new(
+                    CommandId::FileArchive,
+                    format!("Archive \"{name}\""),
+                    Some(phosphor::FOLDER_MINUS),
+                    true,
+                    "archive hide stow remove",
+                    Action::ArchiveFiles(vec![id]),
+                )
+                .with_separator(),
+            );
+        }
         let del_label = if is_saved_share {
             format!("Remove \"{name}\" from Files…")
         } else {
@@ -769,12 +782,13 @@ pub fn file_lifecycle_commands(
             CommandId::FileDelete,
             del_label,
             Some(if is_saved_share { phosphor::FOLDER_MINUS } else { phosphor::TRASH }),
-            true,
-            "delete trash remove destroy",
+            is_saved_share,
+            "delete trash remove destroy permanent",
             Action::OpenDelete(vec![id]),
-        )
-        .with_separator();
-        if !is_saved_share {
+        );
+        if is_saved_share {
+            del = del.with_separator();
+        } else {
             del = del.destructive();
         }
         cmds.push(del);
