@@ -621,26 +621,12 @@ pub fn paint_vault_icon(
             );
         }
         FolderIconStyle::TwoTone => {
-            if muted {
-                paint_icon_centered(
-                    ui.painter(),
-                    center,
-                    icon.phosphor_glyph(),
-                    (size - 1.0).max(12.0),
-                    el.icon_style,
-                    cs.muted_text,
-                );
+            let variant = if muted {
+                FileIconVariant::LayeredSvgNeutral
             } else {
-                paint_file_icon(
-                    ui,
-                    center,
-                    size,
-                    icon,
-                    FileIconVariant::LayeredSvg,
-                    el.file_icon_palette,
-                    cs,
-                );
-            }
+                FileIconVariant::LayeredSvg
+            };
+            paint_file_icon(ui, center, size, icon, variant, el.file_icon_palette, cs);
         }
     }
 }
@@ -912,8 +898,10 @@ impl<'a> FileRow<'a> {
                 resp.clicked() && resp.interact_pointer_pos().is_some_and(|p| cr.contains(p))
             });
 
-        // Trailing hover-action hit zones (revealed only while hovered)
-        let action_sz = (h - 6.0).clamp(18.0, 22.0);
+        // Trailing hover-action hit zones (revealed only while hovered).
+        // Hit box stays at the 24pt desktop floor; the visual hover pill fits cleanly inside `h`.
+        let action_hit = 24.0;
+        let action_vis = (h - 6.0).clamp(20.0, 22.0);
         let action_gap = 2.0;
         let show_actions =
             !self.hover_actions.is_empty() && hovered && self.state != FileRowState::DropTarget;
@@ -923,22 +911,21 @@ impl<'a> FileRow<'a> {
         if show_actions {
             let mut ax = rect.right() - pad_x;
             for (idx, _) in self.hover_actions.iter().enumerate().rev() {
-                ax -= action_sz;
-                let ar = Rect::from_center_size(
-                    pos2(ax + action_sz * 0.5, rect.center().y),
-                    vec2(action_sz, action_sz),
-                );
+                ax -= action_hit;
+                let center = pos2(ax + action_hit * 0.5, rect.center().y);
+                let hit_r = Rect::from_center_size(center, vec2(action_hit, action_hit));
+                let vis_r = Rect::from_center_size(center, vec2(action_vis, action_vis));
                 // Use `click_and_drag` so press-and-move over an action button
                 // never falls through to initiate a drag on the underlying row.
-                let a_resp = ui.interact(ar, id.with(("act", idx)), Sense::click_and_drag());
+                let a_resp = ui.interact(hit_r, id.with(("act", idx)), Sense::click_and_drag());
                 if a_resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
                 if a_resp.clicked() {
                     hover_action_clicked = Some(idx);
-                    hover_action_rect = Some(ar);
+                    hover_action_rect = Some(vis_r);
                 }
-                indexed_actions.push((idx, ar, a_resp.hovered()));
+                indexed_actions.push((idx, vis_r, a_resp.hovered()));
                 ax -= action_gap;
             }
         }
@@ -1188,7 +1175,11 @@ impl<'a> FileRow<'a> {
             x += chevron_w + 2.0;
         }
 
-        let icon_sz = self.file_style.density.icon_size();
+        let icon_sz = if self.subtitle.is_some() && self.glyph.is_none() {
+            (self.file_style.density.icon_size() + 6.0).min(24.0)
+        } else {
+            self.file_style.density.icon_size()
+        };
         if let Some(glyph) = self.glyph {
             let selected = matches!(
                 self.state,
@@ -1227,10 +1218,13 @@ impl<'a> FileRow<'a> {
                         {
                             acc.on_solid.gamma_multiply(0.18)
                         }
-                        _ => neu.ui_bg_hover(),
+                        FileRowState::SelectedFocused | FileRowState::DropTarget => {
+                            acc.ui_bg_active()
+                        }
+                        _ => neu.ui_bg_active(),
                     };
                     ui.painter()
-                        .rect_filled(*ar, el.corner.control_radius(action_sz), hov_fill);
+                        .rect_filled(*ar, el.corner.control_radius(action_vis), hov_fill);
                 }
                 let glyph = self.hover_actions[*idx];
                 let action_ink = match self.hover_action_tint {
@@ -1258,8 +1252,8 @@ impl<'a> FileRow<'a> {
                 let (b_sh, b_m) = prepare_custom(
                     ui.ctx(),
                     badge_txt,
-                    10.5,
-                    14.0,
+                    TextRole::Kicker.size(),
+                    TextRole::Kicker.line_height(),
                     Weight::Strong,
                     badge_tone.ink(cs),
                     64.0,
@@ -1290,7 +1284,7 @@ impl<'a> FileRow<'a> {
                     meta_col,
                     96.0,
                     1,
-                    true,
+                    false,
                     false,
                 );
                 let mw = m_m.box_rect.width();

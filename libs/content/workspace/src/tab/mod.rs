@@ -188,6 +188,14 @@ impl Place {
                         _ => return None,
                     }
                 }
+                "view" => {
+                    state.browse = match &*value {
+                        "folder" => crate::search::BrowseMode::Folder,
+                        "recents" => crate::search::BrowseMode::Recents,
+                        "shared" => crate::search::BrowseMode::Shared,
+                        _ => return None,
+                    }
+                }
                 _ => {}
             }
         }
@@ -231,6 +239,15 @@ impl Place {
                 query.append_pair("type", search_type);
                 if !state.scope_path.is_empty() {
                     query.append_pair("scope", &state.scope_path);
+                }
+                match state.browse {
+                    crate::search::BrowseMode::Folder => {}
+                    crate::search::BrowseMode::Recents => {
+                        query.append_pair("view", "recents");
+                    }
+                    crate::search::BrowseMode::Shared => {
+                        query.append_pair("view", "shared");
+                    }
                 }
                 Some(format!("lb://search?{}", query.finish()))
             }
@@ -1781,6 +1798,7 @@ mod nav_tests {
             search_type: SearchType::Content,
             scope_path: "/my notes/".into(),
             query: "q3 plan".into(),
+            ..Default::default()
         };
         assert_eq!(
             Place::from_url(
@@ -1813,6 +1831,7 @@ mod nav_tests {
             search_type: SearchType::Content,
             scope_path: "/my notes/".into(),
             query: "q3 plan".into(),
+            ..Default::default()
         };
         assert_eq!(
             Place::new(Destination::Search(state)).to_url().as_deref(),
@@ -1851,9 +1870,14 @@ mod nav_tests {
             return Place::at(Destination::File(id(src)), fragment);
         }
         let search_type = [SearchType::Path, SearchType::Content][src.draw(2)];
+        let browse = [
+            crate::search::BrowseMode::Folder,
+            crate::search::BrowseMode::Recents,
+            crate::search::BrowseMode::Shared,
+        ][src.draw(3)];
         let query = text(src, ANY, 0);
         let scope_path = text(src, ANY, 0);
-        Place::new(Destination::Search(SearchState { search_type, scope_path, query }))
+        Place::new(Destination::Search(SearchState { search_type, scope_path, query, browse }))
     }
 
     #[test]

@@ -1,25 +1,31 @@
-//! The import card above the sync footer: what's coming in, how far along,
-//! and roughly how long is left. After the job is done it offers **Show**.
+//! The import card above the sync footer backed by Lockbook's Design System
+//! (`DesktopDs` + `kit::feedback::paint_progress_bar` + `kit::button::Button`).
 
 use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align, Color32, FontFamily, FontId, Galley, Layout, Rect, Ui, pos2, vec2};
+use egui::{
+    Align, Color32, CornerRadius, FontFamily, FontId, Galley, Layout, Rect, Stroke, StrokeKind, Ui,
+    pos2, vec2,
+};
+use workspace_rs::import::{JobView, Phase};
 use workspace_rs::style::layout::PadContent;
 
-use crate::components::{
-    Button, Radius, Space, Theme, TypeRole, control_height, icon_button_hit, phosphor,
-    phosphor_ui_font_id, place_at, tip_text,
+use crate::components::ds::{
+    self, DesktopDs,
+    kit::button::{Button as DsButton, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::elements::paint_icon_centered,
+    kit::feedback::{StatusTone, paint_progress_bar},
 };
+use crate::components::{Space, Theme, TypeRole, phosphor, place_at};
 use crate::shell::action::Action as A;
-use workspace_rs::import::{JobView, Phase};
 
 const PAD: Space = Space::Sm;
 const GAP: Space = Space::Xs;
-const BAR_H: f32 = Space::Xxs.pts() * 3.0;
 
 pub struct ImportCard<'a> {
     pub view: JobView,
+    #[allow(dead_code)]
     pub t: &'a Theme,
     pub queue: &'a mut Vec<A>,
 }
@@ -28,6 +34,7 @@ struct Metrics {
     title: Arc<Galley>,
     lines: Vec<Arc<Galley>>,
     mark: f32,
+    bar_h: f32,
     height: f32,
 }
 
@@ -44,6 +51,14 @@ impl ImportCard<'_> {
         }
     }
 
+    fn tone(&self) -> StatusTone {
+        match self.view.phase {
+            Phase::Importing => StatusTone::Accent,
+            Phase::Done if self.view.failed > 0 || self.view.refused => StatusTone::Danger,
+            Phase::Done => StatusTone::Success,
+        }
+    }
+
     fn title(&self) -> String {
         let s = &self.view.subject;
         match self.view.phase {
@@ -57,7 +72,6 @@ impl ImportCard<'_> {
         }
     }
 
-    /// Secondary lines under the title (and under the bar while running).
     fn lines(&self) -> Vec<String> {
         let v = &self.view;
         if self.running() {
@@ -99,100 +113,108 @@ impl ImportCard<'_> {
             let noun = if v.hidden == 1 { "hidden file" } else { "hidden files" };
             parts.push(format!("{} {noun} skipped", count(v.hidden)));
         }
-        // Each part stays on one line; lines break after a separator, never before one.
         let parts: Vec<String> = parts.iter().map(|p| p.replace(' ', "\u{a0}")).collect();
         vec![parts.join("\u{a0}· ")]
     }
 
-    fn measure_parts(&self, ui: &Ui, width: f32) -> Metrics {
-        let t = self.t;
+    fn measure_parts(&self, ui: &Ui, ds: &DesktopDs, width: f32) -> Metrics {
         let mark = TypeRole::Body.line_height();
+        let bar_h = ds.feedback.progress_shape.bar_height();
         let (p, g) = (PAD.pts(), GAP.pts());
         let x_col = if self.running() { 0.0 } else { mark + g };
         let text_w = (width - 2.0 * p - mark - g - x_col).max(1.0);
-        let title = ui.fonts_mut(|f| f.layout_job(rich(&self.title(), text_w, t.neutral_fg(), 0)));
+        let title =
+            ui.fonts_mut(|f| f.layout_job(rich(&self.title(), text_w, ds.cs.neutral.text_high(), 0)));
         let lines: Vec<_> = self
             .lines()
             .iter()
-            .map(|l| ui.fonts_mut(|f| f.layout_job(rich(l, text_w, t.neutral_fg_secondary(), 3))))
+            .map(|l| ui.fonts_mut(|f| f.layout_job(rich(l, text_w, ds.cs.muted_text, 3))))
             .collect();
         let mut h = p + title.size().y.max(mark);
         if self.running() {
-            h += Space::Sm.pts() + BAR_H;
+            h += Space::Sm.pts() + bar_h;
         }
         for l in &lines {
             h += GAP.pts() + l.size().y;
         }
         if !self.running() && self.view.root.is_some() {
-            h += Space::Sm.pts() + control_height();
+            h += Space::Sm.pts() + ButtonSize::Compact.height();
         }
-        Metrics { title, lines, mark, height: h + p }
+        Metrics { title, lines, mark, bar_h, height: h + p }
     }
 }
 
 impl PadContent for ImportCard<'_> {
     fn measure(&self, ui: &Ui, width: f32) -> f32 {
-        self.measure_parts(ui, width).height
+        let ds = DesktopDs::resolve(ui.ctx());
+        self.measure_parts(ui, &ds, width).height
     }
 
     fn place(&mut self, ui: &mut Ui, rect: Rect) {
-        let t = self.t;
-        let m = self.measure_parts(ui, rect.width());
+        let ds = DesktopDs::resolve(ui.ctx());
+        let el = ds.el();
+        let m = self.measure_parts(ui, &ds, rect.width());
         let (p, g) = (PAD.pts(), GAP.pts());
-        let ground = t.neutral_bg();
-        ui.painter()
-            .rect_filled(rect, Radius::Control.corner(), ground);
+        let radius = el.corner.surface_radius().min(10.0);
+        let corners = CornerRadius::same(radius.round() as u8);
+        let card_fill = el.surface.card_fill(&ds.cs);
+        el.surface.paint_shadow(ui.painter(), rect, radius, &ds.cs);
+        ui.painter().rect_filled(rect, corners, card_fill);
+        ui.painter().rect_stroke(
+            rect,
+            corners,
+            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            StrokeKind::Inside,
+        );
 
         let top = rect.top() + p;
         let left = rect.left() + p;
-        let icon = ui.painter().layout_no_wrap(
-            self.icon().into(),
-            phosphor_ui_font_id(),
-            Color32::PLACEHOLDER,
+        let tone = self.tone();
+        paint_icon_centered(
+            ui.painter(),
+            pos2(left + m.mark * 0.5, top + m.mark * 0.5),
+            self.icon(),
+            15.0,
+            el.icon_style,
+            tone.ink(&ds.cs),
         );
-        let icon_ink = if (self.view.failed > 0 || self.view.refused) && !self.running() {
-            t.danger()
-        } else {
-            t.accent()
-        };
-        let icon_at =
-            pos2(left + (m.mark - icon.size().x) / 2.0, top + (m.mark - icon.size().y) / 2.0);
-        ui.painter().galley(icon_at, icon, icon_ink);
 
         let text_left = left + m.mark + g;
         ui.painter()
-            .galley(pos2(text_left, top), m.title.clone(), t.neutral_fg());
+            .galley(pos2(text_left, top), m.title.clone(), ds.cs.neutral.text_high());
         let mut y = top + m.title.size().y.max(m.mark);
 
         if !self.running() {
-            let x_rect =
-                Rect::from_min_size(pos2(rect.right() - p - m.mark, top), vec2(m.mark, m.mark));
-            place_at(ui, x_rect, Layout::top_down(Align::Min), |ui| {
-                let x = icon_button_hit(ui, t, phosphor::X, false, ground, m.mark);
-                tip_text(ui.ctx(), &x, "Dismiss");
-                if x.clicked() {
-                    self.queue.push(A::ImportDismiss);
-                }
-            });
+            let x_rect = Rect::from_min_size(pos2(rect.right() - p - 22.0, top - 1.0), vec2(22.0, 22.0));
+            let x_resp = DsButton::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(SurfaceGround::Chrome)
+                .id(ui.make_persistent_id("import_card_dismiss"))
+                .show_in(ui, x_rect);
+            ds::show_tooltip(ui.ctx(), &ds, &x_resp, "Dismiss", None);
+            if activated(&x_resp) {
+                self.queue.push(A::ImportDismiss);
+            }
         } else {
             y += Space::Sm.pts();
-            let track = Rect::from_min_max(pos2(text_left, y), pos2(rect.right() - p, y + BAR_H));
-            let r = BAR_H / 2.0;
-            ui.painter().rect_filled(track, r, t.neutral_bg_tertiary());
-            let fill = Rect::from_min_size(
-                track.min,
-                vec2(track.width() * self.view.fraction.clamp(0.0, 1.0), BAR_H),
+            let track = Rect::from_min_max(pos2(text_left, y), pos2(rect.right() - p, y + m.bar_h));
+            paint_progress_bar(
+                ui,
+                &ds.cs,
+                ds.feedback,
+                track,
+                Some(self.view.fraction.clamp(0.0, 1.0)),
+                Some(StatusTone::Accent),
+                false,
             );
-            ui.painter()
-                .with_clip_rect(track)
-                .rect_filled(fill, r, t.accent());
-            y += BAR_H;
+            y += m.bar_h;
         }
 
         for l in &m.lines {
             y += GAP.pts();
             ui.painter()
-                .galley(pos2(text_left, y), l.clone(), t.neutral_fg_secondary());
+                .galley(pos2(text_left, y), l.clone(), ds.cs.muted_text);
             y += l.size().y;
         }
 
@@ -201,7 +223,13 @@ impl PadContent for ImportCard<'_> {
             let button =
                 Rect::from_min_max(pos2(text_left, y), pos2(rect.right() - p, rect.bottom() - p));
             place_at(ui, button, Layout::left_to_right(Align::Min), |ui| {
-                if Button::secondary(t, "Show").show(ui).clicked() {
+                let resp = DsButton::secondary(&ds.cs, "Show")
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Chrome)
+                    .id(ui.make_persistent_id("import_card_show"))
+                    .show(ui);
+                if activated(&resp) {
                     self.queue.push(A::ImportShow(root));
                 }
             });
@@ -232,7 +260,6 @@ fn eta(secs: f64) -> String {
     }
 }
 
-/// `text` wrapped to `width` (or cut to `rows` with an ellipsis), `**…**` bold.
 fn rich(text: &str, width: f32, color: Color32, rows: usize) -> LayoutJob {
     let mut job = LayoutJob {
         wrap: TextWrapping {

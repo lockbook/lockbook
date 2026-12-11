@@ -345,7 +345,7 @@ impl SVGEditor {
         self.show_background_overlay();
         let global_diff = self.show_canvas(ui);
 
-        if cfg!(debug_assertions) {
+        if cfg!(debug_assertions) && !self.embedded {
             self.show_debug_info(ui);
         }
         self.viewport_settings.update_working_rect(

@@ -1,19 +1,22 @@
 use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
-use egui::{Align2, Color32, FontId, Galley, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Color32, FontId, Galley, Rect, Response, Sense, Ui, pos2, vec2};
 use lb::Uuid;
 use lb::model::api::FREE_TIER_USAGE_SIZE;
 use lb::model::usage::bytes_to_human;
 use lb::service::usage::UsageMetrics;
-use workspace_rs::theme::palette_v2::Palette;
 
+use crate::components::ds::{
+    DesktopDs,
+    kit::feedback::{Callout, StatusTone, UsageSegment, paint_usage_bar, usage_legend},
+};
 use crate::components::interact::interact_fill_response;
 use crate::components::interact::quiet_canvas_fills;
 use crate::components::{
-    Button, Radius, Space, Spacer, Theme, TypeRole, control_height, display_file_name,
-    file_row_icon, footnote, form_group, form_row_detail, phosphor, phosphor_ui_font_id,
-    section_label, segmented, sense_click, ui_width,
+    Radius, Space, Spacer, Theme, TypeRole, control_height, display_file_name, file_row_icon,
+    footnote, form_group, phosphor, phosphor_ui_font_id, section_label, segmented, sense_click,
+    ui_width,
 };
 
 use super::ShellApp;
@@ -42,17 +45,15 @@ struct Inks {
     added: Color32,
     freed: Color32,
     over: Color32,
-    track: Color32,
 }
 
 impl Inks {
-    fn new(t: &Theme) -> Self {
+    fn new(ds: &DesktopDs) -> Self {
         Self {
-            synced: t.accent(),
-            added: t.fg().get_color(Palette::Yellow),
-            freed: t.accent().gamma_multiply(0.3),
-            over: t.danger(),
-            track: t.neutral_bg_tertiary(),
+            synced: ds.cs.accent().solid(),
+            added: ds.cs.warning().solid(),
+            freed: ds.cs.accent().solid().gamma_multiply(0.35),
+            over: ds.cs.danger().solid(),
         }
     }
 }
@@ -81,10 +82,11 @@ pub(crate) fn page_storage(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &m
         app.storage.cache = Some((usage.clone(), epoch, Arc::new(report)));
     }
     let report = app.storage.cache.as_ref().unwrap().2.clone();
-    let inks = Inks::new(t);
+    let ds = DesktopDs::resolve(ui.ctx());
+    let inks = Inks::new(&ds);
 
-    summary(ui, t, &inks, &usage);
-    callout(ui, t, &usage, out_of_space, queue);
+    summary(ui, t, &ds, &inks, &usage);
+    callout(ui, t, &ds, &usage, out_of_space, queue);
 
     ui.add(Spacer::new(Space::Lg));
     section_label(ui, t, "Breakdown");
@@ -98,17 +100,22 @@ pub(crate) fn page_storage(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &m
     });
 }
 
-fn summary(ui: &mut Ui, t: &Theme, inks: &Inks, usage: &UsageMetrics) {
+fn summary(ui: &mut Ui, t: &Theme, ds: &DesktopDs, inks: &Inks, usage: &UsageMetrics) {
     form_group(ui, t, |ui| {
         let w = ui_width(ui);
         let pad = Space::Md.pts();
 
         let (head, _) =
             ui.allocate_exact_size(vec2(w, TypeRole::Title.size() * 1.5), Sense::hover());
-        let big = text(ui, &usage.local.readable, TypeRole::Title.font_id(), t.neutral_fg());
+        let big = text(
+            ui,
+            &usage.local.readable,
+            TypeRole::Title.font_id(),
+            ds.cs.neutral.text_high(),
+        );
         let big_w = big.size().x;
         let big_pos = pos2(head.left() + pad, head.center().y - big.size().y / 2.0);
-        ui.painter().galley(big_pos, big, t.neutral_fg());
+        ui.painter().galley(big_pos, big, ds.cs.neutral.text_high());
         let (of, side, side_ink) = match &usage.data_cap {
             Some(cap) => {
                 let side = if usage.over_cap() {
@@ -116,133 +123,96 @@ fn summary(ui: &mut Ui, t: &Theme, inks: &Inks, usage: &UsageMetrics) {
                 } else {
                     format!("{} free", bytes_to_human(cap.exact - usage.local.exact))
                 };
-                let ink = if usage.over_cap() { inks.over } else { t.neutral_fg_secondary() };
+                let ink = if usage.over_cap() { inks.over } else { ds.cs.muted_text };
                 (format!("of {}", cap.readable), side, ink)
             }
-            None => ("used".into(), "Cap not loaded".into(), t.neutral_fg_secondary()),
+            None => ("used".into(), "Cap not loaded".into(), ds.cs.muted_text),
         };
-        let of = text(ui, &of, TypeRole::Body.font_id(), t.neutral_fg_secondary());
+        let of = text(ui, &of, TypeRole::Body.font_id(), ds.cs.muted_text);
         let of_pos = pos2(
             big_pos.x + big_w + Space::Xs.pts(),
             big_pos.y + TypeRole::Title.size() - TypeRole::Body.size() - 1.0,
         );
-        ui.painter().galley(of_pos, of, t.neutral_fg_secondary());
+        ui.painter().galley(of_pos, of, ds.cs.muted_text);
         let side = text(ui, &side, TypeRole::Body.font_id(), side_ink);
         let side_pos = pos2(head.right() - pad - side.size().x, of_pos.y);
         ui.painter().galley(side_pos, side, side_ink);
 
+        let synced = usage.synced.exact as f32;
+        let local = usage.local.exact as f32;
+        let added = usage.added.exact as f32;
+        let freed = usage.freed.exact as f32;
+        let cap = usage.data_cap.as_ref().map(|cap| cap.exact as f32);
+        let scale = cap.unwrap_or(0.0).max(synced + added).max(1.0);
+        let kept = (local - added).max(0.0);
+        let over = cap.map(|c| (local - c).max(0.0)).unwrap_or(0.0);
+        let added_in_cap = (added - over).max(0.0);
+
+        let added_lbl = format!("+{}", usage.added.readable);
+        let freed_lbl = format!("−{}", usage.freed.readable);
+        let over_lbl = usage
+            .data_cap
+            .as_ref()
+            .filter(|_| usage.over_cap())
+            .map(|c| bytes_to_human(usage.local.exact - c.exact))
+            .unwrap_or_default();
+
+        let mut segs = vec![UsageSegment {
+            fraction: kept / scale,
+            tone: StatusTone::Accent,
+            soft: false,
+            label: "Synced",
+            value: &usage.synced.readable,
+        }];
+        if usage.added.exact > 0 {
+            segs.push(UsageSegment {
+                fraction: added_in_cap / scale,
+                tone: StatusTone::Warning,
+                soft: false,
+                label: "Unsynced",
+                value: &added_lbl,
+            });
+        }
+        if usage.freed.exact > 0 {
+            segs.push(UsageSegment {
+                fraction: freed / scale,
+                tone: StatusTone::Accent,
+                soft: true,
+                label: "Freed on sync",
+                value: &freed_lbl,
+            });
+        }
+        if over > 0.0 {
+            segs.push(UsageSegment {
+                fraction: over / scale,
+                tone: StatusTone::Danger,
+                soft: false,
+                label: "Over cap",
+                value: &over_lbl,
+            });
+        }
+
+        let cap_frac = cap.filter(|&c| scale > c).map(|c| c / scale);
+        let bar_h = ds.feedback.progress_shape.usage_height().max(BAR_H);
         ui.add(Spacer::new(Space::Sm));
-        let (band, _) = ui.allocate_exact_size(vec2(w, BAR_H), Sense::hover());
+        let (band, _) = ui.allocate_exact_size(vec2(w, bar_h), Sense::hover());
         let track = Rect::from_min_max(
             pos2(band.left() + pad, band.top()),
             pos2(band.right() - pad, band.bottom()),
         );
-        paint_bar(ui, t, inks, track, usage);
+        paint_usage_bar(ui, &ds.cs, ds.feedback, track, &segs, cap_frac);
 
         ui.add(Spacer::new(Space::Sm));
-        legend(ui, t, inks, usage, pad);
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            usage_legend(ui, &ds.cs, (w - pad * 2.0).max(80.0), &segs);
+        });
     });
 }
 
-fn paint_bar(ui: &Ui, t: &Theme, inks: &Inks, track: Rect, usage: &UsageMetrics) {
-    let synced = usage.synced.exact as f32;
-    let local = usage.local.exact as f32;
-    let added = usage.added.exact as f32;
-    let freed = usage.freed.exact as f32;
-    let cap = usage.data_cap.as_ref().map(|cap| cap.exact as f32);
-    let scale = cap.unwrap_or(0.0).max(synced + added).max(1.0);
-    let x = |v: f32| track.left() + track.width() * (v / scale).clamp(0.0, 1.0);
-    let r = track.height() / 2.0;
-
-    let painter = ui.painter();
-    painter.rect_filled(track, r, inks.track);
-
-    let kept = local - added;
-    let drawn = Rect::from_min_max(track.min, pos2(x(local + freed), track.bottom()));
-    let segment = |from: f32, to: f32, ink: Color32| {
-        if to > from {
-            let clip = Rect::from_min_max(pos2(x(from), track.top()), pos2(x(to), track.bottom()));
-            painter.with_clip_rect(clip).rect_filled(drawn, r, ink);
-        }
-    };
-    segment(0.0, kept, inks.synced);
-    segment(kept, local, inks.added);
-    segment(local, local + freed, inks.freed);
-    if let Some(cap) = cap {
-        segment(cap, local, inks.over);
-        if scale > cap {
-            let cx = x(cap);
-            painter.vline(
-                cx,
-                (track.top() - 3.0)..=(track.bottom() + 3.0),
-                Stroke::new(1.5, t.neutral_fg()),
-            );
-        }
-    }
-}
-
-fn legend(ui: &mut Ui, t: &Theme, inks: &Inks, usage: &UsageMetrics, pad: f32) {
-    let mut items: Vec<(Color32, &str, String)> =
-        vec![(inks.synced, "Synced", usage.synced.readable.clone())];
-    if usage.added.exact > 0 {
-        items.push((inks.added, "Unsynced", format!("+{}", usage.added.readable)));
-    }
-    if usage.freed.exact > 0 {
-        items.push((inks.freed, "Freed on sync", format!("−{}", usage.freed.readable)));
-    }
-    if let Some(cap) = &usage.data_cap {
-        if usage.over_cap() {
-            items.push((inks.over, "Over cap", bytes_to_human(usage.local.exact - cap.exact)));
-        }
-    }
-
-    let swatch = 9.0;
-    let gap = Space::Xs.pts();
-    let w = ui_width(ui);
-    let line = TypeRole::Body.line_height();
-    let laid: Vec<_> = items
-        .into_iter()
-        .map(|(ink, label, value)| {
-            let label = text(ui, label, TypeRole::Body.font_id(), t.neutral_fg_secondary());
-            let value = text(ui, &value, TypeRole::Body.font_id(), t.neutral_fg());
-            let width = swatch + gap + label.size().x + gap + value.size().x;
-            (ink, label, value, width)
-        })
-        .collect();
-
-    let mut places = vec![];
-    let (mut x, mut y) = (pad, 0.0);
-    for (_, _, _, width) in &laid {
-        if x > pad && x + width > w - pad {
-            x = pad;
-            y += line + gap;
-        }
-        places.push(pos2(x, y));
-        x += width + Space::Md.pts();
-    }
-    let (rect, _) = ui.allocate_exact_size(vec2(w, y + line), Sense::hover());
-
-    for ((ink, label, value, _), at) in laid.into_iter().zip(places) {
-        let center_y = rect.top() + at.y + line / 2.0;
-        let mut cursor = rect.left() + at.x;
-        let dot =
-            Rect::from_center_size(pos2(cursor + swatch / 2.0, center_y), vec2(swatch, swatch));
-        ui.painter().rect_filled(dot, 2.5, ink);
-        cursor += swatch + gap;
-        let label_w = label.size().x;
-        ui.painter().galley(
-            pos2(cursor, center_y - label.size().y / 2.0),
-            label,
-            t.neutral_fg_secondary(),
-        );
-        cursor += label_w + gap;
-        ui.painter()
-            .galley(pos2(cursor, center_y - value.size().y / 2.0), value, t.neutral_fg());
-    }
-}
-
 fn callout(
-    ui: &mut Ui, t: &Theme, usage: &UsageMetrics, out_of_space: bool, queue: &mut Vec<Action>,
+    ui: &mut Ui, t: &Theme, ds: &DesktopDs, usage: &UsageMetrics, out_of_space: bool,
+    queue: &mut Vec<Action>,
 ) {
     let Some(cap) = &usage.data_cap else {
         ui.add(Spacer::new(Space::Sm));
@@ -255,8 +225,9 @@ fn callout(
     };
     let free_tier = cap.exact <= FREE_TIER_USAGE_SIZE;
     let frac = usage.local.exact as f32 / cap.exact.max(1) as f32;
-    let message: Option<(&str, String)> = if usage.over_cap() {
+    let message: Option<(StatusTone, &str, String)> = if usage.over_cap() {
         Some((
+            StatusTone::Danger,
             "Over your data cap",
             format!(
                 "Changes that add space won't sync until you free {}{}.",
@@ -266,11 +237,13 @@ fn callout(
         ))
     } else if out_of_space {
         Some((
+            StatusTone::Warning,
             "A sync ran out of space",
             "Your storage has room, so a folder someone shared with you may be full.".to_string(),
         ))
     } else if frac >= 0.8 {
         Some((
+            StatusTone::Warning,
             "Almost full",
             format!(
                 "{} left before changes stop syncing.",
@@ -280,16 +253,17 @@ fn callout(
     } else {
         None
     };
-    let Some((title, detail)) = message else { return };
+    let Some((tone, title, detail)) = message else { return };
 
     ui.add(Spacer::new(Space::Md));
-    form_group(ui, t, |ui| {
-        form_row_detail(ui, t, title, &detail, |ui| {
-            if free_tier && Button::primary(t, "Upgrade").show(ui).clicked() {
-                queue.push(A::OpenUpgrade);
-            }
-        });
-    });
+    let mut c = Callout::new(tone, title).body(&detail);
+    if free_tier {
+        c = c.action("Upgrade", egui::Id::unique("storage_callout_upgrade"));
+    }
+    let res = c.show(ui, &ds.cs, ds.btn, ds.feedback, ui_width(ui).max(160.0));
+    if res.action_clicked {
+        queue.push(A::OpenUpgrade);
+    }
 }
 
 fn folders(

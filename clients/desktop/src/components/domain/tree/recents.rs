@@ -234,8 +234,8 @@ fn paint_bucket_heading(
     let (sh, m) = prepare_custom(
         ui.ctx(),
         &upper,
-        10.5,
-        14.0,
+        crate::components::ds::kit::text::TextRole::Kicker.size(),
+        crate::components::ds::kit::text::TextRole::Kicker.line_height(),
         Weight::Strong,
         ds.cs.muted_text,
         max_w,

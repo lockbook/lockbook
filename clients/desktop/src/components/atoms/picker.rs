@@ -6,16 +6,18 @@
 //! The pointer moves the same highlight as the arrows.
 
 use egui::{
-    Color32, InnerResponse, Key, Modifiers, Popup, PopupCloseBehavior, Stroke, Ui, pos2, vec2,
+    Color32, CornerRadius, InnerResponse, Key, Modifiers, Popup, PopupCloseBehavior, Stroke, Ui,
+    pos2, vec2,
 };
 
+use crate::components::ds::{
+    DesktopDs,
+    kit::elements::paint_icon_centered,
+};
 use crate::components::foundation::chrome::{
-    Radius, STROKE_HAIRLINE, canvas_overlay_frame, control_height, phosphor, phosphor_ui_font_id,
+    STROKE_HAIRLINE, control_height, phosphor, phosphor_ui_font_id,
 };
-use crate::components::foundation::color::{STROKE_EMPHASIS, Theme};
-use crate::components::foundation::interact::{
-    canvas_selected_fills, interact_fill, quiet_canvas_fills,
-};
+use crate::components::foundation::color::Theme;
 use crate::components::foundation::space::Space;
 use crate::components::foundation::space::control as control_space;
 use crate::components::foundation::typography::TypeRole;
@@ -70,7 +72,8 @@ pub fn picker_fonts(
     // a long name ends in an ellipsis inside the width the parent gives
     let max_w = crate::components::ui_width(ui).min(MAX_W);
     let label_max = (max_w - gap - caret_g.size().x - pad_x * 2.0).max(1.0);
-    let label_g = OptionLabel::measure(ui, t, label, &option_font(*selected), label_max);
+    let ds = DesktopDs::resolve(ui.ctx());
+    let label_g = OptionLabel::measure(ui, &ds.cs, label, &option_font(*selected), label_max);
     let h = control_height();
     let min_w = Space::Xl.pts() * 3.0;
     let w = (label_g.width() + gap + caret_g.size().x + pad_x * 2.0).max(min_w);
@@ -173,54 +176,41 @@ pub fn picker_fonts(
         }
     }
 
-    // Quiet canvas interaction — same stack as quiet buttons.
+    // Design System Plate trigger (`DesktopDs::btn.secondary` + `el.focus_ring`).
+    let ds = DesktopDs::resolve(ui.ctx());
+    let el = ds.el();
     let pointer_over = ui.ctx().rect_contains_pointer(ui.layer_id(), rect) || open;
-    let fills = quiet_canvas_fills(t);
-    let fill = interact_fill(
-        ui.ctx(),
-        resp.id,
-        pointer_over,
-        resp.is_pointer_button_down_on(),
-        resp.clicked(),
-        fills,
-    );
-    let radius = Radius::Control.corner();
-    ui.painter().rect_filled(rect, radius, fill);
-
-    let stroke_on = pointer_over || open || resp.has_focus();
-    let stroke_t = ui.ctx().animate_bool(resp.id.with("stroke"), stroke_on);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(
-            STROKE_HAIRLINE,
-            t.neutral()
-                .lerp_to_gamma(t.neutral_fg(), STROKE_EMPHASIS * stroke_t),
-        ),
-        egui::StrokeKind::Inside,
-    );
+    let fill = if resp.is_pointer_button_down_on() {
+        ds.cs.neutral.ui_bg_active()
+    } else if pointer_over {
+        ds.cs.neutral.ui_bg_hover()
+    } else {
+        ds.cs.neutral.ui_bg()
+    };
+    let radius = el.corner.control_radius(h);
+    let corners = CornerRadius::same(radius.round() as u8);
+    ui.painter().rect_filled(rect, corners, fill);
 
     if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(STROKE_HAIRLINE, t.neutral_fg()),
-            egui::StrokeKind::Outside,
-        );
+        el.focus_ring.paint(ui.painter(), rect, radius, &ds.cs);
     }
 
-    let hover_t = ui
-        .ctx()
-        .animate_bool(resp.id.with("ink"), pointer_over || open);
-    let caret_ink = t
-        .neutral_fg_secondary()
-        .lerp_to_gamma(t.neutral_fg(), hover_t);
+    let caret_ink = if pointer_over || open {
+        ds.cs.neutral.text_high()
+    } else {
+        ds.cs.muted_text
+    };
     let cy = rect.center().y;
-    let mut x = rect.left() + pad_x;
-    label_g.paint(ui, t, x, cy, ui.clip_rect());
-    x = rect.right() - pad_x - caret_g.size().x;
-    ui.painter()
-        .galley(pos2(x, cy - caret_g.size().y / 2.0), caret_g, caret_ink);
+    let x = rect.left() + pad_x;
+    label_g.paint(ui, &ds.cs, x, cy, ui.clip_rect());
+    paint_icon_centered(
+        ui.painter(),
+        pos2(rect.right() - pad_x - caret_g.size().x * 0.5, cy),
+        phosphor::CARET_DOWN,
+        12.0,
+        el.icon_style,
+        caret_ink,
+    );
 
     // Seed highlight when opened by click (toggle path).
     if open && resp.clicked() {
@@ -256,6 +246,14 @@ pub fn picker_fonts(
     let mut changed = false;
     let mut pick = pick_from_keys;
 
+    let popup_radius = el.corner.surface_radius().min(10.0);
+    let popup_frame = egui::Frame::new()
+        .fill(el.surface.card_fill(&ds.cs))
+        .stroke(el.overlay_stroke(&ds.cs))
+        .shadow(el.surface.shadow(&ds.cs))
+        .corner_radius(CornerRadius::same(popup_radius.round() as u8))
+        .inner_margin(egui::Margin::same(Space::Xxs.pts() as i8));
+
     if let Some(inner) = Popup::from_toggle_button_response(&resp)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .align(match (long, up) {
@@ -264,7 +262,7 @@ pub fn picker_fonts(
             _ => egui::RectAlign::BOTTOM_START,
         })
         .width(menu_w)
-        .frame(canvas_overlay_frame(t, Space::Xxs))
+        .frame(popup_frame)
         .show(|ui| {
             ui.set_min_width(menu_w);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -279,18 +277,18 @@ pub fn picker_fonts(
                     let g = ui.painter().layout_no_wrap(
                         "No matches".into(),
                         font.clone(),
-                        t.neutral_fg_secondary(),
+                        ds.cs.muted_text,
                     );
                     let at = pos2(rect.left() + control_space::PAD_X.pts(), rect.center().y);
                     ui.painter().galley(
                         at - vec2(0., g.size().y / 2.),
                         g,
-                        t.neutral_fg_secondary(),
+                        ds.cs.muted_text,
                     );
                 }
                 for &i in &shown {
                     let (clicked, row, over) =
-                        menu_row(ui, t, options[i], option_font(i), i == *selected, i == highlight);
+                        menu_row(ui, &ds, options[i], option_font(i), i == *selected, i == highlight);
                     if clicked {
                         click_pick = Some(i);
                     }
@@ -308,7 +306,7 @@ pub fn picker_fonts(
                         ui.painter().hline(
                             rule.x_range().shrink(control_space::PAD_X.pts()),
                             rule.center().y,
-                            Stroke::new(STROKE_HAIRLINE, t.neutral()),
+                            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
                         );
                     }
                 }
@@ -322,7 +320,7 @@ pub fn picker_fonts(
                 .ctx()
                 .data(|d| d.get_temp::<String>(query_key))
                 .unwrap_or_default();
-            workspace_rs::style::Field::new(t, &mut typed)
+            crate::components::Field::new(t, &mut typed)
                 .id(field)
                 .hint("Search")
                 .leading(phosphor::SEARCH)
@@ -335,15 +333,24 @@ pub fn picker_fonts(
             ui.ctx().data_mut(|d| d.insert_temp(query_key, typed));
             ui.add(workspace_rs::style::Spacer::new(Space::Xxs));
             let max_h = (room - row_h - Space::Xxs.pts()).max(row_h * 3.0);
-            workspace_rs::style::with_overlay_scroll(ui, popup_id.with("scroll"), |ui| {
-                let out = egui::ScrollArea::vertical()
-                    .id_salt(popup_id.with("scroll"))
-                    .max_height(max_h)
-                    .min_scrolled_height(max_h)
-                    .auto_shrink([false, true])
-                    .show(ui, rows);
-                (out.inner, out.state.clamped_offset().y, out.id)
-            })
+            let ds = crate::components::ds::DesktopDs::resolve(ui.ctx());
+            let el = ds.el();
+            crate::components::ds::kit::scroll::ScrollView::vertical(
+                &ds.cs,
+                el,
+                popup_id.with("scroll"),
+            )
+            .extent(crate::components::ds::kit::scroll::Extent::UpTo(max_h))
+            .cross(crate::components::ui_width(ui))
+            .ground(el.surface.card_fill(&ds.cs))
+            .edges(
+                crate::components::ds::kit::scroll::Edge::ChromeRuled,
+                crate::components::ds::kit::scroll::Edge::Open,
+            )
+            .tail(false)
+            .keyboard_nav(false)
+            .show(ui, |ui, _| rows(ui))
+            .inner
         })
     {
         // The menu sits right above its sheet, even when a tap raises both in one frame.
@@ -388,11 +395,12 @@ pub fn picker_fonts(
 }
 
 /// Menu option on canvas. Idle `fg` (available). `selected` = value wash;
-/// `highlighted` = the menu's cursor (hover wash if not selected). Returns
-/// whether it was clicked, its rect, and whether the pointer is over it.
+/// Design System menu option row: neutral hover wash (`MenuHighlight::Neutral`)
+/// and trailing accent check (`ValueInk::Accent` + `MenuCheck::Row`).
 fn menu_row(
-    ui: &mut Ui, t: &Theme, label: &str, font: OptionFont, selected: bool, highlighted: bool,
+    ui: &mut Ui, ds: &DesktopDs, label: &str, font: OptionFont, selected: bool, highlighted: bool,
 ) -> (bool, egui::Rect, bool) {
+    let el = ds.el();
     let h = control_height();
     let (rect, resp) = ui.allocate_exact_size(
         vec2(crate::components::ui_width(ui).max(1.0), h),
@@ -401,27 +409,43 @@ fn menu_row(
     // clipped, so a row scrolled out of view never claims the pointer
     let pointer_over = ui.rect_contains_pointer(rect);
 
-    let fills = if selected { canvas_selected_fills(t) } else { quiet_canvas_fills(t) };
-    let fill = interact_fill(
-        ui.ctx(),
-        resp.id,
-        highlighted,
-        resp.is_pointer_button_down_on(),
-        resp.clicked(),
-        fills,
-    );
-    ui.painter().rect_filled(rect, Radius::Sm.corner(), fill);
+    let fill = if resp.is_pointer_button_down_on() {
+        ds.cs.neutral.ui_bg_active()
+    } else if highlighted || pointer_over {
+        ds.cs.neutral.ui_bg_hover()
+    } else if selected {
+        ds.cs.neutral.ui_bg()
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        let r = el.corner.control_radius(h).min(6.0);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(r.round() as u8), fill);
+    }
 
     if ui.is_rect_visible(rect) {
         let x = rect.left() + control_space::PAD_X.pts();
-        let max_w = rect.right() - control_space::PAD_X.pts() - x;
-        OptionLabel::measure(ui, t, label, &font, max_w).paint(
+        let check_reserve = if selected { 18.0 } else { 0.0 };
+        let max_w = (rect.right() - control_space::PAD_X.pts() - check_reserve - x).max(1.0);
+        OptionLabel::measure(ui, &ds.cs, label, &font, max_w).paint(
             ui,
-            t,
+            &ds.cs,
             x,
             rect.center().y,
             rect.intersect(ui.clip_rect()),
         );
+        if selected {
+            let check_ink = ds.cs.accent().text_low();
+            paint_icon_centered(
+                ui.painter(),
+                pos2(rect.right() - control_space::PAD_X.pts() - 6.0, rect.center().y),
+                phosphor::CHECK,
+                12.5,
+                el.icon_style,
+                check_ink,
+            );
+        }
     }
 
     (resp.clicked(), rect, pointer_over)
@@ -435,11 +459,15 @@ enum OptionLabel {
 
 impl OptionLabel {
     /// `label` in `font`, cut short with an ellipsis past `max_w`.
-    fn measure(ui: &Ui, t: &Theme, label: &str, font: &OptionFont, max_w: f32) -> Self {
+    fn measure(
+        ui: &Ui, cs: &crate::components::ds::kit::color::ColorSystem, label: &str, font: &OptionFont,
+        max_w: f32,
+    ) -> Self {
+        let ink = cs.neutral.text_high();
         let ui_label = |font: egui::FontId| {
             let mut job = egui::text::LayoutJob::single_section(
                 label.to_owned(),
-                egui::TextFormat::simple(font, t.neutral_fg()),
+                egui::TextFormat::simple(font, ink),
             );
             job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
             Self::Ui(ui.fonts_mut(|f| f.layout_job(job)))
@@ -453,7 +481,7 @@ impl OptionLabel {
                 };
                 let size = TypeRole::Body.size() * adjust;
                 Self::Family(
-                    workspace_rs::widgets::GlyphonLabel::new(label, t.neutral_fg())
+                    workspace_rs::widgets::GlyphonLabel::new(label, ink)
                         .family(family)
                         .font_size(size)
                         .line_height(TypeRole::Body.line_height().max(size * 1.4))
@@ -474,11 +502,14 @@ impl OptionLabel {
 
     /// Paints from `x` with its baseline where body text centered on `cy`
     /// has its own.
-    fn paint(self, ui: &Ui, t: &Theme, x: f32, cy: f32, clip: egui::Rect) {
+    fn paint(
+        self, ui: &Ui, cs: &crate::components::ds::kit::color::ColorSystem, x: f32, cy: f32,
+        clip: egui::Rect,
+    ) {
         match self {
             Self::Ui(g) => {
                 let y = baseline_top(ui, cy, &g);
-                ui.painter().galley(pos2(x, y), g, t.neutral_fg());
+                ui.painter().galley(pos2(x, y), g, cs.neutral.text_high());
             }
             Self::Family(shaped) => {
                 let body = ui.painter().layout_no_wrap(

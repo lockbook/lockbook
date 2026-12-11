@@ -16,6 +16,10 @@ use egui::{
 use workspace_rs::font::slot::Slot;
 use workspace_rs::theme::palette_v2::Palette;
 
+use crate::components::ds::{
+    DesktopDs,
+    kit::scroll::{Edge, Extent, ScrollView},
+};
 use crate::components::{Space, Theme};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action as A, OnboardLookup, OnboardStep};
@@ -170,14 +174,19 @@ pub(super) fn centered_column_with_height(
     let needs_scroll = content_h > usable_h;
 
     if needs_scroll {
+        let ds = DesktopDs::resolve(ui.ctx());
         let scroll_rect = Rect::from_min_max(
             pos2(avail.left(), avail.top() + pad_top),
             pos2(avail.right(), avail.bottom() - Space::Md.pts()),
         );
         ui.scope_builder(UiBuilder::new().max_rect(scroll_rect), |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
+            ScrollView::vertical(&ds.cs, ds.el(), Id::unique("onboard_scroll"))
+                .extent(Extent::Fixed(scroll_rect.height()))
+                .cross(scroll_rect.width())
+                .ground(ds.cs.neutral.app_bg())
+                .edges(Edge::Open, Edge::Open)
+                .tail(false)
+                .show(ui, |ui, _| {
                     let top = ui.cursor().top();
                     let col =
                         Rect::from_min_size(pos2(left, top), vec2(w, content_h.max(usable_h)));

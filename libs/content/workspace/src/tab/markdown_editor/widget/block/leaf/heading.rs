@@ -23,8 +23,17 @@ const COPIED_SECS: f32 = 1.5;
 
 impl<'ast> MdRender {
     pub fn heading_row_height(&self, level: u8) -> f32 {
-        self.layout.row_height
-            * match level {
+        let mult = if self.layout.compact_card {
+            match level {
+                6 => 1.0,
+                5 => 1.06,
+                4 => 1.12,
+                3 => 1.18,
+                2 => 1.24,
+                _ => 1.32,
+            }
+        } else {
+            match level {
                 6 => 1.2,
                 5 => 1.4,
                 4 => 1.6,
@@ -32,12 +41,14 @@ impl<'ast> MdRender {
                 2 => 2.0,
                 _ => 2.4,
             }
+        };
+        self.layout.row_height * mult
     }
 
     pub fn height_heading(&self, node: &'ast AstNode<'ast>, level: u8, setext: bool) -> f32 {
         let text_height =
             if setext { self.height_setext_heading(node) } else { self.height_atx_heading(node) };
-        text_height + if level == 1 { self.layout.block_spacing } else { 0. }
+        text_height + if level == 1 && !self.layout.compact_card { self.layout.block_spacing } else { 0. }
     }
 
     /// Build `Layout` for a setext heading's content line (non-underline
@@ -352,7 +363,7 @@ impl<'ast> MdRender {
         }
 
         top_left.y -= self.layout.row_spacing;
-        if level == 1 {
+        if level == 1 && !self.layout.compact_card {
             self.show_heading_rule(ui, top_left, width);
         }
         trailing
@@ -376,7 +387,7 @@ impl<'ast> MdRender {
         let trailing = self.row_trailing(top_left, &result);
 
         top_left.y += height;
-        if level == 1 {
+        if level == 1 && !self.layout.compact_card {
             self.show_heading_rule(ui, top_left, width);
         }
         trailing

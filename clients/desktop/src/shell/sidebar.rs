@@ -191,11 +191,18 @@ pub fn show_content(
 
     let side_fill = ds.sidebar_fill();
     let pending_shares = app.shared_cache.pending.len();
-    let search_active = app.workspace_view.is_none()
-        && app
-            .session
-            .ready()
-            .is_some_and(|r| matches!(r.workspace.current_dest(), Some(Destination::Search(_))));
+    let (search_active, recents_active, shared_active) = app
+        .session
+        .ready()
+        .map(|r| match r.workspace.current_dest() {
+            Some(Destination::Search(st)) => (
+                !st.query.trim().is_empty(),
+                st.browse == workspace_rs::search::BrowseMode::Recents,
+                st.browse == workspace_rs::search::BrowseMode::Shared,
+            ),
+            _ => (false, false, false),
+        })
+        .unwrap_or((false, false, false));
 
     egui::Panel::top(("shell_sidebar_head", id_tag))
         .resizable(false)
@@ -222,7 +229,7 @@ pub fn show_content(
                 phosphor::CLOCK,
                 "Recents",
                 None,
-                app.workspace_view == Some(WorkspaceSmartView::Recents),
+                recents_active,
                 Id::unique(("smart_recents", id_tag)),
                 || queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Recents)),
             );
@@ -236,7 +243,7 @@ pub fn show_content(
                 phosphor::USERS,
                 "Shared",
                 badge_txt.as_deref(),
-                app.workspace_view == Some(WorkspaceSmartView::Shared),
+                shared_active,
                 Id::unique(("smart_shared", id_tag)),
                 || queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Shared)),
             );
@@ -297,8 +304,9 @@ pub fn show_content(
         });
 }
 
-/// N4 top action row: borderless Plate `Search ⌘O` button + square `+` button
-/// built on `kit::button::Button`.
+/// SB3 top workspace header (no icon): clean `"Lockbook"` title on the left
+/// paired with quiet `28×28` Ghost `Search` (`⌘O`) and `New…` icon buttons on
+/// the right, replacing the input-like search button.
 fn paint_n4_action_row(
     ui: &mut Ui, ds: &DesktopDs, search_active: bool, id_tag: &'static str, queue: &mut Vec<Action>,
 ) {
@@ -306,52 +314,81 @@ fn paint_n4_action_row(
     let full_w = ui_width(ui);
     let h = ButtonSize::Compact.height();
     let gap = Space::S4.pts();
-    let inner_w = (full_w - 2.0 * pad).max(48.0);
-    let search_w = (inner_w - h - gap).max(36.0);
     let kbd = ds::cmd_shortcut("O");
 
     let menu_id = Id::unique(("n4_plus_menu", id_tag));
     let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.add_space(pad);
+    let (row_r, _) = ui.allocate_exact_size(vec2(full_w, h), Sense::hover());
+    let cy = row_r.center().y;
 
-        let search_resp = Button::secondary(&ds.cs, "Search")
-            .style(ds.btn)
-            .size(ButtonSize::Compact)
-            .ground(ds.sidebar_ground())
-            .icon(phosphor::SEARCH)
-            .shortcut(&kbd)
-            .spread(true)
-            .selected(search_active)
-            .min_width(search_w)
-            .id(ui.make_persistent_id(("n4_search_btn", id_tag)))
-            .show(ui);
-        ds::show_tooltip(ui.ctx(), ds, &search_resp, "Search vault", Some(&kbd));
-        if activated(&search_resp) {
-            queue.push(A::OpenSearch(None));
-        }
+    let plus_r = Rect::from_center_size(pos2(row_r.right() - pad - h * 0.5, cy), vec2(h, h));
+    let search_r = Rect::from_center_size(pos2(plus_r.left() - gap - h * 0.5, cy), vec2(h, h));
 
-        ui.add_space(gap);
+    let tx = row_r.left() + pad + Space::S8.pts();
+    let max_title_w = (search_r.left() - tx - Space::S8.pts()).max(32.0);
+    let (sh, m) = crate::components::ds::kit::text::prepare_custom(
+        ui.ctx(),
+        "Lockbook",
+        13.5,
+        18.0,
+        crate::components::ds::kit::text::Weight::Strong,
+        ds.cs.neutral.text_high(),
+        max_title_w,
+        1,
+        false,
+        false,
+    );
+    crate::components::ds::kit::text::paint_on_baseline(
+        ui.painter(),
+        sh,
+        m,
+        tx,
+        cy + m.ascender_h * 0.5,
+    );
 
-        let plus_resp = Button::icon_only(&ds.cs, Emphasis::Secondary, phosphor::PLUS)
-            .style(ds.btn)
-            .size(ButtonSize::Compact)
-            .ground(ds.sidebar_ground())
-            .selected(menu_open)
-            .id(ui.make_persistent_id(("n4_plus_btn", id_tag)))
-            .show(ui);
-        ds::show_tooltip(ui.ctx(), ds, &plus_resp, "New note, folder, drawing, or import", None);
-        if activated(&plus_resp) {
-            ds::toggle_popup(
-                ui.ctx(),
-                menu_id,
-                pos2(plus_resp.rect.left(), plus_resp.rect.bottom() + 4.0),
-                plus_resp.rect,
-            );
-        }
-    });
+    let (search_resp, _) = crate::components::place_at(
+        ui,
+        search_r,
+        Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| {
+            Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::SEARCH)
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(ds.sidebar_ground())
+                .selected(search_active)
+                .id(ui.make_persistent_id(("n4_search_btn", id_tag)))
+                .show(ui)
+        },
+    );
+    ds::show_tooltip(ui.ctx(), ds, &search_resp, "Search vault", Some(&kbd));
+    if activated(&search_resp) {
+        queue.push(A::OpenSearch(None));
+    }
+
+    let (plus_resp, _) = crate::components::place_at(
+        ui,
+        plus_r,
+        Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| {
+            Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::NOTE_PENCIL)
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(ds.sidebar_ground())
+                .selected(menu_open)
+                .id(ui.make_persistent_id(("n4_plus_btn", id_tag)))
+                .show(ui)
+        },
+    );
+    ds::show_tooltip(ui.ctx(), ds, &plus_resp, "New note, folder, drawing, or import", None);
+    if activated(&plus_resp) {
+        ds::toggle_popup(
+            ui.ctx(),
+            menu_id,
+            pos2(plus_r.left(), plus_r.bottom() + 4.0),
+            plus_r,
+        );
+    }
 
     show_new_menu(ui.ctx(), ds, menu_id, queue);
 }
@@ -428,11 +465,13 @@ pub fn show_collapsed_rail(
         .vline(rect.right() - 0.5, rect.top()..=rect.bottom(), Stroke::new(1.0, rule));
 
     let pending_shares = app.shared_cache.pending.len();
-    let search_active = app.workspace_view.is_none()
-        && app
-            .session
-            .ready()
-            .is_some_and(|r| matches!(r.workspace.current_dest(), Some(Destination::Search(_))));
+    let search_active = app
+        .session
+        .ready()
+        .is_some_and(|r| match r.workspace.current_dest() {
+            Some(Destination::Search(st)) => !st.query.trim().is_empty(),
+            _ => false,
+        });
     let settings_on = matches!(app.modal, Some(crate::shell::Modal::Settings { .. }));
 
     let btn_sz = ButtonSize::Compact.height(); // 28pt
@@ -490,7 +529,49 @@ pub fn show_collapsed_rail(
         .hline((cx - 10.0)..=(cx + 10.0), y, Stroke::new(1.0, rule));
     y += Space::S8.pts() + 1.0;
 
-    // Recents & Shared icons.
+    // Lockbook Root, Recents & Shared icons on the collapsed 44pt Mirror Rail.
+    let (root_id_opt, root_active, rec_active, shared_active) = app
+        .session
+        .ready()
+        .map(|r| {
+            let root_id = r.workspace.files.read().unwrap().root.id;
+            match r.workspace.current_dest() {
+                Some(Destination::Search(st)) => (
+                    Some(root_id),
+                    st.browse == workspace_rs::search::BrowseMode::Folder
+                        && st.scope_path.is_empty(),
+                    st.browse == workspace_rs::search::BrowseMode::Recents,
+                    st.browse == workspace_rs::search::BrowseMode::Shared,
+                ),
+                _ => (Some(root_id), false, false, false),
+            }
+        })
+        .unwrap_or((None, false, false, false));
+
+    if let Some(root_id) = root_id_opt {
+        let r_root = Rect::from_center_size(pos2(cx, y + btn_sz * 0.5), vec2(btn_sz, btn_sz));
+        let root_resp = ui.interact(r_root, ui.make_persistent_id("rail_root_btn"), Sense::click());
+        if root_active {
+            ui.painter().rect_filled(
+                r_root,
+                ds.el().corner.control_radius(btn_sz),
+                ds.cs.accent().subtle_bg(),
+            );
+        } else if root_resp.hovered() {
+            ui.painter().rect_filled(
+                r_root,
+                ds.el().corner.control_radius(btn_sz),
+                ds.cs.neutral.ui_bg_hover(),
+            );
+        }
+        ds::paint_lockbook_mark(ui, ds, r_root.center(), 16.5, false);
+        ds::show_tooltip(ui.ctx(), ds, &root_resp, "Home", None);
+        if root_resp.clicked() {
+            queue.push(A::OpenFolder(root_id));
+        }
+        y += btn_sz + Space::S4.pts();
+    }
+
     let r_rec = Rect::from_center_size(pos2(cx, y + btn_sz * 0.5), vec2(btn_sz, btn_sz));
     let rec_resp = paint_rail_button(
         ui,
@@ -498,7 +579,7 @@ pub fn show_collapsed_rail(
         r_rec,
         Emphasis::Ghost,
         phosphor::CLOCK,
-        app.workspace_view == Some(WorkspaceSmartView::Recents),
+        rec_active,
         true,
         "rail_recents_btn",
         "Recents",
@@ -509,7 +590,6 @@ pub fn show_collapsed_rail(
     }
     y += btn_sz + Space::S4.pts();
 
-    let shared_active = app.workspace_view == Some(WorkspaceSmartView::Shared);
     let r_shr = Rect::from_center_size(pos2(cx, y + btn_sz * 0.5), vec2(btn_sz, btn_sz));
     let shr_resp = paint_rail_button(
         ui,
@@ -520,7 +600,7 @@ pub fn show_collapsed_rail(
         shared_active,
         true,
         "rail_shared_btn",
-        "Shared with me",
+        "Shared",
         None,
     );
     if pending_shares > 0 && !shared_active {
@@ -644,7 +724,7 @@ fn paint_rail_button(
 pub fn show_hover_drawer(
     app: &mut ShellApp, ctx: &egui::Context, t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>,
 ) {
-    if !app.product_open() || app.sidebar_open || app.settings.zen_mode || app.modal.is_some() {
+    if !app.product_open() || app.sidebar_open || app.modal.is_some() {
         app.sidebar_hover.reset();
         return;
     }

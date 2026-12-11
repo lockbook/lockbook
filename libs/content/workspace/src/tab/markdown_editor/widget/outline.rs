@@ -96,6 +96,8 @@ pub enum Choice {
     ToggleFold(usize),
     /// Copy the link to a note.
     CopyLink(Uuid),
+    /// Pin or unpin the desktop outline sidecar (`OL1` flyout ↔ `OL2` margin rail).
+    TogglePin,
 }
 
 impl Choice {
@@ -114,6 +116,7 @@ pub struct CardPlace {
     pub floating: bool,
     pub shown: f32,
     pub open: bool,
+    pub pinned: bool,
 }
 
 #[derive(Default)]
@@ -124,6 +127,12 @@ pub struct Outline {
     sheet_opening: bool,
     /// The current row last shown on the card, to follow it when it changes.
     card_current: Option<usize>,
+    /// Whether the `OL1` hover flyout is currently revealed from the edge minimap ticks.
+    flyout_open: bool,
+    /// Grace timestamp for leaving the ticks / flyout before dismissing.
+    flyout_leave_at: Option<f64>,
+    /// Last painted flyout rect so crossing the small gap from ticks stays latched.
+    last_card_rect: Option<Rect>,
     headings: Scroll,
     linked: Scroll,
 }
@@ -149,10 +158,111 @@ impl Outline {
         self.sheet_opening
     }
 
+    /// Whether the `OL1` hover flyout is currently open.
+    pub fn flyout_open(&self) -> bool {
+        self.flyout_open
+    }
+
+    /// Dismiss the `OL1` hover flyout immediately (e.g. after jumping or pinning).
+    pub fn dismiss_flyout(&mut self) {
+        self.flyout_open = false;
+        self.flyout_leave_at = None;
+    }
+
     /// Opens or closes the sheet from native chrome.
     pub fn toggle(&mut self) {
         self.sheet_open = !self.sheet_open;
         self.sheet_opening = self.sheet_open;
+    }
+
+    /// Ambient right-margin minimap ticks (`OL1`): zero layout footprint when
+    /// unpinned; hovering the ticks (or the open flyout card) smoothly reveals
+    /// the floating outline card beside them.
+    pub fn minimap_ticks(
+        &mut self, ctx: &egui::Context, id: Id, canvas: Rect, rows: &[OutlineRow],
+        current: Option<usize>,
+    ) {
+        let visible: Vec<(usize, u8)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.hidden)
+            .map(|(i, r)| (i, r.level))
+            .collect();
+        if visible.is_empty() || canvas.width() < 120.0 || canvas.height() < 64.0 {
+            self.dismiss_flyout();
+            return;
+        }
+
+        let current_shown = current.and_then(|c| visible.iter().rposition(|&(i, _)| i <= c));
+        let max_ticks = ((canvas.height() - 72.0) / 8.0).floor().max(1.0) as usize;
+        let count = visible.len().min(max_ticks);
+        let step = 8.0_f32;
+        let stack_h = (count as f32 - 1.0) * step + 2.0;
+        let top = (canvas.top() + 36.0).min((canvas.bottom() - stack_h - 16.0).max(canvas.top() + 8.0));
+        let right = canvas.right() - 10.0;
+        let hit_rect = Rect::from_min_max(
+            pos2((right - 22.0).max(canvas.left()), (top - 10.0).max(canvas.top())),
+            pos2(canvas.right(), (top + stack_h + 10.0).min(canvas.bottom())),
+        );
+
+        let pointer = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let on_ticks = pointer.is_some_and(|p| hit_rect.contains(p));
+        let on_card = self.flyout_open
+            && pointer.is_some_and(|p| {
+                self.last_card_rect.is_some_and(|r| {
+                    // Bridge the small horizontal gap between the flyout card and the ticks strip.
+                    Rect::from_min_max(
+                        pos2(r.left() - 4.0, r.top() - 6.0),
+                        pos2(canvas.right(), r.bottom() + 6.0),
+                    )
+                    .contains(p)
+                })
+            });
+
+        let now = ctx.input(|i| i.time);
+        if on_ticks || on_card {
+            self.flyout_open = true;
+            self.flyout_leave_at = None;
+        } else if self.flyout_open {
+            let since = *self.flyout_leave_at.get_or_insert(now);
+            let grace = 0.18;
+            if now - since >= grace {
+                self.flyout_open = false;
+                self.flyout_leave_at = None;
+            } else {
+                ctx.request_repaint_after_secs((grace - (now - since)).max(0.016) as f32);
+            }
+        }
+
+        let t = ctx.get_lb_theme();
+        let active_col = t.accent();
+        let idle_col = if on_ticks || self.flyout_open {
+            t.neutral_fg_secondary().gamma_multiply(0.65)
+        } else {
+            t.neutral_fg_secondary().gamma_multiply(0.32)
+        };
+
+        Area::new(id)
+            .order(Order::Middle)
+            .fixed_pos(hit_rect.min)
+            .constrain(false)
+            .fade_in(false)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.allocate_rect(hit_rect, Sense::hover());
+                let painter = ui.painter();
+                for (pos, &(_, level)) in visible.iter().take(count).enumerate() {
+                    let w = match level {
+                        1 => 14.0,
+                        2 => 10.0,
+                        _ => 6.5,
+                    };
+                    let y = top + pos as f32 * step;
+                    let r = Rect::from_min_size(pos2(right - w, y), vec2(w, 2.0));
+                    let col = if current_shown == Some(pos) { active_col } else { idle_col };
+                    painter.rect_filled(r, 1.0, col);
+                }
+            });
     }
 
     /// The sheet, if open. Returns the chosen row's choice and the rect that
@@ -269,15 +379,19 @@ impl Outline {
         &mut self, ctx: &egui::Context, id: Id, place: Option<CardPlace>, rows: Headings,
         current: Option<usize>, linked: &[LinkedNote],
     ) -> (Option<Choice>, Option<Rect>, bool) {
-        let Some(CardPlace { area, floating, shown, open }) = place else {
+        let Some(CardPlace { area, floating, shown, open, pinned }) = place else {
+            self.last_card_rect = None;
             return (None, None, false);
         };
         let t = ctx.get_lb_theme();
-        // the page's own color: docked it reads as part of the note
-        let ground = t.neutral_bg();
+        // Docked (`OL2`): borderless directly on the page ground.
+        // Floating (`OL1` hover flyout or narrow pinned): elevated overlay card.
+        let rail_mode = !floating;
+        let ground = if floating { t.neutral_bg_secondary() } else { t.neutral_bg() };
         let pad = Space::Sm.pts();
         let header = control_height();
         let gap = Space::Md.pts();
+        let show_backlinks = pinned || !linked.is_empty();
         let reveal = self.card_current != current;
         self.card_current = current;
 
@@ -294,44 +408,116 @@ impl Outline {
                 let inner_w = area.width() - 2.0 * pad;
                 let headings = measure_headings(ctx, rows, current, inner_w, false);
                 let mentions = measure_linked(ctx, linked, inner_w, false);
-                let room = (area.height() - 2.0 * header - gap - 2.0 * pad).max(0.0);
-                let (heads_h, links_h) = split(room, headings.height(), mentions.height());
-                card = Rect::from_min_size(
-                    area.min,
-                    vec2(area.width(), 2.0 * header + gap + heads_h + links_h + 2.0 * pad),
-                );
+                let (heads_h, links_h, total_h) = if show_backlinks {
+                    let room = (area.height() - 2.0 * header - gap - 2.0 * pad).max(0.0);
+                    let (hh, lh) = split(room, headings.height(), mentions.height());
+                    (hh, lh, 2.0 * header + gap + hh + lh + 2.0 * pad)
+                } else {
+                    let room = (area.height() - header - 2.0 * pad).max(0.0);
+                    let hh = headings.height().min(room);
+                    (hh, 0.0, header + hh + 2.0 * pad)
+                };
+                card = Rect::from_min_size(area.min, vec2(area.width(), total_h));
                 ui.allocate_rect(card, Sense::hover());
 
-                // over the text it lifts off it
                 let radius = Radius::Surface.corner();
                 if floating {
                     ui.painter().add(pin_shadow(&t).as_shape(card, radius));
+                    ui.painter().rect_filled(card, radius, ground);
+                    ui.painter().rect_stroke(
+                        card,
+                        radius,
+                        egui::Stroke::new(1.0, t.neutral_bg_tertiary()),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    ui.painter().rect_filled(card, 0.0, ground);
                 }
-                ui.painter().rect_filled(card, radius, ground);
+
                 let (left, mut top) = (card.left() + pad, card.top() + pad);
-                paint_title(ui, "Outline", left, top);
-                let title = Rect::from_min_size(pos2(left, top), vec2(inner_w, header));
-                chosen = title_menu(ui, id.with("title"), title, rows.note);
+                let heading_title = if rail_mode { "On this page" } else { "Outline" };
+                paint_title(ui, heading_title, left, top);
+
+                // Pin / Unpin toggle on the right of the outline header (always shown in floating
+                // flyout, revealed quietly on hover when docked in the borderless margin rail).
+                let pin_sz = 22.0;
+                let pin_rect = Rect::from_center_size(
+                    pos2(card.right() - pad - pin_sz * 0.5, top + header * 0.5),
+                    vec2(pin_sz, pin_sz),
+                );
+                let card_hovered = ui.rect_contains_pointer(card);
+                let pin_visible = floating || card_hovered;
+                let title_rect = Rect::from_min_max(
+                    pos2(left, top),
+                    pos2(pin_rect.left() - 4.0, top + header),
+                );
+                chosen = title_menu(ui, id.with("title"), title_rect, rows.note);
+                if pin_visible {
+                    let pin_resp =
+                        ui.interact(pin_rect, id.with("pin_toggle"), Sense::click());
+                    if pin_resp.hovered() {
+                        let wash = t.wash_toward_neutral_fg(ground, FG_HOVER);
+                        ui.painter().rect_filled(pin_rect, Radius::Sm.corner(), wash);
+                    }
+                    let pin_col = if pinned {
+                        t.accent()
+                    } else if pin_resp.hovered() {
+                        t.neutral_fg()
+                    } else {
+                        t.neutral_fg_secondary()
+                    };
+                    let g = ui.painter().layout_no_wrap(
+                        phosphor::PUSH_PIN.into(),
+                        crate::style::phosphor_font_id(13.0),
+                        Color32::PLACEHOLDER,
+                    );
+                    ui.painter()
+                        .galley(pin_rect.center() - g.size() / 2.0, g, pin_col);
+                    tip_text(
+                        ui.ctx(),
+                        &pin_resp,
+                        if pinned { "Unpin outline" } else { "Pin outline to margin" },
+                    );
+                    if pin_resp.clicked() {
+                        chosen = Some(Choice::TogglePin);
+                    }
+                }
+
                 top += header;
                 let view = Rect::from_min_size(pos2(left, top), vec2(inner_w, heads_h));
-                if let Some(c) = self
-                    .headings
-                    .list(ui, id, view, &headings, ground, reveal, open)
-                {
+                if rail_mode && !headings.rows.is_empty() {
+                    // Quiet vertical progress track along the left edge of the borderless margin rail.
+                    ui.painter().vline(
+                        view.left() + 2.0,
+                        (view.top() + 3.0)..=(view.bottom() - 3.0).max(view.top() + 3.0),
+                        egui::Stroke::new(1.5, t.neutral_bg_tertiary()),
+                    );
+                }
+                if let Some(c) = self.headings.list_styled(
+                    ui, id, view, &headings, ground, reveal, open, rail_mode,
+                ) {
                     chosen = Some(c);
                 }
-                top += heads_h + gap;
-                paint_title(ui, "Backlinks", left, top);
-                top += header;
-                let view = Rect::from_min_size(pos2(left, top), vec2(inner_w, links_h));
-                let links_id = id.with("linked");
-                if let Some(c) = self
-                    .linked
-                    .list(ui, links_id, view, &mentions, ground, false, open)
-                {
-                    chosen = Some(c);
+                if show_backlinks {
+                    top += heads_h + gap;
+                    let links_title = if linked.is_empty() {
+                        "Backlinks".to_string()
+                    } else {
+                        format!("Backlinks · {}", linked.len())
+                    };
+                    paint_title(ui, &links_title, left, top);
+                    top += header;
+                    let view = Rect::from_min_size(pos2(left, top), vec2(inner_w, links_h));
+                    let links_id = id.with("linked");
+                    if let Some(c) = self
+                        .linked
+                        .list(ui, links_id, view, &mentions, ground, false, open)
+                    {
+                        chosen = Some(c);
+                    }
                 }
             });
+        self.last_card_rect = Some(card);
         if !open {
             return (None, Some(card), false);
         }
@@ -367,6 +553,14 @@ impl Scroll {
     fn list(
         &mut self, ui: &mut Ui, id: Id, view: Rect, measured: &Measured, ground: Color32,
         reveal: bool, live: bool,
+    ) -> Option<Choice> {
+        self.list_styled(ui, id, view, measured, ground, reveal, live, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_styled(
+        &mut self, ui: &mut Ui, id: Id, view: Rect, measured: &Measured, ground: Color32,
+        reveal: bool, live: bool, rail_mode: bool,
     ) -> Option<Choice> {
         let t = ui.ctx().get_lb_theme();
         if let Some(empty) = &measured.empty {
@@ -439,7 +633,18 @@ impl Scroll {
                 resp.contains_pointer(),
                 crate::style::chrome::HOVER_ANIM_SECS,
             );
-            if on || hover > 0.0 {
+            if rail_mode {
+                if on {
+                    let bar = Rect::from_min_max(
+                        pos2(view.left() + 1.0, rect.top() + 4.0),
+                        pos2(view.left() + 3.2, (rect.bottom() - 4.0).max(rect.top() + 6.0)),
+                    );
+                    painter.rect_filled(bar, 1.0, t.accent());
+                } else if hover > 0.0 {
+                    let wash = t.wash_toward_neutral_fg(ground, FG_HOVER * hover * 0.7);
+                    painter.rect_filled(rect.with_min_x(view.left() + 6.0), Radius::Sm.corner(), wash);
+                }
+            } else if on || hover > 0.0 {
                 let amount = if on { FG_HOVER } else { FG_HOVER * hover };
                 let wash = t.wash_toward_neutral_fg(ground, amount);
                 painter.rect_filled(rect, Radius::Sm.corner(), wash);

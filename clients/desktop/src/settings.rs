@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::{fs, io, path::PathBuf};
 
 use crate::components::{ModePreference, ThemeFamily};
+use crate::shell::commands::{CommandId, KeyChord};
 use crate::util::data_dir;
 use workspace_rs::theme::palette_v2::Palette;
 
@@ -24,6 +26,12 @@ pub struct Settings {
     pub theme_accent: Option<Palette>,
     pub sidebar_usage: bool,
     pub collapsed_sidebar: CollapsedSidebarStyle,
+    /// Persisted `Aa` formatting bar toggle (off by default for quiet prose canvas).
+    pub show_formatting_bar: bool,
+    /// Desktop-pinned folder ids (merged with `lb-rs`'s document pins in the sidebar).
+    pub pinned_folders: Vec<lb::Uuid>,
+    /// User keyboard shortcut overrides (`None` unbinds a default).
+    pub keymap: BTreeMap<CommandId, Option<KeyChord>>,
     pub zen_mode: bool, // hide side panel and maximize the content workspace
     /// installed family names; unset draws in the platform's
     pub text_font: Option<String>,
@@ -94,6 +102,9 @@ impl Default for Settings {
             theme_accent: None,
             sidebar_usage: true,
             collapsed_sidebar: CollapsedSidebarStyle::default(),
+            show_formatting_bar: false,
+            pinned_folders: Vec::new(),
+            keymap: BTreeMap::new(),
             path: "".to_string(),
             zen_mode: false,
             text_font: None,
@@ -135,5 +146,30 @@ mod tests {
         let json = serde_json::to_string(&hidden).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.collapsed_sidebar, CollapsedSidebarStyle::Hidden);
+    }
+
+    #[test]
+    fn formatting_bar_pinned_folders_and_keymap_default_and_round_trip() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.show_formatting_bar);
+        assert!(legacy.pinned_folders.is_empty());
+        assert!(legacy.keymap.is_empty());
+
+        let folder_id = lb::Uuid::new_v4();
+        let mut keymap = BTreeMap::new();
+        keymap.insert(CommandId::NavCommandPalette, Some(KeyChord::cmd_shift("P")));
+        keymap.insert(CommandId::ViewToggleFormattingBar, None);
+
+        let saved = Settings {
+            show_formatting_bar: true,
+            pinned_folders: vec![folder_id],
+            keymap: keymap.clone(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert!(loaded.show_formatting_bar);
+        assert_eq!(loaded.pinned_folders, vec![folder_id]);
+        assert_eq!(loaded.keymap, keymap);
     }
 }

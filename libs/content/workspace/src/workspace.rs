@@ -58,6 +58,19 @@ struct ClosedTab {
     index: usize,
 }
 
+enum CardPreviewState {
+    #[cfg(not(target_family = "wasm"))]
+    Loading(std::sync::mpsc::Receiver<Result<crate::tab::Doc, TabFailure>>),
+    Open(Box<Tab>),
+    Failed,
+}
+
+struct CardPreviewEntry {
+    last_modified: u64,
+    last_used: u64,
+    state: CardPreviewState,
+}
+
 pub struct Workspace {
     // User activity
     pub tabs: TabCache,
@@ -77,6 +90,9 @@ pub struct Workspace {
     /// In-flight search preview load. Displayed pane stays on [`Self::preview`]
     /// until this is Open/Failed (or 200ms, then a spinner).
     pub preview_pending: Option<Tab>,
+    /// Bounded LRU cache of live `Presentation::Card` tabs for folder grid previews.
+    card_previews: HashMap<Uuid, CardPreviewEntry>,
+    card_preview_tick: u64,
     /// A new search starts where the last one left off.
     pub last_search: SearchState,
 
@@ -116,6 +132,8 @@ pub struct Workspace {
     pub software_keyboard_in_use: bool,
     /// Activate-if-open / honor open-in-new-tab.
     pub desktop_tab_policy: bool,
+    /// Show the top desktop Markdown formatting toolbar above notes.
+    pub show_markdown_toolbar: bool,
     /// Show the desktop empty-vault welcome landing (including Import) when root has 0 files.
     pub empty_vault_welcome: bool,
     pub sidebar_open: bool,
@@ -203,6 +221,7 @@ impl Workspace {
 
             software_keyboard_in_use: true,
             desktop_tab_policy: false,
+            show_markdown_toolbar: true,
             empty_vault_welcome: false,
             sidebar_open: false,
             focused_parent: Default::default(),
@@ -217,6 +236,8 @@ impl Workspace {
             lb_rx: core.subscribe(),
             preview: None,
             preview_pending: None,
+            card_previews: HashMap::new(),
+            card_preview_tick: 0,
             last_search: SearchState::default(),
             sessions_changed: false,
             link_sheets: Default::default(),
@@ -420,6 +441,213 @@ impl Workspace {
             .is_some_and(|t| t.preview_ready())
         {
             self.preview = self.preview_pending.take();
+        }
+    }
+
+    /// Update the live split-preview target and optionally scroll a Markdown
+    /// preview directly to `range` (for search hit navigation).
+    pub fn set_preview_with_range(
+        &mut self, id: Option<lb_rs::Uuid>, range: Option<std::ops::Range<usize>>,
+    ) {
+        self.set_preview(id);
+        self.promote_preview();
+        if let Some(id) = id {
+            if let Some(md) = self
+                .preview
+                .as_mut()
+                .filter(|t| t.id() == Some(id))
+                .and_then(|t| t.markdown_mut())
+            {
+                md.preview_navigate(range);
+            } else if let Some(md) = self
+                .preview_pending
+                .as_mut()
+                .filter(|t| t.id() == Some(id))
+                .and_then(|t| t.markdown_mut())
+            {
+                md.preview_navigate(range);
+            }
+        }
+    }
+
+    /// Paint the active split-preview tab clipped to `ui.max_rect()`.
+    pub fn show_preview_pane(&mut self, ui: &mut egui::Ui) {
+        ui.set_clip_rect(ui.max_rect());
+        ui.push_id("unified_search_preview", |ui| {
+            const LOAD_DELAY_SECS: f32 = 0.20;
+            let pending_loading = self
+                .preview_pending
+                .as_ref()
+                .is_some_and(|tab| !tab.preview_ready());
+            let elapsed = self
+                .preview_pending
+                .as_ref()
+                .map(|tab| tab.last_changed.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            if pending_loading && elapsed >= LOAD_DELAY_SECS {
+                crate::style::loading_indicator(ui);
+            } else if let Some(tab) = self.preview.as_mut() {
+                let resp = self.open_guard.show(tab, |tab| tab.show(ui));
+                if let Some(id) = resp.open_anyway {
+                    self.open_anyway(id, None);
+                }
+                if pending_loading {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs_f32(
+                            (LOAD_DELAY_SECS - elapsed).max(1.0 / 60.0),
+                        ));
+                }
+            } else if pending_loading {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f32(
+                        (LOAD_DELAY_SECS - elapsed).max(1.0 / 60.0),
+                    ));
+            }
+        });
+    }
+
+    /// Render a real, read-only, non-interactive `Presentation::Card` preview
+    /// of document `id` clipped to `ui.max_rect()`. Loads asynchronously off
+    /// the UI thread and keeps at most 24 live cards in an LRU cache.
+    /// Returns `true` when the live preview painted; `false` while loading or
+    /// when unsupported.
+    pub fn show_card_preview(&mut self, ui: &mut egui::Ui, id: lb_rs::Uuid) -> bool {
+        const MAX_CARD_PREVIEWS: usize = 24;
+
+        let (is_doc, last_modified) = {
+            let files = self.files.read().unwrap();
+            match files.get_by_id(id) {
+                Some(f) if f.is_document() => (true, f.last_modified),
+                _ => (false, 0),
+            }
+        };
+        if !is_doc {
+            return false;
+        }
+
+        self.card_preview_tick = self.card_preview_tick.wrapping_add(1);
+        let tick = self.card_preview_tick;
+
+        let stale = self
+            .card_previews
+            .get(&id)
+            .is_some_and(|e| e.last_modified != last_modified);
+        if stale {
+            self.card_previews.remove(&id);
+        }
+
+        if !self.card_previews.contains_key(&id) {
+            // Evict least-recently-used entries before inserting.
+            while self.card_previews.len() >= MAX_CARD_PREVIEWS {
+                let Some(evict) = self
+                    .card_previews
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                self.card_previews.remove(&evict);
+            }
+
+            let mut res = self.resources();
+            res.watched = false;
+            let dest = Destination::File(id);
+            if res.is_image(id) {
+                let salt = egui::Id::unique(("card_preview", id));
+                let state = match TabContent::open(&dest, None, &res, salt, true) {
+                    Ok(content) => {
+                        let mut tab = Tab::new(dest, ContentState::Open(content), salt, true);
+                        tab.presentation = crate::tab::Presentation::Card;
+                        CardPreviewState::Open(Box::new(tab))
+                    }
+                    Err(_) => CardPreviewState::Failed,
+                };
+                self.card_previews
+                    .insert(id, CardPreviewEntry { last_modified, last_used: tick, state });
+            } else {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let ctx = self.ctx.clone();
+                    std::thread::spawn(move || {
+                        let loaded = res.load(id);
+                        let _ = tx.send(loaded);
+                        ctx.request_repaint();
+                    });
+                    self.card_previews.insert(
+                        id,
+                        CardPreviewEntry {
+                            last_modified,
+                            last_used: tick,
+                            state: CardPreviewState::Loading(rx),
+                        },
+                    );
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    self.card_previews.insert(
+                        id,
+                        CardPreviewEntry {
+                            last_modified,
+                            last_used: tick,
+                            state: CardPreviewState::Failed,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Poll async load completion if pending.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let finished = match self.card_previews.get(&id) {
+                Some(CardPreviewEntry { state: CardPreviewState::Loading(rx), .. }) => {
+                    rx.try_recv().ok()
+                }
+                _ => None,
+            };
+            if let Some(result) = finished {
+                let mut res = self.resources();
+                res.watched = false;
+                let dest = Destination::File(id);
+                let salt = egui::Id::unique(("card_preview", id));
+                let next_state = match result
+                    .and_then(|doc| TabContent::open(&dest, Some(doc), &res, salt, true))
+                {
+                    Ok(mut content) => {
+                        if let TabContent::Markdown(md) = &mut content {
+                            // Keep embedded cards from spawning nested embeds and use compact
+                            // thumbnail typography so 4–5 readable lines show per folder card.
+                            md.edit.renderer.tab_embeds.res = None;
+                            md.edit.renderer.layout =
+                                crate::tab::markdown_editor::MdLayout::card();
+                        }
+                        let mut tab = Tab::new(dest, ContentState::Open(content), salt, true);
+                        tab.presentation = crate::tab::Presentation::Card;
+                        CardPreviewState::Open(Box::new(tab))
+                    }
+                    Err(_) => CardPreviewState::Failed,
+                };
+                if let Some(entry) = self.card_previews.get_mut(&id) {
+                    entry.state = next_state;
+                }
+            }
+        }
+
+        let Some(entry) = self.card_previews.get_mut(&id) else {
+            return false;
+        };
+        entry.last_used = tick;
+        match &mut entry.state {
+            CardPreviewState::Open(tab) => {
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                ui.push_id(("folder_card_preview", id), |ui| {
+                    let _ = tab.show(ui);
+                });
+                true
+            }
+            _ => false,
         }
     }
 
@@ -922,8 +1150,9 @@ impl Workspace {
         }
     }
 
-    /// Keep the current entry in step with its search page. A scope change is a
-    /// navigation (Back undoes it); query and mode edits update the entry.
+    /// Keep the current entry in step with its search/folder page. A scope or
+    /// browse-mode change is a navigation (Back undoes it); query and mode
+    /// edits update the entry in place.
     pub(crate) fn record_search(&mut self, state: &SearchState) {
         if self.last_search != *state {
             self.last_search = state.clone();
@@ -934,7 +1163,7 @@ impl Workspace {
             return;
         }
         let dest = Destination::Search(state.clone());
-        if saved.scope_path != state.scope_path {
+        if saved.scope_path != state.scope_path || saved.browse != state.browse {
             self.tab_strip[i].navigate(dest.clone());
         } else {
             self.tab_strip[i].place.dest = dest.clone();
@@ -944,6 +1173,45 @@ impl Workspace {
             tab.destination = dest;
         }
         self.out.tabs_changed = true;
+    }
+
+    /// Public entry for desktop's unified Folder / Recents / Shared / Search tab
+    /// to sync destination, Back/Forward history, and session persistence.
+    pub fn update_active_browse_state(&mut self, state: &SearchState) {
+        if let Some(tab) = self.current_tab_mut() {
+            if let ContentState::Open(TabContent::Search(search)) = &mut tab.content {
+                search.apply(state);
+            }
+        }
+        self.record_search(state);
+    }
+
+    /// Open or navigate a first-class Folder / Recents / Shared / Search tab.
+    pub fn open_browse_tab(
+        &mut self, browse: crate::search::BrowseMode, scope_path: String, new_tab: bool,
+    ) {
+        let state = SearchState {
+            search_type: SearchType::Path,
+            scope_path,
+            query: String::new(),
+            browse,
+        };
+        self.last_search = state.clone();
+        let dest = Destination::Search(state);
+        if new_tab {
+            self.open_place_with(Place::new(dest), true, TabAction::Create);
+        } else if matches!(self.current_dest(), Some(Destination::Search(_))) {
+            // Navigate the currently active folder/search tab so Back steps cleanly.
+            self.navigate_to(dest);
+        } else if let Some(existing) = self
+            .tab_strip
+            .iter()
+            .position(|s| matches!(&s.place.dest, Destination::Search(st) if st.browse == browse && st.scope_path == self.last_search.scope_path && st.query.is_empty()))
+        {
+            self.make_current(existing);
+        } else {
+            self.open_place_with(Place::new(dest), true, TabAction::Create);
+        }
     }
 
     pub fn open_file_at_range(

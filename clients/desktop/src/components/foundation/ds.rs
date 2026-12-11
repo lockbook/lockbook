@@ -11,28 +11,29 @@ use workspace_rs::theme::palette_v2::{Mode, Palette};
 
 pub use crate::design_lab::kit;
 
-use kit::button::{ButtonStyle, PrimaryFill, SecondaryStyle, SurfaceGround};
+use kit::button::{ButtonStyle, CornerStyle, KbdStyle, PrimaryFill, SecondaryStyle, SurfaceGround};
 use kit::color::{Accent, ColorSystem, Hue, ThemeSeed};
 use kit::controls::{
     ControlStyle, Ctl, MenuEntry, MenuIconStyle, MenuMotion, SettingsGroup, SwatchCue,
-    SwatchLayout, SwatchShape, measure_menu_height, menu_width, normalize_menu_entries,
+    SwatchLayout, SwatchShape, ValueInk, measure_menu_height, menu_width, normalize_menu_entries,
     paint_menu_at,
 };
-use kit::dnd::DndStyle;
+use kit::dnd::{DndStyle, DragGlowStyle};
 use kit::elements::{
-    DesignElements, GlowLift, SurfaceBorder, SurfaceShadow, SurfaceStyle,
+    DesignElements, FileIconPalette, FocusRingStyle, GlowLift, MotionAttack, PressFeel,
+    SelectionBorder, StackStagger, SurfaceBorder, SurfaceShadow, SurfaceStyle,
 };
 use kit::feedback::{CalloutStyle, FeedbackStyle, ProgressShape};
 use kit::file_icons::FileIcon;
 use kit::file_row::{
     FileStyle, IndentGuides, StickySeparator, StickySurface, SubtitleGap,
 };
-use kit::input::InputStyle;
+use kit::input::{FocusEntry, InputFocus, InputFrame, InputStyle, MaskGlyph};
 use kit::overlays::{ModalFooter, OverlayStyle, ScrimStyle, TooltipSurface, show_floating_tooltip};
-use kit::scroll::ScrollStyle;
+use kit::scroll::{ScrollStyle, Scrollbar};
 use kit::sidebar::{CollapsedAccess, SidebarGround, SidebarStyle};
 use kit::space::Space;
-use kit::text::{Weight, paint_on_baseline, prepare_custom};
+use kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
 
 use super::style::{ThemeFamily, resolved_mode, theme_accent, theme_family};
 
@@ -45,6 +46,7 @@ use super::style::{ThemeFamily, resolved_mode, theme_accent, theme_family};
 pub struct DesktopDs {
     pub cs: ColorSystem,
     pub btn: ButtonStyle,
+    pub input: InputStyle,
     pub file: FileStyle,
     pub sidebar: SidebarStyle,
     pub controls: ControlStyle,
@@ -109,11 +111,14 @@ impl DesktopDs {
         let sticky_separator = StickySeparator::ShadowAndRule;
 
         let controls = ControlStyle {
+            value_ink: ValueInk::Accent,
             settings_group: SettingsGroup::Tiles,
             swatch_layout: SwatchLayout::Row,
             swatch_shape: SwatchShape::Dot,
             swatch_cue: SwatchCue::Plate,
-            menu_icons: MenuIconStyle::Muted,
+            // Intentional product override over lab's older `Muted`: every context
+            // menu item receives a consistent icon so menus never look half-iconed.
+            menu_icons: MenuIconStyle::Full,
             menu_check: kit::controls::MenuCheck::Row,
             menu_motion: MenuMotion::Paper,
             ..ControlStyle::default()
@@ -132,10 +137,18 @@ impl DesktopDs {
             ..OverlayStyle::default()
         };
 
-        let scroll = ScrollStyle::default();
-        let dnd = DndStyle::default();
+        let scroll = ScrollStyle { bar: Scrollbar::OnHover, ..ScrollStyle::default() };
+        let dnd = DndStyle { glow: DragGlowStyle::AmbientShadow, ..DndStyle::default() };
 
         let elements = DesignElements {
+            corner: CornerStyle::Soft,
+            kbd: KbdStyle::Inline,
+            focus_ring: FocusRingStyle::Halo,
+            motion_attack: MotionAttack::Smooth,
+            press_feel: PressFeel::ColorOnly,
+            stack_stagger: StackStagger::Relaxed,
+            file_icon_palette: FileIconPalette::PerType,
+            selection_border: SelectionBorder::None,
             glow_lift: GlowLift::Classic,
             surface: SurfaceStyle {
                 border: SurfaceBorder::None,
@@ -169,7 +182,13 @@ impl DesktopDs {
             ..SidebarStyle::default()
         };
 
-        Self { cs, btn, file, sidebar, controls, feedback, overlays, scroll, dnd }
+        let input = InputStyle {
+            frame: InputFrame::Outlined,
+            focus: InputFocus::SoftGlow,
+            mask_glyph: MaskGlyph::Asterisk,
+            focus_entry: FocusEntry::SelectAll,
+        };
+        Self { cs, btn, input, file, sidebar, controls, feedback, overlays, scroll, dnd }
     }
 
     pub const fn el(&self) -> DesignElements {
@@ -177,7 +196,7 @@ impl DesktopDs {
     }
 
     pub fn ctl(&self) -> Ctl<'_> {
-        Ctl::new(&self.cs, self.btn, InputStyle::default(), self.controls).on(self.sidebar_ground())
+        Ctl::new(&self.cs, self.btn, self.input, self.controls).on(self.sidebar_ground())
     }
 
     pub fn sidebar_fill(&self) -> Color32 {
@@ -220,6 +239,28 @@ pub fn file_icon_for(name: &str, is_folder: bool, expanded: bool) -> FileIcon {
     }
 }
 
+/// Paint Lockbook's layered isometric vault mark (`FileIcon::Lockbook`) centered
+/// at `center`, resolved from the active Design System theme and accent.
+/// Used for the Root vault folder row, Root breadcrumbs, Root tabs, Folder Home
+/// header, and collapsed sidebar rail.
+pub fn paint_lockbook_mark(ui: &Ui, ds: &DesktopDs, center: Pos2, size: f32, muted: bool) {
+    let s = size.max(10.0);
+    let variant = if muted {
+        kit::file_icons::FileIconVariant::LayeredSvgNeutral
+    } else {
+        kit::file_icons::FileIconVariant::LayeredSvg
+    };
+    kit::file_icons::paint_file_icon(
+        ui,
+        center,
+        s,
+        FileIcon::Lockbook,
+        variant,
+        ds.el().file_icon_palette,
+        &ds.cs,
+    );
+}
+
 /// Paint a quiet tracked uppercase sidebar section kicker (`PINNED`, `FILES`)
 /// aligned with [`kit::file_row::FileRow`]'s left spine.
 pub fn paint_section_kicker(ui: &mut Ui, ds: &DesktopDs, h_pad: f32, title: &str) {
@@ -230,8 +271,8 @@ pub fn paint_section_kicker(ui: &mut Ui, ds: &DesktopDs, h_pad: f32, title: &str
     let (sh, m) = prepare_custom(
         ui.ctx(),
         &upper,
-        10.0,
-        14.0,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
         Weight::Strong,
         ds.cs.muted_text,
         (w - h_pad * 2.0).max(16.0),
@@ -350,6 +391,11 @@ pub fn close_popup(ctx: &Context) {
 /// scrolled out of view, sidebar collapsed, or file deleted) so orphaned state
 /// never suppresses row hover or latches the hover drawer.
 pub fn sweep_stale_popup(ctx: &Context) {
+    if !ctx.input(|i| i.focused) {
+        close_popup(ctx);
+        egui::Popup::close_all(ctx);
+        return;
+    }
     let pass = ctx.cumulative_pass_nr();
     let stale = ctx
         .data(|d| d.get_temp::<ActivePopup>(active_popup_key()))
@@ -460,6 +506,7 @@ pub fn show_popup_menu(
 
     let same_pass = active.opened_pass == pass;
     let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let lost_focus = !ctx.input(|i| i.focused);
     let outside_press = !same_pass
         && ctx.input(|i| i.pointer.any_pressed())
         && ctx.pointer_interact_pos().is_some_and(|p| {
@@ -468,7 +515,7 @@ pub fn show_popup_menu(
                 && !active.trigger_rect.is_some_and(|tr| tr.contains(p))
         });
 
-    if clicked.is_some() || esc || outside_press {
+    if clicked.is_some() || esc || lost_focus || outside_press {
         close_popup(ctx);
     }
 
@@ -502,6 +549,12 @@ mod tests {
         assert_eq!(light.file.sticky_separator, StickySeparator::ShadowAndRule);
         assert_eq!(dark.btn.secondary, SecondaryStyle::Plate);
         assert_eq!(light.btn.secondary, SecondaryStyle::Plate);
+        assert_eq!(dark.el().selection_border, SelectionBorder::None);
+        assert_eq!(dark.el().motion_attack, MotionAttack::Smooth);
+        assert_eq!(dark.el().stack_stagger, StackStagger::Relaxed);
+        assert_eq!(dark.controls.value_ink, ValueInk::Accent);
+        assert_eq!(dark.scroll.bar, Scrollbar::OnHover);
+        assert_eq!(dark.dnd.glow, DragGlowStyle::AmbientShadow);
     }
 
     #[test]
@@ -665,5 +718,40 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!is_any_popup_open(&ctx), "unrendered popup must be swept at end of pass");
+    }
+
+    #[test]
+    fn popup_dismisses_when_window_loses_focus() {
+        let ctx = Context::default();
+        crate::components::install(&ctx);
+        let _ = workspace_rs::register_font_system(&ctx);
+        let ds = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark));
+        let menu_id = Id::unique("test_focus_menu");
+        let entries = [MenuEntry::item("a", None, true, "Alpha", None)];
+
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+            time: Some(0.0),
+            focused: true,
+            ..Default::default()
+        };
+        ctx.run_ui(raw.clone(), |ui| {
+            open_popup(ui.ctx(), menu_id, pos2(10.0, 42.0));
+            let _ = show_popup_menu(ui.ctx(), &ds, menu_id, 160.0, &entries);
+            sweep_stale_popup(ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        assert!(is_popup_open(&ctx, menu_id));
+
+        raw.time = Some(0.1);
+        raw.focused = false;
+        ctx.run_ui(raw, |ui| {
+            let _ = show_popup_menu(ui.ctx(), &ds, menu_id, 160.0, &entries);
+            sweep_stale_popup(ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        assert!(!is_any_popup_open(&ctx), "popup must dismiss when window loses focus");
     }
 }

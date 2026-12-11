@@ -1,27 +1,22 @@
-//! Exclusive vertical nav row: icon + label, wash selection.
-//!
-//! Settings category rail (and similar). Generic atom — not product-shaped.
-//! Lives on **surface** chrome; content pane is usually canvas.
-//! Caller owns `selected`. Stack with **zero** vertical gap; wash is inset.
-//!
-//! ## Layout
-//! Measure galleys → claim full-width band → place icon/label at absolute x
-//! (no egui horizontal placer).
+//! Exclusive vertical nav row backed by Lockbook's Design System (`DesktopDs`):
+//! Phosphor icon + label with DS `SelectionChrome` and smooth hover motion.
 
-use egui::{
-    Color32, Response, Ui, pos2, text::LayoutJob, text::TextFormat, text::TextWrapping, vec2,
+use egui::{Color32, CornerRadius, CursorIcon, Response, Stroke, StrokeKind, Ui, pos2, vec2};
+
+use crate::components::ds::{
+    DesktopDs,
+    kit::button::{AnimChannel, SurfaceGround, lerp_color},
+    kit::chrome::SelectionChrome,
+    kit::elements::paint_icon_centered,
+    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
-
-use crate::components::foundation::chrome::{Radius, control_height, phosphor_ui_font_id};
-use crate::components::foundation::color::{QUIET_PLATE_HOVER, QUIET_PLATE_PRESS, Theme};
-use crate::components::foundation::interact::ControlFills;
-use crate::components::foundation::layout::{inset, paint_control_pads};
+use crate::components::foundation::chrome::control_height;
+use crate::components::foundation::color::Theme;
 use crate::components::foundation::space::control as control_space;
-use crate::components::foundation::typography::TypeRole;
 
-/// Full-width exclusive nav row. Rest assumes surface ground (settings rail).
+/// Full-width exclusive nav row. Rest assumes sidebar/chrome ground (settings rail).
 pub struct NavItem<'a> {
-    tokens: &'a Theme,
+    _tokens: &'a Theme,
     label: String,
     selected: bool,
     icon: &'static str,
@@ -29,7 +24,7 @@ pub struct NavItem<'a> {
 
 impl<'a> NavItem<'a> {
     pub fn new(tokens: &'a Theme, label: impl Into<String>, icon: &'static str) -> Self {
-        Self { tokens, label: label.into(), selected: false, icon }
+        Self { _tokens: tokens, label: label.into(), selected: false, icon }
     }
 
     pub fn selected(mut self, selected: bool) -> Self {
@@ -38,10 +33,9 @@ impl<'a> NavItem<'a> {
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
-        let t = self.tokens;
+        let ds = DesktopDs::resolve(ui.ctx());
+        let el = ds.el();
         let pad_x = control_space::PAD_X.pts();
-        let pad_y = control_space::PAD_Y.pts();
-        let icon_gap = control_space::ICON_GAP.pts();
         let height = control_height();
         let width = crate::components::ui_width(ui).max(1.0);
 
@@ -49,98 +43,108 @@ impl<'a> NavItem<'a> {
             ui.allocate_at_least(vec2(width, height), crate::components::sense_click());
 
         let pointer_over = ui.ctx().rect_contains_pointer(ui.layer_id(), rect);
-        let hover_t = ui
+        if pointer_over {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let pressed = response.is_pointer_button_down_on();
+        let now = ui.ctx().input(|i| i.time);
+
+        let mut hch = ui
             .ctx()
-            .animate_bool(response.id.with("nav_hov"), pointer_over);
-
-        let fills = self.fills();
-        let fill = crate::components::foundation::interact::interact_fill(
-            ui.ctx(),
-            response.id,
-            pointer_over,
-            response.is_pointer_button_down_on(),
-            response.clicked(),
-            fills,
+            .data(|d| d.get_temp::<AnimChannel>(response.id.with("h")).unwrap_or_default());
+        let mut pch = ui
+            .ctx()
+            .data(|d| d.get_temp::<AnimChannel>(response.id.with("p")).unwrap_or_default());
+        let (hover_t, mh) = hch.step(
+            f32::from(pointer_over || pressed),
+            now,
+            if pointer_over || pressed {
+                el.motion_attack.duration_secs()
+            } else {
+                el.motion_settle.duration_secs()
+            },
         );
+        let (press_t, mp) = pch.step(
+            f32::from(pressed),
+            now,
+            if pressed {
+                el.motion_attack.press_duration_secs()
+            } else {
+                el.motion_settle.duration_secs()
+            },
+        );
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(response.id.with("h"), hch);
+            d.insert_temp(response.id.with("p"), pch);
+        });
+        if mh || mp {
+            ui.ctx().request_repaint();
+        }
 
-        // Selected always fg; idle muted → fg on hover (choice UI).
-        let ink = if self.selected {
-            t.neutral_fg()
+        let wash = rect.shrink(crate::components::foundation::chrome::row_wash_inset());
+        let radius = el.corner.control_radius(wash.height());
+        let corners = CornerRadius::same(radius.round() as u8);
+
+        let (fill, stroke, ink, icon_ink) = if self.selected {
+            let sc = SelectionChrome::resolve(
+                &ds.cs,
+                el,
+                SurfaceGround::Chrome,
+                ds.cs.accent(),
+                hover_t,
+                press_t,
+            );
+            (sc.fill, sc.stroke, sc.text, sc.icon)
         } else {
-            t.neutral_fg_secondary()
-                .lerp_to_gamma(t.neutral_fg(), hover_t)
+            let fill = if press_t > 0.005 {
+                lerp_color(ds.cs.neutral.ui_bg_hover(), ds.cs.neutral.ui_bg_active(), press_t)
+            } else if hover_t > 0.005 {
+                ds.cs.neutral.ui_bg_hover().gamma_multiply(hover_t)
+            } else {
+                Color32::TRANSPARENT
+            };
+            let ink = lerp_color(ds.cs.neutral.text_low(), ds.cs.neutral.text_high(), hover_t);
+            let icon_ink = lerp_color(ds.cs.muted_text, ds.cs.neutral.text_high(), hover_t);
+            (fill, Stroke::NONE, ink, icon_ink)
         };
 
-        let radius = Radius::Control.corner();
-        let wash = rect.shrink(crate::components::foundation::chrome::row_wash_inset());
-        ui.painter().rect_filled(wash, radius, fill);
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(wash, corners, fill);
+        }
+        if stroke != Stroke::NONE {
+            ui.painter()
+                .rect_stroke(wash, corners, stroke, StrokeKind::Inside);
+        }
 
-        let icon_galley = ui.painter().layout_no_wrap(
-            self.icon.to_owned(),
-            phosphor_ui_font_id(),
-            Color32::PLACEHOLDER,
+        let cy = wash.center().y;
+        let icon_sz = 14.0;
+        let icon_x = wash.left() + pad_x + icon_sz * 0.5;
+        paint_icon_centered(
+            ui.painter(),
+            pos2(icon_x, cy),
+            self.icon,
+            icon_sz,
+            el.icon_active.resolve(el.icon_style, self.selected),
+            icon_ink,
         );
-        let icon_w = icon_galley.size().x;
-        let label_max_w = (rect.width() - pad_x * 2.0 - icon_w - icon_gap).max(0.0);
-        let label_galley = layout_truncate(ui, &self.label, label_max_w);
 
-        paint_control_pads(ui, rect, control_space::PAD_X, control_space::PAD_Y);
-        let mid = inset(rect, pad_x, pad_y);
-        let row_h = mid.height().max(1.0);
-        let mut x = mid.left();
-
-        let ir = egui::Rect::from_min_size(pos2(x, mid.top()), vec2(icon_w, row_h));
-        paint_galley_layout_mid(ui.painter(), ir, icon_galley, ink);
-        x += icon_w + icon_gap;
-
-        let lr = egui::Rect::from_min_size(pos2(x, mid.top()), vec2(label_max_w, row_h));
-        paint_galley_layout_mid(ui.painter(), lr, label_galley, ink);
+        let text_x = wash.left() + pad_x + icon_sz + 8.0;
+        let text_w = (wash.right() - pad_x - text_x).max(16.0);
+        let weight = if self.selected { Weight::Strong } else { Weight::Regular };
+        let (sh, m) = prepare_custom(
+            ui.ctx(),
+            &self.label,
+            13.0,
+            18.0,
+            weight,
+            ink,
+            text_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), sh, m, text_x, cy + m.ascender_h * 0.5);
 
         response
     }
-
-    fn fills(&self) -> ControlFills {
-        let t = self.tokens;
-        let rest = t.neutral_bg_secondary();
-        // Selected uses hover-level wash (not press) so the settled state stays
-        // calm on surface — press is only while the pointer is down.
-        let hover = t.wash_toward_neutral_fg(rest, QUIET_PLATE_HOVER);
-        let press = t.wash_toward_neutral_fg(rest, QUIET_PLATE_PRESS);
-
-        if self.selected {
-            ControlFills { rest: hover, hover, press }
-        } else {
-            ControlFills { rest, hover, press }
-        }
-    }
-}
-
-fn layout_truncate(ui: &Ui, label: &str, max_w: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = LayoutJob {
-        wrap: TextWrapping {
-            max_width: max_w.max(0.0),
-            max_rows: 1,
-            break_anywhere: true,
-            overflow_character: Some('…'),
-        },
-        ..Default::default()
-    };
-    job.append(
-        label,
-        0.0,
-        TextFormat {
-            font_id: TypeRole::Body.font_id(),
-            color: Color32::PLACEHOLDER,
-            ..Default::default()
-        },
-    );
-    ui.fonts_mut(|f| f.layout_job(job))
-}
-
-/// Layout-box vertical mid in `slot` (no mesh_bounds — #21).
-fn paint_galley_layout_mid(
-    painter: &egui::Painter, slot: egui::Rect, galley: std::sync::Arc<egui::Galley>, color: Color32,
-) {
-    let pos = pos2(slot.left(), slot.center().y - galley.size().y / 2.0);
-    painter.galley(pos, galley, color);
 }

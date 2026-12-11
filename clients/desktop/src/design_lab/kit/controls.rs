@@ -2418,7 +2418,7 @@ pub enum MenuEntry {
         /// Landmark icons survive `MenuIconStyle::Muted`; the rest show only in `Full`.
         landmark: bool,
         label: String,
-        shortcut: Option<&'static str>,
+        shortcut: Option<String>,
         checked: bool,
         danger: bool,
     },
@@ -2435,14 +2435,14 @@ pub enum MenuEntry {
 impl MenuEntry {
     pub fn item(
         id: &'static str, icon: Option<&'static str>, landmark: bool, label: impl Into<String>,
-        shortcut: Option<&'static str>,
+        shortcut: Option<&str>,
     ) -> Self {
         Self::Item {
             id,
             icon,
             landmark,
             label: label.into(),
-            shortcut,
+            shortcut: shortcut.map(str::to_string),
             checked: false,
             danger: false,
         }
@@ -2450,14 +2450,14 @@ impl MenuEntry {
 
     pub fn toggle(
         id: &'static str, icon: Option<&'static str>, label: impl Into<String>,
-        shortcut: Option<&'static str>, checked: bool,
+        shortcut: Option<&str>, checked: bool,
     ) -> Self {
         Self::Item {
             id,
             icon,
             landmark: true,
             label: label.into(),
-            shortcut,
+            shortcut: shortcut.map(str::to_string),
             checked,
             danger: false,
         }
@@ -2465,14 +2465,14 @@ impl MenuEntry {
 
     pub fn danger(
         id: &'static str, icon: Option<&'static str>, label: impl Into<String>,
-        shortcut: Option<&'static str>,
+        shortcut: Option<&str>,
     ) -> Self {
         Self::Item {
             id,
             icon,
             landmark: true,
             label: label.into(),
-            shortcut,
+            shortcut: shortcut.map(str::to_string),
             checked: false,
             danger: true,
         }
@@ -2571,7 +2571,7 @@ pub fn menu_width(ui: &Ui, c: &Ctl, entries: &[MenuEntry], min_w: f32) -> f32 {
         .iter()
         .map(|e| match e {
             MenuEntry::Item { label, shortcut, .. } => {
-                let trail = shortcut.map_or(0.0, |chord| {
+                let trail = shortcut.as_deref().map_or(0.0, |chord| {
                     measure_kbd(ui, c.el().kbd, &shortcut_tokens(chord), row_h) + ROW_TRAIL_GAP
                 });
                 fixed + measure(ui, label, LABEL_SIZE, LABEL_LH, Weight::Regular, false) + trail
@@ -2750,7 +2750,7 @@ fn paint_menu_box(
                         _ => RowLead::None,
                     },
                     label,
-                    trail: shortcut.map_or(RowTrail::None, RowTrail::Shortcut),
+                    trail: shortcut.as_deref().map_or(RowTrail::None, RowTrail::Shortcut),
                     checked: *checked,
                     danger: *danger,
                     lead_col,

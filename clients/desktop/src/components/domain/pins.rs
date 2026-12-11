@@ -30,6 +30,7 @@ struct PinRow {
     id: Uuid,
     parent: Uuid,
     name: String,
+    is_folder: bool,
     /// Immediate parent folder hint (or disambiguating trail when duplicated).
     folder: Option<String>,
     saved_share: bool,
@@ -43,13 +44,14 @@ pub fn show(
         .iter()
         .filter_map(|id| {
             let f = files.get_by_id(*id)?;
-            if f.is_folder() {
+            if f.is_root() {
                 return None;
             }
             Some(PinRow {
                 id: *id,
                 parent: f.parent,
                 name: f.name.clone(),
+                is_folder: f.is_folder(),
                 folder: None,
                 saved_share: is_saved_share(f, files.get_by_id(f.parent), me),
             })
@@ -139,7 +141,7 @@ fn paint_pin_row(
         FileRowState::Rest
     };
 
-    let icon = ds::file_icon_for(&row.name, false, false);
+    let icon = ds::file_icon_for(&row.name, row.is_folder, false);
     let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &row.name)
         .ground(ds.sidebar_ground())
         .state(state)
@@ -166,11 +168,19 @@ fn paint_pin_row(
         }
     } else if out.resp.clicked() && !out.resp.double_clicked() {
         *sidebar_focused = true;
-        queue.push(A::OpenFile(row.id));
+        if row.is_folder {
+            queue.push(A::OpenFolder(row.id));
+        } else {
+            queue.push(A::OpenFile(row.id));
+        }
     }
     if out.resp.middle_clicked() {
         *sidebar_focused = true;
-        queue.push(A::OpenFileNewTab(row.id));
+        if row.is_folder {
+            queue.push(A::OpenFolderNewTab(row.id));
+        } else {
+            queue.push(A::OpenFileNewTab(row.id));
+        }
     }
     if out.resp.secondary_clicked() {
         *sidebar_focused = true;
@@ -186,8 +196,20 @@ fn paint_pin_row(
         let entries = build_pin_menu_entries(row.saved_share);
         if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
             match cmd {
-                "open" => queue.push(A::OpenFile(row.id)),
-                "open_tab" => queue.push(A::OpenFileNewTab(row.id)),
+                "open" => {
+                    if row.is_folder {
+                        queue.push(A::OpenFolder(row.id));
+                    } else {
+                        queue.push(A::OpenFile(row.id));
+                    }
+                }
+                "open_tab" => {
+                    if row.is_folder {
+                        queue.push(A::OpenFolderNewTab(row.id));
+                    } else {
+                        queue.push(A::OpenFileNewTab(row.id));
+                    }
+                }
                 "create" => queue.push(A::OpenCreate {
                     folder: None,
                     alongside: Some(row.id),

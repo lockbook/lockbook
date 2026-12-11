@@ -3,6 +3,7 @@ pub mod path;
 
 pub struct Search {
     pub search_type: SearchType,
+    pub browse: BrowseMode,
     pub query: String,
     pub initialized: bool,
     /// Select the query when the field first takes focus, so typing replaces a
@@ -37,13 +38,24 @@ pub enum SearchType {
     Content,
 }
 
-/// What a search page shows. Part of its destination, so Back and a restart
-/// bring it back.
+/// Which navigation surface a unified folder/search tab displays when its query is empty.
+#[derive(Default, Debug, Eq, PartialEq, Hash, Clone, Copy, Serialize, Deserialize)]
+pub enum BrowseMode {
+    #[default]
+    Folder,
+    Recents,
+    Shared,
+}
+
+/// What a search/folder page shows. Part of its destination, so Back and a
+/// restart bring it back.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SearchState {
     pub search_type: SearchType,
     pub scope_path: String,
     pub query: String,
+    #[serde(default)]
+    pub browse: BrowseMode,
 }
 
 impl SearchType {
@@ -134,6 +146,7 @@ impl Search {
     pub fn new(lb: &Lb, ctx: &Context, state: &SearchState) -> Search {
         let mut search = Search {
             search_type: state.search_type,
+            browse: state.browse,
             query: state.query.clone(),
             initialized: false,
             select_query: true,
@@ -161,6 +174,7 @@ impl Search {
             search_type: self.search_type,
             scope_path: self.scope_path.clone(),
             query: self.query.clone(),
+            browse: self.browse,
         }
     }
 
@@ -168,6 +182,7 @@ impl Search {
     /// unless the mode changes.
     pub fn apply(&mut self, state: &SearchState) {
         self.search_type = state.search_type;
+        self.browse = state.browse;
         self.scope_path.clone_from(&state.scope_path);
         self.query.clone_from(&state.query);
         self.close_scope_sheet();

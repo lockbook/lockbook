@@ -1,35 +1,34 @@
-//! Shell tab strip + collapsed `44pt` Mirror Rail + Workspace / Smart Views.
+//! Shell attached tab strip + collapsed `44pt` Mirror Rail + Universal Object Bar
+//! + Unified Folder / Recents / Shared / Search Tab or live Document Workspace.
 
 use egui::{Align, Layout, Rect, Ui, pos2, vec2};
+use workspace_rs::file_cache::FilesExt;
+use workspace_rs::search::BrowseMode;
+use workspace_rs::tab::Destination;
 
-use crate::components::ds::{
-    DesktopDs,
-    kit::space::{Space, vgap},
-    kit::surface::hairline,
-    kit::text::{Ink, TextRole, paint_role},
-};
-use crate::components::{LIST_PAD, Theme, claim, place_at, show_recents, show_shared};
+use crate::components::domain::{folder_view, object_bar};
+use crate::components::ds::DesktopDs;
+use crate::components::{Theme, claim, place_at};
 use crate::settings::CollapsedSidebarStyle;
 
 use super::ShellApp;
-use super::action::{Action, WorkspaceSmartView};
+use super::action::Action;
 use super::{sidebar, tabs};
 
 pub fn show(
-    app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, _t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>,
 ) {
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-    tabs::show(app, ui, t, queue);
+    tabs::show(app, ui, ds, queue);
 
-    // Workspace (and the empty landing page) must not paint `max_rect` under
-    // the titleband — that fill would cover traffic lights / seam controls.
+    // Workspace must not paint `max_rect` under the titleband — that fill would
+    // cover traffic lights / seam controls.
     let mut rest = ui.available_rect_before_wrap();
 
     // Collapsed 44pt Mirror Icon Rail sits flush-left below HEADER_H so macOS
     // traffic lights span cleanly above it without a vertical seam slicing them.
     let show_rail = !app.sidebar_open
-        && !app.settings.zen_mode
         && app.docked_sidebar_w <= 0.5
         && app.settings.collapsed_sidebar == CollapsedSidebarStyle::IconRail
         && rest.width() > sidebar::RAIL_WIDTH + 64.0;
@@ -54,14 +53,56 @@ pub fn show(
         }
     }
 
-    // Model 1: Recents & Shared open as roomy editorial views in the workspace
-    // while the sidebar file tree stays permanently anchored. Keep workspace
-    // saves, background tasks, and file-cache events ticking even while a smart
-    // view hides the active tab body.
-    if let Some(view) = app.workspace_view {
-        let failures = if let Some(ready) = app.session.ready_mut() {
+    // Inspect the current first-class tab destination.
+    let active_dest = app
+        .session
+        .ready()
+        .and_then(|r| r.workspace.current_dest().cloned());
+
+    // ── Case 1: Unified First-Class Folder / Recents / Shared / Mixed Search Tab ──
+    if let Some(Destination::Search(search_state)) = active_dest {
+        if let Some(ready) = app.session.ready_mut() {
             ready.workspace.sidebar_open = app.sidebar_open;
-            let out = ready.workspace.tick(ui.ctx());
+            ready.workspace.show_markdown_toolbar = app.settings.show_formatting_bar;
+            ready.workspace.begin_host_frame(ui.ctx());
+        }
+
+        let target = match search_state.browse {
+            BrowseMode::Recents => object_bar::ObjectBarTarget::Recents,
+            BrowseMode::Shared => object_bar::ObjectBarTarget::Shared {
+                by_me: app.folder_view.shared_dir == folder_view::SharedDirection::ByMe,
+            },
+            BrowseMode::Folder => {
+                let fid = app
+                    .session
+                    .ready()
+                    .map(|r| {
+                        let files = r.workspace.files.read().unwrap();
+                        if search_state.scope_path.is_empty() {
+                            files.root().id
+                        } else {
+                            files
+                                .by_path(&search_state.scope_path)
+                                .map(|f| f.id)
+                                .unwrap_or_else(|| files.root().id)
+                        }
+                    })
+                    .unwrap_or_default();
+                object_bar::ObjectBarTarget::File(fid)
+            }
+        };
+
+        let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
+        let body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+
+        let mut scopes = std::mem::take(&mut app.command_scopes);
+        object_bar::show(app, ui, ds, bar_rect, target, &mut scopes, queue);
+        app.command_scopes = scopes;
+
+        folder_view::show(app, ui, ds, body_rect, search_state, queue);
+
+        let failures = if let Some(ready) = app.session.ready_mut() {
+            let out = ready.workspace.end_host_frame(ui.ctx());
             if out.file_cache_updated {
                 super::ops::note_files_changed(ready);
             }
@@ -72,12 +113,31 @@ pub fn show(
         for msg in failures {
             app.toasts.error(msg);
         }
-        show_smart_view(app, ui, ds, rest, view, queue);
+
         claim(ui, rest);
         return;
     }
 
+    // ── Case 2: Document Tab (with Universal Object Bar directly above) or Empty Welcome ──
+    let mut workspace_rect = rest;
+    if let Some(Destination::File(file_id)) = active_dest {
+        let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
+        workspace_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+        let mut scopes = std::mem::take(&mut app.command_scopes);
+        object_bar::show(
+            app,
+            ui,
+            ds,
+            bar_rect,
+            object_bar::ObjectBarTarget::File(file_id),
+            &mut scopes,
+            queue,
+        );
+        app.command_scopes = scopes;
+    }
+
     let sidebar_open = app.sidebar_open;
+    let show_formatting_bar = app.settings.show_formatting_bar;
     let failures = {
         let Some(ready) = app.session.ready_mut() else {
             return;
@@ -86,13 +146,13 @@ pub fn show(
         ready.workspace.desktop_tab_policy = true;
         ready.workspace.empty_vault_welcome = true;
         ready.workspace.sidebar_open = sidebar_open;
+        ready.workspace.show_markdown_toolbar = show_formatting_bar;
         ready.workspace.trackpad_history_swipe = trackpad_history_swipe();
-        // Workspace create-dest follows the open tab. Tree `cursor` is selection
-        // only — a folder right-click must not retarget ⌘N / landing create.
         ready.workspace.focused_parent = ready.workspace.current_tab_id();
 
-        let (out, _) =
-            place_at(ui, rest, Layout::top_down(Align::Min), |ui| ready.workspace.show(ui));
+        let (out, _) = place_at(ui, workspace_rect, Layout::top_down(Align::Min), |ui| {
+            ready.workspace.show(ui)
+        });
         claim(ui, rest);
 
         if out.file_cache_updated {
@@ -120,67 +180,6 @@ pub fn show(
     for msg in failures {
         app.toasts.error(msg);
     }
-}
-
-/// Roomy centered workspace canvas for Recents & Shared (`Model 1`).
-fn show_smart_view(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rest: Rect, view: WorkspaceSmartView,
-    queue: &mut Vec<Action>,
-) {
-    ui.painter().rect_filled(rest, 0.0, ds.cs.neutral.app_bg());
-
-    let max_col = 740.0_f32;
-    let h_pad = Space::S32.pts();
-    let col_w = (rest.width() - h_pad * 2.0).clamp(240.0, max_col);
-    let col_left = rest.center().x - col_w * 0.5;
-    let col_rect = Rect::from_min_max(
-        pos2(col_left, rest.top() + Space::S24.pts()),
-        pos2(col_left + col_w, rest.bottom()),
-    );
-
-    let _ = place_at(ui, col_rect, Layout::top_down(Align::Min), |ui| {
-        ui.set_width(col_w);
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-
-        let pad = LIST_PAD.pts();
-        let text_w = (col_w - pad * 2.0).max(120.0);
-
-        // Editorial header band (`TextRole::Title` + `TextRole::Ui` secondary).
-        ui.horizontal(|ui| {
-            ui.add_space(pad);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, Space::S4.pts());
-                paint_role(ui, &ds.cs, TextRole::Title, Ink::Primary, None, view.title(), text_w, 1);
-                paint_role(
-                    ui,
-                    &ds.cs,
-                    TextRole::Ui,
-                    Ink::Secondary,
-                    None,
-                    view.subtitle(),
-                    text_w,
-                    2,
-                );
-            });
-        });
-
-        vgap(ui, Space::S16);
-        ui.horizontal(|ui| {
-            ui.add_space(pad);
-            hairline(ui, &ds.cs, text_w);
-        });
-        vgap(ui, Space::S8);
-
-        let list_rect = ui.available_rect_before_wrap();
-        let _ = place_at(ui, list_rect, Layout::top_down(Align::Min), |ui| {
-            ui.set_min_size(list_rect.size());
-            ui.set_max_size(list_rect.size());
-            match view {
-                WorkspaceSmartView::Recents => show_recents(app, ui, ds, queue),
-                WorkspaceSmartView::Shared => show_shared(app, ui, ds, queue),
-            }
-        });
-    });
 }
 
 #[cfg(target_os = "macos")]

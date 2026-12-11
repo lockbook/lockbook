@@ -225,12 +225,13 @@ pub struct TextInputResponse {
     pub cleared: bool,
     pub copied: bool,
     pub changed: bool,
+    pub chip_dismissed: bool,
 }
 
 /// Unified single-line text input primitive for Lockbook Design Lab.
 ///
 /// Strict left-to-right internal slot grammar:
-/// `[ leading icon ] [ GlyphonTextEdit + ghost completion ] [ static suffix ] [ meta / kbd ] [ clear × / reveal 👁 / copy ]`
+/// `[ leading icon ] [ leading chip ] [ GlyphonTextEdit + ghost completion ] [ static suffix ] [ meta / kbd ] [ clear × / reveal 👁 / copy ]`
 pub struct TextInput<'a> {
     cs: &'a ColorSystem,
     el: DesignElements,
@@ -241,6 +242,7 @@ pub struct TextInput<'a> {
     ground: SurfaceGround,
     leading: Option<&'static str>,
     leading_ink: Option<Color32>,
+    leading_chip: Option<&'a str>,
     trailing_static: Option<&'a str>,
     trailing_meta: Option<&'a str>,
     trailing_kbd: Option<&'a [&'static str]>,
@@ -251,6 +253,7 @@ pub struct TextInput<'a> {
     completion_full: Option<&'a str>,
     mono: bool,
     seamless: bool,
+    borderless: bool,
     validation: InputValidation,
     disabled: bool,
     select_all_on_focus: Option<bool>,
@@ -275,6 +278,7 @@ impl<'a> TextInput<'a> {
             ground: SurfaceGround::Canvas,
             leading: None,
             leading_ink: None,
+            leading_chip: None,
             trailing_static: None,
             trailing_meta: None,
             trailing_kbd: None,
@@ -285,6 +289,7 @@ impl<'a> TextInput<'a> {
             completion_full: None,
             mono: false,
             seamless: false,
+            borderless: false,
             validation: InputValidation::None,
             disabled: false,
             select_all_on_focus: None,
@@ -318,6 +323,13 @@ impl<'a> TextInput<'a> {
 
     pub fn leading_ink(mut self, color: Color32) -> Self {
         self.leading_ink = Some(color);
+        self
+    }
+
+    /// Removable filter/scope chip seated inline after the leading icon (e.g. `"in Projects"`).
+    /// Clicking its `×` (or pressing Backspace when empty) sets `TextInputResponse::chip_dismissed`.
+    pub fn leading_chip(mut self, label: &'a str) -> Self {
+        self.leading_chip = Some(label);
         self
     }
 
@@ -377,6 +389,13 @@ impl<'a> TextInput<'a> {
     /// Click-to-edit / inline-rename mode: transparent at rest, reveals frame on hover/focus.
     pub fn seamless(mut self, on: bool) -> Self {
         self.seamless = on;
+        self
+    }
+
+    /// Full-bleed header input (command palettes / anchored action panels): no outer box
+    /// or focus ring — the enclosing card provides the container chrome.
+    pub fn borderless(mut self, on: bool) -> Self {
+        self.borderless = on;
         self
     }
 
@@ -467,6 +486,13 @@ impl<'a> TextInput<'a> {
             }
         }
 
+        let mut chip_dismissed = false;
+        if !passive && real_focused && self.leading_chip.is_some() && self.text.is_empty() {
+            if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Backspace)) {
+                chip_dismissed = true;
+            }
+        }
+
         // 1. Pre-drain keyboard events when active (post-event ghost stays flicker-free)
         if !passive {
             submitted = GlyphonTextEdit::process_events_ex(
@@ -534,22 +560,24 @@ impl<'a> TextInput<'a> {
         let dng = cs.danger();
         let ok = cs.success();
 
-        paint_input_frame(
-            ui.painter(),
-            cs,
-            el,
-            self.style,
-            self.ground,
-            rect,
-            rad,
-            InputFrameState {
-                hover_t,
-                focus_t,
-                seamless: self.seamless,
-                disabled: self.disabled,
-                validation: self.validation,
-            },
-        );
+        if !self.borderless {
+            paint_input_frame(
+                ui.painter(),
+                cs,
+                el,
+                self.style,
+                self.ground,
+                rect,
+                rad,
+                InputFrameState {
+                    hover_t,
+                    focus_t,
+                    seamless: self.seamless,
+                    disabled: self.disabled,
+                    validation: self.validation,
+                },
+            );
+        }
 
         // 3. Leading icon slot
         let mut x_left = rect.left() + pad_x;
@@ -573,9 +601,82 @@ impl<'a> TextInput<'a> {
             x_left += self.size.icon_size() + 7.0;
         }
 
-        // 4. Trailing interactive action slots (right-to-left: Copy, Reveal Eye, Clear X)
-        let btn_sz = (h - 8.0).clamp(18.0, 24.0);
         let mut action_clicked = false;
+
+        if let Some(chip_lbl) = self.leading_chip {
+            let chip_h = (h - 10.0).clamp(18.0, 22.0);
+            let max_chip_lbl_w = (width * 0.38).clamp(48.0, 140.0);
+            let (csh, cm) = prepare_custom(
+                ui.ctx(),
+                chip_lbl,
+                11.0,
+                14.0,
+                Weight::Strong,
+                acc.text_low(),
+                max_chip_lbl_w,
+                1,
+                false,
+                false,
+            );
+            let chip_pad_l = 7.0;
+            let close_slot = 16.0;
+            let chip_w = (chip_pad_l + cm.box_rect.width() + 4.0 + close_slot + 2.0)
+                .min((x_right - x_left - 56.0).max(40.0));
+            let chip_r = Rect::from_center_size(pos2(x_left + chip_w * 0.5, cy), vec2(chip_w, chip_h));
+            let chip_hit = Rect::from_center_size(chip_r.center(), vec2(chip_w.max(24.0), chip_h.max(24.0)));
+            let chip_rad = el.corner.control_radius(chip_h).min(6.0);
+            let close_r = Rect::from_min_max(
+                pos2(chip_r.right() - close_slot - 2.0, chip_r.top()),
+                chip_r.max,
+            );
+            let chip_resp = if passive {
+                ui.interact(chip_hit, host.with("lead_chip"), Sense::hover())
+            } else {
+                ui.interact(chip_hit, host.with("lead_chip"), Sense::click())
+            };
+            let over_close = !passive && ui.rect_contains_pointer(close_r);
+            if chip_resp.hovered() && !passive {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let chip_fill = if over_close || chip_resp.hovered() {
+                acc.ui_bg_hover()
+            } else {
+                acc.subtle_bg()
+            };
+            ui.painter().rect_filled(chip_r, chip_rad, chip_fill);
+            ui.painter().rect_stroke(
+                chip_r,
+                chip_rad,
+                Stroke::new(1.0, acc.border_subtle()),
+                StrokeKind::Inside,
+            );
+            paint_on_baseline(
+                ui.painter(),
+                csh,
+                cm,
+                chip_r.left() + chip_pad_l,
+                cy + cm.ascender_h * 0.5,
+            );
+            paint_icon_centered(
+                ui.painter(),
+                close_r.center(),
+                phosphor::X,
+                9.5,
+                el.icon_style,
+                if over_close { acc.text_high() } else { acc.text_low() },
+            );
+            if chip_resp.clicked() && !passive {
+                chip_dismissed = true;
+                action_clicked = true;
+                ui.memory_mut(|m| m.request_focus(edit_id));
+            }
+            x_left = chip_r.right() + 7.0;
+        }
+
+        // 4. Trailing interactive action slots (right-to-left: Copy, Reveal Eye, Clear X).
+        // Hit box stays at the 24pt desktop floor; hover plate fits neatly inside `h`.
+        let btn_hit = 24.0;
+        let btn_vis = (h - 6.0).clamp(20.0, 24.0);
 
         if self.copyable && !self.text.is_empty() {
             let copy_ts_id = host.with("copied_at");
@@ -584,12 +685,14 @@ impl<'a> TextInput<'a> {
             if show_check {
                 ui.ctx().request_repaint();
             }
-            let r = Rect::from_center_size(pos2(x_right - btn_sz * 0.5, cy), vec2(btn_sz, btn_sz));
+            let center = pos2(x_right - btn_hit * 0.5, cy);
+            let r = Rect::from_center_size(center, vec2(btn_hit, btn_hit));
+            let vis = Rect::from_center_size(center, vec2(btn_vis, btn_vis));
             let a_resp = ui.interact(r, host.with("copy_btn"), Sense::click());
             if a_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(r, el.corner.control_radius(btn_sz), neu.ui_bg_hover());
+                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.ui_bg_hover());
             }
             paint_icon_centered(
                 ui.painter(),
@@ -611,16 +714,18 @@ impl<'a> TextInput<'a> {
                 copied = true;
                 action_clicked = true;
             }
-            x_right = r.left() - 4.0;
+            x_right = r.left() - 2.0;
         }
 
         if let Some(revealed) = self.reveal_toggle.as_mut() {
-            let r = Rect::from_center_size(pos2(x_right - btn_sz * 0.5, cy), vec2(btn_sz, btn_sz));
+            let center = pos2(x_right - btn_hit * 0.5, cy);
+            let r = Rect::from_center_size(center, vec2(btn_hit, btn_hit));
+            let vis = Rect::from_center_size(center, vec2(btn_vis, btn_vis));
             let a_resp = ui.interact(r, host.with("eye_btn"), Sense::click());
             if a_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(r, el.corner.control_radius(btn_sz), neu.ui_bg_hover());
+                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.ui_bg_hover());
             }
             let glyph = if **revealed { phosphor::EYE_SLASH } else { phosphor::EYE };
             paint_icon_centered(
@@ -636,16 +741,18 @@ impl<'a> TextInput<'a> {
                 self.password = !**revealed;
                 action_clicked = true;
             }
-            x_right = r.left() - 4.0;
+            x_right = r.left() - 2.0;
         }
 
         if self.clearable && !self.disabled && !self.text.is_empty() {
-            let r = Rect::from_center_size(pos2(x_right - btn_sz * 0.5, cy), vec2(btn_sz, btn_sz));
+            let center = pos2(x_right - btn_hit * 0.5, cy);
+            let r = Rect::from_center_size(center, vec2(btn_hit, btn_hit));
+            let vis = Rect::from_center_size(center, vec2(btn_vis, btn_vis));
             let a_resp = ui.interact(r, host.with("clr_btn"), Sense::click());
             if a_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
-                    .rect_filled(r, el.corner.control_radius(btn_sz), neu.ui_bg_hover());
+                    .rect_filled(vis, el.corner.control_radius(btn_vis), neu.ui_bg_hover());
             }
             paint_icon_centered(
                 ui.painter(),
@@ -661,12 +768,12 @@ impl<'a> TextInput<'a> {
                 action_clicked = true;
                 ui.memory_mut(|m| m.request_focus(edit_id));
             }
-            x_right = r.left() - 4.0;
+            x_right = r.left() - 2.0;
         }
 
         // 5. Trailing passive slots: kbd hint (when empty), counter/meta, static suffix (.md)
         if let Some(chord) = self.trailing_kbd {
-            if self.text.is_empty() && !real_focused {
+            if self.text.is_empty() && (!real_focused || self.borderless) {
                 let kbd_w = paint_kbd_right(ui, cs, el.kbd, chord, x_right, cy, h, cs.muted_text);
                 x_right -= kbd_w + 6.0;
             }
@@ -813,6 +920,7 @@ impl<'a> TextInput<'a> {
             cleared,
             copied,
             changed,
+            chip_dismissed,
         }
     }
 }

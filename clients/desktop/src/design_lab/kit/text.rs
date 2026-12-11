@@ -35,6 +35,9 @@ pub enum TextRole {
     Ui,
     /// 12 / 16pt (1.33×) — secondary human prose, subtitles, callout bodies, helper copy (UI sans).
     Caption,
+    /// 11 / 14pt (1.27×) — tracked section kickers, compact pill labels, and shortcut caps (UI sans).
+    /// Explicit typographic floor for desktop UI; nothing in product chrome should render below 11pt.
+    Kicker,
     /// 12 / 16pt (1.33×) — paths, shortcuts, numeric telemetry, diagnostics (monospace).
     Code,
 }
@@ -49,6 +52,7 @@ impl TextRole {
             Self::UiHeading => "UI Heading",
             Self::Ui => "UI",
             Self::Caption => "Caption",
+            Self::Kicker => "Kicker",
             Self::Code => "Code",
         }
     }
@@ -62,11 +66,12 @@ impl TextRole {
             Self::UiHeading => 16.0,
             Self::Ui => 14.0,
             Self::Caption => 12.0,
+            Self::Kicker => 11.0,
             Self::Code => 12.0,
         }
     }
 
-    /// Exact 4pt-grid-locked line-height.
+    /// Exact 4pt-grid-locked line-height (14pt for the 11pt Kicker floor).
     pub const fn line_height(self) -> f32 {
         match self {
             Self::Display => 40.0,
@@ -76,13 +81,16 @@ impl TextRole {
             Self::UiHeading => 20.0,
             Self::Ui => 20.0,
             Self::Caption => 16.0,
+            Self::Kicker => 14.0,
             Self::Code => 16.0,
         }
     }
 
     pub const fn default_weight(self) -> Weight {
         match self {
-            Self::Display | Self::Title | Self::Heading | Self::UiHeading => Weight::Strong,
+            Self::Display | Self::Title | Self::Heading | Self::UiHeading | Self::Kicker => {
+                Weight::Strong
+            }
             Self::Prose | Self::Ui | Self::Caption | Self::Code => Weight::Regular,
         }
     }
@@ -94,7 +102,7 @@ impl TextRole {
             Self::Title => Some(36.0),
             Self::Heading => Some(48.0),
             Self::Prose => Some(65.0),
-            Self::UiHeading | Self::Ui | Self::Caption | Self::Code => None,
+            Self::UiHeading | Self::Ui | Self::Caption | Self::Kicker | Self::Code => None,
         }
     }
 
@@ -234,6 +242,7 @@ pub fn shape_label<'a>(
         .font_size(size)
         .line_height(line_height)
         .max_width(max_width.max(16.0))
+        .text_overflow(workspace_rs::widgets::TextOverflow::EndEllipsis)
         .max_lines(max_lines);
 
     if mono {

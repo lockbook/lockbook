@@ -33,7 +33,7 @@ use crate::components::ds::{
 use crate::components::{LIST_PAD, Theme, phosphor, remaining_height, ui_width};
 use crate::shell::ShellApp;
 use crate::shell::action::Action;
-use crate::shell::ops::{ids_are_saved_shares, is_pinned};
+use crate::shell::ops::ids_are_saved_shares;
 
 pub(crate) mod folder;
 pub(crate) mod recents;
@@ -475,21 +475,38 @@ fn finish_tree_drop(
 }
 
 pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>) {
+    let mut active_folder_id: Option<Uuid> = None;
+    let mut root_id_opt: Option<Uuid> = None;
     if let Some(ready) = app.session.ready() {
-        let pins = ready.pinned.clone();
-        let active_id = if app.workspace_view.is_none() {
-            ready.workspace.current_tab_id()
-        } else {
-            None
-        };
+        let mut pins = ready.pinned.clone();
+        for &fid in &app.settings.pinned_folders {
+            if !pins.contains(&fid) {
+                pins.push(fid);
+            }
+        }
         let files = ready.workspace.files.read().unwrap();
+        let root_id = files.root().id;
+        root_id_opt = Some(root_id);
+        active_folder_id = match ready.workspace.current_dest() {
+            Some(Destination::Search(st))
+                if st.browse == workspace_rs::search::BrowseMode::Folder =>
+            {
+                if st.scope_path.is_empty() {
+                    Some(root_id)
+                } else {
+                    files.by_path(&st.scope_path).map(|f| f.id)
+                }
+            }
+            _ => None,
+        };
+        let active_id = ready.workspace.current_tab_id().or(active_folder_id);
         pins::show(
             ui,
             ds,
             &*files,
             &pins,
             active_id,
-            app.sidebar_focused && app.workspace_view.is_none(),
+            app.sidebar_focused,
             &ready.workspace.account.username,
             &mut app.sidebar_focused,
             queue,
@@ -498,6 +515,66 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
 
     let pad = LIST_PAD.pts();
     ds::paint_section_kicker(ui, ds, pad, "Files");
+
+    // Visible Root (`Lockbook`) row with geometric Lockbook mark — clicking opens
+    // the vault root Folder Tab; makes root navigation explicit & sidebar-optional.
+    if let Some(root_id) = root_id_opt {
+        let row_h = ds.file.density.single_height();
+        let full_w = ui_width(ui);
+        let (outer, _) = ui.allocate_exact_size(vec2(full_w, row_h), egui::Sense::hover());
+        let r = Rect::from_min_size(
+            pos2(outer.left() + pad, outer.top()),
+            vec2((full_w - 2.0 * pad).max(1.0), row_h),
+        );
+        let resp = ui.interact(
+            r,
+            ui.make_persistent_id("shell_tree_root_row"),
+            egui::Sense::click(),
+        );
+        let is_active = active_folder_id == Some(root_id);
+        if is_active {
+            let fill = if app.sidebar_focused {
+                ds.cs.accent().subtle_bg()
+            } else {
+                ds.cs.neutral.ui_bg_hover()
+            };
+            ui.painter().rect_filled(r, egui::CornerRadius::same(6), fill);
+        } else if resp.hovered() {
+            ui.painter()
+                .rect_filled(r, egui::CornerRadius::same(6), ds.cs.neutral.ui_bg_hover());
+        }
+        ds::paint_lockbook_mark(ui, ds, pos2(r.left() + 18.0, r.center().y), 15.5, false);
+        let (sh, m) = crate::components::ds::kit::text::prepare_custom(
+            ui.ctx(),
+            "Home",
+            12.5,
+            16.0,
+            crate::components::ds::kit::text::Weight::Strong,
+            ds.cs.neutral.text_high(),
+            (r.width() - 36.0).max(20.0),
+            1,
+            false,
+            false,
+        );
+        crate::components::ds::kit::text::paint_on_baseline(
+            ui.painter(),
+            sh,
+            m,
+            r.left() + 31.0,
+            r.center().y + m.ascender_h * 0.5,
+        );
+        if resp.clicked() {
+            app.sidebar_focused = true;
+            queue.push(Action::OpenFolder(root_id));
+        }
+        if resp.middle_clicked() {
+            app.sidebar_focused = true;
+            queue.push(Action::OpenFolderNewTab(root_id));
+        }
+        if ds.file.row_gap.pts() > 0.0 {
+            ui.add_space(ds.file.row_gap.pts());
+        }
+    }
 
     let (root, flat) = {
         let Some(ready) = app.session.ready_mut() else {
@@ -778,7 +855,7 @@ fn paint_row(
     let kids_empty = row.kids_empty;
     let selected = ready.selected.contains(&row.id) || ready.cursor == Some(row.id);
     let expanded = ready.expanded.contains(&row.id);
-    let pinned = is_pinned(ready, row.id);
+    let pinned = crate::shell::ops::is_pinned_item(app, row.id);
     let multi = ready.selection_vec();
     let (name, create_parent, is_shared, targets_are_saved_shares) = {
         let files = ready.workspace.files.read().unwrap();
@@ -912,6 +989,9 @@ fn paint_row(
     } else if out.chevron_clicked {
         app.sidebar_focused = true;
         queue.push(Action::ToggleExpand(row.id));
+    } else if out.resp.double_clicked() && row.is_folder {
+        app.sidebar_focused = false;
+        queue.push(Action::OpenFolder(row.id));
     } else if out.resp.clicked() && !out.resp.double_clicked() {
         app.sidebar_focused = true;
         let modifiers = ui.input(|i| i.modifiers);
@@ -920,16 +1000,21 @@ fn paint_row(
         } else if modifiers.command {
             queue.push(Action::ToggleSelect(row.id));
         } else if row.is_folder {
-            queue.push(Action::ToggleExpand(row.id));
+            // Single-click folder opens its Folder Tab; chevron toggles tree expansion.
             queue.push(Action::SelectFile(row.id));
+            queue.push(Action::OpenFolder(row.id));
         } else {
             queue.push(Action::OpenFile(row.id));
         }
     }
 
-    if out.resp.middle_clicked() && !row.is_folder {
+    if out.resp.middle_clicked() {
         app.sidebar_focused = true;
-        queue.push(Action::OpenFileNewTab(row.id));
+        if row.is_folder {
+            queue.push(Action::OpenFolderNewTab(row.id));
+        } else {
+            queue.push(Action::OpenFileNewTab(row.id));
+        }
     }
     if out.resp.secondary_clicked() {
         app.sidebar_focused = true;
@@ -956,6 +1041,7 @@ fn paint_row(
         );
         if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
             match cmd {
+                "open_folder" => queue.push(Action::OpenFolder(row.id)),
                 "open" => {
                     queue.push(Action::OpenDocuments { ids: targets.clone(), new_tab: false })
                 }
@@ -1003,7 +1089,16 @@ fn build_tree_row_menu(
     is_folder: bool, kids_empty: bool, multi_sel: bool, pinned: bool, saved_share: bool,
 ) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
-    if !is_folder {
+    if is_folder && !multi_sel {
+        entries.push(MenuEntry::item(
+            "open_folder",
+            Some(phosphor::FOLDER_OPEN),
+            true,
+            "Open Folder View",
+            None,
+        ));
+        entries.push(MenuEntry::Separator);
+    } else if !is_folder {
         entries.push(MenuEntry::item("open", Some(phosphor::ARROW_SQUARE_OUT), true, "Open", None));
         entries.push(MenuEntry::item(
             "open_tab",
@@ -1042,15 +1137,13 @@ fn build_tree_row_menu(
     if !multi_sel {
         entries.push(MenuEntry::item("rename", Some(phosphor::PENCIL), true, "Rename…", None));
     }
-    if !is_folder {
-        entries.push(MenuEntry::item(
-            "pin",
-            Some(phosphor::PUSH_PIN),
-            true,
-            if pinned { "Unpin" } else { "Pin" },
-            None,
-        ));
-    }
+    entries.push(MenuEntry::item(
+        "pin",
+        Some(phosphor::PUSH_PIN),
+        true,
+        if pinned { "Unpin" } else { "Pin" },
+        None,
+    ));
     entries.push(MenuEntry::item("move", Some(phosphor::FOLDERS), false, "Move…", None));
     if !is_folder {
         entries.push(MenuEntry::item("duplicate", Some(phosphor::COPY), false, "Duplicate", None));

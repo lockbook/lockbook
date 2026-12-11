@@ -1015,8 +1015,8 @@ pub fn show_file_tree_shell(
                         let (b_sh, b_m) = prepare_custom(
                             ui.ctx(),
                             &badge.0,
-                            10.5,
-                            14.0,
+                            TextRole::Kicker.size(),
+                            TextRole::Kicker.line_height(),
                             Weight::Regular,
                             badge.2,
                             130.0,
@@ -2051,8 +2051,8 @@ fn collapsible_section_head(
     let (sh, m) = prepare_custom(
         ui.ctx(),
         title,
-        10.5,
-        14.0,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
         Weight::Strong,
         if resp.hovered() { cs.neutral.text_low() } else { cs.muted_text },
         w - 24.0,

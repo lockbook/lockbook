@@ -24,13 +24,14 @@ pub const SEARCH_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 
 impl Workspace {
-    /// Advance per-frame workspace lifecycle (caches, background tasks, saves,
-    /// lb updates, tab persistence) without painting a tab body.
+    /// Begin a host-rendered workspace frame (e.g. a Folder / Recents / Shared /
+    /// Search tab painted by the desktop shell that still embeds live
+    /// `Presentation::Card` previews via [`Workspace::show_card_preview`]).
     ///
-    /// Call this on frames where the host renders an alternate full-workspace
-    /// view (e.g. Recents or Shared) instead of [`Workspace::show`] so autosave,
-    /// close-save settlement, share invalidation, and cache rotation never stall.
-    pub fn tick(&mut self, ctx: &egui::Context) -> Response {
+    /// Pair with [`Workspace::end_host_frame`] **after** painting so caches like
+    /// `ImageCache` promote textures drawn during the frame instead of freeing
+    /// them before they paint.
+    pub fn begin_host_frame(&mut self, ctx: &egui::Context) {
         self.begin_frame_caches(ctx);
 
         if self.ctx.input(|inp| !inp.raw.events.is_empty()) || self.ctx.has_events() {
@@ -43,7 +44,12 @@ impl Workspace {
         self.process_task_updates();
         self.refit_to_names();
         self.set_user_present();
+    }
 
+    /// Finish a host-rendered workspace frame started with
+    /// [`Workspace::begin_host_frame`]: persists tab changes, sweeps genuinely
+    /// unused cache entries, and returns the frame's [`Response`].
+    pub fn end_host_frame(&mut self, ctx: &egui::Context) -> Response {
         self.update_window_title();
         if self.take_sessions_changed() || self.out.tabs_changed || self.current_tab_changed {
             self.cfg
@@ -53,6 +59,13 @@ impl Workspace {
 
         self.end_frame_caches(ctx);
         mem::take(&mut self.out)
+    }
+
+    /// Advance per-frame workspace lifecycle (caches, background tasks, saves,
+    /// lb updates, tab persistence) without painting a tab body.
+    pub fn tick(&mut self, ctx: &egui::Context) -> Response {
+        self.begin_host_frame(ctx);
+        self.end_host_frame(ctx)
     }
 
     fn begin_frame_caches(&mut self, ctx: &egui::Context) {
@@ -285,6 +298,7 @@ impl Workspace {
             // attaching or detaching a hardware keyboard toggles this while a doc is open
             if let Some(md) = tab.markdown_mut() {
                 md.edit.phone_mode = md.edit.renderer.touch_mode && software_keyboard;
+                md.show_desktop_toolbar = self.show_markdown_toolbar;
             }
             #[cfg(not(target_family = "wasm"))]
             if let Some(chat) = tab.chat_mut() {

@@ -1,10 +1,10 @@
 //! Low-level controls: button, chip, field, rows, type.
 
-pub use workspace_rs::style::button;
-pub use workspace_rs::style::field;
-pub use workspace_rs::style::file_name;
+pub mod button;
 pub mod chip;
 pub mod chip_layout;
+pub mod field;
+pub use workspace_rs::style::file_name;
 pub mod nav_item;
 pub mod person_row;
 pub mod picker;

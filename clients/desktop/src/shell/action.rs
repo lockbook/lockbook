@@ -3,7 +3,7 @@
 use lb::Uuid;
 use std::path::PathBuf;
 
-/// Smart destination opened in the main workspace (Model 1: sidebar tree stays anchored).
+/// Smart destination opened in the unified Folder/Search tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceSmartView {
     Recents,
@@ -21,7 +21,7 @@ impl WorkspaceSmartView {
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::Recents => "Recently edited documents across your vault",
-            Self::Shared => "Pending files and folders shared with you",
+            Self::Shared => "Files and folders shared with you",
         }
     }
 }
@@ -295,6 +295,16 @@ pub enum Action {
     OpenFile(Uuid),
     /// Open document in a new tab.
     OpenFileNewTab(Uuid),
+    /// Open document scrolled/selected to a search hit byte range.
+    OpenFileAtRange {
+        id: Uuid,
+        range: std::ops::Range<usize>,
+        new_tab: bool,
+    },
+    /// Open a folder in a new first-class Folder Tab.
+    OpenFolderNewTab(Uuid),
+    /// Open a new first-class Folder Tab (at vault root / active folder).
+    NewFolderTab,
     /// Open the file an `lb://` link from outside the app names, once the
     /// account loads, syncing first if this device hasn't seen it.
     OpenLink(String),
@@ -509,9 +519,19 @@ pub enum Action {
     Create,
     /// Sidebar `+` menu — open create sheet pre-selected to a specific file kind.
     OpenCreateKind(CreateKind),
-    /// Open Recents / Shared in the workspace while keeping the sidebar tree anchored.
+    /// Open Recents / Shared / Folder in the workspace while keeping the sidebar tree anchored.
     OpenWorkspaceView(WorkspaceSmartView),
-    /// Return from Recents / Shared workspace view back to open tabs.
+    /// Open a folder directly in the workspace Folder View.
+    OpenFolder(Uuid),
+    /// Jump up to the active document or folder's enclosing parent folder.
+    OpenParentFolder,
+    /// Toggle the persisted `Aa` formatting bar preference.
+    ToggleFormattingBar,
+    /// Open or close the `⌘K` contextual command palette (centered).
+    ToggleCommandPalette,
+    /// Open or close the unified searchable Actions panel anchored under `•••`.
+    ToggleActionsMenu(egui::Rect),
+    /// Return from Recents / Shared / Folder workspace view back to open tabs.
     CloseWorkspaceView,
     SaveAll,
 }
@@ -530,6 +550,9 @@ impl Action {
             Self::CollapseSubtree(_) => "CollapseSubtree",
             Self::OpenFile(_) => "OpenFile",
             Self::OpenFileNewTab(_) => "OpenFileNewTab",
+            Self::OpenFileAtRange { .. } => "OpenFileAtRange",
+            Self::OpenFolderNewTab(_) => "OpenFolderNewTab",
+            Self::NewFolderTab => "NewFolderTab",
             Self::OpenLink(_) => "OpenLink",
             Self::NavBack => "NavBack",
             Self::NavForward => "NavForward",
@@ -653,6 +676,11 @@ impl Action {
             Self::Create => "Create",
             Self::OpenCreateKind(_) => "OpenCreateKind",
             Self::OpenWorkspaceView(_) => "OpenWorkspaceView",
+            Self::OpenFolder(_) => "OpenFolder",
+            Self::OpenParentFolder => "OpenParentFolder",
+            Self::ToggleFormattingBar => "ToggleFormattingBar",
+            Self::ToggleCommandPalette => "ToggleCommandPalette",
+            Self::ToggleActionsMenu(_) => "ToggleActionsMenu",
             Self::CloseWorkspaceView => "CloseWorkspaceView",
             Self::SaveAll => "SaveAll",
         }

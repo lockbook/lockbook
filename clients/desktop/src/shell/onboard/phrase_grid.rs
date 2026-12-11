@@ -12,7 +12,8 @@ use egui::{
 };
 use lb::model::account::{PhrasePrefixMatch, is_valid_phrase_word, match_phrase_prefix};
 
-use crate::components::{Radius, STROKE_HAIRLINE, Theme, TypeRole, ui_width};
+use crate::components::ds::DesktopDs;
+use crate::components::{STROKE_HAIRLINE, Theme, TypeRole, ui_width};
 
 pub const GRID_COLS: usize = 3;
 pub const GRID_ROWS: usize = 8;
@@ -339,6 +340,8 @@ pub fn show_import_grid(
     let total_h = GRID_ROWS as f32 * CELL_H + (GRID_ROWS as f32 - 1.0) * CELL_GAP;
     let (grid_rect, _) = ui.allocate_exact_size(vec2(total_w, total_h), Sense::hover());
 
+    let ds = DesktopDs::resolve(ui.ctx());
+    let cell_cr = egui::CornerRadius::same(ds.el().corner.control_radius(CELL_H).round() as u8);
     let mut next_focus: Option<(usize, usize)> = None;
 
     for row in 0..GRID_ROWS {
@@ -360,18 +363,18 @@ pub fn show_import_grid(
             };
 
             let (fill, stroke_color, stroke_w) = if is_active && is_invalid {
-                (t.neutral_bg(), t.danger(), 1.5)
+                (ds.cs.neutral.app_bg(), ds.cs.danger().border_hover(), 1.5)
             } else if is_active {
-                (t.neutral_bg(), t.accent(), 1.5)
+                (ds.cs.neutral.app_bg(), ds.cs.accent().border_hover(), 1.5)
             } else if is_invalid {
-                (t.neutral_bg_secondary(), t.danger(), 1.25)
+                (ds.cs.danger().subtle_bg(), ds.cs.danger().border(), 1.25)
             } else {
-                (t.neutral_bg_secondary(), t.neutral(), STROKE_HAIRLINE)
+                (ds.cs.neutral.subtle_bg(), ds.cs.neutral.border_subtle(), STROKE_HAIRLINE)
             };
 
             ui.painter().rect(
                 cell,
-                Radius::Control.corner(),
+                cell_cr,
                 fill,
                 Stroke::new(stroke_w, stroke_color),
                 StrokeKind::Inside,
@@ -379,11 +382,11 @@ pub fn show_import_grid(
 
             // Number prefix (right-aligned in 18px column).
             let num_color = if is_invalid {
-                t.danger()
+                ds.cs.danger().text_low()
             } else if is_active {
-                t.accent()
+                ds.cs.accent().text_low()
             } else {
-                t.neutral_fg_secondary()
+                ds.cs.muted_text
             };
             let num_rect =
                 Rect::from_min_size(pos2(cell.left() + 8.0, cell.top()), vec2(18.0, CELL_H));
@@ -556,7 +559,9 @@ pub fn show_import_grid(
 
 /// Read-only 3×8 phrase display grid (used in `Modal::BackupKey`).
 /// When `revealed` is false, all 24 cells render `•••••`.
-pub fn show_display_grid(ui: &mut Ui, t: &Theme, words: &[&str], revealed: bool) -> Rect {
+pub fn show_display_grid(ui: &mut Ui, _t: &Theme, words: &[&str], revealed: bool) -> Rect {
+    let ds = DesktopDs::resolve(ui.ctx());
+    let cell_cr = egui::CornerRadius::same(ds.el().corner.control_radius(CELL_H).round() as u8);
     let total_w = ui_width(ui).max(1.0);
     let cell_w = ((total_w - CELL_GAP * (GRID_COLS as f32 - 1.0)) / GRID_COLS as f32).max(56.0);
     let total_h = GRID_ROWS as f32 * CELL_H + (GRID_ROWS as f32 - 1.0) * CELL_GAP;
@@ -571,9 +576,9 @@ pub fn show_display_grid(ui: &mut Ui, t: &Theme, words: &[&str], revealed: bool)
 
             ui.painter().rect(
                 cell,
-                Radius::Control.corner(),
-                t.neutral_bg_secondary(),
-                Stroke::new(STROKE_HAIRLINE, t.neutral()),
+                cell_cr,
+                ds.cs.neutral.subtle_bg(),
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
                 StrokeKind::Inside,
             );
 
@@ -583,11 +588,11 @@ pub fn show_display_grid(ui: &mut Ui, t: &Theme, words: &[&str], revealed: bool)
                 Align2::RIGHT_CENTER,
                 format!("{}", idx + 1),
                 TypeRole::Mono.font_id(),
-                t.neutral_fg_secondary(),
+                ds.cs.muted_text,
             );
 
             let word = if revealed { words.get(idx).copied().unwrap_or("") } else { MASK_DOTS };
-            let ink = if revealed { t.neutral_fg() } else { t.neutral_fg_secondary() };
+            let ink = if revealed { ds.cs.neutral.text_high() } else { ds.cs.muted_text };
             ui.painter().text(
                 pos2(num_right + 8.0, cell.center().y),
                 Align2::LEFT_CENTER,

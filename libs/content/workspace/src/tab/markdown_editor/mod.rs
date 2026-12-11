@@ -690,6 +690,10 @@ pub struct Editor {
     // interaction widgets (toolbar + find are Editor-owned; completion
     // widgets moved onto MdEdit so a standalone composer inherits them)
     pub toolbar: Toolbar,
+    /// Whether the top desktop formatting toolbar is shown. Defaults to `true`
+    /// so non-desktop hosts keep existing behavior; desktop binds this to its
+    /// persisted `Aa` formatting bar toggle.
+    pub show_desktop_toolbar: bool,
     pub find: Find,
     pub outline: widget::outline::Outline,
 
@@ -767,6 +771,8 @@ pub struct MdLayout {
     pub completion_line_height: f32,
     pub completion_row_height: f32,
     pub completion_corner_radius: u8,
+    /// Miniature folder-grid card preview: gentler heading ladder and no H1 bottom rule.
+    pub compact_card: bool,
 }
 
 impl MdLayout {
@@ -788,6 +794,7 @@ impl MdLayout {
             completion_line_height: 16.0,
             completion_row_height: 24.0,
             completion_corner_radius: 4,
+            compact_card: false,
         }
     }
 
@@ -809,6 +816,32 @@ impl MdLayout {
             completion_line_height: 16.0,
             completion_row_height: 24.0,
             completion_corner_radius: 4,
+            compact_card: false,
+        }
+    }
+
+    /// Miniature page typography for live `Presentation::Card` previews in folder grids.
+    /// Leaves outer margin to the card container and scales prose to ~8.5pt so 6+ lines,
+    /// headings, checklists, and code blocks remain visible at a glance.
+    pub fn card() -> Self {
+        Self {
+            margin: 0.0,
+            max_width: 1000.0,
+            inline_padding: 1.5,
+            annotation_font_size: 7.5,
+            row_height: 8.5,
+            block_padding: 3.5,
+            table_column_width: 64.0,
+            table_column_max: 112.0,
+            indent: 15.5,
+            bullet_radius: 1.2,
+            row_spacing: 2.5,
+            block_spacing: 4.0,
+            completion_font_size: 9.0,
+            completion_line_height: 11.0,
+            completion_row_height: 15.0,
+            completion_corner_radius: 3,
+            compact_card: true,
         }
     }
 }
@@ -1431,6 +1464,7 @@ impl Editor {
             link_seq: 0,
 
             toolbar: Default::default(),
+            show_desktop_toolbar: true,
             outline: Default::default(),
             find: Default::default(),
 
@@ -1853,11 +1887,13 @@ impl Editor {
             print_ast(root);
         }
 
-        ui.painter().rect_filled(
-            ui.max_rect(),
-            0.,
-            self.edit.renderer.ctx.get_lb_theme().neutral_bg(),
-        );
+        if !self.edit.renderer.layout.compact_card {
+            ui.painter().rect_filled(
+                ui.max_rect(),
+                0.,
+                self.edit.renderer.ctx.get_lb_theme().neutral_bg(),
+            );
+        }
         self.edit.renderer.apply_theme(ui);
         ui.spacing_mut().item_spacing.x = 0.;
 
@@ -1952,6 +1988,7 @@ impl Editor {
                     if !cfg!(target_os = "android")
                         && !self.edit.renderer.readonly
                         && self.edit.renderer.kind == Syntax::Markdown
+                        && self.show_desktop_toolbar
                     {
                         self.show_toolbar(root, ui);
                     }
@@ -2340,17 +2377,18 @@ impl Editor {
                 // column, and the two center together as one block.
                 let max_width = self.edit.renderer.layout.max_width;
                 let r = &self.edit.renderer;
-                let sidecar = !r.touch_mode
+                let desktop_outline_elig = !r.touch_mode
                     && !self.in_preview
                     && r.has_outline()
                     && !self.embedded
-                    && r.interactive
-                    && self.persistence.get_sidecar_open();
-                // The text keeps its width for the card and only slides: left,
-                // as far as the margin allows, to dock the card beside it;
-                // without room the card floats over the text's right side.
-                // Where the text stands follows the canvas without a step, so
-                // crossing from docked to floating moves nothing.
+                    && r.interactive;
+                let pinned_sidecar = desktop_outline_elig && self.persistence.get_sidecar_open();
+                let flyout_sidecar =
+                    desktop_outline_elig && !pinned_sidecar && self.outline.flyout_open();
+                // The text keeps its width for a pinned card and only slides: left,
+                // as far as the margin allows, to dock the `OL2` borderless rail beside it;
+                // without room the card floats over the text's right side. An unpinned
+                // `OL1` hover flyout never moves the prose.
                 let edge = crate::style::Space::Md.pts();
                 let side = SIDECAR_GAP + SIDECAR_W + edge;
                 let col_width = (canvas_width - 2.0 * layout_margin).min(max_width).max(0.0);
@@ -2359,12 +2397,17 @@ impl Editor {
                 let docks = beside >= layout_margin;
                 let open_left = beside.max(layout_margin).min(centered);
                 self.edit.renderer.set_width(col_width);
-                // `shown` fades the card; the text eases the same both
+                // `shown` fades the pinned rail/card; the text eases the same both
                 // ways, so a reversal starts where it is
                 let shown = ui.ctx().animate_bool_with_time(
                     Id::unique("md_sidecar_glide").with(self.id()),
-                    sidecar,
+                    pinned_sidecar,
                     widget::outline::MOTION_SECS,
+                );
+                let flyout_shown = ui.ctx().animate_bool_with_time(
+                    Id::unique("md_outline_flyout").with(self.id()),
+                    flyout_sidecar,
+                    0.12,
                 );
                 let t = egui::emath::easing::quadratic_in_out(shown);
 
@@ -2373,22 +2416,39 @@ impl Editor {
                 // that body via `content_x`.
                 let touch_scroll = self.edit.renderer.touch_mode;
                 let content_x = canvas_rect.min.x + egui::lerp(centered..=open_left, t);
-                self.card = (shown > 0.0).then(|| {
+                self.card = if shown > 0.0 {
                     let width = SIDECAR_W.min(canvas_width - 2.0 * edge).max(0.0);
                     let x = match docks {
                         true => content_x + col_width + SIDECAR_GAP,
                         false => canvas_rect.right() - edge - width,
                     };
-                    widget::outline::CardPlace {
+                    Some(widget::outline::CardPlace {
                         area: Rect::from_min_size(
                             Pos2::new(x, canvas_rect.top() + edge),
                             Vec2::new(width, (canvas_rect.height() - 2.0 * edge).max(0.0)),
                         ),
                         floating: !docks,
                         shown,
-                        open: sidecar,
-                    }
-                });
+                        open: pinned_sidecar,
+                        pinned: true,
+                    })
+                } else if flyout_shown > 0.0 {
+                    // `OL1` hover flyout floats neatly left of the right-edge ticks strip.
+                    let width = SIDECAR_W.min(canvas_width - 2.0 * edge).max(0.0);
+                    let x = (canvas_rect.right() - 28.0 - width).max(canvas_rect.left() + edge);
+                    Some(widget::outline::CardPlace {
+                        area: Rect::from_min_size(
+                            Pos2::new(x, canvas_rect.top() + edge),
+                            Vec2::new(width, (canvas_rect.height() - 2.0 * edge).max(0.0)),
+                        ),
+                        floating: true,
+                        shown: flyout_shown,
+                        open: flyout_sidecar,
+                        pinned: false,
+                    })
+                } else {
+                    None
+                };
                 let pre = ui
                     .scope_builder(UiBuilder::new().max_rect(canvas_rect), |ui| {
                         if !self.edit.clip_to_host {
@@ -2396,15 +2456,20 @@ impl Editor {
                         }
                         // Editor background, bounded to the viewport (see the
                         // `fill(TRANSPARENT)` note on the Frame). First shape in
-                        // the scope, so it sits behind all content.
-                        ui.painter().rect_filled(
-                            canvas_rect,
-                            0.0,
-                            self.edit.renderer.ctx.get_lb_theme().neutral_bg(),
-                        );
-                        // an embed scrolls only by what its host hands it; a card takes the wheel
+                        // the scope, so it sits behind all content. Compact card
+                        // previews stay transparent so they inherit the host card surface.
+                        if !self.edit.renderer.layout.compact_card {
+                            ui.painter().rect_filled(
+                                canvas_rect,
+                                0.0,
+                                self.edit.renderer.ctx.get_lb_theme().neutral_bg(),
+                            );
+                        }
+                        // an embed scrolls only by what its host hands it; a hover card takes the
+                        // wheel, while compact folder-grid cards pass scroll & clicks to the grid.
                         self.edit.scroll_area.touch_scroll = touch_scroll && !self.embedded;
-                        self.edit.scroll_area.wheel = !self.embedded || self.in_card;
+                        self.edit.scroll_area.wheel =
+                            !self.embedded || (self.in_card && !self.edit.renderer.layout.compact_card);
                         // An armed touch reorder owns the gesture — don't
                         // scroll the body under the dragged item.
                         self.edit.scroll_area.suppress_body_drag = matches!(
@@ -2702,6 +2767,7 @@ impl Editor {
                 self.edit.draw_dragged_overlay(&mut overlay, root);
                 self.edit.draw_image_drag(&mut overlay);
                 self.show_outline(ui, root, canvas_rect);
+                self.show_selection_menu(ui, root, canvas_rect);
                 ui.advance_cursor_after_rect(canvas_rect);
             });
 
@@ -2835,12 +2901,13 @@ impl Editor {
         }
     }
 
-    /// Whether the outline shows: the card or the sheet.
+    /// Whether the outline is pinned open (or the touch sheet is open).
     pub fn outline_open(&self) -> bool {
-        self.card.is_some_and(|c| c.open) || self.outline.is_open()
+        self.card.is_some_and(|c| c.open && c.pinned) || self.outline.is_open()
     }
 
-    /// The outline, docked beside the text or opened over the note.
+    /// The outline: ambient `OL1` edge minimap ticks + hover flyout when unpinned,
+    /// pinning cleanly into the `OL2` borderless margin rail (or floating card on narrow panes).
     fn show_outline<'a>(&mut self, ui: &mut Ui, root: &'a AstNode<'a>, canvas: Rect) {
         if std::mem::take(&mut self.edit.caret_moved) {
             self.outline_follows_caret = true;
@@ -2848,7 +2915,13 @@ impl Editor {
         let r = &self.edit.renderer;
         self.outline_offered =
             r.has_outline() && r.interactive && !self.in_preview && !self.embedded;
-        if !self.outline_offered || self.card.is_none() && !self.outline.is_open() {
+        if !self.outline_offered {
+            self.outline.dismiss_flyout();
+            return;
+        }
+        let pinned = self.persistence.get_sidecar_open();
+        let show_ticks = !r.touch_mode && !pinned;
+        if !show_ticks && self.card.is_none() && !self.outline.is_open() {
             return;
         }
 
@@ -2882,6 +2955,15 @@ impl Editor {
         let (seq, rows) = self.outline_rows.take().unwrap_or_default();
 
         let id = Id::unique("md_outline").with(self.id());
+        if show_ticks {
+            self.outline
+                .minimap_ticks(ui.ctx(), id.with("ticks"), canvas, &rows, current);
+        }
+        if self.card.is_none() && !self.outline.is_open() {
+            self.outline_rows = Some((seq, rows));
+            return;
+        }
+
         let (version, linked) = self.linked_notes();
         let empty = if self.edit.renderer.kind != Syntax::Markdown {
             "No functions, types or sections yet."
@@ -2904,7 +2986,11 @@ impl Editor {
                 &linked,
             );
             if dismissed {
-                self.persistence.set_sidecar_open(false);
+                if self.card.is_some_and(|c| c.pinned) {
+                    self.persistence.set_sidecar_open(false);
+                } else {
+                    self.outline.dismiss_flyout();
+                }
             }
             (chosen, rect.filter(|_| self.card.is_some_and(|c| c.floating && c.open)))
         };
@@ -2929,6 +3015,9 @@ impl Editor {
         match chosen {
             Some(widget::outline::Choice::Heading(_)) => {
                 let Some((slug, span)) = chosen_row else { return };
+                if !pinned {
+                    self.outline.dismiss_flyout();
+                }
                 if self.edit.renderer.kind != Syntax::Markdown {
                     self.open_at_definition(span);
                 } else {
@@ -2938,6 +3027,11 @@ impl Editor {
                 if !self.edit.renderer.touch_mode || self.keyboard_shown() {
                     self.focus(ui.ctx());
                 }
+            }
+            Some(widget::outline::Choice::TogglePin) => {
+                let now_pinned = !self.persistence.get_sidecar_open();
+                self.persistence.set_sidecar_open(now_pinned);
+                self.outline.dismiss_flyout();
             }
             Some(widget::outline::Choice::Note { id, span, new_tab }) => {
                 use crate::tab::ExtendedOutput as _;

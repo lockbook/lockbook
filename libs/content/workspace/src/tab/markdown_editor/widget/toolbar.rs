@@ -227,6 +227,25 @@ pub struct Toolbar {
     pub table_picker_open: bool,
     /// The picker's grid as last painted, for a test to click in.
     pub table_picker_grid: Option<Rect>,
+    /// Floating `SM4` selection menu: active sub-dropdown (`Block` or `More`).
+    sel_menu_popup: SelectionPopup,
+    /// Last selection range for which `sel_menu_popup` was open (auto-closes on change).
+    sel_menu_range: Option<(
+        lb_rs::model::text::offset_types::Grapheme,
+        lb_rs::model::text::offset_types::Grapheme,
+    )>,
+    /// Last painted pill + dropdown rects for pointer-drag gating.
+    sel_menu_rects: Vec<Rect>,
+    /// True while a mouse drag started outside the selection menu (suppresses flicker while sweeping).
+    sel_menu_dragging: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SelectionPopup {
+    #[default]
+    None,
+    Block,
+    More,
 }
 
 impl Default for Toolbar {
@@ -237,6 +256,10 @@ impl Default for Toolbar {
             in_table: false,
             table_picker_open: false,
             table_picker_grid: None,
+            sel_menu_popup: SelectionPopup::None,
+            sel_menu_range: None,
+            sel_menu_rects: Vec::new(),
+            sel_menu_dragging: false,
         }
     }
 }
@@ -373,6 +396,10 @@ impl<'ast> Editor {
     pub fn android_toolbar_state(&mut self) -> MarkdownToolbarState {
         let arena = Arena::new();
         let root = self.edit.renderer.reparse(&arena);
+        self.toolbar_state_for(root)
+    }
+
+    fn toolbar_state_for(&self, root: &'ast AstNode<'ast>) -> MarkdownToolbarState {
         let selection = self.edit.renderer.buffer.current.selection;
         let mut state = MarkdownToolbarState::default();
         let styles = [
@@ -1886,6 +1913,545 @@ fn add_seperator(ui: &mut Ui) {
         rect.center().y - h / 2.0..=rect.center().y + h / 2.0,
         Stroke::new(STROKE_HAIRLINE, t.neutral()),
     );
+}
+
+impl Editor {
+    /// Floating desktop selection menu (`SM4`): appears above non-empty Markdown
+    /// text selections with a block-style switcher (`Text / H1–H3 / Lists / Quote`)
+    /// that automatically adapts to table alignment/row controls inside tables,
+    /// core inline styles with live shortcut tooltips, and `•••` overflow.
+    pub fn show_selection_menu<'a>(
+        &mut self, ui: &mut Ui, root: &'a AstNode<'a>, canvas_rect: Rect,
+    ) {
+        let r = &self.edit.renderer;
+        let eligible = !r.touch_mode
+            && !r.readonly
+            && !self.embedded
+            && !self.in_preview
+            && r.interactive
+            && r.kind == markdown_editor::Syntax::Markdown
+            && !crate::style::context_menu::is_any_open(ui.ctx());
+
+        let selection = r.buffer.current.selection;
+        let has_selection = eligible && selection.0 != selection.1;
+
+        // Track pointer drags that originate outside the floating pill so sweeping
+        // a new selection never flashes the menu underneath the cursor.
+        let (primary_pressed, primary_down, pointer_pos) = ui.ctx().input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos().or(i.pointer.hover_pos()),
+            )
+        });
+        let on_menu = pointer_pos
+            .is_some_and(|p| self.toolbar.sel_menu_rects.iter().any(|r| r.contains(p)));
+        if primary_pressed && !on_menu {
+            self.toolbar.sel_menu_dragging = true;
+            self.toolbar.sel_menu_popup = SelectionPopup::None;
+        }
+        if !primary_down {
+            self.toolbar.sel_menu_dragging = false;
+        }
+
+        if !has_selection || self.toolbar.sel_menu_dragging {
+            self.toolbar.sel_menu_popup = SelectionPopup::None;
+            self.toolbar.sel_menu_range = None;
+            self.toolbar.sel_menu_rects.clear();
+            return;
+        }
+
+        if self.toolbar.sel_menu_range != Some(selection) {
+            self.toolbar.sel_menu_popup = SelectionPopup::None;
+            self.toolbar.sel_menu_range = Some(selection);
+        }
+
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.toolbar.sel_menu_popup = SelectionPopup::None;
+            return;
+        }
+
+        let sel_rects = self.edit.selection_rects(selection);
+        let visible_rects: Vec<Rect> = sel_rects
+            .into_iter()
+            .filter_map(|r| {
+                let inter = r.intersect(canvas_rect);
+                (inter.width() > 0.0 && inter.height() > 0.0).then_some(inter)
+            })
+            .collect();
+        if visible_rects.is_empty() {
+            self.toolbar.sel_menu_rects.clear();
+            return;
+        }
+
+        let first_line = visible_rects[0];
+        let mut union = first_line;
+        for r in &visible_rects[1..] {
+            union = union.union(*r);
+        }
+
+        let state = self.toolbar_state_for(root);
+        let t = ui.ctx().get_lb_theme();
+        let cmd_sym = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+
+        let active_has = |a: MarkdownToolbarAction| state.active.contains(&a);
+        let current_block_label = if let Some(lvl) = state.heading_level {
+            match lvl {
+                1 => "H1",
+                2 => "H2",
+                3 => "H3",
+                4 => "H4",
+                5 => "H5",
+                _ => "H6",
+            }
+        } else if active_has(MarkdownToolbarAction::TaskList) {
+            "Tasks"
+        } else if active_has(MarkdownToolbarAction::BulletedList) {
+            "List"
+        } else if active_has(MarkdownToolbarAction::NumberedList) {
+            "1. List"
+        } else if active_has(MarkdownToolbarAction::Quote) {
+            "Quote"
+        } else {
+            "Text"
+        };
+
+        let pill_h = 34.0;
+        let est_w = if state.in_table { 378.0 } else { 320.0 };
+        let anchor_cx = first_line.center().x;
+        let desired_x = (anchor_cx - est_w * 0.5).clamp(
+            canvas_rect.left() + 8.0,
+            (canvas_rect.right() - est_w - 8.0).max(canvas_rect.left() + 8.0),
+        );
+        let above_y = union.top() - pill_h - 8.0;
+        let place_above = above_y >= canvas_rect.top() + 6.0;
+        let pill_y = if place_above {
+            above_y
+        } else {
+            (union.bottom() + 8.0).min(canvas_rect.bottom() - pill_h - 6.0)
+        };
+
+        let mut events: Vec<Event> = Vec::new();
+        let mut block_anchor: Option<Rect> = None;
+        let mut more_anchor: Option<Rect> = None;
+        self.toolbar.sel_menu_rects.clear();
+
+        let pill_id = egui::Id::unique(("md_selection_menu", self.id()));
+        let pill_area = egui::Area::new(pill_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(desired_x, pill_y))
+            .constrain(true)
+            .fade_in(false)
+            .show(ui.ctx(), |ui| {
+                let frame = Frame::new()
+                    .fill(t.neutral_bg_secondary())
+                    .stroke(Stroke::new(1.0, t.neutral_bg_tertiary()))
+                    .corner_radius(crate::style::Radius::Control.corner())
+                    .shadow(crate::style::pin_shadow(&t))
+                    .inner_margin(Margin::symmetric(4, 3));
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+
+                        if state.in_table {
+                            let table_btns = [
+                                (MarkdownToolbarAction::AlignLeft, phosphor::TEXT_ALIGN_LEFT, "Align left"),
+                                (MarkdownToolbarAction::AlignCenter, phosphor::TEXT_ALIGN_CENTER, "Align center"),
+                                (MarkdownToolbarAction::AlignRight, phosphor::TEXT_ALIGN_RIGHT, "Align right"),
+                                (MarkdownToolbarAction::RowBelow, phosphor::ROWS_PLUS_BOTTOM, "Insert row below"),
+                                (MarkdownToolbarAction::ColumnRight, phosphor::COLUMNS_PLUS_RIGHT, "Insert column right"),
+                            ];
+                            for (act, glyph, tip) in table_btns {
+                                let applied = active_has(act);
+                                let disabled = state.disabled.contains(&act);
+                                if !disabled && sel_menu_icon_btn(ui, &t, glyph, applied, tip) {
+                                    events.push(self.toolbar_action(act));
+                                }
+                            }
+                        } else {
+                            let block_open = self.toolbar.sel_menu_popup == SelectionPopup::Block;
+                            let resp = sel_menu_dropdown_btn(
+                                ui,
+                                &t,
+                                current_block_label,
+                                block_open,
+                                "Paragraph & block style",
+                            );
+                            block_anchor = Some(resp.rect);
+                            if resp.clicked() {
+                                self.toolbar.sel_menu_popup = if block_open {
+                                    SelectionPopup::None
+                                } else {
+                                    SelectionPopup::Block
+                                };
+                            }
+                        }
+
+                        sel_menu_divider(ui, &t);
+
+                        let bold_tip = format!("Bold · {cmd_sym}B");
+                        let italic_tip = format!("Italic · {cmd_sym}I");
+                        let under_tip = format!("Underline · {cmd_sym}U");
+                        let code_tip = format!("Inline code · {cmd_sym}E");
+                        let link_tip = format!("Link · {cmd_sym}K");
+
+                        let core_styles: [(&str, MarkdownToolbarAction, NodeValue, &str); 5] = [
+                            (phosphor::TEXT_B, MarkdownToolbarAction::Bold, NodeValue::Strong, &bold_tip),
+                            (phosphor::TEXT_ITALIC, MarkdownToolbarAction::Italic, NodeValue::Emph, &italic_tip),
+                            (phosphor::TEXT_UNDERLINE, MarkdownToolbarAction::Underline, NodeValue::Underline, &under_tip),
+                            (phosphor::TEXT_STRIKETHROUGH, MarkdownToolbarAction::Strikethrough, NodeValue::Strikethrough, "Strikethrough"),
+                            (phosphor::CODE, MarkdownToolbarAction::Code, NodeValue::Code(Default::default()), &code_tip),
+                        ];
+                        for (glyph, act, style, tip) in core_styles {
+                            if sel_menu_icon_btn(ui, &t, glyph, active_has(act), tip) {
+                                events.push(Event::ToggleStyle { region: Region::Selection, style });
+                            }
+                        }
+
+                        sel_menu_divider(ui, &t);
+
+                        if sel_menu_icon_btn(
+                            ui,
+                            &t,
+                            phosphor::HIGHLIGHTER,
+                            active_has(MarkdownToolbarAction::Highlight),
+                            "Highlight",
+                        ) {
+                            events.push(Event::ToggleStyle {
+                                region: Region::Selection,
+                                style: NodeValue::Highlight,
+                            });
+                        }
+                        if sel_menu_icon_btn(
+                            ui,
+                            &t,
+                            phosphor::LINK,
+                            active_has(MarkdownToolbarAction::Link),
+                            &link_tip,
+                        ) {
+                            events.push(Event::ToggleStyle {
+                                region: Region::Selection,
+                                style: NodeValue::Link(Default::default()),
+                            });
+                        }
+
+                        let more_open = self.toolbar.sel_menu_popup == SelectionPopup::More;
+                        let more_resp = sel_menu_icon_btn_resp(
+                            ui,
+                            &t,
+                            phosphor::DOTS_THREE,
+                            more_open
+                                || active_has(MarkdownToolbarAction::Spoiler)
+                                || active_has(MarkdownToolbarAction::Subscript)
+                                || active_has(MarkdownToolbarAction::Superscript),
+                            "More styles",
+                        );
+                        more_anchor = Some(more_resp.rect);
+                        if more_resp.clicked() {
+                            self.toolbar.sel_menu_popup = if more_open {
+                                SelectionPopup::None
+                            } else {
+                                SelectionPopup::More
+                            };
+                        }
+                    });
+                });
+            });
+
+        self.toolbar.sel_menu_rects.push(pill_area.response.rect);
+        self.edit
+            .renderer
+            .touch_targets
+            .push((pill_area.response.rect, TouchTarget::Popup));
+
+        // Block style switcher dropdown (`Paragraph / H1–H3 / Lists / Quote`)
+        if self.toolbar.sel_menu_popup == SelectionPopup::Block {
+            if let Some(anchor) = block_anchor {
+                let drop_id = pill_id.with("block_dd");
+                let drop_area = egui::Area::new(drop_id)
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(anchor.left(), anchor.bottom() + 4.0))
+                    .constrain(true)
+                    .fade_in(false)
+                    .show(ui.ctx(), |ui| {
+                        let frame = Frame::new()
+                            .fill(t.neutral_bg_secondary())
+                            .stroke(Stroke::new(1.0, t.neutral_bg_tertiary()))
+                            .corner_radius(crate::style::Radius::Control.corner())
+                            .shadow(crate::style::pin_shadow(&t))
+                            .inner_margin(Margin::same(4));
+                        frame.show(ui, |ui| {
+                            ui.set_width(156.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+                            let is_plain = state.heading_level.is_none()
+                                && !active_has(MarkdownToolbarAction::BulletedList)
+                                && !active_has(MarkdownToolbarAction::NumberedList)
+                                && !active_has(MarkdownToolbarAction::TaskList)
+                                && !active_has(MarkdownToolbarAction::Quote);
+                            if sel_menu_row(ui, &t, "¶", "Paragraph", "", is_plain) {
+                                if let Some(lvl) = state.heading_level {
+                                    events.push(Event::ToggleStyle {
+                                        region: Region::Selection,
+                                        style: NodeValue::Heading(NodeHeading {
+                                            level: lvl,
+                                            ..Default::default()
+                                        }),
+                                    });
+                                } else if active_has(MarkdownToolbarAction::TaskList) {
+                                    events.push(self.toolbar_action(MarkdownToolbarAction::TaskList));
+                                } else if active_has(MarkdownToolbarAction::BulletedList) {
+                                    events.push(
+                                        self.toolbar_action(MarkdownToolbarAction::BulletedList),
+                                    );
+                                } else if active_has(MarkdownToolbarAction::NumberedList) {
+                                    events.push(
+                                        self.toolbar_action(MarkdownToolbarAction::NumberedList),
+                                    );
+                                } else if active_has(MarkdownToolbarAction::Quote) {
+                                    events.push(self.toolbar_action(MarkdownToolbarAction::Quote));
+                                }
+                                self.toolbar.sel_menu_popup = SelectionPopup::None;
+                            }
+                            for (lvl, label, hint) in [
+                                (1u8, "Heading 1", "#"),
+                                (2u8, "Heading 2", "##"),
+                                (3u8, "Heading 3", "###"),
+                            ] {
+                                let badge = match lvl {
+                                    1 => "H1",
+                                    2 => "H2",
+                                    _ => "H3",
+                                };
+                                if sel_menu_row(
+                                    ui,
+                                    &t,
+                                    badge,
+                                    label,
+                                    hint,
+                                    state.heading_level == Some(lvl),
+                                ) {
+                                    events.push(Event::ToggleStyle {
+                                        region: Region::Selection,
+                                        style: NodeValue::Heading(NodeHeading {
+                                            level: lvl,
+                                            ..Default::default()
+                                        }),
+                                    });
+                                    self.toolbar.sel_menu_popup = SelectionPopup::None;
+                                }
+                            }
+                            if sel_menu_row(
+                                ui,
+                                &t,
+                                "•",
+                                "Bulleted list",
+                                "-",
+                                active_has(MarkdownToolbarAction::BulletedList)
+                                    && !active_has(MarkdownToolbarAction::TaskList),
+                            ) {
+                                events.push(self.toolbar_action(MarkdownToolbarAction::BulletedList));
+                                self.toolbar.sel_menu_popup = SelectionPopup::None;
+                            }
+                            if sel_menu_row(
+                                ui,
+                                &t,
+                                "1.",
+                                "Numbered list",
+                                "1.",
+                                active_has(MarkdownToolbarAction::NumberedList),
+                            ) {
+                                events.push(self.toolbar_action(MarkdownToolbarAction::NumberedList));
+                                self.toolbar.sel_menu_popup = SelectionPopup::None;
+                            }
+                            if sel_menu_row(
+                                ui,
+                                &t,
+                                "☑",
+                                "Checklist",
+                                "[]",
+                                active_has(MarkdownToolbarAction::TaskList),
+                            ) {
+                                events.push(self.toolbar_action(MarkdownToolbarAction::TaskList));
+                                self.toolbar.sel_menu_popup = SelectionPopup::None;
+                            }
+                            if sel_menu_row(
+                                ui,
+                                &t,
+                                "❝",
+                                "Quote",
+                                ">",
+                                active_has(MarkdownToolbarAction::Quote),
+                            ) {
+                                events.push(self.toolbar_action(MarkdownToolbarAction::Quote));
+                                self.toolbar.sel_menu_popup = SelectionPopup::None;
+                            }
+                        });
+                    });
+                self.toolbar.sel_menu_rects.push(drop_area.response.rect);
+                self.edit
+                    .renderer
+                    .touch_targets
+                    .push((drop_area.response.rect, TouchTarget::Popup));
+            }
+        }
+
+        // Overflow inline styles (`Spoiler`, `Subscript`, `Superscript`)
+        if self.toolbar.sel_menu_popup == SelectionPopup::More {
+            if let Some(anchor) = more_anchor {
+                let drop_id = pill_id.with("more_dd");
+                let drop_area = egui::Area::new(drop_id)
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(
+                        (anchor.right() - 144.0).max(canvas_rect.left() + 8.0),
+                        anchor.bottom() + 4.0,
+                    ))
+                    .constrain(true)
+                    .fade_in(false)
+                    .show(ui.ctx(), |ui| {
+                        let frame = Frame::new()
+                            .fill(t.neutral_bg_secondary())
+                            .stroke(Stroke::new(1.0, t.neutral_bg_tertiary()))
+                            .corner_radius(crate::style::Radius::Control.corner())
+                            .shadow(crate::style::pin_shadow(&t))
+                            .inner_margin(Margin::same(4));
+                        frame.show(ui, |ui| {
+                            ui.set_width(140.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+                            for (badge, label, act, style) in [
+                                ("||", "Spoiler", MarkdownToolbarAction::Spoiler, NodeValue::SpoileredText),
+                                ("x₂", "Subscript", MarkdownToolbarAction::Subscript, NodeValue::Subscript),
+                                ("x²", "Superscript", MarkdownToolbarAction::Superscript, NodeValue::Superscript),
+                            ] {
+                                if sel_menu_row(ui, &t, badge, label, "", active_has(act)) {
+                                    events.push(Event::ToggleStyle {
+                                        region: Region::Selection,
+                                        style,
+                                    });
+                                    self.toolbar.sel_menu_popup = SelectionPopup::None;
+                                }
+                            }
+                        });
+                    });
+                self.toolbar.sel_menu_rects.push(drop_area.response.rect);
+                self.edit
+                    .renderer
+                    .touch_targets
+                    .push((drop_area.response.rect, TouchTarget::Popup));
+            }
+        }
+
+        if !events.is_empty() {
+            for ev in events {
+                ui.ctx().push_markdown_event(ev);
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+fn sel_menu_divider(ui: &mut Ui, t: &crate::style::Theme) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(5.0, 26.0), egui::Sense::hover());
+    ui.painter().vline(
+        r.center().x,
+        (r.top() + 5.0)..=(r.bottom() - 5.0),
+        Stroke::new(1.0, t.neutral_bg_tertiary()),
+    );
+}
+
+fn sel_menu_icon_btn_resp(
+    ui: &mut Ui, t: &crate::style::Theme, glyph: &'static str, applied: bool, tip: &str,
+) -> Response {
+    let r = icon_button_glyph(ui, t, glyph, applied, t.neutral_bg_secondary(), 26.0, 14.0);
+    tip_text(ui.ctx(), &r, tip);
+    r
+}
+
+fn sel_menu_icon_btn(
+    ui: &mut Ui, t: &crate::style::Theme, glyph: &'static str, applied: bool, tip: &str,
+) -> bool {
+    sel_menu_icon_btn_resp(ui, t, glyph, applied, tip).clicked()
+}
+
+fn sel_menu_dropdown_btn(
+    ui: &mut Ui, t: &crate::style::Theme, label: &str, open: bool, tip: &str,
+) -> Response {
+    let lbl = GlyphonLabel::new(label, if open { t.accent() } else { t.neutral_fg() })
+        .role(crate::style::TypeRole::Caption)
+        .interface()
+        .build(ui.ctx());
+    let lbl_sz = lbl.size;
+    let w = (lbl_sz.x + 26.0).max(48.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::click());
+    if open || resp.hovered() {
+        let wash = if open {
+            t.accent().gamma_multiply(0.14)
+        } else {
+            t.wash_toward_neutral_fg(t.neutral_bg_secondary(), crate::style::FG_HOVER)
+        };
+        ui.painter()
+            .rect_filled(rect, crate::style::Radius::Sm.corner(), wash);
+    }
+    lbl.paint(
+        ui.painter(),
+        Pos2::new(rect.left() + 7.0, rect.center().y - lbl_sz.y * 0.5),
+    );
+    let caret = ui.painter().layout_no_wrap(
+        phosphor::CARET_DOWN.into(),
+        crate::style::phosphor_font_id(10.0),
+        Color32::PLACEHOLDER,
+    );
+    ui.painter().galley(
+        Pos2::new(rect.right() - 7.0 - caret.size().x, rect.center().y - caret.size().y * 0.5),
+        caret,
+        if open { t.accent() } else { t.neutral_fg_secondary() },
+    );
+    tip_text(ui.ctx(), &resp, tip);
+    resp
+}
+
+fn sel_menu_row(
+    ui: &mut Ui, t: &crate::style::Theme, badge: &str, label: &str, hint: &str, active: bool,
+) -> bool {
+    let w = ui.available_width().max(100.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), egui::Sense::click());
+    if active {
+        ui.painter().rect_filled(
+            rect,
+            crate::style::Radius::Sm.corner(),
+            t.accent().gamma_multiply(0.15),
+        );
+    } else if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            crate::style::Radius::Sm.corner(),
+            t.wash_toward_neutral_fg(t.neutral_bg_secondary(), crate::style::FG_HOVER),
+        );
+    }
+    let ink = if active { t.accent() } else { t.neutral_fg() };
+    let b = GlyphonLabel::new(badge, if active { t.accent() } else { t.neutral_fg_secondary() })
+        .role(crate::style::TypeRole::Caption)
+        .interface()
+        .build(ui.ctx());
+    let b_sz = b.size;
+    b.paint(ui.painter(), Pos2::new(rect.left() + 8.0, rect.center().y - b_sz.y * 0.5));
+    let l = GlyphonLabel::new(label, ink)
+        .role(crate::style::TypeRole::Caption)
+        .interface()
+        .build(ui.ctx());
+    let l_sz = l.size;
+    l.paint(ui.painter(), Pos2::new(rect.left() + 30.0, rect.center().y - l_sz.y * 0.5));
+    if !hint.is_empty() {
+        let h = GlyphonLabel::new(hint, t.neutral_fg_secondary())
+            .role(crate::style::TypeRole::Caption)
+            .interface()
+            .build(ui.ctx());
+        let h_sz = h.size;
+        h.paint(
+            ui.painter(),
+            Pos2::new(rect.right() - 8.0 - h_sz.x, rect.center().y - h_sz.y * 0.5),
+        );
+    }
+    resp.clicked()
 }
 
 trait Name {

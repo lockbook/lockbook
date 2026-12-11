@@ -45,6 +45,11 @@ pub const FEEDBACK_SECS: f64 = 1.25;
 pub(crate) fn shortcut_tokens(s: &str) -> Vec<&str> {
     if s.contains(' ') {
         s.split_whitespace().collect()
+    } else if s.contains('+') && s.len() > 1 {
+        s.split('+').filter(|p| !p.is_empty()).collect()
+    } else if s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric()) {
+        // Multi-character keycap name like `"Esc"`, `"Tab"`, `"Del"`, `"F12"`.
+        vec![s]
     } else {
         s.char_indices()
             .map(|(i, c)| &s[i..i + c.len_utf8()])
@@ -360,6 +365,7 @@ pub struct Button<'a> {
     ground: SurfaceGround,
     label: Option<&'a str>,
     icon: Option<&'static str>,
+    icon_tint: Option<Color32>,
     file_icon: Option<FileIcon>,
     trailing_icon: Option<&'static str>,
     shortcut: Option<&'a str>,
@@ -424,6 +430,7 @@ impl<'a> Button<'a> {
             ground: SurfaceGround::Canvas,
             label: None,
             icon: None,
+            icon_tint: None,
             file_icon: None,
             trailing_icon: None,
             shortcut: None,
@@ -490,6 +497,13 @@ impl<'a> Button<'a> {
 
     pub fn icon(mut self, icon: &'static str) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// Override the icon glyph ink when the button is enabled (e.g., warning-tinted
+    /// pinned indicator) while keeping standard DS button geometry and chrome.
+    pub fn icon_tint(mut self, color: Color32) -> Self {
+        self.icon_tint = Some(color);
         self
     }
 
@@ -682,8 +696,21 @@ impl<'a> Button<'a> {
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
+        self.show_inner(ui, None)
+    }
+
+    /// Render and interact strictly within `slot`, clamping height to `slot.height()`
+    /// so toolbar/bar controls never overflow their container or misalign siblings.
+    pub fn show_in(self, ui: &mut Ui, slot: Rect) -> Response {
+        self.show_inner(ui, Some(slot))
+    }
+
+    fn show_inner(self, ui: &mut Ui, slot: Option<Rect>) -> Response {
         let el = self.style.elements;
-        let h = self.size.height();
+        let base_h = self.size.height();
+        let h = slot.map_or(base_h, |r| r.height().min(base_h).max(16.0));
+        let icon_scale = (h / base_h).clamp(0.75, 1.0);
+        let eff_icon_size = self.size.icon_size() * icon_scale;
         let radius = el.corner.control_radius(h);
         let icon_only = self.label.is_none()
             && (self.icon.is_some() || self.file_icon.is_some())
@@ -731,10 +758,10 @@ impl<'a> Button<'a> {
             )
         });
         let icon_w = if self.file_icon.is_some() {
-            Some(self.size.icon_size())
+            Some(eff_icon_size)
         } else {
             self.icon
-                .map(|g| measure_icon_width(ui.painter(), g, self.size.icon_size(), icon_style))
+                .map(|g| measure_icon_width(ui.painter(), g, eff_icon_size, icon_style))
         };
         let trail_w = self
             .trailing_icon
@@ -815,7 +842,13 @@ impl<'a> Button<'a> {
         // -------------------------------------------------------------------
         let interactive = !self.disabled && !self.loading;
         let sense = if interactive { Sense::click() } else { Sense::hover() };
-        let (rect, mut resp) = ui.allocate_exact_size(vec2(desired_w, h), sense);
+        let (rect, mut resp) = if let Some(slot_r) = slot {
+            let r = Rect::from_center_size(slot_r.center(), vec2(slot_r.width().max(1.0), h));
+            let resp = ui.interact(r, id, sense);
+            (r, resp)
+        } else {
+            ui.allocate_exact_size(vec2(desired_w, h), sense)
+        };
 
         let mut kb_activated = false;
         if interactive && resp.has_focus() {
@@ -897,7 +930,12 @@ impl<'a> Button<'a> {
         // -------------------------------------------------------------------
         // 3. Resolve 12-step colors from (Emphasis × Tone × Surface × Elements × State)
         // -------------------------------------------------------------------
-        let palette = self.resolve_colors(hover_e, press_e);
+        let mut palette = self.resolve_colors(hover_e, press_e);
+        if !self.disabled {
+            if let Some(col) = self.icon_tint {
+                palette.icon = col;
+            }
+        }
 
         // -------------------------------------------------------------------
         // 4. Paint phase
@@ -1028,6 +1066,7 @@ impl<'a> Button<'a> {
         }
 
         let content_cy = paint_rect.center().y + press_dy;
+        let content_painter = ui.painter_at(paint_rect);
 
         if let Some(frac) = feedback_frac {
             let alpha = if frac < 0.14 {
@@ -1040,18 +1079,18 @@ impl<'a> Button<'a> {
             let pop = if frac < 0.16 { 0.85 + 0.15 * ease_out(frac / 0.16) } else { 1.0 };
             let chk_col = palette.label.gamma_multiply(alpha);
             paint_icon_centered(
-                ui.painter(),
+                &content_painter,
                 pos2(paint_rect.center().x, content_cy),
                 phosphor::CHECK,
-                self.size.icon_size() * pop,
+                eff_icon_size * pop,
                 el.icon_style,
                 chk_col,
             );
         } else if self.loading {
             paint_spinner(
-                ui.painter(),
+                &content_painter,
                 pos2(paint_rect.center().x, content_cy),
-                5.5,
+                5.5 * icon_scale,
                 now,
                 palette.label,
             );
@@ -1065,7 +1104,7 @@ impl<'a> Button<'a> {
                     paint_file_icon(
                         ui,
                         pos2(paint_rect.center().x, content_cy),
-                        self.size.icon_size() + 1.0,
+                        eff_icon_size + 1.0,
                         fi,
                         variant,
                         el.file_icon_palette,
@@ -1073,10 +1112,10 @@ impl<'a> Button<'a> {
                     );
                 } else {
                     paint_icon_centered(
-                        ui.painter(),
+                        &content_painter,
                         pos2(paint_rect.center().x, content_cy),
                         fi.phosphor_glyph(),
-                        self.size.icon_size(),
+                        eff_icon_size,
                         icon_style,
                         if self.disabled {
                             palette.icon
@@ -1087,10 +1126,10 @@ impl<'a> Button<'a> {
                 }
             } else if let Some(glyph) = self.icon {
                 paint_icon_centered(
-                    ui.painter(),
+                    &content_painter,
                     pos2(paint_rect.center().x, content_cy),
                     glyph,
-                    self.size.icon_size(),
+                    eff_icon_size,
                     icon_style,
                     palette.icon,
                 );
@@ -1116,7 +1155,7 @@ impl<'a> Button<'a> {
                     FolderIconStyle::Phosphor => None,
                     FolderIconStyle::TwoTone => Some(FileIconVariant::LayeredSvg),
                 };
-                let sz = self.size.icon_size();
+                let sz = eff_icon_size;
                 let iw = if let Some(variant) = variant {
                     paint_file_icon(
                         ui,
@@ -1130,7 +1169,7 @@ impl<'a> Button<'a> {
                     sz
                 } else {
                     paint_icon_left(
-                        ui.painter(),
+                        &content_painter,
                         x,
                         cap_mid_y,
                         fi.phosphor_glyph(),
@@ -1146,11 +1185,11 @@ impl<'a> Button<'a> {
                 x += iw + self.size.icon_gap();
             } else if let Some(glyph) = self.icon {
                 let iw = paint_icon_left(
-                    ui.painter(),
+                    &content_painter,
                     x,
                     cap_mid_y,
                     glyph,
-                    self.size.icon_size(),
+                    eff_icon_size,
                     icon_style,
                     palette.icon,
                 );
@@ -1158,7 +1197,7 @@ impl<'a> Button<'a> {
             }
 
             if let Some((shaped, m)) = label_shaped {
-                let placed = paint_on_baseline(ui.painter(), shaped, m, x, text_base_y);
+                let placed = paint_on_baseline(&content_painter, shaped, m, x, text_base_y);
                 x = placed.box_rect.right();
             }
 
@@ -1972,5 +2011,42 @@ mod tests {
         let (rev_end, mrev_end) = ch.step(1.0, 2.200, 0.100);
         assert!(!mrev_end);
         assert_eq!(rev_end, 1.0);
+    }
+
+    #[test]
+    fn show_in_clamps_tight_slot_without_overflow() {
+        let ctx = egui::Context::default();
+        crate::components::install(&ctx);
+        let _ = workspace_rs::register_font_system(&ctx);
+        let cs = ColorSystem::derive(super::super::color::ThemeSeed::mnemonic(), Mode::Dark);
+
+        let tight = Rect::from_min_size(pos2(10.0, 10.0), vec2(22.0, 22.0));
+        let standard = Rect::from_min_size(pos2(40.0, 10.0), vec2(28.0, 28.0));
+        let mut r_tight = Rect::NOTHING;
+        let mut r_std = Rect::NOTHING;
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            r_tight = Button::icon_only(&cs, Emphasis::Ghost, phosphor::PUSH_PIN)
+                .size(ButtonSize::Compact)
+                .show_in(ui, tight)
+                .rect;
+            r_std = Button::icon_only(&cs, Emphasis::Ghost, phosphor::DOTS_THREE)
+                .size(ButtonSize::Compact)
+                .show_in(ui, standard)
+                .rect;
+        });
+        out.textures_delta.clear();
+
+        assert!(tight.contains_rect(r_tight), "tight={tight:?} r_tight={r_tight:?}");
+        assert_eq!(r_tight.height(), 22.0);
+        assert_eq!(r_std, standard);
+    }
+
+    #[test]
+    fn shortcut_tokens_keeps_named_keys_and_splits_chords() {
+        assert_eq!(shortcut_tokens("Esc"), vec!["Esc"]);
+        assert_eq!(shortcut_tokens("Ctrl+K"), vec!["Ctrl", "K"]);
+        assert_eq!(shortcut_tokens("⌘K"), vec!["⌘", "K"]);
+        assert_eq!(shortcut_tokens("⌘ ⇧ P"), vec!["⌘", "⇧", "P"]);
     }
 }

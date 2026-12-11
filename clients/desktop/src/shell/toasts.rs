@@ -1,21 +1,24 @@
-//! Transient bottom-of-window toasts for errors and short status.
+//! Transient bottom-of-window toasts backed by Lockbook's Design System
+//! (`DesktopDs` + `kit::overlays` + `kit::feedback::StatusTone`).
 //!
-//! ## Design
-//! - **Product chrome**, not a design-system atom — one host on [`super::ShellApp`].
 //! - **Non-focusable** (no sticky-field fights).
-//! - **Auto-dismiss** after a short lifetime; capped stack so failures cannot pile up.
+//! - **Auto-dismiss** after a short lifetime with a quiet bottom countdown hairline.
 //! - **Workers** push via [`ToastInbox`] (`Arc`) and are drained each frame before paint.
-//!
-//! Prefer the sync footer for ongoing work. Use toasts for **completed failures**
-//! (or rare one-shot info) the user would otherwise miss.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Area, Frame, Id, Order, Sense, vec2};
+use egui::{Align2, Area, Color32, CornerRadius, Id, Order, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
 
-use crate::components::{Radius, Space, Theme, TypeRole, overlay_shadow};
+use crate::components::Theme;
+use crate::components::ds::{
+    DesktopDs,
+    kit::elements::paint_icon_centered,
+    kit::feedback::StatusTone,
+    kit::space::Space as DsSpace,
+    kit::text::{Ink, TextRole, paint_role},
+};
 
 const LIFETIME: Duration = Duration::from_secs(4);
 const MAX_VISIBLE: usize = 3;
@@ -104,8 +107,8 @@ impl ToastHost {
         });
     }
 
-    /// Drain worker inbox, expire old toasts, paint stack at bottom-center.
-    pub fn show(&mut self, ctx: &egui::Context, t: &Theme) {
+    /// Drain worker inbox, expire old toasts, paint DS toast stack at bottom-center.
+    pub fn show(&mut self, ctx: &egui::Context, _t: &Theme) {
         for (kind, message) in self.inbox.drain() {
             self.push(kind, message);
         }
@@ -117,62 +120,120 @@ impl ToastHost {
             return;
         }
 
-        ctx.request_repaint_after(Duration::from_millis(200));
+        ctx.request_repaint_after(Duration::from_millis(60));
 
+        let ds = DesktopDs::resolve(ctx);
+        let el = ds.el();
         let screen = ctx.content_rect();
-        let max_w = (screen.width() - Space::Xl.pts() * 2.0).clamp(200.0, 420.0);
-        let pad = Space::Md.pts();
-        let gap = Space::Sm.pts();
-        let mut bottom_y = screen.bottom() - Space::Lg.pts();
+        let max_w = (screen.width() - DsSpace::S24.pts() * 2.0).clamp(220.0, 420.0);
+        let pad_x = 12.0;
+        let pad_y = 10.0;
+        let gap = 8.0;
+        let radius = el.corner.surface_radius().min(10.0);
+        let corners = CornerRadius::same(radius.round() as u8);
+        let travel = ds.overlays.motion.toast_offset_pts();
+        let mut bottom_y = screen.bottom() - DsSpace::S24.pts();
 
         let items: Vec<_> = self.items.iter().collect();
         for it in items.iter().rev() {
             let age = now.duration_since(it.born);
-            let fade_in = (age.as_secs_f32() / 0.12).min(1.0);
-            let fade_out = {
-                let left = LIFETIME.saturating_sub(age).as_secs_f32();
-                (left / 0.35).clamp(0.0, 1.0)
-            };
-            let a = (fade_in * fade_out).clamp(0.0, 1.0);
+            let age_s = age.as_secs_f32();
+            let life_s = LIFETIME.as_secs_f32();
+            let rem_frac = (1.0 - age_s / life_s).clamp(0.0, 1.0);
 
-            let text_color = match it.kind {
-                ToastKind::Error => t.danger(),
-                ToastKind::Info => t.neutral_fg(),
+            let enter_dur = ds.overlays.motion.duration_secs(el).max(0.001);
+            let exit_dur = ds.overlays.motion.exit_secs(el).max(0.001);
+            let left_s = (life_s - age_s).max(0.0);
+            let (alpha, dy) = if age_s < enter_dur {
+                ds.overlays.motion.enter_sample(age_s / enter_dur, travel)
+            } else if left_s < exit_dur {
+                ds.overlays.motion.exit_sample(1.0 - left_s / exit_dur, travel)
+            } else {
+                (1.0, 0.0)
             };
-            let fill = t.neutral_bg_secondary();
 
-            let galley = ctx.fonts_mut(|f| {
-                f.layout(
-                    it.message.clone(),
-                    TypeRole::Body.font_id(),
-                    text_color,
-                    max_w - pad * 2.0,
-                )
-            });
-            let body_h = galley.size().y.max(TypeRole::Body.line_height());
-            let plate_h = body_h + pad * 2.0;
-            let plate_w = (galley.size().x + pad * 2.0).clamp(120.0, max_w);
+            let tone = match it.kind {
+                ToastKind::Error => StatusTone::Danger,
+                ToastKind::Info => StatusTone::Info,
+            };
+            let text_ink = match it.kind {
+                ToastKind::Error => Ink::Danger,
+                ToastKind::Info => Ink::Primary,
+            };
+            let card_fill = el.surface.card_fill(&ds.cs);
+            let card_stroke = match it.kind {
+                ToastKind::Error => Stroke::new(1.0, tone.border_subtle(&ds.cs)),
+                ToastKind::Info => el.overlay_stroke(&ds.cs),
+            };
 
             let id = Id::unique(("shell_toast", it.id));
-            Area::new(id)
+            let resp = Area::new(id)
                 .order(Order::Foreground)
-                .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -(screen.bottom() - bottom_y)))
+                .anchor(
+                    Align2::CENTER_BOTTOM,
+                    vec2(0.0, -(screen.bottom() - bottom_y) + dy),
+                )
                 .interactable(false)
                 .sense(Sense::hover())
                 .show(ctx, |ui| {
-                    ui.set_opacity(a);
-                    Frame::new()
-                        .fill(fill)
-                        .shadow(overlay_shadow(t))
-                        .corner_radius(Radius::Control.corner())
-                        .inner_margin(pad)
+                    ui.set_opacity(alpha);
+                    let bg_idx = ui.painter().add(Shape::Noop);
+                    let inner = egui::Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8))
                         .show(ui, |ui| {
-                            ui.set_max_width(plate_w - pad * 2.0);
-                            ui.label(TypeRole::Body.rich(&it.message).color(text_color));
-                        });
+                            let content_w = (max_w - pad_x * 2.0).max(160.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                                let (ic_r, _) =
+                                    ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                                paint_icon_centered(
+                                    ui.painter(),
+                                    ic_r.center(),
+                                    tone.icon(),
+                                    14.5,
+                                    el.icon_style,
+                                    tone.ink(&ds.cs),
+                                );
+                                paint_role(
+                                    ui,
+                                    &ds.cs,
+                                    TextRole::Ui,
+                                    text_ink,
+                                    None,
+                                    &it.message,
+                                    (content_w - 24.0).max(80.0),
+                                    3,
+                                );
+                            });
+                        })
+                        .response;
+
+                    let r = inner.rect;
+                    let mut shapes = vec![
+                        el.surface.overlay_shadow_shape(r, radius, &ds.cs),
+                        Shape::rect_filled(r, corners, card_fill),
+                    ];
+                    if card_stroke != Stroke::NONE {
+                        shapes.push(Shape::rect_stroke(r, corners, card_stroke, StrokeKind::Inside));
+                    }
+                    // Quiet 2pt countdown hairline clipped along the bottom edge.
+                    let bar_w = (r.width() - radius * 2.0).max(0.0) * rem_frac;
+                    if bar_w > 1.0 {
+                        let bar_r = Rect::from_min_size(
+                            pos2(r.left() + radius, r.bottom() - 2.0),
+                            vec2(bar_w, 2.0),
+                        );
+                        shapes.push(Shape::rect_filled(
+                            bar_r,
+                            CornerRadius::same(1),
+                            tone.solid(&ds.cs).gamma_multiply(0.55),
+                        ));
+                    }
+                    ui.painter().set(bg_idx, Shape::Vec(shapes));
                 });
 
-            bottom_y -= plate_h + gap;
+            bottom_y -= resp.response.rect.height().max(38.0) + gap;
         }
     }
 }

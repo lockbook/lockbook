@@ -642,8 +642,8 @@ fn paint_toast_card_alpha(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
 
-                    // Dismiss X
-                    let (xr, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    // Dismiss X (24pt desktop hit floor)
+                    let (xr, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
                     let x_resp = ui.interact(xr, id_salt.with("close"), Sense::click());
                     if x_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -983,7 +983,18 @@ fn paint_tooltip_inline_alpha(
         false,
     );
     let kbd = shortcut.map(|s| {
-        prepare_custom(ui.ctx(), s, 10.5, 14.0, Weight::Regular, kbd_ink, 60.0, 1, true, false)
+        prepare_custom(
+            ui.ctx(),
+            s,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Regular,
+            kbd_ink,
+            60.0,
+            1,
+            true,
+            false,
+        )
     });
     let kbd_w = kbd
         .as_ref()

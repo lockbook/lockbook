@@ -594,18 +594,19 @@ impl<'a> Badge<'a> {
 
         let mut dismissed = false;
         if let Some(cid) = self.dismiss_id {
-            let close_r = Rect::from_center_size(pos2(rect.right() - pad_x - 4.0, cy), vec2(14.0, 14.0));
-            let c_resp = ui.interact(close_r, cid, Sense::click());
+            let close_center = pos2(rect.right() - pad_x - 4.0, cy);
+            let close_hit = Rect::from_center_size(close_center, vec2(24.0, 24.0));
+            let c_resp = ui.interact(close_hit, cid, Sense::click());
             if c_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                painter.circle_filled(close_r.center(), 6.5, ink.gamma_multiply(0.14));
+                painter.circle_filled(close_center, 7.0, ink.gamma_multiply(0.14));
             }
             let close_ink = if c_resp.hovered() { ink } else { ink.gamma_multiply(0.68) };
             paint_icon_centered(
                 painter,
-                close_r.center(),
+                close_center,
                 phosphor::X,
-                9.0,
+                9.5,
                 el.icon_style,
                 close_ink,
             );

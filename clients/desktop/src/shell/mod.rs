@@ -10,6 +10,7 @@ mod apply;
 mod apply_account;
 mod apply_onboard;
 mod apply_share;
+pub mod commands;
 mod editor;
 pub mod nudge;
 pub mod onboard;
@@ -34,7 +35,9 @@ pub use action::Modal;
 pub(crate) use apply::native_file_dialog_open;
 
 // Domain surfaces live in the component library; re-export for shell-local paths.
-pub use crate::components::domain::{footer, sync_dots, tabs, tree};
+pub use crate::components::domain::{
+    command_palette, folder_view, footer, object_bar, sync_dots, tabs, tree,
+};
 
 // OnboardStep / SettingsCat / Ready are used via module paths; re-export only what
 // other crates/bin need from `shell::`.
@@ -91,6 +94,12 @@ pub struct ShellApp {
     pub docked_sidebar_w: f32,
     /// Hover-to-expand state for the collapsed rail / left-edge drawer.
     pub sidebar_hover: sidebar::SidebarHoverState,
+    /// Persistent state for the unified Folder / Recents / Shared / Search tab.
+    pub folder_view: folder_view::FolderViewState,
+    /// Contextual command scopes collected innermost-first each frame for `⌘K`.
+    pub command_scopes: commands::CommandScopeStack,
+    /// Active `⌘K` Command Palette overlay state.
+    pub command_palette: command_palette::CommandPaletteState,
     pub modal: Option<Modal>,
     /// Desktop chrome — sole store for `egui/settings.json` (no ShellPrefs mirror).
     pub settings: Settings,
@@ -181,6 +190,9 @@ impl Default for ShellApp {
             sidebar_focused: false,
             docked_sidebar_w: 0.0,
             sidebar_hover: sidebar::SidebarHoverState::default(),
+            folder_view: folder_view::FolderViewState::default(),
+            command_scopes: commands::CommandScopeStack::default(),
+            command_palette: command_palette::CommandPaletteState::default(),
             modal: None,
             settings,
             account_panel: AccountPanel::Closed,
@@ -422,15 +434,21 @@ impl ShellApp {
         settings::end_hidden_theme_preview(self, ctx, &mut queue);
         if self.modal.is_some() {
             ds::close_popup(ctx);
+            object_bar::close_info_popover(ctx);
+            self.command_palette.close();
             self.sync_footer.popover_open = false;
             sheets::show_modals(self, ctx, &t, &mut queue);
         }
 
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.command_palette.is_modal() {
             ctx.root_ui(|root| root.disable());
         }
 
-        let show_side = self.product_open() && self.sidebar_open && !self.defaults_zen();
+        // Rebuild per-frame contextual command scopes (surfaces push inner scopes;
+        // outer app scope is appended last).
+        self.command_scopes.clear();
+
+        let show_side = self.product_open() && self.sidebar_open;
         if show_side {
             self.sidebar_hover.reset();
         }
@@ -471,7 +489,6 @@ impl ShellApp {
         } else if how > 0.0 {
             let full_w = sidebar::resting_width(ctx);
             let min_w = if self.product_open()
-                && !self.defaults_zen()
                 && self.settings.collapsed_sidebar
                     == crate::settings::CollapsedSidebarStyle::IconRail
             {
@@ -513,6 +530,17 @@ impl ShellApp {
 
         titlebar::show(self, ctx, &t, &ds, &mut queue);
 
+        // Push outer Window & App scope for `⌘K` (always lowest priority after active object/selection).
+        if self.product_open() {
+            self.push_app_command_scope();
+        }
+
+        // Render contextual `⌘K` Command Palette above panels & titlebar.
+        if self.command_palette.open && self.product_open() {
+            let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
+            command_palette::show(ctx, &ds, &mut self.command_palette, &keymap, &mut queue);
+        }
+
         // Clear any DS popup whose owning widget/row did not render this pass.
         ds::sweep_stale_popup(ctx);
 
@@ -528,8 +556,88 @@ impl ShellApp {
         self.toasts.show(ctx, &t);
     }
 
-    fn defaults_zen(&self) -> bool {
-        self.settings.zen_mode
+    fn push_app_command_scope(&mut self) {
+        use crate::components::phosphor;
+        use commands::{Command, CommandId, CommandScope};
+        let cmds = vec![
+            Command::new(
+                CommandId::NavSearch,
+                "Search Vault…",
+                Some(phosphor::SEARCH),
+                true,
+                "find search open file folder",
+                A::OpenSearch(None),
+            ),
+            Command::new(
+                CommandId::AppNewNote,
+                "New Note…",
+                Some(phosphor::NOTE_PENCIL),
+                true,
+                "create new note document",
+                A::Create,
+            ),
+            Command::new(
+                CommandId::ViewToggleSidebar,
+                if self.sidebar_open { "Hide Sidebar" } else { "Show Sidebar" },
+                Some(phosphor::SIDEBAR_SIMPLE),
+                true,
+                "sidebar panel toggle rail",
+                A::ToggleSidebar,
+            ),
+            Command::new(
+                CommandId::NavRecents,
+                "Open Recents",
+                Some(phosphor::CLOCK),
+                true,
+                "recent files history",
+                A::OpenWorkspaceView(action::WorkspaceSmartView::Recents),
+            ),
+            Command::new(
+                CommandId::NavShared,
+                "Open Shared",
+                Some(phosphor::USERS),
+                true,
+                "shared with me collaborators",
+                A::OpenWorkspaceView(action::WorkspaceSmartView::Shared),
+            ),
+            Command::new(
+                CommandId::AppSyncNow,
+                "Sync Vault Now",
+                Some(phosphor::ARROWS_CLOCKWISE),
+                false,
+                "sync refresh cloud",
+                A::RequestSync,
+            ),
+            Command::new(
+                CommandId::AppSaveAll,
+                "Save All",
+                Some(phosphor::FLOPPY_DISK),
+                false,
+                "save write all",
+                A::SaveAll,
+            ),
+            Command::new(
+                CommandId::AppSettings,
+                "Settings…",
+                Some(phosphor::GEAR),
+                false,
+                "preferences theme keybindings",
+                A::OpenSettings,
+            ),
+            Command::new(
+                CommandId::AppHelp,
+                "Keyboard Shortcuts & Help",
+                Some(phosphor::QUESTION),
+                false,
+                "help shortcuts keymap",
+                A::OpenHelp,
+            ),
+        ];
+        self.command_scopes.push_outer(CommandScope {
+            title: "Lockbook".to_string(),
+            tag: "App".to_string(),
+            commands: cmds,
+        });
     }
 
     /// Rebuild Recents rows only when the file cache epoch advanced.
@@ -815,16 +923,21 @@ impl ShellApp {
         }
 
         if self.product_open() {
+            let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
+            // `⌘K` Command Palette toggles cleanly whenever no modal sheet is open.
+            if self.modal.is_none() && keymap.consume(ctx, commands::CommandId::NavCommandPalette) {
+                self.queue.push(A::ToggleCommandPalette);
+            }
             // Help / Settings toggle even while open (same shortcut again closes).
             // Nested sheets over Settings (QR, upgrade, …) leave these alone.
-            if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Slash)) {
+            if !self.command_palette.open && keymap.consume(ctx, commands::CommandId::AppHelp) {
                 match &self.modal {
                     None => self.queue.push(A::OpenHelp),
                     Some(Modal::Help) => self.queue.push(A::CloseModal),
                     Some(_) => {}
                 }
             }
-            if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Comma)) {
+            if !self.command_palette.open && keymap.consume(ctx, commands::CommandId::AppSettings) {
                 match &self.modal {
                     None => self.queue.push(A::OpenSettings),
                     Some(Modal::Settings { .. }) => self.queue.push(A::CloseModal),
@@ -833,49 +946,46 @@ impl ShellApp {
             }
         }
 
-        if self.modal.is_none() && self.product_open() {
+        if self.modal.is_none() && !self.command_palette.open && self.product_open() {
+            let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
             // Global chrome shortcuts — safe while editing.
-            if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::N)) {
+            if keymap.consume(ctx, commands::CommandId::AppNewNote) {
                 self.queue.push(A::Create);
             }
-            if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Backslash)) {
+            if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::T)) {
+                self.queue.push(A::NewFolderTab);
+            }
+            if ctx.input_mut(|i| i.consume_key(CMD | egui::Modifiers::SHIFT, egui::Key::W)) {
+                self.queue.push(A::CloseAllTabs);
+            } else if keymap.consume(ctx, commands::CommandId::TabClose) {
+                if let Some(idx) = self.session.ready().and_then(|r| r.workspace.current_slot_index())
+                {
+                    self.queue.push(A::CloseTab(idx));
+                }
+            }
+            if keymap.consume(ctx, commands::CommandId::ViewToggleSidebar) {
                 self.queue.push(A::ToggleSidebar);
             }
-            if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::S)) {
+            if keymap.consume(ctx, commands::CommandId::ViewToggleFormattingBar) {
+                self.queue.push(A::ToggleFormattingBar);
+            }
+            if keymap.consume(ctx, commands::CommandId::ViewToggleOutline) {
+                self.queue.push(A::ToggleSidecar);
+            }
+            if keymap.consume(ctx, commands::CommandId::FolderOpenParent) {
+                self.queue.push(A::OpenParentFolder);
+            }
+            if keymap.consume(ctx, commands::CommandId::AppSaveAll) {
                 self.queue.push(A::SaveAll);
             }
-            if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::O)) {
+            if keymap.consume(ctx, commands::CommandId::NavSearch) {
                 self.queue.push(A::OpenSearch(Some(SearchType::Path)));
             }
-            // History: Cmd+[ ] on Apple (Option+arrows are word motion).
-            // Elsewhere Alt+arrows (exact, so Alt+Shift still reaches the editor).
-            #[cfg(target_os = "macos")]
-            {
-                if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::OpenBracket)) {
-                    self.queue.push(A::NavBack);
-                }
-                if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::CloseBracket)) {
-                    self.queue.push(A::NavForward);
-                }
+            if keymap.consume(ctx, commands::CommandId::NavBack) {
+                self.queue.push(A::NavBack);
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let alt_arrows = ctx.input(|i| {
-                    i.modifiers.alt
-                        && !i.modifiers.shift
-                        && !i.modifiers.ctrl
-                        && !i.modifiers.command
-                });
-                if alt_arrows
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft))
-                {
-                    self.queue.push(A::NavBack);
-                }
-                if alt_arrows
-                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight))
-                {
-                    self.queue.push(A::NavForward);
-                }
+            if keymap.consume(ctx, commands::CommandId::NavForward) {
+                self.queue.push(A::NavForward);
             }
             if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
                 self.queue.push(A::NavBack);
@@ -883,9 +993,6 @@ impl ShellApp {
             if ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2)) {
                 self.queue.push(A::NavForward);
             }
-            // No Files-tree keybinding surface: the editor holds focus whenever a
-            // doc is open, so ↑↓/⌘C/… almost never hit the tree. Rename / delete
-            // stay on context menus (and global chrome above).
         }
 
         if let Some(modal) = &self.modal {

@@ -172,7 +172,7 @@ impl ImageViewer {
     /// Height over width, once the image has loaded.
     pub fn aspect(&self) -> Option<f32> {
         let Picture::File(id) = &self.picture else { return None };
-        let state = self.images.get_or_load(&ImageKey::File(*id), true);
+        let state = self.images.get_or_load(&ImageKey::File(*id), !self.embedded);
         let ImageState::Loaded(texture) = *state.lock().unwrap() else { return None };
         let [w, h] = self.images.texture_size(texture)?;
         Some(h as f32 / (w as f32).max(1.0))
@@ -181,7 +181,7 @@ impl ImageViewer {
     /// The image has loaded or failed to.
     pub fn settled(&self) -> bool {
         let Picture::File(id) = &self.picture else { return true };
-        let state = self.images.get_or_load(&ImageKey::File(*id), true);
+        let state = self.images.get_or_load(&ImageKey::File(*id), !self.embedded);
         let loading = matches!(*state.lock().unwrap(), ImageState::Loading);
         !loading
     }
@@ -192,7 +192,7 @@ impl ImageViewer {
     fn state(&self, ui: &egui::Ui) -> ImageState {
         match &self.picture {
             Picture::File(id) => {
-                let state = self.images.get_or_load(&ImageKey::File(*id), true);
+                let state = self.images.get_or_load(&ImageKey::File(*id), !self.embedded);
                 let state = state.lock().unwrap().deref().clone();
                 state
             }

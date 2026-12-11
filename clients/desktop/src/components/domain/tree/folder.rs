@@ -1,10 +1,14 @@
 //! Delete-preview and folder-picker trees (sheet-facing).
 
-use egui::{Id, Layout, Rect, ScrollArea, Ui, vec2};
+use egui::{CornerRadius, Id, Layout, Rect, Stroke, StrokeKind, Ui, vec2};
 use lb::Uuid;
 use workspace_rs::file_cache::FilesExt;
 
-use crate::components::{ROW_H, Theme, with_overlay_scroll};
+use crate::components::ds::{
+    DesktopDs,
+    kit::scroll::{Edge, Extent, ScrollView},
+};
+use crate::components::{ROW_H, Theme};
 use crate::shell::ShellApp;
 
 use workspace_rs::style::{
@@ -54,53 +58,53 @@ pub fn show_delete_tree(
     let bottom_pad = 0.0;
     let w = crate::components::ui_width(ui).max(1.0);
 
-    // Outside hairline (not Frame Inside — sticky fills cover it). Stroke is
-    let pin_top_r = crate::components::Radius::Control.pts();
+    let ds = DesktopDs::resolve(ui.ctx());
+    let el = ds.el();
+    let rad = el.corner.control_radius(32.0);
+    let pin_top_r = rad.round() as u8;
+    let corners = CornerRadius::same(pin_top_r);
+    let fill = ds.cs.neutral.app_bg();
     let scroll_id = Id::unique("shell_delete_tree_scroll");
-    let radius = crate::components::Radius::Control.corner();
 
     ui.allocate_ui_with_layout(vec2(w, list_h), Layout::top_down(egui::Align::Min), |ui| {
         ui.set_width(w);
         ui.set_height(list_h);
         ui.set_max_height(list_h);
         let (slot, _) = ui.allocate_exact_size(vec2(w, list_h), egui::Sense::hover());
-        crate::components::paint_plate_shadow(
-            ui,
-            slot,
-            radius,
-            t.neutral_bg(),
-            crate::components::pin_shadow(t),
-        );
+        ui.painter().rect_filled(slot, corners, fill);
         ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_clip_rect(slot.intersect(ui.clip_rect()));
-            with_overlay_scroll(ui, scroll_id, |ui| {
-                let out = ScrollArea::vertical()
-                    .id_salt("shell_delete_tree")
-                    .max_height(list_h)
-                    .min_scrolled_height(list_h)
-                    .auto_shrink([false, false])
-                    .show_viewport(ui, |ui, viewport| {
-                        paint_sticky_viewport(
-                            ui,
-                            t,
-                            &flat,
-                            &geom,
-                            viewport,
-                            bottom_pad,
-                            pin_top_r,
-                            0.0, // plate owns edge; no extra content pad
-                            |ui, t, row, paint_r, hit_r, elev, pin_vy| {
-                                paint_delete_row(
-                                    app, ui, t, row, paint_r, hit_r, elev, pin_vy, pin_top_r,
-                                    expanded,
-                                );
-                            },
-                        );
-                    });
-                ((), out.state.clamped_offset().y, out.id)
-            });
+            ScrollView::vertical(&ds.cs, el, scroll_id)
+                .extent(Extent::Fixed(list_h))
+                .cross(w)
+                .ground(fill)
+                .edges(Edge::Open, Edge::Open)
+                .tail(false)
+                .show(ui, |ui, port| {
+                    paint_sticky_viewport(
+                        ui,
+                        t,
+                        &flat,
+                        &geom,
+                        port.viewport(),
+                        bottom_pad,
+                        pin_top_r,
+                        0.0,
+                        |ui, t, row, paint_r, hit_r, elev, pin_vy| {
+                            paint_delete_row(
+                                app, ui, t, row, paint_r, hit_r, elev, pin_vy, pin_top_r, expanded,
+                            );
+                        },
+                    );
+                });
         });
+        ui.painter().rect_stroke(
+            slot,
+            corners,
+            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            StrokeKind::Inside,
+        );
     });
     true
 }

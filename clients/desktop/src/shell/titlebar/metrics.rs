@@ -101,7 +101,7 @@ pub fn tab_drag_gap() -> f32 {
 }
 
 /// Left inset inside the workspace tab bar so tabs start cleanly after the
-/// seam-mounted `[ ◧  ← → ]` cluster and divider.
+/// seam-mounted `[ ◧  ← → ]` cluster with breathing room.
 pub fn tab_left_inset(sidebar_w: f32) -> f32 {
     let sidebar_w = sidebar_w.max(0.0);
     let cluster_x = toolbar_origin_x(sidebar_w);
@@ -121,14 +121,9 @@ pub fn window_controls_inset() -> f32 {
     }
 }
 
-/// Window-x distance from the right edge to the sidecar toggle's right edge.
-pub fn sidecar_toggle_inset() -> f32 {
-    window_controls_inset() + TOOLBAR_GAP
-}
-
-/// Tabs end before the source and sidecar toggles and the window controls.
+/// Tabs end before the window controls (Source & Outline live on the Universal Object Bar).
 pub fn tab_right_inset() -> f32 {
-    sidecar_toggle_inset() + 2.0 * icon_size() + group_gap()
+    window_controls_inset() + TOOLBAR_GAP
 }
 
 #[cfg(target_os = "windows")]

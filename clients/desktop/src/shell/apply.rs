@@ -86,11 +86,35 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::CollapseSubtree(id) => expand_or_collapse(app, id, false),
         A::OpenFile(id) => {
             app.workspace_view = None;
+            app.folder_view.record_opened(id);
             open_documents(app, &[id], false);
         }
         A::OpenFileNewTab(id) => {
             app.workspace_view = None;
+            app.folder_view.record_opened(id);
             open_documents(app, &[id], true);
+        }
+        A::OpenFileAtRange { id, range, new_tab } => {
+            app.workspace_view = None;
+            app.folder_view.record_opened(id);
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.open_file_at_range(id, range, new_tab);
+                r.select_only(id);
+                super::reveal_and_scroll(r, id);
+            }
+        }
+        A::OpenFolderNewTab(id) => {
+            open_folder_in_tab(app, id, true);
+        }
+        A::NewFolderTab => {
+            let root = app
+                .session
+                .ready()
+                .map(|r| r.workspace.files.read().unwrap().root().id);
+            if let Some(root_id) = root {
+                open_folder_in_tab(app, root_id, true);
+                app.folder_view.focus_search = true;
+            }
         }
         A::OpenLink(url) => {
             app.workspace_view = None;
@@ -761,11 +785,35 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 replan_import(app, ctx);
             }
         }
-        A::OpenSearch(search_type) => {
+        A::OpenSearch(_search_type) => {
             app.workspace_view = None;
             app.sidebar_focused = false;
-            if let Some(r) = app.session.ready_mut() {
-                r.workspace.upsert_search(search_type);
+            app.folder_view.focus_search = true;
+            app.folder_view.preview_active = false;
+            let already_browse = app.session.ready().is_some_and(|r| {
+                matches!(r.workspace.current_dest(), Some(Destination::Search(_)))
+            });
+            if !already_browse {
+                let scope_path = app
+                    .session
+                    .ready()
+                    .map(|r| {
+                        let files = r.workspace.files.read().unwrap();
+                        let root = files.root().id;
+                        r.workspace
+                            .current_tab_id()
+                            .and_then(|id| files.get_by_id(id))
+                            .map(|f| if f.parent == root { String::new() } else { files.path(f.parent) })
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                if let Some(r) = app.session.ready_mut() {
+                    r.workspace.open_browse_tab(
+                        workspace_rs::search::BrowseMode::Folder,
+                        scope_path,
+                        false,
+                    );
+                }
             }
         }
         A::CancelSubscription => {
@@ -1027,12 +1075,67 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::OpenWorkspaceView(view) => {
-            if app.workspace_view == Some(view) {
-                // Clicking the already-active smart row returns cleanly to tabs.
-                app.workspace_view = None;
+            app.workspace_view = None;
+            app.sidebar_focused = false;
+            app.folder_view.reset_search_ui();
+            let browse = match view {
+                super::action::WorkspaceSmartView::Recents => workspace_rs::search::BrowseMode::Recents,
+                super::action::WorkspaceSmartView::Shared => workspace_rs::search::BrowseMode::Shared,
+            };
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.open_browse_tab(browse, String::new(), false);
+            }
+        }
+        A::OpenFolder(id) => {
+            open_folder_in_tab(app, id, false);
+        }
+        A::OpenParentFolder => {
+            let parent = app.session.ready().and_then(|r| {
+                let files = r.workspace.files.read().unwrap();
+                let root = files.root().id;
+                let current_id = match r.workspace.current_dest() {
+                    Some(Destination::File(id)) => Some(*id),
+                    Some(Destination::Search(st))
+                        if st.browse == workspace_rs::search::BrowseMode::Folder =>
+                    {
+                        if st.scope_path.is_empty() {
+                            Some(root)
+                        } else {
+                            files.by_path(&st.scope_path).map(|f| f.id)
+                        }
+                    }
+                    _ => None,
+                }?;
+                let f = files.get_by_id(current_id)?;
+                if f.is_root() || f.parent == f.id { None } else { Some(f.parent) }
+            });
+            if let Some(pid) = parent {
+                open_folder_in_tab(app, pid, false);
+            }
+        }
+        A::ToggleFormattingBar => {
+            app.settings.show_formatting_bar = !app.settings.show_formatting_bar;
+            let _ = app.settings.to_file();
+        }
+        A::ToggleCommandPalette => {
+            crate::components::ds::close_popup(ctx);
+            crate::components::domain::object_bar::close_info_popover(ctx);
+            app.sync_footer.popover_open = false;
+            if app.command_palette.open {
+                app.command_palette.close();
             } else {
-                app.workspace_view = Some(view);
-                app.sidebar_focused = false;
+                app.command_palette.open_with(ctx, app.command_scopes.clone());
+            }
+        }
+        A::ToggleActionsMenu(trigger) => {
+            crate::components::ds::close_popup(ctx);
+            crate::components::domain::object_bar::close_info_popover(ctx);
+            app.sync_footer.popover_open = false;
+            if app.command_palette.open && app.command_palette.anchor.is_some() {
+                app.command_palette.close();
+            } else {
+                app.command_palette
+                    .open_anchored(ctx, trigger, app.command_scopes.clone());
             }
         }
         A::CloseWorkspaceView => {
@@ -1400,23 +1503,68 @@ fn open_documents(app: &mut ShellApp, ids: &[Uuid], new_tab: bool) {
     super::reveal_and_scroll(r, last);
 }
 
-fn toggle_pins(app: &mut ShellApp, ids: &[Uuid]) {
+fn open_folder_in_tab(app: &mut ShellApp, id: Uuid, new_tab: bool) {
+    app.workspace_view = None;
+    app.sidebar_focused = false;
+    app.folder_view.reset_search_ui();
     if let Some(r) = app.session.ready_mut() {
-        let docs: Vec<Uuid> = {
+        let path = {
             let files = r.workspace.files.read().unwrap();
-            ids.iter()
-                .copied()
-                .filter(|id| files.get_by_id(*id).is_some_and(|f| f.is_document()))
-                .collect()
+            let root = files.root().id;
+            if id == root { String::new() } else { files.path(id) }
         };
+        r.workspace
+            .open_browse_tab(workspace_rs::search::BrowseMode::Folder, path, new_tab);
+        r.select_only(id);
+    }
+}
+
+fn toggle_pins(app: &mut ShellApp, ids: &[Uuid]) {
+    let mut folders_changed = false;
+    let mut docs_changed = false;
+    let (docs, folders): (Vec<Uuid>, Vec<Uuid>) = {
+        let Some(r) = app.session.ready() else {
+            return;
+        };
+        let files = r.workspace.files.read().unwrap();
+        let mut d = Vec::new();
+        let mut f = Vec::new();
+        for &id in ids {
+            if let Some(file) = files.get_by_id(id) {
+                if file.is_document() {
+                    d.push(id);
+                } else if file.is_folder() && !file.is_root() {
+                    f.push(id);
+                }
+            }
+        }
+        (d, f)
+    };
+
+    for id in folders {
+        if let Some(pos) = app.settings.pinned_folders.iter().position(|&p| p == id) {
+            app.settings.pinned_folders.remove(pos);
+        } else {
+            app.settings.pinned_folders.push(id);
+        }
+        folders_changed = true;
+    }
+    if folders_changed {
+        let _ = app.settings.to_file();
+    }
+
+    if let Some(r) = app.session.ready_mut() {
         for id in docs {
             let was = is_pinned(r, id);
             let res =
                 if was { r.workspace.core.unpin_file(id) } else { r.workspace.core.pin_file(id) };
             let _ = res;
+            docs_changed = true;
         }
-        refresh_pinned(r);
-        note_files_changed(r);
+        if docs_changed {
+            refresh_pinned(r);
+            note_files_changed(r);
+        }
     }
 }
 
