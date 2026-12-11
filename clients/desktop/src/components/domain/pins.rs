@@ -10,6 +10,7 @@ use workspace_rs::file_cache::FilesExt;
 use workspace_rs::style::file_row::CRUMB_SEP;
 use workspace_rs::style::{display_file_name, home_crumb};
 use workspace_rs::tab::{Destination, Place};
+use workspace_rs::workspace::ThreadBadge;
 
 use crate::components::ds::{
     self, DesktopDs,
@@ -34,11 +35,14 @@ struct PinRow {
     /// Immediate parent folder hint (or disambiguating trail when duplicated).
     folder: Option<String>,
     saved_share: bool,
+    thread_badge: ThreadBadge,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui, ds: &DesktopDs, files: &impl FilesExt, pinned: &[Uuid], active_id: Option<Uuid>,
-    accent_sel: bool, me: &str, sidebar_focused: &mut bool, queue: &mut Vec<Action>,
+    accent_sel: bool, me: &str, badge_for: impl Fn(Uuid) -> ThreadBadge,
+    sidebar_focused: &mut bool, queue: &mut Vec<Action>,
 ) {
     let mut rows: Vec<PinRow> = pinned
         .iter()
@@ -54,6 +58,7 @@ pub fn show(
                 is_folder: f.is_folder(),
                 folder: None,
                 saved_share: is_saved_share(f, files.get_by_id(f.parent), me),
+                thread_badge: badge_for(*id),
             })
         })
         .collect();
@@ -144,6 +149,7 @@ fn paint_pin_row(
     let icon = ds::file_icon_for(&row.name, row.is_folder, false);
     let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &row.name)
         .ground(ds.sidebar_ground())
+        .thread_badge(row.thread_badge)
         .state(state)
         .hover_actions(&[phosphor::PUSH_PIN, phosphor::DOTS_THREE])
         .hover_action_tint(0, ds.cs.warning().text_low())

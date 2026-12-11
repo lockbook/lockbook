@@ -319,6 +319,12 @@ pub enum Action {
         range: std::ops::Range<usize>,
         new_tab: bool,
     },
+    /// Follow a vault link inside content (preserves `#heading` fragment; in-place unless `new_tab`).
+    FollowVaultLink {
+        id: Uuid,
+        heading: Option<String>,
+        new_tab: bool,
+    },
     /// Open a folder in a new first-class Folder Tab.
     OpenFolderNewTab(Uuid),
     /// Open a new first-class Folder Tab (at vault root / active folder).
@@ -607,6 +613,7 @@ impl Action {
             Self::OpenFile(_) => "OpenFile",
             Self::OpenFileNewTab(_) => "OpenFileNewTab",
             Self::OpenFileAtRange { .. } => "OpenFileAtRange",
+            Self::FollowVaultLink { .. } => "FollowVaultLink",
             Self::OpenFolderNewTab(_) => "OpenFolderNewTab",
             Self::NewFolderTab => "NewFolderTab",
             Self::OpenLink(_) => "OpenLink",

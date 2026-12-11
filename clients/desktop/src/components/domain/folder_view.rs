@@ -37,12 +37,13 @@ use workspace_rs::file_cache::FilesExt;
 use workspace_rs::search::{BrowseMode, SearchState};
 
 use workspace_rs::show::DocType;
+use workspace_rs::workspace::ThreadBadge;
 use crate::components::ds::{
     self, DesktopDs,
     kit::button::{Button, ButtonSize, SurfaceGround, activated},
     kit::controls::MenuEntry,
     kit::elements::{IconStyle, paint_icon_centered},
-    kit::file_icons::FileIcon,
+    kit::file_icons::{FileIcon, paint_thread_badge_dot},
     kit::file_row::{FileRow, FileRowState, paint_vault_icon},
     kit::input::{InputSize, TextInput},
     kit::scroll::{Edge, Extent, ScrollView},
@@ -1392,9 +1393,10 @@ fn paint_card_grid(
 
         // Slim 1-line footer (`icon · filename · right-aligned date / crumb / badge`)
         let cy = cap_r.center().y;
+        let footer_icon_center = pos2(cap_r.left() + 18.0, cy);
         paint_vault_icon(
             ui,
-            pos2(cap_r.left() + 18.0, cy),
+            footer_icon_center,
             16.5,
             icon,
             ds.el(),
@@ -1402,6 +1404,20 @@ fn paint_card_grid(
             false,
             None,
         );
+        let thread_badge = app
+            .session
+            .ready()
+            .map_or(ThreadBadge::None, |r| r.workspace.thread_badge(item.id));
+        if thread_badge != ThreadBadge::None {
+            paint_thread_badge_dot(
+                ui,
+                footer_icon_center,
+                16.5,
+                thread_badge,
+                ds.cs.neutral.subtle_bg(),
+                &ds.cs,
+            );
+        }
 
         let extra = extras.and_then(|e| e.get(&item.id));
         let mod_str = relative_modified(item.last_modified);
@@ -1566,10 +1582,16 @@ fn paint_file_list(
         let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
         let icon = ds::file_icon_for(&item.name, item.is_folder, false);
 
+        let thread_badge = app
+            .session
+            .ready()
+            .map_or(ThreadBadge::None, |r| r.workspace.thread_badge(item.id));
+
         let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &item.name)
             .ground(SurfaceGround::Canvas)
             .pinned(item.pinned)
             .shared(item.shared)
+            .thread_badge(thread_badge)
             .state(if menu_open { FileRowState::ContextTarget } else { FileRowState::Rest })
             .hover_actions(&[phosphor::DOTS_THREE])
             .id(ui.make_persistent_id(("flist_row", item.id)));
@@ -2614,12 +2636,13 @@ fn paint_folder_mini_preview(
         if kids.is_empty() {
             paint_role(ui, &ds.cs, TextRole::Ui, Ink::Tertiary, None, "Empty folder", inner.width(), 1);
         } else {
-            for (_kid, kname, kfolder) in kids {
+            for (kid, kname, kfolder) in kids {
                 let (rr, _) = ui.allocate_exact_size(vec2(inner.width(), 24.0), Sense::hover());
                 let icon = ds::file_icon_for(&kname, kfolder, false);
+                let icon_center = pos2(rr.left() + 11.0, rr.center().y);
                 paint_vault_icon(
                     ui,
-                    pos2(rr.left() + 11.0, rr.center().y),
+                    icon_center,
                     14.5,
                     icon,
                     ds.el(),
@@ -2627,6 +2650,22 @@ fn paint_folder_mini_preview(
                     false,
                     None,
                 );
+                if !kfolder {
+                    let badge = app
+                        .session
+                        .ready()
+                        .map_or(ThreadBadge::None, |r| r.workspace.thread_badge(kid));
+                    if badge != ThreadBadge::None {
+                        paint_thread_badge_dot(
+                            ui,
+                            icon_center,
+                            14.5,
+                            badge,
+                            ds.cs.neutral.app_bg(),
+                            &ds.cs,
+                        );
+                    }
+                }
                 let (sh, m) = prepare_custom(
                     ui.ctx(),
                     if kfolder { &kname } else { display_file_name(&kname) },
@@ -2835,9 +2874,10 @@ fn paint_search_result_group(
             let icon = ds::file_icon_for(&f.name, false, false);
             // Unified vertical spine across both 1-line and 2-line search results.
             let (icon_sz, icon_cx, tx) = (20.0, r.left() + 20.0, r.left() + 38.0);
+            let icon_center = pos2(icon_cx, r.center().y);
             paint_vault_icon(
                 ui,
-                pos2(icon_cx, r.center().y),
+                icon_center,
                 icon_sz,
                 icon,
                 ds.el(),
@@ -2845,6 +2885,15 @@ fn paint_search_result_group(
                 false,
                 None,
             );
+            let thread_badge = app
+                .session
+                .ready()
+                .map_or(ThreadBadge::None, |r| r.workspace.thread_badge(f.id));
+            if thread_badge != ThreadBadge::None {
+                let row_ground =
+                    if fill == Color32::TRANSPARENT { ds.cs.neutral.app_bg() } else { fill };
+                paint_thread_badge_dot(ui, icon_center, icon_sz, thread_badge, row_ground, &ds.cs);
+            }
 
             // Trailing `+N more` pill + modified time
             let mut right_edge = r.right() - 8.0;

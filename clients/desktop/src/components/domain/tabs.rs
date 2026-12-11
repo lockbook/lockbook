@@ -13,6 +13,7 @@ use lb::Uuid;
 use workspace_rs::file_cache::{FileCache, FilesExt};
 use workspace_rs::search::BrowseMode;
 use workspace_rs::tab::{Destination, Place};
+use workspace_rs::workspace::ThreadBadge;
 
 use crate::components::ds::{
     self, DesktopDs,
@@ -97,6 +98,8 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                         workspace_rs::show::DocType::from_name(&f.name)
                             == workspace_rs::show::DocType::Markdown
                     });
+                    let thread_badge = file_id
+                        .map_or(ThreadBadge::None, |id| ready.workspace.thread_badge(id));
                     TabInfo {
                         idx: i,
                         title,
@@ -106,6 +109,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                         pinned,
                         in_files,
                         note,
+                        thread_badge,
                         is_root_browse: matches!(
                             &slot.place.dest,
                             Destination::Search(st)
@@ -368,6 +372,7 @@ struct TabInfo {
     pinned: bool,
     in_files: bool,
     note: bool,
+    thread_badge: ThreadBadge,
     is_root_browse: bool,
     place: Place,
 }
@@ -489,9 +494,10 @@ fn tab_button(
         match &tab.place.dest {
             Destination::File(_) => {
                 let icon = ds::file_icon_for(name, false, false);
+                let icon_center = pos2(cx + icon_w * 0.5, cy);
                 ds::kit::file_row::paint_vault_icon(
                     ui,
-                    pos2(cx + icon_w * 0.5, cy),
+                    icon_center,
                     14.5,
                     icon,
                     ds.el(),
@@ -499,6 +505,23 @@ fn tab_button(
                     !active,
                     None,
                 );
+                if tab.thread_badge != ThreadBadge::None {
+                    let tab_ground = if active {
+                        canvas
+                    } else if hover_t > 0.0 {
+                        ds.cs.neutral.subtle_bg().lerp_to_gamma(ds.cs.neutral.ui_bg_hover(), hover_t)
+                    } else {
+                        ds.cs.neutral.subtle_bg()
+                    };
+                    ds::kit::file_icons::paint_thread_badge_dot(
+                        ui,
+                        icon_center,
+                        14.5,
+                        tab.thread_badge,
+                        tab_ground,
+                        &ds.cs,
+                    );
+                }
             }
             Destination::Search(st) if st.browse == BrowseMode::Folder => {
                 ds::kit::file_row::paint_vault_icon(

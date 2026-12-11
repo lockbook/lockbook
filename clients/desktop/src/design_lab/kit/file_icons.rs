@@ -12,9 +12,12 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use egui::load::SizedTexture;
-use egui::{Color32, ColorImage, Context, Id, Pos2, Rect, TextureHandle, TextureOptions, Ui, vec2};
+use egui::{
+    Color32, ColorImage, Context, Id, Pos2, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2,
+};
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
+use workspace_rs::workspace::ThreadBadge;
 
 use super::color::{Accent, ColorSystem, Hue, Scale12};
 use super::elements::FileIconPalette;
@@ -173,6 +176,44 @@ pub fn paint_file_icon_alpha(
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         tint,
     );
+}
+
+/// Paint a crisp ~6pt status dot tucked at the top-right corner of a `.thread`
+/// icon with a ~1.5pt cutout halo in `ground` so it reads cleanly in both Light
+/// and Dark themes on any surface.
+pub fn paint_thread_badge_dot(
+    ui: &Ui, icon_center: Pos2, icon_size: f32, badge: ThreadBadge, ground: Color32,
+    cs: &ColorSystem,
+) {
+    if badge == ThreadBadge::None {
+        return;
+    }
+
+    let half = icon_size * 0.5;
+    let dot_center = pos2(icon_center.x + half * 0.72, icon_center.y - half * 0.68);
+    let base_r = 3.0_f32;
+    let halo_w = 1.5_f32;
+
+    let accent =
+        if ground == cs.accent().solid() { cs.accent().on_solid } else { cs.accent().solid() };
+    let (dot_r, dot_col) = match badge {
+        ThreadBadge::None => return,
+        ThreadBadge::Unseen => (base_r, accent),
+        ThreadBadge::Running => {
+            let t = ui.input(|i| i.time);
+            let wave = (0.5 + 0.5 * (t * std::f64::consts::TAU / 1.6).sin()) as f32;
+            let r = base_r * (0.86 + 0.18 * wave);
+            let alpha = 0.55 + 0.45 * wave;
+            let col = ground.lerp_to_gamma(accent, alpha);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+            (r, col)
+        }
+    };
+
+    let painter = ui.painter();
+    painter.circle_filled(dot_center, dot_r + halo_w, ground);
+    painter.circle_filled(dot_center, dot_r, dot_col);
 }
 
 fn get_or_rasterize(

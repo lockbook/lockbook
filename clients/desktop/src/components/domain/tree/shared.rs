@@ -178,9 +178,14 @@ fn paint_shared_row(
     let icon = ds::file_icon_for(&row.name, row.is_folder, expanded);
     let indent_px = row.depth as f32 * ds.file.tree_indent.pts();
 
+    let badge = app.session.ready().map_or(
+        workspace_rs::workspace::ThreadBadge::None,
+        |r| r.workspace.thread_badge(row.id),
+    );
     let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &row.name)
         .ground(SurfaceGround::Canvas)
         .indent(indent_px)
+        .thread_badge(badge)
         .state(state)
         .suppress_hover(any_menu && !menu_open)
         .id(row_id);

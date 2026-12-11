@@ -14,6 +14,7 @@ use egui::{
 };
 use workspace_rs::style::phosphor;
 use workspace_rs::theme::palette_v2::Mode;
+use workspace_rs::workspace::ThreadBadge;
 
 use super::button::{AnimChannel, ButtonStyle, SurfaceGround, lerp_color, solid_press_fill};
 use super::color::ColorSystem;
@@ -21,7 +22,7 @@ use super::elements::{
     DesignElements, FolderIconStyle, PressFeel, SelectionBorder, SelectionSurface,
     paint_icon_centered,
 };
-use super::file_icons::{FileIcon, FileIconVariant, paint_file_icon};
+use super::file_icons::{FileIcon, FileIconVariant, paint_file_icon, paint_thread_badge_dot};
 use super::feedback::StatusTone;
 use super::space::Space;
 use super::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
@@ -662,6 +663,7 @@ pub struct FileRow<'a> {
     pinned: bool,
     shared: bool,
     sync_dot: Option<Color32>,
+    thread_badge: ThreadBadge,
     /// `Some(expanded)` draws an interactive disclosure chevron; `None` omits it.
     chevron: Option<bool>,
     /// Reserve horizontal chevron gutter even when `chevron` is `None`, keeping
@@ -711,6 +713,7 @@ impl<'a> FileRow<'a> {
             pinned: false,
             shared: false,
             sync_dot: None,
+            thread_badge: ThreadBadge::None,
             chevron: None,
             reserve_chevron: false,
             indent_px: 0.0,
@@ -767,6 +770,11 @@ impl<'a> FileRow<'a> {
 
     pub fn sync_dot(mut self, dot: Option<Color32>) -> Self {
         self.sync_dot = dot;
+        self
+    }
+
+    pub fn thread_badge(mut self, badge: ThreadBadge) -> Self {
+        self.thread_badge = badge;
         self
     }
 
@@ -1198,9 +1206,10 @@ impl<'a> FileRow<'a> {
                 solid_icon_ink.unwrap_or(if selected { title_col } else { meta_col }),
             );
         } else {
+            let icon_center = pos2(x + icon_sz * 0.5, cy);
             paint_vault_icon(
                 ui,
-                pos2(x + icon_sz * 0.5, cy),
+                icon_center,
                 icon_sz,
                 self.icon.with_open(self.chevron == Some(true)),
                 el,
@@ -1208,6 +1217,30 @@ impl<'a> FileRow<'a> {
                 self.state == FileRowState::Disabled || self.dimmed,
                 solid_icon_ink,
             );
+            if self.thread_badge != ThreadBadge::None {
+                let base_ground = match self.ground {
+                    SurfaceGround::Canvas => neu.app_bg(),
+                    SurfaceGround::Chrome => neu.subtle_bg(),
+                    SurfaceGround::Tinted => acc.subtle_bg(),
+                };
+                let icon_ground = match self.state {
+                    FileRowState::Rest if eng > 0.001 => {
+                        base_ground.lerp_to_gamma(lerp_color(hov_neutral, act_neutral, press_t), eng)
+                    }
+                    FileRowState::ContextTarget if eng > 0.001 => {
+                        base_ground.lerp_to_gamma(hov_neutral, eng)
+                    }
+                    FileRowState::SelectedFocused
+                    | FileRowState::SelectedUnfocused
+                    | FileRowState::DropTarget
+                        if fill != Color32::TRANSPARENT =>
+                    {
+                        fill
+                    }
+                    _ => base_ground,
+                };
+                paint_thread_badge_dot(ui, icon_center, icon_sz, self.thread_badge, icon_ground, cs);
+            }
         }
         x += icon_sz + Space::S8.pts();
 

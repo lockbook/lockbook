@@ -127,7 +127,7 @@ pub fn show(
     queue: &mut Vec<Action>,
 ) {
     if let Some(forked_id) = thread.pump_frame() {
-        queue.push(Action::OpenFile(forked_id));
+        queue.push(Action::OpenFileNewTab(forked_id));
     }
 
     let host = thread.host();
@@ -288,12 +288,8 @@ pub fn show(
     }
 
     // Drain any vault links clicked inside Markdown answers.
-    for (id, _heading, new_tab) in ui.ctx().pop_open_files() {
-        if new_tab {
-            queue.push(Action::OpenFileNewTab(id));
-        } else {
-            queue.push(Action::OpenFile(id));
-        }
+    for (id, heading, new_tab) in ui.ctx().pop_open_files() {
+        queue.push(Action::FollowVaultLink { id, heading, new_tab });
     }
 
     // 4. Queued & Error strips directly above the dock.

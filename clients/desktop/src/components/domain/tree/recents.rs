@@ -152,10 +152,15 @@ pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut
                         };
 
                         let icon = ds::file_icon_for(name, false, false);
+                        let badge = app.session.ready().map_or(
+                            workspace_rs::workspace::ThreadBadge::None,
+                            |r| r.workspace.thread_badge(*id),
+                        );
                         let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, name)
                             .ground(SurfaceGround::Canvas)
                             .subtitle(&path)
                             .pinned(*pinned)
+                            .thread_badge(badge)
                             .state(state)
                             .hover_actions(&[phosphor::PUSH_PIN, phosphor::DOTS_THREE])
                             .suppress_hover(any_menu && !menu_open)

@@ -98,10 +98,25 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.workspace_view = None;
             app.folder_view.record_opened(id);
             if let Some(r) = app.session.ready_mut() {
-                // `open_link_at` uses `Fragment::Text` (jumps + highlights without popping
-                // the floating formatting menu) and navigates in-place when `!new_tab` so
-                // Back returns cleanly to Search instead of leaving an orphaned search tab.
-                r.workspace.open_link_at(id, range, new_tab);
+                // Use `Fragment::Text` so it highlights the match without popping the
+                // floating formatting menu, while honoring `open_in_new_tab` via `open_place`.
+                r.workspace.open_place(
+                    Place::at(
+                        Destination::File(id),
+                        Some(workspace_rs::tab::Fragment::Text(range)),
+                    ),
+                    true,
+                    new_tab,
+                );
+                r.select_only(id);
+                super::reveal_and_scroll(r, id);
+            }
+        }
+        A::FollowVaultLink { id, heading, new_tab } => {
+            app.workspace_view = None;
+            app.folder_view.record_opened(id);
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.open_link(id, heading, new_tab);
                 r.select_only(id);
                 super::reveal_and_scroll(r, id);
             }
@@ -309,7 +324,24 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                         }
                     }
                     r.selected.remove(&id);
-                    r.workspace.close_tabs_for_dest(id);
+                    let to_close: Vec<Uuid> = {
+                        let files = r.workspace.files.read().unwrap();
+                        let mut stack = vec![id];
+                        let mut idx = 0;
+                        while idx < stack.len() {
+                            let cur = stack[idx];
+                            idx += 1;
+                            for child in files.children(cur) {
+                                if child.id != cur {
+                                    stack.push(child.id);
+                                }
+                            }
+                        }
+                        stack
+                    };
+                    for target_id in to_close {
+                        r.workspace.close_tabs_for_dest(target_id);
+                    }
                 }
                 r.files_epoch = r.files_epoch.wrapping_add(1);
                 if let Some(id) = r.workspace.current_tab_id() {

@@ -508,6 +508,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             active_id,
             app.sidebar_focused,
             &ready.workspace.account.username,
+            |id| ready.workspace.thread_badge(id),
             &mut app.sidebar_focused,
             queue,
         );
@@ -889,6 +890,7 @@ fn paint_row(
         (f.name.clone(), parent, shared, links)
     };
     let sync_dot = app.sync_dots.color_for(row.id, t);
+    let thread_badge = ready.workspace.thread_badge(row.id);
 
     let row_id = ui.make_persistent_id(("shell_tree_row", row.id, rctx.elevated));
     let menu_id = Id::unique(("shell_tree_menu", row.id));
@@ -917,6 +919,7 @@ fn paint_row(
         .pinned(pinned)
         .shared(is_shared)
         .sync_dot(sync_dot)
+        .thread_badge(thread_badge)
         .state(row_state)
         .draggable(true)
         .dimmed(is_dragged)
