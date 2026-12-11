@@ -361,6 +361,15 @@ pub fn show(
             std::collections::HashMap::new();
         let mut thread_view_out = thread_view::ThreadViewOutput::default();
         let mut thread_user_scrolled = false;
+        // Temporarily override workspace theme accent to the `.thread` file's
+        // effective folder color so the composer caret, composer inline code,
+        // selection wash, and assistant inline code/links match Case 3 notes.
+        let saved_theme = active_color.map(|c| {
+            let saved = ui.ctx().get_lb_theme();
+            ui.ctx()
+                .set_lb_theme(saved.with_accent(ds::palette_from_file_color(c)));
+            saved
+        });
         if let Some(ready) = app.session.ready_mut() {
             if let Some(tab) = ready.workspace.current_tab_mut() {
                 tab.apply_reveal();
@@ -400,6 +409,9 @@ pub fn show(
             if thread_user_scrolled {
                 ready.workspace.note_fragment_left(true);
             }
+        }
+        if let Some(saved) = saved_theme {
+            ui.ctx().set_lb_theme(saved);
         }
         restore_keyboard_events(ui.ctx(), saved_events);
         app.toast_bottom_clearance = thread_view_out.dock_clearance;

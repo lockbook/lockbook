@@ -1455,20 +1455,11 @@ impl MdEdit {
             {
                 self.cursor_last_interact = Some(now);
             }
-            // Android Material You: `fg()` is colorPrimary in both modes.
-            // `bright` is the washed primaryContainer in light.
-            // Monochrome (`Black` / `White`): always use `neutral_fg()` so the
-            // caret never disappears against a dark canvas.
-            let caret = if ui.ctx().os() == OperatingSystem::Android
-                || matches!(
-                    theme.accent_hue,
-                    crate::theme::palette_v2::Palette::Black
-                        | crate::theme::palette_v2::Palette::White
-                ) {
-                theme.accent()
-            } else {
-                theme.bright.get_color(theme.accent_hue)
-            };
+            // Use `theme.accent()` uniformly across Light and Dark modes (the
+            // APCA-verified dim pole in Light, bright pole in Dark, and
+            // `neutral_fg()` for monochrome `Black` / `White`), so the caret
+            // stays readable on paper and matches inline code and links.
+            let caret = caret_color(&theme);
             if focused && !readonly {
                 let blink = now - self.cursor_last_interact.unwrap_or(now);
                 self.show_offset(ui, selection.1, caret, blink);
@@ -2063,6 +2054,14 @@ impl MdEdit {
     }
 }
 
+/// Caret color for the Markdown editor: matches `theme.accent()` across both
+/// Light and Dark modes (the readable dim pole in Light, bright pole in Dark,
+/// and `neutral_fg()` for monochrome `Black` / `White`), staying visually
+/// unified with inline code and links.
+pub(crate) fn caret_color(theme: &crate::theme::palette_v2::Theme) -> egui::Color32 {
+    theme.accent()
+}
+
 /// Keys an IME takes while it composes; shortcuts pass.
 fn ime_owns(event: &egui::Event) -> bool {
     let egui::Event::Key { key, repeat, modifiers, .. } = event else { return false };
@@ -2110,4 +2109,86 @@ fn merge_visual_line_rects(rects: &[Rect]) -> Vec<Rect> {
         merged.push(r);
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tab::markdown_editor::tests::harness::TestEditor;
+    use crate::theme::palette_v2::{MIN_TEXT_LC, Mode, Palette, Theme, apca};
+
+    #[test]
+    fn inline_code_and_caret_reflect_folder_accent_in_light_and_dark_modes() {
+        let mut ws = TestEditor::new("Check `inline_code` here.\n");
+        let ctx = ws.editor.edit.renderer.ctx.clone();
+
+        for (mode, mode_name) in [(Mode::Light, "Light"), (Mode::Dark, "Dark")] {
+            for hue in [Palette::Red, Palette::Cyan] {
+                let theme = Theme::default(mode).with_accent(hue);
+                ctx.set_lb_theme(theme);
+
+                let arena = Arena::new();
+                let root = ws.editor.edit.renderer.reparse(&arena);
+                let para = root.first_child().expect("paragraph node");
+
+                let code_fmt = ws.editor.edit.renderer.text_format_code(para);
+                let caret = caret_color(&ctx.get_lb_theme());
+                let expected = theme.accent();
+
+                assert_eq!(
+                    code_fmt.color, expected,
+                    "inline code color mismatch for {mode_name}/{hue:?}"
+                );
+                assert_eq!(caret, expected, "caret color mismatch for {mode_name}/{hue:?}");
+                assert_eq!(
+                    code_fmt.color, caret,
+                    "inline code and caret must share accent for {mode_name}/{hue:?}"
+                );
+
+                let bg = theme.neutral_bg();
+                let lc = apca(caret, bg);
+                assert!(
+                    lc >= MIN_TEXT_LC,
+                    "accent {hue:?} in {mode_name} mode must meet APCA readability on page bg (got Lc={lc:.1}, need >= {MIN_TEXT_LC})"
+                );
+
+                if mode == Mode::Light {
+                    // Light mode must use the readable `dim` pole, never the washed-out `bright` pole.
+                    assert_eq!(caret, theme.dim.get_color(hue));
+                    assert_ne!(caret, theme.bright.get_color(hue));
+                    assert!(
+                        lc > apca(theme.bright.get_color(hue), bg),
+                        "light caret must have higher contrast than bright pole for {hue:?}"
+                    );
+                } else {
+                    assert_eq!(caret, theme.bright.get_color(hue));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_folder_accent_change_updates_inline_code_and_caret_immediately() {
+        let mut ws = TestEditor::new("Some `code` and [link](https://example.com)\n");
+        let ctx = ws.editor.edit.renderer.ctx.clone();
+
+        let render_with_hue = |ws: &mut TestEditor, mode: Mode, hue: Palette| -> (egui::Color32, egui::Color32) {
+            let theme = Theme::default(mode).with_accent(hue);
+            ctx.set_lb_theme(theme);
+            let arena = Arena::new();
+            let root = ws.editor.edit.renderer.reparse(&arena);
+            let para = root.first_child().expect("paragraph");
+            (ws.editor.edit.renderer.text_format_code(para).color, caret_color(&ctx.get_lb_theme()))
+        };
+
+        let (code_blue, caret_blue) = render_with_hue(&mut ws, Mode::Light, Palette::Blue);
+        let (code_red, caret_red) = render_with_hue(&mut ws, Mode::Light, Palette::Red);
+        let (code_cyan, caret_cyan) = render_with_hue(&mut ws, Mode::Light, Palette::Cyan);
+
+        assert_eq!(code_blue, caret_blue);
+        assert_eq!(code_red, caret_red);
+        assert_eq!(code_cyan, caret_cyan);
+        assert_ne!(code_blue, code_red);
+        assert_ne!(code_red, code_cyan);
+    }
 }
