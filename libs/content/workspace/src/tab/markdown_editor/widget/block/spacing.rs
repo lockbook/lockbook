@@ -78,6 +78,9 @@ impl<'ast> MdRender {
         if node.previous_sibling().is_some() {
             result += self.layout.block_spacing;
         }
+        if self.layout.close_blank_lines {
+            return result;
+        }
         let n = line_range.end.saturating_sub(line_range.start) as f32;
         result += n * self.layout.row_height;
         result += n * self.layout.block_spacing;
@@ -89,6 +92,9 @@ impl<'ast> MdRender {
         let Some(line_range) = self.post_spacing_lines(node) else {
             return 0.;
         };
+        if self.layout.close_blank_lines {
+            return 0.;
+        }
         let n = line_range.end.saturating_sub(line_range.start) as f32;
         n * self.layout.row_height + n * self.layout.block_spacing
     }
@@ -104,6 +110,9 @@ impl<'ast> MdRender {
 
         if node.previous_sibling().is_some() {
             result += self.layout.block_spacing;
+        }
+        if self.layout.close_blank_lines {
+            return result;
         }
 
         for line_idx in line_range {
@@ -132,6 +141,9 @@ impl<'ast> MdRender {
         let width = self.width(node);
         let row_height = self.layout.row_height;
 
+        if self.layout.close_blank_lines {
+            return;
+        }
         if node.previous_sibling().is_some() {
             top_left.y += self.layout.block_spacing;
         }
@@ -157,6 +169,9 @@ impl<'ast> MdRender {
         let Some(line_range) = self.post_spacing_lines(node) else {
             return 0.;
         };
+        if self.layout.close_blank_lines {
+            return 0.;
+        }
 
         let width = self.width(node);
         let row_height = self.layout.row_height;
@@ -185,6 +200,9 @@ impl<'ast> MdRender {
         let Some(line_range) = self.post_spacing_lines(node) else {
             return;
         };
+        if self.layout.close_blank_lines {
+            return;
+        }
 
         let width = self.width(node);
         let row_height = self.layout.row_height;

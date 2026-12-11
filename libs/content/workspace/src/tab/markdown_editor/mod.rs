@@ -866,6 +866,10 @@ pub struct MdLayout {
     pub completion_corner_radius: u8,
     /// Miniature folder-grid card preview: gentler heading ladder and no H1 bottom rule.
     pub compact_card: bool,
+    /// Blank source lines take no room: blocks stand `block_spacing` apart however many
+    /// blank lines are written between them. For text that is read and not typed in, written
+    /// by something that puts a blank line between every block, as markdown elsewhere asks.
+    pub close_blank_lines: bool,
 }
 
 impl MdLayout {
@@ -888,6 +892,7 @@ impl MdLayout {
             completion_row_height: 24.0,
             completion_corner_radius: 4,
             compact_card: false,
+            close_blank_lines: false,
         }
     }
 
@@ -910,6 +915,7 @@ impl MdLayout {
             completion_row_height: 24.0,
             completion_corner_radius: 4,
             compact_card: false,
+            close_blank_lines: false,
         }
     }
 
@@ -935,6 +941,7 @@ impl MdLayout {
             completion_row_height: 15.0,
             completion_corner_radius: 3,
             compact_card: true,
+            close_blank_lines: false,
         }
     }
 }

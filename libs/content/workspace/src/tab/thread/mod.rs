@@ -889,6 +889,8 @@ impl Selectable {
         // its own rect ends at its last line's box, and as a clip would cut that line's
         // descenders
         edit.clip_to_host = true;
+        // what's written for it puts a blank line between every block, which isn't a row here
+        edit.renderer.layout.close_blank_lines = true;
         Self { edit, rect: Rect::NOTHING }
     }
 

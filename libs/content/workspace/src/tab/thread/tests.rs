@@ -703,6 +703,25 @@ fn an_answer_is_selected_by_dragging_across_it() {
     assert!(row.view.answer.contains(&selected), "{selected:?} is the answer's text");
 }
 
+#[test]
+fn blank_lines_between_an_answers_blocks_take_no_room() {
+    let t = TestWs::offline();
+    let mut answer = Selectable::new(t.ctx.clone());
+    let once = answer.height("One thing.\n\n- a point\n- another\n\nThe last thing.", 600.0);
+    let thrice = answer.height("One thing.\n\n\n\n- a point\n- another\n\n\n\nThe last thing.", 600.0);
+    assert_eq!(once, thrice, "however many blank lines are written, the blocks stand as far apart");
+
+    // a note, where a blank line is a row, is taller for each of them
+    let mut note = MdEdit::empty(t.ctx.clone());
+    let mut tall = |md: &str| {
+        note.set_text(md);
+        note.measure_height(600.0)
+    };
+    let (noted, spaced) = (tall("One thing.\n\nThe last thing."), tall("One thing.\n\n\n\nThe last thing."));
+    assert!(noted < spaced, "a note's blank lines are rows: {noted} {spaced}");
+    assert!(answer.height("One thing.\n\nThe last thing.", 600.0) < noted);
+}
+
 /// A provider that answers every completion asked of it by saying `text`, in the dialect most
 /// of them speak. It lists no models.
 fn provider(text: &'static str) -> String {
