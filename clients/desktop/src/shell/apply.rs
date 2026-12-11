@@ -379,6 +379,47 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             app.toasts.info(summary);
         }
+        A::SetFileColor(ids, color) => {
+            if ids.is_empty() {
+                return;
+            }
+            let mut local_changed = false;
+            if let Some(r) = app.session.ready_mut() {
+                let root_id = r.workspace.files.read().unwrap().root().id;
+                for &id in &ids {
+                    if id == root_id {
+                        continue;
+                    }
+                    // Persist natively on v3 metadata when available; fall back to local desktop
+                    // storage on legacy v1/v2 metas until upgraded.
+                    match r.workspace.core.set_file_color(&id, color) {
+                        Ok(()) => {
+                            if app.settings.local_file_colors.remove(&id).is_some() {
+                                local_changed = true;
+                            }
+                            r.workspace.files.write().unwrap().set_file_color_cached(id, color);
+                        }
+                        Err(_) => match color {
+                            Some(c) => {
+                                if app.settings.local_file_colors.insert(id, c) != Some(c) {
+                                    local_changed = true;
+                                }
+                            }
+                            None => {
+                                if app.settings.local_file_colors.remove(&id).is_some() {
+                                    local_changed = true;
+                                }
+                            }
+                        },
+                    }
+                }
+                r.files_epoch = r.files_epoch.wrapping_add(1);
+            }
+            if local_changed {
+                let _ = app.settings.to_file();
+            }
+            ctx.request_repaint();
+        }
         A::OpenShare(id) => {
             if let Some(r) = app.session.ready_mut() {
                 r.refresh_known_usernames();

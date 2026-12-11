@@ -2402,6 +2402,10 @@ fn paint_separator(painter: &Painter, c: &Ctl, rect: Rect) {
 
 pub(crate) const SECTION_H: f32 = 22.0;
 pub(crate) const SEPARATOR_H: f32 = 9.0;
+pub(crate) const MENU_SWATCH_ROW_H: f32 = 30.0;
+const MENU_SWATCH_CELL: f32 = 21.0;
+const MENU_SWATCH_GAP: f32 = 2.0;
+const MENU_SWATCH_RESET_GAP: f32 = 7.0;
 const SUBMENU_MIN_W: f32 = 176.0;
 /// Minimum gap between a label and its trailing shortcut.
 const ROW_TRAIL_GAP: f32 = 20.0;
@@ -2409,6 +2413,15 @@ const ROW_TRAIL_GAP: f32 = 20.0;
 // ---------------------------------------------------------------------------
 // 11. Menu engine (stage-painted, with live 1-level submenus)
 // ---------------------------------------------------------------------------
+
+/// One clickable color dot inside [`MenuEntry::ColorSwatches`].
+#[derive(Clone, Debug)]
+pub struct MenuSwatch {
+    pub id: &'static str,
+    pub color: Color32,
+    pub label: String,
+    pub selected: bool,
+}
 
 #[derive(Clone, Debug)]
 pub enum MenuEntry {
@@ -2427,6 +2440,12 @@ pub enum MenuEntry {
         icon: Option<&'static str>,
         label: String,
         children: Vec<MenuEntry>,
+    },
+    /// Compact single-row color swatch strip (no header label), with an
+    /// optional trailing reset/inherit circle-slash button `(id, tooltip, enabled)`.
+    ColorSwatches {
+        swatches: Vec<MenuSwatch>,
+        reset: Option<(&'static str, String, bool)>,
     },
     Section(&'static str),
     Separator,
@@ -2521,6 +2540,7 @@ pub struct MenuOut {
 fn entry_height(e: &MenuEntry, density: MenuDensity) -> f32 {
     match e {
         MenuEntry::Item { .. } | MenuEntry::Submenu { .. } => density.row_h(),
+        MenuEntry::ColorSwatches { .. } => MENU_SWATCH_ROW_H,
         MenuEntry::Section(_) => SECTION_H,
         MenuEntry::Separator => SEPARATOR_H,
     }
@@ -2553,7 +2573,7 @@ fn menu_columns(c: &Ctl, entries: &[MenuEntry]) -> (bool, bool) {
         || entries.iter().any(|e| match e {
             MenuEntry::Item { icon, landmark, .. } => shows_icon(c, icon, *landmark),
             MenuEntry::Submenu { icon, .. } => shows_icon(c, icon, true),
-            MenuEntry::Section(_) | MenuEntry::Separator => false,
+            MenuEntry::ColorSwatches { .. } | MenuEntry::Section(_) | MenuEntry::Separator => false,
         });
     (lead_col, any_check && c.ctrl.menu_check == MenuCheck::Trailing)
 }
@@ -2578,6 +2598,14 @@ pub fn menu_width(ui: &Ui, c: &Ctl, entries: &[MenuEntry], min_w: f32) -> f32 {
             }
             MenuEntry::Submenu { label, .. } => {
                 fixed + measure(ui, label, LABEL_SIZE, LABEL_LH, Weight::Regular, false) + 20.0
+            }
+            MenuEntry::ColorSwatches { swatches, reset } => {
+                let n = swatches.len();
+                let sw_w = n as f32 * MENU_SWATCH_CELL
+                    + n.saturating_sub(1) as f32 * MENU_SWATCH_GAP;
+                let reset_w =
+                    if reset.is_some() { MENU_SWATCH_RESET_GAP + MENU_SWATCH_CELL } else { 0.0 };
+                OVERLAY_PAD * 2.0 + ROW_PAD_X * 2.0 + sw_w + reset_w
             }
             MenuEntry::Section(_) | MenuEntry::Separator => 0.0,
         })
@@ -2778,8 +2806,133 @@ fn paint_menu_box(
                 };
                 paint_menu_row(ui, c, rr, &row, resp.hovered() || open_sub == Some(*id));
             }
+            MenuEntry::ColorSwatches { swatches, reset } => {
+                paint_menu_swatch_row(ui, c, box_id.with(("swatches", idx)), rr, swatches, reset, &mut on_event);
+            }
         }
         y += h;
+    }
+}
+
+fn paint_menu_swatch_row(
+    ui: &mut Ui, c: &Ctl, row_id: Id, rect: Rect, swatches: &[MenuSwatch],
+    reset: &Option<(&'static str, String, bool)>, on_event: &mut impl FnMut(MenuRowEvent),
+) {
+    let cs = c.cs;
+    let el = c.el();
+    let n = swatches.len();
+    let sw_w = n as f32 * MENU_SWATCH_CELL + n.saturating_sub(1) as f32 * MENU_SWATCH_GAP;
+    let reset_w = if reset.is_some() { MENU_SWATCH_RESET_GAP + MENU_SWATCH_CELL } else { 0.0 };
+    let total_w = sw_w + reset_w;
+    let mut x = (rect.center().x - total_w * 0.5).max(rect.left() + ROW_PAD_X);
+    let cy = rect.center().y;
+    let cell_r = el.corner.control_radius(MENU_SWATCH_CELL).min(5.0);
+    let ov = super::overlays::OverlayStyle {
+        tooltip_surface: super::overlays::TooltipSurface::Matched,
+        ..super::overlays::OverlayStyle::default()
+    };
+
+    for (si, sw) in swatches.iter().enumerate() {
+        let cell = Rect::from_center_size(
+            pos2(x + MENU_SWATCH_CELL * 0.5, cy),
+            vec2(MENU_SWATCH_CELL, MENU_SWATCH_CELL),
+        );
+        let cell_id = row_id.with(("dot", si, sw.id));
+        let resp = ui.interact(cell, cell_id, Sense::click());
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            on_event(MenuRowEvent::HoverItem);
+            super::overlays::show_floating_tooltip(
+                ui.ctx(),
+                cs,
+                el,
+                ov,
+                cell,
+                cell_id.with("tip"),
+                &sw.label,
+                None,
+            );
+        }
+        if hovered {
+            ui.painter()
+                .rect_filled(cell, cell_r, cs.neutral.ui_bg_hover());
+        } else if sw.selected {
+            ui.painter()
+                .rect_filled(cell, cell_r, cs.neutral.ui_bg());
+        }
+        let center = cell.center();
+        let dot_r = if hovered { 6.25 } else { 5.5 };
+        ui.painter().circle_filled(center, dot_r, sw.color);
+        if sw.selected {
+            ui.painter()
+                .circle_stroke(center, 8.25, Stroke::new(1.5, sw.color));
+        }
+        if resp.clicked() {
+            on_event(MenuRowEvent::Click { id: sw.id, label: sw.label.clone() });
+        }
+        x += MENU_SWATCH_CELL + MENU_SWATCH_GAP;
+    }
+
+    if let Some((reset_id, tip, enabled)) = reset {
+        if n > 0 {
+            x -= MENU_SWATCH_GAP;
+        }
+        let div_x = x + MENU_SWATCH_RESET_GAP * 0.5;
+        ui.painter().vline(
+            div_x,
+            (cy - 6.0)..=(cy + 6.0),
+            Stroke::new(1.0, cs.neutral.border_subtle()),
+        );
+        x += MENU_SWATCH_RESET_GAP;
+
+        let cell = Rect::from_center_size(
+            pos2(x + MENU_SWATCH_CELL * 0.5, cy),
+            vec2(MENU_SWATCH_CELL, MENU_SWATCH_CELL),
+        );
+        let btn_id = row_id.with(("reset", *reset_id));
+        let sense = if *enabled { Sense::click() } else { Sense::hover() };
+        let resp = ui.interact(cell, btn_id, sense);
+        let hovered = resp.hovered();
+        if hovered {
+            if *enabled {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            on_event(MenuRowEvent::HoverItem);
+            super::overlays::show_floating_tooltip(
+                ui.ctx(),
+                cs,
+                el,
+                ov,
+                cell,
+                btn_id.with("tip"),
+                tip,
+                None,
+            );
+        }
+        if *enabled && hovered {
+            ui.painter()
+                .rect_filled(cell, cell_r, cs.neutral.ui_bg_hover());
+        }
+        let ink = if !*enabled {
+            cs.muted_text.gamma_multiply(0.45)
+        } else if hovered {
+            cs.neutral.text_high()
+        } else {
+            cs.neutral.text_low()
+        };
+        let c_pos = cell.center();
+        let r = 5.5;
+        ui.painter()
+            .circle_stroke(c_pos, r, Stroke::new(1.3, ink));
+        let d = r * 0.707;
+        ui.painter().line_segment(
+            [pos2(c_pos.x - d, c_pos.y + d), pos2(c_pos.x + d, c_pos.y - d)],
+            Stroke::new(1.3, ink),
+        );
+        if *enabled && resp.clicked() {
+            on_event(MenuRowEvent::Click { id: reset_id, label: tip.clone() });
+        }
     }
 }
 

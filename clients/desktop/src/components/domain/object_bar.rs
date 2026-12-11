@@ -12,7 +12,7 @@ use egui::{
     Area, Color32, CornerRadius, Id, Order, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2,
 };
 use lb::Uuid;
-use lb::model::file::ShareMode;
+use lb::model::file::{FileColor, ShareMode};
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::show::DocType;
 
@@ -52,6 +52,8 @@ struct CrumbSeg {
     label: String,
     is_root: bool,
     is_leaf: bool,
+    /// Set on the single crumb (ancestor or leaf) that originates the active item's color.
+    origin_color: Option<FileColor>,
 }
 
 #[derive(Clone)]
@@ -72,6 +74,9 @@ struct ObjectMeta {
     modified: String,
     people: Vec<SharePerson>,
     crumbs: Vec<CrumbSeg>,
+    explicit_color: Option<FileColor>,
+    resolved_color: Option<ds::ResolvedFileColor>,
+    color_source_name: Option<String>,
 }
 
 fn info_popover_id() -> Id {
@@ -80,9 +85,10 @@ fn info_popover_id() -> Id {
 
 /// Paint the Universal Object Bar inside `rect` and push the active object's
 /// [`CommandScope`] onto `scopes`.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, target: ObjectBarTarget,
-    scopes: &mut CommandScopeStack, queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
+    target: ObjectBarTarget, scopes: &mut CommandScopeStack, queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
     let Some(meta) = resolve_meta(app, target) else {
@@ -335,6 +341,7 @@ pub fn show(
     paint_breadcrumbs(
         &mut app.inline_rename,
         ui,
+        global_ds,
         ds,
         &keymap,
         crumbs_rect,
@@ -350,9 +357,11 @@ pub fn show(
     claim(ui, rect);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_breadcrumbs(
-    inline_rename: &mut Option<crate::shell::InlineRenameState>, ui: &mut Ui, ds: &DesktopDs,
-    keymap: &Keymap<'_>, bounds: Rect, crumbs: &[CrumbSeg], queue: &mut Vec<Action>,
+    inline_rename: &mut Option<crate::shell::InlineRenameState>, ui: &mut Ui,
+    global_ds: &DesktopDs, ds: &DesktopDs, keymap: &Keymap<'_>, bounds: Rect, crumbs: &[CrumbSeg],
+    queue: &mut Vec<Action>,
 ) {
     let mut x = bounds.left();
     let cy = bounds.center().y;
@@ -369,6 +378,7 @@ fn paint_breadcrumbs(
                 BAR_BTN_H
             } else {
                 let icon_reserve = if seg.is_root { 21.0 } else { 0.0 };
+                let dot_reserve = if seg.origin_color.is_some() { 9.0 } else { 0.0 };
                 let (_, m) = prepare_custom(
                     ui.ctx(),
                     &seg.label,
@@ -381,7 +391,7 @@ fn paint_breadcrumbs(
                     false,
                     false,
                 );
-                icon_reserve + m.box_rect.width() + 12.0
+                icon_reserve + dot_reserve + m.box_rect.width() + 12.0
             }
         };
         let total_w = |list: &[CrumbSeg]| -> f32 {
@@ -402,6 +412,7 @@ fn paint_breadcrumbs(
                         id: None,
                         is_root: false,
                         is_leaf: false,
+                        origin_color: None,
                     },
                 );
             } else if visible_crumbs.len() == 3 && total_w(&visible_crumbs) > bounds.width() {
@@ -410,6 +421,7 @@ fn paint_breadcrumbs(
                     id: None,
                     is_root: false,
                     is_leaf: false,
+                    origin_color: None,
                 };
             }
         }
@@ -455,7 +467,7 @@ fn paint_breadcrumbs(
                 ui.painter()
                     .rect_filled(pill_r, CornerRadius::same(r), ds.cs.neutral.ui_bg_hover());
             }
-            ds::paint_lockbook_mark(ui, ds, pos2(pill_r.center().x, cy - 0.5), 17.0, false);
+            ds::paint_lockbook_mark(ui, global_ds, pos2(pill_r.center().x, cy - 0.5), 17.0, false);
             ds::show_tooltip(ui.ctx(), ds, &resp, "Home", None);
             if resp.clicked() {
                 if let Some(id) = seg.id {
@@ -524,8 +536,9 @@ fn paint_breadcrumbs(
         }
 
         let icon_reserve = if seg.is_root { 21.0 } else { 0.0 };
+        let dot_reserve = if seg.origin_color.is_some() { 9.0 } else { 0.0 };
         let pad_x = 6.0;
-        let max_text_w = (rem - pad_x * 2.0 - icon_reserve).max(12.0);
+        let max_text_w = (rem - pad_x * 2.0 - icon_reserve - dot_reserve).max(12.0);
         let weight = if seg.is_leaf { Weight::Strong } else { Weight::Regular };
         let ink = if seg.is_leaf { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() };
         let (sh, m) = prepare_custom(
@@ -540,7 +553,7 @@ fn paint_breadcrumbs(
             false,
             false,
         );
-        let pill_w = (icon_reserve + m.box_rect.width() + pad_x * 2.0).min(rem);
+        let pill_w = (icon_reserve + dot_reserve + m.box_rect.width() + pad_x * 2.0).min(rem);
         let pill_r = Rect::from_center_size(pos2(x + pill_w * 0.5, cy), vec2(pill_w, BAR_BTN_H));
         let resp = if clickable {
             ui.interact(pill_r, ui.scope_id().with(("obj_crumb", i, seg.id)), Sense::click())
@@ -556,8 +569,13 @@ fn paint_breadcrumbs(
 
         let mut tx = pill_r.left() + pad_x;
         if seg.is_root {
-            ds::paint_lockbook_mark(ui, ds, pos2(tx + 7.5, cy - 0.5), 16.0, false);
+            ds::paint_lockbook_mark(ui, global_ds, pos2(tx + 7.5, cy - 0.5), 16.0, false);
             tx += icon_reserve;
+        }
+        if let Some(col) = seg.origin_color {
+            let dot_col = ds.cs.accent_scale(ds::accent_from_file_color(col)).solid();
+            ui.painter().circle_filled(pos2(tx + 2.0, cy), 1.75, dot_col);
+            tx += dot_reserve;
         }
         paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
 
@@ -814,13 +832,24 @@ fn show_info_popover(
                     );
                 }
 
-                // Location & Modified metadata
+                // Location, Updated & Color provenance metadata
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 5.0);
                     meta_line(ui, ds, "Location", &meta.location, 3);
                     if !meta.modified.is_empty() {
                         meta_line(ui, ds, "Updated", &meta.modified, 1);
                     }
+                    let color_prov = if let Some(c) = meta.explicit_color {
+                        ds::file_color_name(c).to_string()
+                    } else if let (Some(resolved), Some(src)) =
+                        (meta.resolved_color, meta.color_source_name.as_deref())
+                    {
+                        format!("{} · from {src}", ds::file_color_name(resolved.color))
+                    } else {
+                        "Default".to_string()
+                    };
+                    meta_line(ui, ds, "Color", &color_prov, 1);
+                    paint_popover_color_swatches(ui, ds, id, meta, queue);
                 });
 
                 // Manage sharing CTA
@@ -862,6 +891,92 @@ fn show_info_popover(
                 close_info_popover(ctx);
             }
         }
+    }
+}
+
+fn paint_popover_color_swatches(
+    ui: &mut Ui, ds: &DesktopDs, id: Uuid, meta: &ObjectMeta, queue: &mut Vec<Action>,
+) {
+    let cell = 22.0;
+    let gap = 3.0;
+    let reset_gap = 8.0;
+    let row_h = 26.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+    let mut x = rect.left();
+    let cy = rect.center().y;
+    let cell_r = ds.el().corner.control_radius(cell).min(5.0);
+
+    for c in ds::ALL_FILE_COLORS {
+        let r = Rect::from_center_size(pos2(x + cell * 0.5, cy), vec2(cell, cell));
+        let resp = ui.interact(r, ui.scope_id().with(("info_color_sw", id, c)), Sense::click());
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(r, cell_r, ds.cs.neutral.ui_bg_hover());
+        } else if meta.explicit_color == Some(c) {
+            ui.painter().rect_filled(r, cell_r, ds.cs.neutral.ui_bg());
+        }
+        let col = ds.cs.accent_scale(ds::accent_from_file_color(c)).solid();
+        let dot_r = if hovered { 6.25 } else { 5.5 };
+        ui.painter().circle_filled(r.center(), dot_r, col);
+        if meta.explicit_color == Some(c) {
+            ui.painter()
+                .circle_stroke(r.center(), 8.25, Stroke::new(1.5, col));
+        }
+        ds::show_tooltip(ui.ctx(), ds, &resp, ds::file_color_name(c), None);
+        if resp.clicked() {
+            queue.push(A::SetFileColor(vec![id], Some(c)));
+        }
+        x += cell + gap;
+    }
+
+    x -= gap;
+    let div_x = x + reset_gap * 0.5;
+    ui.painter().vline(
+        div_x,
+        (cy - 6.0)..=(cy + 6.0),
+        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+    );
+    x += reset_gap;
+
+    let can_clear = meta.explicit_color.is_some();
+    let r = Rect::from_center_size(pos2(x + cell * 0.5, cy), vec2(cell, cell));
+    let resp = ui.interact(
+        r,
+        ui.scope_id().with(("info_color_clear", id)),
+        if can_clear { Sense::click() } else { Sense::hover() },
+    );
+    let hovered = resp.hovered();
+    if can_clear && hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(r, cell_r, ds.cs.neutral.ui_bg_hover());
+    }
+    let ink = if !can_clear {
+        ds.cs.muted_text.gamma_multiply(0.45)
+    } else if hovered {
+        ds.cs.neutral.text_high()
+    } else {
+        ds.cs.neutral.text_low()
+    };
+    let cp = r.center();
+    let rad = 5.5;
+    ui.painter().circle_stroke(cp, rad, Stroke::new(1.3, ink));
+    let d = rad * 0.707;
+    ui.painter().line_segment(
+        [pos2(cp.x - d, cp.y + d), pos2(cp.x + d, cp.y - d)],
+        Stroke::new(1.3, ink),
+    );
+    let clear_tip = match (can_clear, meta.color_source_name.as_deref()) {
+        (true, Some(src)) => format!("Inherit from {src}"),
+        (true, None) => "Reset to default".to_string(),
+        (false, Some(src)) => format!("Inheriting from {src}"),
+        (false, None) => "Default".to_string(),
+    };
+    ds::show_tooltip(ui.ctx(), ds, &resp, &clear_tip, None);
+    if can_clear && resp.clicked() {
+        queue.push(A::SetFileColor(vec![id], None));
     }
 }
 
@@ -911,14 +1026,19 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     label: "Home".into(),
                     is_root: true,
                     is_leaf: false,
+                    origin_color: None,
                 },
                 CrumbSeg {
                     id: None,
                     label: "Recents".into(),
                     is_root: false,
                     is_leaf: true,
+                    origin_color: None,
                 },
             ],
+            explicit_color: None,
+            resolved_color: None,
+            color_source_name: None,
         }),
         ObjectBarTarget::Shared { by_me } => Some(ObjectMeta {
             id: None,
@@ -937,14 +1057,19 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     label: "Home".into(),
                     is_root: true,
                     is_leaf: false,
+                    origin_color: None,
                 },
                 CrumbSeg {
                     id: None,
                     label: if by_me { "Shared by me" } else { "Shared with me" }.into(),
                     is_root: false,
                     is_leaf: true,
+                    origin_color: None,
                 },
             ],
+            explicit_color: None,
+            resolved_color: None,
+            color_source_name: None,
         }),
         ObjectBarTarget::File(id) => {
             let f = files.get_by_id(id)?;
@@ -953,6 +1078,15 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             let in_files = is_root || files.ancestors(id).last() == Some(&root_id);
             let is_markdown = !is_folder && DocType::from_name(&f.name) == DocType::Markdown;
             let pinned = is_pinned_item(app, id);
+            let local = &app.settings.local_file_colors;
+            let explicit_color = ds::own_file_color(f, local);
+            let resolved_color = ds::resolve_file_color(&*files, local, id);
+            let color_source_name = ds::inherited_color_source_name(&*files, local, id);
+            let origin_for = |seg_id: Uuid| {
+                resolved_color
+                    .filter(|r| r.source_id == seg_id)
+                    .map(|r| r.color)
+            };
 
             let me = &ready.workspace.account.username;
             let mut people: Vec<SharePerson> = Vec::new();
@@ -972,6 +1106,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     label: "Home".into(),
                     is_root: true,
                     is_leaf: true,
+                    origin_color: None,
                 });
             } else {
                 if !in_files {
@@ -980,6 +1115,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                         label: "Home".into(),
                         is_root: true,
                         is_leaf: false,
+                        origin_color: None,
                     });
                 }
                 for anc_id in ancestors.drain(..) {
@@ -993,6 +1129,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                             },
                             is_root: anc.is_root(),
                             is_leaf: false,
+                            origin_color: if anc.is_root() { None } else { origin_for(anc.id) },
                         });
                     }
                 }
@@ -1005,6 +1142,7 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     },
                     is_root: false,
                     is_leaf: true,
+                    origin_color: origin_for(f.id),
                 });
             }
 
@@ -1031,6 +1169,9 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 modified: relative_modified(f.last_modified as i64),
                 people,
                 crumbs,
+                explicit_color,
+                resolved_color,
+                color_source_name,
             })
         }
     }
@@ -1139,5 +1280,39 @@ fn build_object_commands(
         }
         cmds.push(cmd);
     }
+
+    // Color commands searchable from `⌘K` / `•••`.
+    let color_specs: [(FileColor, &'static str); 7] = [
+        (FileColor::Mono, "color accent mono monochrome ink neutral grey gray"),
+        (FileColor::Red, "color accent red crimson rose"),
+        (FileColor::Green, "color accent green emerald"),
+        (FileColor::Yellow, "color accent yellow gold amber"),
+        (FileColor::Blue, "color accent blue azure"),
+        (FileColor::Magenta, "color accent magenta purple violet pink"),
+        (FileColor::Cyan, "color accent cyan teal aqua"),
+    ];
+    for (ci, (c, kw)) in color_specs.into_iter().enumerate() {
+        let mut cmd = Command::new(
+            CommandId::FileSetColor,
+            format!("Color: {}", ds::file_color_name(c)),
+            Some(phosphor::PALETTE),
+            false,
+            kw,
+            A::SetFileColor(vec![id], Some(c)),
+        );
+        if ci == 0 {
+            cmd = cmd.with_separator();
+        }
+        cmds.push(cmd);
+    }
+    cmds.push(Command::new(
+        CommandId::FileSetColor,
+        "Color: Inherit (clear)",
+        Some(phosphor::PALETTE),
+        false,
+        "color accent inherit clear reset default none",
+        A::SetFileColor(vec![id], None),
+    ));
+
     cmds
 }

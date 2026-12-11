@@ -104,20 +104,25 @@ pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut
                     visible_doc_ids.push(docs[*idx].0);
                 }
             }
-            let saved_shares: std::collections::HashMap<Uuid, bool> = app
+            let (saved_shares, eff_colors): (
+                std::collections::HashMap<Uuid, bool>,
+                std::collections::HashMap<Uuid, Option<lb::model::file::FileColor>>,
+            ) = app
                 .session
                 .ready()
                 .map(|r| {
                     let me = r.workspace.account.username.as_str();
                     let files = r.workspace.files.read().unwrap();
-                    visible_doc_ids
-                        .iter()
-                        .filter_map(|id| {
-                            files
-                                .get_by_id(*id)
-                                .map(|f| (*id, is_saved_share(f, files.get_by_id(f.parent), me)))
-                        })
-                        .collect()
+                    let local = &app.settings.local_file_colors;
+                    let mut shares = std::collections::HashMap::new();
+                    let mut colors = std::collections::HashMap::new();
+                    for id in &visible_doc_ids {
+                        if let Some(f) = files.get_by_id(*id) {
+                            shares.insert(*id, is_saved_share(f, files.get_by_id(f.parent), me));
+                            colors.insert(*id, ds::effective_file_color(&*files, local, *id));
+                        }
+                    }
+                    (shares, colors)
                 })
                 .unwrap_or_default();
 
@@ -151,12 +156,13 @@ pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut
                             FileRowState::Rest
                         };
 
+                        let row_ds = ds.with_file_color(eff_colors.get(id).copied().flatten());
                         let icon = ds::file_icon_for(name, false, false);
                         let badge = app.session.ready().map_or(
                             workspace_rs::workspace::ThreadBadge::None,
                             |r| r.workspace.thread_badge(*id),
                         );
-                        let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, name)
+                        let mut fr = FileRow::new(&row_ds.cs, ds.btn, ds.file, icon, name)
                             .ground(SurfaceGround::Canvas)
                             .subtitle(&path)
                             .pinned(*pinned)

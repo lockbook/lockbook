@@ -79,12 +79,18 @@ impl Theme {
 
     /// Accent ink (selection, folders, links).
     pub fn accent(&self) -> Color32 {
-        self.fg().get_color(self.accent_hue)
+        match self.accent_hue {
+            Palette::Black | Palette::White => self.neutral_fg(),
+            hue => self.fg().get_color(hue),
+        }
     }
 
     /// Accent from the background pole, for washes and tints under content.
     pub fn accent_bg(&self) -> Color32 {
-        self.bg().get_color(self.accent_hue)
+        match self.accent_hue {
+            Palette::Black | Palette::White => self.neutral_fg(),
+            hue => self.bg().get_color(hue),
+        }
     }
 
     /// Destructive ink — theme red.
@@ -766,5 +772,38 @@ mod tests {
         }
         // one that already reads is left alone
         assert_eq!(readable_on(theme.dim.blue, theme.bright.grey), theme.dim.blue);
+    }
+
+    #[test]
+    fn mono_accent_reads_in_dark_and_light_modes() {
+        let themes: [fn(Mode) -> Theme; 7] = [
+            Theme::default,
+            Theme::apple,
+            Theme::apple_macos,
+            Theme::darcula,
+            Theme::intellij,
+            Theme::vscode,
+            Theme::catppuccin,
+        ];
+        for make in themes {
+            for mode in [Mode::Light, Mode::Dark] {
+                for mono in [Palette::Black, Palette::White] {
+                    let theme = make(mode).with_accent(mono);
+                    let ground = theme.neutral_bg();
+                    assert_eq!(theme.accent(), theme.neutral_fg());
+                    assert_eq!(theme.accent_bg(), theme.neutral_fg());
+                    assert!(
+                        apca(theme.accent(), ground) >= MIN_TEXT_LC,
+                        "mono accent {:?} must remain legible on canvas",
+                        mono
+                    );
+                    assert!(
+                        apca(theme.accent_bg(), ground) >= MIN_TEXT_LC,
+                        "mono accent_bg {:?} must remain legible on canvas",
+                        mono
+                    );
+                }
+            }
+        }
     }
 }

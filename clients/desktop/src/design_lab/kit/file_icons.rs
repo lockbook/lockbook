@@ -246,7 +246,7 @@ fn get_or_rasterize(
     ctx.data_mut(|d| {
         let mut cache = d.get_temp::<FileIconCache>(cache_id).unwrap_or_default();
         // Bound cache growth if user sweeps through many themes/accents
-        if cache.textures.len() > 256 {
+        if cache.textures.len() > 512 {
             cache.textures.clear();
         }
         cache.textures.insert(key, handle);

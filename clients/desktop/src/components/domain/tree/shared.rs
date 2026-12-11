@@ -174,6 +174,11 @@ fn paint_shared_row(
     let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
     let any_menu = ds::is_any_popup_open(ui.ctx());
 
+    let eff_color = app.session.ready().and_then(|r| {
+        let files = r.workspace.files.read().unwrap();
+        ds::effective_file_color(&*files, &app.settings.local_file_colors, row.id)
+    });
+    let row_ds = ds.with_file_color(eff_color);
     let state = if menu_open { FileRowState::ContextTarget } else { FileRowState::Rest };
     let icon = ds::file_icon_for(&row.name, row.is_folder, expanded);
     let indent_px = row.depth as f32 * ds.file.tree_indent.pts();
@@ -182,7 +187,7 @@ fn paint_shared_row(
         workspace_rs::workspace::ThreadBadge::None,
         |r| r.workspace.thread_badge(row.id),
     );
-    let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &row.name)
+    let mut fr = FileRow::new(&row_ds.cs, ds.btn, ds.file, icon, &row.name)
         .ground(SurfaceGround::Canvas)
         .indent(indent_px)
         .thread_badge(badge)

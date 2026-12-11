@@ -32,6 +32,8 @@ pub struct Settings {
     pub pinned_folders: Vec<lb::Uuid>,
     /// Local archive fallback for legacy v1/v2 metas (v3 metas persist `is_archived` natively).
     pub local_archived: BTreeSet<lb::Uuid>,
+    /// Local color fallback for legacy v1/v2 metas (v3 metas persist `color` natively).
+    pub local_file_colors: BTreeMap<lb::Uuid, lb::model::file::FileColor>,
     /// User keyboard shortcut overrides (`None` unbinds a default).
     pub keymap: BTreeMap<CommandId, Option<KeyChord>>,
     pub zen_mode: bool, // hide side panel and maximize the content workspace
@@ -107,6 +109,7 @@ impl Default for Settings {
             show_formatting_bar: false,
             pinned_folders: Vec::new(),
             local_archived: BTreeSet::new(),
+            local_file_colors: BTreeMap::new(),
             keymap: BTreeMap::new(),
             path: "".to_string(),
             zen_mode: false,
@@ -174,5 +177,26 @@ mod tests {
         assert!(loaded.show_formatting_bar);
         assert_eq!(loaded.pinned_folders, vec![folder_id]);
         assert_eq!(loaded.keymap, keymap);
+    }
+
+    #[test]
+    fn local_file_colors_default_empty_and_round_trip() {
+        use lb::model::file::FileColor;
+
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.local_file_colors.is_empty());
+
+        let eng = lb::Uuid::new_v4();
+        let secrets = lb::Uuid::new_v4();
+        let mono = lb::Uuid::new_v4();
+        let mut colors = BTreeMap::new();
+        colors.insert(eng, FileColor::Cyan);
+        colors.insert(secrets, FileColor::Red);
+        colors.insert(mono, FileColor::Mono);
+
+        let saved = Settings { local_file_colors: colors.clone(), ..Default::default() };
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.local_file_colors, colors);
     }
 }

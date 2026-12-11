@@ -4,8 +4,11 @@
 //!
 //! Hidden completely when no documents are pinned.
 
+use std::collections::BTreeMap;
+
 use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 use lb::Uuid;
+use lb::model::file::FileColor;
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::style::file_row::CRUMB_SEP;
 use workspace_rs::style::{display_file_name, home_crumb};
@@ -36,12 +39,16 @@ struct PinRow {
     folder: Option<String>,
     saved_share: bool,
     thread_badge: ThreadBadge,
+    effective_color: Option<FileColor>,
+    explicit_color: Option<FileColor>,
+    inherited_from: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn show(
-    ui: &mut Ui, ds: &DesktopDs, files: &impl FilesExt, pinned: &[Uuid], active_id: Option<Uuid>,
-    accent_sel: bool, me: &str, badge_for: impl Fn(Uuid) -> ThreadBadge,
+    ui: &mut Ui, ds: &DesktopDs, files: &impl FilesExt, local_colors: &BTreeMap<Uuid, FileColor>,
+    pinned: &[Uuid], active_id: Option<Uuid>, accent_sel: bool, me: &str,
+    badge_for: impl Fn(Uuid) -> ThreadBadge,
     sidebar_focused: &mut bool, queue: &mut Vec<Action>,
 ) {
     let mut rows: Vec<PinRow> = pinned
@@ -59,6 +66,9 @@ pub fn show(
                 folder: None,
                 saved_share: is_saved_share(f, files.get_by_id(f.parent), me),
                 thread_badge: badge_for(*id),
+                effective_color: ds::effective_file_color(files, local_colors, *id),
+                explicit_color: ds::own_file_color(f, local_colors),
+                inherited_from: ds::inherited_color_source_name(files, local_colors, *id),
             })
         })
         .collect();
@@ -146,8 +156,9 @@ fn paint_pin_row(
         FileRowState::Rest
     };
 
+    let row_ds = ds.with_file_color(row.effective_color);
     let icon = ds::file_icon_for(&row.name, row.is_folder, false);
-    let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &row.name)
+    let mut fr = FileRow::new(&row_ds.cs, ds.btn, ds.file, icon, &row.name)
         .ground(ds.sidebar_ground())
         .thread_badge(row.thread_badge)
         .state(state)
@@ -199,43 +210,47 @@ fn paint_pin_row(
     }
 
     if ds::is_popup_open(ui.ctx(), menu_id) {
-        let entries = build_pin_menu_entries(row.saved_share);
+        let entries = build_pin_menu_entries(ds, row);
         if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
-            match cmd {
-                "open" => {
-                    if row.is_folder {
-                        queue.push(A::OpenFolder(row.id));
-                    } else {
-                        queue.push(A::OpenFile(row.id));
+            if let Some(color) = ds::parse_file_color_menu_cmd(cmd) {
+                queue.push(A::SetFileColor(vec![row.id], color));
+            } else {
+                match cmd {
+                    "open" => {
+                        if row.is_folder {
+                            queue.push(A::OpenFolder(row.id));
+                        } else {
+                            queue.push(A::OpenFile(row.id));
+                        }
                     }
-                }
-                "open_tab" => {
-                    if row.is_folder {
-                        queue.push(A::OpenFolderNewTab(row.id));
-                    } else {
-                        queue.push(A::OpenFileNewTab(row.id));
+                    "open_tab" => {
+                        if row.is_folder {
+                            queue.push(A::OpenFolderNewTab(row.id));
+                        } else {
+                            queue.push(A::OpenFileNewTab(row.id));
+                        }
                     }
+                    "create" => queue.push(A::OpenCreate {
+                        folder: None,
+                        alongside: Some(row.id),
+                        is_folder: false,
+                    }),
+                    "rename" => queue.push(A::OpenRename(row.id)),
+                    "unpin" => queue.push(A::TogglePin(row.id)),
+                    "move" => queue.push(A::OpenMove(vec![row.id])),
+                    "duplicate" => queue.push(A::Duplicate(vec![row.id])),
+                    "share" => queue.push(A::OpenShare(row.id)),
+                    "copy_link" => queue.push(A::CopyLink(Place::new(Destination::File(row.id)))),
+                    "export" => queue.push(A::Export(vec![row.id])),
+                    "delete" => queue.push(A::OpenDelete(vec![row.id])),
+                    _ => {}
                 }
-                "create" => queue.push(A::OpenCreate {
-                    folder: None,
-                    alongside: Some(row.id),
-                    is_folder: false,
-                }),
-                "rename" => queue.push(A::OpenRename(row.id)),
-                "unpin" => queue.push(A::TogglePin(row.id)),
-                "move" => queue.push(A::OpenMove(vec![row.id])),
-                "duplicate" => queue.push(A::Duplicate(vec![row.id])),
-                "share" => queue.push(A::OpenShare(row.id)),
-                "copy_link" => queue.push(A::CopyLink(Place::new(Destination::File(row.id)))),
-                "export" => queue.push(A::Export(vec![row.id])),
-                "delete" => queue.push(A::OpenDelete(vec![row.id])),
-                _ => {}
             }
         }
     }
 }
 
-fn build_pin_menu_entries(saved_share: bool) -> Vec<MenuEntry> {
+fn build_pin_menu_entries(ds: &DesktopDs, row: &PinRow) -> Vec<MenuEntry> {
     vec![
         MenuEntry::item("open", Some(phosphor::ARROW_SQUARE_OUT), true, "Open", None),
         MenuEntry::item("open_tab", Some(phosphor::APP_WINDOW), false, "Open in New Tab", None),
@@ -247,11 +262,18 @@ fn build_pin_menu_entries(saved_share: bool) -> Vec<MenuEntry> {
         MenuEntry::item("move", Some(phosphor::FOLDERS), false, "Move…", None),
         MenuEntry::item("duplicate", Some(phosphor::COPY), false, "Duplicate", None),
         MenuEntry::Separator,
+        ds::file_color_menu_entry(
+            &ds.cs,
+            row.explicit_color,
+            row.explicit_color.is_some(),
+            row.inherited_from.as_deref(),
+        ),
+        MenuEntry::Separator,
         MenuEntry::item("share", Some(phosphor::USERS), true, "Share…", None),
         MenuEntry::item("copy_link", Some(phosphor::LINK), false, "Copy Link", None),
         MenuEntry::item("export", Some(phosphor::DOWNLOAD_SIMPLE), false, "Export…", None),
         MenuEntry::Separator,
-        if saved_share {
+        if row.saved_share {
             MenuEntry::item(
                 "delete",
                 Some(phosphor::FOLDER_MINUS),

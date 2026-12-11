@@ -339,6 +339,7 @@ struct FolderCandidate {
     parent_trail: String,
     search_text: String,
     is_root: bool,
+    effective_color: Option<lb::model::file::FileColor>,
 }
 
 /// M1 Fuzzy Destination Palette — reuses `⌘K` muscle memory for Move & filing incoming shares,
@@ -412,6 +413,7 @@ fn show_fuzzy_destination_palette(
                     parent_trail: String::new(),
                     search_text: "home root".to_owned(),
                     is_root: true,
+                    effective_color: None,
                 });
             } else {
                 let raw = files.path(f.id);
@@ -428,12 +430,15 @@ fn show_fuzzy_destination_palette(
                 } else {
                     segs.join(" / ")
                 };
+                let effective_color =
+                    ds::effective_file_color(&*files, &app.settings.local_file_colors, f.id);
                 folders.push(FolderCandidate {
                     id: f.id,
                     label,
                     parent_trail,
                     search_text,
                     is_root: false,
+                    effective_color,
                 });
             }
         }
@@ -598,7 +603,8 @@ fn show_fuzzy_destination_palette(
                                 if cand.is_root {
                                     ds::paint_lockbook_mark(ui, &ds, icon_center, 15.0, !is_sel);
                                 } else {
-                                    let variant = if is_sel {
+                                    let cand_ds = ds.with_file_color(cand.effective_color);
+                                    let variant = if is_sel || cand.effective_color.is_some() {
                                         FileIconVariant::LayeredSvg
                                     } else {
                                         FileIconVariant::LayeredSvgNeutral
@@ -610,7 +616,7 @@ fn show_fuzzy_destination_palette(
                                         FileIcon::Folder,
                                         variant,
                                         el.file_icon_palette,
-                                        &ds.cs,
+                                        &cand_ds.cs,
                                     );
                                 }
 

@@ -370,6 +370,8 @@ pub enum Action {
     ArchiveFiles(Vec<Uuid>),
     /// Restore archived files/folders back to their original location.
     UnarchiveFiles(Vec<Uuid>),
+    /// Set (`Some`) or clear/inherit (`None`) explicit file/folder color.
+    SetFileColor(Vec<Uuid>, Option<lb::model::file::FileColor>),
     OpenShare(Uuid),
     /// Field text already on `Modal::Share.query`; stage commas + local-known stamp.
     ShareQuery,
@@ -637,6 +639,7 @@ impl Action {
             Self::ConfirmDelete => "ConfirmDelete",
             Self::ArchiveFiles(_) => "ArchiveFiles",
             Self::UnarchiveFiles(_) => "UnarchiveFiles",
+            Self::SetFileColor(_, _) => "SetFileColor",
             Self::OpenShare(_) => "OpenShare",
             Self::ShareQuery => "ShareQuery",
             Self::ShareMode(_) => "ShareMode",

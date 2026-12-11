@@ -30,7 +30,7 @@ use egui::{
     pos2, vec2,
 };
 use lb::Uuid;
-use lb::model::file::ShareMode;
+use lb::model::file::{FileColor, ShareMode};
 use lb::model::file_metadata::FileType;
 use lb::search::{PathSearcher, SearchFilter};
 use workspace_rs::file_cache::FilesExt;
@@ -50,7 +50,7 @@ use crate::components::ds::{
     kit::space::Space as DsSpace,
     kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
-use crate::components::{STROKE_HAIRLINE, claim, display_file_name, phosphor, place_at};
+use crate::components::{STROKE_HAIRLINE, ThemeExt, claim, display_file_name, phosphor, place_at};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
 use crate::shell::commands::{
@@ -187,9 +187,10 @@ impl FolderViewState {
 }
 
 /// Paint the unified Folder / Recents / Shared / Mixed Search tab inside `rect`.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, search_state: SearchState,
-    queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
+    search_state: SearchState, queue: &mut Vec<Action>,
 ) {
     ui.painter().rect_filled(rect, 0.0, ds.cs.neutral.app_bg());
 
@@ -271,6 +272,7 @@ pub fn show(
             paint_single_horizon_header(
                 app,
                 ui,
+                global_ds,
                 ds,
                 nav_search_kbd.as_deref(),
                 row_r,
@@ -321,6 +323,7 @@ pub fn show(
         show_mixed_search_stage(
             app,
             ui,
+            global_ds,
             ds,
             body_rect,
             search_edit_id.with("edit"),
@@ -341,13 +344,23 @@ pub fn show(
         }
         match next_state.browse {
             BrowseMode::Folder => {
-                show_folder_browse(app, ui, ds, body_rect, folder_id, root_id, &mut next_state, queue);
+                show_folder_browse(
+                    app,
+                    ui,
+                    global_ds,
+                    ds,
+                    body_rect,
+                    folder_id,
+                    root_id,
+                    &mut next_state,
+                    queue,
+                );
             }
             BrowseMode::Recents => {
-                show_recents_browse(app, ui, ds, body_rect, root_id, queue);
+                show_recents_browse(app, ui, global_ds, ds, body_rect, root_id, queue);
             }
             BrowseMode::Shared => {
-                show_shared_browse(app, ui, ds, body_rect, root_id, queue);
+                show_shared_browse(app, ui, global_ds, ds, body_rect, root_id, queue);
             }
         }
     }
@@ -498,15 +511,28 @@ fn paint_split_new_button(
 /// When `stacked` is true (narrow viewport), search drops cleanly onto row 2.
 #[allow(clippy::too_many_arguments)]
 fn paint_single_horizon_header(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, nav_search_kbd: Option<&str>, rect: Rect,
-    stacked: bool, host_id: Id, state: &mut SearchState, folder_id: Uuid, is_root: bool,
-    title: &str, queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs,
+    nav_search_kbd: Option<&str>, rect: Rect, stacked: bool, host_id: Id, state: &mut SearchState,
+    folder_id: Uuid, is_root: bool, title: &str, queue: &mut Vec<Action>,
 ) {
     let row1_h = 34.0;
     let cy = rect.top() + row1_h * 0.5;
     let mut tx = rect.left();
-    if state.browse == BrowseMode::Folder && is_root {
-        ds::paint_lockbook_mark(ui, ds, pos2(tx + 11.0, cy), 22.0, false);
+    if state.browse == BrowseMode::Folder {
+        if is_root {
+            ds::paint_lockbook_mark(ui, global_ds, pos2(tx + 11.0, cy), 22.0, false);
+        } else {
+            paint_vault_icon(
+                ui,
+                pos2(tx + 11.0, cy),
+                22.0,
+                FileIcon::Folder,
+                ds.el(),
+                &ds.cs,
+                false,
+                None,
+            );
+        }
         tx += 30.0;
     }
 
@@ -817,18 +843,22 @@ struct FolderEntry {
     pinned: bool,
     shared: bool,
     child_count: usize,
+    effective_color: Option<FileColor>,
+    explicit_color: Option<FileColor>,
+    inherited_from: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn show_folder_browse(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, folder_id: Uuid, root_id: Uuid,
-    _state: &mut SearchState, queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
+    folder_id: Uuid, root_id: Uuid, _state: &mut SearchState, queue: &mut Vec<Action>,
 ) {
     let (mut subfolders, mut docs, readme_id) = {
         let Some(ready) = app.session.ready() else {
             return;
         };
         let files = ready.workspace.files.read().unwrap();
+        let local = &app.settings.local_file_colors;
         let mut subs = Vec::new();
         let mut docs = Vec::new();
         let mut readme = None;
@@ -855,6 +885,9 @@ fn show_folder_browse(
                 pinned,
                 shared,
                 child_count,
+                effective_color: ds::effective_file_color(&*files, local, f.id),
+                explicit_color: ds::own_file_color(f, local),
+                inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
             };
             if f.is_folder() {
                 subs.push(entry);
@@ -908,7 +941,7 @@ fn show_folder_browse(
 
                         // Soft 3-column subfolder tiles above files in A–Z mode
                         if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
-                            paint_folder_chips(app, ui, ds, inner_w, &subfolders, queue);
+                            paint_folder_chips(app, ui, global_ds, ds, inner_w, &subfolders, queue);
                             painted_any = true;
                         }
 
@@ -938,7 +971,8 @@ fn show_folder_browse(
                                             ui.add_space(section_gap);
                                         }
                                         paint_card_grid(
-                                            app, ui, ds, inner_w, &grid_docs, None, queue,
+                                            app, ui, global_ds, ds, inner_w, &grid_docs, None,
+                                            queue,
                                         );
                                     }
                                 }
@@ -946,14 +980,16 @@ fn show_folder_browse(
                                     if painted_any {
                                         ui.add_space(section_gap);
                                     }
-                                    paint_file_list(app, ui, ds, inner_w, &docs, None, queue);
+                                    paint_file_list(
+                                        app, ui, global_ds, ds, inner_w, &docs, None, queue,
+                                    );
                                 }
                             }
                         } else if sort == FolderSort::Recent && !subfolders.is_empty() {
                             if painted_any {
                                 ui.add_space(section_gap);
                             }
-                            paint_folder_chips(app, ui, ds, inner_w, &subfolders, queue);
+                            paint_folder_chips(app, ui, global_ds, ds, inner_w, &subfolders, queue);
                         }
 
                         let _ = (&mut subfolders, &mut docs);
@@ -1036,10 +1072,23 @@ fn paint_inline_readme(
         pos2(content_x, head_r.bottom() + 6.0),
         pos2(card_r.right(), card_r.bottom()),
     );
+    let readme_color = app.session.ready().and_then(|r| {
+        let files = r.workspace.files.read().unwrap();
+        ds::effective_file_color(&*files, &app.settings.local_file_colors, readme_id)
+    });
     if let Some(ready) = app.session.ready_mut() {
+        let saved = readme_color.map(|c| {
+            let s = ui.ctx().get_lb_theme();
+            ui.ctx()
+                .set_lb_theme(s.with_accent(ds::palette_from_file_color(c)));
+            s
+        });
         let _ = place_at(ui, body_r, Layout::top_down(Align::Min), |ui| {
             let _ = ready.workspace.show_card_preview(ui, readme_id);
         });
+        if let Some(s) = saved {
+            ui.ctx().set_lb_theme(s);
+        }
     }
     let fade_r = Rect::from_min_max(
         pos2(content_x, (card_r.bottom() - 24.0).max(body_r.top())),
@@ -1048,9 +1097,10 @@ fn paint_inline_readme(
     paint_bottom_fade(ui.painter(), fade_r, body_bg);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_folder_chips(
-    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, max_w: f32, folders: &[FolderEntry],
-    queue: &mut Vec<Action>,
+    app: &ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, max_w: f32,
+    folders: &[FolderEntry], queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
     let cols = if max_w >= 540.0 { 3 } else if max_w >= 320.0 { 2 } else { 1 };
@@ -1084,13 +1134,14 @@ fn paint_folder_chips(
         ui.painter().rect_filled(r, CornerRadius::same(10), fill);
 
         let cy = r.center().y;
+        let item_ds = global_ds.with_file_color(f.effective_color);
         paint_vault_icon(
             ui,
             pos2(r.left() + 24.0, cy),
             20.0,
             FileIcon::Folder,
             ds.el(),
-            &ds.cs,
+            &item_ds.cs,
             false,
             None,
         );
@@ -1178,9 +1229,21 @@ fn paint_folder_chips(
             cmds.extend(file_lifecycle_commands(
                 f.id, &f.name, true, false, false, f.pinned, true, false, None,
             ));
-            let entries = commands_to_menu_entries(&cmds, &keymap);
-            if let Some(cmd_id) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
-                if let Some(act) = action_for_menu_id(&cmds, cmd_id) {
+            let mut entries = commands_to_menu_entries(&cmds, &keymap);
+            ds::insert_color_swatches_before(
+                &mut entries,
+                CommandId::FileShare.as_str(),
+                ds::file_color_menu_entry(
+                    &global_ds.cs,
+                    f.explicit_color,
+                    f.explicit_color.is_some(),
+                    f.inherited_from.as_deref(),
+                ),
+            );
+            if let Some(cmd_id) = ds::show_popup_menu(ui.ctx(), global_ds, menu_id, 196.0, &entries) {
+                if let Some(color) = ds::parse_file_color_menu_cmd(cmd_id) {
+                    queue.push(A::SetFileColor(vec![f.id], color));
+                } else if let Some(act) = action_for_menu_id(&cmds, cmd_id) {
                     queue.push(act);
                 }
             }
@@ -1198,9 +1261,10 @@ struct CardExtra {
     from_user: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_card_grid(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, max_w: f32, items: &[FolderEntry],
-    extras: Option<&HashMap<Uuid, CardExtra>>, queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, max_w: f32,
+    items: &[FolderEntry], extras: Option<&HashMap<Uuid, CardExtra>>, queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
     let cols = if max_w >= 420.0 { 2 } else { 1 };
@@ -1269,6 +1333,7 @@ fn paint_card_grid(
             CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 },
             vp_bg,
         );
+        let item_ds = global_ds.with_file_color(item.effective_color);
         let painted_live = if let Some(ready) = app.session.ready_mut() {
             let content_vp = if is_visual_media {
                 vp_r.shrink(1.0)
@@ -1278,9 +1343,18 @@ fn paint_card_grid(
                     pos2(vp_r.right() - 14.0, vp_r.bottom()),
                 )
             };
+            let saved = item.effective_color.map(|c| {
+                let s = ui.ctx().get_lb_theme();
+                ui.ctx()
+                    .set_lb_theme(s.with_accent(ds::palette_from_file_color(c)));
+                s
+            });
             let (ok, _) = place_at(ui, content_vp, Layout::top_down(Align::Min), |ui| {
                 ready.workspace.show_card_preview(ui, item.id)
             });
+            if let Some(s) = saved {
+                ui.ctx().set_lb_theme(s);
+            }
             ok
         } else {
             false
@@ -1292,7 +1366,7 @@ fn paint_card_grid(
             );
             paint_bottom_fade(ui.painter(), fade_r, vp_bg);
         } else if !painted_live {
-            paint_vault_icon(ui, vp_r.center(), 26.0, icon, ds.el(), &ds.cs, false, None);
+            paint_vault_icon(ui, vp_r.center(), 26.0, icon, ds.el(), &item_ds.cs, false, None);
         }
 
         // Allocate the card's click interaction *after* `show_card_preview` so internal
@@ -1400,7 +1474,7 @@ fn paint_card_grid(
             16.5,
             icon,
             ds.el(),
-            &ds.cs,
+            &item_ds.cs,
             false,
             None,
         );
@@ -1538,14 +1612,15 @@ fn paint_card_grid(
 
         if ds::is_popup_open(ui.ctx(), menu_id) {
             let unfiled = extra.is_some_and(|e| e.unfiled_share);
-            show_item_context_menu(ui, ds, &keymap, menu_id, item, unfiled, queue);
+            show_item_context_menu(ui, global_ds, &keymap, menu_id, item, unfiled, queue);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_file_list(
-    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, max_w: f32, items: &[FolderEntry],
-    extras: Option<&HashMap<Uuid, CardExtra>>, queue: &mut Vec<Action>,
+    app: &ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, max_w: f32,
+    items: &[FolderEntry], extras: Option<&HashMap<Uuid, CardExtra>>, queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
     let single_h = ds.file.density.single_height();
@@ -1581,13 +1656,14 @@ fn paint_file_list(
         let menu_id = Id::unique(("flist_menu", item.id));
         let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
         let icon = ds::file_icon_for(&item.name, item.is_folder, false);
+        let item_ds = global_ds.with_file_color(item.effective_color);
 
         let thread_badge = app
             .session
             .ready()
             .map_or(ThreadBadge::None, |r| r.workspace.thread_badge(item.id));
 
-        let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &item.name)
+        let mut fr = FileRow::new(&item_ds.cs, ds.btn, ds.file, icon, &item.name)
             .ground(SurfaceGround::Canvas)
             .pinned(item.pinned)
             .shared(item.shared)
@@ -1619,7 +1695,7 @@ fn paint_file_list(
         }
         if ds::is_popup_open(ui.ctx(), menu_id) {
             let unfiled = extra.is_some_and(|e| e.unfiled_share);
-            show_item_context_menu(ui, ds, &keymap, menu_id, item, unfiled, queue);
+            show_item_context_menu(ui, global_ds, &keymap, menu_id, item, unfiled, queue);
         }
     }
 }
@@ -1665,9 +1741,21 @@ fn show_item_context_menu(
         false,
         None,
     );
-    let entries = commands_to_menu_entries(&cmds, keymap);
+    let mut entries = commands_to_menu_entries(&cmds, keymap);
+    ds::insert_color_swatches_before(
+        &mut entries,
+        CommandId::FileShare.as_str(),
+        ds::file_color_menu_entry(
+            &ds.cs,
+            item.explicit_color,
+            item.explicit_color.is_some(),
+            item.inherited_from.as_deref(),
+        ),
+    );
     if let Some(cmd_id) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 200.0, &entries) {
-        if let Some(act) = action_for_menu_id(&cmds, cmd_id) {
+        if let Some(color) = ds::parse_file_color_menu_cmd(cmd_id) {
+            queue.push(A::SetFileColor(vec![item.id], color));
+        } else if let Some(act) = action_for_menu_id(&cmds, cmd_id) {
             queue.push(act);
         }
     }
@@ -1705,14 +1793,15 @@ fn paint_empty_folder(
 // ---------------------------------------------------------------------------
 
 fn show_recents_browse(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, root_id: Uuid,
-    queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
+    root_id: Uuid, queue: &mut Vec<Action>,
 ) {
     let (buckets, extras) = {
         let Some(ready) = app.session.ready() else {
             return;
         };
         let files = ready.workspace.files.read().unwrap();
+        let local = &app.settings.local_file_colors;
         let mut docs: Vec<(FolderEntry, i64, CardExtra)> = files
             .iter_files()
             .filter(|f| f.file_type == FileType::Document)
@@ -1729,6 +1818,9 @@ fn show_recents_browse(
                     pinned: is_pinned_item(app, f.id),
                     shared: !f.shares.is_empty(),
                     child_count: 0,
+                    effective_color: ds::effective_file_color(&*files, local, f.id),
+                    explicit_color: ds::own_file_color(f, local),
+                    inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
                 };
                 let extra = CardExtra {
                     crumb,
@@ -1823,10 +1915,16 @@ fn show_recents_browse(
                             paint_bucket_heading(ui, ds, inner_w, label, None);
                             match layout {
                                 FolderLayout::Grid => {
-                                    paint_card_grid(app, ui, ds, inner_w, items, Some(&extras), queue);
+                                    paint_card_grid(
+                                        app, ui, global_ds, ds, inner_w, items, Some(&extras),
+                                        queue,
+                                    );
                                 }
                                 FolderLayout::List => {
-                                    paint_file_list(app, ui, ds, inner_w, items, Some(&extras), queue);
+                                    paint_file_list(
+                                        app, ui, global_ds, ds, inner_w, items, Some(&extras),
+                                        queue,
+                                    );
                                 }
                             }
                             ui.add_space(6.0);
@@ -1843,8 +1941,8 @@ fn show_recents_browse(
 // ---------------------------------------------------------------------------
 
 fn show_shared_browse(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, root_id: Uuid,
-    queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
+    root_id: Uuid, queue: &mut Vec<Action>,
 ) {
     let dir = app.folder_view.shared_dir;
     let group = app.folder_view.shared_group;
@@ -1862,6 +1960,7 @@ fn show_shared_browse(
             .into_iter()
             .collect();
         let files = ready.workspace.files.read().unwrap();
+        let local = &app.settings.local_file_colors;
 
         let mut folders = Vec::new();
         let mut docs = Vec::new();
@@ -1888,6 +1987,9 @@ fn show_shared_browse(
                         pinned: is_pinned_item(app, f.id),
                         shared: true,
                         child_count: if f.is_folder() { files.children(f.id).len() } else { 0 },
+                        effective_color: ds::effective_file_color(&*files, local, f.id),
+                        explicit_color: ds::own_file_color(f, local),
+                        inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
                     };
                     ex_map.insert(
                         f.id,
@@ -1936,6 +2038,9 @@ fn show_shared_browse(
                         pinned: is_pinned_item(app, tfile.id),
                         shared: true,
                         child_count: if tfile.is_folder() { files.children(tfile.id).len() } else { 0 },
+                        effective_color: ds::effective_file_color(&*files, local, tfile.id),
+                        explicit_color: ds::own_file_color(tfile, local),
+                        inherited_from: ds::inherited_color_source_name(&*files, local, tfile.id),
                     };
                     ex_map.insert(
                         tfile.id,
@@ -1977,6 +2082,9 @@ fn show_shared_browse(
                         pinned: is_pinned_item(app, f.id),
                         shared: true,
                         child_count: if f.is_folder() { files.children(f.id).len() } else { 0 },
+                        effective_color: ds::effective_file_color(&*files, local, f.id),
+                        explicit_color: ds::own_file_color(f, local),
+                        inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
                     };
                     let people_lbl = if outgoing.len() <= 2 {
                         outgoing.join(", ")
@@ -2072,13 +2180,16 @@ fn show_shared_browse(
                                     .collect();
                                 paint_bucket_heading(ui, ds, inner_w, &format!("@{person}"), None);
                                 if !p_folders.is_empty() {
-                                    paint_folder_chips(app, ui, ds, inner_w, &p_folders, queue);
+                                    paint_folder_chips(
+                                        app, ui, global_ds, ds, inner_w, &p_folders, queue,
+                                    );
                                 }
                                 if !p_docs.is_empty() {
                                     match layout {
                                         FolderLayout::Grid => paint_card_grid(
                                             app,
                                             ui,
+                                            global_ds,
                                             ds,
                                             inner_w,
                                             &p_docs,
@@ -2088,6 +2199,7 @@ fn show_shared_browse(
                                         FolderLayout::List => paint_file_list(
                                             app,
                                             ui,
+                                            global_ds,
                                             ds,
                                             inner_w,
                                             &p_docs,
@@ -2100,13 +2212,16 @@ fn show_shared_browse(
                             }
                         } else {
                             if !folders.is_empty() {
-                                paint_folder_chips(app, ui, ds, inner_w, &folders, queue);
+                                paint_folder_chips(
+                                    app, ui, global_ds, ds, inner_w, &folders, queue,
+                                );
                             }
                             if !files_list.is_empty() {
                                 match layout {
                                     FolderLayout::Grid => paint_card_grid(
                                         app,
                                         ui,
+                                        global_ds,
                                         ds,
                                         inner_w,
                                         &files_list,
@@ -2116,6 +2231,7 @@ fn show_shared_browse(
                                     FolderLayout::List => paint_file_list(
                                         app,
                                         ui,
+                                        global_ds,
                                         ds,
                                         inner_w,
                                         &files_list,
@@ -2215,9 +2331,9 @@ fn paint_scope_divider(ui: &mut Ui, ds: &DesktopDs, width: f32, label: &str) {
 
 #[allow(clippy::too_many_arguments)]
 fn show_mixed_search_stage(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, search_edit_id: Id,
-    search_submitted: bool, state: &mut SearchState, root_id: Uuid, folder_id: Uuid,
-    folder_title: &str, queue: &mut Vec<Action>,
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
+    search_edit_id: Id, search_submitted: bool, state: &mut SearchState, root_id: Uuid,
+    folder_id: Uuid, folder_title: &str, queue: &mut Vec<Action>,
 ) {
     let query = state.query.trim().to_string();
     let is_scoped =
@@ -2433,6 +2549,7 @@ fn show_mixed_search_stage(
                             paint_search_result_group(
                                 app,
                                 ui,
+                                global_ds,
                                 ds,
                                 inner_w,
                                 &query,
@@ -2474,6 +2591,7 @@ fn show_mixed_search_stage(
                             paint_search_result_group(
                                 app,
                                 ui,
+                                global_ds,
                                 ds,
                                 inner_w,
                                 &query,
@@ -2507,20 +2625,26 @@ fn show_mixed_search_stage(
         if let Some(target) = flat.get(app.folder_view.selected_idx).cloned() {
             match target {
                 FlatSearchTarget::Folder(fid) => {
-                    paint_folder_mini_preview(app, ui, ds, prev_r, fid, &mut activate_now);
+                    paint_folder_mini_preview(app, ui, global_ds, ds, prev_r, fid, &mut activate_now);
                 }
                 FlatSearchTarget::File { id, range } => {
                     let head_r = Rect::from_min_size(prev_r.min, vec2(prev_r.width(), 34.0));
                     let content_r = Rect::from_min_max(pos2(prev_r.left(), head_r.bottom()), prev_r.max);
-                    let crumb = app
+                    let (crumb, preview_color) = app
                         .session
                         .ready()
                         .map(|r| {
                             let files = r.workspace.files.read().unwrap();
-                            files
+                            let c = files
                                 .get_by_id(id)
                                 .map(|f| parent_crumb_label(&*files, f.parent, root_id))
-                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            let col = ds::effective_file_color(
+                                &*files,
+                                &app.settings.local_file_colors,
+                                id,
+                            );
+                            (c, col)
                         })
                         .unwrap_or_default();
                     let (sh, m) = prepare_custom(
@@ -2564,9 +2688,18 @@ fn show_mixed_search_stage(
                         Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
                     );
                     if let Some(r) = app.session.ready_mut() {
+                        let saved = preview_color.map(|c| {
+                            let s = ui.ctx().get_lb_theme();
+                            ui.ctx()
+                                .set_lb_theme(s.with_accent(ds::palette_from_file_color(c)));
+                            s
+                        });
                         let _ = place_at(ui, content_r, Layout::top_down(Align::Min), |ui| {
                             r.workspace.show_preview_pane(ui);
                         });
+                        if let Some(s) = saved {
+                            ui.ctx().set_lb_theme(s);
+                        }
                     }
                 }
             }
@@ -2580,7 +2713,7 @@ fn show_mixed_search_stage(
 }
 
 fn paint_folder_mini_preview(
-    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, fid: Uuid,
+    app: &ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect, fid: Uuid,
     activate_now: &mut Option<(FlatSearchTarget, bool)>,
 ) {
     let (name, kids) = app
@@ -2588,14 +2721,22 @@ fn paint_folder_mini_preview(
         .ready()
         .map(|r| {
             let files = r.workspace.files.read().unwrap();
+            let local = &app.settings.local_file_colors;
             let name = files
                 .get_by_id(fid)
                 .map(|f| f.name.clone())
                 .unwrap_or_else(|| "Folder".into());
-            let mut kids: Vec<(Uuid, String, bool)> = files
+            let mut kids: Vec<(Uuid, String, bool, Option<FileColor>)> = files
                 .children(fid)
                 .into_iter()
-                .map(|f| (f.id, f.name.clone(), f.is_folder()))
+                .map(|f| {
+                    (
+                        f.id,
+                        f.name.clone(),
+                        f.is_folder(),
+                        ds::effective_file_color(&*files, local, f.id),
+                    )
+                })
                 .collect();
             kids.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase())));
             kids.truncate(14);
@@ -2636,17 +2777,18 @@ fn paint_folder_mini_preview(
         if kids.is_empty() {
             paint_role(ui, &ds.cs, TextRole::Ui, Ink::Tertiary, None, "Empty folder", inner.width(), 1);
         } else {
-            for (kid, kname, kfolder) in kids {
+            for (kid, kname, kfolder, kcolor) in kids {
                 let (rr, _) = ui.allocate_exact_size(vec2(inner.width(), 24.0), Sense::hover());
                 let icon = ds::file_icon_for(&kname, kfolder, false);
                 let icon_center = pos2(rr.left() + 11.0, rr.center().y);
+                let kid_ds = global_ds.with_file_color(kcolor);
                 paint_vault_icon(
                     ui,
                     icon_center,
                     14.5,
                     icon,
                     ds.el(),
-                    &ds.cs,
+                    &kid_ds.cs,
                     false,
                     None,
                 );
@@ -2721,11 +2863,25 @@ fn activate_search_target(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_search_result_group(
-    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, inner_w: f32, query: &str,
-    folder_hits: &[MixedFolderHit], file_hits: &[MixedFileHit], scope_label: Option<&str>,
-    right_hint: Option<&str>, show_split: bool, flat_cursor: &mut usize,
-    activate_now: &mut Option<(FlatSearchTarget, bool)>, salt: &str,
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, inner_w: f32,
+    query: &str, folder_hits: &[MixedFolderHit], file_hits: &[MixedFileHit],
+    scope_label: Option<&str>, right_hint: Option<&str>, show_split: bool,
+    flat_cursor: &mut usize, activate_now: &mut Option<(FlatSearchTarget, bool)>, salt: &str,
 ) {
+    let eff_colors: HashMap<Uuid, Option<FileColor>> = app
+        .session
+        .ready()
+        .map(|r| {
+            let files = r.workspace.files.read().unwrap();
+            let local = &app.settings.local_file_colors;
+            folder_hits
+                .iter()
+                .map(|fh| fh.id)
+                .chain(file_hits.iter().map(|f| f.id))
+                .map(|id| (id, ds::effective_file_color(&*files, local, id)))
+                .collect()
+        })
+        .unwrap_or_default();
     // 1) Matching Folder Chips
     if !folder_hits.is_empty() {
         let heading = match scope_label {
@@ -2784,13 +2940,14 @@ fn paint_search_result_group(
                 Stroke::new(1.0, stroke),
                 egui::StrokeKind::Inside,
             );
+            let fh_ds = global_ds.with_file_color(eff_colors.get(&fh.id).copied().flatten());
             paint_vault_icon(
                 ui,
                 pos2(r.left() + 17.0, r.center().y),
                 15.0,
                 FileIcon::Folder,
                 ds.el(),
-                &ds.cs,
+                &fh_ds.cs,
                 false,
                 None,
             );
@@ -2872,6 +3029,7 @@ fn paint_search_result_group(
             }
 
             let icon = ds::file_icon_for(&f.name, false, false);
+            let f_ds = global_ds.with_file_color(eff_colors.get(&f.id).copied().flatten());
             // Unified vertical spine across both 1-line and 2-line search results.
             let (icon_sz, icon_cx, tx) = (20.0, r.left() + 20.0, r.left() + 38.0);
             let icon_center = pos2(icon_cx, r.center().y);
@@ -2881,7 +3039,7 @@ fn paint_search_result_group(
                 icon_sz,
                 icon,
                 ds.el(),
-                &ds.cs,
+                &f_ds.cs,
                 false,
                 None,
             );

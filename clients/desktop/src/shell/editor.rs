@@ -7,8 +7,8 @@ use workspace_rs::search::BrowseMode;
 use workspace_rs::tab::{ContentState, Destination, TabContent};
 
 use crate::components::domain::{folder_view, object_bar, thread_view};
-use crate::components::ds::DesktopDs;
-use crate::components::{Theme, claim, place_at};
+use crate::components::ds::{self, DesktopDs};
+use crate::components::{Theme, ThemeExt, claim, place_at};
 use crate::settings::CollapsedSidebarStyle;
 
 use super::ShellApp;
@@ -53,11 +53,29 @@ pub fn show(
         }
     }
 
-    // Inspect the current first-class tab destination.
+    // Inspect the current first-class tab destination and resolve its effective
+    // hierarchical file/folder color (nearest colored ancestor wins; uncolored
+    // and Recents/Shared smart views stay on the user's global theme accent).
     let active_dest = app
         .session
         .ready()
         .and_then(|r| r.workspace.current_dest().cloned());
+    let active_color = app.session.ready().and_then(|r| {
+        let files = r.workspace.files.read().unwrap();
+        let id = match active_dest.as_ref()? {
+            Destination::File(id) => *id,
+            Destination::Search(st) if st.browse == BrowseMode::Folder => {
+                if st.scope_path.is_empty() {
+                    files.root().id
+                } else {
+                    files.by_path(&st.scope_path)?.id
+                }
+            }
+            _ => return None,
+        };
+        ds::effective_file_color(&*files, &app.settings.local_file_colors, id)
+    });
+    let content_ds = ds.with_file_color(active_color);
 
     // ── Case 1: Unified First-Class Folder / Recents / Shared / Mixed Search Tab ──
     if let Some(Destination::Search(search_state)) = active_dest {
@@ -96,10 +114,10 @@ pub fn show(
         let body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
 
         let mut scopes = std::mem::take(&mut app.command_scopes);
-        object_bar::show(app, ui, ds, bar_rect, target, &mut scopes, queue);
+        object_bar::show(app, ui, ds, &content_ds, bar_rect, target, &mut scopes, queue);
         app.command_scopes = scopes;
 
-        folder_view::show(app, ui, ds, body_rect, search_state, queue);
+        folder_view::show(app, ui, ds, &content_ds, body_rect, search_state, queue);
 
         let failures = if let Some(ready) = app.session.ready_mut() {
             let out = ready.workspace.end_host_frame(ui.ctx());
@@ -140,6 +158,7 @@ pub fn show(
             app,
             ui,
             ds,
+            &content_ds,
             bar_rect,
             object_bar::ObjectBarTarget::File(file_id),
             &mut scopes,
@@ -155,7 +174,7 @@ pub fn show(
         if let Some(ready) = app.session.ready_mut() {
             if let Some(tab) = ready.workspace.current_tab_mut() {
                 if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
-                    thread_view::show(ui, ds, thread, body_rect, col_pref, queue);
+                    thread_view::show(ui, &content_ds, thread, body_rect, col_pref, queue);
                 }
             }
         }
@@ -187,6 +206,7 @@ pub fn show(
             app,
             ui,
             ds,
+            &content_ds,
             bar_rect,
             object_bar::ObjectBarTarget::File(file_id),
             &mut scopes,
@@ -237,9 +257,21 @@ pub fn show(
             Vec::new()
         };
 
+        // Temporarily override workspace theme accent to the open file's effective
+        // color, restoring the user's global theme immediately after so global chrome,
+        // modals, sidebar, and subsequent frames always stay on the global accent.
+        let saved_theme = active_color.map(|c| {
+            let saved = ui.ctx().get_lb_theme();
+            ui.ctx()
+                .set_lb_theme(saved.with_accent(ds::palette_from_file_color(c)));
+            saved
+        });
         let (out, _) = place_at(ui, workspace_rect, Layout::top_down(Align::Min), |ui| {
             ready.workspace.show(ui)
         });
+        if let Some(saved) = saved_theme {
+            ui.ctx().set_lb_theme(saved);
+        }
 
         if !saved_events.is_empty() {
             ui.ctx().input_mut(|i| i.events.extend(saved_events));

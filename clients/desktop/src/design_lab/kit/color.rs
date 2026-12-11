@@ -343,6 +343,14 @@ impl ColorSystem {
         Self::derive(self.seed, mode)
     }
 
+    /// Zero-cost copy with a different active accent (all 6 chromatic scales
+    /// and `ink_accent` are already derived on `self`).
+    pub fn with_accent(&self, accent: Accent) -> Self {
+        let mut out = *self;
+        out.seed.accent = accent;
+        out
+    }
+
     pub fn scale(&self, hue: Hue) -> Scale12 {
         self.scales[hue.index()]
     }

@@ -1431,7 +1431,14 @@ impl MdEdit {
             }
             // Android Material You: `fg()` is colorPrimary in both modes.
             // `bright` is the washed primaryContainer in light.
-            let caret = if ui.ctx().os() == OperatingSystem::Android {
+            // Monochrome (`Black` / `White`): always use `neutral_fg()` so the
+            // caret never disappears against a dark canvas.
+            let caret = if ui.ctx().os() == OperatingSystem::Android
+                || matches!(
+                    theme.accent_hue,
+                    crate::theme::palette_v2::Palette::Black
+                        | crate::theme::palette_v2::Palette::White
+                ) {
                 theme.accent()
             } else {
                 theme.bright.get_color(theme.accent_hue)

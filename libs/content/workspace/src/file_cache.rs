@@ -316,6 +316,22 @@ impl FileCache {
         *self = cache;
     }
 
+    /// Optimistically update a cached file's color so UI renders immediately
+    /// while the background `MetadataChanged` rebuild catches up.
+    pub fn set_file_color_cached(&mut self, id: Uuid, color: Option<lb_rs::model::file::FileColor>) {
+        if let Some(&idx) = self.by_id.get(&id) {
+            self.rows[idx as usize].color = color;
+        }
+        if self.root.id == id {
+            self.root.color = color;
+        }
+        for sr in &mut self.shared_roots {
+            if sr.id == id {
+                sr.color = color;
+            }
+        }
+    }
+
     /// Keeps `files` current from here on: rebuilt off the lock when the
     /// tree changes, its note index read once something wants it. The
     /// workers stop with the cache.

@@ -5,7 +5,12 @@
 //! light/dark [`Mode`], plus shared product helpers for `Paper`-motion popup
 //! menus, matched tooltips, vault file icons, and sidebar section kickers.
 
+use std::collections::BTreeMap;
+
 use egui::{Area, Color32, Context, Id, Key, Order, Pos2, Rect, Response, Sense, Ui, pos2, vec2};
+use lb::Uuid;
+use lb::model::file::{File, FileColor};
+use workspace_rs::file_cache::FilesExt;
 use workspace_rs::show::DocType;
 use workspace_rs::theme::palette_v2::{Mode, Palette};
 
@@ -14,7 +19,7 @@ pub use crate::design_lab::kit;
 use kit::button::{ButtonStyle, CornerStyle, KbdStyle, PrimaryFill, SecondaryStyle, SurfaceGround};
 use kit::color::{Accent, ColorSystem, Hue, ThemeSeed};
 use kit::controls::{
-    ControlStyle, Ctl, MenuEntry, MenuIconStyle, MenuMotion, SettingsGroup, SwatchCue,
+    ControlStyle, Ctl, MenuEntry, MenuIconStyle, MenuMotion, MenuSwatch, SettingsGroup, SwatchCue,
     SwatchLayout, SwatchShape, ValueInk, measure_menu_height, menu_width, normalize_menu_entries,
     paint_menu_at,
 };
@@ -147,7 +152,7 @@ impl DesktopDs {
             motion_attack: MotionAttack::Smooth,
             press_feel: PressFeel::ColorOnly,
             stack_stagger: StackStagger::Relaxed,
-            file_icon_palette: FileIconPalette::PerType,
+            file_icon_palette: FileIconPalette::Accent,
             selection_border: SelectionBorder::None,
             glow_lift: GlowLift::Classic,
             surface: SurfaceStyle {
@@ -206,6 +211,197 @@ impl DesktopDs {
     pub const fn sidebar_ground(&self) -> SurfaceGround {
         self.sidebar.ground.surface_ground()
     }
+
+    /// Zero-cost copy with the active accent overridden.
+    pub fn with_accent(&self, accent: Accent) -> Self {
+        let mut out = *self;
+        out.cs = self.cs.with_accent(accent);
+        out
+    }
+
+    /// Copy with the active accent overridden by `color` when `Some`.
+    pub fn with_file_color(&self, color: Option<FileColor>) -> Self {
+        match color {
+            Some(c) => self.with_accent(accent_from_file_color(c)),
+            None => *self,
+        }
+    }
+}
+
+/// Ordered palette of all 7 user-selectable file/folder colors.
+pub const ALL_FILE_COLORS: [FileColor; 7] = [
+    FileColor::Mono,
+    FileColor::Red,
+    FileColor::Green,
+    FileColor::Yellow,
+    FileColor::Blue,
+    FileColor::Magenta,
+    FileColor::Cyan,
+];
+
+pub const fn file_color_name(color: FileColor) -> &'static str {
+    match color {
+        FileColor::Mono => "Mono",
+        FileColor::Red => "Red",
+        FileColor::Green => "Green",
+        FileColor::Yellow => "Yellow",
+        FileColor::Blue => "Blue",
+        FileColor::Magenta => "Magenta",
+        FileColor::Cyan => "Cyan",
+    }
+}
+
+pub const fn accent_from_file_color(color: FileColor) -> Accent {
+    match color {
+        FileColor::Mono => Accent::Ink,
+        FileColor::Red => Accent::Red,
+        FileColor::Green => Accent::Green,
+        FileColor::Yellow => Accent::Yellow,
+        FileColor::Blue => Accent::Blue,
+        FileColor::Magenta => Accent::Magenta,
+        FileColor::Cyan => Accent::Cyan,
+    }
+}
+
+pub const fn palette_from_file_color(color: FileColor) -> Palette {
+    match color {
+        FileColor::Mono => Palette::Black,
+        FileColor::Red => Palette::Red,
+        FileColor::Green => Palette::Green,
+        FileColor::Yellow => Palette::Yellow,
+        FileColor::Blue => Palette::Blue,
+        FileColor::Magenta => Palette::Magenta,
+        FileColor::Cyan => Palette::Cyan,
+    }
+}
+
+/// Effective color resolved for a file/folder together with the id that sets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedFileColor {
+    pub color: FileColor,
+    /// The item itself or its nearest colored ancestor.
+    pub source_id: Uuid,
+}
+
+/// Explicit color set directly on `file` (native v3 metadata, falling back to
+/// local desktop storage for legacy v1/v2 metas).
+pub fn own_file_color(file: &File, local: &BTreeMap<Uuid, FileColor>) -> Option<FileColor> {
+    file.color.or_else(|| local.get(&file.id).copied())
+}
+
+/// Walk `id -> parent -> ... -> root` and return the nearest explicitly colored
+/// item (self or ancestor), or `None` when uncolored all the way to root.
+pub fn resolve_file_color(
+    files: &impl FilesExt, local: &BTreeMap<Uuid, FileColor>, id: Uuid,
+) -> Option<ResolvedFileColor> {
+    let mut cur = id;
+    for _ in 0..256 {
+        let f = files.get_by_id(cur)?;
+        if let Some(color) = own_file_color(f, local) {
+            return Some(ResolvedFileColor { color, source_id: f.id });
+        }
+        if f.parent == f.id {
+            break;
+        }
+        cur = f.parent;
+    }
+    None
+}
+
+/// Effective hierarchical color for `id` (nearest colored ancestor wins; `None`
+/// falls back to the user's global theme accent).
+pub fn effective_file_color(
+    files: &impl FilesExt, local: &BTreeMap<Uuid, FileColor>, id: Uuid,
+) -> Option<FileColor> {
+    resolve_file_color(files, local, id).map(|r| r.color)
+}
+
+/// Display name of the nearest colored strict ancestor of `id`, if any (used for
+/// reset/inherit tooltips and Info Popover provenance).
+pub fn inherited_color_source_name(
+    files: &impl FilesExt, local: &BTreeMap<Uuid, FileColor>, id: Uuid,
+) -> Option<String> {
+    let f = files.get_by_id(id)?;
+    if f.parent == f.id {
+        return None;
+    }
+    let resolved = resolve_file_color(files, local, f.parent)?;
+    let src = files.get_by_id(resolved.source_id)?;
+    Some(if src.is_root() { "Home".to_string() } else { src.name.clone() })
+}
+
+pub const MENU_COLOR_MONO: &str = "file_color.mono";
+pub const MENU_COLOR_RED: &str = "file_color.red";
+pub const MENU_COLOR_GREEN: &str = "file_color.green";
+pub const MENU_COLOR_YELLOW: &str = "file_color.yellow";
+pub const MENU_COLOR_BLUE: &str = "file_color.blue";
+pub const MENU_COLOR_MAGENTA: &str = "file_color.magenta";
+pub const MENU_COLOR_CYAN: &str = "file_color.cyan";
+pub const MENU_COLOR_CLEAR: &str = "file_color.clear";
+
+const fn menu_color_id(color: FileColor) -> &'static str {
+    match color {
+        FileColor::Mono => MENU_COLOR_MONO,
+        FileColor::Red => MENU_COLOR_RED,
+        FileColor::Green => MENU_COLOR_GREEN,
+        FileColor::Yellow => MENU_COLOR_YELLOW,
+        FileColor::Blue => MENU_COLOR_BLUE,
+        FileColor::Magenta => MENU_COLOR_MAGENTA,
+        FileColor::Cyan => MENU_COLOR_CYAN,
+    }
+}
+
+/// Build the compact single-row color swatch strip for context menus (no label header).
+pub fn file_color_menu_entry(
+    cs: &ColorSystem, explicit: Option<FileColor>, can_clear: bool, inherited_from: Option<&str>,
+) -> MenuEntry {
+    let swatches = ALL_FILE_COLORS
+        .into_iter()
+        .map(|c| MenuSwatch {
+            id: menu_color_id(c),
+            color: cs.accent_scale(accent_from_file_color(c)).solid(),
+            label: file_color_name(c).to_string(),
+            selected: explicit == Some(c),
+        })
+        .collect();
+    let reset_tip = match (can_clear, inherited_from) {
+        (true, Some(parent)) => format!("Inherit from {parent}"),
+        (true, None) => "Reset to default".to_string(),
+        (false, Some(parent)) => format!("Inheriting from {parent}"),
+        (false, None) => "Default".to_string(),
+    };
+    MenuEntry::ColorSwatches { swatches, reset: Some((MENU_COLOR_CLEAR, reset_tip, can_clear)) }
+}
+
+/// Parse a `file_color.*` menu command id into `Some(Option<FileColor>)`
+/// (`Some(Some(c))` = set explicit color, `Some(None)` = clear/inherit, `None` = not a color cmd).
+pub fn parse_file_color_menu_cmd(cmd: &str) -> Option<Option<FileColor>> {
+    match cmd {
+        MENU_COLOR_MONO => Some(Some(FileColor::Mono)),
+        MENU_COLOR_RED => Some(Some(FileColor::Red)),
+        MENU_COLOR_GREEN => Some(Some(FileColor::Green)),
+        MENU_COLOR_YELLOW => Some(Some(FileColor::Yellow)),
+        MENU_COLOR_BLUE => Some(Some(FileColor::Blue)),
+        MENU_COLOR_MAGENTA => Some(Some(FileColor::Magenta)),
+        MENU_COLOR_CYAN => Some(Some(FileColor::Cyan)),
+        MENU_COLOR_CLEAR => Some(None),
+        _ => None,
+    }
+}
+
+/// Insert a separator-bounded [`MenuEntry::ColorSwatches`] row into `entries`
+/// right before the first matching item id (e.g. `"file.share"`), or at the end
+/// if none is found.
+pub fn insert_color_swatches_before(
+    entries: &mut Vec<MenuEntry>, before_id: &str, swatch_entry: MenuEntry,
+) {
+    let pos = entries
+        .iter()
+        .position(|e| matches!(e, MenuEntry::Item { id, .. } if *id == before_id))
+        .unwrap_or(entries.len());
+    entries.insert(pos, MenuEntry::Separator);
+    entries.insert(pos, swatch_entry);
+    entries.insert(pos, MenuEntry::Separator);
 }
 
 fn seed_for_family(family: ThemeFamily) -> ThemeSeed {
@@ -557,6 +753,108 @@ mod tests {
         assert_eq!(dark.controls.value_ink, ValueInk::Accent);
         assert_eq!(dark.scroll.bar, Scrollbar::OnHover);
         assert_eq!(dark.dnd.glow, DragGlowStyle::AmbientShadow);
+        assert_eq!(dark.el().file_icon_palette, FileIconPalette::Accent);
+        assert_eq!(light.el().file_icon_palette, FileIconPalette::Accent);
+    }
+
+    #[test]
+    fn nearest_colored_ancestor_wins_and_clears_cleanly() {
+        use lb::model::file_metadata::FileType;
+        use workspace_rs::file_cache::FileCache;
+
+        let mk = |id: Uuid, parent: Uuid, name: &str, ft: FileType, color: Option<FileColor>| File {
+            id,
+            parent,
+            name: name.into(),
+            file_type: ft,
+            last_modified: 0,
+            last_modified_by: "me".into(),
+            owner: "me".into(),
+            shares: Vec::new(),
+            size_bytes: 0,
+            color,
+            is_archived: false,
+        };
+
+        let root_id = Uuid::new_v4();
+        let eng_id = Uuid::new_v4();
+        let secrets_id = Uuid::new_v4();
+        let drafts_id = Uuid::new_v4();
+        let spec_id = Uuid::new_v4();
+        let key_id = Uuid::new_v4();
+        let scratch_id = Uuid::new_v4();
+        let root_note_id = Uuid::new_v4();
+
+        let root = mk(root_id, root_id, "me", FileType::Folder, None);
+        let mut cache = FileCache::from_owned_and_shared(
+            root.clone(),
+            [
+                root,
+                mk(eng_id, root_id, "Engineering", FileType::Folder, Some(FileColor::Cyan)),
+                mk(secrets_id, eng_id, "Secrets", FileType::Folder, Some(FileColor::Red)),
+                mk(drafts_id, eng_id, "Drafts", FileType::Folder, Some(FileColor::Mono)),
+                mk(spec_id, eng_id, "Spec.md", FileType::Document, None),
+                mk(key_id, secrets_id, "Keys.md", FileType::Document, None),
+                mk(scratch_id, drafts_id, "Scratch.md", FileType::Document, None),
+                mk(root_note_id, root_id, "Inbox.md", FileType::Document, None),
+            ],
+            [],
+        );
+        let mut local = BTreeMap::new();
+
+        // Uncolored root and root-level note fall back to None (user's global accent).
+        assert_eq!(effective_file_color(&cache, &local, root_id), None);
+        assert_eq!(effective_file_color(&cache, &local, root_note_id), None);
+
+        // Outer folder Cyan propagates to its uncolored descendant.
+        assert_eq!(
+            resolve_file_color(&cache, &local, spec_id),
+            Some(ResolvedFileColor { color: FileColor::Cyan, source_id: eng_id })
+        );
+        assert_eq!(
+            inherited_color_source_name(&cache, &local, spec_id).as_deref(),
+            Some("Engineering")
+        );
+
+        // Nested inner Red folder overrides outer Cyan for itself and its children.
+        assert_eq!(
+            resolve_file_color(&cache, &local, secrets_id),
+            Some(ResolvedFileColor { color: FileColor::Red, source_id: secrets_id })
+        );
+        assert_eq!(
+            resolve_file_color(&cache, &local, key_id),
+            Some(ResolvedFileColor { color: FileColor::Red, source_id: secrets_id })
+        );
+
+        // Nested explicit Mono overrides outer Cyan to Mono (Accent::Ink).
+        assert_eq!(
+            resolve_file_color(&cache, &local, drafts_id),
+            Some(ResolvedFileColor { color: FileColor::Mono, source_id: drafts_id })
+        );
+        assert_eq!(
+            resolve_file_color(&cache, &local, scratch_id),
+            Some(ResolvedFileColor { color: FileColor::Mono, source_id: drafts_id })
+        );
+
+        // Clearing Drafts' explicit color resumes inheriting Cyan from Engineering.
+        cache.set_file_color_cached(drafts_id, None);
+        assert_eq!(
+            resolve_file_color(&cache, &local, drafts_id),
+            Some(ResolvedFileColor { color: FileColor::Cyan, source_id: eng_id })
+        );
+        assert_eq!(
+            resolve_file_color(&cache, &local, scratch_id),
+            Some(ResolvedFileColor { color: FileColor::Cyan, source_id: eng_id })
+        );
+
+        // Local fallback applies when native file.color is None (legacy v1/v2 metas).
+        local.insert(root_note_id, FileColor::Green);
+        assert_eq!(
+            resolve_file_color(&cache, &local, root_note_id),
+            Some(ResolvedFileColor { color: FileColor::Green, source_id: root_note_id })
+        );
+        local.remove(&root_note_id);
+        assert_eq!(effective_file_color(&cache, &local, root_note_id), None);
     }
 
     #[test]

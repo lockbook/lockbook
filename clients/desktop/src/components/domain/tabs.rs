@@ -10,6 +10,7 @@ use egui::{
     scroll_area::ScrollBarVisibility, vec2,
 };
 use lb::Uuid;
+use lb::model::file::FileColor;
 use workspace_rs::file_cache::{FileCache, FilesExt};
 use workspace_rs::search::BrowseMode;
 use workspace_rs::tab::{Destination, Place};
@@ -100,6 +101,21 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                     });
                     let thread_badge = file_id
                         .map_or(ThreadBadge::None, |id| ready.workspace.thread_badge(id));
+                    let is_root_browse = matches!(
+                        &slot.place.dest,
+                        Destination::Search(st)
+                            if st.browse == BrowseMode::Folder && st.scope_path.is_empty()
+                    );
+                    let color_target =
+                        file_id.or_else(|| (!is_root_browse).then_some(folder_id).flatten());
+                    let local_colors = &app.settings.local_file_colors;
+                    let effective_color = color_target
+                        .and_then(|id| ds::effective_file_color(&*files, local_colors, id));
+                    let explicit_color = color_target
+                        .and_then(|id| files.get_by_id(id))
+                        .and_then(|f| ds::own_file_color(f, local_colors));
+                    let inherited_from = color_target
+                        .and_then(|id| ds::inherited_color_source_name(&*files, local_colors, id));
                     TabInfo {
                         idx: i,
                         title,
@@ -110,11 +126,10 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                         in_files,
                         note,
                         thread_badge,
-                        is_root_browse: matches!(
-                            &slot.place.dest,
-                            Destination::Search(st)
-                                if st.browse == BrowseMode::Folder && st.scope_path.is_empty()
-                        ),
+                        is_root_browse,
+                        effective_color,
+                        explicit_color,
+                        inherited_from,
                         place: slot.place.clone(),
                     }
                 })
@@ -374,6 +389,9 @@ struct TabInfo {
     note: bool,
     thread_badge: ThreadBadge,
     is_root_browse: bool,
+    effective_color: Option<FileColor>,
+    explicit_color: Option<FileColor>,
+    inherited_from: Option<String>,
     place: Place,
 }
 
@@ -392,6 +410,14 @@ fn apply_tab_out(queue: &mut Vec<Action>, tab: &TabInfo, out: TabOut) {
         return;
     }
     if let Some(cmd) = out.menu_cmd {
+        if let Some(color) = ds::parse_file_color_menu_cmd(cmd) {
+            let target =
+                tab.file_id.or_else(|| (!tab.is_root_browse).then_some(tab.folder_id).flatten());
+            if let Some(id) = target {
+                queue.push(A::SetFileColor(vec![id], color));
+            }
+            return;
+        }
         match cmd {
             "close" => queue.push(A::CloseTab(tab.idx)),
             "close_others" => queue.push(A::CloseOtherTabs(tab.idx)),
@@ -488,6 +514,7 @@ fn tab_button(
     let mut cx = body.left() + TAB_PAD_X;
     let icon_w = 14.0;
 
+    let tab_ds = ds.with_file_color(tab.effective_color);
     if tab.is_root_browse {
         ds::paint_lockbook_mark(ui, ds, pos2(cx + icon_w * 0.5, cy), 15.0, !active);
     } else {
@@ -501,7 +528,7 @@ fn tab_button(
                     14.5,
                     icon,
                     ds.el(),
-                    &ds.cs,
+                    &tab_ds.cs,
                     !active,
                     None,
                 );
@@ -530,7 +557,7 @@ fn tab_button(
                     14.5,
                     ds::kit::file_icons::FileIcon::Folder,
                     ds.el(),
-                    &ds.cs,
+                    &tab_ds.cs,
                     !active,
                     None,
                 );
@@ -638,7 +665,7 @@ fn tab_button(
 
     let mut menu_cmd = None;
     if ds::is_popup_open(ui.ctx(), menu_id) {
-        let entries = build_tab_menu(tab, tab_count, can_reopen, keymap);
+        let entries = build_tab_menu(ds, tab, tab_count, can_reopen, keymap);
         menu_cmd = ds::show_popup_menu(ui.ctx(), ds, menu_id, 210.0, &entries);
     }
 
@@ -650,7 +677,7 @@ fn tab_button(
 }
 
 fn build_tab_menu(
-    tab: &TabInfo, tab_count: usize, can_reopen: bool, keymap: &Keymap<'_>,
+    ds: &DesktopDs, tab: &TabInfo, tab_count: usize, can_reopen: bool, keymap: &Keymap<'_>,
 ) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     let close_kbd = keymap.label(CommandId::TabClose);
@@ -746,6 +773,13 @@ fn build_tab_menu(
             ));
         }
         entries.push(MenuEntry::Separator);
+        entries.push(ds::file_color_menu_entry(
+            &ds.cs,
+            tab.explicit_color,
+            tab.explicit_color.is_some(),
+            tab.inherited_from.as_deref(),
+        ));
+        entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::item(
             "share",
             Some(phosphor::USERS),
@@ -762,6 +796,14 @@ fn build_tab_menu(
             if tab.pinned { "Unpin Folder" } else { "Pin Folder" },
             pin_kbd.as_deref(),
         ));
+        entries.push(MenuEntry::Separator);
+        entries.push(ds::file_color_menu_entry(
+            &ds.cs,
+            tab.explicit_color,
+            tab.explicit_color.is_some(),
+            tab.inherited_from.as_deref(),
+        ));
+        entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::item("share", Some(phosphor::USERS), true, "Share…", None));
     }
 

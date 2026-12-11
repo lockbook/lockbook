@@ -5,10 +5,12 @@
 //! (`kit::chrome::paint_indent_guides`), uniform right-aligned hover actions,
 //! `Paper`-motion popup menus, and `HoverGlow` drag & drop (`kit::dnd`).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use egui::{Area, CursorIcon, DragAndDrop, Id, Order, PointerButton, Rect, Ui, pos2, vec2};
 use lb::Uuid;
+use lb::model::file::FileColor;
 use workspace_rs::file_cache::{FileCache, FilesExt};
 use workspace_rs::style::{FlatRow, flatten};
 use workspace_rs::tab::{Destination, Place};
@@ -344,10 +346,10 @@ fn root_drop_outline(view_screen: Rect, content_pad: f32) -> Option<Rect> {
 /// `Action::MoveInto` on release.
 #[allow(clippy::too_many_arguments)]
 fn finish_tree_drop(
-    ui: &Ui, ds: &DesktopDs, queue: &mut Vec<Action>, files: &FileCache, flat: &[FlatRow],
-    sticky_rows: &[StickyFlatRow], geom: &RowGeom, hits: &[DropHitRow], offset: f32,
-    view_screen: Rect, content_pad: f32, content_total: f32,
-    expanded: &std::collections::HashSet<Uuid>, root: Uuid,
+    ui: &Ui, ds: &DesktopDs, queue: &mut Vec<Action>, files: &FileCache,
+    local_colors: &BTreeMap<Uuid, FileColor>, flat: &[FlatRow], sticky_rows: &[StickyFlatRow],
+    geom: &RowGeom, hits: &[DropHitRow], offset: f32, view_screen: Rect, content_pad: f32,
+    content_total: f32, expanded: &std::collections::HashSet<Uuid>, root: Uuid,
 ) -> Option<Uuid> {
     let ctx = ui.ctx();
     let Some(payload) = DragAndDrop::payload::<DragIds>(ctx) else {
@@ -430,6 +432,7 @@ fn finish_tree_drop(
 
     // Floating `CompactPill` + `HoverGlow` preview following the pointer.
     if let Some(&first_id) = payload.0.first() {
+        let drag_ds = ds.with_file_color(ds::effective_file_color(files, local_colors, first_id));
         let (primary_name, primary_icon) = files
             .get_by_id(first_id)
             .map(|f| {
@@ -453,7 +456,7 @@ fn finish_tree_drop(
             .show(ctx, |ui| {
                 paint_drag_preview_card(
                     ui,
-                    &ds.cs,
+                    &drag_ds.cs,
                     ds.el(),
                     ds.dnd,
                     &drag_payload,
@@ -504,6 +507,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             ui,
             ds,
             &*files,
+            &app.settings.local_file_colors,
             &pins,
             active_id,
             app.sidebar_focused,
@@ -789,6 +793,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             ds,
             queue,
             &files,
+            &app.settings.local_file_colors,
             &flat,
             &sticky_rows,
             &geom,
@@ -877,17 +882,42 @@ fn paint_row(
     let expanded = ready.expanded.contains(&row.id);
     let pinned = crate::shell::ops::is_pinned_item(app, row.id);
     let multi = ready.selection_vec();
-    let (name, create_parent, is_shared, targets_are_saved_shares) = {
+    let (
+        name,
+        create_parent,
+        is_shared,
+        targets_are_saved_shares,
+        effective_color,
+        menu_explicit_color,
+        menu_can_clear,
+        menu_inherited_from,
+    ) = {
         let files = ready.workspace.files.read().unwrap();
         let Some(f) = files.get_by_id(row.id) else {
             return;
         };
+        let local_colors = &app.settings.local_file_colors;
         let parent = if row.is_folder { row.id } else { f.parent };
         let shared = !f.shares.is_empty();
         let targets =
             if multi.len() > 1 && multi.contains(&row.id) { &multi[..] } else { &[row.id][..] };
         let links = ids_are_saved_shares(&*files, targets, &ready.workspace.account.username);
-        (f.name.clone(), parent, shared, links)
+        let eff = ds::effective_file_color(&*files, local_colors, row.id);
+        let (explicit, can_clear, inherited_from) = if targets.len() == 1 {
+            let own = ds::own_file_color(f, local_colors);
+            let inh = ds::inherited_color_source_name(&*files, local_colors, row.id);
+            (own, own.is_some(), inh)
+        } else {
+            let owns: Vec<Option<FileColor>> = targets
+                .iter()
+                .map(|id| files.get_by_id(*id).and_then(|tf| ds::own_file_color(tf, local_colors)))
+                .collect();
+            let first = owns.first().copied().flatten();
+            let uniform = first.filter(|c| owns.iter().all(|o| *o == Some(*c)));
+            let any_set = owns.iter().any(Option::is_some);
+            (uniform, any_set, None)
+        };
+        (f.name.clone(), parent, shared, links, eff, explicit, can_clear, inherited_from)
     };
     let sync_dot = app.sync_dots.color_for(row.id, t);
     let thread_badge = ready.workspace.thread_badge(row.id);
@@ -911,8 +941,9 @@ fn paint_row(
     let indent_px = row.depth as f32 * ds.file.tree_indent.pts();
     let icon = ds::file_icon_for(&name, row.is_folder, expanded);
     let multi_sel = multi.len() > 1;
+    let row_ds = ds.with_file_color(effective_color);
 
-    let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, icon, &name)
+    let mut fr = FileRow::new(&row_ds.cs, ds.btn, ds.file, icon, &name)
         .ground(ds.sidebar_ground())
         .indent(indent_px)
         .content_inset(rctx.content_inset)
@@ -1055,61 +1086,74 @@ fn paint_row(
             if multi.len() > 1 && multi.contains(&row.id) { multi.clone() } else { vec![row.id] };
         let multi_targets = targets.len() > 1;
         let entries = build_tree_row_menu(
+            ds,
             row.is_folder,
             kids_empty,
             multi_targets,
             pinned,
             targets_are_saved_shares,
+            menu_explicit_color,
+            menu_can_clear,
+            menu_inherited_from.as_deref(),
         );
         if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
-            match cmd {
-                "open_folder" => queue.push(Action::OpenFolder(row.id)),
-                "open" => {
-                    queue.push(Action::OpenDocuments { ids: targets.clone(), new_tab: false })
-                }
-                "open_tab" => {
-                    queue.push(Action::OpenDocuments { ids: targets.clone(), new_tab: true })
-                }
-                "create" => {
-                    if row.is_folder {
-                        queue.push(Action::OpenCreate {
-                            folder: Some(row.id),
-                            alongside: None,
-                            is_folder: false,
-                        });
-                    } else {
-                        queue.push(Action::OpenCreate {
-                            folder: None,
-                            alongside: Some(row.id),
-                            is_folder: false,
-                        });
+            if let Some(color) = ds::parse_file_color_menu_cmd(cmd) {
+                queue.push(Action::SetFileColor(targets.clone(), color));
+            } else {
+                match cmd {
+                    "open_folder" => queue.push(Action::OpenFolder(row.id)),
+                    "open" => {
+                        queue.push(Action::OpenDocuments { ids: targets.clone(), new_tab: false })
                     }
-                }
-                "expand_all" => queue.push(Action::ExpandSubtree(row.id)),
-                "collapse_all" => queue.push(Action::CollapseSubtree(row.id)),
-                "rename" => queue.push(Action::OpenRename(row.id)),
-                "pin" => {
-                    if multi_targets {
-                        queue.push(Action::TogglePinMany(targets.clone()));
-                    } else {
-                        queue.push(Action::TogglePin(row.id));
+                    "open_tab" => {
+                        queue.push(Action::OpenDocuments { ids: targets.clone(), new_tab: true })
                     }
+                    "create" => {
+                        if row.is_folder {
+                            queue.push(Action::OpenCreate {
+                                folder: Some(row.id),
+                                alongside: None,
+                                is_folder: false,
+                            });
+                        } else {
+                            queue.push(Action::OpenCreate {
+                                folder: None,
+                                alongside: Some(row.id),
+                                is_folder: false,
+                            });
+                        }
+                    }
+                    "expand_all" => queue.push(Action::ExpandSubtree(row.id)),
+                    "collapse_all" => queue.push(Action::CollapseSubtree(row.id)),
+                    "rename" => queue.push(Action::OpenRename(row.id)),
+                    "pin" => {
+                        if multi_targets {
+                            queue.push(Action::TogglePinMany(targets.clone()));
+                        } else {
+                            queue.push(Action::TogglePin(row.id));
+                        }
+                    }
+                    "move" => queue.push(Action::OpenMove(targets.clone())),
+                    "duplicate" => queue.push(Action::Duplicate(targets.clone())),
+                    "share" => queue.push(Action::OpenShare(row.id)),
+                    "copy_link" => {
+                        queue.push(Action::CopyLink(Place::new(Destination::File(row.id))))
+                    }
+                    "export" => queue.push(Action::Export(targets.clone())),
+                    "archive" => queue.push(Action::ArchiveFiles(targets.clone())),
+                    "delete" => queue.push(Action::OpenDelete(targets.clone())),
+                    _ => {}
                 }
-                "move" => queue.push(Action::OpenMove(targets.clone())),
-                "duplicate" => queue.push(Action::Duplicate(targets.clone())),
-                "share" => queue.push(Action::OpenShare(row.id)),
-                "copy_link" => queue.push(Action::CopyLink(Place::new(Destination::File(row.id)))),
-                "export" => queue.push(Action::Export(targets.clone())),
-                "archive" => queue.push(Action::ArchiveFiles(targets.clone())),
-                "delete" => queue.push(Action::OpenDelete(targets.clone())),
-                _ => {}
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tree_row_menu(
-    is_folder: bool, kids_empty: bool, multi_sel: bool, pinned: bool, saved_share: bool,
+    ds: &DesktopDs, is_folder: bool, kids_empty: bool, multi_sel: bool, pinned: bool,
+    saved_share: bool, explicit_color: Option<FileColor>, can_clear_color: bool,
+    inherited_from: Option<&str>,
 ) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
     if is_folder && !multi_sel {
@@ -1171,6 +1215,13 @@ fn build_tree_row_menu(
     if !is_folder {
         entries.push(MenuEntry::item("duplicate", Some(phosphor::COPY), false, "Duplicate", None));
     }
+    entries.push(MenuEntry::Separator);
+    entries.push(ds::file_color_menu_entry(
+        &ds.cs,
+        explicit_color,
+        can_clear_color,
+        inherited_from,
+    ));
     entries.push(MenuEntry::Separator);
     if !multi_sel {
         entries.push(MenuEntry::item("share", Some(phosphor::USERS), true, "Share…", None));

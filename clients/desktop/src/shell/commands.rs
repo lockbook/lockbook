@@ -38,6 +38,7 @@ pub enum CommandId {
     FileArchive,
     FileDelete,
     FileNewAlongside,
+    FileSetColor,
 
     // ── Folder View ──
     FolderOpenParent,
@@ -126,7 +127,8 @@ impl CommandId {
             | Self::FileRevealInFiles
             | Self::FileArchive
             | Self::FileDelete
-            | Self::FileNewAlongside => "Files",
+            | Self::FileNewAlongside
+            | Self::FileSetColor => "Files",
             Self::FolderOpenParent
             | Self::FolderNewNote
             | Self::FolderNewFolder
@@ -169,6 +171,7 @@ impl CommandId {
             Self::FileArchive => "Archive",
             Self::FileDelete => "Delete permanently…",
             Self::FileNewAlongside => "New note alongside",
+            Self::FileSetColor => "Set color",
             Self::FolderOpenParent => "Open parent folder",
             Self::FolderNewNote => "New note in folder",
             Self::FolderNewFolder => "New folder",
@@ -212,6 +215,7 @@ impl CommandId {
             Self::FileArchive => "file.archive",
             Self::FileDelete => "file.delete",
             Self::FileNewAlongside => "file.new_alongside",
+            Self::FileSetColor => "file.set_color",
             Self::FolderOpenParent => "folder.open_parent",
             Self::FolderNewNote => "folder.new_note",
             Self::FolderNewFolder => "folder.new_folder",
