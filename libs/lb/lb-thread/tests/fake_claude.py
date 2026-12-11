@@ -78,7 +78,17 @@ def control(frame):
                 interrupt.set()
         for message in cancelled:
             lifecycle(message, "cancelled")
-        answer = {"still_queued": [], "cancelled": cancelled}
+        with changed:
+            still = [] if request.get("cancel_queued") else [message["uuid"] for message in queued]
+        answer = {"still_queued": still, "cancelled": cancelled}
+    if request.get("subtype") == "cancel_async_message":
+        with changed:
+            found = [message for message in queued if message["uuid"] == request.get("message_uuid")]
+            for message in found:
+                queued.remove(message)
+        for message in found:
+            lifecycle(message["uuid"], "cancelled")
+        answer = {"cancelled": bool(found)}
     if request.get("subtype") == "stop_task":
         with changed:
             about = tasks.pop(request.get("task_id"), None)

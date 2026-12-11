@@ -32,6 +32,8 @@ pub enum Command {
         permission_mode: Option<String>,
     },
     Stop,
+    SendNow,
+    Unsend(Uuid),
     StopTask(String),
     Settle,
     Close,
@@ -78,6 +80,7 @@ pub async fn host<S: Server, D: LocalDocuments>(
             news: Vec::new(),
             news_due: None,
             stopping: None,
+            passing: None,
             quiet_since: None,
             settling: false,
             closing: false,
@@ -211,6 +214,7 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     news_due: Option<Instant>,
 
     stopping: Option<Stopping>,
+    passing: Option<Uuid>,
     quiet_since: Option<Instant>,
     settling: bool,
     closing: bool,
@@ -276,6 +280,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                     .await
             }
             Command::Stop => self.stop().await,
+            Command::SendNow => self.send_now().await,
+            Command::Unsend(turn) => self.unsend(turn).await,
             Command::StopTask(task) => self.stop_task(&task).await,
             Command::Settle => {
                 self.settling = true;
@@ -421,7 +427,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             return Ok(());
         }
         let asked = match &mut self.running {
-            Some(running) if self.stopping.is_none() => running.interrupt().await.is_ok(),
+            Some(running) if self.stopping.is_none() => running.interrupt(true).await.is_ok(),
             _ => false,
         };
         match asked {
@@ -431,6 +437,29 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
             false => self.kill().await,
         }
+    }
+
+    async fn send_now(&mut self) -> Result<(), Error> {
+        let (Some(current), false, None) = (self.current, self.waiting.is_empty(), &self.stopping)
+        else {
+            return Ok(());
+        };
+        if let Some(running) = &mut self.running
+            && running.interrupt(false).await.is_ok()
+        {
+            self.passing = Some(current);
+        }
+        Ok(())
+    }
+
+    async fn unsend(&mut self, turn: Uuid) -> Result<(), Error> {
+        if !self.waiting.contains(&turn) {
+            return Ok(());
+        }
+        if let Some(running) = &mut self.running {
+            let _ = running.unsend(turn).await;
+        }
+        Ok(())
     }
 
     async fn stop_task(&mut self, task: &str) -> Result<(), Error> {
@@ -656,6 +685,13 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             true => None,
             false => Some(self.waiting.remove(0)),
         };
+        let passed = self.passing.take();
+        if turned.aborted
+            && self.stopping.is_none()
+            && passed.is_some_and(|passed| self.current != Some(passed))
+        {
+            return Ok(());
+        }
         let Some(turn) = self.current.take().or_else(first_waiting) else { return Ok(()) };
         let asked = |turn: &Uuid| {
             self.stopping
@@ -663,6 +699,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 .is_some_and(|stopping| stopping.turns.contains(turn))
         };
         let (outcome, detail) = match (turned.aborted || asked(&turn), turned.is_error) {
+            (true, _) if passed == Some(turn) && !asked(&turn) => (Outcome::Steered, None),
             (true, _) => (Outcome::Stopped, None),
             (false, false) => (Outcome::Done, None),
             (false, true) => (Outcome::Failed, turned.text),

@@ -481,34 +481,6 @@ impl Workspace {
         self.current_tab_mut()?.markdown_mut()
     }
 
-    pub fn sidecar(&self) -> Sidecar {
-        let tab = self.current_tab();
-        if let Some(md) = tab.and_then(|tab| tab.markdown()) {
-            return Sidecar {
-                offered: md.outline_offered,
-                open: md.outline_open(),
-                tip: "Outline",
-            };
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(thread) = tab.and_then(|tab| tab.thread()) {
-            return Sidecar { offered: true, open: thread.info_open(), tip: "Thread info" };
-        }
-        Sidecar { offered: false, open: false, tip: "Outline" }
-    }
-
-    pub fn toggle_sidecar(&mut self) {
-        let Some(tab) = self.current_tab_mut() else { return };
-        if let Some(md) = tab.markdown_mut() {
-            md.toggle_outline();
-            return;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if let Some(thread) = tab.thread_mut() {
-            thread.toggle_info();
-        }
-    }
-
     #[cfg(not(target_family = "wasm"))]
     pub fn shut_down_threads(&mut self, within: std::time::Duration) {
         let hosting = self
@@ -2242,13 +2214,6 @@ pub struct WsPresistentData {
     /// thread without its own starts from.
     #[serde(default)]
     threads: HashMap<Uuid, ThreadPrefs>,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Sidecar {
-    pub offered: bool,
-    pub open: bool,
-    pub tip: &'static str,
 }
 
 /// How a thread's turns run on this device.

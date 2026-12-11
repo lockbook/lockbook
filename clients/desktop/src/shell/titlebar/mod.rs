@@ -317,18 +317,19 @@ fn sidecar_toggle(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mu
     let right = ctx.content_rect().right() - sidecar_toggle_inset();
     let rect = Rect::from_min_size(pos2(right - size, y), vec2(size, size));
     block_window_drag(ctx, rect);
-    let (enabled, active, tip) = app
+    let (enabled, active) = app
         .session
         .ready()
-        .map(|r| r.workspace.sidecar())
-        .map_or((false, false, "Outline"), |side| (side.offered, side.open, side.tip));
+        .and_then(|r| r.workspace.current_tab_markdown())
+        .map(|md| (md.outline_offered, md.outline_open()))
+        .unwrap_or_default();
     let ground = t.neutral_bg_secondary();
     Area::new(Id::unique("shell_sidecar_toggle"))
         .enabled(app.modal.is_none())
         .order(Order::Foreground)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
-            let resp = titlebar_icon(ui, t, phosphor::INFO, active, enabled, ground, tip);
+            let resp = titlebar_icon(ui, t, phosphor::INFO, active, enabled, ground, "Outline");
             if enabled && resp.clicked() {
                 queue.push(A::ToggleSidecar);
             }

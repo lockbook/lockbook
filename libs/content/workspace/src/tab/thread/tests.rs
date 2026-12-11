@@ -47,7 +47,6 @@ fn pretend_hosting(thread: &mut Thread, open: &[Uuid]) {
     std::mem::forget(_tx);
     std::mem::forget(_taken);
     thread.run = Some(Run { commands, rx, open: open.iter().copied().collect(), hosting: None });
-    thread.process = Some(4242);
 }
 
 fn said(text: &str) -> Item {
@@ -204,7 +203,6 @@ fn draws_the_tab() {
             text: "A test needs two devices on one account, each sending at the same".into(),
             done: false,
         });
-        thread.persistence.set_sidecar_open(name == "dark");
         thread.prefs = ThreadPrefs {
             dir: Some(DIR.into()),
             model: Some("sonnet".into()),
@@ -368,7 +366,6 @@ fn draws_the_tab() {
     thread.device = "parth-mac".into();
     thread.rows[0].fold.chosen = Some(true);
     thread.rows[3].fold.chosen = Some(true);
-    thread.persistence.set_sidecar_open(true);
     thread.prefs = ThreadPrefs::default();
     thread.composer.set_text("Try it again with the lock held.");
     thread.error = Some("Choose a folder for turns to run in.".into());
@@ -453,8 +450,36 @@ fn a_message_runs_a_turn_and_its_answer_arrives() {
     assert!(thread.rows[0].view.answer.starts_with("heard 0 earlier"));
     assert!(thread.rows[0].view.delivered.is_some());
     assert_eq!(thread.buffer.len(), saved.len());
-    assert!(thread.run.is_some() && thread.process.is_some(), "the session stays up");
+    assert!(thread.run.is_some(), "the session stays up");
     assert!(!thread.working());
+}
+
+#[test]
+fn a_queued_message_can_be_sent_now_or_removed() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("sleep:20000 first".into());
+    until(&mut t, "the first is underway", |thread| {
+        thread
+            .rows
+            .first()
+            .is_some_and(|row| !row.view.steps.is_empty())
+    });
+    thread(&mut t).send("second".into());
+    thread(&mut t).send("third".into());
+    until(&mut t, "both are written", |thread| thread.rows.len() == 3);
+    let third = thread(&mut t).rows[2].view.id;
+    thread(&mut t).unsend(third);
+    until(&mut t, "the third is taken back", |thread| thread.rows[2].view.ended.is_some());
+    thread(&mut t).send_now();
+    until(&mut t, "all end", |thread| all_ended(thread, 3));
+
+    let thread = thread(&mut t);
+    assert_eq!(
+        ended(thread),
+        [Some(Outcome::Steered), Some(Outcome::Done), Some(Outcome::Stopped)]
+    );
+    assert!(thread.rows[1].view.answer.ends_with(": second"));
+    assert!(thread.rows[2].view.delivered.is_none());
 }
 
 #[test]
@@ -550,23 +575,6 @@ fn a_turn_left_open_by_a_session_that_went_away_is_ended_on_opening() {
     assert_eq!(ended(thread), [Some(Outcome::Lost)]);
     assert_eq!(thread.tasks[0].status, TaskStatus::Lost);
     assert!(thread.run.is_none());
-}
-
-#[test]
-fn the_info_button_shows_what_the_thread_runs_with() {
-    let now = chrono::Local::now().timestamp_millis();
-    let (lines, _) = sample(now);
-    let Some((mut t, _)) = open(&lines) else { return };
-    let was = t.ws.sidecar();
-    assert!(was.offered);
-    assert_eq!(was.tip, "Thread info");
-    t.ws.toggle_sidecar();
-    assert_eq!(t.ws.sidecar().open, !was.open);
-    t.frame();
-    t.frame();
-    assert_eq!(thread(&mut t).info_open(), !was.open);
-    t.ws.toggle_sidecar();
-    assert_eq!(t.ws.sidecar().open, was.open);
 }
 
 #[test]

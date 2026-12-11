@@ -422,6 +422,64 @@ async fn a_message_sent_into_a_turn_is_taken_up_at_its_next_step() {
 }
 
 #[tokio::test]
+async fn a_waiting_message_can_be_sent_now_which_cuts_the_turn_short() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands.send(message("sleep:20000 first")).unwrap();
+        line(&mut events, "the first calls a tool", called).await;
+        commands.send(message("second")).unwrap();
+        line(
+            &mut events,
+            "the second is written",
+            |body| matches!(body, Body::Start { prompt, .. } if prompt == "second"),
+        )
+        .await;
+        commands.send(Command::SendNow).unwrap();
+        commands.send(Command::Settle).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(ends(&buffer), [Some(Outcome::Steered), Some(Outcome::Done)]);
+    let answers = answers(&buffer);
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].ends_with(": second"), "{answers:?}");
+    assert!(buffer.turns()[1].delivered.is_some());
+}
+
+#[tokio::test]
+async fn a_waiting_message_can_be_taken_back() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands.send(message("sleep:600 first")).unwrap();
+        line(&mut events, "the first calls a tool", called).await;
+        commands.send(message("second")).unwrap();
+        let second = line(
+            &mut events,
+            "the second is written",
+            |body| matches!(body, Body::Start { prompt, .. } if prompt == "second"),
+        )
+        .await;
+        commands
+            .send(Command::Unsend(second.body.turn().unwrap()))
+            .unwrap();
+        commands.send(Command::Settle).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(ends(&buffer), [Some(Outcome::Done), Some(Outcome::Stopped)]);
+    assert_eq!(answers(&buffer), ["heard 0 earlier: sleep:600 first"]);
+    assert!(buffer.turns()[1].delivered.is_none());
+}
+
+#[tokio::test]
 async fn work_left_running_is_followed_and_begins_a_turn_when_it_ends() {
     let Some(opts) = device("mac") else { return };
     let lb = test_core_with_account().await;

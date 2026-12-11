@@ -1,6 +1,7 @@
 //! How a thread draws: each turn's sender in the margin beside what they asked, the work under
 //! a fold, the answer, and the message box.
 
+use std::cell::Cell;
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
@@ -16,9 +17,8 @@ use super::*;
 use crate::TextBufferArea;
 use crate::show::InputStateExt as _;
 use crate::style::{
-    Radius, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole, context_menu, overlay_shadow,
-    paint_plate, paint_plate_shadow, paint_plate_stroke, phosphor, phosphor_font_id, place_at,
-    sense_click, tip_card_placed, tip_text,
+    Radius, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole, context_menu, paint_plate, phosphor,
+    phosphor_font_id, place_at, sense_click, tip_card_placed, tip_text,
 };
 use crate::tab::ExtendedOutput as _;
 use crate::theme::palette_v2::Palette;
@@ -40,9 +40,6 @@ const TURN_GAP: f32 = 28.0;
 const PROMPT_SIZE: f32 = 15.0;
 const TRACE_SIZE: f32 = 13.0;
 const STAMP_SIZE: f32 = 11.0;
-const INFO_WIDTH: f32 = 280.0;
-const INFO_DOCKS: f32 = 820.0;
-const INFO_LABEL: f32 = 78.0;
 const PLATE_PAD: egui::Vec2 = vec2(14.0, 9.0);
 
 const BOX_PAD: f32 = 14.0;
@@ -100,15 +97,7 @@ impl Thread {
         let t = ui.ctx().get_lb_theme();
         let now = Local::now().timestamp_millis();
         let whole = ui.available_rect_before_wrap();
-        let info = self.info_open();
-        let docked = info && whole.width() >= INFO_DOCKS;
-        let full = match docked {
-            true => Rect::from_min_max(
-                whole.min,
-                pos2(whole.right() - INFO_WIDTH - EDGE, whole.bottom()),
-            ),
-            false => whole,
-        };
+        let full = whole;
         let narrow = full.width() < NARROW;
         let margin = if narrow { 0.0 } else { GUTTER + GAP };
         let width = (full.width() - 2.0 * EDGE - margin).clamp(120.0, COLUMN);
@@ -178,14 +167,6 @@ impl Thread {
                 }
             }
         }
-        if info {
-            let left = (whole.right() - INFO_WIDTH - EDGE).max(whole.left() + EDGE);
-            let rect = Rect::from_min_max(
-                pos2(left, whole.top() + EDGE),
-                pos2(whole.right() - EDGE, whole.bottom() - EDGE),
-            );
-            self.show_info(ui, &t, rect, now, docked);
-        }
     }
 
     fn show_turns(&mut self, ui: &mut Ui, t: &Theme, lay: &Lay, rect: Rect, now: i64) {
@@ -239,15 +220,41 @@ impl Thread {
                         }
                         let mut running = self.working();
                         let latest = self.rows.iter().rposition(|row| !row.view.from_task);
-                        for at in 0..self.rows.len() {
-                            let state = self.state(&self.rows[at].view, now);
+                        let states: Vec<State> = self
+                            .rows
+                            .iter()
+                            .map(|row| self.state(&row.view, now))
+                            .collect();
+                        let busy = states.contains(&State::Running);
+                        let asked = Cell::new(None);
+                        for (at, state) in states.into_iter().enumerate() {
                             running |= matches!(state, State::Running | State::Sent);
                             let id = self.rows[at].view.id;
                             let writing = self.writing.as_ref().filter(|w| w.turn == id);
                             let salt = self.salt.with(id);
                             let latest = latest == Some(at);
-                            let cx = Turn { t, lay, state, writing, following, now, salt, latest };
+                            let queued = busy
+                                && state == State::Sent
+                                && self.run.as_ref().is_some_and(|run| run.open.contains(&id));
+                            let asked = &asked;
+                            let cx = Turn {
+                                t,
+                                lay,
+                                state,
+                                writing,
+                                following,
+                                now,
+                                salt,
+                                latest,
+                                queued,
+                                asked,
+                            };
                             y = cx.show(ui, &mut self.rows[at], y, &mut areas) + TURN_GAP;
+                        }
+                        match asked.get() {
+                            Some(Ask::SendNow) => self.send_now(),
+                            Some(Ask::Unsend(turn)) => self.unsend(turn),
+                            None => {}
                         }
                         crate::paint_text(ui.painter(), ui.clip_rect(), areas);
                         ui.allocate_rect(
@@ -317,22 +324,35 @@ impl Thread {
             1 => format!("{} running · {}", counts.join(" and "), first.title),
             _ => format!("{} running", counts.join(" and ")),
         };
-        let resp = ui.interact(row, self.salt.with("thread_behind"), sense_click());
-        let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
+        let ids: Vec<String> = running.iter().map(|task| task.id.clone()).collect();
+        let can_stop = self.run.is_some();
+        let room = if can_stop { TOOLBAR } else { 0.0 };
         spinner(ui, t, pos2(row.left() + 7.0, row.center().y));
-        let label = GlyphonLabel::new(&text, ink)
+        let label = GlyphonLabel::new(&text, t.neutral_fg_secondary())
             .font_size(TRACE_SIZE)
-            .max_width(row.width() - INDENT)
+            .max_width(row.width() - INDENT - room)
             .text_overflow(TextOverflow::EndEllipsis)
             .build(ui.ctx());
         let top = row.center().y - label.size.y / 2.0;
+        let wide = label.size.x;
         label.paint(ui.painter(), pos2(row.left() + INDENT, top));
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        tip_text(ui.ctx(), &resp, "Show what's running behind this thread");
-        if resp.clicked() {
-            self.toggle_info();
+        if can_stop {
+            let at = pos2(row.left() + INDENT + wide + Space::Sm.pts() + 9.0, row.center().y);
+            let button = Rect::from_center_size(at, vec2(18.0, 18.0));
+            let resp = ui.interact(button, self.salt.with("thread_behind_stop"), sense_click());
+            if resp.hovered() {
+                ui.painter()
+                    .rect_filled(button, Radius::Control.corner(), t.neutral_bg_tertiary());
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let square = Rect::from_center_size(button.center(), vec2(7.0, 7.0));
+            ui.painter().rect_filled(square, 2, t.danger());
+            tip_text(ui.ctx(), &resp, "Stop what's running in the background");
+            if resp.clicked() {
+                for id in &ids {
+                    self.stop_task(id);
+                }
+            }
         }
     }
 
@@ -391,7 +411,7 @@ impl Thread {
             .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
         let tip = match (dir.is_some(), running) {
             (false, _) => "Choose a folder for turns to run in first",
-            (true, true) => "Send now: Claude Code reads it after its current step",
+            (true, true) => "Queue this: Claude Code reads it after its current step",
             (true, false) => "Send",
         };
         tip_text(ui.ctx(), &send_resp, tip);
@@ -553,217 +573,6 @@ impl Thread {
     }
 }
 
-impl Thread {
-    fn show_info(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, now: i64, docked: bool) {
-        let radius = Radius::Surface.corner();
-        match docked {
-            true => paint_plate(ui, rect, radius, t.neutral_bg(), t.neutral_bg_tertiary()),
-            false => {
-                paint_plate_shadow(ui, rect, radius, t.neutral_bg(), overlay_shadow(t));
-                paint_plate_stroke(ui, rect, radius, t.neutral_bg_tertiary());
-            }
-        }
-        ui.interact(rect, self.salt.with("thread_info"), Sense::click());
-
-        let session = self.buffer.session();
-        let host = self.host();
-        let here = host == Host::Here;
-        let mut session_rows: Vec<(&str, String)> = vec![("Agent", "Claude Code".into())];
-        match &session {
-            Some(s) => {
-                let whose = if here { " (this device)" } else { "" };
-                session_rows.push(("Host", format!("{} on {}{whose}", s.by, s.device)));
-                session_rows.push(("Folder", s.cwd.to_string()));
-                session_rows.push(("Session", s.native.to_string()));
-            }
-            None => {
-                let folder = self.dir().map(|dir| dir.display().to_string());
-                session_rows.push(("Host", "Whoever sends first".into()));
-                session_rows.push(("Folder", folder.unwrap_or_else(|| "Not chosen".into())));
-            }
-        }
-        if let Some(c) = &self.facts.checkout {
-            let dirty = if c.dirty { ", uncommitted changes" } else { "" };
-            session_rows.push(("Checkout", format!("{} at {}{dirty}", c.branch, c.commit)));
-        }
-        if let Some((_, name)) = &self.forked_from {
-            let name = name.as_deref().unwrap_or("another thread");
-            session_rows.push(("Forked from", name.to_string()));
-        }
-        if here || session.is_none() {
-            let working = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
-            let process = match (self.process, working) {
-                (Some(pid), true) => format!("Working (pid {pid})"),
-                (Some(pid), false) => format!("Waiting for a message (pid {pid})"),
-                (None, _) if self.run.is_some() => "Resting until the next message".to_string(),
-                (None, _) => "Not running".to_string(),
-            };
-            session_rows.push(("Claude Code", process));
-        }
-
-        let last = self.rows.iter().rev().find(|row| !row.view.from_task);
-        let answered = self
-            .rows
-            .iter()
-            .rev()
-            .find_map(|row| row.view.model.clone());
-        let (model, effort, permission) = match last {
-            Some(row) => (
-                row.view.model.clone().or(answered),
-                row.view.effort.clone(),
-                row.view.permission.clone(),
-            ),
-            None => {
-                (self.prefs.model.clone(), self.prefs.effort.clone(), self.prefs.permission.clone())
-            }
-        };
-        let effort = match effort.as_deref() {
-            None => "Default".to_string(),
-            Some(effort) => EFFORTS
-                .iter()
-                .find(|(_, value)| *value == Some(effort))
-                .map_or(effort, |(label, _)| *label)
-                .to_string(),
-        };
-        let settings_rows = [
-            ("Model", model.as_deref().map_or("Default".to_string(), model_name)),
-            ("Thinking", effort),
-            ("Permissions", permission_label(permission.as_deref())),
-        ];
-
-        let messages = self.rows.iter().filter(|row| !row.view.from_task).count();
-        let own = self.rows.len() - messages;
-        let mut activity_rows = vec![("Messages", messages.to_string())];
-        if own > 0 {
-            activity_rows.push(("Own turns", own.to_string()));
-        }
-        activity_rows.push(("Tool calls", self.facts.calls.to_string()));
-        if self.facts.subagents > 0 {
-            activity_rows.push(("Subagents", self.facts.subagents.to_string()));
-        }
-        if let (Some(first), Some(last)) = (self.facts.first, self.facts.last) {
-            activity_rows.push(("Started", clock(first)));
-            activity_rows.push(("Last line", clock(last)));
-        }
-        activity_rows.push(("Lines", self.facts.lines.to_string()));
-
-        let can_stop = self.run.is_some();
-        let mut tasks: Vec<&TaskView> = self.tasks.iter().collect();
-        tasks.sort_by_key(|task| (task.status != TaskStatus::Running, -task.updated));
-        let mut stop = None;
-
-        let inner = rect.shrink(Space::Md.pts());
-        let value_width = inner.width() - INFO_LABEL - Space::Sm.pts();
-        let (ink, dim) = (t.neutral_fg(), t.neutral_fg_secondary());
-        ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
-            ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-            ScrollArea::vertical()
-                .id_salt(self.salt.with("thread_info_scroll"))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    let heading = |ui: &mut Ui, text: &str| {
-                        ui.label(TypeRole::Caption.rich(TypeRole::caps(text)).color(dim));
-                        ui.add_space(Space::Xs.pts());
-                    };
-                    let grid = |ui: &mut Ui, name: &str, rows: &[(&str, String)]| {
-                        egui::Grid::new(self.salt.with(name))
-                            .num_columns(2)
-                            .min_col_width(INFO_LABEL)
-                            .max_col_width(value_width)
-                            .spacing(vec2(Space::Sm.pts(), Space::Xs.pts()))
-                            .show(ui, |ui| {
-                                for (label, value) in rows {
-                                    ui.label(TypeRole::Body.rich(*label).color(dim));
-                                    ui.label(TypeRole::Body.rich(value).color(ink));
-                                    ui.end_row();
-                                }
-                            });
-                        ui.add_space(Space::Md.pts());
-                    };
-                    heading(ui, "Session");
-                    grid(ui, "thread_info_session", &session_rows);
-                    heading(ui, "Runs with");
-                    grid(ui, "thread_info_settings", &settings_rows);
-                    heading(ui, "Activity");
-                    grid(ui, "thread_info_activity", &activity_rows);
-
-                    heading(ui, "Background");
-                    if tasks.is_empty() {
-                        ui.label(
-                            TypeRole::Body
-                                .rich("Nothing has run behind this thread.")
-                                .color(dim),
-                        );
-                    }
-                    for task in tasks {
-                        let running = task.status == TaskStatus::Running;
-                        let what = match task.runs {
-                            TaskKind::Agent => "Agent",
-                            TaskKind::Command => "Command",
-                            TaskKind::Other => "Task",
-                        };
-                        let how = match task.status {
-                            TaskStatus::Running => {
-                                format!("{what} · running for {}", duration(now - task.started))
-                            }
-                            TaskStatus::Done => {
-                                format!("{what} · finished {}", clock(task.updated))
-                            }
-                            TaskStatus::Failed => {
-                                format!("{what} · failed {}", clock(task.updated))
-                            }
-                            TaskStatus::Stopped => {
-                                format!("{what} · stopped {}", clock(task.updated))
-                            }
-                            TaskStatus::Lost => format!("{what} · lost with its session"),
-                            TaskStatus::Unknown => {
-                                format!("{what} · ended {}", clock(task.updated))
-                            }
-                        };
-                        ui.horizontal(|ui| {
-                            let stops = running && can_stop;
-                            let room = if stops { TOOLBAR + Space::Xs.pts() } else { 0.0 };
-                            ui.vertical(|ui| {
-                                ui.set_max_width(inner.width() - room);
-                                let title_ink = if running { ink } else { dim };
-                                ui.label(TypeRole::Body.rich(&task.title).color(title_ink));
-                                let hue = match task.status {
-                                    TaskStatus::Failed => t.danger(),
-                                    _ => dim,
-                                };
-                                ui.label(TypeRole::Caption.rich(how).color(hue));
-                            });
-                            if stops {
-                                let (button, resp) = ui.allocate_exact_size(
-                                    vec2(TOOLBAR - 4.0, TOOLBAR - 4.0),
-                                    sense_click(),
-                                );
-                                let plate = match resp.hovered() {
-                                    true => t.neutral_bg_tertiary(),
-                                    false => t.neutral_bg_secondary(),
-                                };
-                                ui.painter()
-                                    .rect_filled(button, Radius::Control.corner(), plate);
-                                let square =
-                                    Rect::from_center_size(button.center(), vec2(8.0, 8.0));
-                                ui.painter().rect_filled(square, 2, t.danger());
-                                tip_text(ui.ctx(), &resp, "Stop this");
-                                if resp.clicked() {
-                                    stop = Some(task.id.clone());
-                                }
-                            }
-                        });
-                        ui.add_space(Space::Sm.pts());
-                    }
-                });
-        });
-        if let Some(task) = stop {
-            self.stop_task(&task);
-        }
-    }
-}
-
 /// A picker in the message box: what's chosen, and a caret.
 fn chip(ui: &mut Ui, t: &Theme, icon: Option<&'static str>, label: &str, ink: Color32) -> Response {
     let pad = Space::Sm.pts();
@@ -810,6 +619,14 @@ struct Turn<'a> {
     now: i64,
     salt: Id,
     latest: bool,
+    queued: bool,
+    asked: &'a Cell<Option<Ask>>,
+}
+
+#[derive(Clone, Copy)]
+enum Ask {
+    SendNow,
+    Unsend(Uuid),
 }
 
 impl Turn<'_> {
@@ -1023,6 +840,7 @@ impl Turn<'_> {
 
         let untouched = view.steps.is_empty() && view.answer.is_empty();
         let status = match (self.state, view.delivered) {
+            (State::Sent, _) if self.queued => Some("Queued"),
             (State::Sent, _) => Some("Sent"),
             (State::Ended(Outcome::Failed | Outcome::Stopped | Outcome::Lost), None)
                 if untouched =>
@@ -1037,7 +855,38 @@ impl Turn<'_> {
                 .font_size(STAMP_SIZE)
                 .build(ui.ctx());
             let height = label.size.y;
+            let mut x = lay.left + PLATE_PAD.x + label.size.x;
             label.paint(ui.painter(), pos2(lay.left + PLATE_PAD.x, y + Space::Xxs.pts()));
+            let asks = [
+                ("Send now", "Stop what's underway and go on from this message", Ask::SendNow),
+                ("Remove", "Take this message back", Ask::Unsend(view.id)),
+            ];
+            for (at, (text, tip, ask)) in asks.into_iter().enumerate().filter(|_| self.queued) {
+                let dot = GlyphonLabel::new(" · ", dim)
+                    .font_size(STAMP_SIZE)
+                    .build(ui.ctx());
+                let dot_wide = dot.size.x;
+                dot.paint(ui.painter(), pos2(x, y + Space::Xxs.pts()));
+                x += dot_wide;
+                let measure = GlyphonLabel::new(text, dim)
+                    .font_size(STAMP_SIZE)
+                    .build(ui.ctx());
+                let rect = Rect::from_min_size(pos2(x, y + Space::Xxs.pts()), measure.size);
+                let resp = ui.interact(rect, self.salt.with(("ask", at)), sense_click());
+                let ink = if resp.hovered() { t.neutral_fg() } else { t.accent() };
+                GlyphonLabel::new(text, ink)
+                    .font_size(STAMP_SIZE)
+                    .build(ui.ctx())
+                    .paint(ui.painter(), rect.min);
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                tip_text(ui.ctx(), &resp, tip);
+                if resp.clicked() {
+                    self.asked.set(Some(ask));
+                }
+                x = rect.right();
+            }
             y += Space::Xxs.pts() + height;
         }
         y + Space::Sm.pts()

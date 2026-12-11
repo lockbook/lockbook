@@ -166,8 +166,13 @@ impl Running {
         .await
     }
 
-    pub(crate) async fn interrupt(&mut self) -> Result<(), Error> {
-        self.control(json!({"subtype": "interrupt", "cancel_queued": true}))
+    pub(crate) async fn interrupt(&mut self, cancel_queued: bool) -> Result<(), Error> {
+        self.control(json!({"subtype": "interrupt", "cancel_queued": cancel_queued}))
+            .await
+    }
+
+    pub(crate) async fn unsend(&mut self, message: Uuid) -> Result<(), Error> {
+        self.control(json!({"subtype": "cancel_async_message", "message_uuid": message}))
             .await
     }
 

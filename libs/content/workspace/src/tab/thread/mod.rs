@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Id, Rect};
 use lb_rs::Uuid;
-use lb_rs::model::thread::{Body, Buffer, Checkout, Item, Line, Outcome, TaskStatus};
+use lb_rs::model::thread::{Body, Buffer, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
 use lb_thread::{Command, Event, Options, Writing};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -49,11 +49,9 @@ pub struct Thread {
     buffer: Buffer,
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
-    facts: Facts,
     composer: MdEdit,
     prefs: ThreadPrefs,
     run: Option<Run>,
-    process: Option<u32>,
     recovering: Option<Receiver<Vec<Line>>>,
     /// The part of the reply being written now.
     writing: Option<Writing>,
@@ -85,35 +83,6 @@ struct Fold {
     chosen: Option<bool>,
     /// The turn was seen running here and hasn't folded since.
     lingering: bool,
-}
-
-#[derive(Default)]
-struct Facts {
-    checkout: Option<Checkout>,
-    first: Option<i64>,
-    last: Option<i64>,
-    calls: usize,
-    subagents: usize,
-    lines: usize,
-}
-
-impl Facts {
-    fn of(buffer: &Buffer) -> Self {
-        let mut facts = Self { lines: buffer.len(), ..Self::default() };
-        for line in buffer.lines() {
-            facts.first.get_or_insert(line.ts);
-            facts.last = Some(line.ts);
-            match &line.body {
-                Body::Start { checkout: Some(checkout), .. } => {
-                    facts.checkout = Some(checkout.clone())
-                }
-                Body::Item { item: Item::Call { .. }, .. } => facts.calls += 1,
-                Body::Item { item: Item::Subagent { .. }, .. } => facts.subagents += 1,
-                _ => {}
-            }
-        }
-        facts
-    }
 }
 
 struct Run {
@@ -152,11 +121,9 @@ impl Thread {
             buffer: Buffer::new(bytes),
             rows: Vec::new(),
             tasks: Vec::new(),
-            facts: Facts::default(),
             composer,
             prefs: res.persistence.get_thread_prefs(id),
             run: None,
-            process: None,
             recovering: None,
             writing: None,
             error: None,
@@ -199,7 +166,6 @@ impl Thread {
             self.rows.push(row);
         }
         self.tasks = render::tasks(&self.buffer);
-        self.facts = Facts::of(&self.buffer);
     }
 
     fn send(&mut self, text: String) {
@@ -333,6 +299,18 @@ impl Thread {
         }
     }
 
+    fn send_now(&mut self) {
+        if let Some(run) = &self.run {
+            let _ = run.commands.send(Command::SendNow);
+        }
+    }
+
+    fn unsend(&mut self, turn: Uuid) {
+        if let Some(run) = &self.run {
+            let _ = run.commands.send(Command::Unsend(turn));
+        }
+    }
+
     fn stop_task(&mut self, task: &str) {
         if let Some(run) = &self.run {
             let _ = run.commands.send(Command::StopTask(task.to_string()));
@@ -350,15 +328,6 @@ impl Thread {
         let run = self.run.as_mut()?;
         let _ = run.commands.send(Command::Close);
         run.hosting.take()
-    }
-
-    pub fn info_open(&self) -> bool {
-        !self.embedded && self.persistence.get_sidecar_open()
-    }
-
-    pub fn toggle_info(&mut self) {
-        let open = self.persistence.get_sidecar_open();
-        self.persistence.set_sidecar_open(!open);
     }
 
     /// Begins a thread from this one's record, for continuing it on this device.
@@ -429,7 +398,7 @@ impl Thread {
                         lines.push(line);
                     }
                     Event::Writing(writing) => self.writing = Some(writing),
-                    Event::Process(pid) => self.process = pid,
+                    Event::Process(_) => {}
                 },
                 Ok(Ran::Done(result)) => {
                     done = Some(result);
@@ -445,7 +414,6 @@ impl Thread {
         self.take(lines);
         if let Some(result) = done {
             self.run = None;
-            self.process = None;
             self.writing = None;
             if let Err(err) = result {
                 self.error = Some(err);
