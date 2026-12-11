@@ -50,7 +50,6 @@ const MAX_COLUMN_W: f32 = 720.0;
 const EDGE_PAD: f32 = 20.0;
 const TURN_GAP: f32 = 42.0;
 const PROMPT_META_GAP: f32 = 5.0;
-const PROMPT_MIN_W: f32 = 160.0;
 const PROMPT_MAX_W_FRAC: f32 = 0.80;
 /// The plate's side inset: the kit's default container inset.
 const PROMPT_PAD_X: f32 = Space::S16.pts();
@@ -99,15 +98,15 @@ struct StripsLayout {
     turns_bottom: f32,
 }
 
-fn prompt_bubble_bounds(col_w: f32) -> (f32, f32) {
-    let min_w = PROMPT_MIN_W.min(col_w);
-    let max_w = (col_w * PROMPT_MAX_W_FRAC).max(min_w).min(col_w);
-    (min_w, max_w)
+/// The widest a message's plate grows before its text wraps.
+fn prompt_bubble_max(col_w: f32) -> f32 {
+    col_w * PROMPT_MAX_W_FRAC
 }
 
+/// A plate is as wide as its text and insets, however short the message: a floor would leave a
+/// short one with empty plate to its right.
 fn prompt_bubble_width(col_w: f32, text_w: f32) -> f32 {
-    let (min_w, max_w) = prompt_bubble_bounds(col_w);
-    (text_w.ceil() + PROMPT_PAD_X * 2.0).clamp(min_w, max_w)
+    (text_w.ceil() + PROMPT_PAD_X * 2.0).min(prompt_bubble_max(col_w))
 }
 
 fn trace_item_gap(prev_is_tool: bool, curr_is_tool: bool) -> f32 {
@@ -783,7 +782,7 @@ fn paint_turn(
 
     ui.add_space(PROMPT_META_GAP);
 
-    let (_, max_bubble_w) = prompt_bubble_bounds(col_w);
+    let max_bubble_w = prompt_bubble_max(col_w);
     let max_text_w = (max_bubble_w - PROMPT_PAD_X * 2.0).max(80.0);
 
     let (p_sh, p_m) = prepare_custom(
@@ -2339,22 +2338,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn s3_prompt_bubble_width_clamps_and_shrinks() {
-        // Wide editorial column (720pt): 80% cap = 576pt, floor = 160pt
-        assert_eq!(prompt_bubble_bounds(720.0), (160.0, 576.0));
-        // Very short single-word prompt clamps to 160pt min width
-        assert_eq!(prompt_bubble_width(720.0, 42.0), 160.0);
-        // Medium single-line prompt shrinks to content + 2 * 16pt horizontal padding
+    fn a_message_plate_is_as_wide_as_its_text_up_to_most_of_the_column() {
+        // a word gets its own width and the insets, with no floor
+        assert_eq!(prompt_bubble_width(720.0, 42.0), 74.0);
         assert_eq!(prompt_bubble_width(720.0, 310.2), 343.0);
-        // Long prompt caps at 80% of column width
+        // a long one stops at four fifths of the column, and wraps
         assert_eq!(prompt_bubble_width(720.0, 620.0), 576.0);
-
-        // Narrow viewport column (240pt): 80% = 192pt, still >= 160pt
-        assert_eq!(prompt_bubble_bounds(240.0), (160.0, 192.0));
         assert_eq!(prompt_bubble_width(240.0, 300.0), 192.0);
-        // Ultra-narrow safety (< 160pt): never exceeds col_w
-        assert_eq!(prompt_bubble_bounds(140.0), (140.0, 140.0));
-        assert_eq!(prompt_bubble_width(140.0, 50.0), 140.0);
     }
 
     #[test]
