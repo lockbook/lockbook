@@ -182,7 +182,8 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
     };
     match item {
         thread::Item::Said { text, model } => {
-            if !answered {
+            // a harness that doesn't say which model answered leaves the one asked for
+            if !answered && !model.is_empty() {
                 view.model = Some(model.clone());
             }
             view.steps.push(Step::Said(text.clone()));
@@ -212,8 +213,20 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
     false
 }
 
-/// A model as people call it: `claude-sonnet-5-5` is "Sonnet 5.5".
+/// A model as people call it: `claude-sonnet-5-5` is "Sonnet 5.5", and `gemini-4-neon-high` is
+/// "Gemini 4 Neon High".
 pub fn model_name(id: &str) -> String {
+    // Gemini's names read in the order they're written
+    if id.starts_with("gemini-") {
+        let words = id.split('-').map(|word| {
+            let mut letters = word.chars();
+            match letters.next() {
+                Some(first) => first.to_uppercase().chain(letters).collect::<String>(),
+                None => String::new(),
+            }
+        });
+        return words.collect::<Vec<_>>().join(" ");
+    }
     let parts: Vec<&str> = id
         .trim_start_matches("claude-")
         .split('-')
@@ -368,6 +381,7 @@ mod tests {
         assert_eq!(model_name("claude-sonnet-5-5"), "Sonnet 5.5");
         assert_eq!(model_name("claude-3-5-haiku-20241022"), "Haiku 3.5");
         assert_eq!(model_name("opus"), "Opus");
+        assert_eq!(model_name("gemini-4-neon-high"), "Gemini 4 Neon High");
         assert_eq!(duration(48_900), "48s");
         assert_eq!(duration(72_000), "1m 12s");
         assert_eq!(duration(7_500_000), "2h 5m");

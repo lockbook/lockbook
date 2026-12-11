@@ -93,7 +93,7 @@ pub fn seed(buffer: &Buffer) -> String {
                 Item::Result { call, ok, detail } => match detail {
                     Detail::Command { command, output, .. } => {
                         let failed = if *ok { "" } else { " (it failed)" };
-                        let (output, _) = crate::claude::tail(output, OUTPUT_MAX);
+                        let (output, _) = crate::harness::tail(output, OUTPUT_MAX);
                         block.push_str(&format!("\nRan `{command}`{failed}:\n{output}\n"));
                     }
                     Detail::Diff { path, added, removed, .. } => {

@@ -4751,6 +4751,7 @@ dependencies = [
  "lb-rs",
  "libc",
  "serde_json",
+ "similar",
  "test_utils",
  "tokio",
  "uuid",

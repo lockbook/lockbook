@@ -24,8 +24,8 @@ use lb::Uuid;
 use workspace_rs::TextBufferArea;
 use workspace_rs::tab::ExtendedOutput as _;
 use workspace_rs::tab::thread::{
-    EFFORTS, Host, MODELS, Outcome, PERMISSIONS, Row, State, Step, Thread, Tool, TurnView, Writing,
-    duration, model_name,
+    EFFORTS, Harness, Host, Outcome, PERMISSIONS, Row, State, Step, Thread, Tool, TurnView,
+    Writing, duration, model_name,
 };
 
 use crate::components::ds::{
@@ -116,6 +116,7 @@ fn status_strips_layout(
 #[derive(Clone, Copy)]
 enum PickerAction {
     Folder,
+    Harness(Harness),
     Permission(Option<&'static str>),
     Model(Option<&'static str>),
     Effort(Option<&'static str>),
@@ -229,7 +230,14 @@ pub fn show(
                             ui.add_space(20.0);
                         } else if thread.rows_len() == 0 {
                             pick_folder_from_empty =
-                                paint_empty_state(ui, ds, col_w, thread.dir().as_deref(), elsewhere);
+                                paint_empty_state(
+                                ui,
+                                ds,
+                                col_w,
+                                thread.dir().as_deref(),
+                                elsewhere,
+                                thread.harness().label(),
+                            );
                         }
 
                         // Render each turn
@@ -245,6 +253,7 @@ pub fn show(
                                 .filter(|w| w.turn == row_id)
                                 .cloned();
                             let salt = thread.salt.with(row_id);
+                            let agent = thread.harness().label();
                             let row = thread.row_mut(idx);
                             paint_turn(
                                 ui,
@@ -258,6 +267,7 @@ pub fn show(
                                 col_w,
                                 salt,
                                 &mut areas,
+                                agent,
                             );
                             if idx + 1 < n_rows {
                                 ui.add_space(TURN_GAP);
@@ -312,6 +322,7 @@ pub fn show(
 
 fn paint_empty_state(
     ui: &mut Ui, ds: &DesktopDs, col_w: f32, dir: Option<&std::path::Path>, elsewhere: bool,
+    agent: &str,
 ) -> bool {
     let mut pick_clicked = false;
     ui.add_space(28.0);
@@ -343,7 +354,7 @@ fn paint_empty_state(
         TextRole::Ui,
         Ink::Secondary,
         None,
-        "Run a Claude Code session on this device. Anyone with this thread can follow progress live in Lockbook and fork to continue on their own machine.",
+        &format!("Run a {agent} session on this device. Anyone with this thread can follow progress live in Lockbook and fork to continue on their own machine."),
         col_w.min(540.0),
         3,
     );
@@ -367,7 +378,7 @@ fn paint_empty_state(
 fn paint_turn(
     ui: &mut Ui, ds: &DesktopDs, row: &mut Row, state: State, writing: Option<&Writing>,
     following: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id,
-    areas: &mut Vec<TextBufferArea>,
+    areas: &mut Vec<TextBufferArea>, agent: &str,
 ) {
     let el = ds.el();
     let running = state == State::Running;
@@ -480,10 +491,10 @@ fn paint_turn(
 
     // Matched DS hover tooltip with full turn metadata (including device & model)
     if bubble_resp.hovered() {
-        let meta_tip = turn_meta_tooltip(&row.view);
+        let meta_tip = turn_meta_tooltip(&row.view, agent);
         ds::show_tooltip(ui.ctx(), ds, &bubble_resp, &meta_tip, None);
     } else if meta_resp.hovered() {
-        let meta_tip = turn_meta_tooltip(&row.view);
+        let meta_tip = turn_meta_tooltip(&row.view, agent);
         ds::show_tooltip(ui.ctx(), ds, &meta_resp, &meta_tip, None);
     }
 
@@ -1104,6 +1115,7 @@ fn paint_composer_dock(
 
     // Left DS picker chips (`Folder / Permissions`, `Model`, `Thinking`) with real `Paper` popup menus
     let prefs = thread.prefs().clone();
+    let harness = thread.harness();
     let folder_name = dir.as_ref().map(|d| {
         d.file_name()
             .unwrap_or(d.as_os_str())
@@ -1156,9 +1168,11 @@ fn paint_composer_dock(
                     ));
                     entries.push(MenuEntry::Separator);
                 }
-                for (lbl, val) in PERMISSIONS {
+                // Pi asks leave for nothing, whatever it's told
+                let pi = harness == Harness::Pi;
+                for (lbl, val) in PERMISSIONS.into_iter().skip(if pi { 2 } else { 0 }) {
                     let key = val.unwrap_or("default");
-                    let checked = prefs.permission.as_deref() == val;
+                    let checked = pi || prefs.permission.as_deref() == val;
                     entries.push(MenuEntry::toggle(
                         key,
                         Some(phosphor::LOCK_SIMPLE),
@@ -1180,9 +1194,50 @@ fn paint_composer_dock(
                 }
             }
 
-            // 2) Model picker
+            // 2) Harness picker: a session stays with the harness that began it
+            let h_menu_id = thread.salt.with("ds_thread_harness_menu");
+            let h_resp = paint_picker_chip(
+                ui,
+                ds,
+                thread.salt.with("ds_chip_harness"),
+                None,
+                harness.label(),
+                false,
+                ds::is_popup_open(ui.ctx(), h_menu_id),
+            );
+            if begun {
+                let h_tip = format!("{} runs this thread's session", harness.label());
+                ds::show_tooltip(ui.ctx(), ds, &h_resp, &h_tip, None);
+            } else if h_resp.clicked() {
+                ds::toggle_popup(
+                    ui.ctx(),
+                    h_menu_id,
+                    pos2(h_resp.rect.left(), h_resp.rect.top() - 4.0),
+                    h_resp.rect,
+                );
+            }
+            if !begun && ds::is_popup_open(ui.ctx(), h_menu_id) {
+                let entries: Vec<MenuEntry> = Harness::ALL
+                    .iter()
+                    .map(|option| {
+                        MenuEntry::toggle(
+                            option.name(),
+                            Some(phosphor::CODE),
+                            option.label(),
+                            None,
+                            *option == harness,
+                        )
+                    })
+                    .collect();
+                if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, h_menu_id, 168.0, &entries) {
+                    picked = Harness::named(cmd).map(PickerAction::Harness);
+                }
+            }
+
+            // 3) Model picker
+            let models = thread.models();
             let m_menu_id = thread.salt.with("ds_thread_model_menu");
-            let m_label = MODELS
+            let m_label = models
                 .iter()
                 .find(|(_, v)| *v == prefs.model.as_deref())
                 .filter(|(_, v)| v.is_some())
@@ -1206,7 +1261,7 @@ fn paint_composer_dock(
                 );
             }
             if ds::is_popup_open(ui.ctx(), m_menu_id) {
-                let entries: Vec<MenuEntry> = MODELS
+                let entries: Vec<MenuEntry> = models
                     .iter()
                     .map(|(lbl, val)| {
                         MenuEntry::toggle(
@@ -1219,7 +1274,7 @@ fn paint_composer_dock(
                     })
                     .collect();
                 if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, m_menu_id, 152.0, &entries) {
-                    for (_, val) in MODELS {
+                    for (_, val) in models.iter().copied() {
                         if val.unwrap_or("default") == cmd {
                             picked = Some(PickerAction::Model(val));
                         }
@@ -1227,7 +1282,7 @@ fn paint_composer_dock(
                 }
             }
 
-            // 3) Thinking effort picker
+            // 4) Thinking effort picker
             let e_menu_id = thread.salt.with("ds_thread_effort_menu");
             let e_label = EFFORTS
                 .iter()
@@ -1278,6 +1333,15 @@ fn paint_composer_dock(
 
     match picked {
         Some(PickerAction::Folder) => thread.pick_folder(),
+        // each harness has models of its own
+        Some(PickerAction::Harness(picked)) if picked != harness => {
+            thread.set_prefs(workspace_rs::workspace::ThreadPrefs {
+                harness: Some(picked.name().to_string()),
+                model: None,
+                ..prefs
+            });
+        }
+        Some(PickerAction::Harness(_)) => {}
         Some(PickerAction::Permission(v)) => {
             thread.set_prefs(workspace_rs::workspace::ThreadPrefs {
                 permission: v.map(str::to_string),
@@ -1477,7 +1541,7 @@ fn paint_picker_chip(
     resp
 }
 
-fn turn_meta_tooltip(view: &TurnView) -> String {
+fn turn_meta_tooltip(view: &TurnView, agent: &str) -> String {
     let effort = match view.effort.as_deref() {
         None => "Default",
         Some(e) => EFFORTS
@@ -1491,7 +1555,7 @@ fn turn_meta_tooltip(view: &TurnView) -> String {
         .map_or_else(|| "Default".to_string(), model_name);
     let device =
         if view.device.is_empty() { String::new() } else { format!(" from {}", view.device) };
-    format!("Sent {}{device} · Claude Code · {model} · Thinking: {effort}", clock(view.started))
+    format!("Sent {}{device} · {agent} · {model} · Thinking: {effort}", clock(view.started))
 }
 
 fn clock(ms: i64) -> String {
@@ -1927,6 +1991,7 @@ mod tests {
                         model: Some("sonnet".into()),
                         effort: Some("high".into()),
                         permission: None,
+                        harness: None,
                     });
                 }
             }

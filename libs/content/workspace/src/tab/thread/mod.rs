@@ -1,5 +1,6 @@
-//! A thread: one Claude Code session, kept as a document others can follow. Its messages run on
-//! the device that began it; on any other, the tab reads it and offers a fork to continue from.
+//! A thread: one coding agent's session (Claude Code's, say, or Grok Build's), kept as a document
+//! others can follow. Its messages run on the device that began it; on any other, the tab reads
+//! it and offers a fork to continue from.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -8,11 +9,11 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use egui::{Id, Rect};
 use lb_rs::Uuid;
-pub use lb_rs::model::thread::Outcome;
 use lb_rs::model::thread::Buffer;
-pub use lb_thread::Writing;
-pub use lb_thread::render::{Step, Tool, TurnView, duration, model_name};
+pub use lb_rs::model::thread::Outcome;
 use lb_thread::render;
+pub use lb_thread::render::{Step, Tool, TurnView, duration, model_name};
+pub use lb_thread::{Harness, Writing};
 
 pub const MODELS: [(&str, Option<&str>); 5] = [
     ("Default", None),
@@ -21,6 +22,36 @@ pub const MODELS: [(&str, Option<&str>); 5] = [
     ("Sonnet", Some("sonnet")),
     ("Haiku", Some("haiku")),
 ];
+/// The models Antigravity runs, as `agy models` lists them less the effort each ends in, which
+/// the thinking picker gives.
+const ANTIGRAVITY_MODELS: [(&str, Option<&str>); 4] = [
+    ("Default", None),
+    ("Gemini 4 Neon", Some("gemini-4-neon")),
+    ("Gemini 4 Carbon", Some("gemini-4-carbon")),
+    ("Gemini 4 Hydrogen", Some("gemini-4-hydrogen")),
+];
+/// The models Grok Build runs, as `grok models` lists them.
+const GROK_MODELS: [(&str, Option<&str>); 2] = [("Default", None), ("Grok 4.7", Some("grok-4.7"))];
+/// The models Pi is set up with on this device, each asked for as `provider/model`. Pi is asked
+/// once, apart from the frames being drawn; until it has answered there is only its default.
+fn pi_models(pi: &std::path::Path) -> &'static [(&'static str, Option<&'static str>)] {
+    type Models = Vec<(&'static str, Option<&'static str>)>;
+    static MODELS: std::sync::OnceLock<Models> = std::sync::OnceLock::new();
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        let pi = pi.to_path_buf();
+        std::thread::spawn(move || {
+            let mut models: Models = vec![("Default", None)];
+            for model in lb_thread::pi_models(&pi) {
+                // kept for as long as the app runs, as the other harnesses' are
+                let model: &'static str = Box::leak(model.into_boxed_str());
+                models.push((model, Some(model)));
+            }
+            let _ = MODELS.set(models);
+        });
+    });
+    MODELS.get().map_or(&[("Default", None)], Vec::as_slice)
+}
 pub const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
     ("Low", Some("low")),
@@ -42,8 +73,8 @@ use crate::tab::markdown_editor::{MdEdit, MdLabel};
 use crate::workspace::{ThreadPrefs, WsPersistentStore};
 
 pub mod supervisor;
-pub use supervisor::ThreadSupervisor;
 use supervisor::RunConfig;
+pub use supervisor::ThreadSupervisor;
 
 #[cfg(test)]
 mod tests;
@@ -68,8 +99,11 @@ pub struct Thread {
     /// Who and where this is, as the thread's lines name them.
     me: String,
     device: String,
-    /// The Claude Code this device runs turns with.
+    /// The Claude Code, Antigravity and Grok Build this device runs turns with.
     claude: PathBuf,
+    antigravity: PathBuf,
+    grok: PathBuf,
+    pi: PathBuf,
 
     buffer: Buffer,
     rows: Vec<Row>,
@@ -148,7 +182,10 @@ impl Thread {
             supervisor: Arc::clone(&res.threads),
             me: res.account.username.clone(),
             device: lb_thread::device_name(),
-            claude: lb_thread::find_claude(),
+            claude: Harness::ClaudeCode.find(),
+            antigravity: Harness::Antigravity.find(),
+            grok: Harness::GrokBuild.find(),
+            pi: Harness::Pi.find(),
             buffer: Buffer::new(bytes),
             rows: Vec::new(),
             composer,
@@ -231,16 +268,21 @@ impl Thread {
 
     /// Sends `text`, or queues it behind the turn of mine that's running.
     pub fn send(&mut self, text: String) {
+        let harness = self.harness();
+        let program = match harness {
+            Harness::ClaudeCode => self.claude.clone(),
+            Harness::Antigravity => self.antigravity.clone(),
+            Harness::GrokBuild => self.grok.clone(),
+            Harness::Pi => self.pi.clone(),
+        };
         let config = self.dir().map(|dir| RunConfig {
             dir,
-            claude: self.claude.clone(),
+            harness,
+            program,
             device: self.device.clone(),
             prefs: self.prefs.clone(),
         });
-        self.supervisor
-            .lock()
-            .unwrap()
-            .send(self.id, text, config);
+        self.supervisor.lock().unwrap().send(self.id, text, config);
         self.sync_from_supervisor();
     }
 
@@ -280,6 +322,25 @@ impl Thread {
         forked
     }
 
+    /// The harness turns run with: the session's once it has begun, till then the one chosen.
+    pub fn harness(&self) -> Harness {
+        let named = match self.buffer.session() {
+            Some(session) => Harness::named(session.harness),
+            None => self.prefs.harness.as_deref().and_then(Harness::named),
+        };
+        named.unwrap_or_default()
+    }
+
+    /// The models the thread's harness can be asked for, the first being its own choice.
+    pub fn models(&self) -> &'static [(&'static str, Option<&'static str>)] {
+        match self.harness() {
+            Harness::ClaudeCode => &MODELS,
+            Harness::Antigravity => &ANTIGRAVITY_MODELS,
+            Harness::GrokBuild => &GROK_MODELS,
+            Harness::Pi => pi_models(&self.pi),
+        }
+    }
+
     pub fn has_session(&self) -> bool {
         self.buffer.session().is_some()
     }
@@ -301,7 +362,9 @@ impl Thread {
     }
 
     pub fn forked_from(&self) -> Option<(Uuid, Option<&str>)> {
-        self.forked_from.as_ref().map(|(id, name)| (*id, name.as_deref()))
+        self.forked_from
+            .as_ref()
+            .map(|(id, name)| (*id, name.as_deref()))
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -323,7 +386,10 @@ impl Thread {
     }
 
     pub fn remove_queued(&mut self, index: usize) {
-        self.supervisor.lock().unwrap().remove_queued(self.id, index);
+        self.supervisor
+            .lock()
+            .unwrap()
+            .remove_queued(self.id, index);
         self.sync_from_supervisor();
     }
 
@@ -353,8 +419,7 @@ impl Thread {
         let send = ctx.memory(|m| m.has_focus(composer_id))
             && ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                    || (!completing
-                        && i.consume_key_exact(egui::Modifiers::NONE, egui::Key::Enter))
+                    || (!completing && i.consume_key_exact(egui::Modifiers::NONE, egui::Key::Enter))
             });
         let events = self.composer.drain_workspace_events(ctx);
         self.composer.event.internal_events.extend(events);
@@ -406,7 +471,10 @@ impl Thread {
 
     pub fn set_prefs(&mut self, prefs: ThreadPrefs) {
         self.persistence.set_thread_prefs(self.id, &prefs);
-        self.supervisor.lock().unwrap().update_prefs(self.id, &prefs);
+        self.supervisor
+            .lock()
+            .unwrap()
+            .update_prefs(self.id, &prefs);
         self.prefs = prefs;
     }
 

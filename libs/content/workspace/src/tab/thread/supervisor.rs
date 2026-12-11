@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Line, Outcome};
-use lb_thread::{Event, Options, Writing};
+use lb_thread::{Event, Harness, Options, Writing};
 use tokio::sync::Notify;
 
 use crate::workspace::{ThreadBadge, ThreadPrefs, WsPersistentStore};
@@ -21,7 +21,8 @@ use crate::workspace::{ThreadBadge, ThreadPrefs, WsPersistentStore};
 #[derive(Clone)]
 pub(crate) struct RunConfig {
     pub dir: PathBuf,
-    pub claude: PathBuf,
+    pub harness: Harness,
+    pub program: PathBuf,
     pub device: String,
     pub prefs: ThreadPrefs,
 }
@@ -166,8 +167,8 @@ impl ThreadSupervisor {
             }
         };
 
-        let mut opts = Options::new(cfg.dir);
-        opts.claude = cfg.claude;
+        let mut opts = Options::with(cfg.harness, cfg.dir);
+        opts.program = cfg.program;
         opts.device = cfg.device;
         opts.model = cfg.prefs.model;
         opts.effort = cfg.prefs.effort;

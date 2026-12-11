@@ -1,22 +1,29 @@
 //! Runs turns on a thread: a coding agent's session kept as a `.thread` document others can
 //! follow and fork (see [`lb_rs::model::thread`]).
 //!
-//! [`send`] runs a turn. The session is Claude Code's own, on the device that began it, and only
-//! that device sends: it resumes the session, and writes what Claude Code does into the thread
-//! as it goes, so anyone following sees the turn unfold. [`fork`] is how anyone else continues.
+//! [`send`] runs a turn. The session is its harness's own (Claude Code's, say, or Grok Build's), on
+//! the device that began it, and only that device sends: it resumes the session, and writes
+//! what the agent does into the thread as it goes, so anyone following sees the turn unfold.
+//! [`fork`] is how anyone else continues.
 
+mod antigravity;
 mod claude;
 mod fork;
+mod grok;
+mod harness;
+mod pi;
 pub mod render;
 
+use harness::{Frame, Stream};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::errors::LbErr;
 use lb_rs::model::thread::{Body, Buffer, Checkout, Item, Line, Outcome};
 
-pub use claude::find as find_claude;
 pub use fork::{fork, seed};
+pub use harness::Harness;
+pub use pi::models as pi_models;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -30,8 +37,8 @@ use uuid::Uuid;
 pub enum Error {
     Lb(LbErr),
     Io(std::io::Error),
-    /// Claude Code couldn't be run.
-    Claude(String),
+    /// The harness couldn't be run.
+    Harness(String),
     /// The thread can't be used as it is.
     Thread(String),
 }
@@ -41,7 +48,7 @@ impl fmt::Display for Error {
         match self {
             Error::Lb(err) => write!(f, "{err}"),
             Error::Io(err) => write!(f, "{err}"),
-            Error::Claude(msg) | Error::Thread(msg) => write!(f, "{msg}"),
+            Error::Harness(msg) | Error::Thread(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -62,8 +69,10 @@ impl From<std::io::Error> for Error {
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// The Claude Code to run.
-    pub claude: PathBuf,
+    /// The harness a new session is begun with. A session already begun stays with its own.
+    pub harness: Harness,
+    /// That harness's program.
+    pub program: PathBuf,
     /// The folder a new session works in. A session already begun stays in its own.
     pub dir: PathBuf,
     /// What this device is called in the thread.
@@ -74,9 +83,15 @@ pub struct Options {
 }
 
 impl Options {
+    /// For turns run by Claude Code.
     pub fn new(dir: PathBuf) -> Self {
+        Self::with(Harness::default(), dir)
+    }
+
+    pub fn with(harness: Harness, dir: PathBuf) -> Self {
         Self {
-            claude: claude::find(),
+            harness,
+            program: harness.find(),
             dir,
             device: device_name(),
             model: None,
@@ -140,7 +155,22 @@ pub async fn send<S: Server, D: LocalDocuments>(
             s.by, s.device
         )));
     }
-    // a session stays in the folder it began in, which is where Claude Code keeps it
+    // a session stays with the harness that began it
+    let (harness, program) = match &session {
+        None => (opts.harness, opts.program.clone()),
+        Some(s) => match Harness::named(s.harness) {
+            Some(harness) if harness == opts.harness => (harness, opts.program.clone()),
+            Some(harness) => (harness, harness.find()),
+            None => {
+                return Err(Error::Thread(format!(
+                    "This thread's session is run by {}, which this version of Lockbook can't \
+                     run. Fork it to continue here.",
+                    s.harness
+                )));
+            }
+        },
+    };
+    // and in the folder it began in, which is where its harness keeps it
     let dir = session
         .as_ref()
         .map_or(opts.dir.clone(), |s| PathBuf::from(s.cwd));
@@ -164,20 +194,23 @@ pub async fn send<S: Server, D: LocalDocuments>(
     on_event(Event::Line(start));
 
     // run the turn. Lines are saved as they arrive; pushing them happens alongside, so a slow
-    // network holds up neither Claude Code nor the save
-    let started = claude::spawn(claude::Spawn {
-        claude: &opts.claude,
+    // network holds up neither the harness nor the save
+    let resumed = native.clone();
+    let spawn = harness::Spawn {
+        harness,
+        program: &program,
         dir: &dir,
-        session: match &native {
-            Some(native) => claude::Session::Resume(native),
-            None => claude::Session::New(&fresh),
+        session: match &resumed {
+            Some(native) => harness::Session::Resume(native),
+            None => harness::Session::New(&fresh),
         },
         model: opts.model.as_deref(),
         effort: opts.effort.as_deref(),
         permission_mode: opts.permission_mode.as_deref(),
         prompt: &told,
-    })
-    .await;
+    };
+    let mut import = harness::Import::new(&spawn);
+    let started = harness::spawn(spawn).await;
     let mut running = match started {
         Ok(running) => running,
         Err(err) => {
@@ -205,88 +238,105 @@ pub async fn send<S: Server, D: LocalDocuments>(
         }
     };
     let turning = async {
-        let mut import = claude::Import::default();
         let mut writing: Option<Writing> = None;
         let mut result = None;
-        let stopped = loop {
+        let ended = 'reading: loop {
             let line = tokio::select! {
-                _ = &mut stop => break true,
+                _ = &mut stop => break Ended::Stopped,
                 line = running.stdout.next_line() => line?,
             };
-            let Some(line) = line else { break false };
-            let bodies = match import.frame(&line) {
-                // the session is real once Claude Code says so, and the thread's from then on
-                claude::Frame::Init { session, cwd } if native.as_ref() != Some(&session) => {
-                    native = Some(session.clone());
-                    vec![Body::Session { harness: claude::HARNESS.into(), native: session, cwd }]
-                }
-                claude::Frame::Items(items) => {
-                    // Claude Code sends a part's item ahead of saying the part has ended, so
-                    // the item is what ends the writing: left to the end, the reader would
-                    // see the part twice till then
-                    let written = |(agent, item): &(Option<String>, Item)| {
-                        agent.is_none() && matches!(item, Item::Thought { .. } | Item::Said { .. })
-                    };
-                    if items.iter().any(written)
-                        && let Some(whole) = writing.take()
-                    {
-                        on_event(Event::Writing(Writing { done: true, ..whole }));
+            let Some(line) = line else { break Ended::Exited };
+            for frame in import.frames(&line) {
+                let bodies = match frame {
+                    // the session is real once its harness says so, and the thread's from
+                    // then on
+                    Frame::Init { session, cwd } if native.as_ref() != Some(&session) => {
+                        native = Some(session.clone());
+                        vec![Body::Session { harness: harness.name().into(), native: session, cwd }]
                     }
-                    items
-                        .into_iter()
-                        .map(|(agent, item)| Body::Item { turn, agent, item })
-                        .collect()
-                }
-                claude::Frame::Stream(part) => {
-                    match part {
-                        claude::Stream::Begin { thinking } => {
-                            writing =
-                                Some(Writing { turn, thinking, text: String::new(), done: false });
+                    Frame::Items(items) => {
+                        // a harness sends a part's item ahead of saying the part has ended,
+                        // so the item is what ends the writing: left to the end, the reader
+                        // would see the part twice till then
+                        let written = |(agent, item): &(Option<String>, Item)| {
+                            agent.is_none()
+                                && matches!(item, Item::Thought { .. } | Item::Said { .. })
+                        };
+                        if items.iter().any(written)
+                            && let Some(whole) = writing.take()
+                        {
+                            on_event(Event::Writing(Writing { done: true, ..whole }));
                         }
-                        claude::Stream::More(more) => {
-                            if let Some(writing) = &mut writing {
-                                writing.text.push_str(&more);
+                        items
+                            .into_iter()
+                            .map(|(agent, item)| Body::Item { turn, agent, item })
+                            .collect()
+                    }
+                    Frame::Stream(part) => {
+                        match part {
+                            Stream::Begin { thinking } => {
+                                writing = Some(Writing {
+                                    turn,
+                                    thinking,
+                                    text: String::new(),
+                                    done: false,
+                                });
+                            }
+                            Stream::More(more) => {
+                                if let Some(writing) = &mut writing {
+                                    writing.text.push_str(&more);
+                                }
+                            }
+                            Stream::End => {
+                                if let Some(writing) = &mut writing {
+                                    writing.done = true;
+                                }
                             }
                         }
-                        claude::Stream::End => {
-                            if let Some(writing) = &mut writing {
-                                writing.done = true;
-                            }
+                        // with nothing being written there's nothing to report: a tool
+                        // call's part ends too, as does one whose item has already come
+                        if let Some(writing) = &writing {
+                            on_event(Event::Writing(writing.clone()));
                         }
+                        writing = writing.filter(|writing| !writing.done);
+                        vec![]
                     }
-                    // with nothing being written there's nothing to report: a tool call's
-                    // part ends too, as does one whose item has already come
-                    if let Some(writing) = &writing {
-                        on_event(Event::Writing(writing.clone()));
+                    Frame::Result { is_error, text } => {
+                        result = Some((is_error, text));
+                        vec![]
                     }
-                    writing = writing.filter(|writing| !writing.done);
-                    vec![]
+                    Frame::Gone(why) => break 'reading Ended::Gone(why),
+                    Frame::Init { .. } | Frame::Other => vec![],
+                };
+                for body in bodies {
+                    let line = me.line(body);
+                    append(lb, thread, &line).await?;
+                    on_event(Event::Line(line));
+                    dirty.notify_one();
                 }
-                claude::Frame::Result { is_error, text } => {
-                    result = Some((is_error, text));
-                    vec![]
-                }
-                claude::Frame::Init { .. } | claude::Frame::Other => vec![],
-            };
-            for body in bodies {
-                let line = me.line(body);
-                append(lb, thread, &line).await?;
-                on_event(Event::Line(line));
-                dirty.notify_one();
             }
         };
-        let (outcome, detail) = if stopped {
-            running.stop().await;
-            (Outcome::Stopped, None)
-        } else {
-            let (succeeded, stderr) = running.finish().await?;
-            match result {
-                Some((false, _)) if succeeded => (Outcome::Done, None),
-                // why, as Claude Code put it where it did, and else what it left on stderr
-                failed => {
-                    let said = failed.and_then(|(is_error, text)| text.filter(|_| is_error));
-                    let stderr = claude::tail(&stderr, 2000).0;
-                    (Outcome::Failed, said.or(Some(stderr).filter(|left| !left.is_empty())))
+        let (outcome, detail) = match ended {
+            Ended::Stopped => {
+                running.stop().await;
+                (Outcome::Stopped, None)
+            }
+            // what it has begun in the session's place isn't the thread's to go on in
+            Ended::Gone(why) => {
+                running.stop().await;
+                (Outcome::Failed, Some(why))
+            }
+            Ended::Exited => {
+                let (succeeded, stderr) = running.finish().await?;
+                match result {
+                    Some((false, _)) if succeeded => (Outcome::Done, None),
+                    // why, as the harness put it where it did, and else what it left on
+                    // stderr
+                    failed => {
+                        let said = failed.and_then(|(is_error, text)| text.filter(|_| is_error));
+                        let stderr = harness::tail(&stderr, 2000).0;
+                        (Outcome::Failed, said.or(Some(stderr).filter(|left| !left.is_empty())))
+                    }
                 }
             }
         };
@@ -355,6 +405,16 @@ pub(crate) async fn sync<S: Server, D: LocalDocuments>(lb: &Lb<S, D>) -> Result<
             }
         }
     }
+}
+
+/// How the reading of a turn's output came to an end.
+enum Ended {
+    /// The harness exited.
+    Exited,
+    /// The person running the turn stopped it.
+    Stopped,
+    /// The session to resume wasn't there.
+    Gone(String),
 }
 
 pub(crate) struct Me {

@@ -161,6 +161,7 @@ fn draws_the_tab() {
         );
         thread.prefs = ThreadPrefs {
             dir: Some(DIR.into()),
+            harness: None,
             model: Some("sonnet".into()),
             effort: Some("high".into()),
             permission: None,
@@ -380,6 +381,70 @@ fn a_message_runs_a_turn_and_its_answer_arrives() {
     assert_eq!(ended(thread), [Some(Outcome::Done)]);
     assert!(thread.rows[0].view.answer.starts_with("heard 0 earlier"));
     assert_eq!(thread.buffer.len(), saved.len());
+}
+
+#[test]
+fn a_thread_set_for_antigravity_runs_its_turns_there_and_stays_there() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    let tab = thread(&mut t);
+    assert_eq!(tab.harness(), Harness::ClaudeCode);
+    tab.antigravity =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_agy.py").into();
+    tab.prefs = ThreadPrefs { harness: Some("antigravity".into()), ..tab.prefs.clone() };
+    assert_eq!(tab.harness(), Harness::Antigravity);
+    tab.send("hello".into());
+    until(&mut t, "the turn ends", |thread| !thread.is_running());
+    t.idle(id);
+
+    let tab = thread(&mut t);
+    assert_eq!(tab.error, None);
+    assert_eq!(ended(tab), [Some(Outcome::Done)]);
+    assert_eq!(tab.rows[0].view.answer, "heard 0 earlier: hello");
+    assert_eq!(tab.buffer.session().unwrap().harness, "antigravity");
+
+    // the session is Antigravity's now, whatever is chosen for new ones
+    tab.prefs = ThreadPrefs { harness: None, ..tab.prefs.clone() };
+    assert_eq!(tab.harness(), Harness::Antigravity);
+    tab.send("again".into());
+    until(&mut t, "the second turn ends", |thread| !thread.is_running() && thread.rows.len() == 2);
+    let tab = thread(&mut t);
+    assert_eq!(tab.rows[1].view.answer, "heard 1 earlier: again");
+}
+
+#[test]
+fn a_thread_set_for_grok_build_runs_its_turns_there() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    let tab = thread(&mut t);
+    tab.grok = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_grok.py").into();
+    tab.prefs = ThreadPrefs { harness: Some("grok_build".into()), ..tab.prefs.clone() };
+    assert_eq!(tab.harness(), Harness::GrokBuild);
+    tab.send("hello".into());
+    until(&mut t, "the turn ends", |thread| !thread.is_running());
+    t.idle(id);
+
+    let tab = thread(&mut t);
+    assert_eq!(tab.error, None);
+    assert_eq!(ended(tab), [Some(Outcome::Done)]);
+    assert_eq!(tab.rows[0].view.answer, "heard 0 earlier: hello");
+    assert_eq!(tab.buffer.session().unwrap().harness, "grok_build");
+}
+
+#[test]
+fn a_thread_set_for_pi_runs_its_turns_there() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    let tab = thread(&mut t);
+    tab.pi = concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_pi.py").into();
+    tab.prefs = ThreadPrefs { harness: Some("pi".into()), ..tab.prefs.clone() };
+    assert_eq!(tab.harness(), Harness::Pi);
+    tab.send("hello".into());
+    until(&mut t, "the turn ends", |thread| !thread.is_running());
+    t.idle(id);
+
+    let tab = thread(&mut t);
+    assert_eq!(tab.error, None);
+    assert_eq!(ended(tab), [Some(Outcome::Done)]);
+    assert_eq!(tab.rows[0].view.answer, "heard 0 earlier: hello");
+    assert_eq!(tab.buffer.session().unwrap().harness, "pi");
 }
 
 #[test]

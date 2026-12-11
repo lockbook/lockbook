@@ -2588,9 +2588,12 @@ pub struct WsPresistentData {
 pub struct ThreadPrefs {
     /// The folder turns work in: this device's checkout of the project.
     pub dir: Option<PathBuf>,
+    /// The harness a session is begun with, as a thread names it. Claude Code where unset.
+    #[serde(default)]
+    pub harness: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Claude Code's permission mode.
+    /// The permission mode, as Claude Code names its own.
     pub permission: Option<String>,
 }
 

@@ -9,65 +9,24 @@
 //! leaves out. That flag isn't in `--help`; the rest are. `claude 2.1.341` is the version this
 //! was last checked against.
 
-use crate::Error;
+use crate::harness::{
+    Frame, OUTPUT_MAX, PATCH_MAX, Session, Spawn, Stream, TEXT_MAX, head, on_this_device, one_line,
+    tail,
+};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-#[cfg(unix)]
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdout, Command};
-use tokio::task::JoinHandle;
+use std::path::PathBuf;
+use tokio::process::Command;
 
-/// What the thread calls this harness.
-pub(crate) const HARNESS: &str = "claude_code";
-
-/// The most kept of a command's output, a patch, and anything else a result said.
-const OUTPUT_MAX: usize = 2_000;
-const PATCH_MAX: usize = 4_000;
-const TEXT_MAX: usize = 1_000;
 /// A subagent's report is its whole answer.
 const REPORT_MAX: usize = 4_000;
 
-/// How long Claude Code has to wind down once it's told to stop. It takes about half a second.
-#[cfg(unix)]
-const STOP_GRACE: Duration = Duration::from_secs(5);
-
-/// Which session a turn runs in.
-pub(crate) enum Session<'a> {
-    /// A new one, to be known by this id.
-    New(&'a str),
-    Resume(&'a str),
-}
-
-pub(crate) struct Spawn<'a> {
-    pub claude: &'a Path,
-    pub dir: &'a Path,
-    pub session: Session<'a>,
-    pub model: Option<&'a str>,
-    pub effort: Option<&'a str>,
-    pub permission_mode: Option<&'a str>,
-    pub prompt: &'a str,
-}
-
-pub(crate) struct Running {
-    pub child: Child,
-    pub stdout: Lines<BufReader<ChildStdout>>,
-    stderr: JoinHandle<String>,
-}
-
-pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
-    // without this a missing folder reads as a missing Claude Code
-    if !spawn.dir.is_dir() {
-        return Err(Error::Claude(format!(
-            "the folder the session works in isn't on this device: {}",
-            spawn.dir.display()
-        )));
-    }
-    let mut command = Command::new(spawn.claude);
-    command.current_dir(spawn.dir).args([
+/// The command a turn runs, and the prompt for its stdin, where its text can't be taken for a
+/// flag.
+pub(crate) fn command(spawn: &Spawn<'_>) -> (Command, Option<String>) {
+    let mut command = Command::new(spawn.program);
+    command.args([
         "-p",
         "--output-format",
         "stream-json",
@@ -89,91 +48,7 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
     if let Some(mode) = spawn.permission_mode {
         command.args(["--permission-mode", mode]);
     }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| {
-            Error::Claude(format!("couldn't start {}: {err}", spawn.claude.display()))
-        })?;
-
-    // the prompt goes over stdin, where its text can't be taken for a flag
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    stdin.write_all(spawn.prompt.as_bytes()).await?;
-    drop(stdin);
-
-    let stdout = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let stderr = tokio::spawn(async move {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text).await;
-        text
-    });
-    Ok(Running { child, stdout, stderr })
-}
-
-impl Running {
-    /// Waits for Claude Code to exit. Returns whether it succeeded and what it left on stderr.
-    pub(crate) async fn finish(mut self) -> Result<(bool, String), Error> {
-        let status = self.child.wait().await?;
-        let stderr = self.stderr.await.unwrap_or_default();
-        Ok((status.success(), stderr))
-    }
-
-    /// Stops Claude Code the way Ctrl-C does, which has it end the command it's running, and
-    /// kills it if it won't go. Killed outright, it would leave that command running.
-    pub(crate) async fn stop(mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            // SAFETY: signals a child this process started and hasn't waited for, so the id is
-            // still that child's
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
-            // what it prints on its way out isn't kept, but is read so that it can go
-            let gone = async {
-                while let Ok(Some(_)) = self.stdout.next_line().await {}
-                self.child.wait().await
-            };
-            if tokio::time::timeout(STOP_GRACE, gone).await.is_ok() {
-                self.stderr.abort();
-                return;
-            }
-        }
-        let _ = self.child.kill().await;
-        self.stderr.abort();
-    }
-}
-
-/// A line of Claude Code's stdout that matters here.
-#[derive(PartialEq, Debug)]
-pub(crate) enum Frame {
-    /// The session the turn is running in, and the folder it works in.
-    Init {
-        session: String,
-        cwd: String,
-    },
-    /// What the agent did, each with the subagent that did it where one did.
-    Items(Vec<(Option<String>, Item)>),
-    /// The reply as it's being written, ahead of the item that will hold it.
-    Stream(Stream),
-    /// How the turn came out, in its own words.
-    Result {
-        is_error: bool,
-        text: Option<String>,
-    },
-    Other,
-}
-
-#[derive(PartialEq, Debug)]
-pub(crate) enum Stream {
-    /// A block of the reply began: thinking, or words for the reader.
-    Begin {
-        thinking: bool,
-    },
-    More(String),
-    /// The block is complete; its item follows.
-    End,
+    (command, Some(spawn.prompt.to_string()))
 }
 
 /// Reads frames into items, remembering each call until its result comes.
@@ -211,23 +86,7 @@ impl Import {
             }
             (Some("assistant"), _) => self.assistant(&frame).map_or(Frame::Other, Frame::Items),
             (Some("user"), _) => self.user(&frame).map_or(Frame::Other, Frame::Items),
-            (Some("result"), _) => {
-                // an answer, or an error from the API, is in `result`; a turn that couldn't
-                // run lists why in `errors` instead
-                let said = text("/result").map(str::to_string);
-                let errors = frame.get("errors").and_then(Value::as_array).map(|errors| {
-                    let errors: Vec<&str> = errors.iter().filter_map(Value::as_str).collect();
-                    errors.join("\n")
-                });
-                let worth = |text: &String| !text.trim().is_empty();
-                Frame::Result {
-                    is_error: frame
-                        .get("is_error")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    text: said.filter(worth).or(errors.filter(worth)),
-                }
-            }
+            (Some("result"), _) => result(&frame),
             (Some("stream_event"), _) => stream(&frame).map_or(Frame::Other, Frame::Stream),
             _ => Frame::Other,
         }
@@ -357,6 +216,28 @@ impl Import {
     }
 }
 
+/// How the turn came out, as its closing frame says.
+pub(crate) fn result(frame: &Value) -> Frame {
+    // an answer, or an error from the API, is in `result`; a turn that couldn't run lists why
+    // in `errors` instead
+    let said = frame
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let errors = frame.get("errors").and_then(Value::as_array).map(|errors| {
+        let errors: Vec<&str> = errors.iter().filter_map(Value::as_str).collect();
+        errors.join("\n")
+    });
+    let worth = |text: &String| !text.trim().is_empty();
+    Frame::Result {
+        is_error: frame
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        text: said.filter(worth).or(errors.filter(worth)),
+    }
+}
+
 /// The subagent a frame is from, by the call that began it.
 fn agent(frame: &Value) -> Option<String> {
     frame
@@ -366,9 +247,10 @@ fn agent(frame: &Value) -> Option<String> {
 }
 
 /// The one argument that says what a tool call was about, on a line.
-fn title(input: &Value) -> String {
-    const KEYS: [&str; 10] = [
+pub(crate) fn title(input: &Value) -> String {
+    const KEYS: [&str; 11] = [
         "file_path",
+        "target_file",
         "notebook_path",
         "path",
         "command",
@@ -386,17 +268,8 @@ fn title(input: &Value) -> String {
     one_line(value)
 }
 
-fn one_line(text: &str) -> String {
-    let first = text.lines().next().unwrap_or_default();
-    let mut line: String = first.chars().take(200).collect();
-    if line.len() < text.trim_end().len() {
-        line.push('…');
-    }
-    line
-}
-
 /// What a tool result said: its text, or the text parts of it.
-fn said(content: &Value) -> String {
+pub(crate) fn said(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts
@@ -432,22 +305,7 @@ fn patch(own: &Value) -> (String, u32, u32) {
     (patch, added, removed)
 }
 
-/// The first `max` characters of `text`, and whether that left any out.
-fn head(text: &str, max: usize) -> (String, bool) {
-    let text = text.trim();
-    let kept: String = text.chars().take(max).collect();
-    let clipped = kept.len() < text.len();
-    (kept, clipped)
-}
-
-/// The last `max` characters of `text`, and whether that left any out.
-pub(crate) fn tail(text: &str, max: usize) -> (String, bool) {
-    let text = text.trim();
-    let skip = text.chars().count().saturating_sub(max);
-    (text.chars().skip(skip).collect(), skip > 0)
-}
-
-fn stream(frame: &Value) -> Option<Stream> {
+pub(crate) fn stream(frame: &Value) -> Option<Stream> {
     // a subagent's reply isn't the session's
     if !frame.get("parent_tool_use_id").is_none_or(Value::is_null) {
         return None;
@@ -470,26 +328,12 @@ fn stream(frame: &Value) -> Option<Stream> {
     }
 }
 
-/// The Claude Code on this device: on the `PATH`, or where its installers put it. An app opened
-/// from a desktop doesn't get the `PATH` a shell would.
-pub fn find() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let installed = [".local/bin/claude", ".claude/local/claude", ".npm-global/bin/claude"]
-        .iter()
-        .filter_map(|at| Some(home.as_ref()?.join(at)));
-    let shared = ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
-        .iter()
-        .map(PathBuf::from);
-    let on_path = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|dir| dir.join("claude"));
-    on_path
-        .chain(installed)
-        .chain(shared)
-        .find(|at| at.is_file())
-        .unwrap_or_else(|| "claude".into())
+/// The Claude Code on this device: on the `PATH`, or where its installers put it.
+pub(crate) fn find() -> PathBuf {
+    on_this_device(
+        "claude",
+        &[".local/bin/claude", ".claude/local/claude", ".npm-global/bin/claude"],
+    )
 }
 
 #[cfg(test)]

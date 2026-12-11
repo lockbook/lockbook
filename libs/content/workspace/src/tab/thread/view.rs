@@ -54,6 +54,7 @@ struct Lay {
 #[derive(Clone)]
 enum Pick {
     Folder,
+    Harness(Harness),
     Permission(Option<&'static str>),
     Model(Option<&'static str>),
     Effort(Option<&'static str>),
@@ -187,13 +188,14 @@ impl Thread {
                             hint.paint(ui.painter(), pos2(lay.left, origin.y + TURN_GAP));
                         }
                         let mut running = false;
+                        let agent = self.harness().label();
                         for at in 0..self.rows.len() {
                             let state = self.state(&self.rows[at].view, now);
                             running |= state == State::Running;
                             let id = self.rows[at].view.id;
                             let writing = self.writing.as_ref().filter(|w| w.turn == id);
                             let salt = self.salt.with(id);
-                            let cx = Turn { t, lay, state, writing, following, now, salt };
+                            let cx = Turn { t, lay, state, writing, following, now, salt, agent };
                             y = cx.show(ui, &mut self.rows[at], y, &mut areas) + TURN_GAP;
                         }
                         crate::paint_text(ui.painter(), ui.clip_rect(), areas);
@@ -294,6 +296,7 @@ impl Thread {
         let running = self.is_running;
         let dir = self.dir();
         let begun = self.buffer.session().is_some();
+        let harness = self.harness();
         let can_send = typed && dir.is_some();
 
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
@@ -357,6 +360,12 @@ impl Thread {
                     entries.item(phosphor::FOLDER_OPEN, "Choose folder…", Pick::Folder);
                     entries.separator();
                 }
+                // Pi asks leave for nothing, whatever it's told
+                if harness == Harness::Pi {
+                    let (label, value) = PERMISSIONS[2];
+                    entries.item(phosphor::CHECK, label, Pick::Permission(value));
+                    return;
+                }
                 for (label, value) in PERMISSIONS {
                     let pick = Pick::Permission(value);
                     match prefs.permission.as_deref() == value {
@@ -374,10 +383,33 @@ impl Thread {
                     .filter(|(_, value)| value.is_some())
                     .map(|(label, _)| *label)
             };
-            let label = chosen(&MODELS, &prefs.model).unwrap_or("Model");
+            // a session stays with the harness that began it
+            let resp = chip(ui, t, None, harness.label(), t.neutral_fg_secondary());
+            if begun {
+                tip_text(
+                    ui.ctx(),
+                    &resp,
+                    format!("{} runs this thread's session", harness.label()),
+                );
+            } else {
+                let choice = context_menu::show_click(&resp, t, |entries| {
+                    for option in Harness::ALL {
+                        match option == harness {
+                            true => {
+                                entries.item(phosphor::CHECK, option.label(), Pick::Harness(option))
+                            }
+                            false => entries.item_plain(option.label(), Pick::Harness(option)),
+                        }
+                    }
+                });
+                picked = picked.or(choice);
+            }
+
+            let models = self.models();
+            let label = chosen(models, &prefs.model).unwrap_or("Model");
             let resp = chip(ui, t, None, label, t.neutral_fg_secondary());
             let choice = context_menu::show_click(&resp, t, |entries| {
-                for (label, value) in MODELS {
+                for (label, value) in models.iter().copied() {
                     match prefs.model.as_deref() == value {
                         true => entries.item(phosphor::CHECK, label, Pick::Model(value)),
                         false => entries.item_plain(label, Pick::Model(value)),
@@ -401,6 +433,13 @@ impl Thread {
         let owned = |value: Option<&str>| value.map(str::to_string);
         match picked {
             Some(Pick::Folder) => self.pick_folder(),
+            // each harness has models of its own
+            Some(Pick::Harness(picked)) if picked != harness => self.set_prefs(ThreadPrefs {
+                harness: Some(picked.name().to_string()),
+                model: None,
+                ..prefs
+            }),
+            Some(Pick::Harness(_)) => {}
             Some(Pick::Permission(value)) => {
                 self.set_prefs(ThreadPrefs { permission: owned(value), ..prefs })
             }
@@ -517,6 +556,8 @@ struct Turn<'a> {
     following: bool,
     now: i64,
     salt: Id,
+    /// The harness that runs the thread's turns, as people call it.
+    agent: &'static str,
 }
 
 impl Turn<'_> {
@@ -757,7 +798,7 @@ impl Turn<'_> {
             .map_or("Default".to_string(), model_name);
         let rows = [
             ("Sent", clock(view.started)),
-            ("Agent", "Claude Code".to_string()),
+            ("Agent", self.agent.to_string()),
             ("Model", model),
             ("Thinking", effort),
         ];

@@ -1,7 +1,8 @@
-//! Turns run end to end against a vault, with `fake_claude.py` standing in for Claude Code.
+//! Turns run end to end against a vault, with `fake_claude.py` standing in for Claude Code,
+//! `fake_agy.py` for Antigravity, `fake_grok.py` for Grok Build and `fake_pi.py` for Pi.
 
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Outcome};
-use lb_thread::{Error, Event, Options, Writing, fork, read, send};
+use lb_thread::{Error, Event, Harness, Options, Writing, fork, read, send};
 use std::future::pending;
 use std::path::PathBuf;
 use test_utils::{Lb, test_core_with_account};
@@ -21,8 +22,32 @@ fn device(device: &str) -> Option<Options> {
     let dir = std::env::temp_dir().join(format!("lb-thread-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut opts = Options::new(dir);
-    opts.claude = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py"));
+    opts.program = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_claude.py"));
     opts.device = device.into();
+    Some(opts)
+}
+
+/// The same, for turns run by the stand-in for Antigravity.
+fn antigravity(name: &str) -> Option<Options> {
+    let mut opts = device(name)?;
+    opts.harness = Harness::Antigravity;
+    opts.program = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agy.py"));
+    Some(opts)
+}
+
+/// The same, for turns run by the stand-in for Grok Build.
+fn grok(name: &str) -> Option<Options> {
+    let mut opts = device(name)?;
+    opts.harness = Harness::GrokBuild;
+    opts.program = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_grok.py"));
+    Some(opts)
+}
+
+/// The same, for turns run by the stand-in for Pi.
+fn pi(name: &str) -> Option<Options> {
+    let mut opts = device(name)?;
+    opts.harness = Harness::Pi;
+    opts.program = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_pi.py"));
     Some(opts)
 }
 
@@ -142,7 +167,7 @@ async fn a_fork_begins_its_own_session_from_the_record() {
 #[tokio::test]
 async fn a_turn_that_never_reaches_claude_code_leaves_the_thread_without_a_host() {
     let (Some(mut broken), Some(other)) = (device("mac"), device("laptop")) else { return };
-    broken.claude = "/nowhere/claude".into();
+    broken.program = "/nowhere/claude".into();
     let lb = test_core_with_account().await;
     let id = thread(&lb).await;
 
@@ -321,11 +346,404 @@ async fn a_claude_code_that_wont_stop_is_killed() {
     assert!(!interrupted(&read(&lb, id).await.unwrap()));
 }
 
+#[tokio::test]
+async fn antigravity_begins_a_session_names_it_and_resumes_it() {
+    let Some(opts) = antigravity("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    assert_eq!(say(&lb, id, "hello", &opts).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    let session = buffer.session().expect("the turn began a session");
+    assert_eq!((session.device, session.harness), ("mac", "antigravity"));
+    let native = session.native.to_string();
+    let command =
+        Detail::Command { command: "ls".into(), output: "notes.txt".into(), clipped: false };
+    assert_eq!(
+        items(&buffer),
+        [
+            &Item::Call { call: "2".into(), name: "run_command".into(), title: "ls".into() },
+            &Item::Result { call: "2".into(), ok: true, detail: command },
+            &Item::Said { text: "heard 0 earlier: hello".into(), model: String::new() },
+        ]
+    );
+
+    // the model asked for is the one that's said to have answered
+    let asked = Options { model: Some("gemini-4-neon".into()), ..opts.clone() };
+    assert_eq!(say(&lb, id, "again", &asked).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["heard 0 earlier: hello", "heard 1 earlier: again"]);
+    assert_eq!(buffer.session().unwrap().native, native);
+    assert!(matches!(
+        items(&buffer).last(),
+        Some(Item::Said { model, .. }) if model == "gemini-4-neon"
+    ));
+}
+
+#[tokio::test]
+async fn a_session_stays_with_the_harness_that_began_it() {
+    let (Some(began), Some(mut later)) = (antigravity("mac"), device("mac")) else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    say(&lb, id, "hello", &began).await.unwrap();
+
+    // set for Claude Code, a turn on Antigravity's thread still goes to Antigravity; the
+    // stand-in can't be found by looking, so the turn fails rather than reach Claude Code's
+    later.dir = began.dir.clone();
+    assert_eq!(say(&lb, id, "again", &later).await.unwrap(), Outcome::Failed);
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(buffer.session().unwrap().harness, "antigravity");
+    assert_eq!(answers(&buffer), ["heard 0 earlier: hello"]);
+}
+
+#[tokio::test]
+async fn an_antigravity_conversation_gone_from_its_device_fails_the_turn() {
+    let Some(opts) = antigravity("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    say(&lb, id, "hello", &opts).await.unwrap();
+    let native = read(&lb, id)
+        .await
+        .unwrap()
+        .session()
+        .unwrap()
+        .native
+        .to_string();
+    let kept = std::env::temp_dir()
+        .join("fake-agy-conversations")
+        .join(&native);
+    std::fs::remove_file(kept).unwrap();
+
+    // it would go on in a new conversation that knows nothing of the thread; the turn is
+    // stopped instead, and the thread's session stays the one that's gone
+    assert_eq!(say(&lb, id, "again", &opts).await.unwrap(), Outcome::Failed);
+    let buffer = read(&lb, id).await.unwrap();
+    let end = buffer.lines().last().unwrap();
+    assert!(
+        matches!(&end.body, Body::End { detail: Some(why), .. } if why.contains(&native)),
+        "{end:?}"
+    );
+    assert_eq!(buffer.session().unwrap().native, native);
+    assert_eq!(answers(&buffer), ["heard 0 earlier: hello"]);
+
+    let forked = fork(&lb, id, "mac").await.unwrap();
+    assert_eq!(say(&lb, forked, "go on", &opts).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, forked).await.unwrap();
+    assert_eq!(answers(&buffer), ["heard 0 earlier with a record: go on"]);
+}
+
+#[tokio::test]
+async fn an_antigravity_answer_is_written_as_it_comes_and_a_failure_says_why() {
+    let Some(opts) = antigravity("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let mut seen = Vec::new();
+    let on_event = |event| {
+        if let Event::Writing(Writing { thinking: false, text, done, .. }) = event {
+            seen.push(format!("{text:?}{}", if done { ", whole" } else { "" }));
+        }
+    };
+    send(&lb, id, "hello", &opts, on_event, pending())
+        .await
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            r#""""#,
+            r#""heard 0 ear""#,
+            r#""heard 0 earlier: hello""#,
+            r#""heard 0 earlier: hello\n""#,
+            r#""heard 0 earlier: hello\n", whole"#,
+        ]
+    );
+
+    assert_eq!(say(&lb, id, "please fail", &opts).await.unwrap(), Outcome::Failed);
+    let buffer = read(&lb, id).await.unwrap();
+    let end = buffer.lines().last().unwrap();
+    assert!(matches!(&end.body, Body::End { detail: Some(why), .. } if why == "it went wrong"));
+}
+
+#[tokio::test]
+async fn stopping_antigravity_ends_the_turn() {
+    let Some(opts) = antigravity("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let called = Notify::new();
+    let on_event = |event| {
+        if matches!(event, Event::Line(line) if matches!(line.body, Body::Item { item: Item::Call { .. }, .. }))
+        {
+            called.notify_one();
+        }
+    };
+    let outcome = send(&lb, id, "sleep:30000", &opts, on_event, called.notified()).await;
+    assert_eq!(outcome.unwrap(), Outcome::Stopped);
+    let buffer = read(&lb, id).await.unwrap();
+    assert!(matches!(items(&buffer).last(), Some(Item::Call { .. })));
+    assert_eq!(buffer.turns()[0].end.unwrap().1, Outcome::Stopped);
+    assert!(interrupted(&buffer), "Antigravity was killed, not asked to stop");
+}
+
+#[tokio::test]
+async fn grok_build_begins_a_session_under_the_name_given_and_resumes_it() {
+    let Some(opts) = grok("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    assert_eq!(say(&lb, id, "hello", &opts).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    let session = buffer.session().expect("the turn began a session");
+    assert_eq!((session.device, session.harness), ("mac", "grok_build"));
+    let native = session.native.to_string();
+    let command =
+        Detail::Command { command: "ls".into(), output: "notes.txt".into(), clipped: false };
+    let ran = "run_terminal_command";
+    assert_eq!(
+        items(&buffer),
+        [
+            &Item::Thought { text: "hm".into() },
+            &Item::Call { call: "call-0".into(), name: ran.into(), title: "ls".into() },
+            &Item::Result { call: "call-0".into(), ok: true, detail: command },
+            &Item::Said { text: "heard 0 earlier: hello".into(), model: "grok-fake-1".into() },
+        ]
+    );
+
+    assert_eq!(say(&lb, id, "again", &opts).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["heard 0 earlier: hello", "heard 1 earlier: again"]);
+    assert_eq!(buffer.session().unwrap().native, native);
+}
+
+#[tokio::test]
+async fn a_grok_build_subagents_work_is_kept_out_of_the_answer() {
+    let Some(opts) = grok("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let mut written = Vec::new();
+    let on_event = |event| {
+        if let Event::Writing(Writing { thinking: false, text, done: true, .. }) = event {
+            written.push(text);
+        }
+    };
+    let outcome = send(&lb, id, "please delegate", &opts, on_event, pending()).await;
+    assert_eq!(outcome.unwrap(), Outcome::Done);
+    // the subagent's words were never the reply being written
+    assert_eq!(written, ["heard 0 earlier: please delegate"]);
+
+    let buffer = read(&lb, id).await.unwrap();
+    let whose: Vec<(Option<&str>, &Item)> = buffer
+        .lines()
+        .filter_map(|line| match &line.body {
+            Body::Item { agent, item, .. } => Some((agent.as_deref(), item)),
+            _ => None,
+        })
+        .collect();
+    let kinds: Vec<(Option<&str>, &str)> = whose
+        .iter()
+        .map(|(agent, item)| {
+            let kind = match item {
+                Item::Subagent { .. } => "subagent",
+                Item::Thought { .. } => "thought",
+                Item::Call { .. } => "call",
+                Item::Result { .. } => "result",
+                Item::Said { .. } => "said",
+                Item::Compacted { .. } => "compacted",
+            };
+            (*agent, kind)
+        })
+        .collect();
+    let sub = Some("call-s");
+    assert_eq!(
+        kinds,
+        [
+            (None, "subagent"),
+            (sub, "thought"),
+            (sub, "call"),
+            (sub, "result"),
+            (sub, "said"),
+            (None, "result"),
+            (None, "said"),
+        ]
+    );
+    let report = Detail::Text { text: "notes.txt".into(), clipped: false };
+    assert_eq!(whose[5].1, &Item::Result { call: "call-s".into(), ok: true, detail: report });
+}
+
+#[tokio::test]
+async fn a_grok_build_session_gone_from_its_device_fails_the_turn_and_keeps_the_host() {
+    let Some(opts) = grok("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    say(&lb, id, "hello", &opts).await.unwrap();
+    let native = read(&lb, id)
+        .await
+        .unwrap()
+        .session()
+        .unwrap()
+        .native
+        .to_string();
+    std::fs::remove_file(
+        std::env::temp_dir()
+            .join("fake-grok-sessions")
+            .join(&native),
+    )
+    .unwrap();
+
+    // the `init` it prints on its way out names no session, and isn't taken for a new one
+    assert_eq!(say(&lb, id, "again", &opts).await.unwrap(), Outcome::Failed);
+    let buffer = read(&lb, id).await.unwrap();
+    let end = buffer.lines().last().unwrap();
+    assert!(
+        matches!(&end.body, Body::End { detail: Some(why), .. } if why.starts_with("No saved copy")),
+        "{end:?}"
+    );
+    assert_eq!(buffer.session().unwrap().native, native);
+    let sessions = |body: &Body| matches!(body, Body::Session { .. });
+    assert_eq!(buffer.lines().filter(|line| sessions(&line.body)).count(), 1);
+
+    let elsewhere = say(&lb, id, "please fail", &grok("laptop").unwrap()).await;
+    assert!(elsewhere.is_err(), "{elsewhere:?}");
+}
+
+#[tokio::test]
+async fn stopping_grok_build_ends_the_turn_and_the_command_it_ran() {
+    let Some(opts) = grok("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let called = Notify::new();
+    let on_event = |event| {
+        if matches!(event, Event::Line(line) if matches!(line.body, Body::Item { item: Item::Call { .. }, .. }))
+        {
+            called.notify_one();
+        }
+    };
+    let outcome = send(&lb, id, "sleep:30000", &opts, on_event, called.notified()).await;
+    assert_eq!(outcome.unwrap(), Outcome::Stopped);
+    let buffer = read(&lb, id).await.unwrap();
+    assert!(matches!(items(&buffer).last(), Some(Item::Call { .. })));
+    assert_eq!(buffer.turns()[0].end.unwrap().1, Outcome::Stopped);
+    assert!(interrupted(&buffer), "Grok Build was killed, not asked to stop");
+}
+
+#[tokio::test]
+async fn pi_begins_a_session_under_the_name_given_and_opens_it_again() {
+    let Some(mut opts) = pi("mac") else { return };
+    opts.model = Some("cerebras/gpt-oss-120b".into());
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let mut written = Vec::new();
+    let on_event = |event| {
+        if let Event::Writing(Writing { thinking, text, done: true, .. }) = event {
+            written.push((thinking, text));
+        }
+    };
+    let outcome = send(&lb, id, "hello", &opts, on_event, pending()).await;
+    assert_eq!(outcome.unwrap(), Outcome::Done);
+    let answer = "heard 0 earlier: hello";
+    assert_eq!(written, [(true, "hm".to_string()), (false, answer.to_string())]);
+
+    let buffer = read(&lb, id).await.unwrap();
+    let session = buffer.session().expect("the turn began a session");
+    assert_eq!((session.device, session.harness), ("mac", "pi"));
+    let native = session.native.to_string();
+    let command =
+        Detail::Command { command: "ls".into(), output: "notes.txt".into(), clipped: false };
+    assert_eq!(
+        items(&buffer),
+        [
+            &Item::Thought { text: "hm".into() },
+            &Item::Call { call: "call-0".into(), name: "bash".into(), title: "ls".into() },
+            &Item::Result { call: "call-0".into(), ok: true, detail: command },
+            // the model is named as the provider knows it
+            &Item::Said { text: answer.into(), model: "gpt-oss-120b".into() },
+        ]
+    );
+
+    assert_eq!(say(&lb, id, "again", &opts).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), [answer, "heard 1 earlier: again"]);
+    assert_eq!(buffer.session().unwrap().native, native);
+}
+
+#[tokio::test]
+async fn a_pi_turn_its_provider_refused_fails_though_pi_exits_well() {
+    let Some(opts) = pi("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    assert_eq!(say(&lb, id, "please fail", &opts).await.unwrap(), Outcome::Failed);
+    let buffer = read(&lb, id).await.unwrap();
+    let end = buffer.lines().last().unwrap();
+    assert!(
+        matches!(&end.body, Body::End { detail: Some(why), .. } if why == "401: it went wrong"),
+        "{end:?}"
+    );
+    // the session began all the same, and goes on
+    assert_eq!(say(&lb, id, "again", &opts).await.unwrap(), Outcome::Done);
+    assert_eq!(answers(&read(&lb, id).await.unwrap()), ["heard 1 earlier: again"]);
+}
+
+#[tokio::test]
+async fn a_pi_session_gone_from_its_device_fails_the_turn_and_begins_no_other() {
+    let Some(opts) = pi("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    say(&lb, id, "hello", &opts).await.unwrap();
+    let native = read(&lb, id)
+        .await
+        .unwrap()
+        .session()
+        .unwrap()
+        .native
+        .to_string();
+    std::fs::remove_file(std::env::temp_dir().join("fake-pi-sessions").join(&native)).unwrap();
+
+    assert_eq!(say(&lb, id, "again", &opts).await.unwrap(), Outcome::Failed);
+    let buffer = read(&lb, id).await.unwrap();
+    let end = buffer.lines().last().unwrap();
+    assert!(
+        matches!(&end.body, Body::End { detail: Some(why), .. } if why.starts_with("No session found")),
+        "{end:?}"
+    );
+    assert_eq!(buffer.session().unwrap().native, native);
+}
+
+#[tokio::test]
+async fn stopping_pi_asks_it_to_terminate_so_that_it_ends_its_command() {
+    let Some(opts) = pi("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let called = Notify::new();
+    let on_event = |event| {
+        if matches!(event, Event::Line(line) if matches!(line.body, Body::Item { item: Item::Call { .. }, .. }))
+        {
+            called.notify_one();
+        }
+    };
+    let outcome = send(&lb, id, "sleep:30000", &opts, on_event, called.notified()).await;
+    assert_eq!(outcome.unwrap(), Outcome::Stopped);
+    let buffer = read(&lb, id).await.unwrap();
+    assert!(matches!(items(&buffer).last(), Some(Item::Call { .. })));
+    // interrupted instead, it would have died where it stood and left its command running
+    assert!(interrupted(&buffer), "Pi was interrupted or killed, not asked to terminate");
+}
+
 /// Whether the stand-in wound down on being asked to stop, as it says by leaving a file.
 fn interrupted(buffer: &Buffer) -> bool {
-    let session = buffer.session().expect("the turn began a session").native;
+    let session = buffer.session().expect("the turn began a session");
+    let kept = match session.harness {
+        "antigravity" => "fake-agy-conversations",
+        "grok_build" => "fake-grok-sessions",
+        "pi" => "fake-pi-sessions",
+        _ => "fake-claude-sessions",
+    };
     std::env::temp_dir()
-        .join("fake-claude-sessions")
-        .join(format!("{session}.interrupted"))
+        .join(kept)
+        .join(format!("{}.interrupted", session.native))
         .exists()
 }
