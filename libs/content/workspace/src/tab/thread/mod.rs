@@ -142,6 +142,10 @@ pub struct Thread {
     pi: PathBuf,
     /// The folder the thread is in, as the vault names it: where Lockbook's own agent works.
     beside: String,
+    /// The vault, and when its models were last read from it: they're set up in notes, which
+    /// change under an open thread.
+    core: lb_rs::blocking::Lb,
+    models_read: std::time::Instant,
 
     buffer: Buffer,
     rows: Vec<Row>,
@@ -244,6 +248,8 @@ impl Thread {
             buffer: Buffer::new(bytes),
             rows: Vec::new(),
             composer,
+            core: res.core.clone(),
+            models_read: std::time::Instant::now(),
             text_rect: None,
             reported: (0, 0),
             prefs: res.persistence.get_thread_prefs(id),
@@ -376,6 +382,11 @@ impl Thread {
     /// Returns a newly forked thread id if one just completed.
     pub fn pump_frame(&mut self) -> Option<Uuid> {
         let is_active = !self.embedded && !self.in_preview;
+        let stale = self.models_read.elapsed() > std::time::Duration::from_secs(5);
+        if is_active && stale && self.harness() == Harness::Lockbook {
+            self.models_read = std::time::Instant::now();
+            lockbook_models(Some(&self.core));
+        }
         let (forked, cleared_unseen) = {
             let mut sup = self.supervisor.lock().unwrap();
             sup.pump_one(self.id, is_active);
