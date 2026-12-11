@@ -167,6 +167,87 @@ pub fn open_popover(app: &mut ShellApp, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
+pub fn toggle_popover(app: &mut ShellApp, ctx: &egui::Context) {
+    if app.sync_footer.popover_open {
+        app.sync_footer.popover_open = false;
+    } else {
+        open_popover(app, ctx);
+    }
+}
+
+/// Paint the Sync & Storage popover anchored just to the right of the collapsed
+/// `44pt` Icon Rail when opened via its sync dot button.
+pub fn show_popover_for_rail(
+    app: &mut ShellApp, ctx: &egui::Context, ds: &DesktopDs, rail_rect: Rect, trigger_rect: Rect,
+    queue: &mut Vec<Action>,
+) {
+    if !app.sync_footer.popover_open {
+        return;
+    }
+    let Some(ready) = app.session.ready() else {
+        return;
+    };
+    let status = ready.status.clone();
+    let username = ready.workspace.account.username.clone();
+    if !status.syncing {
+        if let Some(msg) = status.msg() {
+            if !msg.is_empty() {
+                app.sync_footer.stable_message = msg;
+            }
+        }
+        app.sync_footer.spin_until_idle = false;
+    }
+    let raw = SyncIndicator::from_status(&status);
+    let tier_free = status
+        .usage
+        .data_cap
+        .as_ref()
+        .map(|cap| cap.exact <= FREE_TIER_USAGE_SIZE)
+        .unwrap_or(true);
+    let offer_upgrade = raw == SyncIndicator::OutOfSpace && tier_free;
+    let message = match raw {
+        SyncIndicator::OutOfSpace => "No space".to_string(),
+        SyncIndicator::Offline => "Offline".to_string(),
+        SyncIndicator::UpdateRequired => "Update required".to_string(),
+        SyncIndicator::SyncError => "Sync error".to_string(),
+        SyncIndicator::Syncing => "Syncing…".to_string(),
+        SyncIndicator::Synced => {
+            if !app.sync_footer.stable_message.is_empty() {
+                app.sync_footer.stable_message.clone()
+            } else {
+                raw.short_label().to_string()
+            }
+        }
+    };
+    let spinning = status.syncing || app.sync_footer.spin_until_idle;
+    if spinning {
+        ctx.request_repaint();
+    }
+    let usage_info = usage_frac(&status).and_then(|frac| {
+        let usage = &status.usage;
+        Some((usage.local.readable.clone(), usage.data_cap.as_ref()?.readable.clone(), frac))
+    });
+    let anchor_rect = Rect::from_min_max(
+        pos2(rail_rect.right(), rail_rect.bottom() - 2.0),
+        pos2(rail_rect.right() + 256.0, rail_rect.bottom()),
+    );
+    show_sync_popover(
+        app,
+        ctx,
+        ds,
+        anchor_rect,
+        trigger_rect,
+        raw,
+        &message,
+        spinning,
+        usage_info.as_ref(),
+        &username,
+        tier_free,
+        offer_upgrade,
+        queue,
+    );
+}
+
 pub fn measure(app: &ShellApp) -> f32 {
     layout(app).map_or(0.0, |l| l.height)
 }
@@ -382,6 +463,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
             ui.ctx(),
             ds,
             footer_rect,
+            footer_rect,
             raw,
             &message,
             spinning,
@@ -396,9 +478,10 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
 
 #[allow(clippy::too_many_arguments)]
 fn show_sync_popover(
-    app: &mut ShellApp, ctx: &egui::Context, ds: &DesktopDs, anchor_rect: Rect, raw: SyncIndicator,
-    message: &str, spinning: bool, usage_info: Option<&(String, String, f32)>, username: &str,
-    tier_free: bool, offer_upgrade: bool, queue: &mut Vec<Action>,
+    app: &mut ShellApp, ctx: &egui::Context, ds: &DesktopDs, anchor_rect: Rect,
+    trigger_rect: Rect, raw: SyncIndicator, message: &str, spinning: bool,
+    usage_info: Option<&(String, String, f32)>, username: &str, tier_free: bool,
+    offer_upgrade: bool, queue: &mut Vec<Action>,
 ) {
     let el = ds.el();
     let now = ctx.input(|i| i.time);
@@ -637,7 +720,7 @@ fn show_sync_popover(
     let clicked_outside = !same_pass
         && ctx.input(|i| i.pointer.any_pressed())
         && ctx.pointer_interact_pos().is_some_and(|p| {
-            !area_resp.response.rect.contains(p) && !anchor_rect.contains(p)
+            !area_resp.response.rect.contains(p) && !trigger_rect.contains(p)
         });
     if esc || clicked_outside {
         app.sync_footer.popover_open = false;

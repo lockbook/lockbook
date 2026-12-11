@@ -47,14 +47,12 @@ pub use crate::components::domain::sidebar_resize::{
 pub const RAIL_WIDTH: f32 = 44.0;
 /// Left-edge hover strip width when `CollapsedSidebarStyle::Hidden` is chosen.
 const HIDDEN_EDGE_HIT_W: f32 = 14.0;
-/// Dwell before hovering the collapsed rail expands the drawer (avoids edge-brush flapping).
+/// Dwell before hovering the left edge strip expands the drawer in `Hidden` mode.
 const HOVER_ENTER_SECS: f64 = 0.08;
-/// Longer dwell when hovering directly over a clickable rail icon so quick clicks always land.
-const HOVER_ENTER_ON_ICON_SECS: f64 = 0.24;
-/// Grace before leaving the hover-expanded drawer collapses it back to the rail.
+/// Grace before leaving the hover-expanded drawer collapses it back.
 const HOVER_LEAVE_SECS: f64 = 0.18;
 
-/// Hover-to-expand state while the sidebar is collapsed.
+/// Hover-to-expand state while the sidebar is collapsed (`Hidden` mode only).
 #[derive(Debug)]
 pub struct SidebarHoverState {
     enter_since: Option<f64>,
@@ -63,8 +61,6 @@ pub struct SidebarHoverState {
     /// Set when collapsing via toggle so a pointer already sitting at the left
     /// edge must leave once before hover-expand arms.
     require_reenter: bool,
-    /// True this frame while the pointer sits directly over a clickable rail icon.
-    rail_icon_hovered: bool,
     anim: SidebarAnim,
 }
 
@@ -75,7 +71,6 @@ impl Default for SidebarHoverState {
             leave_since: None,
             expanded: false,
             require_reenter: false,
-            rail_icon_hovered: false,
             anim: SidebarAnim::settled(0.0),
         }
     }
@@ -88,18 +83,16 @@ impl SidebarHoverState {
         self.leave_since = None;
         self.expanded = false;
         self.require_reenter = false;
-        self.rail_icon_hovered = false;
         self.anim = SidebarAnim::settled(0.0);
     }
 
-    /// Collapse and require the pointer to leave the rail/edge strip once
+    /// Collapse and require the pointer to leave the edge strip once
     /// before hover-expand re-arms (prevents immediate bounce-open on `⌘\`).
     pub fn arm_require_reenter(&mut self) {
         self.enter_since = None;
         self.leave_since = None;
         self.expanded = false;
         self.require_reenter = true;
-        self.rail_icon_hovered = false;
         self.anim = SidebarAnim::settled(0.0);
     }
 
@@ -680,17 +673,9 @@ pub fn show_collapsed_rail(
         ds::show_tooltip(ui.ctx(), ds, &dot_resp, footer::status_tooltip(app), None);
     }
     if dot_resp.clicked() {
-        app.sidebar_hover.expanded = true;
-        app.sidebar_hover.require_reenter = false;
-        footer::open_popover(app, ui.ctx());
+        footer::toggle_popover(app, ui.ctx());
     }
-
-    app.sidebar_hover.rail_icon_hovered = search_resp.hovered()
-        || plus_resp.hovered()
-        || rec_resp.hovered()
-        || shr_resp.hovered()
-        || gear_resp.hovered()
-        || dot_resp.hovered();
+    footer::show_popover_for_rail(app, ui.ctx(), ds, rect, dot_r, queue);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -719,28 +704,29 @@ fn paint_rail_button(
     out.expect("rail button painted")
 }
 
-/// Flush hover-to-expand overlay (`A`): when the sidebar is collapsed, hovering
-/// the `44pt` rail (or the `14pt` left edge strip in `Hidden` mode) smoothly
-/// widens the real sidebar flush at `left = 0, top = HEADER_H..bottom` over the
-/// stationary workspace canvas (zero floating card gap, zero prose reflow).
+/// Flush hover-to-expand overlay (`Hidden` collapsed sidebar mode only): hovering
+/// the `14pt` left edge strip smoothly widens the real sidebar flush at
+/// `left = 0, top = HEADER_H..bottom` over the stationary workspace canvas.
+///
+/// In `CollapsedSidebarStyle::IconRail`, the `44pt` rail is a true clickable
+/// toolbar and never auto-expands on hover so rail icons never shift under the
+/// pointer.
 pub fn show_hover_drawer(
     app: &mut ShellApp, ctx: &egui::Context, t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>,
 ) {
-    if !app.product_open() || app.sidebar_open || app.modal.is_some() {
+    if !app.product_open()
+        || app.sidebar_open
+        || app.modal.is_some()
+        || app.settings.collapsed_sidebar == CollapsedSidebarStyle::IconRail
+    {
         app.sidebar_hover.reset();
         return;
     }
 
     let screen = ctx.content_rect();
     let full_w = resting_width(ctx);
-    let base_w = match app.settings.collapsed_sidebar {
-        CollapsedSidebarStyle::IconRail => RAIL_WIDTH,
-        CollapsedSidebarStyle::Hidden => 0.0,
-    };
-    let rest_hit_w = match app.settings.collapsed_sidebar {
-        CollapsedSidebarStyle::IconRail => RAIL_WIDTH,
-        CollapsedSidebarStyle::Hidden => HIDDEN_EDGE_HIT_W,
-    };
+    let base_w = 0.0;
+    let rest_hit_w = HIDDEN_EDGE_HIT_W;
     let active_w = if app.sidebar_hover.expanded { full_w } else { rest_hit_w };
     let hit_zone = Rect::from_min_max(
         pos2(screen.left(), screen.top() + HEADER_H),
@@ -752,13 +738,11 @@ pub fn show_hover_drawer(
         || footer::is_popover_open(app)
         || DragAndDrop::has_any_payload(ctx);
 
-    let over_rail_icon = std::mem::take(&mut app.sidebar_hover.rail_icon_hovered);
-    let enter_delay = if over_rail_icon { HOVER_ENTER_ON_ICON_SECS } else { HOVER_ENTER_SECS };
     let pointer_down = ctx.input(|i| i.pointer.any_down());
     let now = ctx.input(|i| i.time);
     if let Some(wake) = app
         .sidebar_hover
-        .tick(now, inside, latched, pointer_down, enter_delay)
+        .tick(now, inside, latched, pointer_down, HOVER_ENTER_SECS)
     {
         ctx.request_repaint_after(wake);
     }
@@ -894,13 +878,13 @@ mod tests {
         assert!(!s.expanded);
         // Leaving disarms `require_reenter`.
         assert!(s.tick(2.1, false, false, false, HOVER_ENTER_SECS).is_none());
-        // Pressing a rail button cancels dwell.
-        assert!(s.tick(2.2, true, false, true, HOVER_ENTER_ON_ICON_SECS).is_none());
+        // Pressing cancels dwell.
+        assert!(s.tick(2.2, true, false, true, HOVER_ENTER_SECS).is_none());
         assert!(!s.expanded);
-        // Hovering without press expands after icon dwell.
-        assert!(s.tick(3.0, true, false, false, HOVER_ENTER_ON_ICON_SECS).is_some());
+        // Hovering without press expands after dwell.
+        assert!(s.tick(3.0, true, false, false, HOVER_ENTER_SECS).is_some());
         assert!(
-            s.tick(3.0 + HOVER_ENTER_ON_ICON_SECS + 0.01, true, false, false, HOVER_ENTER_ON_ICON_SECS)
+            s.tick(3.0 + HOVER_ENTER_SECS + 0.01, true, false, false, HOVER_ENTER_SECS)
                 .is_none()
         );
         assert!(s.expanded);
