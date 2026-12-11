@@ -51,6 +51,11 @@ pub fn after(entries: &[DocEntry], seq: u64) -> Vec<DocEntry> {
     newer.cloned().collect()
 }
 
+pub fn from_last_snapshot(entries: &[DocEntry]) -> &[DocEntry] {
+    let start = entries.iter().rposition(DocEntry::is_snapshot);
+    &entries[start.unwrap_or(0)..]
+}
+
 pub fn append(entries: &mut Vec<DocEntry>, entry: DocEntry) {
     if entry.is_snapshot() {
         entries.clear();
@@ -59,14 +64,12 @@ pub fn append(entries: &mut Vec<DocEntry>, entry: DocEntry) {
 }
 
 pub fn check(
-    state: &[DocEntry], id: Uuid, entries: &[DocEntry], jump: bool,
-    has_chunk: impl Fn(&DocumentHmac) -> bool,
+    state: &[DocEntry], id: Uuid, entries: &[DocEntry], has_chunk: impl Fn(&DocumentHmac) -> bool,
 ) -> Result<(), DocLogError> {
     let (mut seq, mut hmac) = (head(state), latest(state));
     for entry in entries {
         let version = &entry.version.timestamped_value.value;
         match &entry.change {
-            Change::Snapshot(_) if jump && entry.seq > seq => {}
             _ if entry.seq != seq + 1 => return Err(DocLogError::Behind { head: head(state) }),
             _ if version.base != hmac => return Err(DocLogError::BaseMismatch),
             Change::Diff { doc_id, .. } if *doc_id != id => return Err(DocLogError::WrongDocument),
