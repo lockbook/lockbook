@@ -285,7 +285,7 @@ async fn ingress_one_gib_single_file() {
     };
 
     assert_eq!(downloaded_hash, fixture_hash, "round-tripped bytes don't match fixture");
-    println!("round-trip verified: sha256 = {:x}", fixture_hash);
+    println!("round-trip verified: sha256 = {:x?}", fixture_hash);
 
     // Also exercise the on-disk export path. `read_document` returns a
     // `Vec<u8>` so it can't catch the Linux short-write bug in
@@ -329,7 +329,7 @@ async fn ingress_one_gib_single_file() {
         h.finalize()
     };
     assert_eq!(exported_hash, fixture_hash, "exported bytes don't match fixture");
-    println!("on-disk export verified: sha256 = {:x}", exported_hash);
+    println!("on-disk export verified: sha256 = {:x?}", exported_hash);
     print_rss("after export_file (peak across whole test)");
 
     // Clean up the export tmp dir on success. (On failure we leave it for

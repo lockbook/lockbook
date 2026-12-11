@@ -14,10 +14,10 @@ use lb_rs::model::api::{
 use lb_rs::model::file_like::FileLike;
 use lb_rs::model::file_metadata::Owner;
 use lb_rs::model::pubkey;
+use lb_rs::model::pubkey::PublicKey;
 use lb_rs::model::server_meta::IntoServerMeta;
 use lb_rs::model::server_tree::ServerTree;
 use lb_rs::model::tree_like::TreeLike;
-use libsecp256k1::PublicKey;
 use std::fmt::Debug;
 
 impl<S, A, G, D> ServerState<S, A, G, D>
