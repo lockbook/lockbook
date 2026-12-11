@@ -27,7 +27,7 @@ pub struct AnthropicBackend {
 }
 
 pub fn anthropic(provider: &Provider) -> AnthropicBackend {
-    let client = reqwest::Client::builder()
+    let client = lb_rs::io::network::client_builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .build()
         .expect("reqwest client");
@@ -348,7 +348,7 @@ pub fn list_models_blocking(provider: &Provider) -> Result<Vec<ModelInfo>, Strin
         max_input_tokens: Option<u64>,
     }
 
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::egress::blocking_client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;

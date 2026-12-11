@@ -58,10 +58,21 @@ pub struct Network {
     pub client_type: ClientType,
 }
 
+pub fn client_builder() -> reqwest::ClientBuilder {
+    let builder = Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|cert| reqwest::Certificate::from_der(cert).ok()),
+    );
+    builder
+}
+
 impl Default for Network {
     fn default() -> Self {
         Self {
-            client: Default::default(),
+            client: client_builder().build().unwrap_or_default(),
             get_code_version,
             get_time,
             client_type: ClientType::Unknown,
@@ -98,7 +109,10 @@ impl Network {
         let body = body_for(serialized_request);
         let sent = self
             .client
-            .request(T::METHOD, format!("{}{}", url, T::ROUTE).as_str())
+            .request(
+                reqwest::Method::from_bytes(T::METHOD.as_str().as_bytes()).unwrap_or_default(),
+                format!("{}{}", url, T::ROUTE).as_str(),
+            )
             .body(body)
             .header("Accept-Version", client_version)
             .header(WIRE_FORMAT_HEADER, wire_format.as_str())

@@ -260,8 +260,6 @@ pub fn start_extraction_names() {
     // println!("{:?}\n", link_infos);
 }
 
-use reqwest;
-
 #[tracing::instrument(level = "debug", name = "egress", skip_all, fields(kind = "mind_map_title", url = %url))]
 async fn fetch_title(url: &str) -> Result<String, Box<dyn std::error::Error>> {
     // Normalize the URL: if it doesn't start with "http" or "https", add "http://"
@@ -271,7 +269,7 @@ async fn fetch_title(url: &str) -> Result<String, Box<dyn std::error::Error>> {
         format!("https://{url}")
     };
     // println!("{}", normalized_url);
-    let client = reqwest::Client::builder()
+    let client = lb_rs::io::network::client_builder()
         .timeout(Duration::from_secs(30))
         .user_agent(crate::egress::USER_AGENT)
         .build()?;

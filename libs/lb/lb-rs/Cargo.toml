@@ -40,9 +40,10 @@ indexmap = { version = "2.5.0", features = ["rayon"] }
 libsecp256k1 = "0.7.1"
 qrcode-generator = "4.1.6"
 rand = "0.8.4"
-reqwest = { version = "0.11.1", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
+    "http2",
     "json",
-    "rustls-tls",
+    "rustls",
     "socks",
     "stream",
 ] }
@@ -64,11 +65,13 @@ strum_macros = "0.28"
 
 [target.'cfg(target_os = "android")'.dependencies]
 tracing-logcat = "=0.1.0"
+webpki-root-certs = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["system-proxy"] }
 windows-sys = { version = "0.59", features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
