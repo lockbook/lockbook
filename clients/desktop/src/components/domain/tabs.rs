@@ -333,6 +333,24 @@ pub fn tab_label(files: &FileCache, dest: &Destination) -> String {
             let base = match st.browse {
                 BrowseMode::Recents => "Recents".to_string(),
                 BrowseMode::Shared => "Shared".to_string(),
+                BrowseMode::Archive => {
+                    if st.scope_path.is_empty() {
+                        "Archive".to_string()
+                    } else {
+                        files
+                            .by_path(&st.scope_path)
+                            .map(|f| f.name.clone())
+                            .unwrap_or_else(|| {
+                                st.scope_path
+                                    .trim_matches('/')
+                                    .rsplit('/')
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Archive")
+                                    .to_string()
+                            })
+                    }
+                }
                 BrowseMode::Folder => {
                     if st.scope_path.is_empty() {
                         "Home".to_string()
@@ -577,6 +595,7 @@ fn tab_button(
                         BrowseMode::Folder => phosphor::FOLDER,
                         BrowseMode::Recents => phosphor::CLOCK,
                         BrowseMode::Shared => phosphor::USERS,
+                        BrowseMode::Archive => phosphor::ARCHIVE,
                     },
                     _ => tab_icon(other, name),
                 };

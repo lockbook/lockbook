@@ -161,29 +161,40 @@ fn show_delete(
 
     let parts = delete_parts(app, ids);
     let remove_only = parts.owned.is_empty() && !parts.shares.is_empty();
+    let all_archived = !parts.owned_ids.is_empty()
+        && app.session.ready().is_some_and(|r| {
+            let files = r.workspace.files.read().unwrap();
+            parts
+                .owned_ids
+                .iter()
+                .all(|id| app.is_effectively_archived(&*files, *id))
+        });
 
     let layer = egui::LayerId::new(Order::Foreground, Id::unique("shell_delete"));
     if sheet_dim(ctx, Id::unique("shell_delete_dim"), layer) {
         queue.push(A::CloseModal);
     }
 
+    let panel_w = if remove_only { 320.0 } else { 420.0 };
     Area::new(Id::unique("shell_delete"))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            sheet_panel_fit(ui, t, 320.0, |ui| {
-                // Pure confirm: optional folder tree + copy + danger footer.
-                // Files-only: summary alone (tree would be static rows in a plate).
+            sheet_panel_fit(ui, t, panel_w, |ui| {
+                // Pure confirm: optional folder tree + item list + copy + calm footer.
                 // Share links: Remove (not Delete) — opposite of Save to your files.
-                let title = if remove_only { "Remove" } else { "Delete" };
+                let title = if remove_only { "Remove" } else { "Delete permanently" };
                 if sheet_title_muted(ui, t, title) {
                     queue.push(A::CloseModal);
                 }
                 ui.add(Spacer::new(Space::Md));
-                if !parts.owned_ids.is_empty()
-                    && super::tree::show_delete_tree(app, ui, t, &parts.owned_ids, &mut expanded)
-                {
+                let showed_tree = !parts.owned_ids.is_empty()
+                    && super::tree::show_delete_tree(app, ui, t, &parts.owned_ids, &mut expanded);
+                if showed_tree {
                     ui.add(Spacer::new(Space::Md));
+                } else if parts.owned_names.len() > 1 {
+                    paint_delete_item_list(ui, t, &parts.owned_names);
+                    ui.add(Spacer::new(Space::Sm));
                 }
                 paint_delete_parts(ui, t, &parts);
                 let change = Change::Delete { ids: ids.to_vec() };
@@ -206,7 +217,7 @@ fn show_delete(
                         queue.push(A::ConfirmDelete);
                     }
                 } else {
-                    // D1: calm Delete footer with Cancel on left and Archive off-ramp + Delete on right.
+                    // Calm Delete footer: Cancel on left, Archive / Keep in Archive off-ramp + Delete permanently on right.
                     use crate::components::{Button, control_height, ui_width};
                     let row_w = ui_width(ui);
                     let row_h = control_height();
@@ -217,14 +228,14 @@ fn show_delete(
                         if cancel.clicked() {
                             queue.push(A::CloseModal);
                         }
-                        let right_w = (row_w - cancel.rect.width() - Space::Sm.pts()).max(140.0);
+                        let right_w = (row_w - cancel.rect.width() - Space::Sm.pts()).max(180.0);
                         ui.add(Spacer::new(Space::Sm).fill_cross(row_h));
                         ui.allocate_ui_with_layout(
                             egui::vec2(right_w, row_h),
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                                if Button::primary(t, "Delete")
+                                if Button::primary(t, "Delete permanently")
                                     .danger()
                                     .shortcut(shortcut_return())
                                     .height(row_h)
@@ -234,10 +245,17 @@ fn show_delete(
                                     queue.push(A::ConfirmDelete);
                                 }
                                 ui.add(Spacer::new(Space::Sm).fill_cross(row_h));
-                                if Button::secondary(t, "Archive").height(row_h).show(ui).clicked()
+                                let offramp_lbl =
+                                    if all_archived { "Keep in Archive" } else { "Archive" };
+                                if Button::secondary(t, offramp_lbl)
+                                    .height(row_h)
+                                    .show(ui)
+                                    .clicked()
                                 {
                                     queue.push(A::CloseModal);
-                                    queue.push(A::ArchiveFiles(ids.to_vec()));
+                                    if !all_archived {
+                                        queue.push(A::ArchiveFiles(ids.to_vec()));
+                                    }
                                 }
                             },
                         );
@@ -249,8 +267,38 @@ fn show_delete(
     ctx.data_mut(|d| d.insert_temp(exp_id, expanded));
 }
 
+fn paint_delete_item_list(ui: &mut egui::Ui, t: &Theme, names: &[String]) {
+    use workspace_rs::widgets::GlyphonLabel;
+    let max_shown = 5;
+    let max_w = crate::components::ui_width(ui).max(1.0);
+    let ink = t.neutral_fg();
+    let muted = t.neutral_fg_secondary();
+    let fs = TypeRole::Caption.size();
+    let lh = TypeRole::Caption.line_height();
+    for name in names.iter().take(max_shown) {
+        let line = format!("• {name}");
+        ui.add(
+            GlyphonLabel::new(&line, ink)
+                .font_size(fs)
+                .line_height(lh)
+                .max_width(max_w),
+        );
+    }
+    if names.len() > max_shown {
+        let extra = names.len() - max_shown;
+        let more = format!("and {extra} more");
+        ui.add(
+            GlyphonLabel::new(&more, muted)
+                .font_size(fs)
+                .line_height(lh)
+                .max_width(max_w),
+        );
+    }
+}
+
 struct DeleteParts {
     owned_ids: Vec<Uuid>,
+    owned_names: Vec<String>,
     owned: Vec<(String, bool)>,
     shares: Vec<(String, bool)>,
 }
@@ -290,6 +338,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
     let undo = "This cannot be undone.";
     let empty = DeleteParts {
         owned_ids: Vec::new(),
+        owned_names: Vec::new(),
         owned: vec![(undo.into(), false)],
         shares: Vec::new(),
     };
@@ -337,7 +386,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
 
     let shares = if link_names.is_empty() { Vec::new() } else { delete_link_spans(&link_names) };
     if names.is_empty() {
-        return DeleteParts { owned_ids, owned: Vec::new(), shares };
+        return DeleteParts { owned_ids, owned_names: Vec::new(), owned: Vec::new(), shares };
     }
 
     // Descendants only (excludes the folder row itself).
@@ -422,9 +471,16 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
         }
     }
 
-    let _ = undo;
-    spans.push((" Archive instead to keep it recoverable.".into(), false));
-    DeleteParts { owned_ids, owned: spans, shares }
+    let all_archived = !owned_ids.is_empty()
+        && owned_ids
+            .iter()
+            .all(|id| app.is_effectively_archived(&*files, *id));
+    if all_archived {
+        spans.push((format!(" {undo}"), false));
+    } else {
+        spans.push((" Archive instead to keep it recoverable.".into(), false));
+    }
+    DeleteParts { owned_ids, owned_names: names, owned: spans, shares }
 }
 
 /// Removing an accepted share from Files — not a real delete.

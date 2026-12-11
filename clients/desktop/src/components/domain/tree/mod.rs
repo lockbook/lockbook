@@ -550,13 +550,17 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         let root_id = files.root().id;
         root_id_opt = Some(root_id);
         home_selected = ready.selected.contains(&root_id) || ready.cursor == Some(root_id);
+        let active_pins: Vec<Uuid> = pins
+            .into_iter()
+            .filter(|id| !app.is_effectively_archived(&*files, *id))
+            .collect();
         pins_focused_sidebar = pins::show(
             ui,
             ds,
             &*files,
             &app.settings.local_file_colors,
             &app.presence,
-            &pins,
+            &active_pins,
             &ready.selected,
             ready.cursor,
             accent_sel,

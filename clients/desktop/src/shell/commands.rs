@@ -58,6 +58,7 @@ pub enum CommandId {
     NavSearch,
     NavRecents,
     NavShared,
+    NavArchive,
     NavCommandPalette,
     NavBack,
     NavForward,
@@ -72,7 +73,7 @@ pub enum CommandId {
 
 impl CommandId {
     /// Ordered list of commands shown in Settings → Shortcuts (`K1`).
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::NavCommandPalette,
         Self::NavSearch,
         Self::AppNewNote,
@@ -102,6 +103,7 @@ impl CommandId {
         Self::ViewToggleSource,
         Self::NavRecents,
         Self::NavShared,
+        Self::NavArchive,
         Self::NavBack,
         Self::NavForward,
         Self::TabClose,
@@ -142,6 +144,7 @@ impl CommandId {
             Self::NavSearch
             | Self::NavRecents
             | Self::NavShared
+            | Self::NavArchive
             | Self::NavCommandPalette
             | Self::NavBack
             | Self::NavForward
@@ -185,6 +188,7 @@ impl CommandId {
             Self::NavSearch => "Search vault",
             Self::NavRecents => "Open Recents",
             Self::NavShared => "Open Shared with me",
+            Self::NavArchive => "Open Archive",
             Self::NavCommandPalette => "Actions palette",
             Self::NavBack => "Navigate back",
             Self::NavForward => "Navigate forward",
@@ -229,6 +233,7 @@ impl CommandId {
             Self::NavSearch => "nav.search",
             Self::NavRecents => "nav.recents",
             Self::NavShared => "nav.shared",
+            Self::NavArchive => "nav.archive",
             Self::NavCommandPalette => "nav.command_palette",
             Self::NavBack => "nav.back",
             Self::NavForward => "nav.forward",

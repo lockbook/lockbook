@@ -19,12 +19,12 @@
 //!   split preview until `↓` reveals the live document preview scrolled to the
 //!   matched occurrence.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::{Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone};
 use egui::{
     Align, Color32, CornerRadius, Id, Key, Layout, Mesh, Modifiers, Rect, Sense, Shape, Stroke, Ui,
     pos2, vec2,
@@ -40,25 +40,29 @@ use workspace_rs::show::DocType;
 use workspace_rs::workspace::ThreadBadge;
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, SurfaceGround, activated},
+    kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
     kit::controls::MenuEntry,
     kit::elements::{IconStyle, paint_icon_centered},
     kit::file_icons::{FileIcon, paint_thread_badge_dot},
-    kit::file_row::{FileRow, FileRowState, paint_vault_icon},
+    kit::file_row::{paint_vault_icon, split_display_name},
     kit::input::{InputSize, TextInput},
     kit::scroll::{Edge, Extent, ScrollPort, ScrollView},
     kit::space::Space as DsSpace,
     kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
 use crate::components::{STROKE_HAIRLINE, ThemeExt, claim, display_file_name, phosphor, place_at};
-use crate::shell::ShellApp;
-use crate::shell::action::{Action, Action as A};
-use crate::shell::commands::{
-    Command, CommandId, CommandScope, Keymap, action_for_menu_id, commands_to_menu_entries,
-    file_lifecycle_commands,
+use crate::shell::{
+    ShellApp,
+    action::{Action, Action as A},
+    archived_ancestor_in,
+    commands::{
+        Command, CommandId, CommandScope, Keymap, action_for_menu_id, commands_to_menu_entries,
+        file_lifecycle_commands,
+    },
+    is_effectively_archived_in, is_explicitly_archived_in,
+    ops::is_pinned_item,
+    prefs::relative_modified,
 };
-use crate::shell::ops::is_pinned_item;
-use crate::shell::prefs::relative_modified;
 
 /// Phosphor `squares-four` glyph for the List | Grid switcher.
 const SQUARES_FOUR: &str = "\u{e464}";
@@ -137,9 +141,10 @@ impl Default for MixedSearchState {
     }
 }
 
-/// Persistent UI state for the unified Folder / Recents / Shared / Search tab.
+/// Persistent UI state for the unified Folder / Recents / Shared / Archive / Search tab.
 pub struct FolderViewState {
     pub layout: FolderLayout,
+    pub archive_layout: FolderLayout,
     pub sort: FolderSort,
     pub shared_dir: SharedDirection,
     pub shared_group: SharedGroup,
@@ -154,6 +159,9 @@ pub struct FolderViewState {
     browse_reveal: Option<Uuid>,
     /// One-shot scroll reveal when keyboard moves `selected_idx` in mixed search.
     search_reveal: bool,
+    pub show_archived_in_search: bool,
+    pub archive_selected: HashSet<Uuid>,
+    pub archive_anchor: Option<Uuid>,
     /// Local session open timestamps (`unix_ms`) blended into Recents so
     /// recently *viewed* documents surface alongside recently edited ones.
     pub opened_at_ms: HashMap<Uuid, i64>,
@@ -164,6 +172,7 @@ impl Default for FolderViewState {
     fn default() -> Self {
         Self {
             layout: FolderLayout::Grid,
+            archive_layout: FolderLayout::List,
             sort: FolderSort::Alphabetical,
             shared_dir: SharedDirection::WithMe,
             shared_group: SharedGroup::Recent,
@@ -175,6 +184,9 @@ impl Default for FolderViewState {
             browse_selected: None,
             browse_reveal: None,
             search_reveal: false,
+            show_archived_in_search: false,
+            archive_selected: HashSet::new(),
+            archive_anchor: None,
             opened_at_ms: HashMap::new(),
             search_engine: MixedSearchState::default(),
         }
@@ -195,6 +207,12 @@ impl FolderViewState {
         self.browse_selected = None;
         self.browse_reveal = None;
         self.search_reveal = false;
+        self.show_archived_in_search = false;
+    }
+
+    pub fn clear_archive_selection(&mut self) {
+        self.archive_selected.clear();
+        self.archive_anchor = None;
     }
 }
 
@@ -216,7 +234,8 @@ pub fn show(
     }
 
     let mut next_state = search_state.clone();
-    let searching = !next_state.query.trim().is_empty();
+    // Archive filters inline inside its own calm view instead of switching to active-vault M3 search.
+    let searching = next_state.browse != BrowseMode::Archive && !next_state.query.trim().is_empty();
 
     let (root_id, folder_id, folder_title) = {
         let Some(ready) = app.session.ready() else {
@@ -236,6 +255,16 @@ pub fn show(
         let title = match next_state.browse {
             BrowseMode::Recents => "Recents".to_string(),
             BrowseMode::Shared => "Shared".to_string(),
+            BrowseMode::Archive => {
+                if next_state.scope_path.is_empty() || folder_id == root_id {
+                    "Archive".to_string()
+                } else {
+                    files
+                        .get_by_id(folder_id)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| "Archive".to_string())
+                }
+            }
             BrowseMode::Folder => {
                 if folder_id == root_id {
                     "Home".to_string()
@@ -321,6 +350,7 @@ pub fn show(
 
     if next_state.query != query_before {
         app.folder_view.selected_idx = 0;
+        app.folder_view.show_archived_in_search = false;
         if next_state.query.trim().is_empty() {
             app.folder_view.preview_active = false;
             app.folder_view.scope_cleared = false;
@@ -330,8 +360,8 @@ pub fn show(
         }
     }
 
-    // ── Main Stage: Mixed Search (M3) when typing, else Folder / Recents / Shared ──
-    if !next_state.query.trim().is_empty() {
+    // ── Main Stage: Mixed Search (M3) when typing in active views, else Folder / Recents / Shared / Archive ──
+    if searching {
         show_mixed_search_stage(
             app,
             ui,
@@ -390,6 +420,24 @@ pub fn show(
                     body_rect,
                     search_edit_id.with("edit"),
                     root_id,
+                    queue,
+                );
+            }
+            BrowseMode::Archive => {
+                let scoped_folder = if next_state.scope_path.is_empty() || folder_id == root_id {
+                    None
+                } else {
+                    Some(folder_id)
+                };
+                show_archive_browse(
+                    app,
+                    ui,
+                    global_ds,
+                    ds,
+                    body_rect,
+                    root_id,
+                    scoped_folder,
+                    &mut next_state,
                     queue,
                 );
             }
@@ -570,15 +618,75 @@ fn paint_single_horizon_header(
     let mut right_edge = rect.right();
     if state.browse == BrowseMode::Folder {
         right_edge = paint_split_new_button(app, ui, ds, right_edge, cy, folder_id, queue) - 8.0;
+    } else if state.browse == BrowseMode::Archive && is_root {
+        let all_archived_ids = app
+            .session
+            .ready()
+            .map(|r| {
+                let files = r.workspace.files.read().unwrap();
+                app.top_level_archived_ids(&*files)
+            })
+            .unwrap_or_default();
+        let has_archived = !all_archived_ids.is_empty();
+        let menu_id = Id::unique("l2_archive_overflow_menu");
+        let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
+        let more_r = Rect::from_center_size(pos2(right_edge - 14.0, cy), vec2(28.0, 28.0));
+        let (more_resp, _) = place_at(
+            ui,
+            more_r,
+            Layout::centered_and_justified(egui::Direction::TopDown),
+            |ui| {
+                Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::DOTS_THREE)
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Canvas)
+                    .selected(menu_open)
+                    .disabled(!has_archived)
+                    .id(ui.make_persistent_id("l2_archive_more_btn"))
+                    .show(ui)
+            },
+        );
+        ds::show_tooltip(
+            ui.ctx(),
+            ds,
+            &more_resp,
+            if has_archived { "Archive options" } else { "Archive is empty" },
+            None,
+        );
+        if has_archived && activated(&more_resp) {
+            ds::toggle_popup(
+                ui.ctx(),
+                menu_id,
+                pos2(more_r.right() - 180.0, more_r.bottom() + 4.0),
+                more_r,
+            );
+        }
+        if menu_open && has_archived {
+            let entries = [MenuEntry::danger(
+                "empty_archive",
+                Some(phosphor::TRASH),
+                "Empty archive…",
+                None,
+            )];
+            if let Some("empty_archive") = ds::show_popup_menu(ui.ctx(), ds, menu_id, 180.0, &entries) {
+                queue.push(A::OpenDelete(all_archived_ids));
+            }
+        }
+        right_edge = more_r.left() - 4.0;
     }
 
     // Quiet ghost layout toggle (no bordered segmented chrome)
+    let active_layout = if state.browse == BrowseMode::Archive {
+        app.folder_view.archive_layout
+    } else {
+        app.folder_view.layout
+    };
     let lay_r = Rect::from_center_size(pos2(right_edge - 14.0, cy), vec2(28.0, 28.0));
     let (lay_resp, _) = place_at(ui, lay_r, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
         Button::icon_only(
             &ds.cs,
-            crate::components::ds::kit::button::Emphasis::Ghost,
-            if app.folder_view.layout == FolderLayout::Grid {
+            Emphasis::Ghost,
+            if active_layout == FolderLayout::Grid {
                 SQUARES_FOUR
             } else {
                 phosphor::LIST_BULLETS
@@ -587,14 +695,14 @@ fn paint_single_horizon_header(
         .style(ds.btn)
         .size(ButtonSize::Compact)
         .ground(SurfaceGround::Canvas)
-        .id(ui.make_persistent_id("l2_layout_btn"))
+        .id(ui.make_persistent_id(("l2_layout_btn", state.browse as u8)))
         .show(ui)
     });
     ds::show_tooltip(
         ui.ctx(),
         ds,
         &lay_resp,
-        if app.folder_view.layout == FolderLayout::Grid {
+        if active_layout == FolderLayout::Grid {
             "Switch to list view"
         } else {
             "Switch to grid view"
@@ -602,11 +710,16 @@ fn paint_single_horizon_header(
         None,
     );
     if activated(&lay_resp) {
-        app.folder_view.layout = if app.folder_view.layout == FolderLayout::Grid {
+        let next = if active_layout == FolderLayout::Grid {
             FolderLayout::List
         } else {
             FolderLayout::Grid
         };
+        if state.browse == BrowseMode::Archive {
+            app.folder_view.archive_layout = next;
+        } else {
+            app.folder_view.layout = next;
+        }
     }
     right_edge = lay_r.left() - 4.0;
 
@@ -755,7 +868,7 @@ fn paint_single_horizon_header(
             }
             right_edge = dir_r.left() - 8.0;
         }
-        BrowseMode::Recents => {}
+        BrowseMode::Recents | BrowseMode::Archive => {}
     }
 
     let title_max_w = if stacked {
@@ -790,6 +903,7 @@ fn paint_single_horizon_header(
     let hint = match state.browse {
         BrowseMode::Recents => "Search recent…".to_string(),
         BrowseMode::Shared => "Search shared…".to_string(),
+        BrowseMode::Archive => "Search archive…".to_string(),
         BrowseMode::Folder => format!("Search {title}…"),
     };
     let req_focus = std::mem::take(&mut app.folder_view.focus_search);
@@ -802,8 +916,10 @@ fn paint_single_horizon_header(
             .clearable(true)
             .hint(&hint)
             .request_focus(req_focus);
-        if let Some(kbd) = nav_search_kbd {
-            inp = inp.trailing_meta(kbd);
+        if state.browse != BrowseMode::Archive {
+            if let Some(kbd) = nav_search_kbd {
+                inp = inp.trailing_meta(kbd);
+            }
         }
         let out = inp.show(ui, search_w);
         if out.cleared {
@@ -826,6 +942,7 @@ fn paint_search_bar_row(
         match state.browse {
             BrowseMode::Recents => "Search recent files…".to_string(),
             BrowseMode::Shared => "Search shared files…".to_string(),
+            BrowseMode::Archive => "Search archive…".to_string(),
             BrowseMode::Folder => "Search Lockbook…".to_string(),
         }
     };
@@ -1024,7 +1141,7 @@ fn show_folder_browse(
         let mut docs = Vec::new();
         let mut readme = None;
         for f in files.children(folder_id) {
-            if app.is_archived_file(f) {
+            if app.is_effectively_archived(&*files, f.id) {
                 continue;
             }
             let pinned = is_pinned_item(app, f.id);
@@ -1033,7 +1150,7 @@ fn show_folder_browse(
                 files
                     .children(f.id)
                     .into_iter()
-                    .filter(|c| !app.is_archived_file(c))
+                    .filter(|c| !app.is_effectively_archived(&*files, c.id))
                     .count()
             } else {
                 0
@@ -1131,56 +1248,91 @@ fn show_folder_browse(
 
                         let mut painted_any = false;
 
-                        // Soft 3-column subfolder tiles above files in A–Z mode
-                        if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
-                            paint_folder_chips(
-                                app, ui, port, global_ds, ds, inner_w, &subfolders, queue,
-                            );
-                            painted_any = true;
-                        }
+                        match layout {
+                            FolderLayout::Grid => {
+                                // Soft 3-column subfolder tiles above files in A–Z mode
+                                if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
+                                    paint_folder_chips(
+                                        app, ui, port, global_ds, ds, inner_w, &subfolders, queue,
+                                    );
+                                    painted_any = true;
+                                }
 
-                        // Optional quiet inline borderless README.md editorial rail
-                        if let Some(rid) = readme_id {
-                            if painted_any {
-                                ui.add_space(section_gap);
-                            }
-                            paint_inline_readme(app, ui, port, ds, inner_w, rid, queue);
-                            painted_any = true;
-                        }
+                                // Optional quiet inline borderless README.md editorial rail
+                                if let Some(rid) = readme_id {
+                                    if painted_any {
+                                        ui.add_space(section_gap);
+                                    }
+                                    paint_inline_readme(app, ui, port, ds, inner_w, rid, queue);
+                                    painted_any = true;
+                                }
 
-                        // Files (Spacious 2-column live preview grid, or List).
-                        // In Grid mode, omit `readme_id` when already rendered in the
-                        // inline README rail above so we neither duplicate the card
-                        // nor render the same live preview widget twice in one frame.
-                        if !docs.is_empty() {
-                            match layout {
-                                FolderLayout::Grid => {
+                                // Spacious 2-column live preview grid. Omit `readme_id` when
+                                // already rendered in the inline README rail above.
+                                if !docs.is_empty() {
+                                    let grid_docs: Vec<FolderEntry> = docs
+                                        .iter()
+                                        .filter(|d| Some(d.id) != readme_id)
+                                        .cloned()
+                                        .collect();
                                     if !grid_docs.is_empty() {
                                         if painted_any {
                                             ui.add_space(section_gap);
                                         }
                                         paint_card_grid(
                                             app, ui, port, global_ds, ds, inner_w, &grid_docs,
-                                            None, queue,
+                                            None, None, queue,
                                         );
                                     }
+                                } else if sort == FolderSort::Recent && !subfolders.is_empty() {
+                                    if painted_any {
+                                        ui.add_space(section_gap);
+                                    }
+                                    paint_folder_chips(
+                                        app, ui, port, global_ds, ds, inner_w, &subfolders, queue,
+                                    );
                                 }
-                                FolderLayout::List => {
+                            }
+                            FolderLayout::List => {
+                                // Optional quiet inline borderless README.md editorial rail
+                                if let Some(rid) = readme_id {
+                                    paint_inline_readme(app, ui, port, ds, inner_w, rid, queue);
+                                    painted_any = true;
+                                }
+
+                                // Unified airy A3-3 two-line list: subfolders + files flow seamlessly.
+                                let mut combined: Vec<FolderEntry> =
+                                    Vec::with_capacity(subfolders.len() + docs.len());
+                                match sort {
+                                    FolderSort::Alphabetical => {
+                                        combined.extend(subfolders.iter().cloned());
+                                        combined.extend(docs.iter().cloned());
+                                    }
+                                    FolderSort::Recent => {
+                                        combined.extend(docs.iter().cloned());
+                                        combined.extend(subfolders.iter().cloned());
+                                        combined.sort_by_key(|e| std::cmp::Reverse(e.last_modified));
+                                    }
+                                }
+                                if !combined.is_empty() {
                                     if painted_any {
                                         ui.add_space(section_gap);
                                     }
                                     paint_file_list(
-                                        app, ui, port, global_ds, ds, inner_w, &docs, None, queue,
+                                        app,
+                                        ui,
+                                        port,
+                                        global_ds,
+                                        ds,
+                                        inner_w,
+                                        &combined,
+                                        None,
+                                        ListStyle::Folder,
+                                        None,
+                                        queue,
                                     );
                                 }
                             }
-                        } else if sort == FolderSort::Recent && !subfolders.is_empty() {
-                            if painted_any {
-                                ui.add_space(section_gap);
-                            }
-                            paint_folder_chips(
-                                app, ui, port, global_ds, ds, inner_w, &subfolders, queue,
-                            );
                         }
 
                         let _ = (&mut subfolders, &mut docs);
@@ -1483,7 +1635,8 @@ fn paint_folder_chips(
     }
 }
 
-/// Optional per-card metadata for Recents/Shared views (parent folder crumb + provenance).
+/// Optional per-item metadata for Recents / Shared / Archive views.
+#[derive(Clone, Default)]
 struct CardExtra {
     crumb: String,
     crumb_folder: Option<Uuid>,
@@ -1491,13 +1644,178 @@ struct CardExtra {
     unseen: bool,
     unfiled_share: bool,
     from_user: Option<String>,
+    archived: bool,
+    /// Nearest strict archived ancestor `(id, name)` when an item lives inside an archived folder.
+    archived_ancestor: Option<(Uuid, String)>,
+    /// Pre-formatted Line 2 structural metadata override (no prose snippets).
+    line2: Option<String>,
+}
+
+/// Which surface owns a `paint_file_list` call, controlling Line 2 metadata and hover actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListStyle {
+    Folder,
+    Recents,
+    Shared,
+    Archive,
+}
+
+fn human_doc_kind(name: &str) -> &'static str {
+    match DocType::from_name(name) {
+        DocType::Markdown => "Markdown",
+        DocType::Thread => "Thread",
+        DocType::SVG => "Drawing",
+        DocType::PDF => "PDF",
+        DocType::Image | DocType::ImageUnsupported => "Image",
+        DocType::Code => "Code",
+        DocType::PlainText => "Plain text",
+        DocType::Unknown => "File",
+    }
+}
+
+fn format_item_count(count: usize) -> String {
+    match count {
+        0 => "Empty".into(),
+        1 => "1 item".into(),
+        n => format!("{n} items"),
+    }
+}
+
+/// Quiet right-aligned timestamp matching `A3-3` (`2m ago`, `3d ago`, `Yesterday`, `Nov 18`, `Oct 12`).
+fn format_list_date(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let now = Local::now();
+    let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
+        return relative_modified(ts_ms);
+    };
+    let days = (now.date_naive() - dt.date_naive()).num_days();
+    if days <= 0 {
+        let secs = (now.timestamp() - dt.timestamp()).max(0);
+        if secs < 60 {
+            "Just now".into()
+        } else if secs < 3600 {
+            format!("{}m ago", secs / 60)
+        } else {
+            format!("{}h ago", secs / 3600)
+        }
+    } else if days == 1 {
+        "Yesterday".into()
+    } else if days <= 6 {
+        format!("{days}d ago")
+    } else if dt.year() == now.year() {
+        dt.format("%b %-d").to_string()
+    } else {
+        dt.format("%b %-d, %Y").to_string()
+    }
+}
+
+fn build_list_line2(item: &FolderEntry, extra: Option<&CardExtra>, style: ListStyle) -> String {
+    if let Some(ex) = extra {
+        if let Some(custom) = &ex.line2 {
+            return custom.clone();
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    match style {
+        ListStyle::Folder => {
+            if item.is_folder {
+                parts.push(format_item_count(item.child_count));
+            } else {
+                parts.push(human_doc_kind(&item.name).into());
+            }
+            if item.shared {
+                parts.push("Shared".into());
+            }
+            if item.pinned {
+                parts.push("Pinned".into());
+            }
+        }
+        ListStyle::Recents => {
+            if let Some(ex) = extra {
+                if !ex.crumb.is_empty() {
+                    parts.push(ex.crumb.clone());
+                }
+            }
+            if item.shared {
+                parts.push("Shared".into());
+            }
+            if item.pinned {
+                parts.push("Pinned".into());
+            }
+        }
+        ListStyle::Shared => {
+            if let Some(ex) = extra {
+                if let Some(from) = &ex.from_user {
+                    parts.push(format!("from {from}"));
+                }
+                if !ex.crumb.is_empty() {
+                    parts.push(ex.crumb.clone());
+                }
+                if item.is_folder {
+                    parts.push(format_item_count(item.child_count));
+                }
+                if ex.read_only {
+                    parts.push("View only".into());
+                }
+                if ex.unfiled_share {
+                    parts.push("Not in Files".into());
+                }
+            }
+        }
+        ListStyle::Archive => {
+            if let Some(ex) = extra {
+                if !ex.crumb.is_empty() {
+                    parts.push(ex.crumb.clone());
+                }
+            }
+            if item.is_folder {
+                parts.push(format_item_count(item.child_count));
+            }
+        }
+    }
+    parts.join(" · ")
+}
+
+fn apply_archive_multiselect_click(
+    fv: &mut FolderViewState, id: Uuid, order: &[Uuid], cmd: bool, shift: bool,
+) -> bool {
+    if shift {
+        if let Some(anchor) = fv.archive_anchor {
+            if let (Some(a), Some(b)) = (
+                order.iter().position(|&x| x == anchor),
+                order.iter().position(|&x| x == id),
+            ) {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if !cmd {
+                    fv.archive_selected.clear();
+                }
+                for &x in &order[lo..=hi] {
+                    fv.archive_selected.insert(x);
+                }
+                return true;
+            }
+        }
+        fv.archive_selected.insert(id);
+        fv.archive_anchor = Some(id);
+        return true;
+    }
+    if cmd {
+        if !fv.archive_selected.remove(&id) {
+            fv.archive_selected.insert(id);
+        }
+        fv.archive_anchor = Some(id);
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_card_grid(
     app: &mut ShellApp, ui: &mut Ui, port: &mut ScrollPort, global_ds: &DesktopDs, ds: &DesktopDs,
     max_w: f32, items: &[FolderEntry], extras: Option<&HashMap<Uuid, CardExtra>>,
-    queue: &mut Vec<Action>,
+    archive_order: Option<&[Uuid]>, queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
     let cols = card_grid_cols(max_w);
@@ -1530,10 +1848,14 @@ fn paint_card_grid(
             continue;
         }
 
+        let extra = extras.and_then(|e| e.get(&item.id));
+        let is_archived = extra.is_some_and(|e| e.archived);
+        let is_selected = archive_order.is_some() && app.folder_view.archive_selected.contains(&item.id);
         let menu_id = Id::unique(("fcard_menu", item.id));
-        let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
-        let icon = ds::file_icon_for(&item.name, false, false);
-        let is_visual_media = matches!(icon, FileIcon::Drawing | FileIcon::Image);
+        let restore_menu_id = Id::unique(("fcard_restore_menu", item.id));
+        let menu_open = ds::is_popup_open(ui.ctx(), menu_id) || ds::is_popup_open(ui.ctx(), restore_menu_id);
+        let icon = ds::file_icon_for(&item.name, item.is_folder, false);
+        let is_visual_media = !item.is_folder && matches!(icon, FileIcon::Drawing | FileIcon::Image);
 
         let vp_r = Rect::from_min_size(card_r.min, vec2(card_w, preview_h));
         let cap_r = Rect::from_min_max(pos2(card_r.left(), vp_r.bottom()), card_r.max);
@@ -1555,14 +1877,16 @@ fn paint_card_grid(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let border_col = if kb_selected {
+        let border_col = if is_selected {
+            ds.cs.accent().solid()
+        } else if kb_selected {
             ds.cs.accent().border()
         } else if hovered {
             ds.cs.neutral.border_hover()
         } else {
             ds.cs.neutral.border_subtle()
         };
-        let border_w = if kb_selected { 1.5 } else { 1.0 };
+        let border_w = if is_selected || kb_selected { 1.5 } else { 1.0 };
         ui.painter()
             .rect_filled(card_r, CornerRadius::same(10), ds.cs.neutral.subtle_bg());
 
@@ -1575,28 +1899,32 @@ fn paint_card_grid(
             vp_bg,
         );
         let item_ds = global_ds.with_file_color(item.effective_color);
-        let painted_live = if let Some(ready) = app.session.ready_mut() {
-            let content_vp = if is_visual_media {
-                vp_r.shrink(1.0)
+        let painted_live = if !item.is_folder {
+            if let Some(ready) = app.session.ready_mut() {
+                let content_vp = if is_visual_media {
+                    vp_r.shrink(1.0)
+                } else {
+                    Rect::from_min_max(
+                        pos2(vp_r.left() + 14.0, vp_r.top() + 13.0),
+                        pos2(vp_r.right() - 14.0, vp_r.bottom()),
+                    )
+                };
+                let saved = item.effective_color.map(|c| {
+                    let s = ui.ctx().get_lb_theme();
+                    ui.ctx()
+                        .set_lb_theme(s.with_accent(ds::palette_from_file_color(c)));
+                    s
+                });
+                let (ok, _) = place_at(ui, content_vp, Layout::top_down(Align::Min), |ui| {
+                    ready.workspace.show_card_preview(ui, item.id)
+                });
+                if let Some(s) = saved {
+                    ui.ctx().set_lb_theme(s);
+                }
+                ok
             } else {
-                Rect::from_min_max(
-                    pos2(vp_r.left() + 14.0, vp_r.top() + 13.0),
-                    pos2(vp_r.right() - 14.0, vp_r.bottom()),
-                )
-            };
-            let saved = item.effective_color.map(|c| {
-                let s = ui.ctx().get_lb_theme();
-                ui.ctx()
-                    .set_lb_theme(s.with_accent(ds::palette_from_file_color(c)));
-                s
-            });
-            let (ok, _) = place_at(ui, content_vp, Layout::top_down(Align::Min), |ui| {
-                ready.workspace.show_card_preview(ui, item.id)
-            });
-            if let Some(s) = saved {
-                ui.ctx().set_lb_theme(s);
+                false
             }
-            ok
         } else {
             false
         };
@@ -1607,17 +1935,97 @@ fn paint_card_grid(
             );
             paint_bottom_fade(ui.painter(), fade_r, vp_bg);
         } else if !painted_live {
-            paint_vault_icon(ui, vp_r.center(), 26.0, icon, ds.el(), &item_ds.cs, false, None);
+            paint_vault_icon(
+                ui,
+                pos2(vp_r.center().x, vp_r.center().y - if item.is_folder { 8.0 } else { 0.0 }),
+                if item.is_folder { 32.0 } else { 26.0 },
+                icon,
+                ds.el(),
+                &item_ds.cs,
+                false,
+                None,
+            );
+            if item.is_folder {
+                let cnt = format_item_count(item.child_count);
+                let (csh, cm) = prepare_custom(
+                    ui.ctx(),
+                    &cnt,
+                    11.5,
+                    15.0,
+                    Weight::Regular,
+                    ds.cs.muted_text,
+                    card_w - 24.0,
+                    1,
+                    false,
+                    false,
+                );
+                paint_on_baseline(
+                    ui.painter(),
+                    csh,
+                    cm,
+                    vp_r.center().x - cm.box_rect.width() * 0.5,
+                    vp_r.center().y + 22.0 + cm.ascender_h * 0.5,
+                );
+            }
         }
 
         // Allocate the card's click interaction *after* `show_card_preview` so internal
         // preview widgets (e.g. MarkdownEditor scroll/canvas blocks) never swallow card clicks,
-        // and *before* Pin / More / Crumb controls so those sit cleanly on top.
+        // and *before* Pin / Restore / More / Crumb controls so those sit cleanly on top.
         let resp = ui.interact(card_r, ui.scope_id().with(("fcard", item.id)), Sense::click());
 
-        // Hover quick-actions pill (`Pin` + `•••`) in bottom-right of preview stage
+        // Hover quick-actions pill (`Restore` + `•••` in Archive, else `Pin` + `•••`)
         let mut quick_action_clicked = false;
-        if hovered || item.pinned {
+        if is_archived {
+            if hovered {
+                let res_resp = ui.interact(
+                    pin_r,
+                    ui.scope_id().with(("fcard_restore", item.id)),
+                    Sense::click(),
+                );
+                let res_fill = if res_resp.hovered() || ds::is_popup_open(ui.ctx(), restore_menu_id) {
+                    ds.cs.neutral.ui_bg_hover()
+                } else {
+                    ds.cs.neutral.subtle_bg()
+                };
+                let res_ink = if res_resp.hovered() {
+                    ds.cs.neutral.text_high()
+                } else {
+                    ds.cs.neutral.text_low()
+                };
+                ui.painter().rect_filled(pin_r, CornerRadius::same(6), res_fill);
+                ui.painter().rect_stroke(
+                    pin_r,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, ds.cs.neutral.border()),
+                    egui::StrokeKind::Inside,
+                );
+                paint_icon_centered(
+                    ui.painter(),
+                    pin_r.center(),
+                    phosphor::ARROW_COUNTER_CLOCKWISE,
+                    12.5,
+                    ds.el().icon_style,
+                    res_ink,
+                );
+                if res_resp.hovered() {
+                    ds::show_tooltip(ui.ctx(), ds, &res_resp, "Restore", None);
+                }
+                if res_resp.clicked() {
+                    quick_action_clicked = true;
+                    if extra.and_then(|e| e.archived_ancestor.as_ref()).is_some() {
+                        ds::toggle_popup(
+                            ui.ctx(),
+                            restore_menu_id,
+                            pos2(pin_r.right() - 210.0, pin_r.bottom() + 4.0),
+                            pin_r,
+                        );
+                    } else {
+                        queue.push(A::UnarchiveFiles(vec![item.id]));
+                    }
+                }
+            }
+        } else if hovered || item.pinned {
             let pin_resp =
                 ui.interact(pin_r, ui.scope_id().with(("fcard_pin", item.id)), Sense::click());
             let pin_fill = if pin_resp.hovered() {
@@ -1664,7 +2072,7 @@ fn paint_card_grid(
         if hovered {
             let more_resp =
                 ui.interact(more_r, ui.scope_id().with(("fcard_more", item.id)), Sense::click());
-            let more_fill = if more_resp.hovered() || menu_open {
+            let more_fill = if more_resp.hovered() || ds::is_popup_open(ui.ctx(), menu_id) {
                 ds.cs.neutral.ui_bg_hover()
             } else {
                 ds.cs.neutral.subtle_bg()
@@ -1682,7 +2090,7 @@ fn paint_card_grid(
                 phosphor::DOTS_THREE,
                 13.5,
                 ds.el().icon_style,
-                if more_resp.hovered() || menu_open {
+                if more_resp.hovered() || ds::is_popup_open(ui.ctx(), menu_id) {
                     ds.cs.neutral.text_high()
                 } else {
                     ds.cs.neutral.text_low()
@@ -1734,22 +2142,29 @@ fn paint_card_grid(
             );
         }
 
-        let extra = extras.and_then(|e| e.get(&item.id));
-        let mod_str = relative_modified(item.last_modified);
+        let mod_str = format_list_date(item.last_modified);
         let meta_str = if let Some(ex) = extra {
-            let mut parts: Vec<String> = Vec::new();
-            if ex.read_only {
-                parts.push("View only".into());
-            } else if let Some(from) = &ex.from_user {
-                parts.push(format!("from {from}"));
-            }
-            if !ex.crumb.is_empty() {
-                parts.push(ex.crumb.clone());
-            }
-            if parts.is_empty() {
-                mod_str.clone()
+            if ex.archived {
+                if !ex.crumb.is_empty() {
+                    ex.crumb.clone()
+                } else {
+                    mod_str.clone()
+                }
             } else {
-                parts.join(" · ")
+                let mut parts: Vec<String> = Vec::new();
+                if ex.read_only {
+                    parts.push("View only".into());
+                } else if let Some(from) = &ex.from_user {
+                    parts.push(format!("from {from}"));
+                }
+                if !ex.crumb.is_empty() {
+                    parts.push(ex.crumb.clone());
+                }
+                if parts.is_empty() {
+                    mod_str.clone()
+                } else {
+                    parts.join(" · ")
+                }
             }
         } else {
             mod_str.clone()
@@ -1763,7 +2178,7 @@ fn paint_card_grid(
         }
 
         let mut crumb_clicked = false;
-        let max_meta_w = (card_w * 0.42).clamp(48.0, 128.0);
+        let max_meta_w = (card_w * 0.44).clamp(48.0, 140.0);
         if !meta_str.is_empty() {
             let meta_is_ro = extra.is_some_and(|ex| ex.read_only);
             let meta_ink =
@@ -1813,30 +2228,33 @@ fn paint_card_grid(
             right_edge = mx - 8.0;
         }
 
-        if let Some(ready) = app.session.ready() {
-            let files = ready.workspace.files.read().unwrap();
-            let live = app.presence.peers_on_file(&*files, item.id);
-            if !live.is_empty() {
-                let avatars = ds::presence_avatars(&live);
-                let pw = ds::paint_presence_ring_stack(
-                    ui,
-                    ds,
-                    right_edge,
-                    cy,
-                    7.0,
-                    &avatars,
-                    ds.cs.neutral.subtle_bg(),
-                    Some(ui.scope_id().with(("fcard_presence", item.id))),
-                );
-                right_edge -= pw + 8.0;
+        if !is_archived {
+            if let Some(ready) = app.session.ready() {
+                let files = ready.workspace.files.read().unwrap();
+                let live = app.presence.peers_on_file(&*files, item.id);
+                if !live.is_empty() {
+                    let avatars = ds::presence_avatars(&live);
+                    let pw = ds::paint_presence_ring_stack(
+                        ui,
+                        ds,
+                        right_edge,
+                        cy,
+                        7.0,
+                        &avatars,
+                        ds.cs.neutral.subtle_bg(),
+                        Some(ui.scope_id().with(("fcard_presence", item.id))),
+                    );
+                    right_edge -= pw + 8.0;
+                }
             }
         }
 
         let name_x = cap_r.left() + 34.0;
         let name_w = (right_edge - name_x).max(24.0);
+        let disp_name = if item.is_folder { item.name.as_str() } else { display_file_name(&item.name) };
         let (nsh, nm) = prepare_custom(
             ui.ctx(),
-            display_file_name(&item.name),
+            disp_name,
             12.0,
             15.0,
             Weight::Strong,
@@ -1856,13 +2274,24 @@ fn paint_card_grid(
         );
 
         if resp.clicked() && !crumb_clicked && !quick_action_clicked {
-            if ui.input(|i| i.modifiers.command) {
-                queue.push(A::OpenFileNewTab(item.id));
-            } else {
-                queue.push(A::OpenFile(item.id));
+            let (cmd, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+            let handled_sel = archive_order.is_some_and(|ord| {
+                apply_archive_multiselect_click(&mut app.folder_view, item.id, ord, cmd, shift)
+            });
+            if !handled_sel {
+                if archive_order.is_some() {
+                    app.folder_view.clear_archive_selection();
+                }
+                if is_archived && item.is_folder {
+                    queue.push(A::OpenArchivedFolder(item.id));
+                } else if cmd {
+                    queue.push(A::OpenFileNewTab(item.id));
+                } else {
+                    queue.push(A::OpenFile(item.id));
+                }
             }
         }
-        if resp.middle_clicked() {
+        if resp.middle_clicked() && !item.is_folder {
             queue.push(A::OpenFileNewTab(item.id));
         }
         if resp.secondary_clicked() {
@@ -1870,49 +2299,60 @@ fn paint_card_grid(
             ds::open_popup(ui.ctx(), menu_id, anchor);
         }
 
+        if ds::is_popup_open(ui.ctx(), restore_menu_id) {
+            if let Some((anc_id, anc_name)) = extra.and_then(|e| e.archived_ancestor.as_ref()) {
+                show_archived_parent_restore_popup(
+                    ui, global_ds, restore_menu_id, item.id, *anc_id, anc_name, queue,
+                );
+            }
+        }
         if ds::is_popup_open(ui.ctx(), menu_id) {
-            let unfiled = extra.is_some_and(|e| e.unfiled_share);
-            show_item_context_menu(ui, global_ds, &keymap, menu_id, item, unfiled, queue);
+            if is_archived {
+                show_archived_item_context_menu(
+                    ui,
+                    global_ds,
+                    menu_id,
+                    item,
+                    extra.and_then(|e| e.archived_ancestor.as_ref()),
+                    queue,
+                );
+            } else {
+                let unfiled = extra.is_some_and(|e| e.unfiled_share);
+                show_item_context_menu(ui, global_ds, &keymap, menu_id, item, unfiled, queue);
+            }
         }
     }
 }
 
+/// Unified calm, airy `A3-3` two-line list craft (zero prose snippets, zero
+/// row-to-row dividers inside a group) shared across Folder View, Recents,
+/// Shared, and Archive.
 #[allow(clippy::too_many_arguments)]
 fn paint_file_list(
     app: &mut ShellApp, ui: &mut Ui, port: &mut ScrollPort, global_ds: &DesktopDs, ds: &DesktopDs,
-    max_w: f32, items: &[FolderEntry], extras: Option<&HashMap<Uuid, CardExtra>>,
-    queue: &mut Vec<Action>,
+    max_w: f32, items: &[FolderEntry], extras: Option<&HashMap<Uuid, CardExtra>>, style: ListStyle,
+    archive_order: Option<&[Uuid]>, queue: &mut Vec<Action>,
 ) {
     let keymap = Keymap::with_overrides(&app.settings.keymap);
-    let single_h = ds.file.density.single_height();
-    let sub_h = ds.file.density.subtitle_height();
-    let row_gap = ds.file.row_gap.pts();
+    let row_h = 54.0;
+    let row_gap = 2.0;
+    let pad_x = 12.0;
+    let icon_sz = 21.0;
+    let act_sz = 28.0;
+    let act_gap = 6.0;
+    let any_popup = ds::is_any_popup_open(ui.ctx());
 
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         let extra = extras.and_then(|e| e.get(&item.id));
-        let subtitle = extra
-            .map(|ex| {
-                let mut parts = Vec::new();
-                if let Some(from) = &ex.from_user {
-                    parts.push(format!("from {from}"));
-                }
-                if !ex.crumb.is_empty() {
-                    parts.push(ex.crumb.clone());
-                }
-                if ex.read_only {
-                    parts.push("View only".into());
-                }
-                let m = relative_modified(item.last_modified);
-                if !m.is_empty() {
-                    parts.push(m);
-                }
-                parts.join(" · ")
-            })
-            .unwrap_or_else(|| relative_modified(item.last_modified));
+        let is_archived = style == ListStyle::Archive || extra.is_some_and(|e| e.archived);
+        let is_selected = archive_order.is_some()
+            && app.folder_view.archive_selected.contains(&item.id);
+        let line2 = build_list_line2(item, extra, style);
 
-        let h = if subtitle.is_empty() { single_h } else { sub_h };
-        let (r, _) = ui.allocate_exact_size(vec2(max_w, h), Sense::hover());
-        ui.add_space(row_gap);
+        let (r, _) = ui.allocate_exact_size(vec2(max_w, row_h), Sense::hover());
+        if idx + 1 < items.len() {
+            ui.add_space(row_gap);
+        }
 
         let kb_selected = app.folder_view.browse_selected == Some(item.id);
         if app.folder_view.browse_reveal == Some(item.id) {
@@ -1920,83 +2360,444 @@ fn paint_file_list(
             app.folder_view.browse_reveal = None;
         }
 
-        let menu_id = Id::unique(("flist_menu", item.id));
-        let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
+        let menu_id = Id::unique(("flist_menu", style as u8, item.id));
+        let restore_menu_id = Id::unique(("flist_restore_menu", style as u8, item.id));
+        let menu_open =
+            ds::is_popup_open(ui.ctx(), menu_id) || ds::is_popup_open(ui.ctx(), restore_menu_id);
+
+        let resp = ui.interact(
+            r,
+            ui.scope_id().with(("flist_row", style as u8, item.id)),
+            Sense::click(),
+        );
+        let hovered = (!any_popup && ui.rect_contains_pointer(r)) || menu_open;
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        // Subtle 8px rounded hover / selection surface; completely clean at rest.
+        let row_fill = if is_selected || kb_selected {
+            ds.cs.accent().subtle_bg()
+        } else if hovered {
+            ds.cs.neutral.subtle_bg()
+        } else {
+            Color32::TRANSPARENT
+        };
+        if row_fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(r, CornerRadius::same(8), row_fill);
+        }
+        if is_selected || kb_selected {
+            ui.painter().rect_stroke(
+                r,
+                CornerRadius::same(8),
+                Stroke::new(1.0, ds.cs.accent().border()),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let ground_bg = if row_fill == Color32::TRANSPARENT {
+            ds.cs.neutral.app_bg()
+        } else {
+            row_fill
+        };
+
+        // Left: vertically centered accented file/folder icon + ThreadBadge::Unseen dot.
         let icon = ds::file_icon_for(&item.name, item.is_folder, false);
         let item_ds = global_ds.with_file_color(item.effective_color);
+        let icon_center = pos2(r.left() + pad_x + icon_sz * 0.5, r.center().y);
+        paint_vault_icon(ui, icon_center, icon_sz, icon, ds.el(), &item_ds.cs, false, None);
 
-        let (thread_badge, row_presence) = app
-            .session
-            .ready()
-            .map(|r| {
-                let files = r.workspace.files.read().unwrap();
-                let live = if item.is_folder {
-                    app.presence.peers_under_folder(&*files, item.id)
-                } else {
-                    app.presence.peers_on_file(&*files, item.id)
-                };
-                let peers: Vec<(String, bool)> = live
-                    .into_iter()
-                    .map(|p| {
-                        (
-                            p.username.clone(),
-                            p.activity == lb::model::api::PresenceActivity::Editing,
-                        )
-                    })
-                    .collect();
-                (r.workspace.thread_badge(item.id), peers)
-            })
-            .unwrap_or((ThreadBadge::None, Vec::new()));
-        let avatars: Vec<ds::kit::file_row::PresenceAvatar<'_>> = row_presence
-            .iter()
-            .map(|(u, editing)| ds::kit::file_row::PresenceAvatar {
-                username: u.as_str(),
-                editing: *editing,
-            })
-            .collect();
-
-        let row_state = if kb_selected {
-            FileRowState::SelectedFocused
-        } else if menu_open {
-            FileRowState::ContextTarget
+        let (thread_badge, row_presence) = if is_archived {
+            (ThreadBadge::None, Vec::new())
         } else {
-            FileRowState::Rest
+            app.session
+                .ready()
+                .map(|r| {
+                    let files = r.workspace.files.read().unwrap();
+                    let live = if item.is_folder {
+                        app.presence.peers_under_folder(&*files, item.id)
+                    } else {
+                        app.presence.peers_on_file(&*files, item.id)
+                    };
+                    let peers: Vec<(String, bool)> = live
+                        .into_iter()
+                        .map(|p| {
+                            (
+                                p.username.clone(),
+                                p.activity == lb::model::api::PresenceActivity::Editing,
+                            )
+                        })
+                        .collect();
+                    (r.workspace.thread_badge(item.id), peers)
+                })
+                .unwrap_or((ThreadBadge::None, Vec::new()))
         };
-        let mut fr = FileRow::new(&item_ds.cs, ds.btn, ds.file, icon, &item.name)
-            .ground(SurfaceGround::Canvas)
-            .pinned(item.pinned)
-            .shared(item.shared)
-            .thread_badge(thread_badge)
-            .presence_peers(&avatars)
-            .overlays(ds.overlays)
-            .state(row_state)
-            .hover_actions(&[phosphor::DOTS_THREE])
-            .id(ui.make_persistent_id(("flist_row", item.id)));
-        if !subtitle.is_empty() {
-            fr = fr.subtitle(&subtitle);
+        if thread_badge != ThreadBadge::None {
+            paint_thread_badge_dot(ui, icon_center, icon_sz, thread_badge, ground_bg, &ds.cs);
         }
-        let out = fr.paint_at(ui, r, r);
 
-        if out.hover_action_clicked.is_some() {
-            let trig = out.hover_action_rect.unwrap_or(r);
-            ds::toggle_popup(ui.ctx(), menu_id, pos2(trig.left() - 160.0, trig.bottom() + 4.0), trig);
-        } else if out.resp.clicked() {
-            if ui.input(|i| i.modifiers.command) {
-                queue.push(A::OpenFileNewTab(item.id));
+        let tx = r.left() + pad_x + icon_sz + 13.0;
+        let y1 = r.top() + 18.0;
+        let y2 = r.top() + 37.5;
+
+        // Right cluster (comfortably >= 12pt from right edge):
+        // Hover swaps timestamp cleanly for subtle `•••` (or `Restore` + `•••` in Archive).
+        let mut right_edge = r.right() - pad_x;
+        let mut action_clicked = false;
+        let cy = r.center().y;
+
+        if hovered {
+            let more_r = Rect::from_center_size(
+                pos2(right_edge - act_sz * 0.5, cy),
+                vec2(act_sz, act_sz),
+            );
+            let more_resp = ui.interact(
+                more_r,
+                ui.scope_id().with(("flist_more", style as u8, item.id)),
+                Sense::click(),
+            );
+            let more_hot = more_resp.hovered() || ds::is_popup_open(ui.ctx(), menu_id);
+            let more_fill = if more_hot {
+                ds.cs.neutral.ui_bg_hover()
             } else {
-                queue.push(A::OpenFile(item.id));
+                ds.cs.neutral.ui_bg()
+            };
+            ui.painter()
+                .rect_filled(more_r, CornerRadius::same(7), more_fill);
+            ui.painter().rect_stroke(
+                more_r,
+                CornerRadius::same(7),
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                egui::StrokeKind::Inside,
+            );
+            paint_icon_centered(
+                ui.painter(),
+                more_r.center(),
+                phosphor::DOTS_THREE,
+                14.0,
+                ds.el().icon_style,
+                if more_hot { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
+            );
+            if more_resp.hovered() {
+                ds::show_tooltip(ui.ctx(), ds, &more_resp, "More actions", None);
+            }
+            if more_resp.clicked() {
+                action_clicked = true;
+                ds::toggle_popup(
+                    ui.ctx(),
+                    menu_id,
+                    pos2(more_r.right() - 200.0, more_r.bottom() + 4.0),
+                    more_r,
+                );
+            }
+            right_edge = more_r.left() - act_gap;
+
+            if is_archived {
+                let res_r = Rect::from_center_size(
+                    pos2(right_edge - act_sz * 0.5, cy),
+                    vec2(act_sz, act_sz),
+                );
+                let res_resp = ui.interact(
+                    res_r,
+                    ui.scope_id().with(("flist_restore", style as u8, item.id)),
+                    Sense::click(),
+                );
+                let res_hot =
+                    res_resp.hovered() || ds::is_popup_open(ui.ctx(), restore_menu_id);
+                let res_fill = if res_hot {
+                    ds.cs.neutral.ui_bg_hover()
+                } else {
+                    ds.cs.neutral.ui_bg()
+                };
+                ui.painter()
+                    .rect_filled(res_r, CornerRadius::same(7), res_fill);
+                ui.painter().rect_stroke(
+                    res_r,
+                    CornerRadius::same(7),
+                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                    egui::StrokeKind::Inside,
+                );
+                paint_icon_centered(
+                    ui.painter(),
+                    res_r.center(),
+                    phosphor::ARROW_COUNTER_CLOCKWISE,
+                    14.0,
+                    ds.el().icon_style,
+                    if res_hot { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
+                );
+                if res_resp.hovered() {
+                    ds::show_tooltip(ui.ctx(), ds, &res_resp, "Restore", None);
+                }
+                if res_resp.clicked() {
+                    action_clicked = true;
+                    if extra.and_then(|e| e.archived_ancestor.as_ref()).is_some() {
+                        ds::toggle_popup(
+                            ui.ctx(),
+                            restore_menu_id,
+                            pos2(res_r.right() - 210.0, res_r.bottom() + 4.0),
+                            res_r,
+                        );
+                    } else {
+                        queue.push(A::UnarchiveFiles(vec![item.id]));
+                    }
+                }
+                right_edge = res_r.left() - 10.0;
+            } else {
+                right_edge -= 4.0;
+            }
+        } else {
+            if extra.is_some_and(|ex| ex.unseen) {
+                ui.painter()
+                    .circle_filled(pos2(right_edge - 3.0, y1), 3.0, ds.cs.accent().solid());
+                right_edge -= 12.0;
+            }
+            let date_str = format_list_date(item.last_modified);
+            if !date_str.is_empty() {
+                let (dsh, dm) = prepare_custom(
+                    ui.ctx(),
+                    &date_str,
+                    12.0,
+                    16.0,
+                    Weight::Regular,
+                    ds.cs.muted_text,
+                    96.0,
+                    1,
+                    false,
+                    false,
+                );
+                let dx = right_edge - dm.box_rect.width();
+                paint_on_baseline(ui.painter(), dsh, dm, dx, y1 + dm.ascender_h * 0.5);
+                right_edge = dx - 12.0;
             }
         }
-        if out.resp.middle_clicked() {
-            queue.push(A::OpenFileNewTab(item.id));
+
+        // Live `O1` presence ring stack sits cleanly to the left of date / hover actions.
+        if !row_presence.is_empty() {
+            let avatars: Vec<ds::kit::file_row::PresenceAvatar<'_>> = row_presence
+                .iter()
+                .map(|(u, editing)| ds::kit::file_row::PresenceAvatar {
+                    username: u.as_str(),
+                    editing: *editing,
+                })
+                .collect();
+            let pw = ds::paint_presence_ring_stack(
+                ui,
+                ds,
+                right_edge,
+                if hovered { cy } else { y1 },
+                7.5,
+                &avatars,
+                ground_bg,
+                Some(ui.scope_id().with(("flist_presence", style as u8, item.id))),
+            );
+            right_edge -= pw + 10.0;
         }
-        if out.resp.secondary_clicked() {
-            let anchor = out.resp.interact_pointer_pos().unwrap_or_else(|| r.center());
+
+        // Line 1: Crisp title (14pt medium) honoring user extension preference.
+        let line1_max_w = (right_edge - tx).max(40.0);
+        let (stem, ext) = split_display_name(&item.name, item.is_folder, ds.file.extension);
+        let (tsh, tm) = prepare_custom(
+            ui.ctx(),
+            stem,
+            14.0,
+            18.0,
+            Weight::Strong,
+            ds.cs.neutral.text_high(),
+            line1_max_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), tsh, tm, tx, y1 + tm.ascender_h * 0.5);
+        if let Some(ext_s) = ext {
+            let ext_x = tx + tm.box_rect.width();
+            let ext_rem = (right_edge - ext_x).max(0.0);
+            if ext_rem > 12.0 {
+                let (esh, em) = prepare_custom(
+                    ui.ctx(),
+                    ext_s,
+                    14.0,
+                    18.0,
+                    Weight::Strong,
+                    ds.cs.neutral.text_high(),
+                    ext_rem,
+                    1,
+                    false,
+                    false,
+                );
+                paint_on_baseline(ui.painter(), esh, em, ext_x, y1 + em.ascender_h * 0.5);
+            }
+        }
+
+        // Line 2: Quiet structural path/kind metadata (12pt muted, zero prose snippets).
+        if !line2.is_empty() {
+            let line2_right = if hovered { right_edge } else { r.right() - pad_x };
+            let line2_w = (line2_right - tx).max(40.0);
+            let (ssh, sm) = prepare_custom(
+                ui.ctx(),
+                &line2,
+                12.0,
+                16.0,
+                Weight::Regular,
+                ds.cs.muted_text,
+                line2_w,
+                1,
+                false,
+                false,
+            );
+            paint_on_baseline(ui.painter(), ssh, sm, tx, y2 + sm.ascender_h * 0.5);
+        }
+
+        if !action_clicked && resp.clicked() {
+            let (cmd, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+            let handled_sel = archive_order.is_some_and(|ord| {
+                apply_archive_multiselect_click(&mut app.folder_view, item.id, ord, cmd, shift)
+            });
+            if !handled_sel {
+                if archive_order.is_some() {
+                    app.folder_view.clear_archive_selection();
+                }
+                if is_archived && item.is_folder {
+                    queue.push(A::OpenArchivedFolder(item.id));
+                } else if item.is_folder {
+                    if cmd {
+                        queue.push(A::OpenFolderNewTab(item.id));
+                    } else {
+                        queue.push(A::OpenFolder(item.id));
+                    }
+                } else if cmd {
+                    queue.push(A::OpenFileNewTab(item.id));
+                } else {
+                    queue.push(A::OpenFile(item.id));
+                }
+            }
+        }
+        if resp.middle_clicked() {
+            if item.is_folder && !is_archived {
+                queue.push(A::OpenFolderNewTab(item.id));
+            } else if !item.is_folder {
+                queue.push(A::OpenFileNewTab(item.id));
+            }
+        }
+        if resp.secondary_clicked() {
+            let anchor = resp.interact_pointer_pos().unwrap_or_else(|| r.center());
             ds::open_popup(ui.ctx(), menu_id, anchor);
         }
+        if ds::is_popup_open(ui.ctx(), restore_menu_id) {
+            if let Some((anc_id, anc_name)) = extra.and_then(|e| e.archived_ancestor.as_ref()) {
+                show_archived_parent_restore_popup(
+                    ui, global_ds, restore_menu_id, item.id, *anc_id, anc_name, queue,
+                );
+            }
+        }
         if ds::is_popup_open(ui.ctx(), menu_id) {
-            let unfiled = extra.is_some_and(|e| e.unfiled_share);
-            show_item_context_menu(ui, global_ds, &keymap, menu_id, item, unfiled, queue);
+            if is_archived {
+                show_archived_item_context_menu(
+                    ui,
+                    global_ds,
+                    menu_id,
+                    item,
+                    extra.and_then(|e| e.archived_ancestor.as_ref()),
+                    queue,
+                );
+            } else {
+                let unfiled = extra.is_some_and(|e| e.unfiled_share);
+                show_item_context_menu(ui, global_ds, &keymap, menu_id, item, unfiled, queue);
+            }
+        }
+    }
+}
+
+fn show_archived_parent_restore_popup(
+    ui: &Ui, ds: &DesktopDs, menu_id: Id, item_id: Uuid, anc_id: Uuid, anc_name: &str,
+    queue: &mut Vec<Action>,
+) {
+    let entries = [
+        MenuEntry::item(
+            "restore_home",
+            Some(phosphor::ARROW_COUNTER_CLOCKWISE),
+            true,
+            "Restore to Home",
+            None,
+        ),
+        MenuEntry::item(
+            "restore_parent",
+            Some(phosphor::FOLDER_OPEN),
+            true,
+            format!("Restore \"{anc_name}\""),
+            None,
+        ),
+    ];
+    if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 212.0, &entries) {
+        match cmd {
+            "restore_home" => queue.push(A::RestoreToHome(vec![item_id])),
+            "restore_parent" => queue.push(A::UnarchiveFiles(vec![anc_id, item_id])),
+            _ => {}
+        }
+    }
+}
+
+fn show_archived_item_context_menu(
+    ui: &Ui, ds: &DesktopDs, menu_id: Id, item: &FolderEntry,
+    archived_ancestor: Option<&(Uuid, String)>, queue: &mut Vec<Action>,
+) {
+    let mut entries = vec![MenuEntry::item(
+        "open_ro",
+        Some(if item.is_folder { phosphor::FOLDER_OPEN } else { phosphor::EYE }),
+        true,
+        if item.is_folder { "Open folder" } else { "Open read-only" },
+        None,
+    )];
+    entries.push(MenuEntry::Separator);
+    if let Some((_, anc_name)) = archived_ancestor {
+        entries.push(MenuEntry::item(
+            "restore_home",
+            Some(phosphor::ARROW_COUNTER_CLOCKWISE),
+            true,
+            "Restore to Home",
+            None,
+        ));
+        entries.push(MenuEntry::item(
+            "restore_parent",
+            Some(phosphor::FOLDER_OPEN),
+            true,
+            format!("Restore \"{anc_name}\""),
+            None,
+        ));
+    } else {
+        entries.push(MenuEntry::item(
+            "restore",
+            Some(phosphor::ARROW_COUNTER_CLOCKWISE),
+            true,
+            "Restore",
+            None,
+        ));
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::danger(
+        "delete_perm",
+        Some(phosphor::TRASH),
+        "Delete permanently…",
+        None,
+    ));
+
+    if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 212.0, &entries) {
+        match cmd {
+            "open_ro" => {
+                if item.is_folder {
+                    queue.push(A::OpenArchivedFolder(item.id));
+                } else {
+                    queue.push(A::OpenFile(item.id));
+                }
+            }
+            "restore" => queue.push(A::UnarchiveFiles(vec![item.id])),
+            "restore_home" => queue.push(A::RestoreToHome(vec![item.id])),
+            "restore_parent" => {
+                if let Some((anc_id, _)) = archived_ancestor {
+                    queue.push(A::UnarchiveFiles(vec![*anc_id, item.id]));
+                }
+            }
+            "delete_perm" => queue.push(A::OpenDelete(vec![item.id])),
+            _ => {}
         }
     }
 }
@@ -2106,12 +2907,14 @@ fn show_recents_browse(
         let local = &app.settings.local_file_colors;
         let mut docs: Vec<(FolderEntry, i64, CardExtra)> = files
             .iter_files()
-            .filter(|f| f.file_type == FileType::Document)
+            .filter(|f| {
+                f.file_type == FileType::Document && !app.is_effectively_archived(&*files, f.id)
+            })
             .map(|f| {
                 let opened = app.folder_view.opened_at_ms.get(&f.id).copied().unwrap_or(0);
                 let sort_ts = (f.last_modified as i64).max(opened);
                 let parent_id = f.parent;
-                let crumb = parent_crumb_label(&*files, f.parent, root_id);
+                let crumb = home_prefixed_parent_path(&*files, f.parent, root_id);
                 let entry = FolderEntry {
                     id: f.id,
                     name: f.name.clone(),
@@ -2127,10 +2930,7 @@ fn show_recents_browse(
                 let extra = CardExtra {
                     crumb,
                     crumb_folder: Some(parent_id),
-                    read_only: false,
-                    unseen: false,
-                    unfiled_share: false,
-                    from_user: None,
+                    ..Default::default()
                 };
                 (entry, sort_ts, extra)
             })
@@ -2207,7 +3007,8 @@ fn show_recents_browse(
                     ui.add_space(h_pad);
                     ui.vertical(|ui| {
                         ui.set_width(inner_w);
-                        ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.add_space(8.0);
 
                         if buckets.is_empty() {
                             ui.add_space(48.0);
@@ -2224,25 +3025,38 @@ fn show_recents_browse(
                             return;
                         }
 
-                        for (label, items) in &buckets {
-                            paint_bucket_heading(ui, ds, inner_w, label, None);
+                        for (gi, (label, items)) in buckets.iter().enumerate() {
                             match layout {
                                 FolderLayout::Grid => {
+                                    if gi > 0 {
+                                        ui.add_space(16.0);
+                                    }
+                                    paint_bucket_heading(ui, ds, inner_w, label, None);
+                                    ui.add_space(10.0);
                                     paint_card_grid(
                                         app, ui, port, global_ds, ds, inner_w, items,
-                                        Some(&extras), queue,
+                                        Some(&extras), None, queue,
                                     );
                                 }
                                 FolderLayout::List => {
+                                    paint_journal_group_header(ui, ds, inner_w, label, gi > 0);
                                     paint_file_list(
-                                        app, ui, port, global_ds, ds, inner_w, items,
-                                        Some(&extras), queue,
+                                        app,
+                                        ui,
+                                        port,
+                                        global_ds,
+                                        ds,
+                                        inner_w,
+                                        items,
+                                        Some(&extras),
+                                        ListStyle::Recents,
+                                        None,
+                                        queue,
                                     );
                                 }
                             }
-                            ui.add_space(6.0);
                         }
-                        ui.add_space(20.0);
+                        ui.add_space(28.0);
                     });
                 });
             });
@@ -2285,7 +3099,7 @@ fn show_shared_browse(
             SharedDirection::WithMe => {
                 // 1) Unfiled incoming shares (`shared_roots`) — openable immediately!
                 for f in &files.shared_roots {
-                    if !seen_entry_ids.insert(f.id) {
+                    if app.is_effectively_archived(&*files, f.id) || !seen_entry_ids.insert(f.id) {
                         continue;
                     }
                     let share = f.shares.iter().find(|s| s.shared_with == me).or(f.shares.first());
@@ -2308,12 +3122,11 @@ fn show_shared_browse(
                     ex_map.insert(
                         f.id,
                         CardExtra {
-                            crumb: String::new(),
-                            crumb_folder: None,
                             read_only,
                             unseen: !seen_ids.contains(&f.id),
                             unfiled_share: true,
                             from_user: Some(from),
+                            ..Default::default()
                         },
                     );
                     if f.is_folder() {
@@ -2325,13 +3138,18 @@ fn show_shared_browse(
 
                 // 2) Already-filed incoming shares (links in the user's own tree) so shares never vanish!
                 for link in files.iter_files() {
+                    if app.is_effectively_archived(&*files, link.id) {
+                        continue;
+                    }
                     let FileType::Link { target } = link.file_type else {
                         continue;
                     };
                     let Some(tfile) = files.get_by_id(target) else {
                         continue;
                     };
-                    if !seen_entry_ids.insert(tfile.id) {
+                    if app.is_effectively_archived(&*files, tfile.id)
+                        || !seen_entry_ids.insert(tfile.id)
+                    {
                         continue;
                     }
                     let share = tfile
@@ -2343,7 +3161,7 @@ fn show_shared_browse(
                         .map(|s| s.shared_by.clone())
                         .unwrap_or_else(|| "someone".into());
                     let read_only = share.is_some_and(|s| s.mode == ShareMode::Read);
-                    let crumb = format!("in {}", parent_crumb_label(&*files, link.parent, root_id));
+                    let crumb = home_prefixed_parent_path(&*files, link.parent, root_id);
                     let entry = FolderEntry {
                         id: tfile.id,
                         name: tfile.name.clone(),
@@ -2362,9 +3180,8 @@ fn show_shared_browse(
                             crumb,
                             crumb_folder: Some(link.parent),
                             read_only,
-                            unseen: false,
-                            unfiled_share: false,
                             from_user: Some(from),
+                            ..Default::default()
                         },
                     );
                     if tfile.is_folder() {
@@ -2376,7 +3193,10 @@ fn show_shared_browse(
             }
             SharedDirection::ByMe => {
                 for f in files.iter_files() {
-                    if f.is_root() || f.shares.is_empty() {
+                    if f.is_root()
+                        || f.shares.is_empty()
+                        || app.is_effectively_archived(&*files, f.id)
+                    {
                         continue;
                     }
                     let outgoing: Vec<String> = f
@@ -2403,17 +3223,14 @@ fn show_shared_browse(
                     let people_lbl = if outgoing.len() <= 2 {
                         outgoing.join(", ")
                     } else {
-                        format!("{}, +{}", outgoing[0], outgoing.len() - 1)
+                        format!("{}", outgoing.len())
                     };
+                    let path_lbl = home_prefixed_parent_path(&*files, f.parent, root_id);
                     ex_map.insert(
                         f.id,
                         CardExtra {
-                            crumb: format!("with {people_lbl}"),
-                            crumb_folder: None,
-                            read_only: false,
-                            unseen: false,
-                            unfiled_share: false,
-                            from_user: None,
+                            crumb: format!("Shared with {people_lbl} · {path_lbl}"),
+                            ..Default::default()
                         },
                     );
                     if f.is_folder() {
@@ -2485,128 +3302,773 @@ fn show_shared_browse(
         .edges(Edge::ChromeRuled, Edge::Open)
         .keyboard_nav(false)
         .show(ui, |ui, port| {
-                ui.set_width(rect.width());
-                ui.horizontal(|ui| {
-                    ui.add_space(h_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(inner_w);
-                        ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+            ui.set_width(rect.width());
+            ui.horizontal(|ui| {
+                ui.add_space(h_pad);
+                ui.vertical(|ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(8.0);
 
-                        if folders.is_empty() && files_list.is_empty() {
-                            ui.add_space(48.0);
-                            let msg = match dir {
-                                SharedDirection::WithMe => "Nothing shared with you yet.",
-                                SharedDirection::ByMe => "You haven’t shared any files yet.",
-                            };
-                            paint_role(ui, &ds.cs, TextRole::Ui, Ink::Tertiary, None, msg, inner_w, 1);
-                            return;
-                        }
+                    if folders.is_empty() && files_list.is_empty() {
+                        ui.add_space(48.0);
+                        let msg = match dir {
+                            SharedDirection::WithMe => "Nothing shared with you yet.",
+                            SharedDirection::ByMe => "You haven’t shared any files yet.",
+                        };
+                        paint_role(ui, &ds.cs, TextRole::Ui, Ink::Tertiary, None, msg, inner_w, 1);
+                        return;
+                    }
 
-                        if dir == SharedDirection::WithMe && group == SharedGroup::ByPerson {
-                            // Group incoming shares by `@sharer`.
-                            let mut people: Vec<String> = Vec::new();
-                            for item in folders.iter().chain(files_list.iter()) {
-                                if let Some(from) = extras.get(&item.id).and_then(|e| e.from_user.as_ref()) {
-                                    if !people.contains(from) {
-                                        people.push(from.clone());
-                                    }
+                    if dir == SharedDirection::WithMe && group == SharedGroup::ByPerson {
+                        // Group incoming shares by `@sharer`.
+                        let mut people: Vec<String> = Vec::new();
+                        for item in folders.iter().chain(files_list.iter()) {
+                            if let Some(from) = extras.get(&item.id).and_then(|e| e.from_user.as_ref()) {
+                                if !people.contains(from) {
+                                    people.push(from.clone());
                                 }
                             }
-                            people.sort_by_key(|p| p.to_ascii_lowercase());
-                            for person in people {
-                                let p_folders: Vec<FolderEntry> = folders
-                                    .iter()
-                                    .filter(|f| {
-                                        extras
-                                            .get(&f.id)
-                                            .and_then(|e| e.from_user.as_deref())
-                                            == Some(person.as_str())
-                                    })
-                                    .cloned()
-                                    .collect();
-                                let p_docs: Vec<FolderEntry> = files_list
-                                    .iter()
-                                    .filter(|f| {
-                                        extras
-                                            .get(&f.id)
-                                            .and_then(|e| e.from_user.as_deref())
-                                            == Some(person.as_str())
-                                    })
-                                    .cloned()
-                                    .collect();
-                                paint_bucket_heading(ui, ds, inner_w, &format!("@{person}"), None);
-                                if !p_folders.is_empty() {
-                                    paint_folder_chips(
-                                        app, ui, port, global_ds, ds, inner_w, &p_folders, queue,
+                        }
+                        people.sort_by_key(|p| p.to_ascii_lowercase());
+                        for (pi, person) in people.iter().enumerate() {
+                            let p_folders: Vec<FolderEntry> = folders
+                                .iter()
+                                .filter(|f| {
+                                    extras
+                                        .get(&f.id)
+                                        .and_then(|e| e.from_user.as_deref())
+                                        == Some(person.as_str())
+                                })
+                                .cloned()
+                                .collect();
+                            let p_docs: Vec<FolderEntry> = files_list
+                                .iter()
+                                .filter(|f| {
+                                    extras
+                                        .get(&f.id)
+                                        .and_then(|e| e.from_user.as_deref())
+                                        == Some(person.as_str())
+                                })
+                                .cloned()
+                                .collect();
+                            match layout {
+                                FolderLayout::Grid => {
+                                    if pi > 0 {
+                                        ui.add_space(16.0);
+                                    }
+                                    paint_bucket_heading(
+                                        ui,
+                                        ds,
+                                        inner_w,
+                                        &format!("@{person}"),
+                                        None,
+                                    );
+                                    ui.add_space(10.0);
+                                    if !p_folders.is_empty() {
+                                        paint_folder_chips(
+                                            app, ui, port, global_ds, ds, inner_w, &p_folders,
+                                            queue,
+                                        );
+                                        if !p_docs.is_empty() {
+                                            ui.add_space(14.0);
+                                        }
+                                    }
+                                    if !p_docs.is_empty() {
+                                        paint_card_grid(
+                                            app,
+                                            ui,
+                                            port,
+                                            global_ds,
+                                            ds,
+                                            inner_w,
+                                            &p_docs,
+                                            Some(&extras),
+                                            None,
+                                            queue,
+                                        );
+                                    }
+                                }
+                                FolderLayout::List => {
+                                    paint_journal_group_header(
+                                        ui,
+                                        ds,
+                                        inner_w,
+                                        &format!("@{person}"),
+                                        pi > 0,
+                                    );
+                                    let mut combined = p_folders;
+                                    combined.extend(p_docs);
+                                    paint_file_list(
+                                        app,
+                                        ui,
+                                        port,
+                                        global_ds,
+                                        ds,
+                                        inner_w,
+                                        &combined,
+                                        Some(&extras),
+                                        ListStyle::Shared,
+                                        None,
+                                        queue,
                                     );
                                 }
-                                if !p_docs.is_empty() {
-                                    match layout {
-                                        FolderLayout::Grid => paint_card_grid(
-                                            app,
-                                            ui,
-                                            port,
-                                            global_ds,
-                                            ds,
-                                            inner_w,
-                                            &p_docs,
-                                            Some(&extras),
-                                            queue,
-                                        ),
-                                        FolderLayout::List => paint_file_list(
-                                            app,
-                                            ui,
-                                            port,
-                                            global_ds,
-                                            ds,
-                                            inner_w,
-                                            &p_docs,
-                                            Some(&extras),
-                                            queue,
-                                        ),
+                            }
+                        }
+                    } else {
+                        match layout {
+                            FolderLayout::Grid => {
+                                if !folders.is_empty() {
+                                    paint_folder_chips(
+                                        app, ui, port, global_ds, ds, inner_w, &folders, queue,
+                                    );
+                                    if !files_list.is_empty() {
+                                        ui.add_space(18.0);
                                     }
                                 }
-                                ui.add_space(6.0);
+                                if !files_list.is_empty() {
+                                    paint_card_grid(
+                                        app,
+                                        ui,
+                                        port,
+                                        global_ds,
+                                        ds,
+                                        inner_w,
+                                        &files_list,
+                                        Some(&extras),
+                                        None,
+                                        queue,
+                                    );
+                                }
                             }
-                        } else {
-                            if !folders.is_empty() {
-                                paint_folder_chips(
-                                    app, ui, port, global_ds, ds, inner_w, &folders, queue,
+                            FolderLayout::List => {
+                                let mut combined = folders;
+                                combined.extend(files_list);
+                                paint_file_list(
+                                    app,
+                                    ui,
+                                    port,
+                                    global_ds,
+                                    ds,
+                                    inner_w,
+                                    &combined,
+                                    Some(&extras),
+                                    ListStyle::Shared,
+                                    None,
+                                    queue,
                                 );
                             }
-                            if !files_list.is_empty() {
-                                match layout {
-                                    FolderLayout::Grid => paint_card_grid(
-                                        app,
-                                        ui,
-                                        port,
-                                        global_ds,
-                                        ds,
-                                        inner_w,
-                                        &files_list,
-                                        Some(&extras),
-                                        queue,
-                                    ),
-                                    FolderLayout::List => paint_file_list(
-                                        app,
-                                        ui,
-                                        port,
-                                        global_ds,
-                                        ds,
-                                        inner_w,
-                                        &files_list,
-                                        Some(&extras),
-                                        queue,
-                                    ),
+                        }
+                    }
+
+                    ui.add_space(28.0);
+                });
+            });
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// BrowseMode::Archive — Soft Two-Line Journal List (A3-3, No Prose Snippets) + Grid Toggle
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ArchiveBucketKey {
+    ThisWeek,
+    /// Negative year/month ordering achieved via custom comparator or Reverse in grouping.
+    Month { year: i32, month: u32 },
+    Earlier,
+}
+
+impl ArchiveBucketKey {
+    fn label(self) -> String {
+        match self {
+            Self::ThisWeek => "THIS WEEK".into(),
+            Self::Month { year, month } => {
+                let mname = match month {
+                    1 => "JANUARY",
+                    2 => "FEBRUARY",
+                    3 => "MARCH",
+                    4 => "APRIL",
+                    5 => "MAY",
+                    6 => "JUNE",
+                    7 => "JULY",
+                    8 => "AUGUST",
+                    9 => "SEPTEMBER",
+                    10 => "OCTOBER",
+                    11 => "NOVEMBER",
+                    12 => "DECEMBER",
+                    _ => "EARLIER",
+                };
+                format!("{mname} {year}")
+            }
+            Self::Earlier => "EARLIER".into(),
+        }
+    }
+
+    fn sort_rank(self) -> (u8, i32, u32) {
+        match self {
+            Self::ThisWeek => (0, 0, 0),
+            Self::Month { year, month } => (1, -year, 13u32.saturating_sub(month)),
+            Self::Earlier => (2, 0, 0),
+        }
+    }
+}
+
+fn archive_date_bucket(ts_ms: i64, now: chrono::DateTime<Local>) -> ArchiveBucketKey {
+    if ts_ms <= 0 {
+        return ArchiveBucketKey::Earlier;
+    }
+    let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
+        return ArchiveBucketKey::Earlier;
+    };
+    let days_ago = (now.date_naive() - dt.date_naive()).num_days();
+    if days_ago <= 7 {
+        ArchiveBucketKey::ThisWeek
+    } else if days_ago <= 90 {
+        ArchiveBucketKey::Month { year: dt.year(), month: dt.month() }
+    } else {
+        ArchiveBucketKey::Earlier
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArchivedItemSpec {
+    id: Uuid,
+    name: String,
+    is_folder: bool,
+    last_modified: i64,
+    descendant_count: usize,
+    archived_ancestor: Option<(Uuid, String)>,
+    line2: String,
+    card_crumb: String,
+}
+
+/// Build the `Home`-prefixed original path for `parent_id`, annotating any
+/// archived ancestor segment with ` (archived)` when `annotate_archived` is true.
+fn archive_parent_path(
+    files: &impl FilesExt, local_archived: &BTreeSet<Uuid>, parent_id: Uuid, root_id: Uuid,
+    annotate_archived: bool,
+) -> String {
+    if parent_id == root_id {
+        return "Home".into();
+    }
+    let mut parts = Vec::new();
+    let mut cur = Some(parent_id);
+    for _ in 0..64 {
+        let Some(id) = cur else { break };
+        let Some(f) = files.get_by_id(id) else { break };
+        if f.is_root() {
+            break;
+        }
+        let seg = if annotate_archived && is_explicitly_archived_in(f, local_archived) {
+            format!("{} (archived)", f.name)
+        } else {
+            f.name.clone()
+        };
+        parts.push(seg);
+        cur = if f.parent == f.id { None } else { Some(f.parent) };
+    }
+    parts.reverse();
+    if parts.is_empty() {
+        "Home".into()
+    } else {
+        format!("Home / {}", parts.join(" / "))
+    }
+}
+
+/// Collect archived items for Archive View:
+/// - Top-level empty query: explicitly archived items (no implicit children of archived folders,
+///   though an explicitly archived child inside an archived folder still surfaces with its
+///   `(archived)` parent hint).
+/// - Top-level non-empty query: all effectively archived items matching name or path.
+/// - Inside an archived folder (`scoped_folder = Some(fid)`): direct children of `fid`.
+fn collect_archive_specs(
+    files: &impl FilesExt, local_archived: &BTreeSet<Uuid>, root_id: Uuid,
+    scoped_folder: Option<Uuid>, query: &str,
+) -> Vec<ArchivedItemSpec> {
+    let q_low = query.trim().to_ascii_lowercase();
+    let mut specs = Vec::new();
+
+    let candidates: Vec<&lb::model::file::File> = if let Some(fid) = scoped_folder {
+        files.children(fid)
+    } else if !q_low.is_empty() {
+        files
+            .iter_files()
+            .filter(|f| !f.is_root() && is_effectively_archived_in(files, local_archived, f.id))
+            .collect()
+    } else {
+        files
+            .iter_files()
+            .filter(|f| !f.is_root() && is_explicitly_archived_in(f, local_archived))
+            .collect()
+    };
+
+    for f in candidates {
+        let archived_ancestor = archived_ancestor_in(files, local_archived, f.id)
+            .and_then(|aid| files.get_by_id(aid).map(|a| (aid, a.name.clone())));
+        let annotated_path =
+            archive_parent_path(files, local_archived, f.parent, root_id, true);
+        if !q_low.is_empty() {
+            let name_low = f.name.to_ascii_lowercase();
+            let disp_low = display_file_name(&f.name).to_ascii_lowercase();
+            let path_low = annotated_path.to_ascii_lowercase();
+            if !name_low.contains(&q_low)
+                && !disp_low.contains(&q_low)
+                && !path_low.contains(&q_low)
+            {
+                continue;
+            }
+        }
+        let descendant_count = if f.is_folder() {
+            files.descendents(f.id).len()
+        } else {
+            0
+        };
+        let line2 = if archived_ancestor.is_some() {
+            if f.is_folder() {
+                format!("{annotated_path} · {}", format_item_count(descendant_count))
+            } else {
+                annotated_path.clone()
+            }
+        } else if f.is_folder() {
+            format!("{annotated_path} · {}", format_item_count(descendant_count))
+        } else {
+            annotated_path.clone()
+        };
+        specs.push(ArchivedItemSpec {
+            id: f.id,
+            name: f.name.clone(),
+            is_folder: f.is_folder(),
+            last_modified: f.last_modified as i64,
+            descendant_count,
+            archived_ancestor,
+            line2,
+            card_crumb: annotated_path,
+        });
+    }
+
+    specs.sort_by(|a, b| {
+        b.last_modified
+            .cmp(&a.last_modified)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    specs
+}
+
+fn group_archive_specs(
+    specs: Vec<ArchivedItemSpec>, now: chrono::DateTime<Local>,
+) -> Vec<(String, Vec<ArchivedItemSpec>)> {
+    let mut map: BTreeMap<(u8, i32, u32), (String, Vec<ArchivedItemSpec>)> = BTreeMap::new();
+    for sp in specs {
+        let key = archive_date_bucket(sp.last_modified, now);
+        map.entry(key.sort_rank())
+            .or_insert_with(|| (key.label(), Vec::new()))
+            .1
+            .push(sp);
+    }
+    map.into_values().collect()
+}
+
+/// Partition a batch of selected archived IDs into `(unarchive_in_place, restore_to_home)`.
+/// Any item whose nearest archived ancestor is NOT also being restored is moved to Home
+/// so it never stays hidden inside an archived folder.
+fn partition_archive_restore_batch(
+    files: &impl FilesExt, local_archived: &BTreeSet<Uuid>, ids: &[Uuid],
+) -> (Vec<Uuid>, Vec<Uuid>) {
+    let id_set: HashSet<Uuid> = ids.iter().copied().collect();
+    let mut in_place = Vec::new();
+    let mut to_home = Vec::new();
+    for &id in ids {
+        match archived_ancestor_in(files, local_archived, id) {
+            Some(anc) if !id_set.contains(&anc) => to_home.push(id),
+            _ => in_place.push(id),
+        }
+    }
+    (in_place, to_home)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_archive_browse(
+    app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
+    root_id: Uuid, scoped_folder: Option<Uuid>, state: &mut SearchState, queue: &mut Vec<Action>,
+) {
+    // Esc clears archive search query first, otherwise clears multi-select.
+    if app.modal.is_none()
+        && !app.command_palette.open
+        && (!state.query.is_empty() || !app.folder_view.archive_selected.is_empty())
+        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    {
+        if !state.query.is_empty() {
+            state.query.clear();
+        } else {
+            app.folder_view.clear_archive_selection();
+        }
+    }
+
+    let query = state.query.trim().to_string();
+    let (grouped_entries, extras, flat_ids) = {
+        let Some(ready) = app.session.ready() else {
+            return;
+        };
+        let files = ready.workspace.files.read().unwrap();
+        let local_colors = &app.settings.local_file_colors;
+        let specs = collect_archive_specs(
+            &*files,
+            &app.settings.local_archived,
+            root_id,
+            scoped_folder,
+            &query,
+        );
+        let now = Local::now();
+        let grouped_specs = if scoped_folder.is_some() {
+            if specs.is_empty() {
+                Vec::new()
+            } else {
+                vec![(String::new(), specs)]
+            }
+        } else {
+            group_archive_specs(specs, now)
+        };
+
+        let mut grouped = Vec::with_capacity(grouped_specs.len());
+        let mut ex_map = HashMap::new();
+        let mut flat = Vec::new();
+        for (label, list) in grouped_specs {
+            let mut entries = Vec::with_capacity(list.len());
+            for sp in list {
+                flat.push(sp.id);
+                let f_opt = files.get_by_id(sp.id);
+                let entry = FolderEntry {
+                    id: sp.id,
+                    name: sp.name,
+                    is_folder: sp.is_folder,
+                    last_modified: sp.last_modified,
+                    pinned: false,
+                    shared: f_opt.is_some_and(|f| !f.shares.is_empty()),
+                    child_count: sp.descendant_count,
+                    effective_color: ds::effective_file_color(&*files, local_colors, sp.id),
+                    explicit_color: f_opt.and_then(|f| ds::own_file_color(f, local_colors)),
+                    inherited_from: ds::inherited_color_source_name(&*files, local_colors, sp.id),
+                };
+                ex_map.insert(
+                    sp.id,
+                    CardExtra {
+                        crumb: sp.card_crumb,
+                        archived: true,
+                        archived_ancestor: sp.archived_ancestor,
+                        line2: Some(sp.line2),
+                        ..Default::default()
+                    },
+                );
+                entries.push(entry);
+            }
+            grouped.push((label, entries));
+        }
+        (grouped, ex_map, flat)
+    };
+
+    // Drop any selected IDs that are no longer visible in Archive.
+    let visible_set: HashSet<Uuid> = flat_ids.iter().copied().collect();
+    app.folder_view
+        .archive_selected
+        .retain(|id| visible_set.contains(id));
+
+    let layout = app.folder_view.archive_layout;
+    let has_selection = !app.folder_view.archive_selected.is_empty();
+    let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
+
+    let _ = place_at(ui, rect, Layout::top_down(Align::Min), |ui| {
+        ui.set_width(rect.width());
+        ScrollView::vertical(
+            &ds.cs,
+            ds.el(),
+            Id::unique(("archive_browse_scroll", scoped_folder)),
+        )
+        .extent(Extent::Fixed(rect.height()))
+        .cross(rect.width())
+        .ground(ds.cs.neutral.app_bg())
+        .edges(Edge::ChromeRuled, Edge::Open)
+        .show(ui, |ui, port| {
+            ui.set_width(rect.width());
+            ui.horizontal(|ui| {
+                ui.add_space(h_pad);
+                ui.vertical(|ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(8.0);
+
+                    if grouped_entries.is_empty() {
+                        paint_empty_archive(ui, ds, inner_w, &query, scoped_folder.is_some());
+                        return;
+                    }
+
+                    for (gi, (label, items)) in grouped_entries.iter().enumerate() {
+                        if !label.is_empty() {
+                            match layout {
+                                FolderLayout::List => {
+                                    paint_journal_group_header(ui, ds, inner_w, label, gi > 0);
+                                }
+                                FolderLayout::Grid => {
+                                    if gi > 0 {
+                                        ui.add_space(16.0);
+                                    }
+                                    paint_bucket_heading(ui, ds, inner_w, label, None);
+                                    ui.add_space(10.0);
                                 }
                             }
                         }
+                        match layout {
+                            FolderLayout::List => {
+                                paint_file_list(
+                                    app,
+                                    ui,
+                                    port,
+                                    global_ds,
+                                    ds,
+                                    inner_w,
+                                    items,
+                                    Some(&extras),
+                                    ListStyle::Archive,
+                                    Some(&flat_ids),
+                                    queue,
+                                );
+                            }
+                            FolderLayout::Grid => {
+                                paint_card_grid(
+                                    app,
+                                    ui,
+                                    port,
+                                    global_ds,
+                                    ds,
+                                    inner_w,
+                                    items,
+                                    Some(&extras),
+                                    Some(&flat_ids),
+                                    queue,
+                                );
+                            }
+                        }
+                    }
 
-                        ui.add_space(20.0);
-                    });
+                    // Bottom clearance so the floating triage pill never obscures the last row.
+                    ui.add_space(if has_selection { 84.0 } else { 32.0 });
                 });
             });
+        });
     });
+
+    if has_selection {
+        paint_archive_triage_pill(app, ui, ds, rect, &flat_ids, queue);
+    }
+}
+
+fn paint_empty_archive(
+    ui: &mut Ui, ds: &DesktopDs, width: f32, query: &str, inside_folder: bool,
+) {
+    ui.add_space(56.0);
+    ui.vertical_centered(|ui| {
+        ui.set_width(width);
+        let (ir, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+        paint_icon_centered(
+            ui.painter(),
+            ir.center(),
+            phosphor::ARCHIVE,
+            26.0,
+            ds.el().icon_style,
+            ds.cs.muted_text,
+        );
+        ui.add_space(10.0);
+        let title = if !query.is_empty() {
+            format!("No archived matches for “{query}”")
+        } else if inside_folder {
+            "This archived folder is empty".into()
+        } else {
+            "Archive is empty".into()
+        };
+        paint_role(ui, &ds.cs, TextRole::Heading, Ink::Primary, None, &title, width, 2);
+        if query.is_empty() && !inside_folder {
+            ui.add_space(4.0);
+            paint_role(
+                ui,
+                &ds.cs,
+                TextRole::Ui,
+                Ink::Tertiary,
+                None,
+                "Archived files and folders stay out of your way until you restore or permanently delete them.",
+                width.min(360.0),
+                2,
+            );
+        }
+    });
+}
+
+/// Minimal floating contextual triage pill (`N selected | Restore | Delete permanently | ×`)
+/// pinned cleanly at the bottom of the Archive stage when 1+ items are selected.
+fn paint_archive_triage_pill(
+    app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, bounds: Rect, flat_ids: &[Uuid],
+    queue: &mut Vec<Action>,
+) {
+    let selected_ids: Vec<Uuid> = flat_ids
+        .iter()
+        .copied()
+        .filter(|id| app.folder_view.archive_selected.contains(id))
+        .collect();
+    if selected_ids.is_empty() {
+        return;
+    }
+
+    let count_lbl = format!("{} selected", selected_ids.len());
+    let (_, cm) = prepare_custom(
+        ui.ctx(),
+        &count_lbl,
+        12.5,
+        16.0,
+        Weight::Strong,
+        ds.cs.neutral.text_high(),
+        120.0,
+        1,
+        false,
+        false,
+    );
+    let restore_btn = Button::ghost(&ds.cs, "Restore")
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(SurfaceGround::Chrome)
+        .icon(phosphor::ARROW_COUNTER_CLOCKWISE)
+        .id(ui.make_persistent_id("arch_triage_restore"));
+    let del_btn = Button::ghost(&ds.cs, "Delete permanently")
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(SurfaceGround::Chrome)
+        .danger()
+        .icon(phosphor::TRASH)
+        .id(ui.make_persistent_id("arch_triage_delete"));
+    let clear_btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::X)
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(SurfaceGround::Chrome)
+        .id(ui.make_persistent_id("arch_triage_clear"));
+
+    let r_sz = restore_btn.measure_size(ui);
+    let d_sz = del_btn.measure_size(ui);
+    let c_sz = clear_btn.measure_size(ui);
+    let btn_h = ButtonSize::Compact.height();
+    let pill_h = 40.0;
+    let pad_x = 14.0;
+    let sep_space = 16.0;
+    let gap = 4.0;
+    let pill_w = (pad_x + cm.box_rect.width() + sep_space + r_sz.x + gap + d_sz.x + gap + c_sz.x + 8.0)
+        .min((bounds.width() - 24.0).max(200.0));
+
+    let pill_r = Rect::from_center_size(
+        pos2(bounds.center().x, bounds.bottom() - 20.0 - pill_h * 0.5),
+        vec2(pill_w, pill_h),
+    );
+    let el = ds.el();
+    let rad = 12.0;
+    let corners = CornerRadius::same(rad as u8);
+    ui.painter()
+        .add(el.surface.overlay_shadow_shape(pill_r, rad, &ds.cs));
+    ui.painter()
+        .rect_filled(pill_r, corners, el.surface.card_fill(&ds.cs));
+    let stroke = el.overlay_stroke(&ds.cs);
+    if stroke != Stroke::NONE {
+        ui.painter()
+            .rect_stroke(pill_r, corners, stroke, egui::StrokeKind::Inside);
+    }
+
+    let cy = pill_r.center().y;
+    let mut x = pill_r.left() + pad_x;
+    let (csh, cm2) = prepare_custom(
+        ui.ctx(),
+        &count_lbl,
+        12.5,
+        16.0,
+        Weight::Strong,
+        ds.cs.neutral.text_high(),
+        120.0,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), csh, cm2, x, cy + cm2.ascender_h * 0.5);
+    x += cm2.box_rect.width() + sep_space * 0.5;
+    ui.painter().vline(
+        x,
+        (cy - 8.0)..=(cy + 8.0),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+    );
+    x += sep_space * 0.5;
+
+    let res_r = Rect::from_center_size(pos2(x + r_sz.x * 0.5, cy), vec2(r_sz.x, btn_h));
+    if activated(&restore_btn.show_in(ui, res_r)) {
+        if let Some(ready) = app.session.ready() {
+            let files = ready.workspace.files.read().unwrap();
+            let (in_place, to_home) = partition_archive_restore_batch(
+                &*files,
+                &app.settings.local_archived,
+                &selected_ids,
+            );
+            if !in_place.is_empty() {
+                queue.push(A::UnarchiveFiles(in_place));
+            }
+            if !to_home.is_empty() {
+                queue.push(A::RestoreToHome(to_home));
+            }
+        }
+        app.folder_view.clear_archive_selection();
+    }
+    x = res_r.right() + gap;
+
+    let del_r = Rect::from_center_size(pos2(x + d_sz.x * 0.5, cy), vec2(d_sz.x, btn_h));
+    if activated(&del_btn.show_in(ui, del_r)) {
+        queue.push(A::OpenDelete(selected_ids));
+    }
+    x = del_r.right() + gap;
+
+    let clr_r = Rect::from_center_size(pos2(x + c_sz.x * 0.5, cy), vec2(c_sz.x, btn_h));
+    let clr_resp = clear_btn.show_in(ui, clr_r);
+    ds::show_tooltip(ui.ctx(), ds, &clr_resp, "Clear selection", Some("Esc"));
+    if activated(&clr_resp) {
+        app.folder_view.clear_archive_selection();
+    }
+}
+
+/// Calm `A3-3` journal group header: hairline separator ONLY between groups
+/// (`show_top_divider = true` for groups after the first), zero underline under
+/// the kicker text, zero dividers between rows inside a group.
+fn paint_journal_group_header(
+    ui: &mut Ui, ds: &DesktopDs, width: f32, label: &str, show_top_divider: bool,
+) {
+    if show_top_divider {
+        ui.add_space(16.0);
+        let (hr, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+        ui.painter().hline(
+            (hr.left() + 12.0)..=(hr.right() - 12.0),
+            hr.center().y,
+            Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        );
+        ui.add_space(16.0);
+    } else {
+        ui.add_space(6.0);
+    }
+    let (r, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+    let upper = label.to_ascii_uppercase();
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &upper,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
+        Weight::Strong,
+        ds.cs.muted_text,
+        (width - 24.0).max(40.0),
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), sh, m, r.left() + 12.0, r.center().y + m.ascender_h * 0.5);
+    ui.add_space(4.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2879,6 +4341,53 @@ fn show_mixed_search_stage(
     let mut activate_now: Option<(FlatSearchTarget, bool)> = None;
     let mut flat_cursor = 0usize;
 
+    // Quiet escape hatch: collect archived matches by name/path while keeping
+    // active search results strictly free of archived items by default.
+    let (archived_match_entries, archived_match_extras) = {
+        app.session
+            .ready()
+            .map(|r| {
+                let files = r.workspace.files.read().unwrap();
+                let local_colors = &app.settings.local_file_colors;
+                let specs = collect_archive_specs(
+                    &*files,
+                    &app.settings.local_archived,
+                    root_id,
+                    None,
+                    &query,
+                );
+                let mut entries = Vec::with_capacity(specs.len());
+                let mut ex_map = HashMap::new();
+                for sp in specs {
+                    let f_opt = files.get_by_id(sp.id);
+                    entries.push(FolderEntry {
+                        id: sp.id,
+                        name: sp.name,
+                        is_folder: sp.is_folder,
+                        last_modified: sp.last_modified,
+                        pinned: false,
+                        shared: f_opt.is_some_and(|f| !f.shares.is_empty()),
+                        child_count: sp.descendant_count,
+                        effective_color: ds::effective_file_color(&*files, local_colors, sp.id),
+                        explicit_color: f_opt.and_then(|f| ds::own_file_color(f, local_colors)),
+                        inherited_from: ds::inherited_color_source_name(&*files, local_colors, sp.id),
+                    });
+                    ex_map.insert(
+                        sp.id,
+                        CardExtra {
+                            crumb: sp.card_crumb,
+                            archived: true,
+                            archived_ancestor: sp.archived_ancestor,
+                            line2: Some(sp.line2),
+                            ..Default::default()
+                        },
+                    );
+                }
+                (entries, ex_map)
+            })
+            .unwrap_or_default()
+    };
+
     // ── Left (or full-width) Results Column ──
     let _ = place_at(ui, list_rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(list_rect.width());
@@ -2907,6 +4416,21 @@ fn show_mixed_search_stage(
                         let any_out = !out_folders.is_empty() || !out_files.is_empty();
                         if !any_in && !any_out {
                             paint_search_miss(ui, ds, inner_w, &query);
+                            if !archived_match_entries.is_empty() {
+                                ui.add_space(16.0);
+                                paint_search_archived_escape_hatch(
+                                    app,
+                                    ui,
+                                    port,
+                                    global_ds,
+                                    ds,
+                                    inner_w,
+                                    &query,
+                                    &archived_match_entries,
+                                    &archived_match_extras,
+                                    queue,
+                                );
+                            }
                             return;
                         }
 
@@ -2977,6 +4501,22 @@ fn show_mixed_search_stage(
                                 &mut flat_cursor,
                                 &mut activate_now,
                                 "out",
+                            );
+                        }
+
+                        if !archived_match_entries.is_empty() {
+                            ui.add_space(10.0);
+                            paint_search_archived_escape_hatch(
+                                app,
+                                ui,
+                                port,
+                                global_ds,
+                                ds,
+                                inner_w,
+                                &query,
+                                &archived_match_entries,
+                                &archived_match_extras,
+                                queue,
                             );
                         }
 
@@ -3658,6 +5198,105 @@ fn paint_search_miss(ui: &mut Ui, ds: &DesktopDs, width: f32, query: &str) {
     });
 }
 
+/// Quiet collapsed strip at the bottom of active search results revealing archived
+/// matches on demand without polluting default active search.
+#[allow(clippy::too_many_arguments)]
+fn paint_search_archived_escape_hatch(
+    app: &mut ShellApp, ui: &mut Ui, port: &mut ScrollPort, global_ds: &DesktopDs, ds: &DesktopDs,
+    width: f32, query: &str, entries: &[FolderEntry], extras: &HashMap<Uuid, CardExtra>,
+    queue: &mut Vec<Action>,
+) {
+    let n = entries.len();
+    let noun = if n == 1 { "match" } else { "matches" };
+    let expanded = app.folder_view.show_archived_in_search;
+
+    let (r, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
+    let resp = ui.interact(
+        r,
+        ui.make_persistent_id("search_archived_escape_strip"),
+        Sense::click(),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if resp.hovered() {
+        ds.cs.neutral.ui_bg()
+    } else {
+        ds.cs.neutral.subtle_bg()
+    };
+    ui.painter().rect_filled(r, CornerRadius::same(8), bg);
+    ui.painter().rect_stroke(
+        r,
+        CornerRadius::same(8),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        egui::StrokeKind::Inside,
+    );
+
+    let cy = r.center().y;
+    paint_icon_centered(
+        ui.painter(),
+        pos2(r.left() + 18.0, cy),
+        phosphor::ARCHIVE,
+        14.0,
+        ds.el().icon_style,
+        ds.cs.muted_text,
+    );
+
+    let toggle_lbl = if expanded { "Hide archived" } else { "Show archived" };
+    let (tsh, tm) = prepare_custom(
+        ui.ctx(),
+        toggle_lbl,
+        12.0,
+        16.0,
+        Weight::Strong,
+        ds.cs.accent().text_low(),
+        120.0,
+        1,
+        false,
+        false,
+    );
+    let tx_right = r.right() - 12.0 - tm.box_rect.width();
+    paint_on_baseline(ui.painter(), tsh, tm, tx_right, cy + tm.ascender_h * 0.5);
+
+    let left_x = r.left() + 34.0;
+    let max_left_w = (tx_right - left_x - 12.0).max(40.0);
+    let summary = format!("{n} archived {noun} for “{query}”");
+    let (ssh, sm) = prepare_custom(
+        ui.ctx(),
+        &summary,
+        12.0,
+        16.0,
+        Weight::Regular,
+        ds.cs.muted_text,
+        max_left_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), ssh, sm, left_x, cy + sm.ascender_h * 0.5);
+
+    if resp.clicked() {
+        app.folder_view.show_archived_in_search = !expanded;
+    }
+
+    if app.folder_view.show_archived_in_search {
+        ui.add_space(4.0);
+        paint_file_list(
+            app,
+            ui,
+            port,
+            global_ds,
+            ds,
+            width,
+            entries,
+            Some(extras),
+            ListStyle::Archive,
+            None,
+            queue,
+        );
+    }
+}
+
 fn sync_mixed_search(app: &mut ShellApp, ctx: &egui::Context, query: &str, scope_path: &str) {
     let Some(ready) = app.session.ready() else {
         return;
@@ -3805,9 +5444,7 @@ fn collect_mixed_hits(app: &ShellApp, query: &str) -> (Vec<MixedFolderHit>, Vec<
                 .iter()
                 .take(40)
                 .map(|r| (r.id, r.filename.clone(), r.parent_path.clone(), r.is_folder))
-                .filter(|(id, _, _, _)| {
-                    files.get_by_id(*id).is_none_or(|f| !app.is_archived_file(f))
-                })
+                .filter(|(id, _, _, _)| !app.is_effectively_archived(&*files, *id))
                 .collect()
         })
         .unwrap_or_default();
@@ -3819,7 +5456,7 @@ fn collect_mixed_hits(app: &ShellApp, query: &str) -> (Vec<MixedFolderHit>, Vec<
         .lock()
         .map(|g| {
             g.1.iter()
-                .filter(|c| files.get_by_id(c.id).is_none_or(|f| !app.is_archived_file(f)))
+                .filter(|c| !app.is_effectively_archived(&*files, c.id))
                 .cloned()
                 .collect()
         })
@@ -4111,6 +5748,32 @@ fn folder_column_metrics(avail_w: f32, editor_max_w: f32) -> (f32, f32) {
     (left_pad, inner_w)
 }
 
+/// `Home`-prefixed structural parent path (`Home` or `Home / Engineering / RFCs`).
+pub(crate) fn home_prefixed_parent_path(
+    files: &impl FilesExt, parent_id: Uuid, root_id: Uuid,
+) -> String {
+    if parent_id == root_id {
+        return "Home".into();
+    }
+    let mut parts = Vec::new();
+    let mut cur = Some(parent_id);
+    for _ in 0..32 {
+        let Some(id) = cur else { break };
+        let Some(f) = files.get_by_id(id) else { break };
+        if f.is_root() {
+            break;
+        }
+        parts.push(f.name.clone());
+        cur = if f.parent == f.id { None } else { Some(f.parent) };
+    }
+    parts.reverse();
+    if parts.is_empty() {
+        "Home".into()
+    } else {
+        format!("Home / {}", parts.join(" / "))
+    }
+}
+
 fn parent_crumb_label(
     files: &workspace_rs::file_cache::FileCache, parent_id: Uuid, root_id: Uuid,
 ) -> String {
@@ -4245,6 +5908,163 @@ mod tests {
         assert_eq!(out_fo.iter().map(|x| x.id).collect::<Vec<_>>(), vec![out_f]);
         assert_eq!(in_fi.iter().map(|x| x.id).collect::<Vec<_>>(), vec![in_doc]);
         assert_eq!(out_fi.iter().map(|x| x.id).collect::<Vec<_>>(), vec![out_doc1, out_doc2]);
+    }
+
+    fn test_file(
+        id: Uuid, parent: Uuid, name: &str, is_folder: bool, last_modified: u64, is_archived: bool,
+    ) -> lb::model::file::File {
+        lb::model::file::File {
+            id,
+            parent,
+            name: name.into(),
+            file_type: if is_folder { FileType::Folder } else { FileType::Document },
+            last_modified,
+            last_modified_by: "alice".into(),
+            owner: "alice".into(),
+            shares: Vec::new(),
+            size_bytes: 0,
+            color: None,
+            is_archived,
+        }
+    }
+
+    #[test]
+    fn archive_grouping_buckets_this_week_month_year_and_earlier() {
+        let now = Local.with_ymd_and_hms(2026, 12, 11, 12, 0, 0).unwrap();
+        let ts_3d = (now - chrono::Duration::days(3)).timestamp_millis();
+        let ts_nov = Local.with_ymd_and_hms(2026, 11, 18, 9, 0, 0).unwrap().timestamp_millis();
+        let ts_oct = Local.with_ymd_and_hms(2026, 10, 12, 9, 0, 0).unwrap().timestamp_millis();
+        let ts_old = Local.with_ymd_and_hms(2025, 6, 1, 9, 0, 0).unwrap().timestamp_millis();
+
+        assert_eq!(archive_date_bucket(ts_3d, now), ArchiveBucketKey::ThisWeek);
+        assert_eq!(
+            archive_date_bucket(ts_nov, now),
+            ArchiveBucketKey::Month { year: 2026, month: 11 }
+        );
+        assert_eq!(
+            archive_date_bucket(ts_oct, now),
+            ArchiveBucketKey::Month { year: 2026, month: 10 }
+        );
+        assert_eq!(archive_date_bucket(ts_old, now), ArchiveBucketKey::Earlier);
+
+        let make_spec = |name: &str, ts: i64| ArchivedItemSpec {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            is_folder: false,
+            last_modified: ts,
+            descendant_count: 0,
+            archived_ancestor: None,
+            line2: "Home".into(),
+            card_crumb: "Home".into(),
+        };
+        let grouped = group_archive_specs(
+            vec![
+                make_spec("Recent.md", ts_3d),
+                make_spec("Nov.md", ts_nov),
+                make_spec("Oct.md", ts_oct),
+                make_spec("Old.md", ts_old),
+            ],
+            now,
+        );
+        let labels: Vec<&str> = grouped.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, vec!["THIS WEEK", "NOVEMBER 2026", "OCTOBER 2026", "EARLIER"]);
+    }
+
+    #[test]
+    fn archive_hierarchy_parent_detection_and_restore_partition() {
+        let root_id = Uuid::new_v4();
+        let projects_id = Uuid::new_v4();
+        let q3_id = Uuid::new_v4();
+        let implicit_child_id = Uuid::new_v4();
+        let explicit_child_id = Uuid::new_v4();
+        let solo_doc_id = Uuid::new_v4();
+        let active_doc_id = Uuid::new_v4();
+
+        let files = vec![
+            test_file(root_id, root_id, "root", true, 100, false),
+            test_file(projects_id, root_id, "Projects", true, 200, false),
+            test_file(q3_id, projects_id, "Q3 Migration", true, 500, true),
+            test_file(implicit_child_id, q3_id, "Checklist.md", false, 450, false),
+            test_file(explicit_child_id, q3_id, "Legacy Auth.md", false, 400, true),
+            test_file(solo_doc_id, projects_id, "Sync Engine v1.md", false, 600, false),
+            test_file(active_doc_id, projects_id, "Active Roadmap.md", false, 700, false),
+        ];
+        // Also exercise local_archived fallback alongside native `file.is_archived`.
+        let mut local_archived = BTreeSet::new();
+        local_archived.insert(solo_doc_id);
+
+        // Top-level Archive (empty query): includes explicitly archived items only
+        // (`Sync Engine v1.md`, `Q3 Migration`, and explicitly archived `Legacy Auth.md`),
+        // NOT implicit `Checklist.md` and NOT active `Active Roadmap.md`.
+        let top = collect_archive_specs(&files, &local_archived, root_id, None, "");
+        let top_ids: Vec<Uuid> = top.iter().map(|s| s.id).collect();
+        assert_eq!(top_ids, vec![solo_doc_id, q3_id, explicit_child_id]);
+
+        // Line 2 metadata checks (zero prose snippets):
+        assert_eq!(top[0].line2, "Home / Projects");
+        assert!(top[0].archived_ancestor.is_none());
+        assert_eq!(top[1].line2, "Home / Projects · 2 items");
+        assert!(top[1].archived_ancestor.is_none());
+        assert_eq!(top[2].line2, "Home / Projects / Q3 Migration (archived)");
+        assert_eq!(top[2].archived_ancestor, Some((q3_id, "Q3 Migration".into())));
+
+        // Browsing inside archived folder `Q3 Migration` shows both its direct children.
+        let inside = collect_archive_specs(&files, &local_archived, root_id, Some(q3_id), "");
+        let inside_ids: HashSet<Uuid> = inside.iter().map(|s| s.id).collect();
+        assert!(inside_ids.contains(&implicit_child_id));
+        assert!(inside_ids.contains(&explicit_child_id));
+
+        // Restore partition:
+        // - Restoring `explicit_child_id` alone routes to RestoreToHome so it doesn't stay hidden.
+        // - Restoring `solo_doc_id` routes to UnarchiveFiles in place.
+        let (in_place, to_home) =
+            partition_archive_restore_batch(&files, &local_archived, &[solo_doc_id, explicit_child_id]);
+        assert_eq!(in_place, vec![solo_doc_id]);
+        assert_eq!(to_home, vec![explicit_child_id]);
+
+        // - Restoring BOTH `q3_id` and `explicit_child_id` restores both in place!
+        let (in_place2, to_home2) =
+            partition_archive_restore_batch(&files, &local_archived, &[q3_id, explicit_child_id]);
+        assert_eq!(in_place2, vec![q3_id, explicit_child_id]);
+        assert!(to_home2.is_empty());
+    }
+
+    #[test]
+    fn search_archived_escape_hatch_matches_explicit_and_implicit_archived_only() {
+        let root_id = Uuid::new_v4();
+        let eng_id = Uuid::new_v4();
+        let old_folder_id = Uuid::new_v4();
+        let nested_doc_id = Uuid::new_v4();
+        let archived_doc_id = Uuid::new_v4();
+        let active_doc_id = Uuid::new_v4();
+
+        let files = vec![
+            test_file(root_id, root_id, "root", true, 100, false),
+            test_file(eng_id, root_id, "Engineering", true, 200, false),
+            test_file(old_folder_id, eng_id, "Old Sync", true, 300, true),
+            test_file(nested_doc_id, old_folder_id, "Sync Protocol.md", false, 350, false),
+            test_file(archived_doc_id, eng_id, "Sync Bench.md", false, 400, true),
+            test_file(active_doc_id, eng_id, "Sync Live.md", false, 500, false),
+        ];
+        let local_archived = BTreeSet::new();
+
+        // Searching "sync" finds archived folder, archived file, AND implicit nested doc inside
+        // archived folder — never the active `Sync Live.md`.
+        let hits = collect_archive_specs(&files, &local_archived, root_id, None, "sync");
+        let hit_ids: HashSet<Uuid> = hits.iter().map(|h| h.id).collect();
+        assert_eq!(hit_ids.len(), 3);
+        assert!(hit_ids.contains(&old_folder_id));
+        assert!(hit_ids.contains(&nested_doc_id));
+        assert!(hit_ids.contains(&archived_doc_id));
+        assert!(!hit_ids.contains(&active_doc_id));
+
+        // Path match also works ("engineering" matches archived items under Engineering).
+        let path_hits = collect_archive_specs(&files, &local_archived, root_id, None, "engineering");
+        assert_eq!(path_hits.len(), 3);
+
+        // Non-matching query returns 0 archived matches.
+        let miss = collect_archive_specs(&files, &local_archived, root_id, None, "zzzz-nonexistent");
+        assert!(miss.is_empty());
     }
 
     #[test]

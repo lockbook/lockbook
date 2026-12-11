@@ -184,7 +184,7 @@ pub fn show_content(
 
     let side_fill = ds.sidebar_fill();
     let pending_shares = app.shared_cache.pending.len();
-    let (search_active, recents_active, shared_active, has_tree_selection) = app
+    let (search_active, recents_active, shared_active, archive_active, has_tree_selection) = app
         .session
         .ready()
         .map(|r| {
@@ -194,12 +194,13 @@ pub fn show_content(
                     !st.query.trim().is_empty(),
                     st.browse == workspace_rs::search::BrowseMode::Recents,
                     st.browse == workspace_rs::search::BrowseMode::Shared,
+                    st.browse == workspace_rs::search::BrowseMode::Archive,
                     has_sel,
                 ),
-                _ => (false, false, false, has_sel),
+                _ => (false, false, false, false, has_sel),
             }
         })
-        .unwrap_or((false, false, false, false));
+        .unwrap_or((false, false, false, false, false));
     let smart_focused = app.sidebar_focused && !has_tree_selection;
     let mut focus_sidebar_after = false;
 
@@ -252,6 +253,23 @@ pub fn show_content(
                 || {
                     focus_sidebar_after = true;
                     queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Shared));
+                },
+            );
+            if row_gap > 0.0 {
+                ui.add_space(row_gap);
+            }
+            paint_smart_row(
+                ui,
+                ds,
+                phosphor::ARCHIVE,
+                "Archive",
+                None,
+                archive_active,
+                smart_focused,
+                Id::unique(("smart_archive", id_tag)),
+                || {
+                    focus_sidebar_after = true;
+                    queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Archive));
                 },
             );
 
@@ -546,8 +564,8 @@ pub fn show_collapsed_rail(
         .hline((cx - 10.0)..=(cx + 10.0), y, Stroke::new(1.0, rule));
     y += Space::S8.pts() + 1.0;
 
-    // Lockbook Root, Recents & Shared icons on the collapsed 44pt Mirror Rail.
-    let (root_id_opt, root_active, rec_active, shared_active) = app
+    // Lockbook Root, Recents, Shared & Archive icons on the collapsed 44pt Mirror Rail.
+    let (root_id_opt, root_active, rec_active, shared_active, archive_active) = app
         .session
         .ready()
         .map(|r| {
@@ -559,11 +577,12 @@ pub fn show_collapsed_rail(
                         && st.scope_path.is_empty(),
                     st.browse == workspace_rs::search::BrowseMode::Recents,
                     st.browse == workspace_rs::search::BrowseMode::Shared,
+                    st.browse == workspace_rs::search::BrowseMode::Archive,
                 ),
-                _ => (Some(root_id), false, false, false),
+                _ => (Some(root_id), false, false, false, false),
             }
         })
-        .unwrap_or((None, false, false, false));
+        .unwrap_or((None, false, false, false, false));
 
     if let Some(root_id) = root_id_opt {
         let r_root = Rect::from_center_size(pos2(cx, y + btn_sz * 0.5), vec2(btn_sz, btn_sz));
@@ -632,6 +651,25 @@ pub fn show_collapsed_rail(
     if activated(&shr_resp) {
         app.blur_sidebar(ui.ctx());
         queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Shared));
+    }
+    y += btn_sz + Space::S4.pts();
+
+    let r_arc = Rect::from_center_size(pos2(cx, y + btn_sz * 0.5), vec2(btn_sz, btn_sz));
+    let arc_resp = paint_rail_button(
+        ui,
+        ds,
+        r_arc,
+        Emphasis::Ghost,
+        phosphor::ARCHIVE,
+        archive_active,
+        true,
+        "rail_archive_btn",
+        "Archive",
+        None,
+    );
+    if activated(&arc_resp) {
+        app.blur_sidebar(ui.ctx());
+        queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Archive));
     }
 
     // Bottom anchor: Settings gear + Sync dot/spinner.

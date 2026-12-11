@@ -288,13 +288,75 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::ConfirmDelete => {
             if let Some(Modal::Delete { ids }) = app.modal.take() {
+                let mut all_deleted = Vec::new();
+                let mut archived_deleted = Vec::new();
+                let mut reset_archive_scope = false;
                 if let Some(r) = app.session.ready_mut() {
+                    {
+                        let files = r.workspace.files.read().unwrap();
+                        for &id in &ids {
+                            all_deleted.push(id);
+                            for desc in files.descendents(id) {
+                                all_deleted.push(desc.id);
+                            }
+                        }
+                        for &id in &all_deleted {
+                            if app.settings.local_archived.contains(&id)
+                                || files.get_by_id(id).is_some_and(|f| f.is_archived)
+                            {
+                                archived_deleted.push(id);
+                            }
+                        }
+                        if let Some(Destination::Search(st)) = r.workspace.current_dest() {
+                            if st.browse == workspace_rs::search::BrowseMode::Archive
+                                && !st.scope_path.is_empty()
+                            {
+                                if let Some(scoped) = files.by_path(&st.scope_path) {
+                                    if all_deleted.contains(&scoped.id) {
+                                        reset_archive_scope = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     r.workspace
                         .make_change(Change::Delete { ids: ids.clone() }, false);
-                    for id in &ids {
+                    for id in &all_deleted {
                         r.selected.remove(id);
+                        app.folder_view.archive_selected.remove(id);
                     }
+                    if reset_archive_scope {
+                        r.workspace.open_browse_tab(
+                            workspace_rs::search::BrowseMode::Archive,
+                            String::new(),
+                            false,
+                        );
+                    }
+                    r.files_epoch = r.files_epoch.wrapping_add(1);
                     r.sync_selection_to_current_tab(false);
+                }
+                let mut settings_changed = false;
+                for &id in &all_deleted {
+                    if app.settings.local_archived.remove(&id) {
+                        settings_changed = true;
+                    }
+                    if app.settings.local_file_colors.remove(&id).is_some() {
+                        settings_changed = true;
+                    }
+                }
+                if settings_changed {
+                    let _ = app.settings.to_file();
+                }
+                if let Some(sidecar) = &app.dev_sidecar {
+                    for &id in &archived_deleted {
+                        sidecar.send_overlay_update(
+                            super::dev_sidecar::DevMetaOverlayUpdateRequest {
+                                file_id: id,
+                                color: Some(None),
+                                is_archived: Some(false),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -315,9 +377,18 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     }
                     // Use native v3 metadata when available; fall back to local desktop
                     // archive set for legacy v1/v2 metas until the vault upgrades to v3.
-                    if r.workspace.core.set_file_archived(&id, true).is_err() {
-                        if app.settings.local_archived.insert(id) {
-                            local_changed = true;
+                    match r.workspace.core.set_file_archived(&id, true) {
+                        Ok(()) => {
+                            r.workspace
+                                .files
+                                .write()
+                                .unwrap()
+                                .set_file_archived_cached(id, true);
+                        }
+                        Err(_) => {
+                            if app.settings.local_archived.insert(id) {
+                                local_changed = true;
+                            }
                         }
                     }
                     r.selected.remove(&id);
@@ -369,10 +440,45 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             let mut local_changed = false;
             if let Some(r) = app.session.ready_mut() {
                 for &id in &ids {
-                    let _ = r.workspace.core.set_file_archived(&id, false);
+                    if r.workspace.core.set_file_archived(&id, false).is_ok() {
+                        r.workspace
+                            .files
+                            .write()
+                            .unwrap()
+                            .set_file_archived_cached(id, false);
+                    }
                     if app.settings.local_archived.remove(&id) {
                         local_changed = true;
                     }
+                    app.folder_view.archive_selected.remove(&id);
+                }
+                // If we were browsing inside one of the restored folders in Archive mode,
+                // transition cleanly to normal Folder View for that folder.
+                let restored_scope_path = match r.workspace.current_dest() {
+                    Some(Destination::Search(st))
+                        if st.browse == workspace_rs::search::BrowseMode::Archive
+                            && !st.scope_path.is_empty() =>
+                    {
+                        let files = r.workspace.files.read().unwrap();
+                        files
+                            .by_path(&st.scope_path)
+                            .filter(|f| {
+                                !super::is_effectively_archived_in(
+                                    &*files,
+                                    &app.settings.local_archived,
+                                    f.id,
+                                )
+                            })
+                            .map(|_| st.scope_path.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(path) = restored_scope_path {
+                    r.workspace.open_browse_tab(
+                        workspace_rs::search::BrowseMode::Folder,
+                        path,
+                        false,
+                    );
                 }
                 r.files_epoch = r.files_epoch.wrapping_add(1);
             }
@@ -389,6 +495,82 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
             }
             app.toasts.info(summary);
+        }
+        A::RestoreToHome(ids) => {
+            if ids.is_empty() {
+                return;
+            }
+            let summary = match ids.as_slice() {
+                [one] => format!("Restored \"{}\" to Home", super::sheets::file_name(app, *one)),
+                many => format!("Restored {} items to Home", many.len()),
+            };
+            let mut local_changed = false;
+            if let Some(r) = app.session.ready_mut() {
+                let (root_id, to_move) = {
+                    let files = r.workspace.files.read().unwrap();
+                    let root_id = files.root().id;
+                    let to_move: Vec<Uuid> = ids
+                        .iter()
+                        .copied()
+                        .filter(|&id| {
+                            id != root_id
+                                && files.get_by_id(id).is_some_and(|f| f.parent != root_id)
+                        })
+                        .collect();
+                    (root_id, to_move)
+                };
+                if !to_move.is_empty() {
+                    r.workspace
+                        .make_change(Change::Move { ids: to_move, to: root_id }, false);
+                }
+                for &id in &ids {
+                    if r.workspace.core.set_file_archived(&id, false).is_ok() {
+                        r.workspace
+                            .files
+                            .write()
+                            .unwrap()
+                            .set_file_archived_cached(id, false);
+                    }
+                    if app.settings.local_archived.remove(&id) {
+                        local_changed = true;
+                    }
+                    app.folder_view.archive_selected.remove(&id);
+                }
+                r.files_epoch = r.files_epoch.wrapping_add(1);
+            }
+            if local_changed {
+                let _ = app.settings.to_file();
+            }
+            if let Some(sidecar) = &app.dev_sidecar {
+                for &id in &ids {
+                    sidecar.send_overlay_update(super::dev_sidecar::DevMetaOverlayUpdateRequest {
+                        file_id: id,
+                        color: None,
+                        is_archived: Some(false),
+                    });
+                }
+            }
+            app.toasts.info(summary);
+        }
+        A::OpenArchivedFolder(id) => {
+            app.workspace_view = None;
+            app.sidebar_focused = false;
+            app.folder_view.reset_search_ui();
+            if let Some(r) = app.session.ready_mut() {
+                let path = {
+                    let files = r.workspace.files.read().unwrap();
+                    if id == files.root().id {
+                        String::new()
+                    } else {
+                        files.path(id)
+                    }
+                };
+                r.workspace.open_browse_tab(
+                    workspace_rs::search::BrowseMode::Archive,
+                    path,
+                    false,
+                );
+            }
         }
         A::SetFileColor(ids, color) => {
             if ids.is_empty() {
@@ -1379,6 +1561,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             let browse = match view {
                 super::action::WorkspaceSmartView::Recents => workspace_rs::search::BrowseMode::Recents,
                 super::action::WorkspaceSmartView::Shared => workspace_rs::search::BrowseMode::Shared,
+                super::action::WorkspaceSmartView::Archive => workspace_rs::search::BrowseMode::Archive,
             };
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.open_browse_tab(browse, String::new(), false);
@@ -1390,7 +1573,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::OpenFileHistory { id, from: _, to: _ } => {
             app.workspace_view = None;
-            open_documents(app, &[id], false);
+            open_documents(app, ctx, &[id], false);
             app.toasts.info("File history view will open here once enabled");
         }
         A::OpenFolderActivity(id) => {

@@ -1,18 +1,25 @@
 //! Shell attached tab strip + collapsed `44pt` Mirror Rail + Universal Object Bar
 //! + Unified Folder / Recents / Shared / Search Tab or live Document Workspace.
 
-use egui::{Align, Layout, Rect, Ui, pos2, vec2};
+use egui::{Align, Layout, Rect, Stroke, Ui, pos2, vec2};
+use lb::Uuid;
+use lb::model::access_info::UserAccessMode;
 use workspace_rs::file_cache::FilesExt;
 use workspace_rs::search::BrowseMode;
 use workspace_rs::tab::{ContentState, Destination, TabContent};
 
 use crate::components::domain::{folder_view, object_bar, thread_view};
-use crate::components::ds::{self, DesktopDs};
-use crate::components::{Theme, ThemeExt, claim, place_at};
+use crate::components::ds::{
+    self, DesktopDs,
+    kit::button::{Button, ButtonSize, SurfaceGround, activated},
+    kit::elements::paint_icon_centered,
+    kit::text::{Weight, paint_on_baseline, prepare_custom},
+};
+use crate::components::{STROKE_HAIRLINE, Theme, ThemeExt, claim, phosphor, place_at};
 use crate::settings::CollapsedSidebarStyle;
 
 use super::ShellApp;
-use super::action::Action;
+use super::action::{Action, Action as A};
 use super::{sidebar, tabs};
 
 pub fn show(
@@ -95,11 +102,28 @@ pub fn show(
             ready.workspace.begin_host_frame(ui.ctx());
         }
 
-        let target = match search_state.browse {
-            BrowseMode::Recents => object_bar::ObjectBarTarget::Recents,
-            BrowseMode::Shared => object_bar::ObjectBarTarget::Shared {
-                by_me: app.folder_view.shared_dir == folder_view::SharedDirection::ByMe,
-            },
+        let (target, archived_folder_banner_id) = match search_state.browse {
+            BrowseMode::Recents => (object_bar::ObjectBarTarget::Recents, None),
+            BrowseMode::Shared => (
+                object_bar::ObjectBarTarget::Shared {
+                    by_me: app.folder_view.shared_dir == folder_view::SharedDirection::ByMe,
+                },
+                None,
+            ),
+            BrowseMode::Archive => {
+                if search_state.scope_path.is_empty() {
+                    (object_bar::ObjectBarTarget::Archive, None)
+                } else {
+                    let fid = app.session.ready().and_then(|r| {
+                        let files = r.workspace.files.read().unwrap();
+                        files.by_path(&search_state.scope_path).map(|f| f.id)
+                    });
+                    match fid {
+                        Some(id) => (object_bar::ObjectBarTarget::ArchiveFolder(id), Some(id)),
+                        None => (object_bar::ObjectBarTarget::Archive, None),
+                    }
+                }
+            }
             BrowseMode::Folder => {
                 let fid = app
                     .session
@@ -116,16 +140,25 @@ pub fn show(
                         }
                     })
                     .unwrap_or_default();
-                object_bar::ObjectBarTarget::File(fid)
+                (object_bar::ObjectBarTarget::File(fid), None)
             }
         };
 
         let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
-        let body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+        let mut body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
 
         let mut scopes = std::mem::take(&mut app.command_scopes);
         object_bar::show(app, ui, ds, &content_ds, bar_rect, target, &mut scopes, queue);
         app.command_scopes = scopes;
+
+        if let Some(afid) = archived_folder_banner_id {
+            if let Some(banner_h) =
+                maybe_paint_archived_banner(app, ui, &content_ds, body_rect, afid, true, queue)
+            {
+                body_rect =
+                    Rect::from_min_max(pos2(body_rect.left(), body_rect.top() + banner_h), body_rect.max);
+            }
+        }
 
         let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
         folder_view::show(app, ui, ds, &content_ds, body_rect, search_state, queue);
@@ -163,7 +196,7 @@ pub fn show(
         }
 
         let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
-        let body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+        let mut body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
 
         let mut scopes = std::mem::take(&mut app.command_scopes);
         object_bar::show(
@@ -177,6 +210,13 @@ pub fn show(
             queue,
         );
         app.command_scopes = scopes;
+
+        if let Some(banner_h) =
+            maybe_paint_archived_banner(app, ui, &content_ds, body_rect, file_id, false, queue)
+        {
+            body_rect =
+                Rect::from_min_max(pos2(body_rect.left(), body_rect.top() + banner_h), body_rect.max);
+        }
 
         let col_pref = app
             .session
@@ -212,6 +252,7 @@ pub fn show(
 
     // ── Case 3: Document Tab (with Universal Object Bar directly above) or Empty Welcome ──
     let mut workspace_rect = rest;
+    let mut force_read_only: Option<bool> = None;
     if let Some(Destination::File(file_id)) = active_dest {
         let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
         workspace_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
@@ -227,6 +268,21 @@ pub fn show(
             queue,
         );
         app.command_scopes = scopes;
+
+        if let Some(banner_h) =
+            maybe_paint_archived_banner(app, ui, &content_ds, workspace_rect, file_id, false, queue)
+        {
+            workspace_rect = Rect::from_min_max(
+                pos2(workspace_rect.left(), workspace_rect.top() + banner_h),
+                workspace_rect.max,
+            );
+            force_read_only = Some(true);
+        } else if let Some(ready) = app.session.ready() {
+            let files = ready.workspace.files.read().unwrap();
+            let ro = files.get_by_id(file_id).is_some()
+                && files.access(file_id, &ready.workspace.account) == UserAccessMode::Read;
+            force_read_only = Some(ro);
+        }
     }
 
     let sidebar_open = app.sidebar_open;
@@ -258,6 +314,9 @@ pub fn show(
             return;
         };
 
+        if let Some(ro) = force_read_only {
+            ready.workspace.set_current_tab_read_only(ro);
+        }
         if let Some(md) = ready.workspace.current_tab_markdown_mut() {
             md.edit.remote_peers = remote_md_peers;
         }
@@ -366,4 +425,165 @@ fn trackpad_history_swipe() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn trackpad_history_swipe() -> bool {
     true
+}
+
+/// Calm top banner painted directly below the Object Bar when inspecting an
+/// archived document or archived folder. Returns the height consumed (`None`
+/// when `file_id` is not archived).
+fn maybe_paint_archived_banner(
+    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, bounds: Rect, file_id: Uuid, is_folder: bool,
+    queue: &mut Vec<Action>,
+) -> Option<f32> {
+    let info = app.session.ready().and_then(|r| {
+        let files = r.workspace.files.read().unwrap();
+        if !app.is_effectively_archived(&*files, file_id) {
+            return None;
+        }
+        let f = files.get_by_id(file_id)?;
+        let root_id = files.root().id;
+        let parent_path = folder_view::home_prefixed_parent_path(&*files, f.parent, root_id);
+        let archived_anc = app
+            .archived_ancestor(&*files, file_id)
+            .and_then(|aid| files.get_by_id(aid).map(|a| (aid, a.name.clone())));
+        Some((parent_path, archived_anc))
+    })?;
+
+    let (parent_path, archived_anc) = info;
+    let banner_h = 40.0;
+    let rect = Rect::from_min_size(bounds.min, vec2(bounds.width(), banner_h));
+    let cy = rect.center().y;
+    let pad_x = 14.0;
+    let has_archived_anc = archived_anc.is_some();
+
+    let (bg, border, icon_glyph, icon_ink) = if has_archived_anc {
+        (
+            ds.cs.warning().subtle_bg(),
+            ds.cs.warning().border_subtle(),
+            phosphor::WARNING,
+            ds.cs.warning().text_low(),
+        )
+    } else {
+        (
+            ds.cs.neutral.subtle_bg(),
+            ds.cs.neutral.border_subtle(),
+            phosphor::ARCHIVE,
+            ds.cs.neutral.text_low(),
+        )
+    };
+    let ground = if has_archived_anc { SurfaceGround::Tinted } else { SurfaceGround::Chrome };
+
+    ui.painter().rect_filled(rect, 0.0, bg);
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.bottom() - 0.5,
+        Stroke::new(STROKE_HAIRLINE, border),
+    );
+
+    // Right-aligned action cluster laid out right-to-left so buttons never collide with text.
+    let mut right_x = rect.right() - pad_x;
+    let gap = 6.0;
+    let btn_h = ButtonSize::Compact.height();
+
+    let del_btn = Button::ghost(&ds.cs, "Delete permanently")
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(ground)
+        .id(ui.make_persistent_id(("arch_banner_del", file_id)));
+    let del_sz = del_btn.measure_size(ui);
+    let del_r = Rect::from_center_size(pos2(right_x - del_sz.x * 0.5, cy), vec2(del_sz.x, btn_h));
+    let del_resp = del_btn.show_in(ui, del_r);
+    if activated(&del_resp) {
+        queue.push(A::OpenDelete(vec![file_id]));
+    }
+    right_x = del_r.left() - gap;
+
+    if let Some((anc_id, anc_name)) = archived_anc.as_ref() {
+        let short_parent = if anc_name.chars().count() > 22 {
+            let cut: String = anc_name.chars().take(21).collect();
+            format!("Restore \"{cut}…\"")
+        } else {
+            format!("Restore \"{anc_name}\"")
+        };
+        let parent_btn = Button::secondary(&ds.cs, &short_parent)
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(ground)
+            .id(ui.make_persistent_id(("arch_banner_restore_parent", file_id)));
+        let p_sz = parent_btn.measure_size(ui);
+        let p_r = Rect::from_center_size(pos2(right_x - p_sz.x * 0.5, cy), vec2(p_sz.x, btn_h));
+        let p_resp = parent_btn.show_in(ui, p_r);
+        if activated(&p_resp) {
+            queue.push(A::UnarchiveFiles(vec![*anc_id, file_id]));
+        }
+        right_x = p_r.left() - gap;
+
+        let home_btn = Button::secondary(&ds.cs, "Restore to Home")
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(ground)
+            .icon(phosphor::ARROW_COUNTER_CLOCKWISE)
+            .id(ui.make_persistent_id(("arch_banner_restore_home", file_id)));
+        let h_sz = home_btn.measure_size(ui);
+        let h_r = Rect::from_center_size(pos2(right_x - h_sz.x * 0.5, cy), vec2(h_sz.x, btn_h));
+        let h_resp = home_btn.show_in(ui, h_r);
+        if activated(&h_resp) {
+            queue.push(A::RestoreToHome(vec![file_id]));
+        }
+        right_x = h_r.left() - 12.0;
+    } else {
+        let lbl = if is_folder { "Restore folder" } else { "Restore" };
+        let res_btn = Button::secondary(&ds.cs, lbl)
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(ground)
+            .icon(phosphor::ARROW_COUNTER_CLOCKWISE)
+            .id(ui.make_persistent_id(("arch_banner_restore", file_id)));
+        let r_sz = res_btn.measure_size(ui);
+        let r_r = Rect::from_center_size(pos2(right_x - r_sz.x * 0.5, cy), vec2(r_sz.x, btn_h));
+        let r_resp = res_btn.show_in(ui, r_r);
+        if activated(&r_resp) {
+            queue.push(A::UnarchiveFiles(vec![file_id]));
+        }
+        right_x = r_r.left() - 12.0;
+    }
+
+    // Left icon + calm explanation copy.
+    let icon_x = rect.left() + pad_x + 7.0;
+    paint_icon_centered(
+        ui.painter(),
+        pos2(icon_x, cy),
+        icon_glyph,
+        14.0,
+        ds.el().icon_style,
+        icon_ink,
+    );
+    let text_x = rect.left() + pad_x + 22.0;
+    let text_w = (right_x - text_x).max(40.0);
+    let msg = if let Some((_, anc_name)) = &archived_anc {
+        format!("Parent folder \"{anc_name}\" is archived · Read-only")
+    } else if is_folder {
+        format!("Archived folder · Restores to {parent_path}")
+    } else {
+        format!("Archived · Restores to {parent_path}")
+    };
+    let text_ink = if has_archived_anc {
+        ds.cs.warning().text_high()
+    } else {
+        ds.cs.neutral.text_low()
+    };
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &msg,
+        12.0,
+        16.0,
+        Weight::Regular,
+        text_ink,
+        text_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), sh, m, text_x, cy + m.ascender_h * 0.5);
+
+    Some(banner_h)
 }

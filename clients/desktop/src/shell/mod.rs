@@ -699,6 +699,14 @@ impl ShellApp {
                 A::OpenWorkspaceView(action::WorkspaceSmartView::Shared),
             ),
             Command::new(
+                CommandId::NavArchive,
+                "Open Archive",
+                Some(phosphor::ARCHIVE),
+                true,
+                "archive archived restore deleted trash",
+                A::OpenWorkspaceView(action::WorkspaceSmartView::Archive),
+            ),
+            Command::new(
                 CommandId::AppSyncNow,
                 "Sync Vault Now",
                 Some(phosphor::ARROWS_CLOCKWISE),
@@ -738,9 +746,31 @@ impl ShellApp {
         });
     }
 
-    /// True if `file` is archived in v3 metadata or in the local v1/v2 dogfood fallback.
+    /// True if `file` is explicitly archived in v3 metadata or in the local v1/v2 dogfood fallback.
     pub(crate) fn is_archived_file(&self, file: &lb::model::file::File) -> bool {
         file.is_archived || self.settings.local_archived.contains(&file.id)
+    }
+
+    /// Returns the nearest strict ancestor of `id` that is explicitly archived, if any.
+    pub(crate) fn archived_ancestor(
+        &self, files: &impl workspace_rs::file_cache::FilesExt, id: Uuid,
+    ) -> Option<Uuid> {
+        archived_ancestor_in(files, &self.settings.local_archived, id)
+    }
+
+    /// True if `id` itself OR any strict ancestor folder is archived.
+    pub(crate) fn is_effectively_archived(
+        &self, files: &impl workspace_rs::file_cache::FilesExt, id: Uuid,
+    ) -> bool {
+        is_effectively_archived_in(files, &self.settings.local_archived, id)
+    }
+
+    /// All top-level explicitly archived item IDs (excluding root and items whose
+    /// ancestor is also archived, so `Empty archive…` deletes the minimal root set).
+    pub(crate) fn top_level_archived_ids(
+        &self, files: &impl workspace_rs::file_cache::FilesExt,
+    ) -> Vec<Uuid> {
+        top_level_archived_ids_in(files, &self.settings.local_archived)
     }
 
     /// Drive the background `dev_sidecar` client: manage connection lifecycle,
@@ -946,8 +976,7 @@ impl ShellApp {
                 .iter_files()
                 .filter(|f| {
                     f.file_type == lb::model::file_metadata::FileType::Document
-                        && !f.is_archived
-                        && !local_archived.contains(&f.id)
+                        && !is_effectively_archived_in(&*files, local_archived, f.id)
                         && !pending_share_ids.contains(&f.id)
                 })
                 .map(|f| {
@@ -1327,6 +1356,15 @@ impl ShellApp {
             }
             if keymap.consume(ctx, commands::CommandId::NavSearch) {
                 self.queue.push(A::OpenSearch(Some(SearchType::Path)));
+            }
+            if keymap.consume(ctx, commands::CommandId::NavRecents) {
+                self.queue.push(A::OpenWorkspaceView(action::WorkspaceSmartView::Recents));
+            }
+            if keymap.consume(ctx, commands::CommandId::NavShared) {
+                self.queue.push(A::OpenWorkspaceView(action::WorkspaceSmartView::Shared));
+            }
+            if keymap.consume(ctx, commands::CommandId::NavArchive) {
+                self.queue.push(A::OpenWorkspaceView(action::WorkspaceSmartView::Archive));
             }
             if keymap.consume(ctx, commands::CommandId::NavBack) {
                 self.queue.push(A::NavBack);
@@ -1774,6 +1812,59 @@ pub(crate) fn reveal_in_tree(r: &mut ReadyState, id: Uuid) {
 pub(crate) fn reveal_and_scroll(r: &mut ReadyState, id: Uuid) {
     reveal_in_tree(r, id);
     r.request_tree_scroll(id);
+}
+
+/// True if `file` itself is explicitly archived in metadata or local fallback.
+pub(crate) fn is_explicitly_archived_in(
+    file: &lb::model::file::File, local_archived: &std::collections::BTreeSet<Uuid>,
+) -> bool {
+    file.is_archived || local_archived.contains(&file.id)
+}
+
+/// Nearest strict ancestor of `id` that is explicitly archived, if any.
+pub(crate) fn archived_ancestor_in(
+    files: &impl workspace_rs::file_cache::FilesExt,
+    local_archived: &std::collections::BTreeSet<Uuid>, id: Uuid,
+) -> Option<Uuid> {
+    let mut cur = files
+        .get_by_id(id)
+        .and_then(|f| if f.parent == f.id { None } else { Some(f.parent) });
+    for _ in 0..64 {
+        let Some(anc_id) = cur else { break };
+        let Some(anc) = files.get_by_id(anc_id) else { break };
+        if !anc.is_root() && is_explicitly_archived_in(anc, local_archived) {
+            return Some(anc.id);
+        }
+        cur = if anc.is_root() || anc.parent == anc.id { None } else { Some(anc.parent) };
+    }
+    None
+}
+
+/// True if `id` itself OR any strict ancestor folder is archived.
+pub(crate) fn is_effectively_archived_in(
+    files: &impl workspace_rs::file_cache::FilesExt,
+    local_archived: &std::collections::BTreeSet<Uuid>, id: Uuid,
+) -> bool {
+    files
+        .get_by_id(id)
+        .is_some_and(|f| !f.is_root() && is_explicitly_archived_in(f, local_archived))
+        || archived_ancestor_in(files, local_archived, id).is_some()
+}
+
+/// Top-level archived root IDs (excluding root and items nested beneath another archived folder).
+pub(crate) fn top_level_archived_ids_in(
+    files: &impl workspace_rs::file_cache::FilesExt,
+    local_archived: &std::collections::BTreeSet<Uuid>,
+) -> Vec<Uuid> {
+    files
+        .iter_files()
+        .filter(|f| {
+            !f.is_root()
+                && is_explicitly_archived_in(f, local_archived)
+                && archived_ancestor_in(files, local_archived, f.id).is_none()
+        })
+        .map(|f| f.id)
+        .collect()
 }
 
 /// Boot / sign-in wait: same elevated plate language as onboard sheets.

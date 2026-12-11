@@ -8,6 +8,7 @@ use std::path::PathBuf;
 pub enum WorkspaceSmartView {
     Recents,
     Shared,
+    Archive,
 }
 
 impl WorkspaceSmartView {
@@ -15,6 +16,7 @@ impl WorkspaceSmartView {
         match self {
             Self::Recents => "Recents",
             Self::Shared => "Shared with me",
+            Self::Archive => "Archive",
         }
     }
 
@@ -22,6 +24,7 @@ impl WorkspaceSmartView {
         match self {
             Self::Recents => "Recently edited documents across your vault",
             Self::Shared => "Files and folders shared with you",
+            Self::Archive => "Archived files and folders",
         }
     }
 }
@@ -370,6 +373,10 @@ pub enum Action {
     ArchiveFiles(Vec<Uuid>),
     /// Restore archived files/folders back to their original location.
     UnarchiveFiles(Vec<Uuid>),
+    /// Move archived file(s)/folder(s) to Home (vault root) and unarchive them.
+    RestoreToHome(Vec<Uuid>),
+    /// Inspect an archived folder inside Archive browse mode.
+    OpenArchivedFolder(Uuid),
     /// Set (`Some`) or clear/inherit (`None`) explicit file/folder color.
     SetFileColor(Vec<Uuid>, Option<lb::model::file::FileColor>),
     /// Update the optional `dev_sidecar` URL in Settings (empty / `None` disables it).
@@ -649,6 +656,8 @@ impl Action {
             Self::ConfirmDelete => "ConfirmDelete",
             Self::ArchiveFiles(_) => "ArchiveFiles",
             Self::UnarchiveFiles(_) => "UnarchiveFiles",
+            Self::RestoreToHome(_) => "RestoreToHome",
+            Self::OpenArchivedFolder(_) => "OpenArchivedFolder",
             Self::SetFileColor(_, _) => "SetFileColor",
             Self::SetDevSidecarUrl(_) => "SetDevSidecarUrl",
             Self::OpenShare(_) => "OpenShare",

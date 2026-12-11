@@ -49,6 +49,10 @@ pub enum ObjectBarTarget {
     Recents,
     /// Unified Shared browse tab (`by_me = true` when viewing outgoing shares).
     Shared { by_me: bool },
+    /// Unified Archive browse tab (top-level).
+    Archive,
+    /// Inspecting an archived folder inside Archive browse mode.
+    ArchiveFolder(Uuid),
 }
 
 #[derive(Clone)]
@@ -57,6 +61,10 @@ struct CrumbSeg {
     label: String,
     is_root: bool,
     is_leaf: bool,
+    /// Optional leading phosphor icon (e.g. `phosphor::ARCHIVE` on Archive root).
+    leading_icon: Option<&'static str>,
+    /// Clicking navigates back to top-level Archive view.
+    nav_archive: bool,
     /// Set on the single crumb (ancestor or leaf) that originates the active item's color.
     origin_color: Option<FileColor>,
 }
@@ -74,6 +82,9 @@ struct ObjectMeta {
     is_root: bool,
     in_files: bool,
     is_markdown: bool,
+    is_archived: bool,
+    is_archive_hub: bool,
+    archived_ancestor: Option<(Uuid, String)>,
     pinned: bool,
     updated_relative: String,
     direct_items: usize,
@@ -231,8 +242,8 @@ pub fn show(
         has_canvas_group = true;
     }
 
-    // 4) `Aa` persisted formatting bar toggle (Markdown documents only).
-    if meta.is_markdown {
+    // 4) `Aa` persisted formatting bar toggle (editable Markdown documents only).
+    if meta.is_markdown && !meta.is_archived {
         let kbd = keymap.label(CommandId::ViewToggleFormattingBar);
         let (_, resp) = show_bar_button(
             ui,
@@ -260,7 +271,7 @@ pub fn show(
     }
 
     // Subtle hairline divider between canvas/actions cluster and object metadata (`Pin` + `Share`).
-    let has_meta_group = meta.id.is_some_and(|_| !meta.is_root);
+    let has_meta_group = meta.id.is_some_and(|_| !meta.is_root && !meta.is_archived);
     if has_canvas_group && has_meta_group {
         right_x -= 4.0;
         ui.painter().vline(
@@ -271,8 +282,8 @@ pub fn show(
         right_x -= 6.0;
     }
 
-    // 5) Pin toggle (documents & non-root folders in Files).
-    if let Some(id) = meta.id.filter(|_| !meta.is_root && meta.in_files) {
+    // 5) Pin toggle (active documents & non-root folders in Files).
+    if let Some(id) = meta.id.filter(|_| !meta.is_root && meta.in_files && !meta.is_archived) {
         let kbd = keymap.label(CommandId::FilePin);
         let mut btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PUSH_PIN)
             .style(ds.btn)
@@ -300,7 +311,7 @@ pub fn show(
     // 6) Collaborator Avatar Stack (`O1 · Live Ring Stack` when live peers are active) / Share button + Info Popover.
     let mut popover_anchor: Option<Pos2> = None;
     let mut popover_trigger: Option<Rect> = None;
-    if let Some(id) = meta.id.filter(|_| !meta.is_root) {
+    if let Some(id) = meta.id.filter(|_| !meta.is_root && !meta.is_archived) {
         let open = is_info_popover_open(ui.ctx(), id);
         let (slot, resp) = if !meta.live_peers.is_empty() {
             let live_refs: Vec<&lb::model::api::PeerPresence> = meta.live_peers.iter().collect();
@@ -389,6 +400,7 @@ pub fn show(
         &keymap,
         crumbs_rect,
         &meta.crumbs,
+        meta.is_archived,
         queue,
     );
 
@@ -404,7 +416,7 @@ pub fn show(
 fn paint_breadcrumbs(
     inline_rename: &mut Option<crate::shell::InlineRenameState>, ui: &mut Ui,
     global_ds: &DesktopDs, ds: &DesktopDs, keymap: &Keymap<'_>, bounds: Rect, crumbs: &[CrumbSeg],
-    queue: &mut Vec<Action>,
+    read_only_leaf: bool, queue: &mut Vec<Action>,
 ) {
     let mut x = bounds.left();
     let cy = bounds.center().y;
@@ -420,7 +432,7 @@ fn paint_breadcrumbs(
             if seg.is_root && compact_root {
                 BAR_BTN_H
             } else {
-                let icon_reserve = if seg.is_root { 21.0 } else { 0.0 };
+                let icon_reserve = if seg.is_root || seg.leading_icon.is_some() { 21.0 } else { 0.0 };
                 let dot_reserve = if seg.origin_color.is_some() { 9.0 } else { 0.0 };
                 let (_, m) = prepare_custom(
                     ui.ctx(),
@@ -455,6 +467,8 @@ fn paint_breadcrumbs(
                         id: None,
                         is_root: false,
                         is_leaf: false,
+                        leading_icon: None,
+                        nav_archive: false,
                         origin_color: None,
                     },
                 );
@@ -464,6 +478,8 @@ fn paint_breadcrumbs(
                     id: None,
                     is_root: false,
                     is_leaf: false,
+                    leading_icon: None,
+                    nav_archive: false,
                     origin_color: None,
                 };
             }
@@ -491,7 +507,9 @@ fn paint_breadcrumbs(
             break;
         }
 
-        let clickable = seg.id.is_some() && !(seg.is_leaf && seg.is_root);
+        let clickable = (seg.nav_archive && !seg.is_leaf)
+            || (seg.id.is_some()
+                && !(seg.is_leaf && (seg.is_root || read_only_leaf)));
 
         // `L1`: When nested inside a folder or note, Root sits as a clean 28×28
         // icon-only Lockbook home button (`-0.5pt` optical y-nudge). When viewing
@@ -578,7 +596,7 @@ fn paint_breadcrumbs(
             }
         }
 
-        let icon_reserve = if seg.is_root { 21.0 } else { 0.0 };
+        let icon_reserve = if seg.is_root || seg.leading_icon.is_some() { 21.0 } else { 0.0 };
         let dot_reserve = if seg.origin_color.is_some() { 9.0 } else { 0.0 };
         let pad_x = 6.0;
         let max_text_w = (rem - pad_x * 2.0 - icon_reserve - dot_reserve).max(12.0);
@@ -614,6 +632,16 @@ fn paint_breadcrumbs(
         if seg.is_root {
             ds::paint_lockbook_mark(ui, global_ds, pos2(tx + 7.5, cy - 0.5), 16.0, false);
             tx += icon_reserve;
+        } else if let Some(glyph) = seg.leading_icon {
+            ds::kit::elements::paint_icon_centered(
+                ui.painter(),
+                pos2(tx + 7.0, cy),
+                glyph,
+                14.0,
+                el.icon_style,
+                ds.cs.neutral.text_low(),
+            );
+            tx += icon_reserve;
         }
         if let Some(col) = seg.origin_color {
             let dot_col = ds.cs.accent_scale(ds::accent_from_file_color(col)).solid();
@@ -623,7 +651,12 @@ fn paint_breadcrumbs(
         paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
 
         if clickable {
-            if seg.is_leaf && !seg.is_root {
+            if seg.nav_archive {
+                ds::show_tooltip(ui.ctx(), ds, &resp, "Open Archive", None);
+                if resp.clicked() {
+                    queue.push(A::OpenWorkspaceView(crate::shell::action::WorkspaceSmartView::Archive));
+                }
+            } else if seg.is_leaf && !seg.is_root {
                 let kbd = keymap.label(CommandId::FileRename);
                 ds::show_tooltip(ui.ctx(), ds, &resp, "Rename", kbd.as_deref());
                 if resp.clicked() {
@@ -634,7 +667,11 @@ fn paint_breadcrumbs(
             } else if let Some(id) = seg.id {
                 ds::show_tooltip(ui.ctx(), ds, &resp, "Open folder", None);
                 if resp.clicked() {
-                    queue.push(A::OpenFolder(id));
+                    if read_only_leaf {
+                        queue.push(A::OpenArchivedFolder(id));
+                    } else {
+                        queue.push(A::OpenFolder(id));
+                    }
                 }
             }
         }
@@ -1986,6 +2023,9 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             is_root: false,
             in_files: false,
             is_markdown: false,
+            is_archived: false,
+            is_archive_hub: false,
+            archived_ancestor: None,
             pinned: false,
             updated_relative: String::new(),
             direct_items: 0,
@@ -1997,6 +2037,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     label: "Home".into(),
                     is_root: true,
                     is_leaf: false,
+                    leading_icon: None,
+                    nav_archive: false,
                     origin_color: None,
                 },
                 CrumbSeg {
@@ -2004,6 +2046,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     label: "Recents".into(),
                     is_root: false,
                     is_leaf: true,
+                    leading_icon: None,
+                    nav_archive: false,
                     origin_color: None,
                 },
             ],
@@ -2018,6 +2062,9 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             is_root: false,
             in_files: false,
             is_markdown: false,
+            is_archived: false,
+            is_archive_hub: false,
+            archived_ancestor: None,
             pinned: false,
             updated_relative: String::new(),
             direct_items: 0,
@@ -2029,6 +2076,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     label: "Home".into(),
                     is_root: true,
                     is_leaf: false,
+                    leading_icon: None,
+                    nav_archive: false,
                     origin_color: None,
                 },
                 CrumbSeg {
@@ -2036,6 +2085,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     label: if by_me { "Shared by me" } else { "Shared with me" }.into(),
                     is_root: false,
                     is_leaf: true,
+                    leading_icon: None,
+                    nav_archive: false,
                     origin_color: None,
                 },
             ],
@@ -2043,12 +2094,95 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             resolved_color: None,
             color_source_name: None,
         }),
+        ObjectBarTarget::Archive => Some(ObjectMeta {
+            id: None,
+            name: "Archive".into(),
+            is_folder: true,
+            is_root: false,
+            in_files: false,
+            is_markdown: false,
+            is_archived: true,
+            is_archive_hub: true,
+            archived_ancestor: None,
+            pinned: false,
+            updated_relative: String::new(),
+            direct_items: 0,
+            people: Vec::new(),
+            live_peers: Vec::new(),
+            crumbs: vec![CrumbSeg {
+                id: None,
+                label: "Archive".into(),
+                is_root: false,
+                is_leaf: true,
+                leading_icon: Some(phosphor::ARCHIVE),
+                nav_archive: true,
+                origin_color: None,
+            }],
+            explicit_color: None,
+            resolved_color: None,
+            color_source_name: None,
+        }),
+        ObjectBarTarget::ArchiveFolder(id) => {
+            let f = files.get_by_id(id)?;
+            let anc = app
+                .archived_ancestor(&*files, id)
+                .and_then(|aid| files.get_by_id(aid).map(|a| (aid, a.name.clone())));
+            let mut crumbs = vec![CrumbSeg {
+                id: None,
+                label: "Archive".into(),
+                is_root: false,
+                is_leaf: false,
+                leading_icon: Some(phosphor::ARCHIVE),
+                nav_archive: true,
+                origin_color: None,
+            }];
+            crumbs.push(CrumbSeg {
+                id: Some(f.id),
+                label: f.name.clone(),
+                is_root: false,
+                is_leaf: true,
+                leading_icon: None,
+                nav_archive: false,
+                origin_color: None,
+            });
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let updated_relative = if f.last_modified > 0 {
+                relative_time_compact(f.last_modified as i64, now_ms)
+            } else {
+                String::new()
+            };
+            let direct_items = files.children(f.id).len();
+            Some(ObjectMeta {
+                id: Some(f.id),
+                name: f.name.clone(),
+                is_folder: true,
+                is_root: false,
+                in_files: false,
+                is_markdown: false,
+                is_archived: true,
+                is_archive_hub: false,
+                archived_ancestor: anc,
+                pinned: false,
+                updated_relative,
+                direct_items,
+                people: Vec::new(),
+                live_peers: Vec::new(),
+                crumbs,
+                explicit_color: None,
+                resolved_color: None,
+                color_source_name: None,
+            })
+        }
         ObjectBarTarget::File(id) => {
             let f = files.get_by_id(id)?;
             let is_root = f.is_root();
             let is_folder = f.is_folder();
             let in_files = is_root || files.ancestors(id).last() == Some(&root_id);
             let is_markdown = !is_folder && DocType::from_name(&f.name) == DocType::Markdown;
+            let is_archived = app.is_effectively_archived(&*files, id);
+            let archived_ancestor = app
+                .archived_ancestor(&*files, id)
+                .and_then(|aid| files.get_by_id(aid).map(|a| (aid, a.name.clone())));
             let pinned = is_pinned_item(app, id);
             let local = &app.settings.local_file_colors;
             let explicit_color = ds::own_file_color(f, local);
@@ -2096,12 +2230,48 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             // Build ancestor chain from root → leaf.
             let mut ancestors: Vec<Uuid> = files.ancestors(id).into_iter().rev().collect();
             let mut crumbs = Vec::new();
-            if is_root {
+            if is_archived {
+                crumbs.push(CrumbSeg {
+                    id: None,
+                    label: "Archive".into(),
+                    is_root: false,
+                    is_leaf: false,
+                    leading_icon: Some(phosphor::ARCHIVE),
+                    nav_archive: true,
+                    origin_color: None,
+                });
+                if let Some((anc_id, anc_name)) = &archived_ancestor {
+                    crumbs.push(CrumbSeg {
+                        id: Some(*anc_id),
+                        label: anc_name.clone(),
+                        is_root: false,
+                        is_leaf: false,
+                        leading_icon: None,
+                        nav_archive: false,
+                        origin_color: None,
+                    });
+                }
+                crumbs.push(CrumbSeg {
+                    id: Some(f.id),
+                    label: if is_folder {
+                        f.name.clone()
+                    } else {
+                        display_file_name(&f.name).to_string()
+                    },
+                    is_root: false,
+                    is_leaf: true,
+                    leading_icon: None,
+                    nav_archive: false,
+                    origin_color: origin_for(f.id),
+                });
+            } else if is_root {
                 crumbs.push(CrumbSeg {
                     id: Some(root_id),
                     label: "Home".into(),
                     is_root: true,
                     is_leaf: true,
+                    leading_icon: None,
+                    nav_archive: false,
                     origin_color: None,
                 });
             } else {
@@ -2111,6 +2281,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                         label: "Home".into(),
                         is_root: true,
                         is_leaf: false,
+                        leading_icon: None,
+                        nav_archive: false,
                         origin_color: None,
                     });
                 }
@@ -2125,6 +2297,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                             },
                             is_root: anc.is_root(),
                             is_leaf: false,
+                            leading_icon: None,
+                            nav_archive: false,
                             origin_color: if anc.is_root() { None } else { origin_for(anc.id) },
                         });
                     }
@@ -2138,6 +2312,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     },
                     is_root: false,
                     is_leaf: true,
+                    leading_icon: None,
+                    nav_archive: false,
                     origin_color: origin_for(f.id),
                 });
             }
@@ -2185,6 +2361,9 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 is_root,
                 in_files,
                 is_markdown,
+                is_archived,
+                is_archive_hub: false,
+                archived_ancestor,
                 pinned,
                 updated_relative,
                 direct_items,
@@ -2203,9 +2382,85 @@ fn build_object_commands(
     app: &ShellApp, meta: &ObjectMeta, source_offered: bool, source_on: bool,
     outline_offered: bool, outline_on: bool,
 ) -> Vec<Command> {
+    if meta.is_archive_hub {
+        let all_ids = app
+            .session
+            .ready()
+            .map(|r| {
+                let files = r.workspace.files.read().unwrap();
+                app.top_level_archived_ids(&*files)
+            })
+            .unwrap_or_default();
+        if all_ids.is_empty() {
+            return Vec::new();
+        }
+        return vec![
+            Command::new(
+                CommandId::FileDelete,
+                "Empty archive…",
+                Some(phosphor::TRASH),
+                false,
+                "empty clear archive delete permanently",
+                A::OpenDelete(all_ids),
+            )
+            .destructive(),
+        ];
+    }
+
     let Some(id) = meta.id else {
         return Vec::new();
     };
+    if meta.is_archived {
+        let mut cmds = Vec::new();
+        if let Some((anc_id, anc_name)) = &meta.archived_ancestor {
+            cmds.push(Command::new(
+                CommandId::FileArchive,
+                "Restore to Home",
+                Some(phosphor::ARROW_COUNTER_CLOCKWISE),
+                true,
+                "restore unarchive home root",
+                A::RestoreToHome(vec![id]),
+            ));
+            cmds.push(Command::new(
+                CommandId::FileArchive,
+                format!("Restore \"{anc_name}\""),
+                Some(phosphor::FOLDER_OPEN),
+                true,
+                "restore parent folder unarchive",
+                A::UnarchiveFiles(vec![*anc_id, id]),
+            ));
+        } else {
+            cmds.push(Command::new(
+                CommandId::FileArchive,
+                "Restore",
+                Some(phosphor::ARROW_COUNTER_CLOCKWISE),
+                true,
+                "restore unarchive recover",
+                A::UnarchiveFiles(vec![id]),
+            ));
+        }
+        cmds.push(Command::new(
+            CommandId::NavArchive,
+            "Open Archive",
+            Some(phosphor::ARCHIVE),
+            false,
+            "archive list",
+            A::OpenWorkspaceView(crate::shell::action::WorkspaceSmartView::Archive),
+        ));
+        cmds.push(
+            Command::new(
+                CommandId::FileDelete,
+                "Delete permanently…",
+                Some(phosphor::TRASH),
+                false,
+                "delete permanently erase remove",
+                A::OpenDelete(vec![id]),
+            )
+            .with_separator()
+            .destructive(),
+        );
+        return cmds;
+    }
     if meta.is_root {
         return vec![
             Command::new(
