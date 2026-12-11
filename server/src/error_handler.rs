@@ -41,6 +41,12 @@ impl From<LbErr> for ServerError<AdminGetAccountInfoError> {
         internal!("{:?}", err)
     }
 }
+impl From<LbErr> for ServerError<DocLogError> {
+    fn from(err: LbErr) -> Self {
+        internal!("{:?}", err)
+    }
+}
+
 impl From<LbErr> for ServerError<GetUsageError> {
     fn from(err: LbErr) -> Self {
         internal!("{:?}", err)
@@ -153,6 +159,7 @@ impl From<ServerError<LockBillingWorkflowError>> for ServerError<UpgradeAccountG
                 ClientError(UpgradeAccountGooglePlayError::UserNotFound)
             }
             InternalError(msg) => InternalError(msg),
+            ServerError::ClientUpdateRequired => ServerError::ClientUpdateRequired,
         }
     }
 }
@@ -167,6 +174,7 @@ impl From<ServerError<LockBillingWorkflowError>> for ServerError<UpgradeAccountA
                 ClientError(UpgradeAccountAppStoreError::UserNotFound)
             }
             InternalError(msg) => InternalError(msg),
+            ServerError::ClientUpdateRequired => ServerError::ClientUpdateRequired,
         }
     }
 }
@@ -181,6 +189,7 @@ impl From<ServerError<LockBillingWorkflowError>> for ServerError<StripeCheckoutE
                 ClientError(StripeCheckoutError::UserNotFound)
             }
             InternalError(msg) => InternalError(msg),
+            ServerError::ClientUpdateRequired => ServerError::ClientUpdateRequired,
         }
     }
 }
@@ -195,6 +204,7 @@ impl From<ServerError<LockBillingWorkflowError>> for ServerError<CancelSubscript
                 ClientError(CancelSubscriptionError::UserNotFound)
             }
             InternalError(msg) => InternalError(msg),
+            ServerError::ClientUpdateRequired => ServerError::ClientUpdateRequired,
         }
     }
 }
@@ -209,6 +219,7 @@ impl From<ServerError<LockBillingWorkflowError>> for ServerError<AdminSetUserTie
                 ClientError(AdminSetUserTierError::UserNotFound)
             }
             InternalError(msg) => InternalError(msg),
+            ServerError::ClientUpdateRequired => ServerError::ClientUpdateRequired,
         }
     }
 }
@@ -226,6 +237,7 @@ impl From<ServerError<DeleteAccountHelperError>> for ServerError<DeleteAccountEr
                 ClientError(DeleteAccountError::UserNotFound)
             }
             InternalError(msg) => InternalError(msg),
+            ServerError::ClientUpdateRequired => ServerError::ClientUpdateRequired,
         }
     }
 }
@@ -237,6 +249,7 @@ impl From<ServerError<DeleteAccountHelperError>> for ServerError<DeleteSubAccoun
                 ClientError(DeleteSubAccountError::UserNotFound)
             }
             InternalError(msg) => InternalError(msg),
+            ServerError::ClientUpdateRequired => ServerError::ClientUpdateRequired,
         }
     }
 }
@@ -248,6 +261,7 @@ impl From<ServerError<DeleteAccountHelperError>> for ServerError<AdminDisappearA
                 ClientError(AdminDisappearAccountError::UserNotFound)
             }
             InternalError(msg) => InternalError(msg),
+            ServerError::ClientUpdateRequired => ServerError::ClientUpdateRequired,
         }
     }
 }

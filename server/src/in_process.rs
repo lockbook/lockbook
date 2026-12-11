@@ -8,13 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use db_rs::View;
+use futures::Stream;
 use lb_rs::io::copy::copy_db;
 use lb_rs::io::network::ApiError;
-use lb_rs::io::server::{ApiResult, Server};
+use lb_rs::io::server::{ApiResult, MaybeSend, Server};
 use lb_rs::model::account::Account;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
-use lb_rs::model::file_metadata::DocumentHmac;
+use lb_rs::model::doc_entry::{DocEntry, check};
+use lb_rs::model::file_metadata::{DocumentHmac, Owner};
 use uuid::Uuid;
 
 use crate::billing::Nop;
@@ -25,6 +27,7 @@ use crate::config::{
     AdminConfig, AppleConfig, BillingConfig, Config, Environment, FeatureFlags, FilesConfig,
     GoogleConfig, IndexDbConf, MetricsConfig, ServerConfig, StripeConfig,
 };
+use crate::doc_log_service::DocResult;
 use crate::document_service::DocumentService;
 use crate::schema::ServerDb;
 use crate::utils::get_build_info;
@@ -58,6 +61,7 @@ impl<D: DocumentService> ServerState<Nop, Nop, Nop, D> {
             discord_client: Default::default(),
             recent_new_account_ips: Default::default(),
             clock: Default::default(),
+            doc_events: Default::default(),
         }
     }
 }
@@ -80,6 +84,7 @@ impl<D: DocumentService> ServerState<Nop, Nop, Nop, D> {
             discord_client: self.discord_client.clone(),
             recent_new_account_ips: Arc::new(tokio::sync::Mutex::new(ips)),
             clock: Arc::new((*self.clock).clone()),
+            doc_events: Default::default(),
         }
     }
 }
@@ -138,6 +143,7 @@ fn in_process_config() -> Config {
             new_account_rate_limit: false,
             bandwidth_controls: true,
             meta_v2: true,
+            doc_logs_admins_only: false,
         },
     }
 }
@@ -146,12 +152,18 @@ fn in_process_config() -> Config {
 #[derive(Clone, Default)]
 pub struct InMemDocuments {
     docs: Arc<Mutex<HashMap<(Uuid, DocumentHmac), EncryptedDocument>>>,
+    chunks: Arc<Mutex<HashMap<(Uuid, DocumentHmac), EncryptedDocument>>>,
+    logs: Arc<Mutex<HashMap<Uuid, Vec<DocEntry>>>>,
 }
 
 impl InMemDocuments {
     /// A store holding these documents, sharing nothing with this one.
     pub fn copy(&self) -> Self {
-        Self { docs: Arc::new(Mutex::new(self.docs.lock().unwrap().clone())) }
+        Self {
+            docs: Arc::new(Mutex::new(self.docs.lock().unwrap().clone())),
+            chunks: Arc::new(Mutex::new(self.chunks.lock().unwrap().clone())),
+            logs: Arc::new(Mutex::new(self.logs.lock().unwrap().clone())),
+        }
     }
 }
 
@@ -185,10 +197,43 @@ impl DocumentService for InMemDocuments {
         let hmac = base64::encode_config(hmac, base64::URL_SAFE);
         PathBuf::from(format!("memory/{id}-{hmac}"))
     }
+
+    fn put_chunk(&self, id: Uuid, hmac: DocumentHmac, chunk: EncryptedDocument) -> DocResult<()> {
+        self.chunks.lock().unwrap().insert((id, hmac), chunk);
+        Ok(())
+    }
+
+    fn get_chunk(&self, id: Uuid, hmac: DocumentHmac) -> DocResult<Option<EncryptedDocument>> {
+        Ok(self.chunks.lock().unwrap().get(&(id, hmac)).cloned())
+    }
+
+    fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> DocResult<()> {
+        let (chunks, mut logs) = (self.chunks.lock().unwrap(), self.logs.lock().unwrap());
+        let log = logs.entry(id).or_default();
+        let has_chunk = |hmac: &DocumentHmac| chunks.contains_key(&(id, *hmac));
+        check(log, id, &entries, has_chunk).map_err(ServerError::ClientError)?;
+        log.extend(entries);
+        Ok(())
+    }
+
+    fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>> {
+        Ok(self
+            .logs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default())
+    }
 }
 
 fn context<T>(account: &Account, request: T) -> RequestContext<T> {
-    RequestContext { request, public_key: account.public_key(), ip: None }
+    RequestContext {
+        request,
+        public_key: account.public_key(),
+        ip: None,
+        client_version: lb_rs::get_code_version().parse().expect("crate version"),
+    }
 }
 
 fn api_error<E: Debug>(err: ServerError<E>) -> ApiError<E> {
@@ -198,6 +243,7 @@ fn api_error<E: Debug>(err: ServerError<E>) -> ApiError<E> {
             tracing::error!("internal: {e}");
             ApiError::InternalError
         }
+        ServerError::ClientUpdateRequired => ApiError::ClientUpdateRequired,
     }
 }
 
@@ -262,6 +308,44 @@ where
         ServerState::get_document(self, context(account, request))
             .await
             .map_err(api_error)
+    }
+
+    async fn put_doc_chunk(
+        &self, account: &Account, request: PutChunkRequest,
+    ) -> ApiResult<PutChunkRequest> {
+        ServerState::put_doc_chunk(self, context(account, request))
+            .await
+            .map_err(api_error)
+    }
+
+    async fn get_doc_chunk(
+        &self, account: &Account, request: GetChunkRequest,
+    ) -> ApiResult<GetChunkRequest> {
+        ServerState::get_doc_chunk(self, context(account, request))
+            .await
+            .map_err(api_error)
+    }
+
+    async fn push_doc_entry(
+        &self, account: &Account, request: PushDocRequest,
+    ) -> ApiResult<PushDocRequest> {
+        ServerState::push_doc_entry(self, context(account, request))
+            .await
+            .map_err(api_error)
+    }
+
+    async fn get_doc_log(
+        &self, account: &Account, request: GetDocLogRequest,
+    ) -> ApiResult<GetDocLogRequest> {
+        ServerState::get_doc_log(self, context(account, request))
+            .await
+            .map_err(api_error)
+    }
+
+    async fn doc_events(
+        &self, account: &Account,
+    ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>> {
+        Ok(self.doc_events.subscribe(Owner(account.public_key())))
     }
 
     async fn get_public_key(

@@ -45,6 +45,7 @@ where
     pub recent_new_account_ips: Arc<Mutex<VecDeque<IpData>>>,
     /// Stamps metadata versions and `as_of_metadata_version`.
     pub clock: Arc<clock::Clock>,
+    pub doc_events: doc_events::DocEvents,
 }
 
 #[derive(Clone)]
@@ -52,12 +53,14 @@ pub struct RequestContext<TRequest> {
     pub request: TRequest,
     pub public_key: PublicKey,
     pub ip: Option<SocketAddr>,
+    pub client_version: Version,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerError<U: Debug> {
     ClientError(U),
     InternalError(String),
+    ClientUpdateRequired,
 }
 
 #[macro_export]
@@ -107,6 +110,8 @@ pub mod billing;
 pub mod config;
 pub mod debug_info;
 pub mod defense;
+pub mod doc_events;
+pub mod doc_log_service;
 pub mod document_service;
 pub mod error_handler;
 pub mod file_service;
