@@ -112,3 +112,35 @@ fn checkboxes_show_the_arrow() {
         assert_eq!(landing(&mut t, rect.right_center() + egui::vec2(60.0, 0.0)), CursorIcon::Text);
     }
 }
+
+#[test]
+fn remote_peer_cursors_clamp_and_render_cleanly() {
+    use super::super::RemotePeerCursor;
+
+    let mut t = open("Hello 🌍 world\n\nSecond line with text\n");
+    t.editor.edit.remote_peers = vec![
+        // Editing peer with reversed selection on line 1.
+        RemotePeerCursor {
+            username: "parth".into(),
+            offset: 8,
+            selection_end: Some(2),
+            editing: true,
+        },
+        // Viewing peer sharing line 1 (tests same-line horizontal stacking).
+        RemotePeerCursor {
+            username: "adam".into(),
+            offset: 4,
+            selection_end: None,
+            editing: false,
+        },
+        // Out-of-bounds offset and selection (must clamp safely to last grapheme).
+        RemotePeerCursor {
+            username: "smail".into(),
+            offset: 99_999,
+            selection_end: Some(123_456),
+            editing: true,
+        },
+    ];
+    t.enter_frame();
+    assert!(t.editor.edit.content_left_x.is_some());
+}

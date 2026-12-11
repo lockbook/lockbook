@@ -112,6 +112,16 @@ pub struct ImeMarked {
     pub seq: usize,
 }
 
+/// Remote collaborator cursor and optional selection range painted inside the
+/// Markdown document as a clean flagless caret + `C2` margin gutter ring avatar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePeerCursor {
+    pub username: String,
+    pub offset: usize,
+    pub selection_end: Option<usize>,
+    pub editing: bool,
+}
+
 /// Which side of an offset the caret belongs to. Where a soft wrap ends one
 /// row at the offset that starts the next, upstream is the end of the first.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -547,6 +557,10 @@ pub struct MdEdit {
     cursor_last_interact: Option<f64>,
     /// The user typed or moved the caret this frame.
     pub caret_moved: bool,
+    /// Live collaborator cursors painted as flagless carets + `C2` margin gutter avatars.
+    pub remote_peers: Vec<RemotePeerCursor>,
+    /// Left edge of the centered prose column from the current layout pass (for `C2` gutter placement).
+    pub(crate) content_left_x: Option<f32>,
 }
 
 impl MdEdit {
@@ -606,6 +620,8 @@ impl MdEdit {
             scroll_area: AffineScrollArea::new(file_id),
             cursor_last_interact: None,
             caret_moved: false,
+            remote_peers: Vec::new(),
+            content_left_x: None,
         }
     }
 }
@@ -1431,6 +1447,8 @@ impl Editor {
                 scroll_area: AffineScrollArea::new(file_id),
                 cursor_last_interact: None,
                 caret_moved: false,
+                remote_peers: Vec::new(),
+                content_left_x: None,
             },
 
             core,
@@ -2416,6 +2434,7 @@ impl Editor {
                 // that body via `content_x`.
                 let touch_scroll = self.edit.renderer.touch_mode;
                 let content_x = canvas_rect.min.x + egui::lerp(centered..=open_left, t);
+                self.edit.content_left_x = Some(content_x);
                 self.card = if shown > 0.0 {
                     let width = SIDECAR_W.min(canvas_width - 2.0 * edge).max(0.0);
                     let x = match docks {

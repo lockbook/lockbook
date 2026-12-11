@@ -60,6 +60,9 @@ pub struct PreRenderState {
     /// (bullets, quote bars, checkboxes — painted immediately, not via
     /// the deferred glyph callback). Filled in `post_render`.
     selection_shape: egui::layers::ShapeIdx,
+    /// Painter slot reserved before block rendering for remote collaborator
+    /// selection washes. Filled in `post_render`.
+    remote_selection_shape: egui::layers::ShapeIdx,
 }
 
 /// Edits queued for a frame's input phase, applied: their response, and
@@ -1374,9 +1377,10 @@ impl MdEdit {
 
         // Reserved before block content so the highlight sits behind it;
         // see the `selection_shape` field.
+        let remote_selection_shape = ui.painter().add(egui::Shape::Noop);
         let selection_shape = ui.painter().add(egui::Shape::Noop);
 
-        PreRenderState { focused, selection_shape }
+        PreRenderState { focused, selection_shape, remote_selection_shape }
     }
 
     /// Per-frame teardown that runs after block rendering: cursor /
@@ -1469,6 +1473,9 @@ impl MdEdit {
                 }
             }
         }
+
+        // Remote collaborator selections, flagless carets, and C2 margin gutter avatars.
+        self.paint_remote_peers(ui, rect, pre.remote_selection_shape);
 
         self.renderer.caret_moved = false;
         // FindMatch is consumed by the caller (it owns find state).
@@ -1645,6 +1652,127 @@ impl MdEdit {
         };
 
         Some(Pos2 { x: (start_line[1].x + end_line[1].x) / 2., y: anchor_y })
+    }
+
+    /// Paint remote collaborator selection washes, clean flagless `1.8px` vertical carets,
+    /// and `C2` Notion-style `16pt` (`r = 8.0pt`) live-ring margin gutter avatars.
+    fn paint_remote_peers(
+        &self, ui: &mut Ui, rect: Rect, remote_selection_shape: egui::layers::ShapeIdx,
+    ) {
+        if self.remote_peers.is_empty() || self.renderer.layout.compact_card {
+            return;
+        }
+
+        let max_pos = self.renderer.buffer.current.segs.last_cursor_position().0;
+        let theme = self.renderer.ctx.get_lb_theme();
+        let ground = theme.neutral_bg();
+        let mut sel_shapes: Vec<egui::Shape> = Vec::new();
+        let mut gutter_groups: std::collections::BTreeMap<i32, Vec<(f32, &super::RemotePeerCursor, egui::Color32)>> =
+            std::collections::BTreeMap::new();
+
+        for peer in &self.remote_peers {
+            let offset_g = Grapheme(peer.offset.min(max_pos));
+            let pal = crate::theme::palette_v2::peer_palette(&peer.username);
+            let peer_color = theme.fg().get_color(pal);
+
+            // Optional selection wash painted behind text via the reserved pre-render slot.
+            if let Some(end) = peer.selection_end {
+                let end_g = Grapheme(end.min(max_pos));
+                if end_g != offset_g {
+                    let sel = if offset_g <= end_g { (offset_g, end_g) } else { (end_g, offset_g) };
+                    let wash = peer_color.gamma_multiply(0.18);
+                    for r in self.range_rects(sel) {
+                        sel_shapes.push(egui::Shape::rect_filled(r, 2.0, wash));
+                    }
+                }
+            }
+
+            if self.renderer.caret_scrolled_out(offset_g) {
+                continue;
+            }
+            let Some([top, bot]) = self.cursor_line(offset_g) else {
+                continue;
+            };
+            if bot.y < rect.top() || top.y > rect.bottom() {
+                continue;
+            }
+
+            // Clean flagless 1.8px vertical caret (no floating name flags covering prose).
+            let caret_col = if peer.editing { peer_color } else { peer_color.gamma_multiply(0.72) };
+            ui.painter().vline(
+                top.x,
+                egui::Rangef::new(top.y, bot.y),
+                egui::Stroke::new(1.8, caret_col),
+            );
+
+            let line_cy = (top.y + bot.y) * 0.5;
+            let bucket = (line_cy / 6.0).round() as i32;
+            gutter_groups
+                .entry(bucket)
+                .or_default()
+                .push((line_cy, peer, peer_color));
+        }
+
+        if !sel_shapes.is_empty() {
+            ui.painter()
+                .set(remote_selection_shape, egui::Shape::Vec(sel_shapes));
+        }
+
+        if gutter_groups.is_empty() {
+            return;
+        }
+
+        // Paint C2 16pt (r = 8.0pt) live-ring avatars in the left margin gutter, clamped inside
+        // the viewport clip so they never clip off narrow windows.
+        let r = 8.0_f32;
+        let content_left = self.content_left_x.unwrap_or(rect.left() + 28.0);
+        let min_cx = rect.left() + r + 3.0;
+        let max_cx = (content_left - r - 6.0).max(min_cx);
+        let base_cx = (content_left - 22.0).clamp(min_cx, max_cx);
+        let overlap_step = 11.0_f32;
+
+        for (_bucket, peers) in gutter_groups {
+            let count = peers.len().min(3);
+            let group_span = overlap_step * count.saturating_sub(1) as f32;
+            let start_cx = (base_cx - group_span).max(min_cx);
+
+            for (idx, (cy, peer, peer_color)) in peers.iter().take(3).enumerate() {
+                let cx = (start_cx + idx as f32 * overlap_step).min(max_cx);
+                let center = Pos2::new(cx, *cy);
+
+                // Ground cutout halo + tinted interior + crisp live ring.
+                ui.painter().circle_filled(center, r + 1.5, ground);
+                let fill = peer_color.lerp_to_gamma(ground, if theme.dark() { 0.70 } else { 0.82 });
+                ui.painter().circle_filled(center, r, fill);
+                let ring_col =
+                    if peer.editing { *peer_color } else { peer_color.gamma_multiply(0.68) };
+                ui.painter()
+                    .circle_stroke(center, r, egui::Stroke::new(1.5, ring_col));
+
+                let initial: String = peer
+                    .username
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                ui.painter().text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    &initial,
+                    egui::FontId::proportional(r * 1.1),
+                    *peer_color,
+                );
+
+                let hit = Rect::from_center_size(center, egui::vec2(r * 2.0 + 4.0, r * 2.0 + 4.0));
+                let status = if peer.editing { "Editing" } else { "Viewing" };
+                ui.interact(
+                    hit,
+                    ui.scope_id().with(("remote_peer_gutter", &peer.username, idx)),
+                    Sense::hover(),
+                )
+                .on_hover_text(format!("@{} · {status}", peer.username));
+            }
+        }
     }
 }
 

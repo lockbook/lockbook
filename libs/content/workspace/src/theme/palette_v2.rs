@@ -324,6 +324,25 @@ impl TryFrom<&str> for Palette {
     }
 }
 
+/// Deterministic chromatic hue for a collaborator username across every surface
+/// (Object Bar, Sidebar, Folder View, and Markdown margin gutter / carets).
+pub fn peer_palette(username: &str) -> Palette {
+    const HUES: [Palette; 6] = [
+        Palette::Green,
+        Palette::Cyan,
+        Palette::Magenta,
+        Palette::Yellow,
+        Palette::Blue,
+        Palette::Red,
+    ];
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in username.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    HUES[(hash as usize) % HUES.len()]
+}
+
 impl Theme {
     pub fn default(current: Mode) -> Self {
         Self::mnemonic(current)
@@ -804,6 +823,23 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn peer_palette_is_deterministic_and_chromatic() {
+        for name in ["travis", "parth", "adam", "smail", "alice", "bob", ""] {
+            let p = peer_palette(name);
+            assert_eq!(p, peer_palette(name));
+            assert!(matches!(
+                p,
+                Palette::Green
+                    | Palette::Cyan
+                    | Palette::Magenta
+                    | Palette::Yellow
+                    | Palette::Blue
+                    | Palette::Red
+            ));
         }
     }
 }
