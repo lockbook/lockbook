@@ -60,6 +60,8 @@ pub enum Meta {
         user_access_keys: Vec<UserAccessInfo>,
         folder_access_key: EncryptedKey,
         attachment_of: Option<AttachmentAccessInfo>,
+        color: Option<FileColor>,
+        is_archived: bool,
     },
 }
 
@@ -71,6 +73,19 @@ pub enum Meta {
 pub struct AttachmentAccessInfo {
     pub id: Uuid,
     pub key: EncryptedKey,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileColor {
+    Black,
+    Grey,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
 }
 
 impl Meta {
@@ -216,6 +231,20 @@ impl Meta {
         }
     }
 
+    pub fn color(&self) -> Option<FileColor> {
+        match self {
+            Meta::V1 { .. } | Meta::V2 { .. } => None,
+            Meta::V3 { color, .. } => *color,
+        }
+    }
+
+    pub fn is_archived(&self) -> bool {
+        match self {
+            Meta::V1 { .. } | Meta::V2 { .. } => false,
+            Meta::V3 { is_archived, .. } => *is_archived,
+        }
+    }
+
     pub fn sign(self, keychain: &Keychain) -> LbResult<SignedMeta> {
         pubkey::sign(&keychain.get_account()?.private_key, &keychain.get_pk()?, self, get_time)
     }
@@ -240,5 +269,7 @@ impl PartialEq for Meta {
             && self.user_access_keys() == other.user_access_keys()
             && self.doc_size() == other.doc_size()
             && self.attachment_of() == other.attachment_of()
+            && self.color() == other.color()
+            && self.is_archived() == other.is_archived()
     }
 }
