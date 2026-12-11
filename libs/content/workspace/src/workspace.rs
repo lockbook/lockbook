@@ -693,18 +693,6 @@ impl Workspace {
         self.mark_current_tab_changed();
     }
 
-    /// Reload every open chat's provider config off-thread. Called when an
-    /// `/.agent` file changes (edited, deleted from the tree, or synced) so a
-    /// chat reflects the change without needing a tab switch.
-    #[cfg(not(target_family = "wasm"))]
-    fn reload_chat_configs(&mut self) {
-        for tab in self.tabs.values_mut() {
-            if let Some(chat) = tab.chat_mut() {
-                chat.kick_config_load();
-            }
-        }
-    }
-
     pub fn current_tab_title(&self) -> Option<String> {
         self.current_tab().map(|tab| self.tab_title(tab))
     }
@@ -728,27 +716,13 @@ impl Workspace {
         self.current_tab()?.image_viewer()
     }
 
-    /// The active editable text widget for native (iOS) text input — the
-    /// markdown document's editor or the chat tab's composer. Lets the
-    /// `UITextInput` FFI bridge target whichever editor is current without
-    /// caring which kind of tab owns it.
+    /// The active editable text widget for native (iOS) text input: the
+    /// markdown document's editor. Lets the `UITextInput` FFI bridge target
+    /// whichever editor is current without caring which kind of tab owns it.
     pub fn focused_mdedit_mut(&mut self) -> Option<&mut MdEdit> {
-        let tab = self.current_tab_mut()?;
-        if tab.markdown().is_some() {
-            tab.markdown_mut().map(|md| &mut md.edit)
-        } else {
-            #[cfg(not(target_family = "wasm"))]
-            {
-                // While the connect step is open, the key field is the focused
-                // editor so the native keyboard/caret target it, not the
-                // composer.
-                tab.chat_mut().map(|chat| chat.focused_field())
-            }
-            #[cfg(target_family = "wasm")]
-            {
-                None
-            }
-        }
+        self.current_tab_mut()?
+            .markdown_mut()
+            .map(|md| &mut md.edit)
     }
 
     /// A text field of the editor's chrome (find, replace) has focus, so a
@@ -1521,24 +1495,36 @@ impl Workspace {
     pub fn process_lb_updates(&mut self) {
         loop {
             match self.lb_rx.try_recv() {
-                Ok(evt) => {
-                    match evt {
-                        Event::DocumentWritten(id, actor) => {
-                            self.images.reload(id);
-                            let event_origin = match actor {
-                                Actor::Sync => {
-                                    self.core.app_foregrounded();
-                                    None
-                                }
-                                Actor::User(origin) => origin,
-                            };
-                            for session in &self.tab_strip {
-                                if session.place.dest.backing_file() != Some(id) {
-                                    continue;
-                                }
-                                if event_origin == Some(session.id.as_uuid()) {
-                                    continue;
-                                }
+                Ok(evt) => match evt {
+                    Event::DocumentWritten(id, actor) => {
+                        self.images.reload(id);
+                        let event_origin = match actor {
+                            Actor::Sync => {
+                                self.core.app_foregrounded();
+                                None
+                            }
+                            Actor::User(origin) => origin,
+                        };
+                        for session in &self.tab_strip {
+                            if session.place.dest.backing_file() != Some(id) {
+                                continue;
+                            }
+                            if event_origin == Some(session.id.as_uuid()) {
+                                continue;
+                            }
+                            self.tasks.queue_load(LoadRequest {
+                                id,
+                                tab_created: false,
+                                make_current: false,
+                                is_preview: false,
+                                target: Some(session.id),
+                            });
+                        }
+                    }
+                    Event::IpcChangesApplied => {
+                        self.images.reload_files();
+                        for session in &self.tab_strip {
+                            if let Some(id) = session.place.dest.backing_file() {
                                 self.tasks.queue_load(LoadRequest {
                                     id,
                                     tab_created: false,
@@ -1547,41 +1533,10 @@ impl Workspace {
                                     target: Some(session.id),
                                 });
                             }
-                            // A provider/prompt file's contents changed (edited
-                            // here or synced) — refresh the chats that read it.
-                            #[cfg(not(target_family = "wasm"))]
-                            {
-                                let is_agent_config =
-                                    self.files.read().unwrap().path(id).starts_with("/.agent/");
-                                if is_agent_config {
-                                    self.reload_chat_configs();
-                                }
-                            }
                         }
-                        // Create/delete/move/rename carries no id, so a deleted
-                        // provider file (e.g. from the file-tree menu) can't be
-                        // matched — refresh every chat's config unconditionally.
-                        #[cfg(not(target_family = "wasm"))]
-                        Event::MetadataChanged(_) => self.reload_chat_configs(),
-                        Event::IpcChangesApplied => {
-                            self.images.reload_files();
-                            for session in &self.tab_strip {
-                                if let Some(id) = session.place.dest.backing_file() {
-                                    self.tasks.queue_load(LoadRequest {
-                                        id,
-                                        tab_created: false,
-                                        make_current: false,
-                                        is_preview: false,
-                                        target: Some(session.id),
-                                    });
-                                }
-                            }
-                            #[cfg(not(target_family = "wasm"))]
-                            self.reload_chat_configs();
-                        }
-                        _ => {}
                     }
-                }
+                    _ => {}
+                },
                 #[cfg(not(target_family = "wasm"))]
                 Err(TryRecvError::Empty) => {
                     break;
@@ -1749,11 +1704,11 @@ impl Workspace {
                             md.initialized = true;
                             md.in_preview = true;
                         }
-                        // A chat's first frame would focus its composer,
+                        // A thread's first frame would focus its message box,
                         // stealing focus from the search query.
                         #[cfg(not(target_family = "wasm"))]
-                        if let Some(chat) = tab.chat_mut() {
-                            chat.initialized = true;
+                        if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
+                            thread.initialized = true;
                         }
                     } else {
                         self.out.tabs_changed = true;
@@ -1807,13 +1762,6 @@ impl Workspace {
                                         // The merge base must match the representation written
                                         // to disk (including baked element stroke scaling).
                                         svg.opened_content = Buffer::new(&content.serialize());
-                                    }
-                                } else {
-                                    #[cfg(not(target_family = "wasm"))]
-                                    if let Some(chat) = tab.chat_mut() {
-                                        if let TabSaveContent::Bytes(content) = content {
-                                            chat.saved(hmac, content);
-                                        }
                                     }
                                 }
                             }
@@ -2425,7 +2373,7 @@ fn content_reloads(
         }
         ContentState::Open(TabContent::Svg(_)) => doc_type == DocType::SVG,
         #[cfg(not(target_family = "wasm"))]
-        ContentState::Open(TabContent::Chat(_)) => doc_type == DocType::Chat,
+        ContentState::Open(TabContent::Thread(_)) => doc_type == DocType::Thread,
         _ => false,
     }
 }
@@ -2443,7 +2391,7 @@ fn content_fits_name(content: &ContentState, name: &str) -> bool {
         ContentState::Open(TabContent::Image(_)) => doc_type == DocType::Image,
         ContentState::Open(TabContent::Pdf(_)) => doc_type == DocType::PDF,
         #[cfg(not(target_family = "wasm"))]
-        ContentState::Open(TabContent::Chat(_)) => doc_type == DocType::Chat,
+        ContentState::Open(TabContent::Thread(_)) => doc_type == DocType::Thread,
         ContentState::Failed(_) => false,
         _ => true,
     }
@@ -2519,6 +2467,21 @@ pub struct WsPresistentData {
     /// Pending share roots as of the last time Shared with me was shown.
     #[serde(default)]
     seen_pending_shares: Vec<Uuid>,
+    /// How each thread's turns run on this device; the nil id holds the last chosen, which a
+    /// thread without its own starts from.
+    #[serde(default)]
+    threads: HashMap<Uuid, ThreadPrefs>,
+}
+
+/// How a thread's turns run on this device.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadPrefs {
+    /// The folder turns work in: this device's checkout of the project.
+    pub dir: Option<PathBuf>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Claude Code's permission mode.
+    pub permission: Option<String>,
 }
 
 fn default_column_width() -> f32 {
@@ -2567,6 +2530,7 @@ impl Default for WsPresistentData {
             spell_check: true,
             column_width: default_column_width(),
             seen_pending_shares: Vec::default(),
+            threads: HashMap::default(),
         }
     }
 }
@@ -2786,6 +2750,23 @@ impl WsPersistentStore {
         }
         data_lock.seen_pending_shares = seen;
         drop(data_lock);
+        self.write_to_file();
+    }
+
+    pub fn get_thread_prefs(&self, thread: Uuid) -> ThreadPrefs {
+        let data = self.data.read().unwrap();
+        let prefs = data.threads.get(&thread).or(data.threads.get(&Uuid::nil()));
+        prefs.cloned().unwrap_or_default()
+    }
+
+    pub fn set_thread_prefs(&mut self, thread: Uuid, prefs: &ThreadPrefs) {
+        let mut data = self.data.write().unwrap();
+        if data.threads.get(&thread) == Some(prefs) {
+            return;
+        }
+        data.threads.insert(thread, prefs.clone());
+        data.threads.insert(Uuid::nil(), prefs.clone());
+        drop(data);
         self.write_to_file();
     }
 

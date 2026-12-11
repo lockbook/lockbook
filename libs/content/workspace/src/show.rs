@@ -300,10 +300,6 @@ impl Workspace {
                 md.edit.phone_mode = md.edit.renderer.touch_mode && software_keyboard;
                 md.show_desktop_toolbar = self.show_markdown_toolbar;
             }
-            #[cfg(not(target_family = "wasm"))]
-            if let Some(chat) = tab.chat_mut() {
-                chat.composer.renderer.spell_check = self.cfg.get_spell_check();
-            }
 
             let resp = self.open_guard.show(tab, |tab| tab.show(ui));
             if let Some(id) = resp.open_anyway {
@@ -677,7 +673,7 @@ pub enum DocType {
     ImageUnsupported,
     Code,
     PDF,
-    Chat,
+    Thread,
     Unknown,
 }
 
@@ -691,7 +687,7 @@ impl Display for DocType {
             DocType::ImageUnsupported => write!(f, "Image (Unsupported)"),
             DocType::Code => write!(f, "Code"),
             DocType::PDF => write!(f, "PDF"),
-            DocType::Chat => write!(f, "Chat"),
+            DocType::Thread => write!(f, "Thread"),
             DocType::Unknown => write!(f, "Unknown"),
         }
     }
@@ -710,7 +706,7 @@ impl DocType {
             "txt" => Self::PlainText,
             "cr2" => Self::ImageUnsupported,
             "pdf" => Self::PDF,
-            "chat" => Self::Chat,
+            "thread" => Self::Thread,
             _ if image_viewer::is_supported_image_fmt(&ext) => Self::Image,
             _ if crate::syntax::Lang::from_extension(&ext).is_some() => Self::Code,
             _ => Self::Unknown,
@@ -731,7 +727,7 @@ impl DocType {
             DocType::ImageUnsupported => false,
             DocType::Code => false,
             DocType::PDF => true,
-            DocType::Chat => true,
+            DocType::Thread => true,
             DocType::Unknown => false,
         }
     }
