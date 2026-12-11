@@ -86,6 +86,7 @@ pub struct FeatureFlags {
     /// introduced this flag.
     pub meta_v2: bool,
     pub doc_logs_admins_only: bool,
+    pub meta_v3: bool,
 }
 
 impl FeatureFlags {
@@ -108,6 +109,10 @@ impl FeatureFlags {
                 .unwrap_or_else(|_| "true".to_string())
                 .parse()
                 .unwrap(),
+            meta_v3: env::var("FEATURE_META_V3")
+                .unwrap_or_else(|_| "false".to_string())
+                .parse()
+                .unwrap(),
         }
     }
 
@@ -117,7 +122,7 @@ impl FeatureFlags {
         match file.timestamped_value.value {
             Meta::V1 { .. } => false,
             Meta::V2 { .. } => !self.meta_v2,
-            Meta::V3 { .. } => true,
+            Meta::V3 { .. } => !self.meta_v3,
         }
     }
 }

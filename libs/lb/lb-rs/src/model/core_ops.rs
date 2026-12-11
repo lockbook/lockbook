@@ -144,6 +144,10 @@ where
         }
         let parent_owner = self.find(parent)?.owner().0;
         let parent_key = self.decrypt_key(parent, keychain)?;
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        let v3 = file_type == FileType::Document
+            && stem.ends_with("-testv3")
+            && keychain.get_account()?.is_dev();
         let file = Meta::create(
             id,
             key,
@@ -153,6 +157,7 @@ where
             name,
             file_type,
             attachment_of,
+            v3,
         )?
         .sign(keychain)?;
         let id = *file.id();
