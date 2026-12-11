@@ -5,12 +5,16 @@
 //! the device that began it, and only that device sends: it resumes the session, and writes
 //! what the agent does into the thread as it goes, so anyone following sees the turn unfold.
 //! [`fork`] is how anyone else continues.
+//!
+//! [`lockbook::send`] runs a turn of Lockbook's own agent, whose session is the thread itself:
+//! anyone the thread is shared with sends, from any device.
 
 mod antigravity;
 mod claude;
 mod fork;
 mod grok;
 mod harness;
+pub mod lockbook;
 mod pi;
 pub mod render;
 
@@ -170,6 +174,13 @@ pub async fn send<S: Server, D: LocalDocuments>(
             }
         },
     };
+    if !harness.hosted() {
+        return Err(Error::Thread(format!(
+            "This thread's session is {}'s own, kept in the thread: `lockbook::send` runs its \
+             turns.",
+            harness.label()
+        )));
+    }
     // and in the folder it began in, which is where its harness keeps it
     let dir = session
         .as_ref()
@@ -209,7 +220,7 @@ pub async fn send<S: Server, D: LocalDocuments>(
         permission_mode: opts.permission_mode.as_deref(),
         prompt: &told,
     };
-    let mut import = harness::Import::new(&spawn);
+    let mut import = harness::Import::new(&spawn)?;
     let started = harness::spawn(spawn).await;
     let mut running = match started {
         Ok(running) => running,
@@ -269,7 +280,7 @@ pub async fn send<S: Server, D: LocalDocuments>(
                         }
                         items
                             .into_iter()
-                            .map(|(agent, item)| Body::Item { turn, agent, item })
+                            .map(|(agent, item)| Body::Item { turn, agent, item, whole: None })
                             .collect()
                     }
                     Frame::Stream(part) => {

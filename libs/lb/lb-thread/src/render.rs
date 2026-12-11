@@ -149,7 +149,7 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
     let mut answered: Vec<bool> = vec![false; views.len()];
     for line in buffer.lines() {
         // a subagent's work stays behind the step that began it
-        let Body::Item { turn, agent: None, item } = &line.body else { continue };
+        let Body::Item { turn, agent: None, item, .. } = &line.body else { continue };
         let Some(at) = views.iter().position(|view| view.id == *turn) else { continue };
         answered[at] |= follow(&mut views[at], item, answered[at]);
     }
@@ -353,7 +353,7 @@ mod tests {
     fn a_line_shows_text_and_tools_and_skips_the_rest() {
         let turn = Uuid::new_v4();
         let shown = |agent: Option<&str>, item| {
-            items(&line(Body::Item { turn, agent: agent.map(str::to_string), item }))
+            items(&line(Body::Item { turn, agent: agent.map(str::to_string), item, whole: None }))
         };
         assert_eq!(shown(None, said("hello")), vec![Item::Text("hello".into())]);
         assert_eq!(
@@ -400,7 +400,12 @@ mod tests {
             (None, said("It now uses server order.")),
         ];
         for (agent, item) in work {
-            buffer.push(line(Body::Item { turn, agent: agent.map(str::to_string), item }));
+            buffer.push(line(Body::Item {
+                turn,
+                agent: agent.map(str::to_string),
+                item,
+                whole: None,
+            }));
         }
         buffer.push(Line {
             ts: 73_000,
@@ -482,6 +487,7 @@ mod tests {
             turn: t1,
             agent: None,
             item: call("c1", "Bash", "ls"),
+            whole: None,
         }));
         buffer.push(Line {
             ts: 2_000,
@@ -503,11 +509,13 @@ mod tests {
             turn: t2,
             agent: None,
             item: thread::Item::Said { text: "preamble".into(), model: String::new() },
+            whole: None,
         }));
         buffer.push(line(Body::Item {
             turn: t2,
             agent: None,
             item: thread::Item::Said { text: "done".into(), model: "claude-fable-5-2".into() },
+            whole: None,
         }));
         buffer.push(Line {
             ts: 4_000,

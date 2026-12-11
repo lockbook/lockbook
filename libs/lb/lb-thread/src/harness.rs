@@ -1,8 +1,10 @@
-//! The coding agents a thread's session can be: each a program run as a child process, a turn at
-//! a time, whose printed frames are read into a thread's own terms.
+//! The agents a thread's session can be. All but one are coding agents of someone else's making:
+//! each a program run as a child process, a turn at a time, whose printed frames are read into
+//! a thread's own terms. The other is Lockbook's own (see [`crate::lockbook`]), which runs in
+//! the app and keeps its session in the thread.
 //!
-//! What's here is what they share: starting one, stopping it, and the [`Frame`]s their output
-//! is read as. How each is asked for a turn and what it prints is in its own module.
+//! What's here is what the programs share: starting one, stopping it, and the [`Frame`]s their
+//! output is read as. How each is asked for a turn and what it prints is in its own module.
 
 use crate::{Error, antigravity, claude, grok, pi};
 use lb_rs::model::thread::Item;
@@ -27,23 +29,49 @@ pub(crate) const OUTPUT_MAX: usize = 2_000;
 pub(crate) const PATCH_MAX: usize = 4_000;
 pub(crate) const TEXT_MAX: usize = 1_000;
 
-/// A coding agent that can run a thread's session.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+/// An agent that can run a thread's session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Harness {
-    #[default]
     ClaudeCode,
     Antigravity,
     GrokBuild,
     Pi,
+    /// Lockbook's own, which works on the notes around the thread and not on a folder of the
+    /// device's.
+    Lockbook,
+}
+
+impl Default for Harness {
+    /// Claude Code where a program can be run, and Lockbook's own where none can.
+    fn default() -> Self {
+        if Harness::ClaudeCode.runs_here() { Harness::ClaudeCode } else { Harness::Lockbook }
+    }
 }
 
 impl Harness {
-    pub const ALL: [Harness; 4] =
-        [Harness::ClaudeCode, Harness::Antigravity, Harness::GrokBuild, Harness::Pi];
+    pub const ALL: [Harness; 5] = [
+        Harness::ClaudeCode,
+        Harness::Antigravity,
+        Harness::GrokBuild,
+        Harness::Pi,
+        Harness::Lockbook,
+    ];
+
+    /// Whether its session lives on one device, the thread's host, which alone sends. Lockbook's
+    /// own lives in the thread, so anyone the thread is shared with sends from any device.
+    pub fn hosted(self) -> bool {
+        self != Harness::Lockbook
+    }
+
+    /// Whether this kind of device can run it. A phone runs no programs but the app.
+    pub fn runs_here(self) -> bool {
+        !self.hosted() || !cfg!(any(target_os = "ios", target_os = "android"))
+    }
 
     /// What a thread's `session` line calls it.
     pub fn name(self) -> &'static str {
         match self {
+            Harness::Lockbook => "lockbook",
             Harness::ClaudeCode => "claude_code",
             Harness::Antigravity => "antigravity",
             Harness::GrokBuild => "grok_build",
@@ -59,6 +87,7 @@ impl Harness {
     /// What people call it.
     pub fn label(self) -> &'static str {
         match self {
+            Harness::Lockbook => "Lockbook",
             Harness::ClaudeCode => "Claude Code",
             Harness::Antigravity => "Antigravity",
             Harness::GrokBuild => "Grok Build",
@@ -67,9 +96,10 @@ impl Harness {
     }
 
     /// Its program on this device, or its bare name for the `PATH` to settle where it isn't
-    /// found.
+    /// found. Lockbook's own has none.
     pub fn find(self) -> PathBuf {
         match self {
+            Harness::Lockbook => PathBuf::new(),
             Harness::ClaudeCode => claude::find(),
             Harness::Antigravity => antigravity::find(),
             Harness::GrokBuild => grok::find(),
@@ -117,6 +147,7 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
         )));
     }
     let (mut command, typed) = match spawn.harness {
+        Harness::Lockbook => return Err(not_a_program()),
         Harness::ClaudeCode => claude::command(&spawn),
         Harness::Antigravity => antigravity::command(&spawn),
         Harness::GrokBuild => grok::command(&spawn),
@@ -153,12 +184,16 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
         #[cfg(unix)]
         signal: match spawn.harness {
             Harness::Pi => libc::SIGTERM,
-            Harness::ClaudeCode | Harness::Antigravity | Harness::GrokBuild => libc::SIGINT,
+            Harness::ClaudeCode | Harness::Antigravity | Harness::GrokBuild | Harness::Lockbook => {
+                libc::SIGINT
+            }
         },
         #[cfg(unix)]
         grace: match spawn.harness {
             Harness::GrokBuild => GROK_STOP_GRACE,
-            Harness::ClaudeCode | Harness::Antigravity | Harness::Pi => STOP_GRACE,
+            Harness::ClaudeCode | Harness::Antigravity | Harness::Pi | Harness::Lockbook => {
+                STOP_GRACE
+            }
         },
     })
 }
@@ -239,13 +274,14 @@ pub(crate) enum Import {
 }
 
 impl Import {
-    pub(crate) fn new(spawn: &Spawn<'_>) -> Self {
-        match spawn.harness {
+    pub(crate) fn new(spawn: &Spawn<'_>) -> Result<Self, Error> {
+        Ok(match spawn.harness {
             Harness::ClaudeCode => Import::Claude(claude::Import::default()),
             Harness::Antigravity => Import::Antigravity(antigravity::Import::new(spawn)),
             Harness::GrokBuild => Import::Grok(grok::Import::default()),
             Harness::Pi => Import::Pi(pi::Import::default()),
-        }
+            Harness::Lockbook => return Err(not_a_program()),
+        })
     }
 
     /// What a line says, in order. Most say one thing or nothing.
@@ -257,6 +293,11 @@ impl Import {
             Import::Pi(import) => import.frames(line),
         }
     }
+}
+
+/// Why Lockbook's own harness can't be started as the others are.
+fn not_a_program() -> Error {
+    Error::Harness("Lockbook's own agent runs in the app, not as a program".into())
 }
 
 /// `name` on this device: on the `PATH`, or at one of `installed` under the home folder, or

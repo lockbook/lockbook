@@ -80,7 +80,7 @@ fn sample(now: i64) -> (Buffer, Uuid) {
         ),
         line(began + 1_000, "travis", session),
     ];
-    let item = |turn, at, item| line(at, "travis", Body::Item { turn, agent: None, item });
+    let item = |turn, at, item| line(at, "travis", Body::Item { turn, agent: None, item, whole: None });
     lines.extend(
         done.into_iter()
             .map(|done| item(first, began + 30_000, done)),
@@ -229,7 +229,7 @@ fn draws_the_tab() {
         outcome,
         detail: detail.map(str::to_string),
     };
-    let item = |turn, item| Body::Item { turn, agent: None, item };
+    let item = |turn, item| Body::Item { turn, agent: None, item, whole: None };
     let hour = 60 * 60 * 1000;
     let edit = Detail::Diff {
         path: "clients/android/SyncModel.kt".into(),

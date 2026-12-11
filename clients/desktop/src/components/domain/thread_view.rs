@@ -1837,7 +1837,7 @@ mod tests {
                 model: "claude-sonnet-5-5".into(),
             },
         ] {
-            buf.push(mk_line(began + 30_000, "travis", Body::Item { turn: first, agent: None, item }));
+            buf.push(mk_line(began + 30_000, "travis", Body::Item { turn: first, agent: None, item, whole: None }));
         }
         buf.push(mk_line(
             began + 72_000,
@@ -1867,7 +1867,7 @@ mod tests {
                 title: "clients/android/app/src/main/java/app/lockbook/model/SyncModel.kt".into(),
             },
         ] {
-            buf.push(mk_line(now - 4_000, "travis", Body::Item { turn: second, agent: None, item }));
+            buf.push(mk_line(now - 4_000, "travis", Body::Item { turn: second, agent: None, item, whole: None }));
         }
 
         let thread_file = core

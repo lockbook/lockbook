@@ -81,7 +81,7 @@ pub fn seed(buffer: &Buffer) -> String {
         }
         let mut subagents: HashMap<&str, &str> = HashMap::new();
         for line in buffer.lines() {
-            let Body::Item { turn: of, agent: None, item } = &line.body else { continue };
+            let Body::Item { turn: of, agent: None, item, .. } = &line.body else { continue };
             if *of != turn.id {
                 continue;
             }
@@ -179,7 +179,7 @@ mod tests {
             Body::Start { turn, prompt: prompt.into(), checkout: None, model: None, effort: None };
         buffer.push(line(start));
         for item in items {
-            buffer.push(line(Body::Item { turn, agent: None, item }));
+            buffer.push(line(Body::Item { turn, agent: None, item, whole: None }));
         }
         if let Some(outcome) = outcome {
             buffer.push(line(Body::End { turn, outcome, detail: None }));

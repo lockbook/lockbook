@@ -349,7 +349,7 @@ fn printed(output: &str) -> (bool, String) {
 }
 
 /// A unified patch from `before` to `after`, with the lines it added and took away.
-fn patch(before: &str, after: &str) -> (String, u32, u32) {
+pub(crate) fn patch(before: &str, after: &str) -> (String, u32, u32) {
     let diff = TextDiff::from_lines(before, after);
     let (mut added, mut removed) = (0, 0);
     for change in diff.iter_all_changes() {

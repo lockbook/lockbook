@@ -1,8 +1,8 @@
 //! A thread: one coding agent's session, kept as a record others can follow and fork.
 //!
-//! The session itself lives with the harness that runs it (Claude Code), on one device: the
-//! thread's host. A `.thread` document is what Lockbook keeps of it, as JSON lines only ever
-//! appended to:
+//! Where the harness is a program of its own (Claude Code), the session lives with it, on one
+//! device: the thread's host. A `.thread` document is what Lockbook keeps of it, as JSON lines
+//! only ever appended to:
 //!
 //! - `session` names the harness's session and, by who wrote it, the host,
 //! - `start` opens a turn and carries the prompt,
@@ -14,9 +14,14 @@
 //! forking: a new thread on their device whose agent starts from a summary of this one. Nothing
 //! here is the harness's own format, and nothing is ever fed back to it as its history.
 //!
+//! Lockbook's own harness keeps no session anywhere else: the thread is the session. Its items
+//! carry what a turn goes on from (see [`Body::Item`]'s `whole`), so the thread has no host and
+//! anyone it's shared with sends from any device.
+//!
 //! Sync keeps the lines in the order the server received them (see [`Buffer::merge`]).
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -73,6 +78,11 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<String>,
         item: Item,
+        /// What `item` leaves out that the session goes on from, where the thread is the
+        /// session: a call's arguments, a result past where it's cut. Its harness's to read;
+        /// a session that lives with its harness writes none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        whole: Option<Value>,
     },
     End {
         turn: Uuid,
@@ -401,7 +411,7 @@ mod tests {
 
     fn said(by: &str, turn: Uuid, text: &str) -> Line {
         let item = Item::Said { text: text.into(), model: "m".into() };
-        line(by, Body::Item { turn, agent: None, item })
+        line(by, Body::Item { turn, agent: None, item, whole: None })
     }
 
     fn session(by: &str, native: &str) -> Line {
@@ -430,7 +440,8 @@ mod tests {
     #[test]
     fn every_kind_of_line_reads_back_as_written() {
         let turn = Uuid::new_v4();
-        let item = |item| line("a", Body::Item { turn, agent: Some("t1".into()), item });
+        let item =
+            |item| line("a", Body::Item { turn, agent: Some("t1".into()), item, whole: None });
         let lines = [
             line("a", Body::Fork { thread: Uuid::new_v4(), through: None, seed: "s".into() }),
             session("a", "n"),
