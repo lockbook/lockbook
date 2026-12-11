@@ -1,5 +1,5 @@
-//! Threads: a Claude Code session shared through a `.thread` document. Whoever sends a message
-//! runs that turn with their own Claude Code, in their own checkout.
+//! Threads: a Claude Code session kept as a `.thread` document others can follow. Its messages
+//! run on the device that began it; anyone else continues by forking.
 
 use crate::input::find_file;
 use crate::{core, ensure_account_and_root};
@@ -20,6 +20,8 @@ pub async fn send(
 ) -> CliResult<()> {
     let lb = &core().await?;
     ensure_account_and_root(lb).await?;
+    // so a thread begun on another device is found, not begun again under the same name
+    let _ = lb.sync().await;
     let thread = resolve_or_create(lb, &target).await?;
 
     let dir = match dir {
@@ -36,7 +38,7 @@ pub async fn send(
     };
     let on_event = |event| match event {
         Event::Line(line) => print_line(&line),
-        // the entry prints once it's whole
+        // the item prints once it's whole
         Event::Writing(_) => {}
     };
     match lb_thread::send(lb, thread, &message, &opts, on_event, stop).await? {
@@ -49,15 +51,14 @@ pub async fn send(
 pub async fn show(target: String, follow: bool) -> CliResult<()> {
     let lb = &core().await?;
     ensure_account_and_root(lb).await?;
+    // before the thread is looked for: it may have begun on another device
+    if let Err(err) = lb.sync().await {
+        eprintln!("couldn't sync, showing the thread as this device last had it: {err}");
+    }
     let thread = find_thread(lb, &target).await?;
 
     let mut shown = 0;
     loop {
-        if let Err(err) = lb.sync().await {
-            if !follow {
-                eprintln!("couldn't sync, showing the thread as this device last had it: {err}");
-            }
-        }
         let buffer = lb_thread::read(lb, thread).await?;
         for line in buffer.lines().skip(shown) {
             print_line(line);
@@ -67,7 +68,19 @@ pub async fn show(target: String, follow: bool) -> CliResult<()> {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+        let _ = lb.sync().await;
     }
+}
+
+#[tokio::main]
+pub async fn fork(target: String) -> CliResult<()> {
+    let lb = &core().await?;
+    ensure_account_and_root(lb).await?;
+    let _ = lb.sync().await;
+    let thread = find_thread(lb, &target).await?;
+    let forked = lb_thread::fork(lb, thread, &lb_thread::device_name()).await?;
+    println!("{}", lb.get_path_by_id(forked).await?);
+    Ok(())
 }
 
 fn print_line(line: &Line) {
@@ -121,7 +134,7 @@ async fn resolve_or_create(lb: &Lb, target: &str) -> CliResult<Uuid> {
     Ok(lb.create_at_path(target).await?.id)
 }
 
-/// The extension is what makes sync merge a thread line by line rather than fork it.
+/// The extension is what makes sync merge a thread line by line.
 fn is_thread(name: &str) -> CliResult<()> {
     if name.ends_with(".thread") {
         Ok(())

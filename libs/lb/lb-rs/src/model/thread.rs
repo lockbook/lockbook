@@ -1,20 +1,22 @@
-//! A thread: one Claude Code session that several people share through a document.
+//! A thread: one coding agent's session, kept as a record others can follow and fork.
 //!
-//! A `.thread` document is JSON lines, only ever appended to. Whoever sends a message runs that
-//! turn on their own device: their Claude Code resumes from the entries here and what it writes
-//! is appended back. Three kinds of line make a turn:
+//! The session itself lives with the harness that runs it (Claude Code), on one device: the
+//! thread's host. A `.thread` document is what Lockbook keeps of it, as JSON lines only ever
+//! appended to:
 //!
+//! - `session` names the harness's session and, by who wrote it, the host,
 //! - `start` opens a turn and carries the prompt,
-//! - `entries` carries transcript entries as Claude Code wrote them,
-//! - `end` closes it.
+//! - `item` is one thing the agent did in a turn, in Lockbook's own terms,
+//! - `end` closes the turn,
+//! - `fork` opens a thread begun from another one's record.
 //!
-//! Sync keeps the lines in the order the server received them (see [`Buffer::merge`]), so every
-//! device sees one order of turns without comparing clocks. Turns may overlap: each resumes from
-//! the turns that had ended when it began, and [`Buffer::files`] joins them end to end into the
-//! one conversation the next turn resumes.
+//! Only the host sends messages, resuming its own session. Anyone else reads, and continues by
+//! forking: a new thread on their device whose agent starts from a summary of this one. Nothing
+//! here is the harness's own format, and nothing is ever fed back to it as its history.
+//!
+//! Sync keeps the lines in the order the server received them (see [`Buffer::merge`]).
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -35,6 +37,24 @@ pub struct Line {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Body {
+    /// The thread was begun from another's record. `seed` is that record as the agent here is
+    /// told it, kept because it's all the agent knows of what came before.
+    Fork {
+        thread: Uuid,
+        /// The last line of the other thread the seed covers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        through: Option<Uuid>,
+        seed: String,
+    },
+    /// The harness's session. Whoever wrote the thread's first is its host; a later one from
+    /// the host says the session has a new id.
+    Session {
+        harness: String,
+        /// The session as the harness names it.
+        native: String,
+        /// The folder on the host the session works in.
+        cwd: String,
+    },
     Start {
         turn: Uuid,
         prompt: String,
@@ -47,13 +67,12 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
-    Entries {
+    Item {
         turn: Uuid,
-        /// The transcript file these belong to, relative to the session's own: `None` is the
-        /// session, anything else a subagent's.
+        /// The subagent whose work this is, by the id of the [`Item::Subagent`] that began it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        file: Option<String>,
-        entries: Vec<Value>,
+        agent: Option<String>,
+        item: Item,
     },
     End {
         turn: Uuid,
@@ -63,11 +82,64 @@ pub enum Body {
     },
 }
 
+/// One thing an agent did, written once it's settled.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Item {
+    /// Words for the reader.
+    Said { text: String, model: String },
+    /// What it showed of its thinking.
+    Thought { text: String },
+    /// A tool it called. Its [`Item::Result`] follows; a call left without one was cut short.
+    Call {
+        call: String,
+        /// The tool as the harness names it.
+        name: String,
+        /// What the call was about, on one line: a path, a command, a pattern.
+        title: String,
+    },
+    /// How a call or a subagent came out.
+    Result { call: String, ok: bool, detail: Detail },
+    /// Work it handed to a subagent, whose own items carry `agent`.
+    Subagent { agent: String, title: String, prompt: String },
+    /// The harness summarized the conversation so far to make room.
+    Compacted {
+        /// Tokens in context before it did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<u64>,
+    },
+}
+
+/// What a result is worth keeping of. Text is cut to size when written, since nothing resumes
+/// from it: `clipped` says some was left out.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Detail {
+    None,
+    Text {
+        text: String,
+        clipped: bool,
+    },
+    Diff {
+        path: String,
+        added: u32,
+        removed: u32,
+        patch: String,
+        clipped: bool,
+    },
+    /// The end of what a command printed.
+    Command {
+        command: String,
+        output: String,
+        clipped: bool,
+    },
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Done,
-    /// Claude Code exited with an error.
+    /// The harness exited with an error.
     Failed,
     /// The person running the turn stopped it.
     Stopped,
@@ -85,11 +157,33 @@ pub struct Checkout {
 }
 
 impl Body {
-    pub fn turn(&self) -> Uuid {
+    /// The turn the line belongs to, where it belongs to one.
+    pub fn turn(&self) -> Option<Uuid> {
         match self {
-            Body::Start { turn, .. } | Body::Entries { turn, .. } | Body::End { turn, .. } => *turn,
+            Body::Start { turn, .. } | Body::Item { turn, .. } | Body::End { turn, .. } => {
+                Some(*turn)
+            }
+            Body::Fork { .. } | Body::Session { .. } => None,
         }
     }
+}
+
+/// Where a thread's session lives.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Session<'a> {
+    /// The host: the account and device that run the session.
+    pub by: &'a str,
+    pub device: &'a str,
+    pub harness: &'a str,
+    pub native: &'a str,
+    pub cwd: &'a str,
+}
+
+/// The thread a thread was forked from, and what its agent was told of it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Fork<'a> {
+    pub thread: Uuid,
+    pub seed: &'a str,
 }
 
 /// A line as stored. The text is kept as written so that a merge never rewrites a line, including
@@ -233,20 +327,21 @@ impl Buffer {
                         });
                     }
                 }
-                Body::Entries { turn, .. } => {
+                Body::Item { turn, .. } => {
                     if let Some(t) = turns.iter_mut().find(|t| t.id == *turn) {
                         t.last_activity = t.last_activity.max(line.ts);
                     }
                 }
                 Body::End { turn, outcome, .. } => {
                     if let Some(t) = turns.iter_mut().find(|t| t.id == *turn) {
-                        // the first end stands: a turn ended by someone else stays ended
+                        // the first end stands
                         if t.end.is_none() {
                             t.end = Some((line, *outcome));
                         }
                         t.last_activity = t.last_activity.max(line.ts);
                     }
                 }
+                Body::Fork { .. } | Body::Session { .. } => {}
             }
         }
         turns
@@ -256,83 +351,31 @@ impl Buffer {
         self.turns().into_iter().find(|t| t.id == id)
     }
 
-    /// The session's transcript files as Claude Code needs them to resume, the session's own
-    /// file being `None`. Only turns that have ended take part, one after another in the order
-    /// they began: a turn that overlapped an earlier one resumed from before it, so its first
-    /// entries are pointed at the end of the turn now ahead of it, which makes one chain of them.
-    pub fn files(&self) -> Vec<(Option<&str>, Vec<Value>)> {
-        let ended: Vec<Uuid> = self
-            .turns()
-            .iter()
-            .filter(|t| !t.is_open())
-            .map(|t| t.id)
-            .collect();
-        let mut main: Vec<Vec<&Value>> = vec![Vec::new(); ended.len()];
-        let mut others: Vec<(Option<&str>, Vec<Value>)> = Vec::new();
+    /// Where the session lives, once a turn has begun one. The first `session` line names the
+    /// host, whoever else writes one; the host's latest names the session.
+    pub fn session(&self) -> Option<Session<'_>> {
+        let mut found: Option<Session> = None;
         for line in self.lines() {
-            let Body::Entries { turn, file, entries } = &line.body else { continue };
-            let Some(at) = ended.iter().position(|id| id == turn) else { continue };
-            match file.as_deref() {
-                None => main[at].extend(entries),
-                file => match others.iter_mut().find(|(f, _)| *f == file) {
-                    Some((_, all)) => all.extend(entries.iter().cloned()),
-                    None => others.push((file, entries.clone())),
-                },
+            let Body::Session { harness, native, cwd } = &line.body else { continue };
+            match &mut found {
+                None => {
+                    found =
+                        Some(Session { by: &line.by, device: &line.device, harness, native, cwd })
+                }
+                Some(session) if session.by == line.by && session.device == line.device => {
+                    (session.harness, session.native, session.cwd) = (harness, native, cwd);
+                }
+                Some(_) => {}
             }
         }
-
-        let uuid = |entry: &Value| {
-            entry
-                .get("uuid")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        let session = main
-            .iter()
-            .flatten()
-            .find_map(|e| e.get("sessionId").and_then(Value::as_str))
-            .map(str::to_string);
-        let mut joined = Vec::new();
-        let mut last: Option<String> = None;
-        for entries in main {
-            let own: HashSet<String> = entries.iter().filter_map(|e| uuid(e)).collect();
-            for entry in &entries {
-                let mut entry = (*entry).clone();
-                let outside = entry
-                    .get("parentUuid")
-                    .and_then(Value::as_str)
-                    .is_some_and(|parent| !own.contains(parent));
-                if let (true, Some(last)) = (outside, &last) {
-                    entry["parentUuid"] = Value::String(last.clone());
-                }
-                // two first turns begun at once each made a session; the file is one session
-                if let (Some(session), Some(theirs)) = (&session, entry.get_mut("sessionId")) {
-                    if theirs.as_str() != Some(session) {
-                        *theirs = Value::String(session.clone());
-                    }
-                }
-                joined.push(entry);
-            }
-            last = entries.iter().rev().find_map(|e| uuid(e)).or(last);
-        }
-
-        let mut files = Vec::new();
-        if !joined.is_empty() {
-            files.push((None, joined));
-        }
-        files.extend(others);
-        files
+        found
     }
 
-    /// The Claude Code session id the thread's entries carry, once a turn has ended.
-    pub fn session_id(&self) -> Option<Uuid> {
-        self.files().into_iter().find_map(|(file, entries)| {
-            file.is_none().then_some(())?;
-            entries.iter().find_map(|e| {
-                e.get("sessionId")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok())
-            })
+    /// What the thread was forked from, if it was.
+    pub fn fork(&self) -> Option<Fork<'_>> {
+        self.lines().find_map(|line| match &line.body {
+            Body::Fork { thread, seed, .. } => Some(Fork { thread: *thread, seed }),
+            _ => None,
         })
     }
 }
@@ -340,7 +383,6 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn line(by: &str, body: Body) -> Line {
         Line { id: Uuid::new_v4(), ts: 1, by: by.into(), device: format!("{by}-mac"), body }
@@ -357,8 +399,20 @@ mod tests {
         line(by, Body::End { turn, outcome, detail: None })
     }
 
-    fn entries(by: &str, turn: Uuid, entries: Vec<Value>) -> Line {
-        line(by, Body::Entries { turn, file: None, entries })
+    fn said(by: &str, turn: Uuid, text: &str) -> Line {
+        let item = Item::Said { text: text.into(), model: "m".into() };
+        line(by, Body::Item { turn, agent: None, item })
+    }
+
+    fn session(by: &str, native: &str) -> Line {
+        line(
+            by,
+            Body::Session {
+                harness: "claude_code".into(),
+                native: native.into(),
+                cwd: "/w".into(),
+            },
+        )
     }
 
     fn doc(lines: &[&Line]) -> Vec<u8> {
@@ -374,23 +428,46 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_a_line_without_rewriting_entries() {
-        let entry = json!({"parentUuid": null, "type": "user", "zeta": 1, "alpha": [1.5, "x"]});
+    fn every_kind_of_line_reads_back_as_written() {
         let turn = Uuid::new_v4();
-        let line = entries("a", turn, vec![entry.clone()]);
-        let bytes = doc(&[&start("a", turn), &line, &end("a", turn, Outcome::Done)]);
-        let buffer = Buffer::new(&bytes);
-        assert_eq!(buffer.lines().nth(1), Some(&line));
-        // key order survives, which Claude Code's own readers of the file rely on
-        let files = buffer.files();
-        assert_eq!(serde_json::to_string(&files[0].1[0]).unwrap(), entry.to_string());
+        let item = |item| line("a", Body::Item { turn, agent: Some("t1".into()), item });
+        let lines = [
+            line("a", Body::Fork { thread: Uuid::new_v4(), through: None, seed: "s".into() }),
+            session("a", "n"),
+            start("a", turn),
+            said("a", turn, "hello"),
+            item(Item::Thought { text: "hm".into() }),
+            item(Item::Call { call: "c".into(), name: "Bash".into(), title: "ls".into() }),
+            item(Item::Result { call: "c".into(), ok: true, detail: Detail::None }),
+            item(Item::Result {
+                call: "c".into(),
+                ok: false,
+                detail: Detail::Command { command: "ls".into(), output: "x".into(), clipped: true },
+            }),
+            item(Item::Result {
+                call: "c".into(),
+                ok: true,
+                detail: Detail::Diff {
+                    path: "a.rs".into(),
+                    added: 2,
+                    removed: 1,
+                    patch: "-a\n+b".into(),
+                    clipped: false,
+                },
+            }),
+            item(Item::Subagent { agent: "t1".into(), title: "look".into(), prompt: "p".into() }),
+            item(Item::Compacted { before: Some(9) }),
+            end("a", turn, Outcome::Done),
+        ];
+        let bytes = doc(&lines.iter().collect::<Vec<_>>());
+        assert_eq!(Buffer::new(&bytes).lines().cloned().collect::<Vec<_>>(), lines);
     }
 
     #[test]
     fn merge_appends_local_additions_after_remote() {
         let (ta, tb) = (Uuid::new_v4(), Uuid::new_v4());
         let shared = start("a", ta);
-        let a = entries("a", ta, vec![json!({"n": 1})]);
+        let a = said("a", ta, "one");
         let b = start("b", tb);
         let base = doc(&[&shared]);
         let remote = doc(&[&shared, &a]);
@@ -448,117 +525,21 @@ mod tests {
         assert_eq!(Buffer::new(&bytes).turn(t).unwrap().end.unwrap().1, Outcome::Unknown);
     }
 
-    fn chained(session: Uuid, id: &str, parent: Option<&str>) -> Value {
-        json!({"uuid": id, "parentUuid": parent, "sessionId": session})
-    }
-
-    fn chain(files: &[(Option<&str>, Vec<Value>)]) -> Vec<(String, Option<String>)> {
-        let text = |v: &Value| v.as_str().map(str::to_string);
-        files[0]
-            .1
-            .iter()
-            .filter_map(|e| Some((text(e.get("uuid")?)?, e.get("parentUuid").and_then(text))))
-            .collect()
+    #[test]
+    fn the_first_session_names_the_host_and_its_latest_the_session() {
+        assert_eq!(Buffer::default().session(), None);
+        let bytes = doc(&[&session("a", "one"), &session("b", "theirs"), &session("a", "two")]);
+        let buffer = Buffer::new(&bytes);
+        let found = buffer.session().unwrap();
+        assert_eq!((found.by, found.device, found.native), ("a", "a-mac", "two"));
     }
 
     #[test]
-    fn overlapping_turns_join_into_one_chain_in_the_order_they_began() {
-        let (base, ta, tb) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let s = Uuid::new_v4();
-        let first = entries("a", base, vec![chained(s, "1", None), chained(s, "2", Some("1"))]);
-        // both resumed from "2", neither seeing the other
-        let a1 =
-            entries("a", ta, vec![json!({"type": "queue-operation"}), chained(s, "a1", Some("2"))]);
-        let b1 = entries("b", tb, vec![chained(s, "b1", Some("2")), chained(s, "b2", Some("b1"))]);
-        let a2 = entries("a", ta, vec![chained(s, "a2", Some("a1"))]);
-        let bytes = doc(&[
-            &start("a", base),
-            &first,
-            &end("a", base, Outcome::Done),
-            &start("a", ta),
-            &start("b", tb),
-            &b1,
-            &a1,
-            &end("b", tb, Outcome::Done),
-            &a2,
-            &end("a", ta, Outcome::Done),
-        ]);
-        let pair = |id: &str, parent: Option<&str>| (id.to_string(), parent.map(str::to_string));
-        let buffer = Buffer::new(&bytes);
-        assert_eq!(
-            chain(&buffer.files()),
-            vec![
-                pair("1", None),
-                pair("2", Some("1")),
-                pair("a1", Some("2")),
-                pair("a2", Some("a1")),
-                pair("b1", Some("a2")),
-                pair("b2", Some("b1")),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_turn_still_running_is_left_out_of_what_the_next_resumes() {
-        let (ta, tb) = (Uuid::new_v4(), Uuid::new_v4());
-        let s = Uuid::new_v4();
-        let a1 = entries("a", ta, vec![chained(s, "a1", None)]);
-        let b1 = entries("b", tb, vec![chained(s, "b1", None)]);
-        let bytes =
-            doc(&[&start("a", ta), &start("b", tb), &a1, &b1, &end("b", tb, Outcome::Done)]);
-        let buffer = Buffer::new(&bytes);
-        assert_eq!(chain(&buffer.files()), vec![("b1".to_string(), None)]);
-        assert_eq!(buffer.session_id(), Some(s));
-    }
-
-    #[test]
-    fn a_break_in_the_chain_is_kept() {
-        let (ta, tb) = (Uuid::new_v4(), Uuid::new_v4());
-        let s = Uuid::new_v4();
-        let a1 = entries("a", ta, vec![chained(s, "a1", None)]);
-        // a summary Claude Code starts the conversation over from
-        let b1 = entries("b", tb, vec![chained(s, "b1", None), chained(s, "b2", Some("b1"))]);
-        let bytes = doc(&[
-            &start("a", ta),
-            &a1,
-            &end("a", ta, Outcome::Done),
-            &start("b", tb),
-            &b1,
-            &end("b", tb, Outcome::Done),
-        ]);
-        let buffer = Buffer::new(&bytes);
-        assert_eq!(chain(&buffer.files())[1], ("b1".to_string(), None));
-    }
-
-    #[test]
-    fn files_gather_entries_across_turns_and_keep_subagents_apart() {
-        let (ta, tb) = (Uuid::new_v4(), Uuid::new_v4());
-        let session = Uuid::new_v4();
-        let one = entries("a", ta, vec![json!({"type": "mode"}), json!({"sessionId": session})]);
-        let sub = line(
-            "a",
-            Body::Entries {
-                turn: ta,
-                file: Some("s/subagents/agent-1.jsonl".into()),
-                entries: vec![json!({"n": "sub"})],
-            },
-        );
-        let two = entries("b", tb, vec![json!({"n": 3})]);
-        let bytes = doc(&[
-            &start("a", ta),
-            &one,
-            &sub,
-            &end("a", ta, Outcome::Done),
-            &start("b", tb),
-            &two,
-            &end("b", tb, Outcome::Done),
-        ]);
-        let buffer = Buffer::new(&bytes);
-        let files = buffer.files();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].0, None);
-        assert_eq!(files[0].1.len(), 3);
-        assert_eq!(files[1].0, Some("s/subagents/agent-1.jsonl"));
-        assert_eq!(buffer.session_id(), Some(session));
+    fn a_fork_says_where_it_came_from() {
+        let from = Uuid::new_v4();
+        let fork = line("a", Body::Fork { thread: from, through: None, seed: "before".into() });
+        let buffer = Buffer::new(&doc(&[&fork]));
+        assert_eq!(buffer.fork(), Some(Fork { thread: from, seed: "before" }));
+        assert_eq!(Buffer::default().fork(), None);
     }
 }

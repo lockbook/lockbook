@@ -1,13 +1,12 @@
 //! What a thread's lines show a reader. One line renders on its own, so a turn in progress and a
 //! thread followed from another device read the same.
 
-use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
-use serde_json::Value;
+use lb_rs::model::thread::{self, Body, Buffer, Checkout, Detail, Line, Outcome};
 use uuid::Uuid;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
-    /// Someone claimed the thread with a message.
+    /// Someone sent a message.
     Prompt { by: String, device: String, text: String, checkout: Option<Checkout> },
     /// The agent's words.
     Text(String),
@@ -25,72 +24,23 @@ pub fn items(line: &Line) -> Vec<Item> {
             text: prompt.clone(),
             checkout: checkout.clone(),
         }],
-        // a subagent's transcript is its own conversation; the session shows its result
-        Body::Entries { file: Some(_), .. } => vec![],
-        Body::Entries { entries, .. } => entries.iter().flat_map(entry_items).collect(),
+        // a subagent's work is its own conversation; the session shows its result
+        Body::Item { agent: Some(_), .. } => vec![],
+        Body::Item { item, .. } => match item {
+            thread::Item::Said { text, .. } => vec![Item::Text(text.clone())],
+            thread::Item::Call { name, title, .. } => {
+                vec![Item::Tool { name: name.clone(), summary: title.clone() }]
+            }
+            thread::Item::Subagent { title, .. } => {
+                vec![Item::Tool { name: "Task".into(), summary: title.clone() }]
+            }
+            _ => vec![],
+        },
         Body::End { outcome, detail, .. } => {
             vec![Item::End { by: line.by.clone(), outcome: *outcome, detail: detail.clone() }]
         }
+        Body::Fork { .. } | Body::Session { .. } => vec![],
     }
-}
-
-/// The parts of one Claude Code transcript entry worth showing. The format is Claude Code's own
-/// and not a promised one, so anything unrecognized shows nothing.
-fn entry_items(entry: &Value) -> Vec<Item> {
-    if entry.get("type").and_then(Value::as_str) != Some("assistant")
-        || entry.get("isSidechain").and_then(Value::as_bool) == Some(true)
-        // Claude Code's own filler, e.g. the reply it writes in for a turn that was stopped
-        || entry.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>")
-    {
-        return vec![];
-    }
-    let Some(blocks) = entry.pointer("/message/content").and_then(Value::as_array) else {
-        return vec![];
-    };
-    blocks
-        .iter()
-        .filter_map(|block| match block.get("type").and_then(Value::as_str)? {
-            "text" => {
-                let text = block.get("text")?.as_str()?.trim();
-                (!text.is_empty()).then(|| Item::Text(text.to_string()))
-            }
-            "tool_use" => Some(Item::Tool {
-                name: block.get("name")?.as_str()?.to_string(),
-                summary: block.get("input").map(tool_summary).unwrap_or_default(),
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The one argument that says what a tool call was about.
-fn tool_summary(input: &Value) -> String {
-    const KEYS: [&str; 9] = [
-        "file_path",
-        "path",
-        "command",
-        "pattern",
-        "query",
-        "url",
-        "description",
-        "prompt",
-        "skill",
-    ];
-    let value = KEYS
-        .iter()
-        .find_map(|key| input.get(key).and_then(Value::as_str))
-        .unwrap_or_default();
-    let mut line: String = value
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(100)
-        .collect();
-    if line.len() < value.len() {
-        line.push('…');
-    }
-    line
 }
 
 /// A turn as a reader follows it: the message, what the agent did, and what it answered.
@@ -105,7 +55,7 @@ pub struct TurnView {
     pub ended: Option<Ended>,
     /// The latest time any line of the turn was written.
     pub last_activity: i64,
-    /// The model that answered, as Claude Code names it, or the one asked for until it has.
+    /// The model that answered, as the harness names it, or the one asked for until it has.
     pub model: Option<String>,
     pub effort: Option<String>,
     /// The thinking, tool calls and passing remarks on the way to the answer, in order.
@@ -126,6 +76,8 @@ pub enum Step {
     Thought(String),
     Said(String),
     Tool(Tool),
+    /// Something that happened to the session, in a few words.
+    Note(String),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -135,8 +87,8 @@ pub struct Tool {
     /// What the call was about: a path, a command, a pattern.
     pub target: String,
     /// Lines an edit added and took away.
-    pub added: Option<usize>,
-    pub removed: Option<usize>,
+    pub added: Option<u32>,
+    pub removed: Option<u32>,
     /// Its result is in.
     pub done: bool,
     pub failed: bool,
@@ -190,11 +142,10 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
         .collect();
     let mut answered: Vec<bool> = vec![false; views.len()];
     for line in buffer.lines() {
-        let Body::Entries { turn, file: None, entries } = &line.body else { continue };
+        // a subagent's work stays behind the step that began it
+        let Body::Item { turn, agent: None, item } = &line.body else { continue };
         let Some(at) = views.iter().position(|view| view.id == *turn) else { continue };
-        for entry in entries {
-            answered[at] |= follow(&mut views[at], entry, answered[at]);
-        }
+        answered[at] |= follow(&mut views[at], item, answered[at]);
     }
     for view in &mut views {
         let said = view
@@ -216,125 +167,49 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
     views
 }
 
-/// Adds what `entry` shows to `view`. Returns whether the entry named the model that answered.
-fn follow(view: &mut TurnView, entry: &Value, answered: bool) -> bool {
-    fn text<'a>(value: &'a Value, at: &str) -> Option<&'a str> {
-        value.pointer(at).and_then(Value::as_str).map(str::trim)
-    }
-    if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
-    let blocks = entry.pointer("/message/content").and_then(Value::as_array);
-    match (text(entry, "/type"), blocks) {
-        (Some("user"), Some(blocks)) => {
-            for block in blocks {
-                if text(block, "/type") != Some("tool_result") {
-                    continue;
-                }
-                let id = text(block, "/tool_use_id").unwrap_or_default();
-                for step in &mut view.steps {
-                    if let Step::Tool(tool) = step
-                        && tool.id == id
-                    {
-                        tool.done = true;
-                        tool.failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
+/// Adds what `item` shows to `view`. Returns whether the item named the model that answered.
+fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
+    let tool = |id: &str, name: &str, target: &str| {
+        Step::Tool(Tool {
+            id: id.to_string(),
+            name: name.to_string(),
+            target: target.to_string(),
+            added: None,
+            removed: None,
+            done: false,
+            failed: false,
+        })
+    };
+    match item {
+        thread::Item::Said { text, model } => {
+            if !answered {
+                view.model = Some(model.clone());
+            }
+            view.steps.push(Step::Said(text.clone()));
+            return true;
+        }
+        thread::Item::Thought { text } => view.steps.push(Step::Thought(text.clone())),
+        thread::Item::Call { call, name, title } => view.steps.push(tool(call, name, title)),
+        thread::Item::Subagent { agent, title, .. } => view.steps.push(tool(agent, "Task", title)),
+        thread::Item::Result { call, ok, detail } => {
+            for step in &mut view.steps {
+                if let Step::Tool(tool) = step
+                    && tool.id == *call
+                {
+                    tool.done = true;
+                    tool.failed = !ok;
+                    if let Detail::Diff { added, removed, .. } = detail {
+                        tool.added = Some(*added);
+                        tool.removed = Some(*removed).filter(|removed| *removed > 0);
                     }
                 }
             }
-            false
         }
-        (Some("assistant"), Some(blocks)) => {
-            let model = text(entry, "/message/model");
-            if model == Some("<synthetic>") {
-                return false;
-            }
-            if let (false, Some(model)) = (answered, model) {
-                view.model = Some(model.to_string());
-            }
-            if let Some(effort) = text(entry, "/effort") {
-                view.effort = Some(effort.to_string());
-            }
-            let cwd = text(entry, "/cwd").unwrap_or_default();
-            for block in blocks {
-                let step = match text(block, "/type") {
-                    Some("thinking") => text(block, "/thinking")
-                        .filter(|thought| !thought.is_empty())
-                        .map(|thought| Step::Thought(thought.to_string())),
-                    Some("text") => text(block, "/text")
-                        .filter(|said| !said.is_empty())
-                        .map(|said| Step::Said(said.to_string())),
-                    Some("tool_use") => tool(block, cwd).map(Step::Tool),
-                    _ => None,
-                };
-                view.steps.extend(step);
-            }
-            model.is_some()
-        }
-        _ => false,
+        thread::Item::Compacted { .. } => view
+            .steps
+            .push(Step::Note("Summarized the conversation to make room".into())),
     }
-}
-
-fn tool(block: &Value, cwd: &str) -> Option<Tool> {
-    let name = block.get("name")?.as_str()?.to_string();
-    let input = block.get("input").unwrap_or(&Value::Null);
-    let text = |key: &str| input.get(key).and_then(Value::as_str);
-    let (added, removed) = match name.as_str() {
-        "Edit" => {
-            changed(text("old_string").unwrap_or_default(), text("new_string").unwrap_or_default())
-        }
-        "MultiEdit" => input
-            .get("edits")
-            .and_then(Value::as_array)
-            .map(|edits| {
-                edits.iter().fold((0, 0), |(added, removed), edit| {
-                    let part =
-                        |key: &str| edit.get(key).and_then(Value::as_str).unwrap_or_default();
-                    let (a, r) = changed(part("old_string"), part("new_string"));
-                    (added + a, removed + r)
-                })
-            })
-            .unwrap_or_default(),
-        "Write" => (text("content").unwrap_or_default().lines().count(), 0),
-        _ => (0, 0),
-    };
-    let edits = matches!(name.as_str(), "Edit" | "MultiEdit" | "Write");
-    let mut target = tool_summary(input);
-    // a path inside the folder the turn ran in reads better from there
-    if let Some(inside) = target
-        .strip_prefix(cwd)
-        .and_then(|rest| rest.strip_prefix('/'))
-        && !cwd.is_empty()
-    {
-        target = inside.to_string();
-    }
-    Some(Tool {
-        id: block
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        name,
-        target,
-        added: edits.then_some(added),
-        removed: (edits && removed > 0).then_some(removed),
-        done: false,
-        failed: false,
-    })
-}
-
-/// How many lines replacing `old` with `new` adds and takes away, not counting the lines the
-/// two begin and end with alike.
-fn changed(old: &str, new: &str) -> (usize, usize) {
-    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
-    let same = |a: (&&str, &&str)| a.0 == a.1;
-    let head = old.iter().zip(&new).take_while(|&a| same(a)).count();
-    let tail = old[head..]
-        .iter()
-        .rev()
-        .zip(new[head..].iter().rev())
-        .take_while(|&a| same(a))
-        .count();
-    (new.len() - head - tail, old.len() - head - tail)
+    false
 }
 
 /// A model as people call it: `claude-sonnet-5-5` is "Sonnet 5.5".
@@ -378,46 +253,32 @@ pub fn duration(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn line(body: Body) -> Line {
         Line { id: Uuid::new_v4(), ts: 0, by: "a".into(), device: "d".into(), body }
     }
 
-    #[test]
-    fn shows_text_and_tools_and_skips_the_rest() {
-        let entries = vec![
-            json!({"type": "attachment", "content": "noise"}),
-            json!({"type": "user", "message": {"role": "user", "content": "hi"}}),
-            json!({"type": "assistant", "message": {"content": [
-                {"type": "thinking", "thinking": "hm"},
-                {"type": "text", "text": " hello \n"},
-                {"type": "tool_use", "name": "Bash", "input": {"command": "ls\npwd"}},
-            ]}}),
-            json!({"type": "assistant", "isSidechain": true, "message": {"content": [
-                {"type": "text", "text": "subagent chatter"},
-            ]}}),
-            json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [
-                {"type": "text", "text": "No response requested."},
-            ]}}),
-        ];
-        let shown = items(&line(Body::Entries { turn: Uuid::new_v4(), file: None, entries }));
-        assert_eq!(
-            shown,
-            vec![
-                Item::Text("hello".into()),
-                Item::Tool { name: "Bash".into(), summary: "ls…".into() },
-            ]
-        );
+    fn call(id: &str, name: &str, title: &str) -> thread::Item {
+        thread::Item::Call { call: id.into(), name: name.into(), title: title.into() }
+    }
+
+    fn said(text: &str) -> thread::Item {
+        thread::Item::Said { text: text.into(), model: "claude-sonnet-5-5".into() }
     }
 
     #[test]
-    fn subagent_files_show_nothing() {
-        let entries = vec![json!({"type": "assistant", "message": {"content": [
-            {"type": "text", "text": "inner"},
-        ]}})];
-        let file = Some("s/subagents/agent-1.jsonl".to_string());
-        assert!(items(&line(Body::Entries { turn: Uuid::new_v4(), file, entries })).is_empty());
+    fn a_line_shows_text_and_tools_and_skips_the_rest() {
+        let turn = Uuid::new_v4();
+        let shown = |agent: Option<&str>, item| {
+            items(&line(Body::Item { turn, agent: agent.map(str::to_string), item }))
+        };
+        assert_eq!(shown(None, said("hello")), vec![Item::Text("hello".into())]);
+        assert_eq!(
+            shown(None, call("t", "Bash", "ls")),
+            vec![Item::Tool { name: "Bash".into(), summary: "ls".into() }]
+        );
+        assert!(shown(None, thread::Item::Thought { text: "hm".into() }).is_empty());
+        assert!(shown(Some("t"), said("subagent chatter")).is_empty());
     }
 
     #[test]
@@ -431,27 +292,33 @@ mod tests {
                 prompt: "fix it".into(),
                 checkout: None,
                 model: Some("sonnet".into()),
-                effort: None,
+                effort: Some("high".into()),
             })
         });
-        let assistant = |content: Value| {
-            json!({"type": "assistant", "cwd": "/work/repo", "effort": "high",
-                "message": {"model": "claude-sonnet-5-5", "content": content}})
+        let diff = Detail::Diff {
+            path: "src/lib.rs".into(),
+            added: 2,
+            removed: 1,
+            patch: String::new(),
+            clipped: false,
         };
-        let entries = vec![
-            assistant(json!([{"type": "thinking", "thinking": "Looking at the claim.\n\n"}])),
-            assistant(json!([{"type": "text", "text": "I'll read it first."}])),
-            assistant(json!([{"type": "tool_use", "id": "t1", "name": "Read",
-                "input": {"file_path": "/work/repo/src/lib.rs"}}])),
-            json!({"type": "user", "message": {"content": [
-                {"type": "tool_result", "tool_use_id": "t1", "content": "…"}]}}),
-            assistant(json!([{"type": "tool_use", "id": "t2", "name": "Edit", "input": {
-                "file_path": "/work/repo/src/lib.rs",
-                "old_string": "a\nb\nc", "new_string": "a\nx\ny\nc"}}])),
-            assistant(json!([{"type": "text", "text": "Fixed."}])),
-            assistant(json!([{"type": "text", "text": "It now uses server order."}])),
+        let result = |id: &str, ok, detail| thread::Item::Result { call: id.into(), ok, detail };
+        let work = [
+            (None, thread::Item::Thought { text: "Looking at the claim.".into() }),
+            (None, said("I'll read it first.")),
+            (None, call("t1", "Read", "src/lib.rs")),
+            (None, result("t1", true, Detail::None)),
+            (None, call("t2", "Edit", "src/lib.rs")),
+            (None, result("t2", true, diff)),
+            (None, call("t3", "Bash", "cargo test")),
+            (Some("t9"), said("a subagent's aside")),
+            (None, thread::Item::Compacted { before: None }),
+            (None, said("Fixed.")),
+            (None, said("It now uses server order.")),
         ];
-        buffer.push(line(Body::Entries { turn, file: None, entries }));
+        for (agent, item) in work {
+            buffer.push(line(Body::Item { turn, agent: agent.map(str::to_string), item }));
+        }
         buffer.push(Line {
             ts: 73_000,
             ..line(Body::End { turn, outcome: Outcome::Done, detail: None })
@@ -463,11 +330,11 @@ mod tests {
         assert_eq!(view.effort.as_deref(), Some("high"));
         assert_eq!(view.answer, "Fixed.\n\nIt now uses server order.");
         assert_eq!(view.ended.as_ref().map(|e| e.at - view.started), Some(72_000));
-        let tool = |id: &str, name: &str, added, removed, done| {
+        let tool = |id: &str, name: &str, target: &str, added, removed, done| {
             Step::Tool(Tool {
                 id: id.into(),
                 name: name.into(),
-                target: "src/lib.rs".into(),
+                target: target.into(),
                 added,
                 removed,
                 done,
@@ -479,8 +346,10 @@ mod tests {
             vec![
                 Step::Thought("Looking at the claim.".into()),
                 Step::Said("I'll read it first.".into()),
-                tool("t1", "Read", None, None, true),
-                tool("t2", "Edit", Some(2), Some(1), false),
+                tool("t1", "Read", "src/lib.rs", None, None, true),
+                tool("t2", "Edit", "src/lib.rs", Some(2), Some(1), true),
+                tool("t3", "Bash", "cargo test", None, None, false),
+                Step::Note("Summarized the conversation to make room".into()),
             ]
         );
         let verbs: Vec<&str> = view
@@ -491,7 +360,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(verbs, vec!["Read", "Editing"]);
+        assert_eq!(verbs, vec!["Read", "Edited", "Running"]);
     }
 
     #[test]

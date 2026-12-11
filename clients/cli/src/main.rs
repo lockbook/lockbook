@@ -296,13 +296,13 @@ fn run() -> CliResult<()> {
                 )
         )
         .subcommand(
-            Command::name("thread").description("share a Claude Code session: each message runs on its sender's device")
+            Command::name("thread").description("a Claude Code session others can follow and fork: its messages run on the device that began it")
                 .subcommand(
                     Command::name("send").description("send a message to a thread and run the turn here, with your Claude Code; creates the thread if it does not exist")
                         .input(Arg::str("target").description("lockbook file path or ID of a .thread document")
                             .completor(|prompt| input::file_completor(prompt, None)))
                         .input(Arg::str("message"))
-                        .input(Flag::<PathBuf>::new("dir").description("the folder Claude Code works in, e.g. --dir=~/code/project; the current folder if not given"))
+                        .input(Flag::<PathBuf>::new("dir").description("the folder a new thread's session works in, e.g. --dir=~/code/project; the current folder if not given"))
                         .input(Flag::<String>::new("model").description("the model to run this turn with; your Claude Code default if not given"))
                         .input(Flag::<String>::new("effort").description("how hard the model thinks this turn, e.g. --effort=high; your Claude Code default if not given"))
                         .input(Flag::<String>::new("permission-mode").description("Claude Code's permission mode for this turn, e.g. --permission-mode=acceptEdits; your Claude Code default if not given"))
@@ -316,6 +316,12 @@ fn run() -> CliResult<()> {
                             .completor(|prompt| input::file_completor(prompt, None)))
                         .input(Flag::bool("follow").description("keep printing as turns run, on any device"))
                         .handler(|target, follow| thread::show(target.get(), follow.get()))
+                )
+                .subcommand(
+                    Command::name("fork").description("begin a new thread from another's record, to continue it on this device")
+                        .input(Arg::str("target").description("lockbook file path or ID of a .thread document")
+                            .completor(|prompt| input::file_completor(prompt, None)))
+                        .handler(|target| thread::fork(target.get()))
                 )
         )
         .subcommand(

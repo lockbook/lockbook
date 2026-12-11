@@ -1,22 +1,22 @@
-//! Runs turns on a thread: a Claude Code session several people share through a `.thread`
-//! document (see [`lb_rs::model::thread`]).
+//! Runs turns on a thread: a coding agent's session kept as a `.thread` document others can
+//! follow and fork (see [`lb_rs::model::thread`]).
 //!
-//! [`send`] is the whole of it. A message is always run by the device that sent it, with the
-//! Claude Code installed and signed in there: the device resumes the session from the turns that
-//! have ended, and appends what Claude Code writes as it goes, so anyone following the thread
-//! sees the turn unfold. Nothing waits: two people's turns can run at once, each blind to the
-//! other, and the next turn resumes from both.
+//! [`send`] runs a turn. The session is Claude Code's own, on the device that began it, and only
+//! that device sends: it resumes the session, and writes what Claude Code does into the thread
+//! as it goes, so anyone following sees the turn unfold. [`fork`] is how anyone else continues.
 
 mod claude;
+mod fork;
 pub mod render;
 
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::errors::LbErr;
-use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome, Turn};
+use lb_rs::model::thread::{Body, Buffer, Checkout, Item, Line, Outcome};
 
 pub use claude::find as find_claude;
+pub use fork::{fork, seed};
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -64,15 +64,13 @@ impl From<std::io::Error> for Error {
 pub struct Options {
     /// The Claude Code to run.
     pub claude: PathBuf,
-    /// The folder the turn works in: this device's checkout of the project.
+    /// The folder a new session works in. A session already begun stays in its own.
     pub dir: PathBuf,
     /// What this device is called in the thread.
     pub device: String,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
-    /// Where sessions are written out for Claude Code to resume.
-    pub cache: PathBuf,
 }
 
 impl Options {
@@ -84,7 +82,6 @@ impl Options {
             model: None,
             effort: None,
             permission_mode: None,
-            cache: std::env::temp_dir().join("lockbook-threads"),
         }
     }
 }
@@ -108,7 +105,7 @@ pub fn device_name() -> String {
 pub enum Event {
     /// A line this device added to the thread.
     Line(Line),
-    /// The part of the reply being written now, in full so far. The entry that will hold it
+    /// The part of the reply being written now, in full so far. The item that will hold it
     /// arrives as a [`Event::Line`] once it's `done`.
     Writing(Writing),
 }
@@ -123,48 +120,64 @@ pub struct Writing {
 }
 
 /// Sends `prompt` to the thread and runs the turn on this device, returning how it ended. `stop`
-/// resolving ends it early. Works from what this device has of the thread where the server can't
-/// be reached; the turn joins the others' when it can.
+/// resolving ends it early. Only the thread's host may: anyone else gets [`Error::Thread`], and
+/// can [`fork`]. Works from what this device has of the thread where the server can't be reached.
 pub async fn send<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, prompt: &str, opts: &Options, mut on_event: impl FnMut(Event),
     stop: impl Future<Output = ()>,
 ) -> Result<Outcome, Error> {
     let me = Me { by: lb.get_account()?.username.clone(), device: opts.device.clone() };
-    let checkout = checkout(&opts.dir);
     let mut stop = pin!(stop);
 
     let _ = sync(lb).await;
     let buffer = read(lb, thread).await?;
+    let session = buffer.session();
+    if let Some(s) = &session
+        && (s.by != me.by || s.device != me.device)
+    {
+        return Err(Error::Thread(format!(
+            "This thread's session is on {}'s device {}. Fork it to continue here.",
+            s.by, s.device
+        )));
+    }
+    // a session stays in the folder it began in, which is where Claude Code keeps it
+    let dir = session
+        .as_ref()
+        .map_or(opts.dir.clone(), |s| PathBuf::from(s.cwd));
+    let mut native = session.as_ref().map(|s| s.native.to_string());
+    let fresh = Uuid::new_v4().to_string();
+    // a fork's agent begins from the record of the thread it came from
+    let told = match (&session, buffer.fork()) {
+        (None, Some(fork)) => format!("{}\n\n{prompt}", fork.seed),
+        _ => prompt.to_string(),
+    };
+
     let turn = Uuid::new_v4();
     let start = me.line(Body::Start {
         turn,
         prompt: prompt.to_string(),
-        checkout: checkout.clone(),
+        checkout: checkout(&dir),
         model: opts.model.clone(),
         effort: opts.effort.clone(),
     });
     append(lb, thread, &start).await?;
     on_event(Event::Line(start));
 
-    // run the turn. Entries are saved as they arrive; pushing them happens alongside, so a slow
+    // run the turn. Lines are saved as they arrive; pushing them happens alongside, so a slow
     // network holds up neither Claude Code nor the save
-    let previous = buffer.turns().into_iter().rev().find(|t| !t.is_open());
-    let prompt = compose(&me, checkout.as_ref(), previous.as_ref(), prompt);
-    let started = match claude::materialize(&opts.cache, thread, &buffer) {
-        Ok(resume) => {
-            claude::spawn(claude::Spawn {
-                claude: &opts.claude,
-                dir: &opts.dir,
-                resume: resume.as_deref(),
-                model: opts.model.as_deref(),
-                effort: opts.effort.as_deref(),
-                permission_mode: opts.permission_mode.as_deref(),
-                prompt: &prompt,
-            })
-            .await
-        }
-        Err(err) => Err(err),
-    };
+    let started = claude::spawn(claude::Spawn {
+        claude: &opts.claude,
+        dir: &dir,
+        session: match &native {
+            Some(native) => claude::Session::Resume(native),
+            None => claude::Session::New(&fresh),
+        },
+        model: opts.model.as_deref(),
+        effort: opts.effort.as_deref(),
+        permission_mode: opts.permission_mode.as_deref(),
+        prompt: &told,
+    })
+    .await;
     let mut running = match started {
         Ok(running) => running,
         Err(err) => {
@@ -192,8 +205,7 @@ pub async fn send<S: Server, D: LocalDocuments>(
         }
     };
     let turning = async {
-        let mut files = claude::Files::default();
-        let mut slim = claude::Slim::default();
+        let mut import = claude::Import::default();
         let mut writing: Option<Writing> = None;
         let mut result = None;
         let stopped = loop {
@@ -202,23 +214,34 @@ pub async fn send<S: Server, D: LocalDocuments>(
                 line = running.stdout.next_line() => line?,
             };
             let Some(line) = line else { break false };
-            match claude::frame(&line) {
-                claude::Frame::Mirror { file_path, entries } => {
-                    let file = files.name(&file_path);
-                    let entries = slim.apply(entries);
-                    if entries.is_empty() {
-                        continue;
+            let bodies = match import.frame(&line) {
+                // the session is real once Claude Code says so, and the thread's from then on
+                claude::Frame::Init { session, cwd } if native.as_ref() != Some(&session) => {
+                    native = Some(session.clone());
+                    vec![Body::Session { harness: claude::HARNESS.into(), native: session, cwd }]
+                }
+                claude::Frame::Items(items) => {
+                    // Claude Code sends a part's item ahead of saying the part has ended, so
+                    // the item is what ends the writing: left to the end, the reader would
+                    // see the part twice till then
+                    let written = |(agent, item): &(Option<String>, Item)| {
+                        agent.is_none() && matches!(item, Item::Thought { .. } | Item::Said { .. })
+                    };
+                    if items.iter().any(written)
+                        && let Some(whole) = writing.take()
+                    {
+                        on_event(Event::Writing(Writing { done: true, ..whole }));
                     }
-                    let line = me.line(Body::Entries { turn, file, entries });
-                    append(lb, thread, &line).await?;
-                    on_event(Event::Line(line));
-                    dirty.notify_one();
+                    items
+                        .into_iter()
+                        .map(|(agent, item)| Body::Item { turn, agent, item })
+                        .collect()
                 }
                 claude::Frame::Stream(part) => {
                     match part {
                         claude::Stream::Begin { thinking } => {
                             writing =
-                                Some(Writing { turn, thinking, text: String::new(), done: false })
+                                Some(Writing { turn, thinking, text: String::new(), done: false });
                         }
                         claude::Stream::More(more) => {
                             if let Some(writing) = &mut writing {
@@ -231,23 +254,40 @@ pub async fn send<S: Server, D: LocalDocuments>(
                             }
                         }
                     }
+                    // with nothing being written there's nothing to report: a tool call's
+                    // part ends too, as does one whose item has already come
                     if let Some(writing) = &writing {
                         on_event(Event::Writing(writing.clone()));
                     }
+                    writing = writing.filter(|writing| !writing.done);
+                    vec![]
                 }
-                claude::Frame::Result { is_error, text } => result = Some((is_error, text)),
-                claude::Frame::Other => {}
+                claude::Frame::Result { is_error, text } => {
+                    result = Some((is_error, text));
+                    vec![]
+                }
+                claude::Frame::Init { .. } | claude::Frame::Other => vec![],
+            };
+            for body in bodies {
+                let line = me.line(body);
+                append(lb, thread, &line).await?;
+                on_event(Event::Line(line));
+                dirty.notify_one();
             }
         };
         let (outcome, detail) = if stopped {
-            running.kill().await;
+            running.stop().await;
             (Outcome::Stopped, None)
         } else {
             let (succeeded, stderr) = running.finish().await?;
             match result {
                 Some((false, _)) if succeeded => (Outcome::Done, None),
-                Some((_, text)) => (Outcome::Failed, text),
-                None => (Outcome::Failed, Some(tail(&stderr, 2000))),
+                // why, as Claude Code put it where it did, and else what it left on stderr
+                failed => {
+                    let said = failed.and_then(|(is_error, text)| text.filter(|_| is_error));
+                    let stderr = claude::tail(&stderr, 2000).0;
+                    (Outcome::Failed, said.or(Some(stderr).filter(|left| !left.is_empty())))
+                }
             }
         };
         Ok::<_, Error>((outcome, detail))
@@ -302,9 +342,8 @@ async fn push<S: Server, D: LocalDocuments>(lb: &Lb<S, D>, thread: Uuid) -> Resu
     Err(Error::Thread("the thread kept changing locally and couldn't be pushed".into()))
 }
 
-/// Syncs, trying again where it fails. Two devices pushing the same thread at once is the
-/// ordinary case here, and the server turns the later one away to pull the other's lines first.
-async fn sync<S: Server, D: LocalDocuments>(lb: &Lb<S, D>) -> Result<(), Error> {
+/// Syncs, trying again where it fails.
+pub(crate) async fn sync<S: Server, D: LocalDocuments>(lb: &Lb<S, D>) -> Result<(), Error> {
     let mut attempts = 0;
     loop {
         match lb.sync().await {
@@ -318,13 +357,13 @@ async fn sync<S: Server, D: LocalDocuments>(lb: &Lb<S, D>) -> Result<(), Error> 
     }
 }
 
-struct Me {
-    by: String,
-    device: String,
+pub(crate) struct Me {
+    pub(crate) by: String,
+    pub(crate) device: String,
 }
 
 impl Me {
-    fn line(&self, body: Body) -> Line {
+    pub(crate) fn line(&self, body: Body) -> Line {
         Line {
             id: Uuid::new_v4(),
             ts: now(),
@@ -360,116 +399,4 @@ fn checkout(dir: &Path) -> Option<Checkout> {
         branch: git(&["rev-parse", "--abbrev-ref", "HEAD"])?,
         dirty: !git(&["status", "--porcelain"])?.is_empty(),
     })
-}
-
-fn describe(checkout: Option<&Checkout>) -> String {
-    match checkout {
-        Some(c) if c.dirty => format!("{} at {} with uncommitted changes", c.branch, c.commit),
-        Some(c) => format!("{} at {}", c.branch, c.commit),
-        None => "no git checkout".into(),
-    }
-}
-
-/// What Claude Code is given as the user's message: who is speaking, and where the code stands
-/// if this turn isn't picking up where the last one left it. The session is one conversation,
-/// but each turn's edits stay on the device that made them until they're pushed and pulled.
-fn compose(me: &Me, checkout: Option<&Checkout>, previous: Option<&Turn>, prompt: &str) -> String {
-    let mut message = String::new();
-    if let Some(previous) = previous {
-        let moved = previous.start.device != me.device || previous.start.by != me.by;
-        if moved || previous.checkout != checkout {
-            message.push_str(&format!(
-                "<thread-note>\nThe previous turn of this shared thread was run by {} on {} ({}). \
-                 This turn is run by {} on {} ({}). Each device has its own copy of the files: \
-                 changes made in earlier turns may not be present here, and paths from earlier \
-                 turns may not exist. Check before relying on them.\n</thread-note>\n\n",
-                previous.start.by,
-                previous.start.device,
-                describe(previous.checkout),
-                me.by,
-                me.device,
-                describe(checkout),
-            ));
-        }
-    }
-    message.push_str(&format!("[{}]: {prompt}", me.by));
-    message
-}
-
-/// The last `max` characters of `text`.
-fn tail(text: &str, max: usize) -> String {
-    let text = text.trim();
-    let skip = text.chars().count().saturating_sub(max);
-    text.chars().skip(skip).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn me() -> Me {
-        Me { by: "travis".into(), device: "travis-mac".into() }
-    }
-
-    fn start(by: &str, device: &str, checkout: Option<Checkout>) -> Line {
-        Line {
-            id: Uuid::new_v4(),
-            ts: 0,
-            by: by.into(),
-            device: device.into(),
-            body: Body::Start {
-                turn: Uuid::new_v4(),
-                prompt: "p".into(),
-                checkout,
-                model: None,
-                effort: None,
-            },
-        }
-    }
-
-    fn at(commit: &str) -> Option<Checkout> {
-        Some(Checkout { branch: "main".into(), commit: commit.into(), dirty: false })
-    }
-
-    fn previous(buffer: &Buffer) -> Option<Turn<'_>> {
-        buffer.turns().into_iter().next()
-    }
-
-    #[test]
-    fn a_message_says_who_sent_it() {
-        assert_eq!(compose(&me(), None, None, "hello"), "[travis]: hello");
-    }
-
-    #[test]
-    fn continuing_on_the_same_device_and_commit_needs_no_note() {
-        let mut buffer = Buffer::default();
-        buffer.push(start("travis", "travis-mac", at("abc")));
-        let message = compose(&me(), at("abc").as_ref(), previous(&buffer).as_ref(), "hello");
-        assert_eq!(message, "[travis]: hello");
-    }
-
-    #[test]
-    fn a_turn_on_another_device_is_told_the_files_may_differ() {
-        let mut buffer = Buffer::default();
-        buffer.push(start("parth", "parth-mac", at("abc")));
-        let message = compose(&me(), at("def").as_ref(), previous(&buffer).as_ref(), "hello");
-        assert!(message.starts_with("<thread-note>"));
-        assert!(message.contains("run by parth on parth-mac (main at abc)"));
-        assert!(message.contains("run by travis on travis-mac (main at def)"));
-        assert!(message.ends_with("[travis]: hello"));
-    }
-
-    #[test]
-    fn a_moved_checkout_on_the_same_device_gets_the_note_too() {
-        let mut buffer = Buffer::default();
-        buffer.push(start("travis", "travis-mac", at("abc")));
-        let message = compose(&me(), at("def").as_ref(), previous(&buffer).as_ref(), "hello");
-        assert!(message.starts_with("<thread-note>"));
-    }
-
-    #[test]
-    fn tail_keeps_the_end() {
-        assert_eq!(tail("  abcdef \n", 3), "def");
-        assert_eq!(tail("ab", 3), "ab");
-    }
 }

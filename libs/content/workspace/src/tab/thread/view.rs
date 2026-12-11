@@ -18,6 +18,7 @@ use crate::style::{
     Radius, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole, context_menu, paint_plate, phosphor,
     phosphor_font_id, place_at, sense_click, tip_card_placed, tip_text,
 };
+use crate::tab::ExtendedOutput as _;
 use crate::theme::palette_v2::Palette;
 use crate::widgets::GlyphonLabel;
 use crate::widgets::glyphon_label::TextOverflow;
@@ -83,6 +84,11 @@ impl Thread {
     pub fn show(&mut self, ui: &mut Ui) {
         self.pump();
         self.pump_folder();
+        if let Some(forked) = self.pump_fork() {
+            ui.ctx().open_file(forked, true);
+        }
+        let host = self.host();
+        let elsewhere = matches!(host, Host::Elsewhere { .. });
 
         let t = ui.ctx().get_lb_theme();
         let now = Local::now().timestamp_millis();
@@ -97,7 +103,7 @@ impl Thread {
         // the message box takes its keys before anything is laid out, so it grows this frame
         let composer_id = self.salt.with("thread_composer");
         let mut send = false;
-        if !self.embedded {
+        if !self.embedded && !elsewhere {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
@@ -121,7 +127,10 @@ impl Thread {
             .composer
             .measure_height(text_width)
             .clamp(self.composer.row_height(), BOX_TEXT_MAX);
-        let box_height = BOX_PAD + text_height + Space::Sm.pts() + TOOLBAR + Space::Sm.pts();
+        let box_height = match elsewhere {
+            true => Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
+            false => BOX_PAD + text_height + Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
+        };
         let box_rect = Rect::from_min_size(
             pos2(lay.left, full.bottom() - EDGE - box_height),
             vec2(lay.width, box_height),
@@ -141,8 +150,13 @@ impl Thread {
             let notes =
                 Rect::from_min_size(pos2(lay.left, turns.bottom()), vec2(lay.width, notes_height));
             self.show_notes(ui, &t, notes);
-            self.show_box(ui, &t, box_rect, text_height, composer_id, send);
-            self.composer.show_completions(ui);
+            match host {
+                Host::Elsewhere { by, device } => self.show_fork(ui, &t, box_rect, &by, &device),
+                _ => {
+                    self.show_box(ui, &t, box_rect, text_height, composer_id, send);
+                    self.composer.show_completions(ui);
+                }
+            }
         }
     }
 
@@ -161,9 +175,33 @@ impl Thread {
                         let origin = ui.cursor().min;
                         let mut areas = Vec::new();
                         let mut y = origin.y + TURN_GAP;
-                        if self.rows.is_empty() {
-                            let hint = "Send a message to start. Each turn runs on its sender's \
-                                        device, and everyone with the thread sees it.";
+                        if let Some((from, name)) = &self.forked_from {
+                            let name = name.as_deref().unwrap_or("another thread");
+                            let text = format!(
+                                "Forked from {name}. The agent here starts from a record of it."
+                            );
+                            let note = GlyphonLabel::new(&text, t.neutral_fg_secondary())
+                                .font_size(TRACE_SIZE)
+                                .max_width(lay.width)
+                                .build(ui.ctx());
+                            let rect = Rect::from_min_size(pos2(lay.left, y), note.size);
+                            let resp = ui.interact(
+                                rect,
+                                self.salt.with("thread_forked_from"),
+                                sense_click(),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                ui.ctx().open_file(*from, true);
+                            }
+                            note.paint(ui.painter(), rect.min);
+                            y = rect.bottom() + TURN_GAP;
+                        } else if self.rows.is_empty() {
+                            let hint = "Send a message to start a session on this device. \
+                                        Anyone with the thread can follow it, and fork it to \
+                                        continue on theirs.";
                             let hint = GlyphonLabel::new(hint, t.neutral_fg_secondary())
                                 .role(TypeRole::Body)
                                 .max_width(lay.width)
@@ -276,7 +314,9 @@ impl Thread {
         let send_rect = Rect::from_min_size(pos2(bar.right() - TOOLBAR, bar.top()), side);
         let stop_rect = send_rect.translate(vec2(-TOOLBAR - Space::Xs.pts(), 0.0));
         let running = self.run.is_some();
-        let can_send = typed && self.prefs.dir.is_some();
+        let dir = self.dir();
+        let begun = self.buffer.session().is_some();
+        let can_send = typed && dir.is_some();
 
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
@@ -290,7 +330,7 @@ impl Thread {
                 .layout_no_wrap(phosphor::ARROW_UP.into(), phosphor_font_id(15.0), ink);
         ui.painter()
             .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
-        let tip = match (self.prefs.dir.is_some(), running) {
+        let tip = match (dir.is_some(), running) {
             (false, _) => "Choose a folder for turns to run in first",
             (true, true) => "Send when my turn ends",
             (true, false) => "Send",
@@ -317,7 +357,7 @@ impl Thread {
         let pickers =
             Rect::from_min_max(bar.min, pos2(stop_rect.left() - Space::Sm.pts(), bar.max.y));
         let prefs = self.prefs.clone();
-        let folder = prefs.dir.as_ref().map(|dir| {
+        let folder = dir.as_ref().map(|dir| {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
@@ -327,14 +367,18 @@ impl Thread {
             let ink = if folder.is_some() { t.neutral_fg_secondary() } else { t.accent() };
             let label = folder.as_deref().unwrap_or("Choose folder");
             let resp = chip(ui, t, Some(phosphor::FOLDER), label, ink);
-            let tip = match &prefs.dir {
-                Some(dir) => format!("My turns run in {}", dir.display()),
-                None => "The folder on this device that my turns run in".to_string(),
+            let tip = match &dir {
+                Some(dir) if begun => format!("This thread's session works in {}", dir.display()),
+                Some(dir) => format!("The session will work in {}", dir.display()),
+                None => "The folder on this device that the session works in".to_string(),
             };
             tip_text(ui.ctx(), &resp, tip);
             let choice = context_menu::show_click(&resp, t, |entries| {
-                entries.item(phosphor::FOLDER_OPEN, "Choose folder…", Pick::Folder);
-                entries.separator();
+                // a session stays in the folder it began in
+                if !begun {
+                    entries.item(phosphor::FOLDER_OPEN, "Choose folder…", Pick::Folder);
+                    entries.separator();
+                }
                 for (label, value) in PERMISSIONS {
                     let pick = Pick::Permission(value);
                     match prefs.permission.as_deref() == value {
@@ -407,6 +451,46 @@ impl Thread {
                 self.error = Some("Choose a folder for turns to run in.".into());
             }
         }
+    }
+}
+
+impl Thread {
+    /// What stands in for the message box where the session is another device's: whose it is,
+    /// and the way to continue from here.
+    fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
+        paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
+        let inner = rect.shrink2(vec2(BOX_PAD, Space::Sm.pts()));
+
+        let label = if self.forking.is_some() { "Forking…" } else { "Fork to continue here" };
+        let ink = t.neutral_bg();
+        let text = ui
+            .painter()
+            .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
+        let width = text.size().x + 2.0 * Space::Sm.pts();
+        let button =
+            Rect::from_min_size(pos2(inner.right() - width, inner.top()), vec2(width, TOOLBAR));
+        let resp = ui.interact(button, self.salt.with("thread_fork"), sense_click());
+        ui.painter()
+            .rect_filled(button, Radius::Control.corner(), t.neutral_fg());
+        ui.painter()
+            .galley(button.center() - text.size() / 2.0, text, ink);
+        tip_text(
+            ui.ctx(),
+            &resp,
+            "Begins a new thread on this device, whose agent starts from a record of this one",
+        );
+        if resp.clicked() {
+            self.fork();
+        }
+
+        let whose = format!("This session is on {by}'s {device}.");
+        let whose = GlyphonLabel::new(&whose, t.neutral_fg_secondary())
+            .font_size(TRACE_SIZE)
+            .max_width(button.left() - Space::Sm.pts() - inner.left())
+            .text_overflow(TextOverflow::EndEllipsis)
+            .build(ui.ctx());
+        let top = inner.center().y - whose.size.y / 2.0;
+        whose.paint(ui.painter(), pos2(inner.left(), top));
     }
 }
 
@@ -574,7 +658,9 @@ impl Turn<'_> {
             };
             for step in &view.steps {
                 match step {
-                    Step::Thought(text) | Step::Said(text) => prose(ui, text, &mut y),
+                    Step::Thought(text) | Step::Said(text) | Step::Note(text) => {
+                        prose(ui, text, &mut y)
+                    }
                     Step::Tool(tool) => {
                         y += self.tool(ui, tool, pos2(left, y), width) + Space::Sm.pts()
                     }
@@ -635,7 +721,7 @@ impl Turn<'_> {
         let mut x = at.x + verb.size.x + Space::Xs.pts();
         verb.paint(ui.painter(), at);
 
-        let count = |sign: char, n: Option<usize>, hue: Palette| {
+        let count = |sign: char, n: Option<u32>, hue: Palette| {
             let n = n.filter(|n| *n > 0)?;
             Some((format!("{sign}{n}"), t.fg().get_color(hue)))
         };
