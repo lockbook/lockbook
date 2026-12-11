@@ -215,7 +215,7 @@ pub fn printing(ctx: &egui::Context) -> bool {
 /// glyphon, or as [`PrintText`] while printing.
 pub fn paint_text(painter: &egui::Painter, rect: Rect, mut areas: Vec<TextBufferArea>) {
     let opacity = painter.opacity();
-    if opacity == 0.0 {
+    if opacity == 0.0 || areas.is_empty() {
         return;
     }
     if opacity < 1.0 {
@@ -271,9 +271,6 @@ impl egui_wgpu::CallbackTrait for GlyphonRendererCallback {
         }
 
         let pending: Vec<_> = std::mem::take(&mut r.layers[idx].pending);
-        if pending.is_empty() {
-            return Vec::new();
-        }
 
         let resolution = r.pending_resolution;
         let bufrefs: Vec<_> = pending.iter().map(|b| b.buffer.read().unwrap()).collect();
