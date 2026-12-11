@@ -596,6 +596,22 @@ fn active_popup_key() -> Id {
     Id::unique("desktop_ds_active_popup")
 }
 
+fn sync_popover_open_key() -> Id {
+    Id::unique("desktop_ds_sync_popover_open")
+}
+
+/// Mirror whether the Sync & Storage popover is open into egui temp data so
+/// [`is_any_popup_open`] suppresses tooltips and background row hover behind it.
+pub fn set_sync_popover_open(ctx: &Context, open: bool) {
+    ctx.data_mut(|d| {
+        if open {
+            d.insert_temp(sync_popover_open_key(), true);
+        } else {
+            d.remove_temp::<bool>(sync_popover_open_key());
+        }
+    });
+}
+
 /// Open (or reposition) a popup menu keyed by `id` at screen coordinate `anchor`.
 pub fn open_popup(ctx: &Context, id: Id, anchor: Pos2) {
     open_popup_with_trigger(ctx, id, anchor, None);
@@ -661,8 +677,11 @@ pub fn is_popup_open(ctx: &Context, id: Id) -> bool {
 }
 
 pub fn is_any_popup_open(ctx: &Context) -> bool {
-    ctx.data(|d| d.get_temp::<ActivePopup>(active_popup_key()))
-        .is_some()
+    ctx.data(|d| {
+        d.get_temp::<ActivePopup>(active_popup_key()).is_some()
+            || d.get_temp::<bool>(sync_popover_open_key()).unwrap_or(false)
+    }) || crate::components::domain::object_bar::is_any_info_popover_open(ctx)
+        || crate::components::domain::attachments::is_any_popover_open(ctx)
 }
 
 /// Render the popup menu for `id` if it is the currently active popup, returning
@@ -1119,5 +1138,39 @@ mod tests {
                 "kit::file_row::peer_hue must match username_color for {name:?}"
             );
         }
+    }
+
+    #[test]
+    fn is_any_popup_open_includes_info_attachments_and_sync_popovers() {
+        let ctx = Context::default();
+        let file_id = Uuid::new_v4();
+        assert!(!is_any_popup_open(&ctx));
+
+        // Info popover (`object_bar`)
+        crate::components::domain::object_bar::toggle_info_popover(&ctx, file_id);
+        assert!(
+            is_any_popup_open(&ctx),
+            "is_any_popup_open must be true while Object Bar Info popover is open"
+        );
+        crate::components::domain::object_bar::close_info_popover(&ctx);
+        assert!(!is_any_popup_open(&ctx));
+
+        // Attachments popover (`attachments`)
+        crate::components::domain::attachments::toggle_popover(&ctx, file_id);
+        assert!(
+            is_any_popup_open(&ctx),
+            "is_any_popup_open must be true while Attachments popover is open"
+        );
+        crate::components::domain::attachments::close_popover(&ctx);
+        assert!(!is_any_popup_open(&ctx));
+
+        // Sync popover (`footer`)
+        set_sync_popover_open(&ctx, true);
+        assert!(
+            is_any_popup_open(&ctx),
+            "is_any_popup_open must be true while Sync popover is open"
+        );
+        set_sync_popover_open(&ctx, false);
+        assert!(!is_any_popup_open(&ctx));
     }
 }

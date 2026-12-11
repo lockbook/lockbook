@@ -334,14 +334,13 @@ pub fn show(
     // 5) Pin toggle (active documents & non-root folders in Files).
     if let Some(id) = meta.id.filter(|_| !meta.is_root && meta.in_files && !meta.is_archived) {
         let kbd = keymap.label(CommandId::FilePin);
-        let mut btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PUSH_PIN)
+        let btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PUSH_PIN)
             .style(ds.btn)
             .size(ButtonSize::Compact)
             .ground(SurfaceGround::Canvas)
+            .selected(meta.pinned)
+            .icon_morph(true)
             .id(ui.make_persistent_id("obj_pin_btn"));
-        if meta.pinned {
-            btn = btn.icon_tint(ds.cs.warning().text_low());
-        }
         let (_, resp) = show_bar_button(
             ui,
             ds,
@@ -411,6 +410,7 @@ pub fn show(
                     .size(ButtonSize::Compact)
                     .ground(SurfaceGround::Canvas)
                     .selected(open)
+                    .icon_morph(true)
                     .id(ui.make_persistent_id("obj_share_info_btn")),
                 "Share & info",
                 None,
@@ -746,14 +746,20 @@ fn show_bar_button(
     (slot, resp)
 }
 
+fn avatar_colors(ds: &DesktopDs, name: &str) -> (Color32, Color32) {
+    let scale = ds.cs.scale(ds::peer_hue(name));
+    (scale.solid(), scale.on_solid)
+}
+
+#[cfg(test)]
 fn avatar_color(ds: &DesktopDs, name: &str) -> Color32 {
-    ds.cs.scale(ds::peer_hue(name)).solid()
+    avatar_colors(ds, name).0
 }
 
 fn paint_avatar_circle(
     ui: &Ui, ds: &DesktopDs, center: Pos2, radius: f32, username: &str,
 ) {
-    let bg = avatar_color(ds, username);
+    let (bg, fg) = avatar_colors(ds, username);
     ui.painter().circle_filled(center, radius, bg);
     ui.painter()
         .circle_stroke(center, radius, Stroke::new(1.5, ds.cs.neutral.app_bg()));
@@ -768,7 +774,7 @@ fn paint_avatar_circle(
         radius * 1.05,
         radius * 1.3,
         Weight::Strong,
-        Color32::WHITE,
+        fg,
         radius * 2.0,
         1,
         false,
@@ -1200,7 +1206,7 @@ fn is_info_popover_open(ctx: &egui::Context, file_id: Uuid) -> bool {
     })
 }
 
-fn toggle_info_popover(ctx: &egui::Context, file_id: Uuid) {
+pub(crate) fn toggle_info_popover(ctx: &egui::Context, file_id: Uuid) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
         if d.get_temp::<OpenInfoPopover>(info_popover_id())
@@ -2836,6 +2842,32 @@ mod tests {
         for name in ["travis", "parth", "smail", "adam", "alice", "bob"] {
             let expected = ds.cs.scale(Hue::from_palette(username_color(name))).solid();
             assert_eq!(avatar_color(&ds, name), expected);
+        }
+    }
+
+    #[test]
+    fn avatar_initial_ink_uses_on_solid_for_high_contrast_on_yellow() {
+        use crate::components::ds::kit::color::{ColorSystem, Hue, ThemeSeed};
+        use workspace_rs::theme::palette_v2::Mode;
+
+        // Find a username that hashes to `Hue::Yellow` so we test the exact S2 failure case.
+        let yellow_user = (0..256)
+            .map(|i| format!("user_{i}"))
+            .find(|name| ds::peer_hue(name) == Hue::Yellow)
+            .expect("should find a username hashing to Hue::Yellow");
+
+        for mode in [Mode::Dark, Mode::Light] {
+            let ds =
+                DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), mode));
+            let scale = ds.cs.scale(Hue::Yellow);
+            let (bg, fg) = avatar_colors(&ds, &yellow_user);
+            assert_eq!(bg, scale.solid());
+            assert_eq!(fg, scale.on_solid);
+            assert_ne!(
+                fg,
+                Color32::WHITE,
+                "Yellow avatar solid must use dark on_solid ink, never hardcoded WHITE"
+            );
         }
     }
 }

@@ -596,6 +596,7 @@ impl ShellApp {
             self.sync_footer.popover_open = false;
             sheets::show_modals(self, ctx, &t, &mut queue);
         }
+        ds::set_sync_popover_open(ctx, self.sync_footer.popover_open);
 
         if self.modal.is_some() || self.command_palette.is_modal() {
             ctx.root_ui(|root| root.disable());

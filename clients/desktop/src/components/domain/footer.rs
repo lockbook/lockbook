@@ -39,6 +39,7 @@ pub struct SyncFooterState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncIndicator {
     Synced,
+    Pending,
     Syncing,
     Offline,
     OutOfSpace,
@@ -58,6 +59,8 @@ impl SyncIndicator {
             Self::SyncError
         } else if status.syncing {
             Self::Syncing
+        } else if !status.dirty_locally.is_empty() {
+            Self::Pending
         } else {
             Self::Synced
         }
@@ -66,6 +69,7 @@ impl SyncIndicator {
     fn short_label(self) -> &'static str {
         match self {
             Self::Synced => "Up to date",
+            Self::Pending => "Waiting to sync",
             Self::Syncing => "Syncing…",
             Self::Offline => "Offline",
             Self::OutOfSpace => "No space",
@@ -77,6 +81,7 @@ impl SyncIndicator {
     fn durability_note(self) -> &'static str {
         match self {
             Self::Synced => "All changes encrypted & synced",
+            Self::Pending => "Encrypted locally · pending sync",
             Self::Syncing => "Saved locally · syncing changes",
             Self::Offline => "Saved on this device · will sync online",
             Self::OutOfSpace => "Edits still save locally · over data cap",
@@ -88,9 +93,17 @@ impl SyncIndicator {
     fn tone(self) -> StatusTone {
         match self {
             Self::Synced => StatusTone::Neutral,
+            Self::Pending => StatusTone::Info,
             Self::Syncing => StatusTone::Success,
             Self::Offline => StatusTone::Warning,
             Self::OutOfSpace | Self::UpdateRequired | Self::SyncError => StatusTone::Danger,
+        }
+    }
+
+    fn popover_dot_tone(self) -> StatusTone {
+        match self {
+            Self::Synced => StatusTone::Success,
+            other => other.tone(),
         }
     }
 }
@@ -164,12 +177,14 @@ pub fn open_popover(app: &mut ShellApp, ctx: &egui::Context) {
     app.sync_footer.popover_open = true;
     app.sync_footer.popover_opened_at = ctx.input(|i| i.time);
     app.sync_footer.popover_opened_pass = ctx.cumulative_pass_nr();
+    ds::set_sync_popover_open(ctx, true);
     ctx.request_repaint();
 }
 
 pub fn toggle_popover(app: &mut ShellApp, ctx: &egui::Context) {
     if app.sync_footer.popover_open {
         app.sync_footer.popover_open = false;
+        ds::set_sync_popover_open(ctx, false);
     } else {
         open_popover(app, ctx);
     }
@@ -190,10 +205,10 @@ pub fn show_popover_for_rail(
     let status = ready.status.clone();
     let username = ready.workspace.account.username.clone();
     if !status.syncing {
-        if let Some(msg) = status.msg() {
-            if !msg.is_empty() {
-                app.sync_footer.stable_message = msg;
-            }
+        match status.msg() {
+            Some(msg) if !msg.is_empty() => app.sync_footer.stable_message = msg,
+            _ if status.dirty_locally.is_empty() => app.sync_footer.stable_message.clear(),
+            _ => {}
         }
         app.sync_footer.spin_until_idle = false;
     }
@@ -211,6 +226,10 @@ pub fn show_popover_for_rail(
         SyncIndicator::UpdateRequired => "Update required".to_string(),
         SyncIndicator::SyncError => "Sync error".to_string(),
         SyncIndicator::Syncing => "Syncing…".to_string(),
+        SyncIndicator::Pending => status
+            .msg()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| raw.short_label().to_string()),
         SyncIndicator::Synced => {
             if !app.sync_footer.stable_message.is_empty() {
                 app.sync_footer.stable_message.clone()
@@ -265,10 +284,10 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
     let settings_on = matches!(app.modal, Some(crate::shell::Modal::Settings { .. }));
 
     if !status.syncing {
-        if let Some(msg) = status.msg() {
-            if !msg.is_empty() {
-                app.sync_footer.stable_message = msg;
-            }
+        match status.msg() {
+            Some(msg) if !msg.is_empty() => app.sync_footer.stable_message = msg,
+            _ if status.dirty_locally.is_empty() => app.sync_footer.stable_message.clear(),
+            _ => {}
         }
         app.sync_footer.spin_until_idle = false;
     }
@@ -288,6 +307,10 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         SyncIndicator::UpdateRequired => "Update required".to_string(),
         SyncIndicator::SyncError => "Sync error".to_string(),
         SyncIndicator::Syncing => "Syncing…".to_string(),
+        SyncIndicator::Pending => status
+            .msg()
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| raw.short_label().to_string()),
         SyncIndicator::Synced => {
             if !app.sync_footer.stable_message.is_empty() {
                 app.sync_footer.stable_message.clone()
@@ -355,7 +378,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         SyncIndicator::OutOfSpace | SyncIndicator::UpdateRequired | SyncIndicator::SyncError => {
             StatusTone::Danger.tint_bg(&ds.cs)
         }
-        SyncIndicator::Synced | SyncIndicator::Syncing => {
+        SyncIndicator::Synced | SyncIndicator::Pending | SyncIndicator::Syncing => {
             if hov_t > 0.01 {
                 let hover_base = match ds.sidebar_ground() {
                     ds::kit::button::SurfaceGround::Canvas => ds.cs.neutral.subtle_bg(),
@@ -406,7 +429,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         SyncIndicator::OutOfSpace | SyncIndicator::UpdateRequired | SyncIndicator::SyncError => {
             StatusTone::Danger.ink(&ds.cs)
         }
-        SyncIndicator::Synced | SyncIndicator::Syncing => {
+        SyncIndicator::Synced | SyncIndicator::Pending | SyncIndicator::Syncing => {
             if hot { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() }
         }
     };
@@ -431,11 +454,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         ds::show_tooltip(ui.ctx(), ds, &status_resp, "Sync & storage", None);
     }
     if status_resp.clicked() {
-        if app.sync_footer.popover_open {
-            app.sync_footer.popover_open = false;
-        } else {
-            open_popover(app, ui.ctx());
-        }
+        toggle_popover(app, ui.ctx());
     }
 
     // Settings gear button (`kit::button::Button` Ghost icon-only).
@@ -458,6 +477,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
             }
             if activated(&gear) {
                 app.sync_footer.popover_open = false;
+                ds::set_sync_popover_open(ui.ctx(), false);
                 if settings_on {
                     queue.push(A::CloseModal);
                 } else {
@@ -558,11 +578,7 @@ fn show_sync_popover(
                                 mr.center(),
                                 3.75,
                                 &ds.cs,
-                                if raw == SyncIndicator::Synced {
-                                    StatusTone::Success
-                                } else {
-                                    raw.tone()
-                                },
+                                raw.popover_dot_tone(),
                                 ring,
                                 None,
                             );
@@ -708,6 +724,7 @@ fn show_sync_popover(
                                 .show(ui);
                             if activated(&upg_btn) {
                                 app.sync_footer.popover_open = false;
+                                ds::set_sync_popover_open(ctx, false);
                                 queue.push(A::OpenUpgrade);
                             }
                         }
@@ -743,5 +760,39 @@ fn show_sync_popover(
         });
     if esc || clicked_outside {
         app.sync_footer.popover_open = false;
+        ds::set_sync_popover_open(ctx, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lb::Uuid;
+
+    #[test]
+    fn sync_indicator_does_not_claim_synced_when_local_changes_pending() {
+        let mut status = Status::default();
+        status.dirty_locally.push(Uuid::new_v4());
+
+        let ind = SyncIndicator::from_status(&status);
+        assert_eq!(ind, SyncIndicator::Pending);
+        assert_ne!(
+            ind.popover_dot_tone(),
+            StatusTone::Success,
+            "unsynced local changes must not show a green Success dot"
+        );
+        assert_ne!(
+            ind.durability_note(),
+            "All changes encrypted & synced",
+            "unsynced local changes must not claim all changes are synced"
+        );
+        assert_eq!(ind.short_label(), "Waiting to sync");
+        assert_eq!(ind.durability_note(), "Encrypted locally · pending sync");
+
+        status.dirty_locally.clear();
+        let synced = SyncIndicator::from_status(&status);
+        assert_eq!(synced, SyncIndicator::Synced);
+        assert_eq!(synced.popover_dot_tone(), StatusTone::Success);
+        assert_eq!(synced.durability_note(), "All changes encrypted & synced");
     }
 }
