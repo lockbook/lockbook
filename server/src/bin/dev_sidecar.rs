@@ -29,6 +29,8 @@ const DEFAULT_BIND: &str = "0.0.0.0:8787";
 const DEFAULT_UPSTREAM: &str = "https://api.prod.lockbook.net";
 const DEFAULT_MAX_AUTH_DELAY_MS: u64 = 10 * 60 * 1000;
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_DOC_HISTORY_PER_FILE: usize = 500;
+const MAX_DOC_HISTORY_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Per-file temporary overlay state synced across dogfooding clients until prod v3 metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,11 +93,77 @@ pub enum DevMetaOverlayEvent {
     Updated { file_id: Uuid, overlay: DevMetaOverlay },
 }
 
+/// One stored document history snapshot entry on `dev_sidecar`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistoryEntry {
+    pub seq: u64,
+    pub file_id: Uuid,
+    pub author: String,
+    pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+    pub payload_b64: String,
+    pub encrypted: bool,
+}
+
+impl DevDocHistoryEntry {
+    fn summary(&self) -> DevDocHistorySummary {
+        DevDocHistorySummary {
+            seq: self.seq,
+            file_id: self.file_id,
+            author: self.author.clone(),
+            timestamp_ms: self.timestamp_ms,
+            content_hash: self.content_hash.clone(),
+        }
+    }
+}
+
+/// Lightweight document history summary (no payload) for Activity grids & Info Popover.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistorySummary {
+    pub seq: u64,
+    pub file_id: Uuid,
+    pub author: String,
+    pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_hash: String,
+}
+
+/// Signed request payload for `POST /dev/doc-history`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistoryAppendRequest {
+    pub file_id: Uuid,
+    pub timestamp_ms: i64,
+    pub content_hash: String,
+    pub payload_b64: String,
+    pub encrypted: bool,
+}
+
+/// Signed request payload for `GET /dev/doc-history/:file_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistoryGetRequest {
+    pub file_id: Uuid,
+}
+
+/// Signed request payload for `POST /dev/doc-history-summary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevDocHistorySummaryRequest {
+    pub file_ids: Vec<Uuid>,
+}
+
+/// Server-Sent Event payload emitted on `GET /dev/doc-history-events`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DevDocHistoryEvent {
+    Appended(DevDocHistorySummary),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct HealthResponse {
     status: String,
     active_peers: usize,
     overlay_entries: usize,
+    #[serde(default)]
+    doc_history_files: usize,
 }
 
 /// Thread-safe overlay map with atomic JSON persistence and live SSE broadcast.
@@ -202,10 +270,164 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
         }
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).map_err(|e| format!("write tmp: {e}"))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("rename tmp: {e}"))?;
     Ok(())
+}
+
+fn doc_history_dir_for(state_file: &Path) -> PathBuf {
+    if state_file.file_name().and_then(|s| s.to_str()) == Some("overlay.json") {
+        state_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("doc_history")
+    } else {
+        state_file.with_extension("doc_history")
+    }
+}
+
+/// Thread-safe per-file document history store backed by atomic JSONL files and SSE broadcast.
+#[derive(Clone)]
+struct DocHistoryStore {
+    dir: PathBuf,
+    files: Arc<Mutex<HashMap<Uuid, Vec<DevDocHistoryEntry>>>>,
+    events_tx: broadcast::Sender<DevDocHistoryEvent>,
+}
+
+impl DocHistoryStore {
+    fn load(dir: PathBuf) -> Self {
+        let mut loaded: HashMap<Uuid, Vec<DevDocHistoryEntry>> = HashMap::new();
+        if let Ok(read_dir) = std::fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Ok(file_id) = Uuid::parse_str(stem) else {
+                    continue;
+                };
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let mut entries: Vec<DevDocHistoryEntry> = raw
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .filter_map(|line| match serde_json::from_str::<DevDocHistoryEntry>(line) {
+                        Ok(e) => Some(e),
+                        Err(err) => {
+                            warn!(path = %path.display(), ?err, "skipping malformed doc history line");
+                            None
+                        }
+                    })
+                    .collect();
+                entries.sort_by_key(|e| e.seq);
+                if entries.len() > MAX_DOC_HISTORY_PER_FILE {
+                    let drop_n = entries.len() - MAX_DOC_HISTORY_PER_FILE;
+                    entries.drain(..drop_n);
+                }
+                if !entries.is_empty() {
+                    loaded.insert(file_id, entries);
+                }
+            }
+        }
+        let (events_tx, _) = broadcast::channel(512);
+        Self { dir, files: Arc::new(Mutex::new(loaded)), events_tx }
+    }
+
+    fn file_count(&self) -> usize {
+        self.files.lock().unwrap().len()
+    }
+
+    fn get_file(&self, file_id: Uuid) -> Vec<DevDocHistoryEntry> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(&file_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn summaries_for(&self, file_ids: &[Uuid]) -> HashMap<Uuid, Vec<DevDocHistorySummary>> {
+        let guard = self.files.lock().unwrap();
+        let mut out = HashMap::new();
+        for &id in file_ids {
+            if let Some(entries) = guard.get(&id) {
+                if !entries.is_empty() {
+                    out.insert(id, entries.iter().map(DevDocHistoryEntry::summary).collect());
+                }
+            }
+        }
+        out
+    }
+
+    fn append(
+        &self, req: DevDocHistoryAppendRequest, author: String, now_ms: i64,
+    ) -> Result<DevDocHistorySummary, String> {
+        let (summary, jsonl_bytes, is_new) = {
+            let mut map = self.files.lock().unwrap();
+            let list = map.entry(req.file_id).or_default();
+
+            if !req.content_hash.is_empty()
+                && list
+                    .last()
+                    .is_some_and(|last| last.content_hash == req.content_hash)
+            {
+                return Ok(list.last().unwrap().summary());
+            }
+
+            let seq = list.last().map(|e| e.seq.saturating_add(1)).unwrap_or(1);
+            let timestamp_ms = if req.timestamp_ms > 0 { req.timestamp_ms } else { now_ms };
+            let entry = DevDocHistoryEntry {
+                seq,
+                file_id: req.file_id,
+                author,
+                timestamp_ms,
+                content_hash: req.content_hash,
+                payload_b64: req.payload_b64,
+                encrypted: req.encrypted,
+            };
+            let summary = entry.summary();
+            list.push(entry);
+            if list.len() > MAX_DOC_HISTORY_PER_FILE {
+                let drop_n = list.len() - MAX_DOC_HISTORY_PER_FILE;
+                list.drain(..drop_n);
+            }
+
+            let mut buf = Vec::new();
+            for item in list.iter() {
+                serde_json::to_writer(&mut buf, item).map_err(|e| e.to_string())?;
+                buf.push(b'\n');
+            }
+            (summary, buf, true)
+        };
+
+        if is_new {
+            let file_path = self.dir.join(format!("{}.jsonl", req.file_id));
+            atomic_write(&file_path, &jsonl_bytes)?;
+            let _ = self
+                .events_tx
+                .send(DevDocHistoryEvent::Appended(summary.clone()));
+        }
+        Ok(summary)
+    }
+
+    fn subscribe(&self) -> impl futures::Stream<Item = DevDocHistoryEvent> {
+        let rx = self.events_tx.subscribe();
+        futures::stream::unfold(rx, |mut rx| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => return Some((ev, rx)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        })
+    }
 }
 
 /// Resolves `PublicKey -> Username` against an upstream Lockbook API server and caches results.
@@ -301,14 +523,13 @@ impl UsernameResolver for UpstreamUsernameResolver {
     }
 }
 
-fn verify_signed_overlay(
+fn verify_signed_sidecar<T: Serialize + serde::de::DeserializeOwned>(
     body: &[u8], max_auth_delay_ms: u64, time: Timestamp,
-) -> Result<SignedSidecarRequest<DevMetaOverlayUpdateRequest>, StatusCode> {
-    let req: SignedSidecarRequest<DevMetaOverlayUpdateRequest> =
-        serde_json::from_slice(body).map_err(|err| {
-            warn!(?err, "invalid overlay update json");
-            StatusCode::BAD_REQUEST
-        })?;
+) -> Result<SignedSidecarRequest<T>, StatusCode> {
+    let req: SignedSidecarRequest<T> = serde_json::from_slice(body).map_err(|err| {
+        warn!(?err, "invalid signed sidecar json");
+        StatusCode::BAD_REQUEST
+    })?;
     pubkey::verify(
         &req.signed_request.public_key,
         &req.signed_request,
@@ -317,15 +538,21 @@ fn verify_signed_overlay(
         time.0,
     )
     .map_err(|err| {
-        warn!(?err, "overlay signature verify failed");
+        warn!(?err, "sidecar signature verify failed");
         StatusCode::UNAUTHORIZED
     })?;
     Ok(req)
 }
 
+fn verify_signed_overlay(
+    body: &[u8], max_auth_delay_ms: u64, time: Timestamp,
+) -> Result<SignedSidecarRequest<DevMetaOverlayUpdateRequest>, StatusCode> {
+    verify_signed_sidecar(body, max_auth_delay_ms, time)
+}
+
 fn build_routes<R: UsernameResolver>(
-    hub: PresenceHub, overlay: MetaOverlayStore, resolver: Arc<R>, max_auth_delay_ms: u64,
-    ttl_ms: i64,
+    hub: PresenceHub, overlay: MetaOverlayStore, doc_history: DocHistoryStore, resolver: Arc<R>,
+    max_auth_delay_ms: u64, ttl_ms: i64,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
     let presence = presence_routes(hub.clone(), resolver.clone(), max_auth_delay_ms, ttl_ms);
 
@@ -336,7 +563,7 @@ fn build_routes<R: UsernameResolver>(
         .map(move || warp::reply::json(&get_overlay_store.snapshot()));
 
     let post_overlay_store = overlay.clone();
-    let post_overlay_resolver = resolver;
+    let post_overlay_resolver = resolver.clone();
     let post_overlay = warp::post()
         .and(warp::path!("dev" / "meta-overlay"))
         .and(warp::path::end())
@@ -393,8 +620,154 @@ fn build_routes<R: UsernameResolver>(
             )
         });
 
+    let post_history_store = doc_history.clone();
+    let post_history_resolver = resolver.clone();
+    let post_doc_history = warp::post()
+        .and(warp::path!("dev" / "doc-history"))
+        .and(warp::path::end())
+        .and(warp::body::content_length_limit(MAX_DOC_HISTORY_BODY_BYTES))
+        .and(warp::any().map(get_time))
+        .and(warp::body::bytes())
+        .then(move |time: Timestamp, body: Bytes| {
+            let store = post_history_store.clone();
+            let resolver = post_history_resolver.clone();
+            async move {
+                let now_ms = time.0;
+                let req = match verify_signed_sidecar::<DevDocHistoryAppendRequest>(
+                    &body,
+                    max_auth_delay_ms,
+                    time,
+                ) {
+                    Ok(r) => r,
+                    Err(code) => {
+                        return warp::reply::with_status(
+                            warp::reply::json(&serde_json::json!({ "error": code.as_str() })),
+                            code,
+                        );
+                    }
+                };
+                let pk = req.signed_request.public_key;
+                let author = match resolver.resolve_username(pk).await {
+                    Ok(u) => u,
+                    Err(_) => {
+                        return warp::reply::with_status(
+                            warp::reply::json(&serde_json::json!({ "error": "unauthenticated" })),
+                            StatusCode::UNAUTHORIZED,
+                        );
+                    }
+                };
+                match store.append(req.signed_request.timestamped_value.value, author, now_ms) {
+                    Ok(summary) => {
+                        warp::reply::with_status(warp::reply::json(&summary), StatusCode::OK)
+                    }
+                    Err(err) => {
+                        error!(?err, "failed to persist doc history entry");
+                        warp::reply::with_status(
+                            warp::reply::json(&serde_json::json!({ "error": err })),
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        )
+                    }
+                }
+            }
+        });
+
+    let get_history_store = doc_history.clone();
+    let get_history_resolver = resolver.clone();
+    let get_doc_history = warp::get()
+        .and(warp::path!("dev" / "doc-history" / Uuid))
+        .and(warp::path::end())
+        .and(warp::any().map(get_time))
+        .and(warp::body::bytes())
+        .then(move |file_id: Uuid, time: Timestamp, body: Bytes| {
+            let store = get_history_store.clone();
+            let resolver = get_history_resolver.clone();
+            async move {
+                let req = match verify_signed_sidecar::<DevDocHistoryGetRequest>(
+                    &body,
+                    max_auth_delay_ms,
+                    time,
+                ) {
+                    Ok(r) => r,
+                    Err(code) => {
+                        return warp::reply::with_status(
+                            warp::reply::json(&serde_json::json!({ "error": code.as_str() })),
+                            code,
+                        );
+                    }
+                };
+                if req.signed_request.timestamped_value.value.file_id != file_id {
+                    return warp::reply::with_status(
+                        warp::reply::json(&serde_json::json!({ "error": "file_id mismatch" })),
+                        StatusCode::BAD_REQUEST,
+                    );
+                }
+                let pk = req.signed_request.public_key;
+                if resolver.resolve_username(pk).await.is_err() {
+                    return warp::reply::with_status(
+                        warp::reply::json(&serde_json::json!({ "error": "unauthenticated" })),
+                        StatusCode::UNAUTHORIZED,
+                    );
+                }
+                let entries = store.get_file(file_id);
+                warp::reply::with_status(warp::reply::json(&entries), StatusCode::OK)
+            }
+        });
+
+    let summary_history_store = doc_history.clone();
+    let summary_history_resolver = resolver;
+    let post_doc_history_summary = warp::post()
+        .and(warp::path!("dev" / "doc-history-summary"))
+        .and(warp::path::end())
+        .and(warp::any().map(get_time))
+        .and(warp::body::bytes())
+        .then(move |time: Timestamp, body: Bytes| {
+            let store = summary_history_store.clone();
+            let resolver = summary_history_resolver.clone();
+            async move {
+                let req = match verify_signed_sidecar::<DevDocHistorySummaryRequest>(
+                    &body,
+                    max_auth_delay_ms,
+                    time,
+                ) {
+                    Ok(r) => r,
+                    Err(code) => {
+                        return warp::reply::with_status(
+                            warp::reply::json(&serde_json::json!({ "error": code.as_str() })),
+                            code,
+                        );
+                    }
+                };
+                let pk = req.signed_request.public_key;
+                if resolver.resolve_username(pk).await.is_err() {
+                    return warp::reply::with_status(
+                        warp::reply::json(&serde_json::json!({ "error": "unauthenticated" })),
+                        StatusCode::UNAUTHORIZED,
+                    );
+                }
+                let summaries =
+                    store.summaries_for(&req.signed_request.timestamped_value.value.file_ids);
+                warp::reply::with_status(warp::reply::json(&summaries), StatusCode::OK)
+            }
+        });
+
+    let events_history_store = doc_history.clone();
+    let doc_history_events = warp::get()
+        .and(warp::path!("dev" / "doc-history-events"))
+        .and(warp::path::end())
+        .map(move || {
+            let stream = events_history_store
+                .subscribe()
+                .map(|event| warp::sse::Event::default().json_data(event));
+            warp::sse::reply(
+                warp::sse::keep_alive()
+                    .interval(Duration::from_secs(15))
+                    .stream(stream),
+            )
+        });
+
     let health_hub = hub;
     let health_overlay = overlay;
+    let health_history = doc_history;
     let health = warp::get()
         .and(warp::path("health"))
         .and(warp::path::end())
@@ -403,6 +776,7 @@ fn build_routes<R: UsernameResolver>(
                 status: "ok".to_string(),
                 active_peers: health_hub.active_count(),
                 overlay_entries: health_overlay.len(),
+                doc_history_files: health_history.file_count(),
             })
         });
 
@@ -410,6 +784,10 @@ fn build_routes<R: UsernameResolver>(
         .or(get_overlay)
         .or(post_overlay)
         .or(overlay_events)
+        .or(post_doc_history)
+        .or(get_doc_history)
+        .or(post_doc_history_summary)
+        .or(doc_history_events)
         .or(health)
         .map(warp::Reply::into_response)
         .boxed()
@@ -481,11 +859,14 @@ async fn main() {
     let hub = PresenceHub::new();
     let _sweeper = hub.spawn_sweeper(DEFAULT_PRESENCE_TTL_MS);
     let overlay = MetaOverlayStore::load(cfg.state_file.clone());
+    let history_dir = doc_history_dir_for(&cfg.state_file);
+    let doc_history = DocHistoryStore::load(history_dir.clone());
     let resolver = Arc::new(UpstreamUsernameResolver::new(cfg.upstream.clone()));
 
     let routes = build_routes(
         hub,
         overlay,
+        doc_history,
         resolver,
         DEFAULT_MAX_AUTH_DELAY_MS,
         DEFAULT_PRESENCE_TTL_MS,
@@ -495,6 +876,7 @@ async fn main() {
         bind = %cfg.bind,
         upstream = %cfg.upstream,
         state_file = %cfg.state_file.display(),
+        doc_history_dir = %history_dir.display(),
         "lockbook dev_sidecar listening"
     );
 
@@ -583,11 +965,30 @@ mod tests {
     fn spawn_test_server(
         hub: PresenceHub, state_file: PathBuf, resolver: Arc<MapUsernameResolver>, ttl_ms: i64,
     ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let history_dir = doc_history_dir_for(&state_file);
         let overlay = MetaOverlayStore::load(state_file);
-        let routes = build_routes(hub, overlay, resolver, DEFAULT_MAX_AUTH_DELAY_MS, ttl_ms);
+        let doc_history = DocHistoryStore::load(history_dir);
+        let routes = build_routes(
+            hub,
+            overlay,
+            doc_history,
+            resolver,
+            DEFAULT_MAX_AUTH_DELAY_MS,
+            ttl_ms,
+        );
         let (addr, server) = warp::serve(routes).bind_ephemeral(([127, 0, 0, 1], 0));
         let handle = tokio::spawn(server);
         (addr, handle)
+    }
+
+    fn sign_sidecar_request<T: Serialize>(sk: &SecretKey, req: T) -> Vec<u8> {
+        let pk = PublicKey::from_secret_key(sk);
+        let signed = pubkey::sign(sk, &pk, req, get_time).unwrap();
+        serde_json::to_vec(&SignedSidecarRequest {
+            signed_request: signed,
+            client_version: CLIENT_VERSION.to_string(),
+        })
+        .unwrap()
     }
 
     fn sign_request_wrapper<T: Request>(sk: &SecretKey, req: T) -> Vec<u8> {
@@ -1140,5 +1541,300 @@ mod tests {
         drop(parth_sse);
         server_handle.abort();
         let _ = std::fs::remove_file(&state_file);
+    }
+
+    #[tokio::test]
+    async fn doc_history_append_dedup_summary_reload_and_sse() {
+        let travis_sk = pubkey::generate_key();
+        let parth_sk = pubkey::generate_key();
+        let unknown_sk = pubkey::generate_key();
+        let resolver = Arc::new(MapUsernameResolver::new(vec![
+            (PublicKey::from_secret_key(&travis_sk), "travis"),
+            (PublicKey::from_secret_key(&parth_sk), "parth"),
+        ]));
+
+        let state_file = temp_state_path("doc_history");
+        let history_dir = doc_history_dir_for(&state_file);
+        let hub = PresenceHub::new();
+        let (addr, server_handle) =
+            spawn_test_server(hub, state_file.clone(), resolver.clone(), DEFAULT_PRESENCE_TTL_MS);
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let file_a = Uuid::new_v4();
+        let file_b = Uuid::new_v4();
+        let file_missing = Uuid::new_v4();
+
+        // Unknown signer is rejected cleanly on all authenticated endpoints.
+        let unauth_post = client
+            .post(format!("{base}/dev/doc-history"))
+            .body(sign_sidecar_request(
+                &unknown_sk,
+                DevDocHistoryAppendRequest {
+                    file_id: file_a,
+                    timestamp_ms: 1_000,
+                    content_hash: "h1".into(),
+                    payload_b64: "Y2lwaGVyMQ==".into(),
+                    encrypted: true,
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_get = client
+            .get(format!("{base}/dev/doc-history/{file_a}"))
+            .body(sign_sidecar_request(&unknown_sk, DevDocHistoryGetRequest { file_id: file_a }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_get.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_sum = client
+            .post(format!("{base}/dev/doc-history-summary"))
+            .body(sign_sidecar_request(
+                &unknown_sk,
+                DevDocHistorySummaryRequest { file_ids: vec![file_a] },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_sum.status(), StatusCode::UNAUTHORIZED);
+
+        // Parth opens SSE stream for doc history events.
+        let sse_resp = client
+            .get(format!("{base}/dev/doc-history-events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let mut parth_sse = SseReader::new(sse_resp);
+
+        // 1) Travis appends rev 1 to file_a.
+        let resp1 = client
+            .post(format!("{base}/dev/doc-history"))
+            .body(sign_sidecar_request(
+                &travis_sk,
+                DevDocHistoryAppendRequest {
+                    file_id: file_a,
+                    timestamp_ms: 10_000,
+                    content_hash: "hash-v1".into(),
+                    payload_b64: "ZW5jLXYx".into(),
+                    encrypted: true,
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let sum1: DevDocHistorySummary = resp1.json().await.unwrap();
+        assert_eq!(sum1.seq, 1);
+        assert_eq!(sum1.file_id, file_a);
+        assert_eq!(sum1.author, "travis");
+        assert_eq!(sum1.timestamp_ms, 10_000);
+        assert_eq!(sum1.content_hash, "hash-v1");
+
+        assert_eq!(
+            parth_sse.next_json::<DevDocHistoryEvent>().await,
+            DevDocHistoryEvent::Appended(sum1.clone())
+        );
+
+        // 2) Consecutive duplicate content_hash is deduped (returns seq 1, no SSE).
+        let resp_dup = client
+            .post(format!("{base}/dev/doc-history"))
+            .body(sign_sidecar_request(
+                &travis_sk,
+                DevDocHistoryAppendRequest {
+                    file_id: file_a,
+                    timestamp_ms: 11_000,
+                    content_hash: "hash-v1".into(),
+                    payload_b64: "ZW5jLXYx".into(),
+                    encrypted: true,
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_dup.status(), StatusCode::OK);
+        let sum_dup: DevDocHistorySummary = resp_dup.json().await.unwrap();
+        assert_eq!(sum_dup.seq, 1);
+
+        // 3) Parth appends rev 2 -> seq 2 + SSE broadcast.
+        let resp2 = client
+            .post(format!("{base}/dev/doc-history"))
+            .body(sign_sidecar_request(
+                &parth_sk,
+                DevDocHistoryAppendRequest {
+                    file_id: file_a,
+                    timestamp_ms: 20_000,
+                    content_hash: "hash-v2".into(),
+                    payload_b64: "ZW5jLXYy".into(),
+                    encrypted: true,
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let sum2: DevDocHistorySummary = resp2.json().await.unwrap();
+        assert_eq!(sum2.seq, 2);
+        assert_eq!(sum2.author, "parth");
+        assert_eq!(
+            parth_sse.next_json::<DevDocHistoryEvent>().await,
+            DevDocHistoryEvent::Appended(sum2.clone())
+        );
+
+        // 4) Travis restores back to hash-v1 (non-consecutive) -> seq 3!
+        let resp3 = client
+            .post(format!("{base}/dev/doc-history"))
+            .body(sign_sidecar_request(
+                &travis_sk,
+                DevDocHistoryAppendRequest {
+                    file_id: file_a,
+                    timestamp_ms: 30_000,
+                    content_hash: "hash-v1".into(),
+                    payload_b64: "ZW5jLXYxLXJlc3RvcmU=".into(),
+                    encrypted: true,
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let sum3: DevDocHistorySummary = resp3.json().await.unwrap();
+        assert_eq!(sum3.seq, 3);
+        assert_eq!(sum3.author, "travis");
+        assert_eq!(
+            parth_sse.next_json::<DevDocHistoryEvent>().await,
+            DevDocHistoryEvent::Appended(sum3.clone())
+        );
+
+        // 5) Append one entry to file_b.
+        let resp_b = client
+            .post(format!("{base}/dev/doc-history"))
+            .body(sign_sidecar_request(
+                &parth_sk,
+                DevDocHistoryAppendRequest {
+                    file_id: file_b,
+                    timestamp_ms: 40_000,
+                    content_hash: "hash-b1".into(),
+                    payload_b64: "ZW5jLWIx".into(),
+                    encrypted: true,
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let sum_b: DevDocHistorySummary = resp_b.json().await.unwrap();
+        assert_eq!(sum_b.seq, 1);
+        assert_eq!(
+            parth_sse.next_json::<DevDocHistoryEvent>().await,
+            DevDocHistoryEvent::Appended(sum_b.clone())
+        );
+
+        // GET /dev/doc-history/:file_id returns ascending seq order.
+        let entries: Vec<DevDocHistoryEntry> = client
+            .get(format!("{base}/dev/doc-history/{file_a}"))
+            .body(sign_sidecar_request(&parth_sk, DevDocHistoryGetRequest { file_id: file_a }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(entries[0].author, "travis");
+        assert_eq!(entries[1].author, "parth");
+        assert_eq!(entries[2].author, "travis");
+        assert!(entries.iter().all(|e| e.encrypted));
+
+        // Batch summary returns lightweight summaries for file_a & file_b only.
+        let summaries: HashMap<Uuid, Vec<DevDocHistorySummary>> = client
+            .post(format!("{base}/dev/doc-history-summary"))
+            .body(sign_sidecar_request(
+                &travis_sk,
+                DevDocHistorySummaryRequest { file_ids: vec![file_a, file_b, file_missing] },
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[&file_a].len(), 3);
+        assert_eq!(summaries[&file_b].len(), 1);
+        assert!(!summaries.contains_key(&file_missing));
+
+        // Health reflects 2 files with history.
+        let health: HealthResponse = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health.doc_history_files, 2);
+
+        // Reloading DocHistoryStore from disk retains all entries & continues monotonic seq.
+        let reloaded = DocHistoryStore::load(history_dir.clone());
+        let reloaded_a = reloaded.get_file(file_a);
+        assert_eq!(reloaded_a.len(), 3);
+        assert_eq!(reloaded_a.last().unwrap().seq, 3);
+        let sum4 = reloaded
+            .append(
+                DevDocHistoryAppendRequest {
+                    file_id: file_a,
+                    timestamp_ms: 50_000,
+                    content_hash: "hash-v4".into(),
+                    payload_b64: "ZW5jLXY0".into(),
+                    encrypted: true,
+                },
+                "parth".into(),
+                50_000,
+            )
+            .unwrap();
+        assert_eq!(sum4.seq, 4);
+
+        drop(parth_sse);
+        server_handle.abort();
+        let _ = std::fs::remove_file(&state_file);
+        let _ = std::fs::remove_dir_all(&history_dir);
+    }
+
+    #[test]
+    fn doc_history_store_caps_per_file_entries_and_preserves_monotonic_seq() {
+        let state_file = temp_state_path("doc_history_cap");
+        let history_dir = doc_history_dir_for(&state_file);
+        let store = DocHistoryStore::load(history_dir.clone());
+        let file_id = Uuid::new_v4();
+
+        for i in 0..(MAX_DOC_HISTORY_PER_FILE + 15) {
+            let sum = store
+                .append(
+                    DevDocHistoryAppendRequest {
+                        file_id,
+                        timestamp_ms: 1_000 + i as i64,
+                        content_hash: format!("h-{i}"),
+                        payload_b64: "AA==".into(),
+                        encrypted: true,
+                    },
+                    "travis".into(),
+                    1_000 + i as i64,
+                )
+                .unwrap();
+            assert_eq!(sum.seq, (i + 1) as u64);
+        }
+
+        let entries = store.get_file(file_id);
+        assert_eq!(entries.len(), MAX_DOC_HISTORY_PER_FILE);
+        assert_eq!(entries.first().unwrap().seq, 16);
+        assert_eq!(entries.last().unwrap().seq, (MAX_DOC_HISTORY_PER_FILE + 15) as u64);
+
+        let _ = std::fs::remove_dir_all(&history_dir);
     }
 }
