@@ -144,6 +144,7 @@ fn in_process_config() -> Config {
             bandwidth_controls: true,
             meta_v2: true,
             doc_logs_admins_only: false,
+            meta_v3: true,
         },
     }
 }
