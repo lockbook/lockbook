@@ -41,7 +41,11 @@ pub fn items(line: &Line) -> Vec<Item> {
         Body::End { outcome, detail, .. } => {
             vec![Item::End { by: line.by.clone(), outcome: *outcome, detail: detail.clone() }]
         }
-        Body::Fork { .. } | Body::Session { .. } => vec![],
+        Body::Fork { .. }
+        | Body::Session { .. }
+        | Body::Anchor { .. }
+        | Body::Message { .. }
+        | Body::Resolved { .. } => vec![],
     }
 }
 

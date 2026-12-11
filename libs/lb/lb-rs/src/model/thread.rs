@@ -90,6 +90,41 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// Anchors a human comment thread to a document selection, whole document, or `.thread` turn.
+    Anchor {
+        target: CommentTarget,
+        quote: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at_seq: Option<u64>,
+    },
+    /// A human chat message inside a comment thread (does not start an agent turn).
+    Message { text: String },
+    /// Append-only resolve/reopen state transition for a comment thread (latest line wins).
+    Resolved { resolved: bool },
+}
+
+/// What a comment thread is anchored to.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CommentTarget {
+    /// W3C Text-Fragment anchor inside a Markdown / text document.
+    TextFragment {
+        text_start: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_end: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suffix: Option<String>,
+    },
+    /// General document-level comment with no specific selection.
+    Document,
+    /// Anchored to a turn (`Start.turn`) inside a `.thread` conversation.
+    ThreadMessage {
+        turn: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote_offset: Option<usize>,
+    },
 }
 
 /// One thing an agent did, written once it's settled.
@@ -173,9 +208,29 @@ impl Body {
             Body::Start { turn, .. } | Body::Item { turn, .. } | Body::End { turn, .. } => {
                 Some(*turn)
             }
-            Body::Fork { .. } | Body::Session { .. } => None,
+            Body::Fork { .. }
+            | Body::Session { .. }
+            | Body::Anchor { .. }
+            | Body::Message { .. }
+            | Body::Resolved { .. } => None,
         }
     }
+}
+
+/// Where a comment thread is anchored, from the buffer's first `anchor` line.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Anchor<'a> {
+    pub line: &'a Line,
+    pub target: &'a CommentTarget,
+    pub quote: &'a str,
+    pub created_at_seq: Option<u64>,
+}
+
+/// A human message inside a comment thread.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Message<'a> {
+    pub line: &'a Line,
+    pub text: &'a str,
 }
 
 /// Where a thread's session lives.
@@ -351,7 +406,11 @@ impl Buffer {
                         t.last_activity = t.last_activity.max(line.ts);
                     }
                 }
-                Body::Fork { .. } | Body::Session { .. } => {}
+                Body::Fork { .. }
+                | Body::Session { .. }
+                | Body::Anchor { .. }
+                | Body::Message { .. }
+                | Body::Resolved { .. } => {}
             }
         }
         turns
@@ -387,6 +446,46 @@ impl Buffer {
             Body::Fork { thread, seed, .. } => Some(Fork { thread: *thread, seed }),
             _ => None,
         })
+    }
+
+    /// What a comment thread is anchored to (first `anchor` line stands).
+    pub fn anchor(&self) -> Option<Anchor<'_>> {
+        self.lines().find_map(|line| match &line.body {
+            Body::Anchor { target, quote, created_at_seq } => {
+                Some(Anchor { line, target, quote, created_at_seq: *created_at_seq })
+            }
+            _ => None,
+        })
+    }
+
+    /// Human chat messages inside a comment thread, in buffer order.
+    pub fn messages(&self) -> Vec<Message<'_>> {
+        self.lines()
+            .filter_map(|line| match &line.body {
+                Body::Message { text } => Some(Message { line, text }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Current resolved state of a comment thread (latest `resolved` line wins; defaults to `false`).
+    pub fn is_resolved(&self) -> bool {
+        let mut resolved = false;
+        for line in self.lines() {
+            if let Body::Resolved { resolved: state } = &line.body {
+                resolved = *state;
+            }
+        }
+        resolved
+    }
+
+    /// True when this `.thread` document carries comment-thread lines (`anchor` or `message`)
+    /// rather than an agent session.
+    pub fn is_comment_thread(&self) -> bool {
+        self.anchor().is_some()
+            || self
+                .lines()
+                .any(|l| matches!(l.body, Body::Message { .. }))
     }
 }
 
@@ -552,5 +651,118 @@ mod tests {
         let buffer = Buffer::new(&doc(&[&fork]));
         assert_eq!(buffer.fork(), Some(Fork { thread: from, seed: "before" }));
         assert_eq!(Buffer::default().fork(), None);
+    }
+
+    #[test]
+    fn comment_line_kinds_round_trip_and_accessors_work() {
+        let turn_id = Uuid::new_v4();
+        let text_anchor = line(
+            "parth",
+            Body::Anchor {
+                target: CommentTarget::TextFragment {
+                    text_start: "server epoch watermark".into(),
+                    text_end: None,
+                    prefix: Some("past the ".into()),
+                    suffix: Some(".".into()),
+                },
+                quote: "server epoch watermark".into(),
+                created_at_seq: Some(42),
+            },
+        );
+        let doc_anchor = line(
+            "travis",
+            Body::Anchor {
+                target: CommentTarget::Document,
+                quote: String::new(),
+                created_at_seq: None,
+            },
+        );
+        let msg_anchor = line(
+            "parth",
+            Body::Anchor {
+                target: CommentTarget::ThreadMessage { turn: turn_id, quote_offset: Some(12) },
+                quote: "server epoch watermark".into(),
+                created_at_seq: Some(4),
+            },
+        );
+        let m1 = line("parth", Body::Message { text: "Cap lag at 30 days?".into() });
+        let m2 = line("travis", Body::Message { text: "Good catch — adding that cap.".into() });
+        let resolved = line("travis", Body::Resolved { resolved: true });
+        let reopened = line("parth", Body::Resolved { resolved: false });
+
+        let all = [&text_anchor, &doc_anchor, &msg_anchor, &m1, &m2, &resolved, &reopened];
+        let bytes = doc(&all);
+        let parsed = Buffer::new(&bytes);
+        assert_eq!(
+            parsed.lines().cloned().collect::<Vec<_>>(),
+            all.iter().map(|l| (*l).clone()).collect::<Vec<_>>()
+        );
+        assert!(parsed.is_comment_thread());
+        assert!(parsed.turns().is_empty());
+        assert_eq!(parsed.anchor().unwrap().line.id, text_anchor.id);
+        assert_eq!(parsed.anchor().unwrap().created_at_seq, Some(42));
+        assert_eq!(
+            parsed.messages().iter().map(|m| m.text).collect::<Vec<_>>(),
+            vec!["Cap lag at 30 days?", "Good catch — adding that cap."]
+        );
+        assert!(!parsed.is_resolved());
+    }
+
+    #[test]
+    fn merge_keeps_concurrent_offline_comment_replies_and_latest_resolved_state() {
+        let turn_id = Uuid::new_v4();
+        let anchor = line(
+            "parth",
+            Body::Anchor {
+                target: CommentTarget::ThreadMessage { turn: turn_id, quote_offset: None },
+                quote: "server epoch watermark".into(),
+                created_at_seq: None,
+            },
+        );
+        let initial = line("parth", Body::Message { text: "Initial question".into() });
+        let remote_reply = line("smail", Body::Message { text: "Reply from smail offline".into() });
+        let remote_resolve = line("smail", Body::Resolved { resolved: true });
+        let local_reply = line("travis", Body::Message { text: "Reply from travis offline".into() });
+        let local_reopen = line("travis", Body::Resolved { resolved: false });
+
+        let base = doc(&[&anchor, &initial]);
+        let remote = doc(&[&anchor, &initial, &remote_reply, &remote_resolve]);
+        let local = doc(&[&anchor, &initial, &local_reply, &local_reopen]);
+
+        let merged_bytes = Buffer::merge(&base, &local, &remote);
+        let merged = Buffer::new(&merged_bytes);
+
+        // Both collaborators' offline replies survive in deterministic remote-then-local order.
+        assert_eq!(
+            merged.messages().iter().map(|m| m.line.id).collect::<Vec<_>>(),
+            vec![initial.id, remote_reply.id, local_reply.id]
+        );
+        // Latest `Resolved` line in merged order (local_reopen appended after remote_resolve) wins.
+        assert!(!merged.is_resolved());
+
+        // If local did not reopen, remote's resolve stands.
+        let local_reply_only = doc(&[&anchor, &initial, &local_reply]);
+        let merged_resolved = Buffer::new(&Buffer::merge(&base, &local_reply_only, &remote));
+        assert_eq!(merged_resolved.messages().len(), 3);
+        assert!(merged_resolved.is_resolved());
+    }
+
+    #[test]
+    fn comment_lines_coexist_cleanly_with_agent_turns() {
+        let t = Uuid::new_v4();
+        let s = start("travis", t);
+        let reply = said("travis", t, "Patched.");
+        let e = end("travis", t, Outcome::Done);
+        let note = line("parth", Body::Message { text: "Side note".into() });
+        let res = line("parth", Body::Resolved { resolved: true });
+
+        let buffer = Buffer::new(&doc(&[&s, &reply, &note, &e, &res]));
+        let turns = buffer.turns();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].id, t);
+        assert_eq!(turns[0].end.unwrap().1, Outcome::Done);
+        assert_eq!(buffer.messages().len(), 1);
+        assert_eq!(buffer.messages()[0].text, "Side note");
+        assert!(buffer.is_resolved());
     }
 }
