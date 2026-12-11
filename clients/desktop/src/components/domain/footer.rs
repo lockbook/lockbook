@@ -69,7 +69,7 @@ impl SyncIndicator {
     fn short_label(self) -> &'static str {
         match self {
             Self::Synced => "Up to date",
-            Self::Pending => "Waiting to sync",
+            Self::Pending => "Unsynced changes",
             Self::Syncing => "Syncing…",
             Self::Offline => "Offline",
             Self::OutOfSpace => "No space",
@@ -162,11 +162,77 @@ pub fn is_syncing(app: &ShellApp) -> bool {
         .is_some_and(|r| r.status.syncing || app.sync_footer.spin_until_idle)
 }
 
-pub fn status_tooltip(app: &ShellApp) -> &'static str {
+pub fn status_tooltip(app: &ShellApp) -> String {
     app.session
         .ready()
-        .map(|r| SyncIndicator::from_status(&r.status).short_label())
-        .unwrap_or("Up to date")
+        .map(|r| {
+            let ind = SyncIndicator::from_status(&r.status);
+            match ind {
+                SyncIndicator::Pending => format_unsynced_count(r.status.dirty_locally.len()),
+                SyncIndicator::Synced => r
+                    .status
+                    .msg()
+                    .filter(|m| !m.is_empty())
+                    .map(|m| compact_sync_label(&m))
+                    .unwrap_or_else(|| ind.short_label().to_string()),
+                _ => ind.short_label().to_string(),
+            }
+        })
+        .unwrap_or_else(|| "Up to date".to_string())
+}
+
+fn format_unsynced_count(n: usize) -> String {
+    format!("{n} change{} unsynced", if n == 1 { "" } else { "s" })
+}
+
+/// Shorten `"Last synced: 20 minutes ago"` to `"Synced 20m ago"` so the
+/// sidebar footer never truncates at the default `252pt` width (`L14`).
+fn compact_sync_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("Last synced:")
+        .or_else(|| trimmed.strip_prefix("last synced:"))
+    else {
+        return trimmed.to_string();
+    };
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return "Up to date".to_string();
+    }
+    if rest.eq_ignore_ascii_case("never") {
+        return "Never synced".to_string();
+    }
+    let lower = rest.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "just now" | "now" | "a few seconds ago" | "moments ago" | "less than a minute ago" | "0 seconds ago"
+    ) {
+        return "Synced just now".to_string();
+    }
+    if let Some(stem) = lower.strip_suffix(" ago") {
+        let mut parts = stem.split_whitespace();
+        if let (Some(num_tok), Some(unit_tok), None) = (parts.next(), parts.next(), parts.next()) {
+            let n_str = match num_tok {
+                "a" | "an" => Some("1"),
+                other if other.chars().all(|c| c.is_ascii_digit()) => Some(other),
+                _ => None,
+            };
+            let unit = match unit_tok {
+                "second" | "seconds" | "sec" | "secs" | "s" => Some("s"),
+                "minute" | "minutes" | "min" | "mins" | "m" => Some("m"),
+                "hour" | "hours" | "hr" | "hrs" | "h" => Some("h"),
+                "day" | "days" | "d" => Some("d"),
+                "week" | "weeks" | "wk" | "wks" | "w" => Some("w"),
+                "month" | "months" | "mo" | "mos" => Some("mo"),
+                "year" | "years" | "yr" | "yrs" | "y" => Some("y"),
+                _ => None,
+            };
+            if let (Some(n), Some(u)) = (n_str, unit) {
+                return format!("Synced {n}{u} ago");
+            }
+        }
+    }
+    format!("Synced {rest}")
 }
 
 pub fn is_popover_open(app: &ShellApp) -> bool {
@@ -226,13 +292,10 @@ pub fn show_popover_for_rail(
         SyncIndicator::UpdateRequired => "Update required".to_string(),
         SyncIndicator::SyncError => "Sync error".to_string(),
         SyncIndicator::Syncing => "Syncing…".to_string(),
-        SyncIndicator::Pending => status
-            .msg()
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| raw.short_label().to_string()),
+        SyncIndicator::Pending => format_unsynced_count(status.dirty_locally.len()),
         SyncIndicator::Synced => {
             if !app.sync_footer.stable_message.is_empty() {
-                app.sync_footer.stable_message.clone()
+                compact_sync_label(&app.sync_footer.stable_message)
             } else {
                 raw.short_label().to_string()
             }
@@ -307,13 +370,10 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         SyncIndicator::UpdateRequired => "Update required".to_string(),
         SyncIndicator::SyncError => "Sync error".to_string(),
         SyncIndicator::Syncing => "Syncing…".to_string(),
-        SyncIndicator::Pending => status
-            .msg()
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| raw.short_label().to_string()),
+        SyncIndicator::Pending => format_unsynced_count(status.dirty_locally.len()),
         SyncIndicator::Synced => {
             if !app.sync_footer.stable_message.is_empty() {
-                app.sync_footer.stable_message.clone()
+                compact_sync_label(&app.sync_footer.stable_message)
             } else {
                 raw.short_label().to_string()
             }
@@ -527,7 +587,7 @@ fn show_sync_popover(
     }
     let (alpha, dy) = motion.enter_sample(u, 8.0);
 
-    let pop_w = (anchor_rect.width() - 16.0).clamp(204.0, 280.0);
+    let pop_w = (anchor_rect.width() - 16.0).clamp(288.0, 320.0);
     let pop_x = (anchor_rect.left() + 8.0)
         .min((ctx.content_rect().right() - pop_w - 8.0).max(8.0));
     let pad = 14.0;
@@ -621,8 +681,52 @@ fn show_sync_popover(
                     if let Some((used, cap, frac)) = usage_info {
                         let pct = (*frac * 100.0).round().clamp(0.0, 100.0) as i32;
                         let usage_label = format!("{used} / {cap} ({pct}%)");
-                        ui.horizontal(|ui| {
-                            ui.set_width(w_in);
+                        let (_, usage_m) = prepare_custom(
+                            ui.ctx(),
+                            &usage_label,
+                            TextRole::Code.size(),
+                            TextRole::Code.line_height(),
+                            Weight::Regular,
+                            Ink::Primary.resolve(&ds.cs),
+                            w_in,
+                            1,
+                            true,
+                            false,
+                        );
+                        let inline_max = (w_in - 64.0).max(120.0);
+                        if usage_m.box_rect.width() <= inline_max {
+                            ui.horizontal(|ui| {
+                                ui.set_width(w_in);
+                                paint_custom(
+                                    ui,
+                                    "Storage",
+                                    13.0,
+                                    18.0,
+                                    Weight::Strong,
+                                    Ink::Secondary.resolve(&ds.cs),
+                                    60.0,
+                                    1,
+                                    false,
+                                    false,
+                                    false,
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        paint_role(
+                                            ui,
+                                            &ds.cs,
+                                            TextRole::Code,
+                                            Ink::Primary,
+                                            None,
+                                            &usage_label,
+                                            inline_max + 2.0,
+                                            1,
+                                        );
+                                    },
+                                );
+                            });
+                        } else {
                             paint_custom(
                                 ui,
                                 "Storage",
@@ -630,28 +734,24 @@ fn show_sync_popover(
                                 18.0,
                                 Weight::Strong,
                                 Ink::Secondary.resolve(&ds.cs),
-                                72.0,
+                                w_in,
                                 1,
                                 false,
                                 false,
                                 false,
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    paint_role(
-                                        ui,
-                                        &ds.cs,
-                                        TextRole::Code,
-                                        Ink::Primary,
-                                        None,
-                                        &usage_label,
-                                        150.0,
-                                        1,
-                                    );
-                                },
+                            ui.add_space(2.0);
+                            paint_role(
+                                ui,
+                                &ds.cs,
+                                TextRole::Code,
+                                Ink::Primary,
+                                None,
+                                &usage_label,
+                                w_in,
+                                1,
                             );
-                        });
+                        }
                         vgap(ui, Space::S8);
                         let tone_override =
                             (raw == SyncIndicator::OutOfSpace).then_some(StatusTone::Danger);
@@ -786,13 +886,30 @@ mod tests {
             "All changes encrypted & synced",
             "unsynced local changes must not claim all changes are synced"
         );
-        assert_eq!(ind.short_label(), "Waiting to sync");
+        assert_eq!(ind.short_label(), "Unsynced changes");
         assert_eq!(ind.durability_note(), "Encrypted locally · pending sync");
+        assert_eq!(status.msg().as_deref(), Some("1 change unsynced"));
+        assert_eq!(format_unsynced_count(1), "1 change unsynced");
+        assert_eq!(format_unsynced_count(3), "3 changes unsynced");
 
         status.dirty_locally.clear();
         let synced = SyncIndicator::from_status(&status);
         assert_eq!(synced, SyncIndicator::Synced);
         assert_eq!(synced.popover_dot_tone(), StatusTone::Success);
         assert_eq!(synced.durability_note(), "All changes encrypted & synced");
+    }
+
+    #[test]
+    fn compact_sync_label_shortens_relative_times() {
+        assert_eq!(compact_sync_label("Last synced: 20 minutes ago"), "Synced 20m ago");
+        assert_eq!(compact_sync_label("Last synced: 1 minute ago"), "Synced 1m ago");
+        assert_eq!(compact_sync_label("Last synced: a minute ago"), "Synced 1m ago");
+        assert_eq!(compact_sync_label("Last synced: an hour ago"), "Synced 1h ago");
+        assert_eq!(compact_sync_label("Last synced: 3 hours ago"), "Synced 3h ago");
+        assert_eq!(compact_sync_label("Last synced: 2 days ago"), "Synced 2d ago");
+        assert_eq!(compact_sync_label("Last synced: a few seconds ago"), "Synced just now");
+        assert_eq!(compact_sync_label("Last synced: just now"), "Synced just now");
+        assert_eq!(compact_sync_label("Last synced: never"), "Never synced");
+        assert_eq!(compact_sync_label("Up to date"), "Up to date");
     }
 }

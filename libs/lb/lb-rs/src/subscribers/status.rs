@@ -125,7 +125,10 @@ impl Status {
 
         if !self.dirty_locally.is_empty() {
             let dirty_locally = self.dirty_locally.len();
-            return Some(format!("{dirty_locally} changes unsynced"));
+            return Some(format!(
+                "{dirty_locally} change{} unsynced",
+                if dirty_locally == 1 { "" } else { "s" }
+            ));
         }
 
         if let Some(last_synced) = &self.sync_status {

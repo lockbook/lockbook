@@ -169,7 +169,8 @@ impl Ready {
                 } else if self.status.offline {
                     "Offline".into()
                 } else if !self.status.dirty_locally.is_empty() {
-                    format!("{} changes unsynced", self.status.dirty_locally.len())
+                    let n = self.status.dirty_locally.len();
+                    format!("{n} change{} unsynced", if n == 1 { "" } else { "s" })
                 } else {
                     "Up to date".into()
                 }
