@@ -560,6 +560,22 @@ impl Tab {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread(&self) -> Option<&thread::Thread> {
+        match &self.content {
+            ContentState::Open(TabContent::Thread(thread)) => Some(thread),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread_mut(&mut self) -> Option<&mut thread::Thread> {
+        match &mut self.content {
+            ContentState::Open(TabContent::Thread(thread)) => Some(thread),
+            _ => None,
+        }
+    }
+
     pub fn pdf_mut(&mut self) -> Option<&mut PdfViewer> {
         match &mut self.content {
             ContentState::Open(TabContent::Pdf(pdf)) => Some(pdf),

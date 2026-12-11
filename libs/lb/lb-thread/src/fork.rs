@@ -74,7 +74,10 @@ pub fn seed(buffer: &Buffer) -> String {
     let turns = buffer.turns();
     let mut blocks: Vec<String> = Vec::new();
     for turn in &turns {
-        let mut block = format!("## {} asked\n\n{}\n", turn.start.by, turn.prompt);
+        let mut block = match turn.from {
+            None => format!("## {} asked\n\n{}\n", turn.start.by, turn.prompt),
+            Some(_) => format!("## The agent went on by itself\n\n({})\n", turn.prompt),
+        };
         if let Some(c) = turn.checkout {
             let dirty = if c.dirty { ", with uncommitted changes" } else { "" };
             block.push_str(&format!("\n(The code was at {} on {}{dirty}.)\n", c.commit, c.branch));
@@ -104,16 +107,21 @@ pub fn seed(buffer: &Buffer) -> String {
                             block.push_str(&format!("\nA subagent ({title}) reported:\n{text}\n"));
                         }
                     }
-                    Detail::None => {}
+                    Detail::None | Detail::Unknown => {}
                 },
-                Item::Compacted { .. } | Item::Thought { .. } | Item::Call { .. } => {}
+                Item::Compacted { .. }
+                | Item::Thought { .. }
+                | Item::Call { .. }
+                | Item::Unknown => {}
             }
         }
         match turn.end {
-            Some((_, Outcome::Done)) => {}
+            Some((_, Outcome::Done | Outcome::Steered)) => {}
             Some((_, Outcome::Stopped)) => block.push_str("\n(This turn was stopped.)\n"),
             Some((_, Outcome::Failed)) => block.push_str("\n(This turn failed.)\n"),
-            Some((_, Outcome::Unknown)) | None => block.push_str("\n(This turn never finished.)\n"),
+            Some((_, Outcome::Lost | Outcome::Unknown)) | None => {
+                block.push_str("\n(This turn never finished.)\n")
+            }
         }
         if block.chars().count() > TURN_MAX {
             block = block.chars().take(TURN_MAX).collect();
@@ -175,8 +183,15 @@ mod tests {
 
     fn turn(buffer: &mut Buffer, prompt: &str, items: Vec<Item>, outcome: Option<Outcome>) {
         let turn = Uuid::new_v4();
-        let start =
-            Body::Start { turn, prompt: prompt.into(), checkout: None, model: None, effort: None };
+        let start = Body::Start {
+            turn,
+            prompt: prompt.into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        };
         buffer.push(line(start));
         for item in items {
             buffer.push(line(Body::Item { turn, agent: None, item }));

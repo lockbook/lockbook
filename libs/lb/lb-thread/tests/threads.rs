@@ -1,11 +1,13 @@
 //! Turns run end to end against a vault, with `fake_claude.py` standing in for Claude Code.
 
-use lb_rs::model::thread::{Body, Buffer, Detail, Item, Outcome};
-use lb_thread::{Error, Event, Options, Writing, fork, read, send};
+use lb_rs::model::thread::{Body, Buffer, Detail, Item, Line, Origin, Outcome, TaskStatus};
+use lb_thread::{Command, Error, Event, Options, Writing, fork, host, read, recover, send};
 use std::future::pending;
 use std::path::PathBuf;
+use std::time::Duration;
 use test_utils::{Lb, test_core_with_account};
 use tokio::sync::Notify;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
 /// Options for a device called `device`, or `None`, having said so, without python to run the
@@ -251,6 +253,7 @@ async fn a_part_being_written_ends_once_and_its_item_follows() {
                 Body::Item { item: Item::Result { .. }, .. } => Some("result".to_string()),
                 _ => None,
             },
+            Event::Process(_) => None,
         };
         seen.extend(what);
     };
@@ -319,6 +322,278 @@ async fn a_claude_code_that_wont_stop_is_killed() {
     assert_eq!(outcome.unwrap(), Outcome::Stopped);
     assert!(began.elapsed() < std::time::Duration::from_secs(30), "it was waited out");
     assert!(!interrupted(&read(&lb, id).await.unwrap()));
+}
+
+fn message(prompt: &str) -> Command {
+    Command::Send { prompt: prompt.into(), model: None, effort: None, permission_mode: None }
+}
+
+async fn line(
+    events: &mut UnboundedReceiver<Event>, what: &str, is: impl Fn(&Body) -> bool,
+) -> Line {
+    let found = async {
+        loop {
+            match events.recv().await {
+                Some(Event::Line(line)) if is(&line.body) => return line,
+                Some(_) => {}
+                None => panic!("the session ended before: {what}"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), found)
+        .await
+        .unwrap_or_else(|_| panic!("never happened: {what}"))
+}
+
+async fn hosted<Drive: Future<Output = ()>>(
+    lb: &Lb, id: Uuid, opts: &Options,
+    drive: impl FnOnce(UnboundedSender<Command>, UnboundedReceiver<Event>) -> Drive,
+) -> Vec<Event> {
+    let (commands, taken) = unbounded_channel();
+    let (seen, events) = unbounded_channel();
+    let mut all = Vec::new();
+    let on_event = |event: Event| {
+        all.push(event.clone());
+        let _ = seen.send(event);
+    };
+    let open = commands.clone();
+    let (hosted, ()) = tokio::join!(host(lb, id, opts, taken, on_event), drive(commands, events));
+    drop(open);
+    hosted.unwrap();
+    all
+}
+
+fn called(body: &Body) -> bool {
+    matches!(body, Body::Item { item: Item::Call { .. }, .. })
+}
+
+fn ends(buffer: &Buffer) -> Vec<Option<Outcome>> {
+    let outcome = |turn: &lb_rs::model::thread::Turn| turn.end.map(|end| end.1);
+    buffer.turns().iter().map(outcome).collect()
+}
+
+#[tokio::test]
+async fn a_session_stays_up_between_messages() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let events = hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands.send(message("hello")).unwrap();
+        line(&mut events, "the first ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(message("again")).unwrap();
+        line(&mut events, "the second ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["heard 0 earlier: hello", "heard 1 earlier: again"]);
+    assert_eq!(ends(&buffer), [Some(Outcome::Done), Some(Outcome::Done)]);
+    assert!(buffer.turns().iter().all(|turn| turn.delivered.is_some()));
+    let up = |event: &&Event| matches!(event, Event::Process(Some(_)));
+    assert_eq!(events.iter().filter(up).count(), 1, "one Claude Code ran both");
+}
+
+#[tokio::test]
+async fn a_message_sent_into_a_turn_is_taken_up_at_its_next_step() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands.send(message("sleep:400 first")).unwrap();
+        line(&mut events, "the first calls a tool", called).await;
+        commands.send(message("second")).unwrap();
+        commands.send(Command::Settle).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(ends(&buffer), [Some(Outcome::Steered), Some(Outcome::Done)]);
+    assert_eq!(answers(&buffer), ["heard 0 earlier: sleep:400 first + second"]);
+    let turns = buffer.turns();
+    let said = buffer.lines().find_map(|line| match &line.body {
+        Body::Item { turn, item: Item::Said { .. }, .. } => Some(*turn),
+        _ => None,
+    });
+    assert_eq!(said, Some(turns[1].id), "what follows the message is its turn's");
+    assert!(turns[1].delivered.is_some());
+}
+
+#[tokio::test]
+async fn work_left_running_is_followed_and_begins_a_turn_when_it_ends() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    assert_eq!(say(&lb, id, "bg:300 watch", &opts).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    let tasks = buffer.tasks();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!((tasks[0].status, tasks[0].title), (TaskStatus::Done, "ls in the background"));
+    assert_eq!(tasks[0].call, Some("toolu_1"));
+
+    let turns = buffer.turns();
+    assert_eq!(ends(&buffer), [Some(Outcome::Done), Some(Outcome::Done)]);
+    assert_eq!(tasks[0].turn, Some(turns[0].id));
+    assert_eq!(turns[1].from, Some(Origin::Task));
+    assert!(turns[1].prompt.contains("ls in the background"), "{}", turns[1].prompt);
+    assert_eq!(answers(&buffer).last(), Some(&"noticed: ls in the background"));
+    assert!(turns[0].end.unwrap().0.ts <= tasks[0].updated, "the turn ended first");
+}
+
+#[tokio::test]
+async fn an_agent_left_running_reports_into_the_turn_that_began_it() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    assert_eq!(say(&lb, id, "agent:300 delegate", &opts).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    let first = buffer.turns()[0].id;
+    let about_agent: Vec<(Uuid, Option<&str>, &Item)> = buffer
+        .lines()
+        .filter_map(|line| match &line.body {
+            Body::Item { turn, agent, item } => Some((*turn, agent.as_deref(), item)),
+            _ => None,
+        })
+        .filter(|(_, agent, item)| {
+            agent.is_some()
+                || matches!(item, Item::Subagent { .. })
+                || matches!(item, Item::Result { call, .. } if call == "toolu_1a")
+        })
+        .collect();
+    let report = Detail::Text { text: "the report on look around".into(), clipped: false };
+    assert_eq!(
+        about_agent,
+        [
+            (
+                first,
+                None,
+                &Item::Subagent {
+                    agent: "toolu_1a".into(),
+                    title: "look around".into(),
+                    prompt: "Look around.".into()
+                }
+            ),
+            (
+                first,
+                Some("toolu_1a"),
+                &Item::Said {
+                    text: "the report on look around".into(),
+                    model: "claude-fake-1".into()
+                }
+            ),
+            (first, None, &Item::Result { call: "toolu_1a".into(), ok: true, detail: report }),
+        ]
+    );
+    assert_eq!(buffer.tasks()[0].status, TaskStatus::Done);
+    assert_eq!(buffer.turns()[1].prompt, "Agent \"look around\" finished");
+}
+
+#[tokio::test]
+async fn work_left_running_can_be_stopped() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands.send(message("bg:60000 watch")).unwrap();
+        let began = line(&mut events, "the task begins", |body| {
+            matches!(body, Body::Task { status: TaskStatus::Running, .. })
+        })
+        .await;
+        let Body::Task { task, .. } = began.body else { unreachable!() };
+        line(&mut events, "the turn ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::StopTask(task)).unwrap();
+        commands.send(Command::Settle).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(buffer.tasks()[0].status, TaskStatus::Stopped);
+    assert_eq!(ends(&buffer), [Some(Outcome::Done)], "stopping it begins no turn");
+}
+
+#[tokio::test]
+async fn closing_stops_the_turn_and_what_it_left_running() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands.send(message("bg:60000 sleep:60000")).unwrap();
+        line(&mut events, "the task begins", |body| matches!(body, Body::Task { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(ends(&buffer), [Some(Outcome::Stopped)]);
+    assert_eq!(buffer.tasks()[0].status, TaskStatus::Stopped);
+    assert!(interrupted(&buffer));
+}
+
+#[tokio::test]
+async fn a_thread_is_hosted_once_and_its_lost_turns_are_ended() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    say(&lb, id, "hello", &opts).await.unwrap();
+
+    let (lb, opts) = (&lb, &opts);
+    hosted(lb, id, opts, |commands, mut events| async move {
+        commands.send(message("sleep:60000")).unwrap();
+        line(&mut events, "the turn calls a tool", called).await;
+
+        let (second, taken) = unbounded_channel();
+        second.send(message("me too")).unwrap();
+        let refused = host(lb, id, opts, taken, |_| {}).await;
+        let Err(Error::Thread(why)) = refused else { panic!("hosted twice: {refused:?}") };
+        assert!(why.contains("already running"), "{why}");
+        assert!(recover(lb, id, "mac").await.unwrap().is_empty(), "a live turn isn't lost");
+
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let mut buffer = read(lb, id).await.unwrap();
+    let me = lb.get_account().unwrap().username.clone();
+    let orphan = Uuid::new_v4();
+    let mut abandoned = buffer.lines().last().unwrap().clone();
+    abandoned.id = Uuid::new_v4();
+    abandoned.body = Body::Start {
+        turn: orphan,
+        prompt: "left open".into(),
+        checkout: None,
+        model: None,
+        effort: None,
+        permission: None,
+        from: None,
+    };
+    assert_eq!(abandoned.by, me);
+    buffer.push(abandoned);
+    lb.write_document(id, &buffer.serialize()).await.unwrap();
+
+    assert!(recover(lb, id, "laptop").await.unwrap().is_empty(), "another device's isn't");
+    let ended = recover(lb, id, "mac").await.unwrap();
+    assert!(matches!(
+        ended[..],
+        [Line { body: Body::End { turn, outcome: Outcome::Lost, .. }, .. }] if turn == orphan
+    ));
+    assert_eq!(
+        read(lb, id)
+            .await
+            .unwrap()
+            .turn(orphan)
+            .unwrap()
+            .end
+            .unwrap()
+            .1,
+        Outcome::Lost
+    );
+    assert!(recover(lb, id, "mac").await.unwrap().is_empty());
 }
 
 /// Whether the stand-in wound down on being asked to stop, as it says by leaving a file.

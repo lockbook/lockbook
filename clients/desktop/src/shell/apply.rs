@@ -101,12 +101,8 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::NavBack => nav_history(app, true),
         A::ToggleSidecar => {
-            if let Some(md) = app
-                .session
-                .ready_mut()
-                .and_then(|r| r.workspace.current_tab_markdown_mut())
-            {
-                md.toggle_outline();
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.toggle_sidecar();
             }
         }
         A::ToggleSource => {

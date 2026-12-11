@@ -1,23 +1,39 @@
 //! What a thread's lines show a reader. One line renders on its own, so a turn in progress and a
 //! thread followed from another device read the same.
 
-use lb_rs::model::thread::{self, Body, Buffer, Checkout, Detail, Line, Outcome};
+use lb_rs::model::thread::{
+    self, Body, Buffer, Checkout, Detail, Line, Outcome, TaskKind, TaskStatus,
+};
 use uuid::Uuid;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
     /// Someone sent a message.
-    Prompt { by: String, device: String, text: String, checkout: Option<Checkout> },
+    Prompt {
+        by: String,
+        device: String,
+        text: String,
+        checkout: Option<Checkout>,
+    },
     /// The agent's words.
     Text(String),
     /// A tool the agent called.
-    Tool { name: String, summary: String },
+    Tool {
+        name: String,
+        summary: String,
+    },
     /// A turn ended. `by` is who wrote the ending.
-    End { by: String, outcome: Outcome, detail: Option<String> },
+    End {
+        by: String,
+        outcome: Outcome,
+        detail: Option<String>,
+    },
+    Note(String),
 }
 
 pub fn items(line: &Line) -> Vec<Item> {
     match &line.body {
+        Body::Start { prompt, from: Some(_), .. } => vec![Item::Note(prompt.clone())],
         Body::Start { prompt, checkout, .. } => vec![Item::Prompt {
             by: line.by.clone(),
             device: line.device.clone(),
@@ -39,7 +55,22 @@ pub fn items(line: &Line) -> Vec<Item> {
         Body::End { outcome, detail, .. } => {
             vec![Item::End { by: line.by.clone(), outcome: *outcome, detail: detail.clone() }]
         }
-        Body::Fork { .. } | Body::Session { .. } => vec![],
+        Body::Task { title, status, runs, .. } => {
+            let what = match runs {
+                TaskKind::Agent => "Background agent",
+                _ => "Background task",
+            };
+            let how = match status {
+                TaskStatus::Running => "is running",
+                TaskStatus::Done => "finished",
+                TaskStatus::Failed => "failed",
+                TaskStatus::Stopped => "was stopped",
+                TaskStatus::Lost => "was lost with its session",
+                TaskStatus::Unknown => "ended",
+            };
+            vec![Item::Note(format!("{what} \"{title}\" {how}"))]
+        }
+        Body::Fork { .. } | Body::Session { .. } | Body::Delivered { .. } => vec![],
     }
 }
 
@@ -50,6 +81,8 @@ pub struct TurnView {
     pub by: String,
     pub device: String,
     pub prompt: String,
+    pub from_task: bool,
+    pub delivered: Option<i64>,
     /// When it was sent, in milliseconds since the epoch on the sender's clock.
     pub started: i64,
     pub ended: Option<Ended>,
@@ -58,6 +91,7 @@ pub struct TurnView {
     /// The model that answered, as the harness names it, or the one asked for until it has.
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub permission: Option<String>,
     /// The thinking, tool calls and passing remarks on the way to the answer, in order.
     pub steps: Vec<Step>,
     /// What the agent said last: the answer once the turn has ended.
@@ -92,6 +126,31 @@ pub struct Tool {
     /// Its result is in.
     pub done: bool,
     pub failed: bool,
+    pub background: Option<TaskStatus>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct TaskView {
+    pub id: String,
+    pub runs: TaskKind,
+    pub title: String,
+    pub status: TaskStatus,
+    pub summary: Option<String>,
+    pub started: i64,
+    pub updated: i64,
+}
+
+pub fn tasks(buffer: &Buffer) -> Vec<TaskView> {
+    let view = |task: thread::Task| TaskView {
+        id: task.id.to_string(),
+        runs: task.runs,
+        title: task.title.to_string(),
+        status: task.status,
+        summary: task.summary.map(str::to_string),
+        started: task.started,
+        updated: task.updated,
+    };
+    buffer.tasks().into_iter().map(view).collect()
 }
 
 impl Tool {
@@ -110,7 +169,11 @@ impl Tool {
             "TodoWrite" => ("Updated todos", "Updating todos"),
             name => (name, name),
         };
-        if self.done { done } else { doing }
+        if self.done && !self.behind() { done } else { doing }
+    }
+
+    pub fn behind(&self) -> bool {
+        self.background == Some(TaskStatus::Running)
     }
 }
 
@@ -124,6 +187,8 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
             by: turn.start.by.clone(),
             device: turn.start.device.clone(),
             prompt: turn.prompt.to_string(),
+            from_task: turn.from.is_some(),
+            delivered: turn.delivered,
             started: turn.start.ts,
             ended: turn.end.map(|(line, outcome)| Ended {
                 at: line.ts,
@@ -136,6 +201,7 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
             last_activity: turn.last_activity,
             model: turn.model.map(str::to_string),
             effort: turn.effort.map(str::to_string),
+            permission: turn.permission.map(str::to_string),
             steps: Vec::new(),
             answer: String::new(),
         })
@@ -146,6 +212,17 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
         let Body::Item { turn, agent: None, item } = &line.body else { continue };
         let Some(at) = views.iter().position(|view| view.id == *turn) else { continue };
         answered[at] |= follow(&mut views[at], item, answered[at]);
+    }
+    for task in buffer.tasks() {
+        let Some(call) = task.call else { continue };
+        let steps = views.iter_mut().flat_map(|view| view.steps.iter_mut());
+        for step in steps {
+            if let Step::Tool(tool) = step
+                && tool.id == call
+            {
+                tool.background = Some(task.status);
+            }
+        }
     }
     for view in &mut views {
         let said = view
@@ -178,6 +255,7 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
             removed: None,
             done: false,
             failed: false,
+            background: None,
         })
     };
     match item {
@@ -208,6 +286,7 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
         thread::Item::Compacted { .. } => view
             .steps
             .push(Step::Note("Summarized the conversation to make room".into())),
+        thread::Item::Unknown => {}
     }
     false
 }
@@ -293,6 +372,8 @@ mod tests {
                 checkout: None,
                 model: Some("sonnet".into()),
                 effort: Some("high".into()),
+                permission: None,
+                from: None,
             })
         });
         let diff = Detail::Diff {
@@ -339,6 +420,7 @@ mod tests {
                 removed,
                 done,
                 failed: false,
+                background: None,
             })
         };
         assert_eq!(
@@ -361,6 +443,55 @@ mod tests {
             })
             .collect();
         assert_eq!(verbs, vec!["Read", "Edited", "Running"]);
+    }
+
+    #[test]
+    fn work_left_running_shows_on_the_call_that_began_it() {
+        let turn = Uuid::new_v4();
+        let mut buffer = Buffer::default();
+        let start = Body::Start {
+            turn,
+            prompt: "watch the build".into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        };
+        let task = |status| Body::Task {
+            task: "b1".into(),
+            turn: Some(turn),
+            call: Some("t1".into()),
+            runs: TaskKind::Command,
+            title: "cargo watch".into(),
+            status,
+            summary: None,
+        };
+        let ran = thread::Item::Result { call: "t1".into(), ok: true, detail: Detail::None };
+        for body in [
+            start,
+            Body::Delivered { turn },
+            Body::Item { turn, agent: None, item: call("t1", "Bash", "cargo watch") },
+            task(TaskStatus::Running),
+            Body::Item { turn, agent: None, item: ran },
+            Body::End { turn, outcome: Outcome::Done, detail: None },
+        ] {
+            buffer.push(line(body));
+        }
+        let running = turns(&buffer);
+        let Step::Tool(tool) = &running[0].steps[0] else { panic!("not a tool") };
+        assert_eq!((tool.verb(), tool.behind()), ("Running", true));
+        assert_eq!(running[0].delivered, Some(0));
+        assert_eq!(tasks(&buffer)[0].status, TaskStatus::Running);
+
+        buffer.push(line(task(TaskStatus::Done)));
+        let done = turns(&buffer);
+        let Step::Tool(tool) = &done[0].steps[0] else { panic!("not a tool") };
+        assert_eq!((tool.verb(), tool.behind()), ("Ran", false));
+        assert_eq!(
+            items(&line(task(TaskStatus::Done))),
+            vec![Item::Note("Background task \"cargo watch\" finished".into())]
+        );
     }
 
     #[test]

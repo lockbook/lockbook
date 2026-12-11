@@ -1,17 +1,19 @@
 //! A thread: one Claude Code session, kept as a document others can follow. Its messages run on
 //! the device that began it; on any other, the tab reads it and offers a fork to continue from.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use egui::{Id, Rect};
 use lb_rs::Uuid;
-use lb_rs::model::thread::{Body, Buffer, Outcome};
-use lb_thread::render::{self, TurnView};
-use lb_thread::{Event, Options, Writing};
-use tokio::sync::Notify;
+use lb_rs::model::thread::{Body, Buffer, Checkout, Item, Line, Outcome, TaskStatus};
+use lb_thread::render::{self, TaskView, TurnView};
+use lb_thread::{Command, Event, Options, Writing};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
 use crate::resolvers::FileCacheLinkResolver;
@@ -46,11 +48,13 @@ pub struct Thread {
 
     buffer: Buffer,
     rows: Vec<Row>,
+    tasks: Vec<TaskView>,
+    facts: Facts,
     composer: MdEdit,
     prefs: ThreadPrefs,
-    /// Messages sent while a turn of mine runs, each sent as the one before it ends.
-    queue: VecDeque<String>,
     run: Option<Run>,
+    process: Option<u32>,
+    recovering: Option<Receiver<Vec<Line>>>,
     /// The part of the reply being written now.
     writing: Option<Writing>,
     /// What went wrong last, until dismissed or the next send.
@@ -83,17 +87,45 @@ struct Fold {
     lingering: bool,
 }
 
-/// A turn running on this device.
+#[derive(Default)]
+struct Facts {
+    checkout: Option<Checkout>,
+    first: Option<i64>,
+    last: Option<i64>,
+    calls: usize,
+    subagents: usize,
+    lines: usize,
+}
+
+impl Facts {
+    fn of(buffer: &Buffer) -> Self {
+        let mut facts = Self { lines: buffer.len(), ..Self::default() };
+        for line in buffer.lines() {
+            facts.first.get_or_insert(line.ts);
+            facts.last = Some(line.ts);
+            match &line.body {
+                Body::Start { checkout: Some(checkout), .. } => {
+                    facts.checkout = Some(checkout.clone())
+                }
+                Body::Item { item: Item::Call { .. }, .. } => facts.calls += 1,
+                Body::Item { item: Item::Subagent { .. }, .. } => facts.subagents += 1,
+                _ => {}
+            }
+        }
+        facts
+    }
+}
+
 struct Run {
-    /// Known once its first line is written.
-    turn: Option<Uuid>,
+    commands: UnboundedSender<Command>,
     rx: Receiver<Ran>,
-    stop: Arc<Notify>,
+    open: HashSet<Uuid>,
+    hosting: Option<JoinHandle<()>>,
 }
 
 enum Ran {
-    Event(Event),
-    Done(Result<Outcome, String>),
+    Event(Box<Event>),
+    Done(Result<(), String>),
 }
 
 impl Thread {
@@ -119,10 +151,13 @@ impl Thread {
             claude: lb_thread::find_claude(),
             buffer: Buffer::new(bytes),
             rows: Vec::new(),
+            tasks: Vec::new(),
+            facts: Facts::default(),
             composer,
             prefs: res.persistence.get_thread_prefs(id),
-            queue: VecDeque::new(),
             run: None,
+            process: None,
+            recovering: None,
             writing: None,
             error: None,
             picking: None,
@@ -138,6 +173,7 @@ impl Thread {
             (fork.thread, name)
         });
         thread.rebuild();
+        thread.recover();
         thread
     }
 
@@ -162,14 +198,85 @@ impl Thread {
             };
             self.rows.push(row);
         }
+        self.tasks = render::tasks(&self.buffer);
+        self.facts = Facts::of(&self.buffer);
     }
 
-    /// Sends `text`, or queues it behind the turn of mine that's running.
     fn send(&mut self, text: String) {
         self.error = None;
-        match self.run {
-            Some(_) => self.queue.push_back(text),
-            None => self.start(text),
+        let Some(dir) = self.dir() else {
+            self.error = Some("Choose a folder for turns to run in.".into());
+            return;
+        };
+        let command = Command::Send {
+            prompt: text,
+            model: self.prefs.model.clone(),
+            effort: self.prefs.effort.clone(),
+            permission_mode: self.prefs.permission.clone(),
+        };
+        let sent = match &self.run {
+            Some(run) => run.commands.send(command.clone()).is_ok(),
+            None => false,
+        };
+        if !sent {
+            let run = self.begin(dir);
+            let _ = run.commands.send(command);
+            self.run = Some(run);
+        }
+    }
+
+    fn recover(&mut self) {
+        let mine = |by: &str, device: &str| by == self.me && device == self.device;
+        let turns = self.buffer.turns();
+        let left_open = turns
+            .iter()
+            .any(|turn| turn.is_open() && mine(&turn.start.by, &turn.start.device));
+        let tasks = self.buffer.tasks();
+        let left_running = tasks
+            .iter()
+            .any(|task| task.status == TaskStatus::Running && mine(task.by, task.device));
+        if !(left_open || left_running) || self.run.is_some() || self.recovering.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (lb, id, ctx, device) =
+            (self.core.async_lb().clone(), self.id, self.ctx.clone(), self.device.clone());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let lines = match runtime {
+                Ok(runtime) => runtime.block_on(lb_thread::recover(&lb, id, &device)),
+                Err(err) => Err(lb_thread::Error::Io(err)),
+            };
+            let _ = tx.send(lines.unwrap_or_default());
+            ctx.request_repaint();
+        });
+        self.recovering = Some(rx);
+    }
+
+    fn pump_recovery(&mut self) {
+        let Some(recovering) = &self.recovering else { return };
+        match recovering.try_recv() {
+            Ok(lines) => {
+                self.recovering = None;
+                self.take(lines);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.recovering = None,
+        }
+    }
+
+    fn take(&mut self, lines: Vec<Line>) {
+        let mut changed = false;
+        for line in lines {
+            if !self.buffer.lines().any(|known| known.id == line.id) {
+                self.buffer.push(line);
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild();
         }
     }
 
@@ -190,23 +297,15 @@ impl Thread {
         }
     }
 
-    fn start(&mut self, prompt: String) {
-        let Some(dir) = self.dir() else {
-            self.error = Some("Choose a folder for turns to run in.".into());
-            return;
-        };
+    fn begin(&self, dir: PathBuf) -> Run {
         let mut opts = Options::new(dir);
         opts.claude = self.claude.clone();
         opts.device = self.device.clone();
-        opts.model = self.prefs.model.clone();
-        opts.effort = self.prefs.effort.clone();
-        opts.permission_mode = self.prefs.permission.clone();
 
         let (tx, rx) = channel();
-        let stop = Arc::new(Notify::new());
-        let (lb, id, ctx, stopped) =
-            (self.core.async_lb().clone(), self.id, self.ctx.clone(), Arc::clone(&stop));
-        std::thread::spawn(move || {
+        let (commands, taken) = unbounded_channel();
+        let (lb, id, ctx) = (self.core.async_lb().clone(), self.id, self.ctx.clone());
+        let hosting = std::thread::spawn(move || {
             let said = |ran: Ran| {
                 let _ = tx.send(ran);
                 ctx.request_repaint();
@@ -217,28 +316,49 @@ impl Thread {
                 .build();
             let result = match runtime {
                 Ok(runtime) => runtime
-                    .block_on(lb_thread::send(
-                        &lb,
-                        id,
-                        &prompt,
-                        &opts,
-                        |event| said(Ran::Event(event)),
-                        stopped.notified(),
-                    ))
+                    .block_on(lb_thread::host(&lb, id, &opts, taken, |event| {
+                        said(Ran::Event(Box::new(event)))
+                    }))
                     .map_err(|err| err.to_string()),
                 Err(err) => Err(err.to_string()),
             };
             said(Ran::Done(result));
         });
-        self.run = Some(Run { turn: None, rx, stop });
+        Run { commands, rx, open: HashSet::new(), hosting: Some(hosting) }
     }
 
     fn stop(&mut self) {
-        self.queue.clear();
         if let Some(run) = &self.run {
-            // a permit, so a stop that comes before the turn listens for one still lands
-            run.stop.notify_one();
+            let _ = run.commands.send(Command::Stop);
         }
+    }
+
+    fn stop_task(&mut self, task: &str) {
+        if let Some(run) = &self.run {
+            let _ = run.commands.send(Command::StopTask(task.to_string()));
+        }
+    }
+
+    pub fn working(&self) -> bool {
+        let running = |task: &TaskView| task.status == TaskStatus::Running;
+        self.run
+            .as_ref()
+            .is_some_and(|run| !run.open.is_empty() || self.tasks.iter().any(running))
+    }
+
+    pub fn shut_down(&mut self) -> Option<JoinHandle<()>> {
+        let run = self.run.as_mut()?;
+        let _ = run.commands.send(Command::Close);
+        run.hosting.take()
+    }
+
+    pub fn info_open(&self) -> bool {
+        !self.embedded && self.persistence.get_sidecar_open()
+    }
+
+    pub fn toggle_info(&mut self) {
+        let open = self.persistence.get_sidecar_open();
+        self.persistence.set_sidecar_open(!open);
     }
 
     /// Begins a thread from this one's record, for continuing it on this device.
@@ -283,53 +403,54 @@ impl Thread {
         }
     }
 
-    /// Takes in what the running turn has reported since last frame.
     fn pump(&mut self) {
         let Some(run) = &mut self.run else { return };
-        let mut changed = false;
+        let mut lines = Vec::new();
         let mut done = None;
         loop {
             match run.rx.try_recv() {
-                Ok(Ran::Event(Event::Line(line))) => {
-                    if let Body::Start { turn, .. } = &line.body {
-                        run.turn = Some(*turn);
+                Ok(Ran::Event(event)) => match *event {
+                    Event::Line(line) => {
+                        match &line.body {
+                            Body::Start { turn, .. } => {
+                                run.open.insert(*turn);
+                            }
+                            Body::End { turn, .. } => {
+                                run.open.remove(turn);
+                                if self.writing.as_ref().is_some_and(|w| w.turn == *turn) {
+                                    self.writing = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if self.writing.as_ref().is_some_and(|writing| writing.done) {
+                            self.writing = None;
+                        }
+                        lines.push(line);
                     }
-                    // the part being written is in the line that follows its end
-                    if self.writing.as_ref().is_some_and(|writing| writing.done) {
-                        self.writing = None;
-                    }
-                    // a reload may have brought the line in already
-                    if !self.buffer.lines().any(|known| known.id == line.id) {
-                        self.buffer.push(line);
-                        changed = true;
-                    }
-                }
-                Ok(Ran::Event(Event::Writing(writing))) => self.writing = Some(writing),
+                    Event::Writing(writing) => self.writing = Some(writing),
+                    Event::Process(pid) => self.process = pid,
+                },
                 Ok(Ran::Done(result)) => {
                     done = Some(result);
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    done = Some(Err("The turn stopped without saying why.".into()));
+                    done = Some(Err("The session stopped without saying why.".into()));
                     break;
                 }
             }
         }
-        if changed {
-            self.rebuild();
-        }
+        self.take(lines);
         if let Some(result) = done {
             self.run = None;
+            self.process = None;
             self.writing = None;
-            match (result, self.queue.pop_front()) {
-                (Err(err), _) => {
-                    self.error = Some(err);
-                    self.queue.clear();
-                }
-                (Ok(_), Some(next)) => self.start(next),
-                (Ok(_), None) => {}
+            if let Err(err) = result {
+                self.error = Some(err);
             }
+            self.recover();
         }
     }
 
@@ -377,12 +498,18 @@ impl Thread {
             return State::Ended(ended.outcome);
         }
         let here = view.by == self.me && view.device == self.device;
-        match &self.run {
-            Some(run) if run.turn == Some(view.id) => State::Running,
-            // this device ran it and no longer is: the app closed under it
-            _ if here => State::Quiet,
-            _ if now - view.last_activity > QUIET_MS => State::Quiet,
-            _ => State::Running,
+        let taken = view.delivered.is_some() || view.from_task;
+        let mine = self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.open.contains(&view.id));
+        match (mine, taken) {
+            (true, true) => State::Running,
+            (true, false) => State::Sent,
+            (false, _) if here && self.recovering.is_none() => State::Quiet,
+            (false, _) if now - view.last_activity > QUIET_MS => State::Quiet,
+            (false, true) => State::Running,
+            (false, false) => State::Sent,
         }
     }
 }
@@ -400,17 +527,25 @@ enum Host {
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
+    Sent,
     Running,
     /// Never ended, and nothing is heard from it.
     Quiet,
     Ended(Outcome),
 }
 
+pub fn settle(hosting: Vec<JoinHandle<()>>, within: Duration) {
+    let until = Instant::now() + within;
+    while hosting.iter().any(|hosting| !hosting.is_finished()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 impl Drop for Thread {
     fn drop(&mut self) {
-        // a closed tab's turn would run on unseen
+        // a closed tab's session would run on unseen
         if let Some(run) = &self.run {
-            run.stop.notify_one();
+            let _ = run.commands.send(Command::Close);
         }
     }
 }

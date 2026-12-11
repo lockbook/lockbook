@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""A stand-in for Claude Code, for tests: prints the frames a `claude -p --output-format
-stream-json` turn does, in the order it does, and keeps its sessions on this device as Claude
-Code keeps its own.
-
-The prompt steers it: `sleep:<ms>` waits that long before answering, as on a command it's
-running, and `fail` ends the turn the way a failed call to the model does. Interrupted while it
-waits, it winds down as Claude Code does and leaves `<session>.interrupted` beside its sessions
-to say so, unless the prompt says `stubborn`. Its answer says how many turns the session held
-before this one, and whether the prompt came with a thread's record, so a test can tell what
-the turn was resumed from and told.
-"""
 
 import json
 import os
@@ -17,6 +6,7 @@ import re
 import signal
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -24,11 +14,14 @@ def flag(name):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
 
 
+printing = threading.Lock()
+
+
 def emit(frame):
-    print(json.dumps(frame), flush=True)
+    with printing:
+        print(json.dumps(frame), flush=True)
 
 
-prompt = sys.stdin.read()
 sessions = os.path.join(tempfile.gettempdir(), "fake-claude-sessions")
 os.makedirs(sessions, exist_ok=True)
 
@@ -36,35 +29,91 @@ resumed, fresh = flag("--resume"), flag("--session-id")
 session = resumed or fresh
 kept = os.path.join(sessions, session)
 if resumed and not os.path.exists(kept):
-    # a turn that can't begin says why in `errors`, and the session is never announced
     why = f"No conversation found with session ID: {resumed}"
     emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
           "num_turns": 0, "session_id": session, "errors": [why],
           "startup_failure_reason": "resume_target_not_found"})
     sys.stderr.write(why + "\n")
     sys.exit(1)
-earlier = int(open(kept).read()) if resumed else 0
+if not resumed:
+    open(kept, "w").write("0")
 model = flag("--model") or "claude-fake-1"
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+changed = threading.Condition()
+queued = []
+notices = []
+tasks = {}
+interrupt = threading.Event()
+state = {"eof": False, "stubborn": False, "turning": False, "results": 0}
 
 
-def interrupted(*_):
-    """Ctrl-C: Claude Code ends the command it was running, says the turn was cut short, and
-    exits as if nothing were wrong."""
-    open(kept + ".interrupted", "w").close()
-    emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
-          "errors": ["stop_reason=tool_use"], "terminal_reason": "aborted_tools",
+def lifecycle(message, how):
+    emit({"type": "command_lifecycle", "command_uuid": message, "state": how,
           "session_id": session})
-    sys.exit(0)
 
 
-stubborn = "stubborn" in prompt.split()
-signal.signal(signal.SIGINT, signal.SIG_IGN if stubborn else interrupted)
-
-emit({"type": "system", "subtype": "init", "session_id": session, "cwd": os.getcwd()})
+def system(subtype, **fields):
+    emit({"type": "system", "subtype": subtype, "session_id": session, **fields})
 
 
-def assistant(content, model=model):
-    emit({"type": "assistant", "parent_tool_use_id": None, "session_id": session,
+def listed():
+    system("background_tasks_changed",
+           tasks=[{"task_id": task, "task_type": about["type"], "description": about["title"]}
+                  for task, about in tasks.items()])
+
+
+def control(frame):
+    request = frame.get("request", {})
+    answer = {}
+    if request.get("subtype") == "interrupt":
+        if state["stubborn"]:
+            return
+        cancelled = []
+        with changed:
+            if request.get("cancel_queued"):
+                cancelled = [message["uuid"] for message in queued]
+                queued.clear()
+            if state["turning"]:
+                interrupt.set()
+        for message in cancelled:
+            lifecycle(message, "cancelled")
+        answer = {"still_queued": [], "cancelled": cancelled}
+    if request.get("subtype") == "stop_task":
+        with changed:
+            about = tasks.pop(request.get("task_id"), None)
+        if about:
+            about["stop"].set()
+            system("task_updated", task_id=about["id"], patch={"status": "killed"})
+            system("task_notification", task_id=about["id"], tool_use_id=about["call"],
+                   status="stopped", summary=f"{about['title']} was stopped", output_file="")
+            listed()
+    emit({"type": "control_response",
+          "response": {"subtype": "success", "request_id": frame.get("request_id"),
+                       "response": answer}})
+
+
+def read():
+    for line in sys.stdin:
+        try:
+            frame = json.loads(line)
+        except ValueError:
+            continue
+        if frame.get("type") == "user":
+            message = {"uuid": frame.get("uuid"), "text": frame["message"]["content"]}
+            with changed:
+                queued.append(message)
+                changed.notify_all()
+            lifecycle(message["uuid"], "queued")
+        elif frame.get("type") == "control_request":
+            control(frame)
+    with changed:
+        state["eof"] = True
+        changed.notify_all()
+
+
+def assistant(content, parent=None, model=model):
+    emit({"type": "assistant", "parent_tool_use_id": parent, "session_id": session,
           "message": {"model": model, "content": [content]}})
 
 
@@ -73,39 +122,149 @@ def stream(event):
 
 
 def part(content, delta):
-    """One part of the reply: begun, written, sent whole, and only then said to have ended."""
     stream({"type": "content_block_start", "content_block": {"type": content["type"]}})
     stream({"type": "content_block_delta", "delta": delta})
     assistant(content)
     stream({"type": "content_block_stop"})
 
 
-# the session holds this turn however it comes out
-open(kept, "w").write(str(earlier + 1))
+def result(messages, **fields):
+    emit({"type": "result", "session_id": session, "result_index": state["results"],
+          "user_message_uuid": messages[0] if messages else None,
+          "user_message_uuids": messages or None, **fields})
+    state["results"] += 1
 
-if "fail" in prompt.split():
-    # a failed call to the model: Claude Code writes the reply itself, and the result says why
-    why = "it went wrong"
-    assistant({"type": "text", "text": why}, model="<synthetic>")
-    emit({"type": "result", "subtype": "success", "is_error": True, "result": why,
-          "session_id": session})
-    sys.exit(1)
 
-part({"type": "thinking", "thinking": "hm"}, {"type": "thinking_delta", "thinking": "hm"})
-part({"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}},
-     {"type": "input_json_delta", "partial_json": "{\"command\": \"ls\"}"})
+def background(kind, call, title, ms):
+    task = f"{'a' if kind == 'local_agent' else 'b'}{len(tasks) + 1}{call[-2:]}"
+    about = {"id": task, "type": kind, "call": call, "title": title, "stop": threading.Event()}
+    with changed:
+        tasks[task] = about
+    listed()
+    system("task_started", task_id=task, tool_use_id=call, description=title,
+           is_backgrounded=True, task_type=kind)
 
-waits = re.search(r"sleep:(\d+)", prompt)
-if waits:
-    time.sleep(int(waits.group(1)) / 1000)
+    def finish():
+        if about["stop"].wait(ms / 1000):
+            return
+        summary = f"Background command \"{title}\" completed (exit code 0)"
+        if kind == "local_agent":
+            summary = f"the report on {title}"
+            assistant({"type": "text", "text": summary}, parent=call)
+        with changed:
+            if tasks.pop(task, None) is None:
+                return
+        system("task_updated", task_id=task, patch={"status": "completed"})
+        system("task_notification", task_id=task, tool_use_id=call, status="completed",
+               summary=summary, output_file="", summary_is_report=kind == "local_agent")
+        listed()
+        with changed:
+            notices.append(title)
+            changed.notify_all()
 
-emit({"type": "user", "parent_tool_use_id": None,
-      "tool_use_result": {"stdout": "notes.txt", "stderr": ""},
-      "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1",
-                               "content": "notes.txt", "is_error": False}]}})
-told = " with a record" if "<thread-history>" in prompt else ""
-answer = f"heard {earlier} earlier{told}: {prompt.strip().splitlines()[-1]}"
-part({"type": "text", "text": answer}, {"type": "text_delta", "text": answer})
+    threading.Thread(target=finish, daemon=True).start()
 
-emit({"type": "result", "subtype": "success", "is_error": False, "result": answer,
-      "session_id": session})
+
+def turn(message):
+    prompt = message["text"]
+    words = prompt.split()
+    messages, steers = [message["uuid"]], []
+    earlier = int(open(kept).read())
+    with changed:
+        state["stubborn"] = "stubborn" in words
+        state["turning"] = True
+        interrupt.clear()
+    lifecycle(message["uuid"], "started")
+    system("init", cwd=os.getcwd())
+    open(kept, "w").write(str(earlier + 1))
+
+    def done():
+        with changed:
+            state["turning"] = False
+        for each in reversed(messages):
+            lifecycle(each, "completed")
+
+    if "fail" in words:
+        why = "it went wrong"
+        assistant({"type": "text", "text": why}, model="<synthetic>")
+        result(messages, subtype="success", is_error=True, result=why)
+        return done()
+
+    call = f"toolu_{earlier + 1}"
+    part({"type": "thinking", "thinking": "hm"}, {"type": "thinking_delta", "thinking": "hm"})
+    part({"type": "tool_use", "id": call, "name": "Bash", "input": {"command": "ls"}},
+         {"type": "input_json_delta", "partial_json": "{\"command\": \"ls\"}"})
+
+    behind = re.search(r"bg:(\d+)", prompt)
+    if behind:
+        background("local_bash", call, "ls in the background", int(behind.group(1)))
+    agent = re.search(r"agent:(\d+)", prompt)
+    if agent:
+        handed = call + "a"
+        part({"type": "tool_use", "id": handed, "name": "Agent",
+              "input": {"description": "look around", "prompt": "Look around."}},
+             {"type": "input_json_delta", "partial_json": "{}"})
+        background("local_agent", handed, "look around", int(agent.group(1)))
+        emit({"type": "user", "parent_tool_use_id": None,
+              "tool_use_result": {"isAsync": True, "status": "async_launched"},
+              "message": {"content": [{"type": "tool_result", "tool_use_id": handed,
+                                       "content": "Async agent launched successfully."}]}})
+
+    waits = re.search(r"sleep:(\d+)", prompt)
+    until = time.time() + (int(waits.group(1)) / 1000 if waits else 0)
+    while time.time() < until:
+        if interrupt.is_set():
+            open(kept + ".interrupted", "w").close()
+            result(messages, subtype="error_during_execution", is_error=True,
+                   errors=["stop_reason=tool_use"], terminal_reason="aborted_tools")
+            with changed:
+                state["turning"] = False
+            for each in messages:
+                lifecycle(each, "cancelled")
+            return
+        time.sleep(0.01)
+
+    with changed:
+        folded = list(queued)
+        queued.clear()
+    for steer in folded:
+        lifecycle(steer["uuid"], "started")
+        messages.append(steer["uuid"])
+        steers.append(steer["text"].strip().splitlines()[-1])
+
+    said = "Command running in background with ID: b1" if behind else "notes.txt"
+    emit({"type": "user", "parent_tool_use_id": None,
+          "tool_use_result": {"stdout": said, "stderr": ""},
+          "message": {"content": [{"type": "tool_result", "tool_use_id": call,
+                                   "content": said, "is_error": False}]}})
+    told = " with a record" if "<thread-history>" in prompt else ""
+    answer = f"heard {earlier} earlier{told}: {prompt.strip().splitlines()[-1]}"
+    answer += "".join(f" + {steer}" for steer in steers)
+    part({"type": "text", "text": answer}, {"type": "text_delta", "text": answer})
+    result(messages, subtype="success", is_error=False, result=answer,
+           terminal_reason="completed")
+    done()
+
+
+def noticed(titles):
+    system("init", cwd=os.getcwd())
+    answer = f"noticed: {', '.join(titles)}"
+    part({"type": "text", "text": answer}, {"type": "text_delta", "text": answer})
+    result([], subtype="success", is_error=False, result=answer, terminal_reason="completed")
+
+
+threading.Thread(target=read, daemon=True).start()
+while True:
+    with changed:
+        while not queued and not notices and not state["eof"]:
+            changed.wait()
+        message = queued.pop(0) if queued else None
+        titles = [] if message else list(notices)
+        if not message:
+            notices.clear()
+        if not message and not titles:
+            break
+    if message:
+        turn(message)
+    else:
+        noticed(titles)

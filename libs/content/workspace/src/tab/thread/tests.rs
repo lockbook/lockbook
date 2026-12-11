@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use egui::{Vec2, pos2};
 use egui_wgpu_renderer::wgpu;
 use futures::executor::block_on;
-use lb_rs::model::thread::{Body, Detail, Item, Line};
+use lb_rs::model::thread::{Body, Detail, Item, Line, Origin, TaskKind};
 
 use super::*;
 use crate::preview::{Headless, Look, PreviewGpu, PreviewRequest, encode_png};
@@ -18,7 +18,36 @@ fn line(ts: i64, by: &str, body: Body) -> Line {
 }
 
 fn ask(turn: Uuid, prompt: &str) -> Body {
-    Body::Start { turn, prompt: prompt.into(), checkout: None, model: None, effort: None }
+    Body::Start {
+        turn,
+        prompt: prompt.into(),
+        checkout: None,
+        model: None,
+        effort: None,
+        permission: None,
+        from: None,
+    }
+}
+
+fn task(turn: Uuid, call: &str, runs: TaskKind, title: &str, status: TaskStatus) -> Body {
+    Body::Task {
+        task: format!("task-{call}"),
+        turn: Some(turn),
+        call: Some(call.into()),
+        runs,
+        title: title.into(),
+        status,
+        summary: None,
+    }
+}
+
+fn pretend_hosting(thread: &mut Thread, open: &[Uuid]) {
+    let (_tx, rx) = channel();
+    let (commands, _taken) = unbounded_channel();
+    std::mem::forget(_tx);
+    std::mem::forget(_taken);
+    thread.run = Some(Run { commands, rx, open: open.iter().copied().collect(), hosting: None });
+    thread.process = Some(4242);
 }
 
 fn said(text: &str) -> Item {
@@ -78,6 +107,7 @@ fn sample(now: i64) -> (Buffer, Uuid) {
                  fix it.",
             ),
         ),
+        line(began + 400, "travis", Body::Delivered { turn: first }),
         line(began + 1_000, "travis", session),
     ];
     let item = |turn, at, item| line(at, "travis", Body::Item { turn, agent: None, item });
@@ -95,6 +125,7 @@ fn sample(now: i64) -> (Buffer, Uuid) {
         "travis",
         ask(second, "Does the same race exist in the Android client's sync loop?"),
     ));
+    lines.push(line(now - 11_800, "travis", Body::Delivered { turn: second }));
     lines.extend(
         underway
             .into_iter()
@@ -146,19 +177,34 @@ fn draws_the_tab() {
         let ContentState::Open(TabContent::Thread(thread)) = &mut headless.tab.content else {
             panic!("a thread opens as a thread");
         };
-        // as if this device were travis's, with the turn underway and a message behind it
+        // as if this device were travis's, with the turn underway, a build left running behind
+        // it, and a message sent into it that Claude Code hasn't taken up yet
         thread.me = "travis".into();
         thread.device = "travis-mac".into();
-        let (_tx, rx) = channel();
-        thread.run = Some(Run { turn: Some(mine), rx, stop: Arc::new(Notify::new()) });
-        std::mem::forget(_tx);
+        let sent = Uuid::new_v4();
+        let item = |item| line(now - 3_000, "travis", Body::Item { turn: mine, agent: None, item });
+        let watching = "cargo watch -x 'test -p lb-thread'";
+        for line in [
+            item(call("f", "Bash", watching)),
+            line(
+                now - 3_000,
+                "travis",
+                task(mine, "f", TaskKind::Command, watching, TaskStatus::Running),
+            ),
+            item(result("f", Detail::None)),
+            line(now - 2_000, "travis", ask(sent, "Then run the whole suite.")),
+        ] {
+            thread.buffer.push(line);
+        }
+        thread.rebuild();
+        pretend_hosting(thread, &[mine, sent]);
         thread.writing = Some(Writing {
             turn: mine,
             thinking: true,
             text: "A test needs two devices on one account, each sending at the same".into(),
             done: false,
         });
-        thread.queue.push_back("Then run the whole suite.".into());
+        thread.persistence.set_sidecar_open(name == "dark");
         thread.prefs = ThreadPrefs {
             dir: Some(DIR.into()),
             model: Some("sonnet".into()),
@@ -223,6 +269,8 @@ fn draws_the_tab() {
     ));
     let (worked, failed, stopped, quiet) =
         (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (steered, into, own, lost) =
+        (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let end = |turn, outcome, detail: Option<&str>| Body::End {
         turn,
         outcome,
@@ -268,14 +316,45 @@ fn draws_the_tab() {
             ),
         ),
         line(now - hour / 2 + 9_000, "parth", end(stopped, Outcome::Stopped, None)),
-        line(now - hour / 3, "parth", ask(quiet, "And the iOS client?")),
+        line(now - hour / 3, "parth", ask(steered, "Look at how iOS schedules its sync.")),
+        line(now - hour / 3, "parth", Body::Delivered { turn: steered }),
+        line(now - hour / 3, "parth", item(steered, Item::Subagent { agent: "d".into(), title: "Read the iOS sync scheduler".into(), prompt: String::new() })),
+        line(now - hour / 3, "parth", task(steered, "d", TaskKind::Agent, "Read the iOS sync scheduler", TaskStatus::Running)),
+        line(now - hour / 3 + 4_000, "parth", item(steered, said("I've sent an agent to read the scheduler."))),
+        line(now - hour / 3 + 5_000, "parth", ask(into, "Only the background path matters.")),
+        line(now - hour / 3 + 9_000, "parth", end(steered, Outcome::Steered, None)),
+        line(now - hour / 3 + 9_000, "parth", Body::Delivered { turn: into }),
+        line(now - hour / 3 + 20_000, "parth", item(into, said("Understood. I'll report on the background path once the agent is back."))),
+        line(now - hour / 3 + 21_000, "parth", end(into, Outcome::Done, None)),
+        line(now - hour / 3 + 80_000, "parth", item(steered, Item::Result { call: "d".into(), ok: true, detail: Detail::None })),
+        line(now - hour / 3 + 80_000, "parth", task(steered, "d", TaskKind::Agent, "Read the iOS sync scheduler", TaskStatus::Done)),
+        line(
+            now - hour / 3 + 80_000,
+            "parth",
+            Body::Start {
+                turn: own,
+                prompt: "Agent \"Read the iOS sync scheduler\" finished".into(),
+                checkout: None,
+                model: None,
+                effort: None,
+                permission: None,
+                from: Some(Origin::Task),
+            },
+        ),
+        line(now - hour / 3 + 95_000, "parth", item(own, said("The background path claims nothing before it pulls, so iOS has the same race."))),
+        line(now - hour / 3 + 96_000, "parth", end(own, Outcome::Done, None)),
+        line(now - hour / 4, "parth", ask(lost, "Fix it there too.")),
+        line(now - hour / 4, "parth", Body::Delivered { turn: lost }),
+        line(now - hour / 4 + 30_000, "parth", item(lost, call("e", "Read", "clients/apple/Sync.swift"))),
+        line(now - hour / 5, "parth", end(lost, Outcome::Lost, None)),
+        line(now - hour / 6, "travis", ask(quiet, "And the Windows client?")),
     ] {
         lines.push(line);
     }
     let id = t.doc("claims fork.thread", &String::from_utf8(lines.serialize()).unwrap());
     let req = PreviewRequest {
         place: Place::new(Destination::File(id)),
-        size: Vec2::new(1040.0, 980.0),
+        size: Vec2::new(1040.0, 1500.0),
         scale: 2.0,
         padding: 0.0,
         text: None,
@@ -288,6 +367,8 @@ fn draws_the_tab() {
     thread.me = "parth".into();
     thread.device = "parth-mac".into();
     thread.rows[0].fold.chosen = Some(true);
+    thread.rows[3].fold.chosen = Some(true);
+    thread.persistence.set_sidecar_open(true);
     thread.prefs = ThreadPrefs::default();
     thread.composer.set_text("Try it again with the lock held.");
     thread.error = Some("Choose a folder for turns to run in.".into());
@@ -353,11 +434,15 @@ fn ended(thread: &Thread) -> Vec<Option<Outcome>> {
     thread.rows.iter().map(outcome).collect()
 }
 
+fn all_ended(thread: &Thread, turns: usize) -> bool {
+    thread.rows.len() == turns && thread.rows.iter().all(|row| row.view.ended.is_some())
+}
+
 #[test]
 fn a_message_runs_a_turn_and_its_answer_arrives() {
     let Some((mut t, id)) = open(&Buffer::default()) else { return };
     thread(&mut t).send("hello".into());
-    until(&mut t, "the turn ends", |thread| thread.run.is_none());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
     t.idle(id);
 
     // what the turn wrote and what the document holds are the same lines, each once
@@ -366,35 +451,122 @@ fn a_message_runs_a_turn_and_its_answer_arrives() {
     assert_eq!(thread.error, None);
     assert_eq!(ended(thread), [Some(Outcome::Done)]);
     assert!(thread.rows[0].view.answer.starts_with("heard 0 earlier"));
+    assert!(thread.rows[0].view.delivered.is_some());
     assert_eq!(thread.buffer.len(), saved.len());
+    assert!(thread.run.is_some() && thread.process.is_some(), "the session stays up");
+    assert!(!thread.working());
 }
 
 #[test]
-fn a_message_sent_during_my_turn_waits_for_it() {
+fn a_message_sent_during_my_turn_is_taken_into_it() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     thread(&mut t).send("sleep:300 first".into());
     thread(&mut t).send("second".into());
-    assert_eq!(thread(&mut t).queue.len(), 1);
-    until(&mut t, "both turns end", |thread| thread.run.is_none() && thread.rows.len() == 2);
-
+    until(&mut t, "the second is written", |thread| thread.rows.len() == 2);
+    let now = chrono::Local::now().timestamp_millis();
     let thread = thread(&mut t);
-    assert_eq!(ended(thread), [Some(Outcome::Done), Some(Outcome::Done)]);
-    // the second began after the first ended, so it was resumed with the first
-    assert!(thread.rows[1].view.answer.starts_with("heard 1 earlier"));
+    let second = thread.state(&thread.rows[1].view, now);
+    assert!(second == State::Sent || thread.rows[1].view.delivered.is_some());
+
+    until(&mut t, "both turns end", |thread| all_ended(thread, 2));
+    let thread = self::thread(&mut t);
+    assert_eq!(ended(thread), [Some(Outcome::Steered), Some(Outcome::Done)]);
+    assert_eq!(thread.rows[1].view.answer, "heard 0 earlier: sleep:300 first + second");
 }
 
 #[test]
-fn stop_ends_my_turn_and_drops_what_waited_behind_it() {
+fn stop_ends_my_turn_and_what_waited_behind_it() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     thread(&mut t).send("sleep:20000".into());
-    thread(&mut t).send("never sent".into());
-    until(&mut t, "the turn begins", |thread| {
-        thread.run.as_ref().is_some_and(|run| run.turn.is_some())
+    thread(&mut t).send("never read".into());
+    until(&mut t, "the turn is underway", |thread| {
+        thread.rows.len() == 2 && thread.rows[0].view.delivered.is_some()
     });
     thread(&mut t).stop();
-    until(&mut t, "the turn ends", |thread| thread.run.is_none());
+    until(&mut t, "the turns end", |thread| all_ended(thread, 2));
 
-    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Stopped)]);
+    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Stopped), Some(Outcome::Stopped)]);
+}
+
+#[test]
+fn work_left_running_shows_until_it_ends_and_can_be_stopped() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("bg:60000 watch".into());
+    until(&mut t, "the turn ends with its task running", |thread| {
+        all_ended(thread, 1) && thread.tasks.len() == 1
+    });
+    let thread = thread(&mut t);
+    assert_eq!(thread.tasks[0].status, TaskStatus::Running);
+    assert!(thread.working(), "a task behind the thread keeps it working");
+    let lb_thread::render::Step::Tool(tool) = &thread.rows[0].view.steps[1] else {
+        panic!("not a tool: {:?}", thread.rows[0].view.steps)
+    };
+    assert!(tool.behind());
+
+    let task = thread.tasks[0].id.clone();
+    thread.stop_task(&task);
+    until(&mut t, "the task stops", |thread| thread.tasks[0].status == TaskStatus::Stopped);
+    assert!(!self::thread(&mut t).working());
+}
+
+#[test]
+fn a_turn_claude_code_begins_itself_reads_as_its_own() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("bg:200 watch".into());
+    until(&mut t, "the task's turn ends", |thread| all_ended(thread, 2));
+    let thread = thread(&mut t);
+    assert!(!thread.rows[0].view.from_task && thread.rows[1].view.from_task);
+    assert_eq!(thread.rows[1].view.answer, "noticed: ls in the background");
+    assert_eq!(thread.tasks[0].status, TaskStatus::Done);
+}
+
+#[test]
+fn a_turn_left_open_by_a_session_that_went_away_is_ended_on_opening() {
+    let now = chrono::Local::now().timestamp_millis();
+    let mut t = TestWs::new();
+    let me = t.ws.core.get_account().unwrap().username.clone();
+    let device = lb_thread::device_name();
+    let turn = Uuid::new_v4();
+    let mine = |body| Line {
+        id: Uuid::new_v4(),
+        ts: now - 60_000,
+        by: me.clone(),
+        device: device.clone(),
+        body,
+    };
+    let mut lines = Buffer::default();
+    lines.push(mine(Body::Session {
+        harness: "claude_code".into(),
+        native: "gone".into(),
+        cwd: DIR.into(),
+    }));
+    lines.push(mine(ask(turn, "left open")));
+    lines.push(mine(task(turn, "a", TaskKind::Command, "cargo watch", TaskStatus::Running)));
+    let id = t.doc("left.thread", &String::from_utf8(lines.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    until(&mut t, "the turn is ended", |thread| all_ended(thread, 1));
+
+    let thread = thread(&mut t);
+    assert_eq!(ended(thread), [Some(Outcome::Lost)]);
+    assert_eq!(thread.tasks[0].status, TaskStatus::Lost);
+    assert!(thread.run.is_none());
+}
+
+#[test]
+fn the_info_button_shows_what_the_thread_runs_with() {
+    let now = chrono::Local::now().timestamp_millis();
+    let (lines, _) = sample(now);
+    let Some((mut t, _)) = open(&lines) else { return };
+    let was = t.ws.sidecar();
+    assert!(was.offered);
+    assert_eq!(was.tip, "Thread info");
+    t.ws.toggle_sidecar();
+    assert_eq!(t.ws.sidecar().open, !was.open);
+    t.frame();
+    t.frame();
+    assert_eq!(thread(&mut t).info_open(), !was.open);
+    t.ws.toggle_sidecar();
+    assert_eq!(t.ws.sidecar().open, was.open);
 }
 
 #[test]
@@ -443,7 +615,7 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
 
     // a message can't be sent to someone else's session, even by a caller that tries
     thread(&mut t).send("me too".into());
-    until(&mut t, "the send is refused", |thread| thread.run.is_none());
+    until(&mut t, "the send is refused", |thread| thread.run.is_none() && thread.error.is_some());
     assert!(
         thread(&mut t)
             .error
@@ -466,7 +638,7 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
     forked.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     forked.send("go on".into());
-    until(&mut t, "the fork's turn ends", |thread| thread.run.is_none() && !thread.rows.is_empty());
+    until(&mut t, "the fork's turn ends", |thread| all_ended(thread, 1));
     let forked = thread(&mut t);
     assert_eq!(forked.error, None);
     assert_eq!(forked.host(), Host::Here);
