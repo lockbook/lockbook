@@ -376,6 +376,16 @@ impl CommentsCache {
         };
         let epoch = ready.files_epoch;
 
+        // Fast path: already loaded or in flight for this epoch (avoids acquiring `files.read()`).
+        {
+            let guard = self.docs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&doc_id) {
+                if entry.epoch == epoch || entry.loading {
+                    return;
+                }
+            }
+        }
+
         // Read comment attachment file ids strictly from in-memory FileCache.
         let comment_files: Vec<(Uuid, String)> = {
             let files = ready.workspace.files.read().unwrap();

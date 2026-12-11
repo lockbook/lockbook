@@ -952,22 +952,22 @@ fn collect_folder_descendant_docs(
     files: &impl FilesExt, folder_id: Uuid, fallback_user: &str,
     is_archived: impl Fn(&lb::model::file::File) -> bool,
 ) -> Vec<(Uuid, bool, String)> {
-    let mut stack = vec![folder_id];
+    let root_shared = crate::shell::dev_sidecar::PresenceStore::is_file_shared(files, folder_id);
+    let mut stack = vec![(folder_id, root_shared)];
     let mut visited = HashSet::new();
     visited.insert(folder_id);
     let mut docs: Vec<(Uuid, u64, bool, String)> = Vec::new();
 
-    while let Some(cur) = stack.pop() {
+    while let Some((cur, cur_shared)) = stack.pop() {
         for child in files.children(cur) {
             if child.id == cur || child.is_root() || !visited.insert(child.id) || is_archived(child)
             {
                 continue;
             }
+            let is_shared = cur_shared || !child.shares.is_empty();
             if child.is_folder() {
-                stack.push(child.id);
+                stack.push((child.id, is_shared));
             } else {
-                let is_shared =
-                    crate::shell::dev_sidecar::PresenceStore::is_file_shared(files, child.id);
                 let author = if !child.last_modified_by.trim().is_empty() {
                     child.last_modified_by.clone()
                 } else if !fallback_user.is_empty() {
@@ -980,8 +980,11 @@ fn collect_folder_descendant_docs(
         }
     }
 
+    if docs.len() > MAX_FOLDER_STATS_DOCS {
+        docs.select_nth_unstable_by(MAX_FOLDER_STATS_DOCS, |a, b| b.1.cmp(&a.1));
+        docs.truncate(MAX_FOLDER_STATS_DOCS);
+    }
     docs.sort_by(|a, b| b.1.cmp(&a.1));
-    docs.truncate(MAX_FOLDER_STATS_DOCS);
     docs.into_iter()
         .map(|(id, _, is_shared, author)| (id, is_shared, author))
         .collect()
@@ -2430,7 +2433,9 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 0
             };
 
-            let mut live_peers: Vec<lb::model::api::PeerPresence> = if is_folder {
+            let mut live_peers: Vec<lb::model::api::PeerPresence> = if app.presence.is_empty() {
+                Vec::new()
+            } else if is_folder {
                 app.presence
                     .peers_under_folder(&*files, id)
                     .into_iter()

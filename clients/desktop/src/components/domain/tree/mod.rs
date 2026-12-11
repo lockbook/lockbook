@@ -6,6 +6,7 @@
 //! `Paper`-motion popup menus, and `HoverGlow` drag & drop (`kit::dnd`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{Area, CursorIcon, DragAndDrop, Id, Order, PointerButton, Rect, Ui, pos2, vec2};
@@ -48,6 +49,32 @@ pub use folder::{
 };
 pub use recents::show_recents;
 pub use shared::show_shared;
+
+struct TreeFlatSnapshot {
+    key: (u64, (usize, u128, u128), (usize, u128, u128)),
+    root: Uuid,
+    flat: Vec<FlatRow>,
+    sticky_rows: Vec<StickyFlatRow>,
+}
+
+/// Per-epoch cache for the flattened sidebar Files tree so expanded large vaults
+/// avoid walking thousands of nodes and reallocating `nav_order`/`sticky_rows` every frame.
+#[derive(Default)]
+pub struct TreeFlatCache {
+    snap: Option<Arc<TreeFlatSnapshot>>,
+}
+
+fn uuid_set_fingerprint(ids: impl ExactSizeIterator<Item = Uuid>) -> (usize, u128, u128) {
+    let len = ids.len();
+    let mut xor = 0u128;
+    let mut sum = 0u128;
+    for id in ids {
+        let v = id.as_u128().wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+        xor ^= v;
+        sum = sum.wrapping_add(v);
+    }
+    (len, xor, sum)
+}
 
 /// Viewport edge band that drives auto-scroll while dragging.
 const DROP_EDGE_BAND: f32 = 28.0;
@@ -752,37 +779,64 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         }
     }
 
-    let (root, flat) = {
+    let snap = {
         let Some(ready) = app.session.ready_mut() else {
             return;
         };
-        let files = ready.workspace.files.read().unwrap();
-        let root = files.root().id;
-        ready.expanded.insert(root);
-        let mut flat = Vec::new();
-        flatten(&*files, &ready.expanded, root, 0, &mut flat, true);
-        // Hide archived items (and any descendants of an archived folder) from the main tree.
-        let mut filtered = Vec::with_capacity(flat.len());
-        let mut skip_depth: Option<usize> = None;
-        for row in flat {
-            if let Some(d) = skip_depth {
-                if row.depth > d {
+        let root_id_known = root_id_opt;
+        if let Some(rid) = root_id_known {
+            ready.expanded.insert(rid);
+        }
+        let exp_fp = uuid_set_fingerprint(ready.expanded.iter().copied());
+        let arch_fp = uuid_set_fingerprint(app.settings.local_archived.iter().copied());
+        let key = (ready.files_epoch, exp_fp, arch_fp);
+
+        if let Some(hit) = app.tree_flat_cache.snap.as_ref().filter(|s| s.key == key) {
+            Arc::clone(hit)
+        } else {
+            let files = ready.workspace.files.read().unwrap();
+            let root = files.root().id;
+            ready.expanded.insert(root);
+            let mut flat = Vec::new();
+            flatten(&*files, &ready.expanded, root, 0, &mut flat, true);
+            // Hide archived items (and any descendants of an archived folder) from the main tree.
+            let mut filtered = Vec::with_capacity(flat.len());
+            let mut skip_depth: Option<usize> = None;
+            for row in flat {
+                if let Some(d) = skip_depth {
+                    if row.depth > d {
+                        continue;
+                    }
+                    skip_depth = None;
+                }
+                let archived = app.settings.local_archived.contains(&row.id)
+                    || files.get_by_id(row.id).is_some_and(|f| f.is_archived);
+                if archived {
+                    skip_depth = Some(row.depth);
                     continue;
                 }
-                skip_depth = None;
+                filtered.push(row);
             }
-            let archived = app.settings.local_archived.contains(&row.id)
-                || files.get_by_id(row.id).is_some_and(|f| f.is_archived);
-            if archived {
-                skip_depth = Some(row.depth);
-                continue;
-            }
-            filtered.push(row);
+            let flat = filtered;
+            ready.nav_order = flat.iter().map(|r| r.id).collect();
+            let sticky_rows: Vec<StickyFlatRow> = flat
+                .iter()
+                .enumerate()
+                .map(|(i, r)| StickyFlatRow { id: i as u32, depth: r.depth, is_folder: r.is_folder })
+                .collect();
+            let key = (
+                ready.files_epoch,
+                uuid_set_fingerprint(ready.expanded.iter().copied()),
+                arch_fp,
+            );
+            let built = Arc::new(TreeFlatSnapshot { key, root, flat, sticky_rows });
+            app.tree_flat_cache.snap = Some(Arc::clone(&built));
+            built
         }
-        let flat = filtered;
-        ready.nav_order = flat.iter().map(|r| r.id).collect();
-        (root, flat)
     };
+    let root = snap.root;
+    let flat = &snap.flat;
+    let sticky_rows = &snap.sticky_rows;
 
     if flat.is_empty() {
         empty_state(ui, ds, "No files yet");
@@ -798,11 +852,6 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
     let row_h = ds.file.density.single_height();
     let row_gap = ds.file.row_gap.pts();
     let geom = RowGeom::uniform_with_gap(flat.len(), row_h, row_gap);
-    let sticky_rows: Vec<StickyFlatRow> = flat
-        .iter()
-        .enumerate()
-        .map(|(i, r)| StickyFlatRow { id: i as u32, depth: r.depth, is_folder: r.is_folder })
-        .collect();
 
     let band_w = ui_width(ui);
     let band_h = remaining_height(ui).max(row_h);
@@ -954,27 +1003,32 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
 
     ui.ctx().data_mut(|d| d.insert_temp(last_y_id, vout.offset));
 
-    let expand_id = if let Some(ready) = app.session.ready() {
-        let expanded = ready.expanded.clone();
-        let files = ready.workspace.files.read().unwrap();
-        finish_tree_drop(
-            ui,
-            ds,
-            queue,
-            &files,
-            &app.settings.local_file_colors,
-            &flat,
-            &sticky_rows,
-            &geom,
-            &drop_hits,
-            home_row_rect,
-            vout.offset,
-            vout.viewport_rect,
-            pad,
-            content_total,
-            &expanded,
-            root,
-        )
+    let expand_id = if dragging {
+        if let Some(ready) = app.session.ready() {
+            let expanded = ready.expanded.clone();
+            let files = ready.workspace.files.read().unwrap();
+            finish_tree_drop(
+                ui,
+                ds,
+                queue,
+                &files,
+                &app.settings.local_file_colors,
+                flat,
+                sticky_rows,
+                &geom,
+                &drop_hits,
+                home_row_rect,
+                vout.offset,
+                vout.viewport_rect,
+                pad,
+                content_total,
+                &expanded,
+                root,
+            )
+        } else {
+            clear_drop_dwell(ui.ctx());
+            None
+        }
     } else {
         clear_drop_dwell(ui.ctx());
         None

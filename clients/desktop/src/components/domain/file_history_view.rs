@@ -235,13 +235,13 @@ pub struct FileHistoryViewState {
     cached_key: Option<(Uuid, u64, u64)>,
     gen: Arc<AtomicU64>,
     loading: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<(u64, LoadedHistory)>>>,
-    loaded: Option<LoadedHistory>,
+    result: Arc<Mutex<Option<(u64, Arc<LoadedHistory>)>>>,
+    loaded: Option<Arc<LoadedHistory>>,
     pub mode: DiffViewMode,
     range: ScrubRange,
     synced_dest: Option<(Uuid, Option<u64>, Option<u64>)>,
     drag: Option<ScrubDrag>,
-    cached_diff: Option<CachedDiff>,
+    cached_diff: Option<Arc<CachedDiff>>,
 }
 
 impl Default for FileHistoryViewState {
@@ -333,7 +333,7 @@ impl FileHistoryViewState {
                 );
                 if gen_ref.load(Ordering::SeqCst) == next_gen {
                     if let Ok(mut guard) = result_ref.lock() {
-                        *guard = Some((next_gen, loaded));
+                        *guard = Some((next_gen, Arc::new(loaded)));
                     }
                     loading_ref.store(false, Ordering::SeqCst);
                     ctx.request_repaint();
@@ -570,7 +570,13 @@ pub fn show(
     };
 
     let loading = app.file_history.loading.load(Ordering::SeqCst);
-    let Some(loaded) = app.file_history.loaded.clone().filter(|l| l.file_id == file_id) else {
+    let Some(loaded) = app
+        .file_history
+        .loaded
+        .as_ref()
+        .filter(|l| l.file_id == file_id)
+        .cloned()
+    else {
         paint_loading_state(ui, ds, rect, if loading { "Loading version history…" } else { "Preparing history…" });
         claim(ui, rect);
         return;
@@ -610,9 +616,9 @@ pub fn show(
             _ => (Vec::new(), 0, 0),
         };
         app.file_history.cached_diff =
-            Some(CachedDiff { key: diff_key, rows, lines_added, lines_removed });
+            Some(Arc::new(CachedDiff { key: diff_key, rows, lines_added, lines_removed }));
     }
-    let cached_diff = app.file_history.cached_diff.clone().unwrap();
+    let cached_diff = app.file_history.cached_diff.as_ref().cloned().unwrap();
 
     // ── Top SC1 Header + QuickTime Dimmed-Mask Bracket Scrubber ──
     let header_h = 44.0;
@@ -1362,6 +1368,22 @@ fn classify_markdown_line(line: &str, in_code_fence: &mut bool) -> (BlockStyle, 
     (BlockStyle::Paragraph, line.to_string())
 }
 
+fn estimate_styled_line_height(style: BlockStyle, text: &str, max_w: f32) -> f32 {
+    let (font_size, char_w_factor) = match style {
+        BlockStyle::H1 => (21.0, 0.56),
+        BlockStyle::H2 => (17.5, 0.56),
+        BlockStyle::H3 => (15.0, 0.56),
+        BlockStyle::Code => (12.5, 0.62),
+        BlockStyle::Quote | BlockStyle::Bullet | BlockStyle::Task | BlockStyle::Paragraph => {
+            (13.5, 0.54)
+        }
+    };
+    let line_h = font_size * 1.35;
+    let chars_per_line = (max_w.max(60.0) / (font_size * char_w_factor)).max(8.0);
+    let wrapped = ((text.chars().count().max(1) as f32) / chars_per_line).ceil().max(1.0);
+    wrapped * line_h
+}
+
 fn layout_styled_line(
     ui: &Ui, ds: &DesktopDs, style: BlockStyle, text: &str, spans: Option<&[WordSpan]>,
     span_bg: Color32, strikethrough: bool, max_w: f32,
@@ -1462,9 +1484,22 @@ fn paint_snapshot_canvas(
                     cap_r.center().y + cm.ascender_h * 0.5,
                 );
 
+                let clip = ui.clip_rect().expand(140.0);
                 let mut in_fence = false;
                 for line in text.lines() {
                     let (style, display) = classify_markdown_line(line, &mut in_fence);
+                    let pad_y = match style {
+                        BlockStyle::H1 | BlockStyle::H2 => 6.0,
+                        _ => 3.0,
+                    };
+                    let cursor_y = ui.cursor().top();
+                    let est_h = (estimate_styled_line_height(style, &display, inner_w - 16.0)
+                        + pad_y * 2.0)
+                        .max(20.0);
+                    if cursor_y + est_h < clip.top() || cursor_y > clip.bottom() {
+                        ui.allocate_exact_size(vec2(rect.width(), est_h), Sense::hover());
+                        continue;
+                    }
                     let galley = layout_styled_line(
                         ui,
                         ds,
@@ -1475,10 +1510,6 @@ fn paint_snapshot_canvas(
                         false,
                         inner_w - 16.0,
                     );
-                    let pad_y = match style {
-                        BlockStyle::H1 | BlockStyle::H2 => 6.0,
-                        _ => 3.0,
-                    };
                     let row_h = (galley.size().y + pad_y * 2.0).max(20.0);
                     let (row_r, _) = ui.allocate_exact_size(vec2(rect.width(), row_h), Sense::hover());
                     let content_r =
@@ -1658,6 +1689,15 @@ fn paint_inline_row(
     display: &str, spans: Option<&[WordSpan]>, wash: Option<Color32>, rail: Option<Color32>,
     is_removed: bool,
 ) {
+    let pad_y = if wash.is_some() { 5.0 } else { 3.0 };
+    let clip = ui.clip_rect().expand(140.0);
+    let cursor_y = ui.cursor().top();
+    let est_h = (estimate_styled_line_height(style, display, inner_w - 22.0) + pad_y * 2.0).max(22.0);
+    if cursor_y + est_h < clip.top() || cursor_y > clip.bottom() {
+        ui.allocate_exact_size(vec2(full_w, est_h), Sense::hover());
+        return;
+    }
+
     let span_bg = if is_removed {
         ds.cs.danger().ui_bg_hover()
     } else {
@@ -1673,7 +1713,6 @@ fn paint_inline_row(
         is_removed,
         inner_w - 22.0,
     );
-    let pad_y = if wash.is_some() { 5.0 } else { 3.0 };
     let row_h = (galley.size().y + pad_y * 2.0).max(22.0);
     let (row_r, _) = ui.allocate_exact_size(vec2(full_w, row_h), Sense::hover());
     let content_r =
@@ -1790,6 +1829,7 @@ fn paint_split_diff_canvas(
 
                 ui.allocate_exact_size(vec2(body_rect.width(), 10.0), Sense::hover());
 
+                let clip = ui.clip_rect().expand(140.0);
                 let mut left_fence = false;
                 let mut right_fence = false;
 
@@ -1821,6 +1861,22 @@ fn paint_split_diff_canvas(
                         }
                     };
 
+                    let highlighted = left_cell.as_ref().is_some_and(|c| c.3)
+                        || right_cell.as_ref().is_some_and(|c| c.3);
+                    let pad_y = if highlighted { 6.0 } else { 3.5 };
+                    let cursor_y = ui.cursor().top();
+                    let est_lh = left_cell
+                        .as_ref()
+                        .map_or(0.0, |(st, disp, ..)| estimate_styled_line_height(*st, disp, text_w));
+                    let est_rh = right_cell
+                        .as_ref()
+                        .map_or(0.0, |(st, disp, ..)| estimate_styled_line_height(*st, disp, text_w));
+                    let est_h = (est_lh.max(est_rh) + pad_y * 2.0).max(22.0);
+                    if cursor_y + est_h < clip.top() || cursor_y > clip.bottom() {
+                        ui.allocate_exact_size(vec2(body_rect.width(), est_h), Sense::hover());
+                        continue;
+                    }
+
                     let left_galley = left_cell.as_ref().map(|(st, disp, sp, _, is_del)| {
                         layout_styled_line(
                             ui,
@@ -1848,9 +1904,6 @@ fn paint_split_diff_canvas(
 
                     let lh = left_galley.as_ref().map_or(0.0, |g| g.size().y);
                     let rh = right_galley.as_ref().map_or(0.0, |g| g.size().y);
-                    let highlighted = left_cell.as_ref().is_some_and(|c| c.3)
-                        || right_cell.as_ref().is_some_and(|c| c.3);
-                    let pad_y = if highlighted { 6.0 } else { 3.5 };
                     let row_h = (lh.max(rh) + pad_y * 2.0).max(22.0);
 
                     let (row_r, _) =

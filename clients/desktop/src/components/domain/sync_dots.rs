@@ -84,6 +84,10 @@ impl SyncDots {
             self.expanded = expanded.clone();
         }
 
+        if inputs_unchanged && self.pending_since.is_empty() && self.visible.is_empty() {
+            return;
+        }
+
         self.visible = self.compute_visible(status, files);
 
         // Wake when the next debounce window ends so dots appear without pointer motion.

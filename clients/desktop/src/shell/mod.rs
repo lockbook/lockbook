@@ -169,6 +169,8 @@ pub struct ShellApp {
     pub recents_cache: RecentsCache,
     /// Derived Shared lists; same epoch rule.
     pub shared_cache: SharedCache,
+    /// Cached flattened sidebar tree rows; rebuilt only on epoch / expand / archive changes.
+    pub tree_flat_cache: tree::TreeFlatCache,
     theme_applied: bool,
     /// Debounced per-file sync dots (Files tree only).
     pub sync_dots: sync_dots::SyncDots,
@@ -299,6 +301,7 @@ impl Default for ShellApp {
             lb_rx: None,
             recents_cache: RecentsCache::default(),
             shared_cache: SharedCache::default(),
+            tree_flat_cache: tree::TreeFlatCache::default(),
             theme_applied: false,
             sync_dots: sync_dots::SyncDots::default(),
             sync_footer: footer::SyncFooterState::default(),

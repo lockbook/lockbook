@@ -372,24 +372,28 @@ pub fn show(
     let sidebar_focused = app.sidebar_focused;
     // Collect live remote collaborator cursors for the active Markdown document (`C2` gutter + carets).
     let remote_md_peers: Vec<workspace_rs::tab::markdown_editor::RemotePeerCursor> =
-        match (&active_dest, app.session.ready()) {
-            (Some(Destination::File(file_id)), Some(r)) => {
-                let files = r.workspace.files.read().unwrap();
-                app.presence
-                    .peers_on_file(&*files, *file_id)
-                    .into_iter()
-                    .filter_map(|p| {
-                        let offset = p.cursor_offset?;
-                        Some(workspace_rs::tab::markdown_editor::RemotePeerCursor {
-                            username: p.username.clone(),
-                            offset,
-                            selection_end: p.selection_end,
-                            editing: p.activity == lb::model::api::PresenceActivity::Editing,
+        if app.presence.is_empty() {
+            Vec::new()
+        } else {
+            match (&active_dest, app.session.ready()) {
+                (Some(Destination::File(file_id)), Some(r)) => {
+                    let files = r.workspace.files.read().unwrap();
+                    app.presence
+                        .peers_on_file(&*files, *file_id)
+                        .into_iter()
+                        .filter_map(|p| {
+                            let offset = p.cursor_offset?;
+                            Some(workspace_rs::tab::markdown_editor::RemotePeerCursor {
+                                username: p.username.clone(),
+                                offset,
+                                selection_end: p.selection_end,
+                                editing: p.activity == lb::model::api::PresenceActivity::Editing,
+                            })
                         })
-                    })
-                    .collect()
+                        .collect()
+                }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
         };
     let active_md_doc = match active_dest {
         Some(Destination::File(file_id))

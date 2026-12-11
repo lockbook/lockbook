@@ -185,6 +185,10 @@ impl PresenceStore {
         self.peers.clear();
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
     pub fn apply_event(&mut self, ev: PresenceEvent) {
         match ev {
             PresenceEvent::Snapshot(list) => {

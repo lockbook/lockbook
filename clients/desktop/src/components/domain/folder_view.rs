@@ -141,6 +141,57 @@ impl Default for MixedSearchState {
     }
 }
 
+struct CachedFolderBrowse {
+    key: (u64, Uuid, FolderSort),
+    subfolders: Vec<FolderEntry>,
+    docs: Vec<FolderEntry>,
+    readme_id: Option<Uuid>,
+}
+
+struct CachedRecentsBrowse {
+    key: (u64, u64, chrono::NaiveDate),
+    buckets: Vec<(&'static str, Vec<FolderEntry>)>,
+    extras: HashMap<Uuid, CardExtra>,
+}
+
+struct CachedSharedBrowse {
+    key: (u64, SharedDirection, usize),
+    folders: Vec<FolderEntry>,
+    docs: Vec<FolderEntry>,
+    extras: HashMap<Uuid, CardExtra>,
+}
+
+struct CachedArchiveBrowse {
+    key: (u64, Option<Uuid>, String, chrono::NaiveDate),
+    grouped: Vec<(String, Vec<FolderEntry>)>,
+    extras: HashMap<Uuid, CardExtra>,
+    flat_ids: Vec<Uuid>,
+}
+
+fn browse_state_fingerprint(app: &ShellApp, ready: &crate::shell::session::Ready) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ready.files_epoch.hash(&mut h);
+    ready.pinned.len().hash(&mut h);
+    for id in &ready.pinned {
+        id.hash(&mut h);
+    }
+    app.settings.pinned_folders.len().hash(&mut h);
+    for id in &app.settings.pinned_folders {
+        id.hash(&mut h);
+    }
+    app.settings.local_file_colors.len().hash(&mut h);
+    for (id, col) in &app.settings.local_file_colors {
+        id.hash(&mut h);
+        (*col as u8).hash(&mut h);
+    }
+    app.settings.local_archived.len().hash(&mut h);
+    for id in &app.settings.local_archived {
+        id.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Persistent UI state for the unified Folder / Recents / Shared / Archive / Search tab.
 pub struct FolderViewState {
     pub layout: FolderLayout,
@@ -165,6 +216,11 @@ pub struct FolderViewState {
     /// Local session open timestamps (`unix_ms`) blended into Recents so
     /// recently *viewed* documents surface alongside recently edited ones.
     pub opened_at_ms: HashMap<Uuid, i64>,
+    opened_at_version: u64,
+    folder_cache: Option<Arc<CachedFolderBrowse>>,
+    recents_cache: Option<Arc<CachedRecentsBrowse>>,
+    shared_cache: Option<Arc<CachedSharedBrowse>>,
+    archive_cache: Option<Arc<CachedArchiveBrowse>>,
     search_engine: MixedSearchState,
 }
 
@@ -188,6 +244,11 @@ impl Default for FolderViewState {
             archive_selected: HashSet::new(),
             archive_anchor: None,
             opened_at_ms: HashMap::new(),
+            opened_at_version: 0,
+            folder_cache: None,
+            recents_cache: None,
+            shared_cache: None,
+            archive_cache: None,
             search_engine: MixedSearchState::default(),
         }
     }
@@ -197,6 +258,7 @@ impl FolderViewState {
     pub fn record_opened(&mut self, id: Uuid) {
         let now = chrono::Utc::now().timestamp_millis();
         self.opened_at_ms.insert(id, now);
+        self.opened_at_version = self.opened_at_version.wrapping_add(1);
     }
 
     pub fn reset_search_ui(&mut self) {
@@ -1144,62 +1206,78 @@ fn show_folder_browse(
     search_edit_id: Id, folder_id: Uuid, root_id: Uuid, _state: &mut SearchState,
     queue: &mut Vec<Action>,
 ) {
-    let (mut subfolders, mut docs, readme_id) = {
+    let sort = app.folder_view.sort;
+    let cached = {
         let Some(ready) = app.session.ready() else {
             return;
         };
-        let files = ready.workspace.files.read().unwrap();
-        let local = &app.settings.local_file_colors;
-        let mut subs = Vec::new();
-        let mut docs = Vec::new();
-        let mut readme = None;
-        for f in files.children(folder_id) {
-            if app.is_effectively_archived(&*files, f.id) {
-                continue;
-            }
-            let pinned = is_pinned_item(app, f.id);
-            let shared = !f.shares.is_empty();
-            let child_count = if f.is_folder() {
-                files
-                    .children(f.id)
-                    .into_iter()
-                    .filter(|c| !app.is_effectively_archived(&*files, c.id))
-                    .count()
-            } else {
-                0
-            };
-            let entry = FolderEntry {
-                id: f.id,
-                name: f.name.clone(),
-                is_folder: f.is_folder(),
-                last_modified: f.last_modified as i64,
-                pinned,
-                shared,
-                child_count,
-                effective_color: ds::effective_file_color(&*files, local, f.id),
-                explicit_color: ds::own_file_color(f, local),
-                inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
-            };
-            if f.is_folder() {
-                subs.push(entry);
-            } else {
-                if f.name.eq_ignore_ascii_case("README.md") {
-                    readme = Some(f.id);
+        let key = (browse_state_fingerprint(app, ready), folder_id, sort);
+        if let Some(hit) = app.folder_view.folder_cache.as_ref().filter(|c| c.key == key) {
+            Arc::clone(hit)
+        } else {
+            let files = ready.workspace.files.read().unwrap();
+            let local = &app.settings.local_file_colors;
+            let mut subs = Vec::new();
+            let mut docs = Vec::new();
+            let mut readme = None;
+            for f in files.children(folder_id) {
+                if app.is_effectively_archived(&*files, f.id) {
+                    continue;
                 }
-                docs.push(entry);
+                let pinned = is_pinned_item(app, f.id);
+                let shared = !f.shares.is_empty();
+                let child_count = if f.is_folder() {
+                    files
+                        .children(f.id)
+                        .into_iter()
+                        .filter(|c| !app.is_effectively_archived(&*files, c.id))
+                        .count()
+                } else {
+                    0
+                };
+                let entry = FolderEntry {
+                    id: f.id,
+                    name: f.name.clone(),
+                    is_folder: f.is_folder(),
+                    last_modified: f.last_modified as i64,
+                    pinned,
+                    shared,
+                    child_count,
+                    effective_color: ds::effective_file_color(&*files, local, f.id),
+                    explicit_color: ds::own_file_color(f, local),
+                    inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
+                };
+                if f.is_folder() {
+                    subs.push(entry);
+                } else {
+                    if f.name.eq_ignore_ascii_case("README.md") {
+                        readme = Some(f.id);
+                    }
+                    docs.push(entry);
+                }
             }
+            subs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            match sort {
+                FolderSort::Alphabetical => {
+                    docs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                }
+                FolderSort::Recent => {
+                    docs.sort_by_key(|d| std::cmp::Reverse(d.last_modified));
+                }
+            }
+            let built = Arc::new(CachedFolderBrowse {
+                key,
+                subfolders: subs,
+                docs,
+                readme_id: readme,
+            });
+            app.folder_view.folder_cache = Some(Arc::clone(&built));
+            built
         }
-        subs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-        match app.folder_view.sort {
-            FolderSort::Alphabetical => {
-                docs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-            }
-            FolderSort::Recent => {
-                docs.sort_by_key(|d| std::cmp::Reverse(d.last_modified));
-            }
-        }
-        (subs, docs, readme)
     };
+    let subfolders = &cached.subfolders;
+    let docs = &cached.docs;
+    let readme_id = cached.readme_id;
 
     let layout = app.folder_view.layout;
     let sort = app.folder_view.sort;
@@ -1348,7 +1426,6 @@ fn show_folder_browse(
                             }
                         }
 
-                        let _ = (&mut subfolders, &mut docs);
                         ui.add_space(28.0);
                     });
                 });
@@ -1472,6 +1549,7 @@ fn paint_folder_chips(
     let rows = folders.len().div_ceil(cols);
     let total_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * row_gap;
     let (area_r, _) = ui.allocate_exact_size(vec2(max_w, total_h), Sense::hover());
+    let clip = ui.clip_rect().expand(80.0);
 
     for (idx, f) in folders.iter().enumerate() {
         let col = idx % cols;
@@ -1487,6 +1565,9 @@ fn paint_folder_chips(
         if app.folder_view.browse_reveal == Some(f.id) {
             port.reveal(r);
             app.folder_view.browse_reveal = None;
+        }
+        if !r.intersects(clip) {
+            continue;
         }
         let resp = ui.interact(r, ui.scope_id().with(("fchip", f.id)), Sense::click());
         let menu_id = Id::unique(("fchip_menu", f.id));
@@ -1553,22 +1634,24 @@ fn paint_folder_chips(
         );
         right_edge -= cm.box_rect.width() + 8.0;
 
-        if let Some(ready) = app.session.ready() {
-            let files = ready.workspace.files.read().unwrap();
-            let live = app.presence.peers_under_folder(&*files, f.id);
-            if !live.is_empty() {
-                let avatars = ds::presence_avatars(&live);
-                let pw = ds::paint_presence_ring_stack(
-                    ui,
-                    ds,
-                    right_edge,
-                    cy,
-                    7.0,
-                    &avatars,
-                    fill,
-                    Some(ui.scope_id().with(("fchip_presence", f.id))),
-                );
-                right_edge -= pw + 8.0;
+        if !app.presence.is_empty() {
+            if let Some(ready) = app.session.ready() {
+                let files = ready.workspace.files.read().unwrap();
+                let live = app.presence.peers_under_folder(&*files, f.id);
+                if !live.is_empty() {
+                    let avatars = ds::presence_avatars(&live);
+                    let pw = ds::paint_presence_ring_stack(
+                        ui,
+                        ds,
+                        right_edge,
+                        cy,
+                        7.0,
+                        &avatars,
+                        fill,
+                        Some(ui.scope_id().with(("fchip_presence", f.id))),
+                    );
+                    right_edge -= pw + 8.0;
+                }
             }
         }
 
@@ -2252,7 +2335,7 @@ fn paint_card_grid(
             right_edge = mx - 8.0;
         }
 
-        if !is_archived {
+        if !is_archived && !app.presence.is_empty() {
             if let Some(ready) = app.session.ready() {
                 let files = ready.workspace.files.read().unwrap();
                 let live = app.presence.peers_on_file(&*files, item.id);
@@ -2365,24 +2448,39 @@ fn paint_file_list(
     let act_sz = 28.0;
     let act_gap = 6.0;
     let any_popup = ds::is_any_popup_open(ui.ctx());
+    if items.is_empty() {
+        return;
+    }
+    let pitch = row_h + row_gap;
+    let total_h = items.len() as f32 * row_h + items.len().saturating_sub(1) as f32 * row_gap;
+    let (list_r, _) = ui.allocate_exact_size(vec2(max_w, total_h), Sense::hover());
+    let clip = ui.clip_rect().expand(80.0);
 
-    for (idx, item) in items.iter().enumerate() {
+    // Handle keyboard reveal even if target row is currently offscreen.
+    if let Some(rev_id) = app.folder_view.browse_reveal {
+        if let Some(idx) = items.iter().position(|it| it.id == rev_id) {
+            let r = Rect::from_min_size(pos2(list_r.left(), list_r.top() + idx as f32 * pitch), vec2(max_w, row_h));
+            port.reveal(r);
+            app.folder_view.browse_reveal = None;
+        }
+    }
+
+    let first_idx = (((clip.top() - list_r.top()) / pitch).floor().max(0.0) as usize).min(items.len());
+    let last_idx = (((clip.bottom() - list_r.top()) / pitch).ceil().max(0.0) as usize).min(items.len());
+
+    for idx in first_idx..last_idx {
+        let item = &items[idx];
+        let r = Rect::from_min_size(
+            pos2(list_r.left(), list_r.top() + idx as f32 * pitch),
+            vec2(max_w, row_h),
+        );
         let extra = extras.and_then(|e| e.get(&item.id));
         let is_archived = style == ListStyle::Archive || extra.is_some_and(|e| e.archived);
         let is_selected = archive_order.is_some()
             && app.folder_view.archive_selected.contains(&item.id);
         let line2 = build_list_line2(item, extra, style);
 
-        let (r, _) = ui.allocate_exact_size(vec2(max_w, row_h), Sense::hover());
-        if idx + 1 < items.len() {
-            ui.add_space(row_gap);
-        }
-
         let kb_selected = app.folder_view.browse_selected == Some(item.id);
-        if app.folder_view.browse_reveal == Some(item.id) {
-            port.reveal(r);
-            app.folder_view.browse_reveal = None;
-        }
 
         let menu_id = Id::unique(("flist_menu", style as u8, item.id));
         let restore_menu_id = Id::unique(("flist_restore_menu", style as u8, item.id));
@@ -2436,21 +2534,24 @@ fn paint_file_list(
             app.session
                 .ready()
                 .map(|r| {
-                    let files = r.workspace.files.read().unwrap();
-                    let live = if item.is_folder {
-                        app.presence.peers_under_folder(&*files, item.id)
+                    let peers = if app.presence.is_empty() {
+                        Vec::new()
                     } else {
-                        app.presence.peers_on_file(&*files, item.id)
+                        let files = r.workspace.files.read().unwrap();
+                        let live = if item.is_folder {
+                            app.presence.peers_under_folder(&*files, item.id)
+                        } else {
+                            app.presence.peers_on_file(&*files, item.id)
+                        };
+                        live.into_iter()
+                            .map(|p| {
+                                (
+                                    p.username.clone(),
+                                    p.activity == lb::model::api::PresenceActivity::Editing,
+                                )
+                            })
+                            .collect()
                     };
-                    let peers: Vec<(String, bool)> = live
-                        .into_iter()
-                        .map(|p| {
-                            (
-                                p.username.clone(),
-                                p.activity == lb::model::api::PresenceActivity::Editing,
-                            )
-                        })
-                        .collect();
                     (r.workspace.thread_badge(item.id), peers)
                 })
                 .unwrap_or((ThreadBadge::None, Vec::new()))
@@ -2923,20 +3024,55 @@ fn show_recents_browse(
     app: &mut ShellApp, ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, rect: Rect,
     search_edit_id: Id, root_id: Uuid, queue: &mut Vec<Action>,
 ) {
-    let (buckets, extras) = {
+    let cached = {
         let Some(ready) = app.session.ready() else {
             return;
         };
-        let files = ready.workspace.files.read().unwrap();
-        let local = &app.settings.local_file_colors;
-        let mut docs: Vec<(FolderEntry, i64, CardExtra)> = files
-            .iter_files()
-            .filter(|f| {
-                f.file_type == FileType::Document && !app.is_effectively_archived(&*files, f.id)
-            })
-            .map(|f| {
-                let opened = app.folder_view.opened_at_ms.get(&f.id).copied().unwrap_or(0);
-                let sort_ts = (f.last_modified as i64).max(opened);
+        let now = Local::now();
+        let today = now.date_naive();
+        let key = (
+            browse_state_fingerprint(app, ready),
+            app.folder_view.opened_at_version,
+            today,
+        );
+        if let Some(hit) = app.folder_view.recents_cache.as_ref().filter(|c| c.key == key) {
+            Arc::clone(hit)
+        } else {
+            let files = ready.workspace.files.read().unwrap();
+            let local = &app.settings.local_file_colors;
+
+            // Fast first pass: collect lightweight (id, sort_ts) for all non-archived docs
+            // and pick the top 60 BEFORE formatting paths or resolving colors/pins.
+            let has_any_archived = !app.settings.local_archived.is_empty()
+                || files.iter_files().any(|f| f.is_archived);
+            let mut ranked: Vec<(Uuid, i64)> = files
+                .iter_files()
+                .filter(|f| {
+                    f.file_type == FileType::Document
+                        && (!has_any_archived || !app.is_effectively_archived(&*files, f.id))
+                })
+                .map(|f| {
+                    let opened = app.folder_view.opened_at_ms.get(&f.id).copied().unwrap_or(0);
+                    let sort_ts = (f.last_modified as i64).max(opened);
+                    (f.id, sort_ts)
+                })
+                .collect();
+            if ranked.len() > 60 {
+                ranked.select_nth_unstable_by(60, |a, b| b.1.cmp(&a.1));
+                ranked.truncate(60);
+            }
+            ranked.sort_by(|a, b| b.1.cmp(&a.1));
+
+            let mut b_today = Vec::new();
+            let mut b_yest = Vec::new();
+            let mut b_week = Vec::new();
+            let mut b_earlier = Vec::new();
+            let mut ex_map = HashMap::with_capacity(ranked.len());
+
+            for (id, sort_ts) in ranked {
+                let Some(f) = files.get_by_id(id) else {
+                    continue;
+                };
                 let parent_id = f.parent;
                 let crumb = home_prefixed_parent_path(&*files, f.parent, root_id);
                 let entry = FolderEntry {
@@ -2956,53 +3092,43 @@ fn show_recents_browse(
                     crumb_folder: Some(parent_id),
                     ..Default::default()
                 };
-                (entry, sort_ts, extra)
-            })
-            .collect();
-        docs.sort_by_key(|(_, ts, _)| std::cmp::Reverse(*ts));
-        docs.truncate(60);
-
-        let now = Local::now();
-        let today = now.date_naive();
-        let mut b_today = Vec::new();
-        let mut b_yest = Vec::new();
-        let mut b_week = Vec::new();
-        let mut b_earlier = Vec::new();
-        let mut ex_map = HashMap::new();
-
-        for (entry, ts, ex) in docs {
-            ex_map.insert(entry.id, ex);
-            let days_ago = Local
-                .timestamp_millis_opt(ts)
-                .single()
-                .map(|dt| (today - dt.date_naive()).num_days())
-                .unwrap_or(99);
-            if days_ago <= 0 {
-                b_today.push(entry);
-            } else if days_ago == 1 {
-                b_yest.push(entry);
-            } else if days_ago <= 7 {
-                b_week.push(entry);
-            } else {
-                b_earlier.push(entry);
+                ex_map.insert(entry.id, extra);
+                let days_ago = Local
+                    .timestamp_millis_opt(sort_ts)
+                    .single()
+                    .map(|dt| (today - dt.date_naive()).num_days())
+                    .unwrap_or(99);
+                if days_ago <= 0 {
+                    b_today.push(entry);
+                } else if days_ago == 1 {
+                    b_yest.push(entry);
+                } else if days_ago <= 7 {
+                    b_week.push(entry);
+                } else {
+                    b_earlier.push(entry);
+                }
             }
-        }
 
-        let mut buckets: Vec<(&'static str, Vec<FolderEntry>)> = Vec::new();
-        if !b_today.is_empty() {
-            buckets.push(("Today", b_today));
+            let mut buckets: Vec<(&'static str, Vec<FolderEntry>)> = Vec::new();
+            if !b_today.is_empty() {
+                buckets.push(("Today", b_today));
+            }
+            if !b_yest.is_empty() {
+                buckets.push(("Yesterday", b_yest));
+            }
+            if !b_week.is_empty() {
+                buckets.push(("Previous 7 Days", b_week));
+            }
+            if !b_earlier.is_empty() {
+                buckets.push(("Earlier", b_earlier));
+            }
+            let built = Arc::new(CachedRecentsBrowse { key, buckets, extras: ex_map });
+            app.folder_view.recents_cache = Some(Arc::clone(&built));
+            built
         }
-        if !b_yest.is_empty() {
-            buckets.push(("Yesterday", b_yest));
-        }
-        if !b_week.is_empty() {
-            buckets.push(("Previous 7 Days", b_week));
-        }
-        if !b_earlier.is_empty() {
-            buckets.push(("Earlier", b_earlier));
-        }
-        (buckets, ex_map)
     };
+    let buckets = &cached.buckets;
+    let extras = &cached.extras;
 
     let layout = app.folder_view.layout;
     let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
@@ -3012,7 +3138,7 @@ fn show_recents_browse(
         FolderLayout::List => 1,
     };
     let mut nav_rows: Vec<Vec<(Uuid, bool)>> = Vec::new();
-    for (_, items) in &buckets {
+    for (_, items) in buckets {
         push_chunked_rows(&mut nav_rows, items, cols);
     }
     process_browse_keys(app, ui, search_edit_id, &nav_rows, queue);
@@ -3059,7 +3185,7 @@ fn show_recents_browse(
                                     ui.add_space(10.0);
                                     paint_card_grid(
                                         app, ui, port, global_ds, ds, inner_w, items,
-                                        Some(&extras), None, queue,
+                                        Some(extras), None, queue,
                                     );
                                 }
                                 FolderLayout::List => {
@@ -3072,7 +3198,7 @@ fn show_recents_browse(
                                         ds,
                                         inner_w,
                                         items,
-                                        Some(&extras),
+                                        Some(extras),
                                         ListStyle::Recents,
                                         None,
                                         queue,
@@ -3100,176 +3226,182 @@ fn show_shared_browse(
     let group = app.folder_view.shared_group;
     let layout = app.folder_view.layout;
 
-    let (folders, files_list, extras) = {
+    let cached = {
         let Some(ready) = app.session.ready() else {
             return;
         };
-        let me = ready.workspace.account.username.clone();
-        let seen_ids: HashSet<Uuid> = ready
-            .workspace
-            .cfg
-            .get_seen_pending_shares()
-            .into_iter()
-            .collect();
-        let files = ready.workspace.files.read().unwrap();
-        let local = &app.settings.local_file_colors;
+        let seen_ids_vec = ready.workspace.cfg.get_seen_pending_shares();
+        let key = (browse_state_fingerprint(app, ready), dir, seen_ids_vec.len());
+        if let Some(hit) = app.folder_view.shared_cache.as_ref().filter(|c| c.key == key) {
+            Arc::clone(hit)
+        } else {
+            let me = ready.workspace.account.username.clone();
+            let seen_ids: HashSet<Uuid> = seen_ids_vec.into_iter().collect();
+            let files = ready.workspace.files.read().unwrap();
+            let local = &app.settings.local_file_colors;
 
-        let mut folders = Vec::new();
-        let mut docs = Vec::new();
-        let mut ex_map: HashMap<Uuid, CardExtra> = HashMap::new();
-        let mut seen_entry_ids: HashSet<Uuid> = HashSet::new();
+            let mut folders = Vec::new();
+            let mut docs = Vec::new();
+            let mut ex_map: HashMap<Uuid, CardExtra> = HashMap::new();
+            let mut seen_entry_ids: HashSet<Uuid> = HashSet::new();
 
-        match dir {
-            SharedDirection::WithMe => {
-                // 1) Unfiled incoming shares (`shared_roots`) — openable immediately!
-                for f in &files.shared_roots {
-                    if app.is_effectively_archived(&*files, f.id) || !seen_entry_ids.insert(f.id) {
-                        continue;
+            match dir {
+                SharedDirection::WithMe => {
+                    // 1) Unfiled incoming shares (`shared_roots`) — openable immediately!
+                    for f in &files.shared_roots {
+                        if app.is_effectively_archived(&*files, f.id) || !seen_entry_ids.insert(f.id) {
+                            continue;
+                        }
+                        let share = f.shares.iter().find(|s| s.shared_with == me).or(f.shares.first());
+                        let from = share
+                            .map(|s| s.shared_by.clone())
+                            .unwrap_or_else(|| "someone".into());
+                        let read_only = share.is_some_and(|s| s.mode == ShareMode::Read);
+                        let entry = FolderEntry {
+                            id: f.id,
+                            name: f.name.clone(),
+                            is_folder: f.is_folder(),
+                            last_modified: f.last_modified as i64,
+                            pinned: is_pinned_item(app, f.id),
+                            shared: true,
+                            child_count: if f.is_folder() { files.children(f.id).len() } else { 0 },
+                            effective_color: ds::effective_file_color(&*files, local, f.id),
+                            explicit_color: ds::own_file_color(f, local),
+                            inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
+                        };
+                        ex_map.insert(
+                            f.id,
+                            CardExtra {
+                                read_only,
+                                unseen: !seen_ids.contains(&f.id),
+                                unfiled_share: true,
+                                from_user: Some(from),
+                                ..Default::default()
+                            },
+                        );
+                        if f.is_folder() {
+                            folders.push(entry);
+                        } else {
+                            docs.push(entry);
+                        }
                     }
-                    let share = f.shares.iter().find(|s| s.shared_with == me).or(f.shares.first());
-                    let from = share
-                        .map(|s| s.shared_by.clone())
-                        .unwrap_or_else(|| "someone".into());
-                    let read_only = share.is_some_and(|s| s.mode == ShareMode::Read);
-                    let entry = FolderEntry {
-                        id: f.id,
-                        name: f.name.clone(),
-                        is_folder: f.is_folder(),
-                        last_modified: f.last_modified as i64,
-                        pinned: is_pinned_item(app, f.id),
-                        shared: true,
-                        child_count: if f.is_folder() { files.children(f.id).len() } else { 0 },
-                        effective_color: ds::effective_file_color(&*files, local, f.id),
-                        explicit_color: ds::own_file_color(f, local),
-                        inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
-                    };
-                    ex_map.insert(
-                        f.id,
-                        CardExtra {
-                            read_only,
-                            unseen: !seen_ids.contains(&f.id),
-                            unfiled_share: true,
-                            from_user: Some(from),
-                            ..Default::default()
-                        },
-                    );
-                    if f.is_folder() {
-                        folders.push(entry);
-                    } else {
-                        docs.push(entry);
+
+                    // 2) Already-filed incoming shares (links in the user's own tree) so shares never vanish!
+                    for link in files.iter_files() {
+                        let FileType::Link { target } = link.file_type else {
+                            continue;
+                        };
+                        if app.is_effectively_archived(&*files, link.id) {
+                            continue;
+                        }
+                        let Some(tfile) = files.get_by_id(target) else {
+                            continue;
+                        };
+                        if app.is_effectively_archived(&*files, tfile.id)
+                            || !seen_entry_ids.insert(tfile.id)
+                        {
+                            continue;
+                        }
+                        let share = tfile
+                            .shares
+                            .iter()
+                            .find(|s| s.shared_with == me)
+                            .or(tfile.shares.first());
+                        let from = share
+                            .map(|s| s.shared_by.clone())
+                            .unwrap_or_else(|| "someone".into());
+                        let read_only = share.is_some_and(|s| s.mode == ShareMode::Read);
+                        let crumb = home_prefixed_parent_path(&*files, link.parent, root_id);
+                        let entry = FolderEntry {
+                            id: tfile.id,
+                            name: tfile.name.clone(),
+                            is_folder: tfile.is_folder(),
+                            last_modified: tfile.last_modified as i64,
+                            pinned: is_pinned_item(app, tfile.id),
+                            shared: true,
+                            child_count: if tfile.is_folder() { files.children(tfile.id).len() } else { 0 },
+                            effective_color: ds::effective_file_color(&*files, local, tfile.id),
+                            explicit_color: ds::own_file_color(tfile, local),
+                            inherited_from: ds::inherited_color_source_name(&*files, local, tfile.id),
+                        };
+                        ex_map.insert(
+                            tfile.id,
+                            CardExtra {
+                                crumb,
+                                crumb_folder: Some(link.parent),
+                                read_only,
+                                from_user: Some(from),
+                                ..Default::default()
+                            },
+                        );
+                        if tfile.is_folder() {
+                            folders.push(entry);
+                        } else {
+                            docs.push(entry);
+                        }
                     }
                 }
-
-                // 2) Already-filed incoming shares (links in the user's own tree) so shares never vanish!
-                for link in files.iter_files() {
-                    if app.is_effectively_archived(&*files, link.id) {
-                        continue;
-                    }
-                    let FileType::Link { target } = link.file_type else {
-                        continue;
-                    };
-                    let Some(tfile) = files.get_by_id(target) else {
-                        continue;
-                    };
-                    if app.is_effectively_archived(&*files, tfile.id)
-                        || !seen_entry_ids.insert(tfile.id)
-                    {
-                        continue;
-                    }
-                    let share = tfile
-                        .shares
-                        .iter()
-                        .find(|s| s.shared_with == me)
-                        .or(tfile.shares.first());
-                    let from = share
-                        .map(|s| s.shared_by.clone())
-                        .unwrap_or_else(|| "someone".into());
-                    let read_only = share.is_some_and(|s| s.mode == ShareMode::Read);
-                    let crumb = home_prefixed_parent_path(&*files, link.parent, root_id);
-                    let entry = FolderEntry {
-                        id: tfile.id,
-                        name: tfile.name.clone(),
-                        is_folder: tfile.is_folder(),
-                        last_modified: tfile.last_modified as i64,
-                        pinned: is_pinned_item(app, tfile.id),
-                        shared: true,
-                        child_count: if tfile.is_folder() { files.children(tfile.id).len() } else { 0 },
-                        effective_color: ds::effective_file_color(&*files, local, tfile.id),
-                        explicit_color: ds::own_file_color(tfile, local),
-                        inherited_from: ds::inherited_color_source_name(&*files, local, tfile.id),
-                    };
-                    ex_map.insert(
-                        tfile.id,
-                        CardExtra {
-                            crumb,
-                            crumb_folder: Some(link.parent),
-                            read_only,
-                            from_user: Some(from),
-                            ..Default::default()
-                        },
-                    );
-                    if tfile.is_folder() {
-                        folders.push(entry);
-                    } else {
-                        docs.push(entry);
+                SharedDirection::ByMe => {
+                    for f in files.iter_files() {
+                        if f.is_root()
+                            || f.shares.is_empty()
+                            || app.is_effectively_archived(&*files, f.id)
+                        {
+                            continue;
+                        }
+                        let outgoing: Vec<String> = f
+                            .shares
+                            .iter()
+                            .filter(|s| s.shared_by == me && s.shared_with != me)
+                            .map(|s| s.shared_with.clone())
+                            .collect();
+                        if outgoing.is_empty() || !seen_entry_ids.insert(f.id) {
+                            continue;
+                        }
+                        let entry = FolderEntry {
+                            id: f.id,
+                            name: f.name.clone(),
+                            is_folder: f.is_folder(),
+                            last_modified: f.last_modified as i64,
+                            pinned: is_pinned_item(app, f.id),
+                            shared: true,
+                            child_count: if f.is_folder() { files.children(f.id).len() } else { 0 },
+                            effective_color: ds::effective_file_color(&*files, local, f.id),
+                            explicit_color: ds::own_file_color(f, local),
+                            inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
+                        };
+                        let people_lbl = if outgoing.len() <= 2 {
+                            outgoing.join(", ")
+                        } else {
+                            format!("{}", outgoing.len())
+                        };
+                        let path_lbl = home_prefixed_parent_path(&*files, f.parent, root_id);
+                        ex_map.insert(
+                            f.id,
+                            CardExtra {
+                                crumb: format!("Shared with {people_lbl} · {path_lbl}"),
+                                ..Default::default()
+                            },
+                        );
+                        if f.is_folder() {
+                            folders.push(entry);
+                        } else {
+                            docs.push(entry);
+                        }
                     }
                 }
             }
-            SharedDirection::ByMe => {
-                for f in files.iter_files() {
-                    if f.is_root()
-                        || f.shares.is_empty()
-                        || app.is_effectively_archived(&*files, f.id)
-                    {
-                        continue;
-                    }
-                    let outgoing: Vec<String> = f
-                        .shares
-                        .iter()
-                        .filter(|s| s.shared_by == me && s.shared_with != me)
-                        .map(|s| s.shared_with.clone())
-                        .collect();
-                    if outgoing.is_empty() || !seen_entry_ids.insert(f.id) {
-                        continue;
-                    }
-                    let entry = FolderEntry {
-                        id: f.id,
-                        name: f.name.clone(),
-                        is_folder: f.is_folder(),
-                        last_modified: f.last_modified as i64,
-                        pinned: is_pinned_item(app, f.id),
-                        shared: true,
-                        child_count: if f.is_folder() { files.children(f.id).len() } else { 0 },
-                        effective_color: ds::effective_file_color(&*files, local, f.id),
-                        explicit_color: ds::own_file_color(f, local),
-                        inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
-                    };
-                    let people_lbl = if outgoing.len() <= 2 {
-                        outgoing.join(", ")
-                    } else {
-                        format!("{}", outgoing.len())
-                    };
-                    let path_lbl = home_prefixed_parent_path(&*files, f.parent, root_id);
-                    ex_map.insert(
-                        f.id,
-                        CardExtra {
-                            crumb: format!("Shared with {people_lbl} · {path_lbl}"),
-                            ..Default::default()
-                        },
-                    );
-                    if f.is_folder() {
-                        folders.push(entry);
-                    } else {
-                        docs.push(entry);
-                    }
-                }
-            }
+
+            docs.sort_by_key(|d| std::cmp::Reverse(d.last_modified));
+            folders.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            let built = Arc::new(CachedSharedBrowse { key, folders, docs, extras: ex_map });
+            app.folder_view.shared_cache = Some(Arc::clone(&built));
+            built
         }
-
-        docs.sort_by_key(|d| std::cmp::Reverse(d.last_modified));
-        folders.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-        (folders, docs, ex_map)
     };
+    let folders = &cached.folders;
+    let files_list = &cached.docs;
+    let extras = &cached.extras;
 
     let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
 
@@ -3407,7 +3539,7 @@ fn show_shared_browse(
                                             ds,
                                             inner_w,
                                             &p_docs,
-                                            Some(&extras),
+                                            Some(extras),
                                             None,
                                             queue,
                                         );
@@ -3431,7 +3563,7 @@ fn show_shared_browse(
                                         ds,
                                         inner_w,
                                         &combined,
-                                        Some(&extras),
+                                        Some(extras),
                                         ListStyle::Shared,
                                         None,
                                         queue,
@@ -3459,15 +3591,15 @@ fn show_shared_browse(
                                         ds,
                                         inner_w,
                                         &files_list,
-                                        Some(&extras),
+                                        Some(extras),
                                         None,
                                         queue,
                                     );
                                 }
                             }
                             FolderLayout::List => {
-                                let mut combined = folders;
-                                combined.extend(files_list);
+                                let mut combined = folders.clone();
+                                combined.extend(files_list.iter().cloned());
                                 paint_file_list(
                                     app,
                                     ui,
@@ -3476,7 +3608,7 @@ fn show_shared_browse(
                                     ds,
                                     inner_w,
                                     &combined,
-                                    Some(&extras),
+                                    Some(extras),
                                     ListStyle::Shared,
                                     None,
                                     queue,
@@ -3731,66 +3863,82 @@ fn show_archive_browse(
     }
 
     let query = state.query.trim().to_string();
-    let (grouped_entries, extras, flat_ids) = {
+    let cached = {
         let Some(ready) = app.session.ready() else {
             return;
         };
-        let files = ready.workspace.files.read().unwrap();
-        let local_colors = &app.settings.local_file_colors;
-        let specs = collect_archive_specs(
-            &*files,
-            &app.settings.local_archived,
-            root_id,
-            scoped_folder,
-            &query,
-        );
         let now = Local::now();
-        let grouped_specs = if scoped_folder.is_some() {
-            if specs.is_empty() {
-                Vec::new()
-            } else {
-                vec![(String::new(), specs)]
-            }
+        let today = now.date_naive();
+        let key = (browse_state_fingerprint(app, ready), scoped_folder, query.clone(), today);
+        if let Some(hit) = app.folder_view.archive_cache.as_ref().filter(|c| c.key == key) {
+            Arc::clone(hit)
         } else {
-            group_archive_specs(specs, now)
-        };
+            let files = ready.workspace.files.read().unwrap();
+            let local_colors = &app.settings.local_file_colors;
+            let specs = collect_archive_specs(
+                &*files,
+                &app.settings.local_archived,
+                root_id,
+                scoped_folder,
+                &query,
+            );
+            let grouped_specs = if scoped_folder.is_some() {
+                if specs.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(String::new(), specs)]
+                }
+            } else {
+                group_archive_specs(specs, now)
+            };
 
-        let mut grouped = Vec::with_capacity(grouped_specs.len());
-        let mut ex_map = HashMap::new();
-        let mut flat = Vec::new();
-        for (label, list) in grouped_specs {
-            let mut entries = Vec::with_capacity(list.len());
-            for sp in list {
-                flat.push(sp.id);
-                let f_opt = files.get_by_id(sp.id);
-                let entry = FolderEntry {
-                    id: sp.id,
-                    name: sp.name,
-                    is_folder: sp.is_folder,
-                    last_modified: sp.last_modified,
-                    pinned: false,
-                    shared: f_opt.is_some_and(|f| !f.shares.is_empty()),
-                    child_count: sp.descendant_count,
-                    effective_color: ds::effective_file_color(&*files, local_colors, sp.id),
-                    explicit_color: f_opt.and_then(|f| ds::own_file_color(f, local_colors)),
-                    inherited_from: ds::inherited_color_source_name(&*files, local_colors, sp.id),
-                };
-                ex_map.insert(
-                    sp.id,
-                    CardExtra {
-                        crumb: sp.card_crumb,
-                        archived: true,
-                        archived_ancestor: sp.archived_ancestor,
-                        line2: Some(sp.line2),
-                        ..Default::default()
-                    },
-                );
-                entries.push(entry);
+            let mut grouped = Vec::with_capacity(grouped_specs.len());
+            let mut ex_map = HashMap::new();
+            let mut flat = Vec::new();
+            for (label, list) in grouped_specs {
+                let mut entries = Vec::with_capacity(list.len());
+                for sp in list {
+                    flat.push(sp.id);
+                    let f_opt = files.get_by_id(sp.id);
+                    let entry = FolderEntry {
+                        id: sp.id,
+                        name: sp.name,
+                        is_folder: sp.is_folder,
+                        last_modified: sp.last_modified,
+                        pinned: false,
+                        shared: f_opt.is_some_and(|f| !f.shares.is_empty()),
+                        child_count: sp.descendant_count,
+                        effective_color: ds::effective_file_color(&*files, local_colors, sp.id),
+                        explicit_color: f_opt.and_then(|f| ds::own_file_color(f, local_colors)),
+                        inherited_from: ds::inherited_color_source_name(&*files, local_colors, sp.id),
+                    };
+                    ex_map.insert(
+                        sp.id,
+                        CardExtra {
+                            crumb: sp.card_crumb,
+                            archived: true,
+                            archived_ancestor: sp.archived_ancestor,
+                            line2: Some(sp.line2),
+                            ..Default::default()
+                        },
+                    );
+                    entries.push(entry);
+                }
+                grouped.push((label, entries));
             }
-            grouped.push((label, entries));
+            let built = Arc::new(CachedArchiveBrowse {
+                key,
+                grouped,
+                extras: ex_map,
+                flat_ids: flat,
+            });
+            app.folder_view.archive_cache = Some(Arc::clone(&built));
+            built
         }
-        (grouped, ex_map, flat)
     };
+    let grouped_entries = &cached.grouped;
+    let extras = &cached.extras;
+    let flat_ids = &cached.flat_ids;
 
     // Drop any selected IDs that are no longer visible in Archive.
     let visible_set: HashSet<Uuid> = flat_ids.iter().copied().collect();
@@ -3852,9 +4000,9 @@ fn show_archive_browse(
                                     ds,
                                     inner_w,
                                     items,
-                                    Some(&extras),
+                                    Some(extras),
                                     ListStyle::Archive,
-                                    Some(&flat_ids),
+                                    Some(flat_ids),
                                     queue,
                                 );
                             }
@@ -3867,8 +4015,8 @@ fn show_archive_browse(
                                     ds,
                                     inner_w,
                                     items,
-                                    Some(&extras),
-                                    Some(&flat_ids),
+                                    Some(extras),
+                                    Some(flat_ids),
                                     queue,
                                 );
                             }
@@ -3883,7 +4031,7 @@ fn show_archive_browse(
     });
 
     if has_selection {
-        paint_archive_triage_pill(app, ui, ds, rect, &flat_ids, queue);
+        paint_archive_triage_pill(app, ui, ds, rect, flat_ids, queue);
     }
 }
 
