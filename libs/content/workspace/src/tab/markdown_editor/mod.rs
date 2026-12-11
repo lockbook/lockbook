@@ -784,6 +784,10 @@ pub struct Editor {
     /// ticks so a host-owned multi-mode sidecar (`Outline | Comments`) can own
     /// the right margin cleanly without duplicating chrome.
     pub suppress_builtin_outline: bool,
+    /// Optional preferred horizontal center (in screen points, typically the full
+    /// window's center X) for anchoring the centered prose column so toggling
+    /// side panels does not shift text until a panel actually encroaches.
+    pub anchor_center_x: Option<f32>,
     /// Set for one frame when the user triggers `Comment` from the floating
     /// `SM4` selection menu, carrying the selected UTF-8 byte range.
     pub comment_requested_range: Option<std::ops::Range<usize>>,
@@ -1574,6 +1578,7 @@ impl Editor {
             toolbar: Default::default(),
             show_desktop_toolbar: true,
             suppress_builtin_outline: false,
+            anchor_center_x: None,
             comment_requested_range: None,
             outline: Default::default(),
             find: Default::default(),
@@ -2552,7 +2557,9 @@ impl Editor {
                 let edge = crate::style::Space::Md.pts();
                 let side = SIDECAR_GAP + SIDECAR_W + edge;
                 let col_width = (canvas_width - 2.0 * layout_margin).min(max_width).max(0.0);
-                let centered = ((canvas_width - col_width) / 2.0).max(0.0);
+                let anchor_cx = self.effective_anchor_center_x(ui.ctx());
+                let centered = anchored_column_x(canvas_rect, col_width, layout_margin, anchor_cx)
+                    - canvas_rect.min.x;
                 let beside = canvas_width - side - col_width;
                 let docks = beside >= layout_margin;
                 let open_left = beside.max(layout_margin).min(centered);
@@ -2979,6 +2986,21 @@ impl Editor {
         }
     }
 
+    fn effective_anchor_center_x(&self, ctx: &Context) -> Option<f32> {
+        self.anchor_center_x.or_else(|| {
+            if !self.embedded
+                && !self.in_preview
+                && !self.edit.renderer.layout.compact_card
+                && !self.edit.renderer.touch_mode
+                && !self.edit.renderer.print
+            {
+                crate::workspace::Workspace::content_anchor_center_x(ctx)
+            } else {
+                None
+            }
+        })
+    }
+
     fn show_find_centered(&mut self, ui: &mut Ui) -> f32 {
         let available = ui.available_width();
         let content_width = if self.edit.renderer.touch_mode {
@@ -2986,8 +3008,16 @@ impl Editor {
         } else {
             self.toolbar_width().min(self.edit.renderer.width)
         };
-        let content_left = ui.max_rect().left() + (available - content_width) / 2.;
         let top = ui.cursor().min.y;
+        let avail_rect =
+            Rect::from_min_size(egui::pos2(ui.max_rect().left(), top), egui::vec2(available, 0.));
+        let anchor_cx = self.effective_anchor_center_x(ui.ctx());
+        let content_left = anchored_column_x(
+            avail_rect,
+            content_width,
+            self.edit.renderer.layout.margin,
+            anchor_cx,
+        );
         let find_rect =
             Rect::from_min_size(egui::pos2(content_left, top), egui::vec2(content_width, 0.));
         let prev_match = self.find.current_match_range();
@@ -4397,6 +4427,27 @@ pub(crate) fn test_egui_ctx() -> Context {
 
 /// Headless editor harness matching the Android FFI surface so tests read
 /// like the Kotlin call sites (`replace`, `setSelection`, `enterFrame`, …).
+/// Compute the horizontal origin for a centered prose column of width `col_width`
+/// inside `canvas_rect` with at least `min_pad` breathing room on each side.
+/// When `anchor_center_x` is `Some(cx)`, locks the column around `cx` and only
+/// shifts when `canvas_rect` actually encroaches; otherwise centers within
+/// `canvas_rect`.
+pub(crate) fn anchored_column_x(
+    canvas_rect: Rect, col_width: f32, min_pad: f32, anchor_center_x: Option<f32>,
+) -> f32 {
+    let canvas_width = canvas_rect.width().max(0.0);
+    let col_width = col_width.max(0.0).min(canvas_width);
+    match anchor_center_x {
+        Some(cx) => {
+            let pad = min_pad.max(0.0).min((canvas_width - col_width) * 0.5);
+            let min_x = canvas_rect.min.x + pad;
+            let max_x = (canvas_rect.max.x - pad - col_width).max(min_x);
+            (cx - col_width * 0.5).clamp(min_x, max_x)
+        }
+        None => canvas_rect.min.x + ((canvas_width - col_width) * 0.5).max(0.0),
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -4480,5 +4531,61 @@ mod test {
 
         assert_eq!(ws.get_text(), "hello the world");
         assert_eq!(ws.get_selection(), (9, 9)); // cursor after "the"
+    }
+
+    #[test]
+    fn anchored_column_x_stays_stable_across_side_panel_toggles_and_clamps_narrow() {
+        let r = |l, r| Rect::from_min_max(Pos2::new(l, 0.0), Pos2::new(r, 900.0));
+        let col_w = 700.0;
+        let pad = 45.0;
+        let anchor_cx = 720.0; // 1440pt window center
+
+        let full = anchored_column_x(r(0.0, 1440.0), col_w, pad, Some(anchor_cx));
+        let left_open = anchored_column_x(r(240.0, 1440.0), col_w, pad, Some(anchor_cx));
+        let right_open = anchored_column_x(r(0.0, 1120.0), col_w, pad, Some(anchor_cx));
+        let both_open = anchored_column_x(r(240.0, 1120.0), col_w, pad, Some(anchor_cx));
+        assert_eq!(full, 370.0);
+        assert_eq!(left_open, full);
+        assert_eq!(right_open, full);
+        assert_eq!(both_open, full);
+
+        // Encroaching left sidebar on 1080pt window (center 540): clamps cleanly to 240 + 45.
+        let left_encroach = anchored_column_x(r(240.0, 1080.0), col_w, pad, Some(540.0));
+        assert_eq!(left_encroach, 285.0);
+
+        // Unanchored fallback still centers within canvas_rect.
+        assert_eq!(anchored_column_x(r(240.0, 1440.0), col_w, pad, None), 240.0 + 250.0);
+    }
+
+    #[test]
+    fn editor_content_left_x_holds_steady_when_sidebar_toggles() {
+        let mut editor = Editor::test("# Hello\n\nSome `inline` code.\n");
+        editor.persistence.set_column_width(700.0);
+        editor.anchor_center_x = Some(720.0);
+        let ctx = editor.edit.renderer.ctx.clone();
+
+        let mut run_in_rect = |avail: Rect| -> f32 {
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(1440.0, 900.0)));
+            ctx.run_pass(input, |ctx| {
+                ctx.set_lb_theme(Theme::default(Mode::Dark));
+                crate::register_font_system(ctx);
+                ctx.root_ui(|ui| {
+                    ui.scope_builder(UiBuilder::new().max_rect(avail), |ui| {
+                        editor.show(ui);
+                    });
+                });
+            })
+            .textures_delta
+            .clear();
+            editor.edit.content_left_x.expect("content_left_x recorded")
+        };
+
+        let x_closed = run_in_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(1440.0, 900.0)));
+        let x_sidebar = run_in_rect(Rect::from_min_max(Pos2::new(240.0, 0.0), Pos2::new(1440.0, 900.0)));
+        let x_sidecar = run_in_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(1120.0, 900.0)));
+        assert_eq!(x_closed, 370.0);
+        assert_eq!(x_sidebar, x_closed);
+        assert_eq!(x_sidecar, x_closed);
     }
 }

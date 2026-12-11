@@ -38,7 +38,9 @@ use crate::components::ds::{
     kit::color::{Hue, contrast_label_on},
     kit::elements::{IconStyle, paint_icon_centered},
     kit::scroll::{Edge, Extent, ScrollView},
-    kit::space::Space as DsSpace,
+    kit::space::{
+        Space as DsSpace, stable_centered_column_rect, stable_content_center_x,
+    },
     kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
 use crate::components::{ThemeExt, claim, phosphor, place_at};
@@ -1581,18 +1583,24 @@ pub fn show(
         (0, 0)
     };
 
-    // Compute exact prose column alignment matching `MarkdownEditor::show_scrollable_editor`.
+    // Compute exact prose column alignment matching `MarkdownEditor::show_scrollable_editor`,
+    // anchored to the full window center so toggling History or the left sidebar keeps
+    // both the comparison strip and the document prose visually locked in place.
+    let anchor_cx = stable_content_center_x(ui.ctx());
     let editor_margin = app
         .file_history
         .cached_editor
         .as_ref()
         .map(|e| e.editor.edit.renderer.layout.margin)
         .unwrap_or(45.0);
-    let col_w = (doc_pane_rect.width() - 2.0 * editor_margin)
-        .min(editor_max_w)
-        .max(160.0);
-    let col_left = doc_pane_rect.left() + ((doc_pane_rect.width() - col_w) * 0.5).max(16.0);
-    let col_right = (col_left + col_w).min(doc_pane_rect.right() - 16.0);
+    let col_rect =
+        stable_centered_column_rect(anchor_cx, doc_pane_rect, editor_max_w, editor_margin);
+    let (col_left, col_right) = if col_rect.width() >= 160.0 {
+        (col_rect.left(), col_rect.right())
+    } else {
+        let pad = 16.0_f32.min(doc_pane_rect.width() * 0.5);
+        (doc_pane_rect.left() + pad, doc_pane_rect.right() - pad)
+    };
 
     let strip_rect = Rect::from_min_max(
         pos2(col_left, doc_pane_rect.top() + 10.0),
@@ -1712,6 +1720,10 @@ pub fn show(
                 }
                 cached.content_key = Some(desired_content_key);
             }
+
+            // Keep the read-only history editor stably anchored to the exact same
+            // full-window center as the live note editor and comparison strip above.
+            cached.editor.anchor_center_x = Some(anchor_cx);
 
             // Apply the document's hierarchical folder accent while rendering the real editor,
             // restoring global theme immediately afterward (same pattern as `shell/editor.rs`).

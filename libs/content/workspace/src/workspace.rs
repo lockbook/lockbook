@@ -174,6 +174,9 @@ pub struct Workspace {
 #[derive(Clone, Copy)]
 struct UserPresent(bool);
 
+#[derive(Clone, Copy, Default)]
+struct ContentAnchorCenterX(f32);
+
 impl Workspace {
     pub fn set_user_present(&self) {
         self.ctx.data_mut(|d| {
@@ -187,6 +190,31 @@ impl Workspace {
                 .map(|p| p.0)
         })
         .unwrap_or(true)
+    }
+
+    /// Set the preferred horizontal center (in screen points, typically the full
+    /// window's center X) for primary centered content columns in this workspace.
+    /// Editors clamp cleanly inside their available rect and only shift when a
+    /// side panel actually encroaches. Pass `None` to revert to local centering.
+    pub fn set_content_anchor_center_x(ctx: &Context, center_x: Option<f32>) {
+        ctx.data_mut(|d| {
+            let id = egui::Id::unique("content_anchor_center_x");
+            match center_x {
+                Some(x) => {
+                    d.insert_temp(id, ContentAnchorCenterX(x));
+                }
+                None => {
+                    d.remove_temp::<ContentAnchorCenterX>(id);
+                }
+            }
+        });
+    }
+
+    pub fn content_anchor_center_x(ctx: &Context) -> Option<f32> {
+        ctx.data(|d| {
+            d.get_temp::<ContentAnchorCenterX>(egui::Id::unique("content_anchor_center_x"))
+                .map(|v| v.0)
+        })
     }
 }
 

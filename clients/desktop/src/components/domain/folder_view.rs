@@ -47,7 +47,7 @@ use crate::components::ds::{
     kit::file_row::{paint_vault_icon, split_display_name},
     kit::input::{InputSize, TextInput},
     kit::scroll::{Edge, Extent, ScrollPort, ScrollView},
-    kit::space::Space as DsSpace,
+    kit::space::{Space as DsSpace, stable_centered_column_x, stable_content_center_x},
     kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
 use crate::components::{STROKE_HAIRLINE, ThemeExt, claim, display_file_name, phosphor, place_at};
@@ -342,8 +342,9 @@ pub fn show(
     };
 
     let nav_search_kbd = Keymap::with_overrides(&app.settings.keymap).label(CommandId::NavSearch);
+    let anchor_cx = stable_content_center_x(ui.ctx());
     let editor_max_w = editor_column_max_w(app);
-    let (_, header_inner_w) = folder_column_metrics(rect.width(), editor_max_w);
+    let (_, header_inner_w) = folder_column_metrics(anchor_cx, rect, editor_max_w);
     let stacked_header = !searching && header_inner_w < 540.0;
 
     // ── Header + Search Bar (Single Horizon when wide; stacks cleanly when narrow; compacts on type!) ──
@@ -365,7 +366,7 @@ pub fn show(
         ui.set_width(header_rect.width());
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-        let (h_pad, inner_w) = folder_column_metrics(header_rect.width(), editor_max_w);
+        let (h_pad, inner_w) = folder_column_metrics(anchor_cx, header_rect, editor_max_w);
 
         if !searching {
             let row_r = Rect::from_min_size(
@@ -1283,7 +1284,8 @@ fn show_folder_browse(
 
     let layout = app.folder_view.layout;
     let sort = app.folder_view.sort;
-    let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
+    let anchor_cx = stable_content_center_x(ui.ctx());
+    let (h_pad, inner_w) = folder_column_metrics(anchor_cx, rect, editor_column_max_w(app));
 
     let grid_docs: Vec<FolderEntry> = docs
         .iter()
@@ -3165,7 +3167,8 @@ fn show_recents_browse(
     let extras = &cached.extras;
 
     let layout = app.folder_view.layout;
-    let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
+    let anchor_cx = stable_content_center_x(ui.ctx());
+    let (h_pad, inner_w) = folder_column_metrics(anchor_cx, rect, editor_column_max_w(app));
 
     let cols = match layout {
         FolderLayout::Grid => card_grid_cols(inner_w),
@@ -3437,7 +3440,8 @@ fn show_shared_browse(
     let files_list = &cached.docs;
     let extras = &cached.extras;
 
-    let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
+    let anchor_cx = stable_content_center_x(ui.ctx());
+    let (h_pad, inner_w) = folder_column_metrics(anchor_cx, rect, editor_column_max_w(app));
 
     let chip_cols = folder_chip_cols(inner_w);
     let doc_cols = match layout {
@@ -3982,7 +3986,8 @@ fn show_archive_browse(
 
     let layout = app.folder_view.archive_layout;
     let has_selection = !app.folder_view.archive_selected.is_empty();
-    let (h_pad, inner_w) = folder_column_metrics(rect.width(), editor_column_max_w(app));
+    let anchor_cx = stable_content_center_x(ui.ctx());
+    let (h_pad, inner_w) = folder_column_metrics(anchor_cx, rect, editor_column_max_w(app));
 
     let _ = place_at(ui, rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(rect.width());
@@ -4167,8 +4172,10 @@ fn paint_archive_triage_pill(
     let pill_w = (pad_x + cm.box_rect.width() + sep_space + r_sz.x + gap + d_sz.x + gap + c_sz.x + 8.0)
         .min((bounds.width() - 24.0).max(200.0));
 
+    let pill_left =
+        stable_centered_column_x(stable_content_center_x(ui.ctx()), bounds, pill_w, 12.0);
     let pill_r = Rect::from_center_size(
-        pos2(bounds.center().x, bounds.bottom() - 20.0 - pill_h * 0.5),
+        pos2(pill_left + pill_w * 0.5, bounds.bottom() - 20.0 - pill_h * 0.5),
         vec2(pill_w, pill_h),
     );
     let el = ds.el();
@@ -4608,7 +4615,11 @@ fn show_mixed_search_stage(
                 let (h_pad, inner_w) = if show_split {
                     (14.0, (list_rect.width() - 28.0).max(140.0))
                 } else {
-                    folder_column_metrics(list_rect.width(), editor_column_max_w(app))
+                    folder_column_metrics(
+                        stable_content_center_x(ui.ctx()),
+                        list_rect,
+                        editor_column_max_w(app),
+                    )
                 };
 
                 ui.horizontal(|ui| {
@@ -5994,13 +6005,19 @@ fn editor_column_max_w(app: &ShellApp) -> f32 {
         .unwrap_or(900.0)
 }
 
-/// Centered horizontal inset and column width matching the editor's `Text width`
-/// setting (`Narrow 600 / Medium 900 / Wide 1200`) with at least `S24` margin.
-fn folder_column_metrics(avail_w: f32, editor_max_w: f32) -> (f32, f32) {
+/// Horizontally anchored inset (relative to `avail_rect.left()`) and column width
+/// matching the editor's `Text width` setting (`Narrow 600 / Medium 900 / Wide 1200`)
+/// with at least `S24` margin. Locks to `anchor_center_x` and only shifts when a
+/// side panel actually encroaches.
+fn folder_column_metrics(
+    anchor_center_x: f32, avail_rect: Rect, editor_max_w: f32,
+) -> (f32, f32) {
     let min_pad = DsSpace::S24.pts();
     let max_col = editor_max_w.max(320.0);
-    let inner_w = (avail_w - min_pad * 2.0).min(max_col).max(120.0);
-    let left_pad = ((avail_w - inner_w) * 0.5).max(min_pad);
+    let inner_w = (avail_rect.width() - min_pad * 2.0).min(max_col).max(120.0);
+    let eff_pad = min_pad.min(((avail_rect.width() - inner_w) * 0.5).max(0.0));
+    let col_left = stable_centered_column_x(anchor_center_x, avail_rect, inner_w, eff_pad);
+    let left_pad = (col_left - avail_rect.left()).max(0.0);
     (left_pad, inner_w)
 }
 

@@ -25,7 +25,7 @@ use crate::components::ds::{
     kit::color::Hue,
     kit::file_row::paint_vault_icon,
     kit::scroll::{Edge, Extent, ScrollView},
-    kit::space::Space as DsSpace,
+    kit::space::{Space as DsSpace, stable_centered_column_x, stable_content_center_x},
     kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
 use crate::components::{STROKE_HAIRLINE, claim, display_file_name, place_at};
@@ -724,10 +724,13 @@ pub fn show(
     let mut selected_day = app.activity_view.selected_day;
     let is_root = folder_id == root_id;
 
+    let anchor_cx = stable_content_center_x(ui.ctx());
     let min_pad = DsSpace::S24.pts();
     let max_col = editor_max_w.max(320.0);
     let inner_w = (rect.width() - min_pad * 2.0).min(max_col).max(160.0);
-    let left_pad = ((rect.width() - inner_w) * 0.5).max(min_pad);
+    let eff_pad = min_pad.min(((rect.width() - inner_w) * 0.5).max(0.0));
+    let col_left = stable_centered_column_x(anchor_cx, rect, inner_w, eff_pad);
+    let left_pad = (col_left - rect.left()).max(0.0);
 
     let scroll_id = Id::unique(("fa2_activity_scroll", folder_id));
     let mut hovered_day: Option<NaiveDate> = None;

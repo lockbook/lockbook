@@ -31,6 +31,12 @@ pub fn show(
 
     tabs::show(app, ui, ds, queue);
 
+    // Publish the full-window horizontal center so primary centered content
+    // columns (Markdown notes, File History, Folder/Activity views, and
+    // Threads) stay visually anchored when sidebars or sidecars toggle.
+    let anchor_cx = ds::kit::space::stable_content_center_x(ui.ctx());
+    workspace_rs::workspace::Workspace::set_content_anchor_center_x(ui.ctx(), Some(anchor_cx));
+
     // Workspace must not paint `max_rect` under the titleband — that fill would
     // cover traffic lights / seam controls.
     let mut rest = ui.available_rect_before_wrap();
@@ -544,6 +550,7 @@ pub fn show(
         }
         if let Some(md) = ready.workspace.current_tab_markdown_mut() {
             md.edit.remote_peers = remote_md_peers;
+            md.anchor_center_x = Some(anchor_cx);
         }
 
         ready.workspace.desktop_tab_policy = true;
