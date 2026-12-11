@@ -56,6 +56,8 @@ pub enum CommandId {
     ViewToggleFormattingBar,
     ViewToggleOutline,
     ViewToggleSource,
+    ToggleComments,
+    AddComment,
 
     // ── Navigation / Tabs / App ──
     NavSearch,
@@ -76,7 +78,7 @@ pub enum CommandId {
 
 impl CommandId {
     /// Ordered list of commands shown in Settings → Shortcuts (`K1`).
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 43] = [
         Self::NavCommandPalette,
         Self::NavSearch,
         Self::AppNewNote,
@@ -107,6 +109,8 @@ impl CommandId {
         Self::ViewToggleFormattingBar,
         Self::ViewToggleOutline,
         Self::ViewToggleSource,
+        Self::ToggleComments,
+        Self::AddComment,
         Self::NavRecents,
         Self::NavShared,
         Self::NavArchive,
@@ -149,7 +153,9 @@ impl CommandId {
             Self::ViewToggleSidebar
             | Self::ViewToggleFormattingBar
             | Self::ViewToggleOutline
-            | Self::ViewToggleSource => "View",
+            | Self::ViewToggleSource
+            | Self::ToggleComments
+            | Self::AddComment => "View",
             Self::NavSearch
             | Self::NavRecents
             | Self::NavShared
@@ -197,6 +203,8 @@ impl CommandId {
             Self::ViewToggleFormattingBar => "Toggle formatting bar",
             Self::ViewToggleOutline => "Toggle outline",
             Self::ViewToggleSource => "Toggle Markdown source",
+            Self::ToggleComments => "Toggle comments",
+            Self::AddComment => "Add comment",
             Self::NavSearch => "Search vault",
             Self::NavRecents => "Open Recents",
             Self::NavShared => "Open Shared with me",
@@ -245,6 +253,8 @@ impl CommandId {
             Self::ViewToggleFormattingBar => "view.toggle_formatting_bar",
             Self::ViewToggleOutline => "view.toggle_outline",
             Self::ViewToggleSource => "view.toggle_source",
+            Self::ToggleComments => "view.toggle_comments",
+            Self::AddComment => "view.add_comment",
             Self::NavSearch => "nav.search",
             Self::NavRecents => "nav.recents",
             Self::NavShared => "nav.shared",
@@ -274,6 +284,7 @@ impl CommandId {
             Self::ViewToggleSidebar => Some(KeyChord::cmd("Backslash")),
             Self::ViewToggleFormattingBar => Some(KeyChord::cmd_shift("T")),
             Self::ViewToggleOutline => Some(KeyChord::cmd_shift("O")),
+            Self::AddComment => Some(KeyChord::cmd_shift("M")),
             Self::NavSearch => Some(KeyChord::cmd("O")),
             Self::NavCommandPalette => Some(KeyChord::cmd("K")),
             Self::NavBack => {

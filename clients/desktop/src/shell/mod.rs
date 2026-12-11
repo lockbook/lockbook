@@ -38,8 +38,8 @@ pub(crate) use apply::native_file_dialog_open;
 
 // Domain surfaces live in the component library; re-export for shell-local paths.
 pub use crate::components::domain::{
-    activity_view, attachments, command_palette, file_history_view, folder_view, footer, object_bar,
-    sync_dots, tabs, tree, view_switcher,
+    activity_view, attachments, command_palette, comments, file_history_view, folder_view, footer,
+    object_bar, sync_dots, tabs, tree, view_switcher,
 };
 
 // OnboardStep / SettingsCat / Ready are used via module paths; re-export only what
@@ -215,6 +215,8 @@ pub struct ShellApp {
     pub info_stats: object_bar::InfoStatsCache,
     /// Off-thread metadata + thumbnail cache for `AT1` Note Attachments popover.
     pub attachments_cache: attachments::AttachmentsPopoverCache,
+    /// Off-thread comment threads cache + unified `U1` multi-mode sidecar (`Outline | Comments`).
+    pub comments: comments::CommentsState,
     /// In-flight background attachment worker threads (file drops, pastes, picker).
     pub(crate) attach_workers: Vec<mpsc::Receiver<attachments::AttachWorkerResult>>,
     /// True once persisted `local_attachment_folders` have been installed into `FileCache`.
@@ -328,6 +330,7 @@ impl Default for ShellApp {
             presence: dev_sidecar::PresenceStore::default(),
             info_stats: object_bar::InfoStatsCache::default(),
             attachments_cache: attachments::AttachmentsPopoverCache::default(),
+            comments: comments::CommentsState::default(),
             attach_workers: Vec::new(),
             attachment_overlay_synced: false,
             last_doc_canvas_rect: None,
@@ -471,6 +474,7 @@ impl ShellApp {
         }
         apply::poll_native_dialog(self, ctx);
         apply::poll_attach_workers(self, ctx);
+        comments::poll_comment_workers(self, ctx);
         apply::poll_pdf_export(self);
         apply::poll_file_restore(self);
         apply::poll_incoming_link(self, ctx);
@@ -1114,6 +1118,7 @@ impl ShellApp {
         if attachments_changed {
             self.sync_attachment_folders_to_cache();
             self.attachments_cache.clear();
+            self.comments.cache.clear();
         }
         if settings_changed {
             let _ = self.settings.to_file();
@@ -1636,6 +1641,18 @@ impl ShellApp {
             }
             if keymap.consume(ctx, commands::CommandId::ViewToggleOutline) {
                 self.queue.push(A::ToggleSidecar);
+            }
+            if keymap.consume(ctx, commands::CommandId::ToggleComments) {
+                self.queue.push(A::ToggleComments);
+            }
+            let on_markdown_editor = !self.sidebar_focused
+                && self
+                    .session
+                    .ready()
+                    .and_then(|r| r.workspace.current_tab_markdown())
+                    .is_some();
+            if on_markdown_editor && keymap.consume(ctx, commands::CommandId::AddComment) {
+                self.queue.push(A::AddComment);
             }
             if keymap.consume(ctx, commands::CommandId::FolderOpenParent) {
                 self.queue.push(A::OpenParentFolder);

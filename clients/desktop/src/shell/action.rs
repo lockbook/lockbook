@@ -660,6 +660,10 @@ pub enum Action {
     },
     /// Toggle the `AT1` Attachments popover for `doc_id`.
     ToggleAttachmentsPopover(Uuid),
+    /// Toggle the `U1` right sidecar directly to the `Comments` tab.
+    ToggleComments,
+    /// Start a new document comment anchored to the current Markdown selection (or doc-level).
+    AddComment,
     SaveAll,
 }
 
@@ -839,6 +843,8 @@ impl Action {
             Self::DeleteAttachment { .. } => "DeleteAttachment",
             Self::RemoveUnusedAttachments { .. } => "RemoveUnusedAttachments",
             Self::ToggleAttachmentsPopover(_) => "ToggleAttachmentsPopover",
+            Self::ToggleComments => "ToggleComments",
+            Self::AddComment => "AddComment",
             Self::SaveAll => "SaveAll",
         }
     }

@@ -152,12 +152,13 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::ToggleSidecar => {
-            if let Some(md) = app
+            if app
                 .session
-                .ready_mut()
-                .and_then(|r| r.workspace.current_tab_markdown_mut())
+                .ready()
+                .and_then(|r| r.workspace.current_tab_markdown())
+                .is_some()
             {
-                md.toggle_outline();
+                app.comments.toggle_outline();
             }
         }
         A::ToggleSource => {
@@ -387,6 +388,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                         app.sync_attachment_folders_to_cache();
                     }
                     app.attachments_cache.clear();
+                    app.comments.cache.clear();
                     if let Some(sidecar) = &app.dev_sidecar {
                         for fid in cleared_attachment_folders {
                             sidecar.send_overlay_update(
@@ -1605,6 +1607,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.info_stats.clear();
             app.attachments_cache.clear();
             app.attach_workers.clear();
+            app.comments = super::comments::CommentsState::default();
             app.attachment_overlay_synced = false;
             do_logout(app, ctx);
         }
@@ -1840,6 +1843,32 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.command_palette.close();
             app.sync_footer.popover_open = false;
             crate::components::domain::attachments::toggle_popover(ctx, doc_id);
+        }
+        A::ToggleComments => {
+            if app
+                .session
+                .ready()
+                .and_then(|r| r.workspace.current_tab_markdown())
+                .is_some()
+            {
+                app.comments.toggle_comments();
+            }
+        }
+        A::AddComment => {
+            let target = app.session.ready().and_then(|r| {
+                let md = r.workspace.current_tab_markdown()?;
+                let doc_id = md.edit.file_id;
+                let anchor = md.selected_byte_range().and_then(|range| {
+                    super::comments::CommentAnchor::from_doc_range(
+                        &md.edit.renderer.buffer.current.text,
+                        range,
+                    )
+                });
+                Some((doc_id, anchor))
+            });
+            if let Some((doc_id, anchor)) = target {
+                app.comments.start_new_comment(doc_id, anchor);
+            }
         }
         A::SaveAll => {
             if let Some(r) = app.session.ready_mut() {

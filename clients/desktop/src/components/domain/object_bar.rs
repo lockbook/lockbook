@@ -131,7 +131,7 @@ pub fn show(
                 let (o_off, o_on) = r
                     .workspace
                     .current_tab_markdown()
-                    .map(|md| (md.outline_offered, md.outline_open()))
+                    .map(|md| (md.outline_offered, app.comments.is_outline_open()))
                     .unwrap_or_default();
                 (s_off, s_on, o_off, o_on)
             })
@@ -208,7 +208,23 @@ pub fn show(
         has_canvas_group = true;
     }
 
-    // 2) Outline toggle (only when the document has headings).
+    // 2) Document Comments `[ 💬 N ]` ghost trigger (Markdown documents).
+    if let Some(id) = meta.id.filter(|_| meta.is_markdown && !meta.is_folder && !meta.is_root) {
+        if crate::components::domain::comments::show_object_bar_control(
+            app,
+            ui,
+            ds,
+            id,
+            &mut right_x,
+            cy,
+            gap,
+            queue,
+        ) {
+            has_canvas_group = true;
+        }
+    }
+
+    // 2b) Outline toggle (only when the document has headings).
     if outline_offered {
         let kbd = keymap.label(CommandId::ViewToggleOutline);
         let (_, resp) = show_bar_button(
@@ -2617,6 +2633,27 @@ fn build_object_commands(
         ));
     }
     if meta.is_markdown {
+        let mut add_c = Command::new(
+            CommandId::AddComment,
+            "Add Comment",
+            Some(phosphor::CHAT),
+            false,
+            "comment annotate review discuss thread selection",
+            A::AddComment,
+        );
+        if !added_view_sep {
+            add_c = add_c.with_separator();
+            added_view_sep = true;
+        }
+        cmds.push(add_c);
+        cmds.push(Command::new(
+            CommandId::ToggleComments,
+            if app.comments.is_comments_open() { "Hide Comments" } else { "Show Comments" },
+            Some(phosphor::CHAT),
+            false,
+            "comments threads sidecar discussion",
+            A::ToggleComments,
+        ));
         let mut cmd = Command::new(
             CommandId::ViewToggleFormattingBar,
             if app.settings.show_formatting_bar {

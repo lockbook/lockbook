@@ -70,7 +70,8 @@ pub fn show(
     let withhold_workspace_keys = app.modal.is_some()
         || app.command_palette.open
         || app.inline_rename.is_some()
-        || app.sidebar_focused;
+        || app.sidebar_focused
+        || app.comments.composer_has_focus(ui.ctx());
 
     // Inspect the current first-class tab destination and resolve its effective
     // hierarchical file/folder color (nearest colored ancestor wins; uncolored
@@ -390,6 +391,25 @@ pub fn show(
             }
             _ => Vec::new(),
         };
+    let active_md_doc = match active_dest {
+        Some(Destination::File(file_id))
+            if app
+                .session
+                .ready()
+                .and_then(|r| r.workspace.current_tab_markdown())
+                .is_some_and(|md| md.edit.file_id == file_id) =>
+        {
+            Some(file_id)
+        }
+        _ => None,
+    };
+    let md_sidecar_layout = active_md_doc.map(|file_id| {
+        crate::components::domain::comments::prepare_markdown_frame(app, ui, file_id, workspace_rect)
+    });
+    let effective_ws_rect = md_sidecar_layout
+        .map(|l| l.editor_rect)
+        .unwrap_or(workspace_rect);
+
     let failures = {
         let Some(ready) = app.session.ready_mut() else {
             return;
@@ -421,7 +441,7 @@ pub fn show(
                 .set_lb_theme(saved.with_accent(ds::palette_from_file_color(c)));
             saved
         });
-        let (out, _) = place_at(ui, workspace_rect, Layout::top_down(Align::Min), |ui| {
+        let (out, _) = place_at(ui, effective_ws_rect, Layout::top_down(Align::Min), |ui| {
             ready.workspace.show(ui)
         });
         if let Some(saved) = saved_theme {
@@ -481,6 +501,16 @@ pub fn show(
 
         out.failure_messages
     };
+    if let (Some(file_id), Some(sidecar_layout)) = (active_md_doc, md_sidecar_layout) {
+        crate::components::domain::comments::show_for_markdown(
+            app,
+            ui,
+            &content_ds,
+            file_id,
+            sidecar_layout,
+            queue,
+        );
+    }
     for msg in failures {
         app.toasts.error(msg);
     }

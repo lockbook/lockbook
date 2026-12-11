@@ -227,7 +227,7 @@ pub fn attach_bytes_to_doc(
     Ok(AttachResult { doc_id, folder, file, markdown_link, folder_created })
 }
 
-fn resolve_or_create_attachment_folder(
+pub(crate) fn resolve_or_create_attachment_folder(
     core: &Lb, doc: &File, known_folder_id: Option<Uuid>,
 ) -> Result<(File, bool), String> {
     if let Ok(Some(native)) = core.get_attachments_folder(&doc.id) {
@@ -294,6 +294,16 @@ pub fn attach_paths_to_doc(
 // ---------------------------------------------------------------------------
 // Companion Attachment Folder Lifecycle Helpers
 // ---------------------------------------------------------------------------
+
+/// User-facing attachment files for `doc_id` (filters out internal `.lbcomment`
+/// comment thread files while preserving companion-folder lifecycle coupling).
+pub fn user_attachment_files<'a>(files: &'a FileCache, doc_id: Uuid) -> Vec<&'a File> {
+    files
+        .attachment_files(doc_id)
+        .into_iter()
+        .filter(|f| !crate::components::domain::comments::is_comment_attachment_name(&f.name))
+        .collect()
+}
 
 /// Find `doc_id`'s companion attachment folder from `FileCache` or the persisted local map.
 pub fn companion_attachment_folder(
@@ -644,8 +654,7 @@ impl AttachmentsPopoverCache {
         // Snapshot attachment list strictly from in-memory FileCache (zero UI-thread IO).
         let inputs: Vec<LoadAttachmentInput> = {
             let files = ready.workspace.files.read().unwrap();
-            files
-                .attachment_files(doc_id)
+            user_attachment_files(&files, doc_id)
                 .into_iter()
                 .map(|f| LoadAttachmentInput {
                     id: f.id,
@@ -795,7 +804,7 @@ pub fn show_object_bar_control(
     let count = app
         .session
         .ready()
-        .map(|r| r.workspace.files.read().unwrap().attachment_files(doc_id).len())
+        .map(|r| user_attachment_files(&r.workspace.files.read().unwrap(), doc_id).len())
         .unwrap_or(0);
     let open = is_popover_open(ui.ctx(), doc_id);
 
@@ -876,11 +885,7 @@ fn show_attachments_popover(
         app.session
             .ready()
             .map(|r| {
-                r.workspace
-                    .files
-                    .read()
-                    .unwrap()
-                    .attachment_files(doc_id)
+                user_attachment_files(&r.workspace.files.read().unwrap(), doc_id)
                     .into_iter()
                     .map(|f| (f.id, f.name.clone(), f.size_bytes))
                     .collect()

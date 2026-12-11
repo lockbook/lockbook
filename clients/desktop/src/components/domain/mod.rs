@@ -4,6 +4,7 @@
 pub mod activity_view;
 pub mod attachments;
 pub mod command_palette;
+pub mod comments;
 pub mod file_history_view;
 pub mod folder_view;
 pub mod footer;
