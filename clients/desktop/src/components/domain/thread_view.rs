@@ -36,6 +36,7 @@ use crate::components::ds::{
     kit::feedback::{Callout, StatusTone, paint_spinner},
     kit::file_icons::{FileIcon, FileIconVariant, paint_file_icon},
     kit::scroll::{Edge, Extent, ScrollView},
+    kit::space::Space,
     kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
 use crate::components::phosphor;
@@ -47,11 +48,11 @@ const TURN_GAP: f32 = 42.0;
 const PROMPT_META_GAP: f32 = 5.0;
 const PROMPT_MIN_W: f32 = 160.0;
 const PROMPT_MAX_W_FRAC: f32 = 0.80;
-const PROMPT_PAD_X: f32 = 14.0;
-/// Plate edge to the top of the first line's tall letters.
-const PROMPT_PAD_TOP: f32 = 12.0;
-/// The last line's baseline to the plate edge: a point more than above, since tails hang in it.
-const PROMPT_PAD_BOTTOM: f32 = 13.0;
+/// The plate's side inset: the kit's default container inset.
+const PROMPT_PAD_X: f32 = Space::S16.pts();
+/// The plate's inset above the first line's tall letters and below the last baseline, the same
+/// both ways as the type page's optical trim has it.
+const PROMPT_PAD_Y: f32 = Space::S12.pts();
 const SPEAKER_HANDOFF_GAP: f32 = 18.0;
 const TRACE_HEADER_GAP: f32 = 8.0;
 const TRACE_INDENT: f32 = 16.0;
@@ -480,7 +481,7 @@ fn paint_turn(
     );
     let bubble_w = prompt_bubble_width(col_w, p_m.box_rect.width());
     // padded about the letters, not the line boxes, whose air above and below isn't even
-    let bubble_h = PROMPT_PAD_TOP + p_m.ink_rect.height() + PROMPT_PAD_BOTTOM;
+    let bubble_h = PROMPT_PAD_Y + p_m.ink_rect.height() + PROMPT_PAD_Y;
     let (row_r, _) = ui.allocate_exact_size(vec2(col_w, bubble_h), Sense::hover());
     let bubble_r = Rect::from_min_max(pos2(row_r.right() - bubble_w, row_r.top()), row_r.max);
     let bubble_resp = ui.interact(bubble_r, salt.with("ds_prompt_bubble"), Sense::hover());
@@ -499,7 +500,7 @@ fn paint_turn(
 
     p_sh.paint(
         ui.painter(),
-        pos2(bubble_r.left() + PROMPT_PAD_X, bubble_r.top() + PROMPT_PAD_TOP - p_m.top_air),
+        pos2(bubble_r.left() + PROMPT_PAD_X, bubble_r.top() + PROMPT_PAD_Y - p_m.top_air),
     );
 
     // Matched DS hover tooltip with turn metadata (time, agent, model & thinking)
@@ -1600,8 +1601,8 @@ mod tests {
         assert_eq!(prompt_bubble_bounds(720.0), (160.0, 576.0));
         // Very short single-word prompt clamps to 160pt min width
         assert_eq!(prompt_bubble_width(720.0, 42.0), 160.0);
-        // Medium single-line prompt shrinks to content + 2 * 14pt horizontal padding
-        assert_eq!(prompt_bubble_width(720.0, 310.2), 339.0);
+        // Medium single-line prompt shrinks to content + 2 * 16pt horizontal padding
+        assert_eq!(prompt_bubble_width(720.0, 310.2), 343.0);
         // Long prompt caps at 80% of column width
         assert_eq!(prompt_bubble_width(720.0, 620.0), 576.0);
 
