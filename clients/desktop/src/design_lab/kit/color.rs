@@ -13,10 +13,16 @@ use workspace_rs::theme::palette_v2::{Mode, Palette, Theme, apca, translucent_ov
 
 /// Minimum APCA contrast for neutral Step 12 (`text_high`) on Step 1.
 pub const TARGET_HIGH_TEXT_LC: f32 = 90.0;
-/// Minimum APCA contrast for neutral Step 11 (`text_low`) on Step 2.
+/// Minimum APCA contrast for neutral Step 11 (`text_low`) on Step 2 (Dark).
 pub const TARGET_LOW_TEXT_LC: f32 = 60.0;
-/// Target APCA contrast for quiet metadata / eyebrow captions.
+/// Minimum APCA contrast for neutral Step 11 (`text_low`) on Step 2 (Light),
+/// keeping secondary text darker than WCAG-AA `muted_text`.
+pub const TARGET_LOW_TEXT_LIGHT_LC: f32 = 76.0;
+/// Target APCA contrast for quiet metadata / eyebrow captions (Dark).
 pub const TARGET_MUTED_TEXT_LC: f32 = 44.0;
+/// Target APCA contrast for quiet metadata / eyebrow captions (Light),
+/// ensuring `>= 4.5:1` WCAG AA contrast over `#FFFFFF` and tinted light canvases.
+pub const TARGET_MUTED_TEXT_LIGHT_LC: f32 = 72.0;
 /// Minimum APCA contrast for chromatic Step 11 (`text_low`) on neutral Step 1.
 pub const TARGET_HUE_TEXT_CANVAS_LC: f32 = 60.0;
 /// Minimum APCA contrast for chromatic Step 11 on neutral/tinted Step 2.
@@ -287,7 +293,7 @@ pub struct ColorSystem {
     pub neutral: Scale12,
     /// Dedicated monochrome accent scale derived from theme ink (`Accent::Ink`).
     pub ink_accent: Scale12,
-    /// Quiet caption/eyebrow ink (`Lc ~44` on Neutral Step 1) for tertiary metadata.
+    /// Quiet caption/eyebrow ink (`Lc ~44` Dark, `Lc ~72` / WCAG AA `>= 4.5:1` Light) for tertiary metadata.
     pub muted_text: Color32,
     pub scales: [Scale12; 6],
 }
@@ -315,13 +321,17 @@ impl ColorSystem {
             derive_neutral_scale(mode, pole, canvas_lch.l, neutral_c, neutral_h, ink_c, ink_h);
 
         let primary_l = srgb_to_oklch(neutral.text_high()).l;
+        let muted_target_lc = match mode {
+            Mode::Dark => TARGET_MUTED_TEXT_LC,
+            Mode::Light => TARGET_MUTED_TEXT_LIGHT_LC,
+        };
         let muted_text = solve_neutral_ink(
             canvas_lch.l,
             primary_l,
             ink_c * 0.5,
             ink_h,
             neutral.app_bg(),
-            TARGET_MUTED_TEXT_LC,
+            muted_target_lc,
         );
 
         let ink_accent = derive_ink_accent_scale(neutral, mode, neutral_c, neutral_h);
@@ -493,7 +503,11 @@ fn derive_neutral_scale(
 
     let s12 = ensure_neutral_contrast(pole.ink, s1, mode, TARGET_HIGH_TEXT_LC, ink_c, ink_h);
     let high_l = srgb_to_oklch(s12).l;
-    let s11 = solve_neutral_ink(canvas_l, high_l, ink_c * 0.7, ink_h, s2, TARGET_LOW_TEXT_LC);
+    let low_target_lc = match mode {
+        Mode::Dark => TARGET_LOW_TEXT_LC,
+        Mode::Light => TARGET_LOW_TEXT_LIGHT_LC,
+    };
+    let s11 = solve_neutral_ink(canvas_l, high_l, ink_c * 0.7, ink_h, s2, low_target_lc);
 
     Scale12 { steps: [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12], on_solid: Color32::WHITE }
 }
@@ -832,6 +846,18 @@ pub fn apca_lc(fg: Color32, bg: Color32) -> f32 {
     apca(fg, bg)
 }
 
+/// WCAG 2.1 relative-luminance contrast ratio of `fg` over `bg` (`1.0..=21.0`).
+pub fn wcag_contrast(fg: Color32, bg: Color32) -> f32 {
+    let rel_lum = |c: Color32| {
+        0.2126 * srgb_channel_to_linear(c.r())
+            + 0.7152 * srgb_channel_to_linear(c.g())
+            + 0.0722 * srgb_channel_to_linear(c.b())
+    };
+    let (l1, l2) = (rel_lum(fg), rel_lum(bg));
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 /// Pick crisp dark or light text with the higher APCA contrast over `bg`.
 pub fn contrast_label_on(bg: Color32) -> Color32 {
     let dark = Color32::from_rgb(0x14, 0x14, 0x14);
@@ -1000,5 +1026,44 @@ mod tests {
                 seed.name
             );
         }
+    }
+
+    #[test]
+    fn light_muted_text_meets_wcag_aa_and_preserves_hierarchy() {
+        for seed in all_seeds() {
+            let light = ColorSystem::derive(seed, Mode::Light);
+            let ratio = wcag_contrast(light.muted_text, light.neutral.app_bg());
+            let lc = apca_lc(light.muted_text, light.neutral.app_bg());
+            assert!(
+                ratio >= 4.5,
+                "{} Light muted_text {} on {} has WCAG {ratio:.2}:1 (< 4.5:1)",
+                seed.name,
+                hex(light.muted_text),
+                hex(light.neutral.app_bg())
+            );
+            assert!(
+                lc >= 60.0,
+                "{} Light muted_text {} on {} has APCA Lc={lc:.1} (< 60.0)",
+                seed.name,
+                hex(light.muted_text),
+                hex(light.neutral.app_bg())
+            );
+            assert!(
+                srgb_to_oklch(light.neutral.text_low()).l < srgb_to_oklch(light.muted_text).l,
+                "{} Light text_low {} should stay darker than muted_text {}",
+                seed.name,
+                hex(light.neutral.text_low()),
+                hex(light.muted_text)
+            );
+        }
+
+        let dark = ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark);
+        let dark_ratio = wcag_contrast(dark.muted_text, dark.neutral.app_bg());
+        assert!(
+            dark_ratio >= 6.0,
+            "Mnemonic Dark muted_text {} on {} regressed to {dark_ratio:.2}:1",
+            hex(dark.muted_text),
+            hex(dark.neutral.app_bg())
+        );
     }
 }
