@@ -24,6 +24,7 @@ use crate::components::ds::{
         DragPayload, DropAction, SPRING_FOLDER_DELAY_SECS, paint_drag_preview_card,
         paint_drop_container,
     },
+    kit::file_icons::FileIcon,
     kit::file_row::{FileRow, FileRowState, split_display_name},
     kit::space::{Space, vgap},
     kit::sticky::{
@@ -152,7 +153,7 @@ fn offset_reveal_row(
 }
 
 #[derive(Clone, Debug)]
-struct DragIds(pub Vec<Uuid>);
+pub(crate) struct DragIds(pub Vec<Uuid>);
 
 #[derive(Clone, Copy, Debug)]
 struct DropHitRow {
@@ -160,6 +161,46 @@ struct DropHitRow {
     is_folder: bool,
     parent_for_alongside: Uuid,
     hit_rect: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedDrop {
+    MoveInto { parent: Uuid, name: String, on_home_row: bool },
+    NoOp,
+    Forbidden(&'static str),
+}
+
+fn resolve_tree_drop_target(
+    files: &FileCache, drag_ids: &[Uuid], hover: Option<DropHitRow>, below_tree: bool, root: Uuid,
+) -> Option<ResolvedDrop> {
+    let dest_parent = if let Some(h) = hover {
+        Some(drop_dest_parent(h))
+    } else if below_tree {
+        Some(root)
+    } else {
+        None
+    }?;
+
+    let on_home_row = hover.is_some_and(|h| h.id == root);
+    let ok = move_into_ok(files, drag_ids, dest_parent);
+    if !ok {
+        return Some(ResolvedDrop::Forbidden("Can't move into itself"));
+    }
+    let all_already = drag_ids
+        .iter()
+        .all(|&id| files.get_by_id(id).is_some_and(|f| f.parent == dest_parent));
+    if all_already {
+        return Some(ResolvedDrop::NoOp);
+    }
+    let name = if dest_parent == root {
+        "Home".to_string()
+    } else {
+        files
+            .get_by_id(dest_parent)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "Folder".into())
+    };
+    Some(ResolvedDrop::MoveInto { parent: dest_parent, name, on_home_row })
 }
 
 fn drop_dwell_id() -> Id {
@@ -348,14 +389,20 @@ fn root_drop_outline(view_screen: Rect, content_pad: f32) -> Option<Rect> {
 fn finish_tree_drop(
     ui: &Ui, ds: &DesktopDs, queue: &mut Vec<Action>, files: &FileCache,
     local_colors: &BTreeMap<Uuid, FileColor>, flat: &[FlatRow], sticky_rows: &[StickyFlatRow],
-    geom: &RowGeom, hits: &[DropHitRow], offset: f32, view_screen: Rect, content_pad: f32,
-    content_total: f32, expanded: &std::collections::HashSet<Uuid>, root: Uuid,
+    geom: &RowGeom, hits: &[DropHitRow], home_row_rect: Option<Rect>, offset: f32,
+    view_screen: Rect, content_pad: f32, content_total: f32,
+    expanded: &std::collections::HashSet<Uuid>, root: Uuid,
 ) -> Option<Uuid> {
     let ctx = ui.ctx();
     let Some(payload) = DragAndDrop::payload::<DragIds>(ctx) else {
         clear_drop_dwell(ctx);
         return None;
     };
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        DragAndDrop::clear_payload(ctx);
+        clear_drop_dwell(ctx);
+        return None;
+    }
     ctx.set_cursor_icon(CursorIcon::Grabbing);
 
     let released = ctx.input(|i| i.pointer.any_released());
@@ -366,68 +413,78 @@ fn finish_tree_drop(
         }
         return None;
     };
-    tree_edge_scroll(ctx, view_screen, offset, content_total);
 
     let content_top = view_screen.top() - offset;
     let clip = view_screen.intersect(ui.clip_rect());
     let sticky = sticky_layout(sticky_rows, geom, offset, view_screen.height(), ds.file.sticky_folders);
 
     // Sticky rows push last in paint order -> reverse search prefers topmost visible hit.
-    let hover = hits.iter().rev().find(|r| r.hit_rect.contains(pointer));
+    let hover = hits.iter().rev().find(|r| r.hit_rect.contains(pointer)).copied();
+    if !hover.is_some_and(|h| h.id == root) {
+        tree_edge_scroll(ctx, view_screen, offset, content_total);
+    }
 
     let expand_candidate = hover.and_then(|h| {
-        if !h.is_folder {
+        if !h.is_folder || h.id == root {
             return None;
         }
-        let parent = drop_dest_parent(*h);
+        let parent = drop_dest_parent(h);
         move_into_ok(files, &payload.0, parent).then_some(h.id)
     });
     let already = expand_candidate.is_some_and(|id| expanded.contains(&id));
     let expand = try_drop_expand(ctx, expand_candidate, already);
 
-    let dest_parent = if let Some(h) = hover {
-        Some(drop_dest_parent(*h))
-    } else if pointer_below_tree(pointer, clip, flat, geom, &sticky, content_top, view_screen) {
-        Some(root)
-    } else {
-        None
-    };
+    let below_tree = pointer_below_tree(pointer, clip, flat, geom, &sticky, content_top, view_screen);
+    let resolved = resolve_tree_drop_target(files, &payload.0, hover, below_tree, root);
 
     let mut drop_action: Option<DropAction> = None;
     let mut commit_parent: Option<Uuid> = None;
 
-    if let Some(parent) = dest_parent {
-        let ok = move_into_ok(files, &payload.0, parent);
-        let all_already = payload
-            .0
-            .iter()
-            .all(|&id| files.get_by_id(id).is_some_and(|f| f.parent == parent));
-
-        if ok && !all_already {
-            let dest_name = if parent == root {
-                "Home".to_string()
-            } else {
-                files
-                    .get_by_id(parent)
-                    .map(|f| f.name.clone())
-                    .unwrap_or_else(|| "Folder".into())
-            };
-            drop_action = Some(DropAction::MoveInto(dest_name));
+    match resolved {
+        Some(ResolvedDrop::MoveInto { parent, name, on_home_row }) => {
+            drop_action = Some(DropAction::MoveInto(name));
             commit_parent = Some(parent);
 
-            let group = if parent == root {
-                root_drop_outline(view_screen, content_pad)
+            let radius = ds.el().corner.control_radius(ds.file.density.single_height());
+            if on_home_row {
+                if let Some(home_r) = home_row_rect {
+                    let p = ui.painter().with_clip_rect(ui.clip_rect());
+                    paint_drop_container(
+                        &p,
+                        home_r,
+                        radius,
+                        &ds.cs,
+                        ds.el(),
+                        ds.dnd,
+                        true,
+                        true,
+                        true,
+                    );
+                }
             } else {
-                drop_group_outline(flat, geom, &sticky, parent, content_top, view_screen, content_pad)
-            };
-            if let Some(group) = group {
-                let radius = ds.el().corner.control_radius(ds.file.density.single_height());
-                let p = ui.painter().with_clip_rect(clip);
-                paint_drop_container(&p, group, radius, &ds.cs, ds.el(), ds.dnd, true, true, true);
+                let group = if parent == root {
+                    root_drop_outline(view_screen, content_pad)
+                } else {
+                    drop_group_outline(
+                        flat,
+                        geom,
+                        &sticky,
+                        parent,
+                        content_top,
+                        view_screen,
+                        content_pad,
+                    )
+                };
+                if let Some(group) = group {
+                    let p = ui.painter().with_clip_rect(clip);
+                    paint_drop_container(&p, group, radius, &ds.cs, ds.el(), ds.dnd, true, true, true);
+                }
             }
-        } else if !ok {
-            drop_action = Some(DropAction::Forbidden("Can't move into itself"));
         }
+        Some(ResolvedDrop::Forbidden(msg)) => {
+            drop_action = Some(DropAction::Forbidden(msg));
+        }
+        Some(ResolvedDrop::NoOp) | None => {}
     }
 
     // Floating `CompactPill` + `HoverGlow` preview following the pointer.
@@ -478,8 +535,10 @@ fn finish_tree_drop(
 }
 
 pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>) {
-    let mut active_folder_id: Option<Uuid> = None;
     let mut root_id_opt: Option<Uuid> = None;
+    let mut pins_focused_sidebar = false;
+    let mut home_selected = false;
+    let accent_sel = app.sidebar_focused && app.workspace_view.is_none();
     if let Some(ready) = app.session.ready() {
         let mut pins = ready.pinned.clone();
         for &fid in &app.settings.pinned_folders {
@@ -490,40 +549,36 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         let files = ready.workspace.files.read().unwrap();
         let root_id = files.root().id;
         root_id_opt = Some(root_id);
-        active_folder_id = match ready.workspace.current_dest() {
-            Some(Destination::Search(st))
-                if st.browse == workspace_rs::search::BrowseMode::Folder =>
-            {
-                if st.scope_path.is_empty() {
-                    Some(root_id)
-                } else {
-                    files.by_path(&st.scope_path).map(|f| f.id)
-                }
-            }
-            _ => None,
-        };
-        let active_id = ready.workspace.current_tab_id().or(active_folder_id);
-        pins::show(
+        home_selected = ready.selected.contains(&root_id) || ready.cursor == Some(root_id);
+        pins_focused_sidebar = pins::show(
             ui,
             ds,
             &*files,
             &app.settings.local_file_colors,
             &app.presence,
             &pins,
-            active_id,
-            app.sidebar_focused,
+            &ready.selected,
+            ready.cursor,
+            accent_sel,
             &ready.workspace.account.username,
             |id| ready.workspace.thread_badge(id),
-            &mut app.sidebar_focused,
             queue,
         );
+    }
+    if pins_focused_sidebar {
+        app.focus_sidebar(ui.ctx());
     }
 
     let pad = LIST_PAD.pts();
     ds::paint_section_kicker(ui, ds, pad, "Files");
 
-    // Visible Root (`Lockbook`) row with geometric Lockbook mark — clicking opens
-    // the vault root Folder Tab; makes root navigation explicit & sidebar-optional.
+    let dragging = DragAndDrop::has_payload_of_type::<DragIds>(ui.ctx());
+    let mut drop_hits: Vec<DropHitRow> = Vec::new();
+    let mut home_row_rect: Option<Rect> = None;
+
+    // First-class `'Home'` root row built on `FileRow` — obeys DS focus/selection
+    // tokens, supports hover actions & context menu, and acts as a real drag target
+    // moving dragged items into `root_id`.
     if let Some(root_id) = root_id_opt {
         let row_h = ds.file.density.single_height();
         let full_w = ui_width(ui);
@@ -532,50 +587,135 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             pos2(outer.left() + pad, outer.top()),
             vec2((full_w - 2.0 * pad).max(1.0), row_h),
         );
-        let resp = ui.interact(
-            r,
-            ui.make_persistent_id("shell_tree_root_row"),
-            egui::Sense::click(),
-        );
-        let is_active = active_folder_id == Some(root_id);
-        if is_active {
-            let fill = if app.sidebar_focused {
-                ds.cs.accent().subtle_bg()
-            } else {
-                ds.cs.neutral.ui_bg_hover()
-            };
-            ui.painter().rect_filled(r, egui::CornerRadius::same(6), fill);
-        } else if resp.hovered() {
-            ui.painter()
-                .rect_filled(r, egui::CornerRadius::same(6), ds.cs.neutral.ui_bg_hover());
+        let home_menu_id = Id::unique("shell_tree_root_menu");
+        let home_menu_open = ds::is_popup_open(ui.ctx(), home_menu_id);
+        let any_menu = ds::is_any_popup_open(ui.ctx());
+        let home_state = if home_selected {
+            if accent_sel { FileRowState::SelectedFocused } else { FileRowState::SelectedUnfocused }
+        } else if home_menu_open {
+            FileRowState::ContextTarget
+        } else {
+            FileRowState::Rest
+        };
+
+        let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, FileIcon::Lockbook, "Home")
+            .ground(ds.sidebar_ground())
+            .overlays(ds.overlays)
+            .state(home_state)
+            .suppress_hover(dragging || (any_menu && !home_menu_open))
+            .id(ui.make_persistent_id("shell_tree_root_row"));
+        if !dragging {
+            fr = fr.hover_actions(&[phosphor::PLUS, phosphor::DOTS_THREE]);
         }
-        ds::paint_lockbook_mark(ui, ds, pos2(r.left() + 18.0, r.center().y), 15.5, false);
-        let (sh, m) = crate::components::ds::kit::text::prepare_custom(
-            ui.ctx(),
-            "Home",
-            12.5,
-            16.0,
-            crate::components::ds::kit::text::Weight::Strong,
-            ds.cs.neutral.text_high(),
-            (r.width() - 36.0).max(20.0),
-            1,
-            false,
-            false,
-        );
-        crate::components::ds::kit::text::paint_on_baseline(
-            ui.painter(),
-            sh,
-            m,
-            r.left() + 31.0,
-            r.center().y + m.ascender_h * 0.5,
-        );
-        if resp.clicked() {
-            app.sidebar_focused = true;
+        let out = fr.paint_at(ui, r, r.intersect(ui.clip_rect()));
+
+        home_row_rect = Some(r);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::unique("shell_tree_root_row_rect"), r));
+        if dragging {
+            drop_hits.push(DropHitRow {
+                id: root_id,
+                is_folder: true,
+                parent_for_alongside: root_id,
+                hit_rect: r.intersect(ui.clip_rect()),
+            });
+        }
+
+        if let Some(act_idx) = out.hover_action_clicked {
+            app.focus_sidebar(ui.ctx());
+            match act_idx {
+                0 => queue.push(Action::OpenCreate {
+                    folder: Some(root_id),
+                    alongside: None,
+                    is_folder: false,
+                }),
+                1 => {
+                    if !home_selected {
+                        queue.push(Action::SelectFile(root_id));
+                    }
+                    let trigger = out.hover_action_rect.unwrap_or(r);
+                    let anchor = pos2(trigger.left(), trigger.bottom() + 4.0);
+                    ds::toggle_popup(ui.ctx(), home_menu_id, anchor, trigger);
+                }
+                _ => {}
+            }
+        } else if out.resp.clicked() && !out.resp.double_clicked() {
+            app.focus_sidebar(ui.ctx());
+            queue.push(Action::SelectFile(root_id));
+            queue.push(Action::OpenFolder(root_id));
+        } else if out.resp.double_clicked() {
+            app.blur_sidebar(ui.ctx());
             queue.push(Action::OpenFolder(root_id));
         }
-        if resp.middle_clicked() {
-            app.sidebar_focused = true;
+        if out.resp.middle_clicked() {
+            app.focus_sidebar(ui.ctx());
             queue.push(Action::OpenFolderNewTab(root_id));
+        }
+        if out.resp.secondary_clicked() {
+            app.focus_sidebar(ui.ctx());
+            if !home_selected {
+                queue.push(Action::SelectFile(root_id));
+            }
+            let anchor = out
+                .resp
+                .interact_pointer_pos()
+                .unwrap_or_else(|| r.center());
+            ds::open_popup(ui.ctx(), home_menu_id, anchor);
+        }
+        if ds::is_popup_open(ui.ctx(), home_menu_id) {
+            let entries = [
+                MenuEntry::item(
+                    "open_home",
+                    Some(phosphor::FOLDER_OPEN),
+                    true,
+                    "Open Home",
+                    None,
+                ),
+                MenuEntry::item(
+                    "open_home_tab",
+                    Some(phosphor::APP_WINDOW),
+                    false,
+                    "Open in New Tab",
+                    None,
+                ),
+                MenuEntry::Separator,
+                MenuEntry::item(
+                    "create",
+                    Some(phosphor::NOTE_PENCIL),
+                    true,
+                    "Create…",
+                    None,
+                ),
+                MenuEntry::Separator,
+                MenuEntry::item(
+                    "expand_all",
+                    Some(phosphor::CARET_DOWN),
+                    false,
+                    "Expand All",
+                    None,
+                ),
+                MenuEntry::item(
+                    "collapse_all",
+                    Some(phosphor::CARET_LEFT),
+                    false,
+                    "Collapse All",
+                    None,
+                ),
+            ];
+            if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, home_menu_id, 184.0, &entries) {
+                match cmd {
+                    "open_home" => queue.push(Action::OpenFolder(root_id)),
+                    "open_home_tab" => queue.push(Action::OpenFolderNewTab(root_id)),
+                    "create" => queue.push(Action::OpenCreate {
+                        folder: Some(root_id),
+                        alongside: None,
+                        is_folder: false,
+                    }),
+                    "expand_all" => queue.push(Action::ExpandSubtree(root_id)),
+                    "collapse_all" => queue.push(Action::CollapseSubtree(root_id)),
+                    _ => {}
+                }
+            }
         }
         if ds.file.row_gap.pts() > 0.0 {
             ui.add_space(ds.file.row_gap.pts());
@@ -744,8 +884,6 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         tree_hovered,
     );
 
-    let dragging = DragAndDrop::has_payload_of_type::<DragIds>(ui.ctx());
-    let mut drop_hits: Vec<DropHitRow> = Vec::new();
     let vout = paint_sticky_viewport_kb(
         ui,
         &ds.cs,
@@ -799,6 +937,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             &sticky_rows,
             &geom,
             &drop_hits,
+            home_row_rect,
             vout.offset,
             vout.viewport_rect,
             pad,
@@ -817,12 +956,12 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
     }
 
     if vout.bg_resp.clicked() {
-        app.sidebar_focused = true;
+        app.focus_sidebar(ui.ctx());
         queue.push(Action::SetSelection(vec![]));
     }
     let bg_menu_id = Id::unique("shell_tree_bg_menu");
     if vout.bg_resp.secondary_clicked() {
-        app.sidebar_focused = true;
+        app.focus_sidebar(ui.ctx());
         let anchor = vout
             .bg_resp
             .interact_pointer_pos()
@@ -1014,6 +1153,9 @@ fn paint_row(
     }
 
     let out = fr.paint_at(ui, rctx.paint_rect, rctx.hit_rect);
+    #[cfg(test)]
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::unique(("shell_tree_row_rect", row.id)), rctx.hit_rect));
 
     // Smooth vertical hover indent guides aligned directly under each ancestor chevron.
     // Clip to the viewport clip rect (not `rctx.paint_rect`) so the half-gap extensions
@@ -1050,7 +1192,7 @@ fn paint_row(
             if multi.contains(&row.id) && multi.len() > 1 { multi.clone() } else { vec![row.id] };
         DragAndDrop::set_payload(ui.ctx(), DragIds(ids));
     } else if let Some(act_idx) = out.hover_action_clicked {
-        app.sidebar_focused = true;
+        app.focus_sidebar(ui.ctx());
         match (row.is_folder, act_idx) {
             (true, 0) => queue.push(Action::OpenCreate {
                 folder: Some(row.id),
@@ -1074,13 +1216,13 @@ fn paint_row(
             _ => {}
         }
     } else if out.chevron_clicked {
-        app.sidebar_focused = true;
+        app.focus_sidebar(ui.ctx());
         queue.push(Action::ToggleExpand(row.id));
     } else if out.resp.double_clicked() && row.is_folder {
-        app.sidebar_focused = false;
+        app.blur_sidebar(ui.ctx());
         queue.push(Action::OpenFolder(row.id));
     } else if out.resp.clicked() && !out.resp.double_clicked() {
-        app.sidebar_focused = true;
+        app.focus_sidebar(ui.ctx());
         let modifiers = ui.input(|i| i.modifiers);
         if modifiers.shift {
             queue.push(Action::SelectRange(row.id));
@@ -1096,7 +1238,7 @@ fn paint_row(
     }
 
     if out.resp.middle_clicked() {
-        app.sidebar_focused = true;
+        app.focus_sidebar(ui.ctx());
         if row.is_folder {
             queue.push(Action::OpenFolderNewTab(row.id));
         } else {
@@ -1104,7 +1246,7 @@ fn paint_row(
         }
     }
     if out.resp.secondary_clicked() {
-        app.sidebar_focused = true;
+        app.focus_sidebar(ui.ctx());
         if !selected {
             queue.push(Action::SelectFile(row.id));
         }
@@ -1300,4 +1442,416 @@ pub(crate) fn empty_state(ui: &mut Ui, ds: &DesktopDs, msg: &str) {
     ui.vertical_centered(|ui| {
         paint_role(ui, &ds.cs, TextRole::Ui, Ink::Secondary, None, msg, w, 2);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+    use crate::shell::action::{Action as A, WorkspaceSmartView};
+    use crate::shell::test_harness::HeadlessShell;
+
+    #[test]
+    fn home_row_accepts_nested_drag_and_rejects_noop_root_drag() {
+        let h = HeadlessShell::new();
+        let files = h.ready().workspace.files.read().unwrap();
+        let root = h.vault.root_id;
+        let home_hit = DropHitRow {
+            id: root,
+            is_folder: true,
+            parent_for_alongside: root,
+            hit_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 28.0)),
+        };
+
+        // Nested file -> valid MoveInto("Home") on the Home row.
+        assert_eq!(
+            resolve_tree_drop_target(&files, &[h.vault.spec_id], Some(home_hit), false, root),
+            Some(ResolvedDrop::MoveInto {
+                parent: root,
+                name: "Home".into(),
+                on_home_row: true,
+            })
+        );
+
+        // Nested subfolder -> valid MoveInto("Home") on the Home row.
+        assert_eq!(
+            resolve_tree_drop_target(&files, &[h.vault.sub_id], Some(home_hit), false, root),
+            Some(ResolvedDrop::MoveInto {
+                parent: root,
+                name: "Home".into(),
+                on_home_row: true,
+            })
+        );
+
+        // File already directly under root -> rejected as NoOp.
+        assert_eq!(
+            resolve_tree_drop_target(&files, &[h.vault.alpha_id], Some(home_hit), false, root),
+            Some(ResolvedDrop::NoOp)
+        );
+
+        // Multiple root-level items -> rejected as NoOp.
+        assert_eq!(
+            resolve_tree_drop_target(
+                &files,
+                &[h.vault.alpha_id, h.vault.projects_id],
+                Some(home_hit),
+                false,
+                root,
+            ),
+            Some(ResolvedDrop::NoOp)
+        );
+
+        // Mixed root + nested items -> valid MoveInto("Home") because at least one item moves.
+        assert_eq!(
+            resolve_tree_drop_target(
+                &files,
+                &[h.vault.alpha_id, h.vault.spec_id],
+                Some(home_hit),
+                false,
+                root,
+            ),
+            Some(ResolvedDrop::MoveInto {
+                parent: root,
+                name: "Home".into(),
+                on_home_row: true,
+            })
+        );
+
+        // Folder dragged into its own descendant -> Forbidden.
+        let sub_hit = DropHitRow {
+            id: h.vault.sub_id,
+            is_folder: true,
+            parent_for_alongside: h.vault.sub_id,
+            hit_rect: Rect::from_min_size(pos2(0.0, 40.0), vec2(200.0, 28.0)),
+        };
+        assert!(matches!(
+            resolve_tree_drop_target(&files, &[h.vault.projects_id], Some(sub_hit), false, root),
+            Some(ResolvedDrop::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn home_row_headless_drag_drop_moves_nested_file_to_root() {
+        let mut h = HeadlessShell::new();
+        let projects_id = h.vault.projects_id;
+        let spec_id = h.vault.spec_id;
+        let alpha_id = h.vault.alpha_id;
+        let root_id = h.vault.root_id;
+
+        // Expand `Projects` so `Spec.md` is visible in the Files tree.
+        h.ready_mut().expanded.insert(projects_id);
+        h.step(vec![]);
+        h.step(vec![]);
+
+        let home_rect = h
+            .ctx
+            .data(|d| d.get_temp::<Rect>(Id::unique("shell_tree_root_row_rect")))
+            .expect("Home row rect recorded");
+        let spec_rect = h
+            .ctx
+            .data(|d| d.get_temp::<Rect>(Id::unique(("shell_tree_row_rect", spec_id))))
+            .expect("Spec.md row rect recorded");
+        assert_eq!(
+            h.ready()
+                .workspace
+                .files
+                .read()
+                .unwrap()
+                .get_by_id(spec_id)
+                .unwrap()
+                .parent,
+            projects_id
+        );
+
+        // Real end-to-end pointer drag from `Spec.md` up onto `'Home'`, then release.
+        let start = spec_rect.center();
+        let mid = pos2(start.x, start.y - 12.0);
+        let center = home_rect.center();
+        h.step(vec![Event::PointerMoved(start)]);
+        h.step(vec![Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.step(vec![Event::PointerMoved(mid)]);
+        let dragged = DragAndDrop::payload::<DragIds>(&h.ctx)
+            .expect("dragging a tree row must set DragIds payload");
+        assert_eq!(dragged.0, vec![spec_id], "drag payload must contain Spec.md (home={home_rect:?}, spec={spec_rect:?})");
+        h.step(vec![Event::PointerMoved(center)]);
+        assert!(
+            DragAndDrop::has_payload_of_type::<DragIds>(&h.ctx),
+            "drag payload must stay active while hovering 'Home' (home={home_rect:?}, spec={spec_rect:?})"
+        );
+        h.step(vec![Event::PointerButton {
+            pos: center,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.step(vec![]);
+
+        let moved_parent = h
+            .ready()
+            .workspace
+            .files
+            .read()
+            .unwrap()
+            .get_by_id(spec_id)
+            .unwrap()
+            .parent;
+        assert_eq!(
+            moved_parent, root_id,
+            "dropping nested file onto 'Home' row must move it into root"
+        );
+        assert!(h.app.modal.is_none());
+        assert!(
+            !DragAndDrop::has_payload_of_type::<DragIds>(&h.ctx),
+            "drag payload must clear on release"
+        );
+
+        // Dragging an already-root file (`Alpha.md`) onto `'Home'` and releasing is a no-op.
+        let alpha_rect = h
+            .ctx
+            .data(|d| d.get_temp::<Rect>(Id::unique(("shell_tree_row_rect", alpha_id))))
+            .expect("Alpha.md row rect recorded");
+        let a_start = alpha_rect.center();
+        h.step(vec![Event::PointerMoved(a_start)]);
+        h.step(vec![Event::PointerButton {
+            pos: a_start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.step(vec![Event::PointerMoved(pos2(a_start.x, a_start.y - 12.0))]);
+        assert!(DragAndDrop::has_payload_of_type::<DragIds>(&h.ctx));
+        h.step(vec![Event::PointerMoved(center)]);
+        h.step(vec![Event::PointerButton {
+            pos: center,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.step(vec![]);
+        assert_eq!(
+            h.ready()
+                .workspace
+                .files
+                .read()
+                .unwrap()
+                .get_by_id(alpha_id)
+                .unwrap()
+                .parent,
+            root_id
+        );
+        assert!(h.app.modal.is_none());
+
+        // Real drag onto `'Home'` cancelled with Esc clears payload cleanly.
+        h.step(vec![Event::PointerMoved(a_start)]);
+        h.step(vec![Event::PointerButton {
+            pos: a_start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.step(vec![Event::PointerMoved(pos2(a_start.x, a_start.y - 12.0))]);
+        assert!(DragAndDrop::has_payload_of_type::<DragIds>(&h.ctx));
+        h.step(vec![Event::PointerMoved(center)]);
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(
+            !DragAndDrop::has_payload_of_type::<DragIds>(&h.ctx),
+            "Escape must cancel an active tree drag"
+        );
+        h.step(vec![Event::PointerButton {
+            pos: center,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+
+    #[test]
+    fn focus_selection_multiselect_and_tab_sync_regressions() {
+        let mut h = HeadlessShell::new();
+
+        // Clicking `'Home'` in sidebar focuses sidebar and selects `root_id` without clobbering focus.
+        let home_rect = h
+            .ctx
+            .data(|d| d.get_temp::<Rect>(Id::unique("shell_tree_root_row_rect")))
+            .expect("Home row rect");
+        let p = home_rect.center();
+        h.step(vec![Event::PointerMoved(p)]);
+        h.step(vec![Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.step(vec![Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.step(vec![]);
+        assert!(h.app.sidebar_focused, "clicking 'Home' must keep sidebar focused");
+        assert_eq!(h.ready().cursor, Some(h.vault.root_id));
+        assert_eq!(h.ready().selected.len(), 1);
+        assert!(h.ready().selected.contains(&h.vault.root_id));
+
+        // Selecting another file while Home tab is open clears root from selection (no double highlight).
+        h.app.push(A::SelectFile(h.vault.alpha_id));
+        h.step(vec![]);
+        assert!(!h.ready().selected.contains(&h.vault.root_id));
+        assert!(h.ready().selected.contains(&h.vault.alpha_id));
+
+        // Cmd+Click multi-select and clearing last item clears anchor too.
+        h.app.push(A::ToggleSelect(h.vault.beta_id));
+        h.step(vec![]);
+        assert!(h.ready().selected.contains(&h.vault.alpha_id));
+        assert!(h.ready().selected.contains(&h.vault.beta_id));
+        h.app.push(A::ToggleSelect(h.vault.alpha_id));
+        h.app.push(A::ToggleSelect(h.vault.beta_id));
+        h.step(vec![]);
+        assert!(h.ready().selected.is_empty());
+        assert_eq!(h.ready().cursor, None);
+        assert_eq!(h.ready().anchor, None);
+
+        // Shift-range select works across visible `nav_order` and never includes root.
+        h.app.push(A::SelectFile(h.vault.journal_id));
+        h.app.push(A::SelectRange(h.vault.beta_id));
+        h.step(vec![]);
+        assert!(h.ready().selected.len() >= 2);
+        assert!(!h.ready().selected.contains(&h.vault.root_id));
+
+        // Switching to Recents clears tree selection (no ghost highlight).
+        h.app.push(A::OpenWorkspaceView(WorkspaceSmartView::Recents));
+        h.step(vec![]);
+        assert!(h.ready().selected.is_empty());
+        assert_eq!(h.ready().cursor, None);
+
+        // Open a file tab + a folder tab, then switch tabs and verify selection syncs both ways.
+        h.app.push(A::OpenFileNewTab(h.vault.alpha_id));
+        h.app.push(A::OpenFolderNewTab(h.vault.projects_id));
+        h.step(vec![]);
+        assert_eq!(h.ready().cursor, Some(h.vault.projects_id));
+
+        let alpha_idx = h
+            .ready()
+            .workspace
+            .tab_strip
+            .iter()
+            .position(|s| s.place.dest == Destination::File(h.vault.alpha_id))
+            .expect("Alpha tab present");
+        let projects_idx = h
+            .ready()
+            .workspace
+            .tab_strip
+            .iter()
+            .position(|s| {
+                matches!(
+                    &s.place.dest,
+                    Destination::Search(st)
+                        if st.browse == workspace_rs::search::BrowseMode::Folder
+                            && st.scope_path.contains("Projects")
+                )
+            })
+            .expect("Projects folder tab present");
+
+        h.app.focus_sidebar(&h.ctx);
+        h.app.push(A::SelectTab(alpha_idx));
+        h.step(vec![]);
+        assert!(!h.app.sidebar_focused, "switching tabs must blur sidebar focus");
+        assert_eq!(h.ready().cursor, Some(h.vault.alpha_id));
+
+        h.app.push(A::SelectTab(projects_idx));
+        h.step(vec![]);
+        assert_eq!(
+            h.ready().cursor,
+            Some(h.vault.projects_id),
+            "switching to a folder tab must sync tree selection to that folder"
+        );
+    }
+
+    #[test]
+    fn sidebar_tree_keyboard_navigation_and_archive() {
+        let mut h = HeadlessShell::new();
+        let root_id = h.vault.root_id;
+        let projects_id = h.vault.projects_id;
+        let alpha_id = h.vault.alpha_id;
+        let beta_id = h.vault.beta_id;
+        // Open Alpha.md in the background to ensure MarkdownEditor does not steal sidebar focus.
+        h.app.push(A::OpenFile(alpha_id));
+        h.step(vec![]);
+        h.step(vec![]);
+
+        // Focus sidebar on `'Home'`.
+        h.ready_mut().select_only(root_id);
+        h.app.focus_sidebar(&h.ctx);
+        h.step(vec![]);
+        assert!(h.app.sidebar_focused);
+
+        // Down from `'Home'` moves to first row in `nav_order` (`Journal` or `Projects`).
+        let first_row = h.ready().nav_order[0];
+        h.press_key(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(h.ready().cursor, Some(first_row));
+
+        // Up from first row returns to `'Home'`.
+        h.press_key(Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(h.ready().cursor, Some(root_id));
+
+        // Navigate onto `Projects` folder and test `→` expand, `→` enter child, `←` parent, `←` collapse.
+        h.ready_mut().select_only(projects_id);
+        h.step(vec![]);
+        assert!(!h.ready().expanded.contains(&projects_id));
+        h.press_key(Key::ArrowRight, Modifiers::NONE);
+        assert!(h.ready().expanded.contains(&projects_id), "Right must expand folder");
+        // Next Right moves into first child (`Sub` or `Spec.md`).
+        h.press_key(Key::ArrowRight, Modifiers::NONE);
+        let child = h.ready().cursor.unwrap();
+        assert_ne!(child, projects_id);
+        // Left from child jumps to parent `Projects`.
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(h.ready().cursor, Some(projects_id));
+        // Left on expanded `Projects` collapses it.
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        assert!(!h.ready().expanded.contains(&projects_id));
+        // Left on collapsed top-level folder jumps to `'Home'`.
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(h.ready().cursor, Some(root_id));
+
+        // Shift+Down multi-select, then Esc collapses to single selection, second Esc blurs sidebar.
+        h.ready_mut().select_only(alpha_id);
+        h.step(vec![]);
+        h.press_key(Key::ArrowDown, Modifiers::SHIFT);
+        assert_eq!(h.ready().selected.len(), 2);
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.ready().selected.len(), 1, "first Esc collapses multi-select");
+        assert!(h.app.sidebar_focused);
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(!h.app.sidebar_focused, "second Esc blurs sidebar focus");
+
+        // Re-focus sidebar on `Beta.md` and verify Cmd+Backspace archives even while a doc tab is open.
+        h.ready_mut().select_only(beta_id);
+        h.app.focus_sidebar(&h.ctx);
+        h.step(vec![]);
+        h.press_key(Key::Backspace, Modifiers::COMMAND);
+        let beta_archived = h.app.settings.local_archived.contains(&beta_id)
+            || h.ready()
+                .workspace
+                .files
+                .read()
+                .unwrap()
+                .get_by_id(beta_id)
+                .is_some_and(|f| f.is_archived);
+        assert!(beta_archived, "Cmd+Backspace in focused sidebar must archive selected file");
+
+        // Enter on `Alpha.md` opens it and relaxes sidebar focus back to workspace.
+        h.ready_mut().select_only(alpha_id);
+        h.app.focus_sidebar(&h.ctx);
+        h.step(vec![]);
+        h.press_key(Key::Enter, Modifiers::NONE);
+        assert!(!h.app.sidebar_focused, "Enter on tree item must hand focus to workspace");
+        assert_eq!(h.ready().workspace.current_tab_id(), Some(alpha_id));
+    }
 }

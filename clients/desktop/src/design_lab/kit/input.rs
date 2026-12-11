@@ -461,7 +461,8 @@ impl<'a> TextInput<'a> {
         let mut cleared = false;
         let mut copied = false;
 
-        let passive = self.disabled || self.static_preview || self.force_focus_preview;
+        let passive =
+            self.disabled || !ui.is_enabled() || self.static_preview || self.force_focus_preview;
         let select_all_active =
             self.select_all_on_focus.unwrap_or(self.style.focus_entry == FocusEntry::SelectAll);
 
@@ -677,6 +678,7 @@ impl<'a> TextInput<'a> {
         // Hit box stays at the 24pt desktop floor; hover plate fits neatly inside `h`.
         let btn_hit = 24.0;
         let btn_vis = (h - 6.0).clamp(20.0, 24.0);
+        let x_right_start = x_right;
 
         if self.copyable && !self.text.is_empty() {
             let copy_ts_id = host.with("copied_at");
@@ -771,7 +773,12 @@ impl<'a> TextInput<'a> {
             x_right = r.left() - 2.0;
         }
 
-        // 5. Trailing passive slots: kbd hint (when empty), counter/meta, static suffix (.md)
+        // 5. Trailing passive slots: kbd hint (when empty), counter/meta, static suffix (.md).
+        // When no trailing action button sits to the right, inset slightly further so passive
+        // shortcut/meta labels align comfortably with the clear/reveal button glyph slot.
+        if (x_right - x_right_start).abs() < 0.5 {
+            x_right -= 4.0;
+        }
         if let Some(chord) = self.trailing_kbd {
             if self.text.is_empty() && (!real_focused || self.borderless) {
                 let kbd_w = paint_kbd_right(ui, cs, el.kbd, chord, x_right, cy, h, cs.muted_text);

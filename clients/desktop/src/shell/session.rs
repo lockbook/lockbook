@@ -28,7 +28,9 @@ use lb::model::api::SubscriptionInfo;
 use lb::model::core_config::Config;
 use lb::model::errors::LbErrKind;
 use lb::subscribers::status::Status;
-use workspace_rs::file_cache::FileCache;
+use workspace_rs::file_cache::{FileCache, FilesExt};
+use workspace_rs::search::BrowseMode;
+use workspace_rs::tab::Destination;
 use workspace_rs::workspace::Workspace;
 
 pub enum CoreLoad {
@@ -102,7 +104,7 @@ impl Ready {
         let status = core.status();
         let pinned = core.list_pinned().unwrap_or_default();
         let known_usernames = core.known_usernames().unwrap_or_default();
-        Self {
+        let mut ready = Self {
             workspace,
             expanded: [root].into_iter().collect(),
             cursor: None,
@@ -118,7 +120,9 @@ impl Ready {
             files_epoch: 1,
             tree_scroll: None,
             known_usernames,
-        }
+        };
+        ready.sync_selection_to_current_tab(false);
+        ready
     }
 
     /// Request an animated center-scroll once `id` is visible in the flat walk.
@@ -172,6 +176,55 @@ impl Ready {
             });
     }
 
+    pub fn clear_selection(&mut self) {
+        self.cursor = None;
+        self.anchor = None;
+        self.selected.clear();
+    }
+
+    /// Resolve the file/folder id represented by the currently active tab:
+    /// - Document/thread tab -> its file id
+    /// - Folder browse tab -> that folder's id (or root id for Home)
+    /// - Recents / Shared / no tab -> `None`
+    pub fn active_tree_target_id(&self) -> Option<Uuid> {
+        let dest = self
+            .workspace
+            .current_dest()
+            .cloned()
+            .or_else(|| {
+                let idx = self.workspace.current_slot_index()?;
+                self.workspace.tab_strip.get(idx).map(|s| s.place.dest.clone())
+            })?;
+        match dest {
+            Destination::File(id)
+            | Destination::MindMap(id)
+            | Destination::SpaceInspector(id) => Some(id),
+            Destination::Search(st) if st.browse == BrowseMode::Folder => {
+                let files = self.workspace.files.read().unwrap();
+                if st.scope_path.is_empty() {
+                    Some(files.root().id)
+                } else {
+                    files.by_path(&st.scope_path).map(|f| f.id)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Keep tree selection/cursor synchronized with the active tab destination
+    /// without leaving ghost selections when switching to Recents, Shared, or empty canvas.
+    pub fn sync_selection_to_current_tab(&mut self, reveal: bool) {
+        if let Some(id) = self.active_tree_target_id() {
+            let root_id = self.workspace.files.read().unwrap().root().id;
+            self.select_only(id);
+            if reveal && id != root_id {
+                super::reveal_and_scroll(self, id);
+            }
+        } else {
+            self.clear_selection();
+        }
+    }
+
     pub fn select_only(&mut self, id: Uuid) {
         self.cursor = Some(id);
         self.anchor = Some(id);
@@ -184,6 +237,9 @@ impl Ready {
             self.selected.remove(&id);
             if self.cursor == Some(id) {
                 self.cursor = self.selected.iter().next().copied();
+            }
+            if self.selected.is_empty() {
+                self.anchor = None;
             }
         } else {
             self.selected.insert(id);

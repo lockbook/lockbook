@@ -4,7 +4,7 @@
 //!
 //! Hidden completely when no documents are pinned.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 use lb::Uuid;
@@ -49,10 +49,9 @@ struct PinRow {
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui, ds: &DesktopDs, files: &impl FilesExt, local_colors: &BTreeMap<Uuid, FileColor>,
-    presence: &PresenceStore, pinned: &[Uuid], active_id: Option<Uuid>, accent_sel: bool, me: &str,
-    badge_for: impl Fn(Uuid) -> ThreadBadge,
-    sidebar_focused: &mut bool, queue: &mut Vec<Action>,
-) {
+    presence: &PresenceStore, pinned: &[Uuid], selected_ids: &HashSet<Uuid>, cursor: Option<Uuid>,
+    accent_sel: bool, me: &str, badge_for: impl Fn(Uuid) -> ThreadBadge, queue: &mut Vec<Action>,
+) -> bool {
     let mut rows: Vec<PinRow> = pinned
         .iter()
         .filter_map(|id| {
@@ -90,7 +89,7 @@ pub fn show(
         })
         .collect();
     if rows.is_empty() {
-        return;
+        return false;
     }
     rows.sort_by_key(|a| a.name.to_lowercase());
     let resolved_folders: Vec<Option<String>> = {
@@ -123,6 +122,7 @@ pub fn show(
     let visible_n = rows.len().min(MAX_VISIBLE_ROWS);
     let list_h = visible_n as f32 * row_h + visible_n.saturating_sub(1) as f32 * gap;
 
+    let mut focused_sidebar = false;
     let mut draw_rows = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         for (i, row) in rows.iter().enumerate() {
@@ -131,8 +131,8 @@ pub fn show(
             }
             let (outer, _) = ui.allocate_exact_size(vec2(full_w, row_h), Sense::hover());
             let rect = Rect::from_min_size(pos2(outer.left() + pad, outer.top()), vec2(inner_w, row_h));
-            let selected = active_id == Some(row.id);
-            paint_pin_row(ui, ds, row, rect, selected, accent_sel, sidebar_focused, queue);
+            let selected = selected_ids.contains(&row.id) || cursor == Some(row.id);
+            paint_pin_row(ui, ds, row, rect, selected, accent_sel, &mut focused_sidebar, queue);
         }
     };
 
@@ -153,6 +153,7 @@ pub fn show(
     }
 
     vgap(ui, Space::S8);
+    focused_sidebar
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,7 +226,9 @@ fn paint_pin_row(
     }
     if out.resp.secondary_clicked() {
         *sidebar_focused = true;
-        queue.push(A::SelectFile(row.id));
+        if !selected {
+            queue.push(A::SelectFile(row.id));
+        }
         let anchor = out
             .resp
             .interact_pointer_pos()

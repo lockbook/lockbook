@@ -181,6 +181,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         d.insert_temp(last_width_id, scroll_w);
     });
 
+    let mut any_tab_clicked = false;
     if tab_count > 0 && scroll_w > 0.5 {
         let scroll_rect = Rect::from_min_size(pos2(mid_left, top_left.y), vec2(scroll_w, HEADER_H));
         block_window_drag(ui.ctx(), scroll_rect);
@@ -219,6 +220,9 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                     let (out, _) = place_at(ui, tab_r, Layout::top_down(Align::Min), |ui| {
                         tab_button(ui, ds, &keymap, tab, tab_count, can_reopen)
                     });
+                    if out.clicked {
+                        any_tab_clicked = true;
+                    }
                     apply_tab_out(queue, tab, out);
                     x += w;
                 }
@@ -271,6 +275,10 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             }
         });
+    }
+    drop(keymap);
+    if any_tab_clicked {
+        app.blur_sidebar(ui.ctx());
     }
 
     // Trailing `+` new folder tab button (always reachable right after the strip).
@@ -398,6 +406,7 @@ struct TabInfo {
 const PDF_EXPORT_ENABLED: bool = false;
 
 struct TabOut {
+    clicked: bool,
     select: bool,
     close: bool,
     reorder: Option<(usize, usize)>,
@@ -673,7 +682,7 @@ fn tab_button(
     let primary = resp.clicked() && !close && reorder.is_none() && menu_cmd.is_none();
     let select = primary && !active;
 
-    TabOut { select, close: close || middle_close, reorder, menu_cmd }
+    TabOut { clicked: primary, select, close: close || middle_close, reorder, menu_cmd }
 }
 
 fn build_tab_menu(

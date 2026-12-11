@@ -410,16 +410,27 @@ impl<'a> Keymap<'a> {
             return false;
         };
         let want = chord.modifiers();
-        // Exact modifier check so `⌘⇧P` doesn't accidentally fire `⌘P` and `Alt+Shift+←` reaches editor.
-        let exact = ctx.input(|i| {
-            i.modifiers.command == want.command
-                && i.modifiers.shift == want.shift
-                && i.modifiers.alt == want.alt
-        });
-        if !exact {
-            return false;
-        }
-        ctx.input_mut(|i| i.consume_key(want, key))
+        // Exact modifier check on the `Event::Key` itself so `⌘⇧P` doesn't
+        // accidentally fire `⌘P`, `Alt+Shift+←` reaches the editor, and quick
+        // modifier releases in the same frame still fire cleanly.
+        ctx.input_mut(|i| {
+            let pos = i.events.iter().position(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key { key: k, pressed: true, modifiers: m, .. }
+                        if *k == key
+                            && m.command == want.command
+                            && m.shift == want.shift
+                            && m.alt == want.alt
+                )
+            });
+            if let Some(idx) = pos {
+                i.events.remove(idx);
+                true
+            } else {
+                false
+            }
+        })
     }
 }
 

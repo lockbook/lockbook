@@ -13,6 +13,20 @@ use super::action::Action as A;
 use super::action::{Action, Modal, ShareLookup, ShareStaged};
 use lb::model::file::ShareMode;
 
+pub(crate) fn is_invite_open(
+    app: &ShellApp, ctx: &egui::Context, id: Uuid, query: &str, staged_empty: bool,
+) -> bool {
+    if !query.trim().is_empty() || !staged_empty {
+        return true;
+    }
+    let invite_open_key = Id::unique(("shell_share_invite_open", id));
+    if let Some(open) = ctx.data(|d| d.get_temp::<bool>(invite_open_key)) {
+        return open;
+    }
+    let has_others = share_access_rows(app, id).iter().any(|r| !r.is_owner);
+    !has_others
+}
+
 pub(crate) fn show_share(
     app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>,
 ) {

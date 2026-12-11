@@ -1050,12 +1050,47 @@ impl ShellApp {
         }
     }
 
+    /// Persistent egui focus id held while the sidebar Files tree owns keyboard focus,
+    /// preventing the background Markdown editor from stealing focus via `m.focused().is_none()`.
+    pub fn sidebar_focus_id() -> egui::Id {
+        egui::Id::unique("shell_sidebar_tree_focus")
+    }
+
+    /// Transfer keyboard focus to the sidebar file tree, surrendering focus from
+    /// any text input or Markdown editor so sidebar navigation and archive keys
+    /// work immediately without leaking into the workspace.
+    pub fn focus_sidebar(&mut self, ctx: &egui::Context) {
+        self.sidebar_focused = true;
+        let sb_id = Self::sidebar_focus_id();
+        if let Some(focused) = ctx.memory(|m| m.focused()) {
+            if focused != sb_id {
+                ctx.memory_mut(|m| m.surrender_focus(focused));
+            }
+        }
+        if let Some(r) = self.session.ready_mut() {
+            if let Some(md) = r.workspace.current_tab_markdown_mut() {
+                md.surrender_focus(ctx);
+            }
+        }
+        ctx.memory_mut(|m| m.request_focus(sb_id));
+    }
+
+    /// Release sidebar keyboard focus back to the workspace canvas.
+    pub fn blur_sidebar(&mut self, ctx: &egui::Context) {
+        self.sidebar_focused = false;
+        let sb_id = Self::sidebar_focus_id();
+        if ctx.memory(|m| m.has_focus(sb_id)) {
+            ctx.memory_mut(|m| m.surrender_focus(sb_id));
+        }
+    }
+
     fn process_keys(&mut self, ctx: &egui::Context) {
         const CMD: egui::Modifiers = egui::Modifiers::COMMAND;
 
         // An open menu or sync popover takes Escape first.
         let any_overlay_open = egui::Popup::is_any_open(ctx)
             || ds::is_any_popup_open(ctx)
+            || object_bar::is_any_info_popover_open(ctx)
             || self.sync_footer.popover_open
             || settings::shortcuts_capturing(ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
@@ -1073,6 +1108,7 @@ impl ShellApp {
                         AccountPanel::Closed => Some(A::CloseModal),
                         _ => Some(A::HideAccountKey),
                     },
+                    Some(Modal::Create { picking: true, .. }) => Some(A::CreateSetPicking(false)),
                     Some(_) => Some(A::CloseModal),
                     None => None,
                 };
@@ -1218,7 +1254,7 @@ impl ShellApp {
             }
         }
 
-        if self.product_open() {
+        if self.product_open() && !settings::shortcuts_capturing(ctx) {
             let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
             // `⌘K` Command Palette toggles cleanly whenever no modal sheet is open.
             if self.modal.is_none() && keymap.consume(ctx, commands::CommandId::NavCommandPalette) {
@@ -1305,7 +1341,8 @@ impl ShellApp {
                 self.queue.push(A::NavForward);
             }
 
-            // Active file/folder target: sidebar selection when sidebar has focus,
+            // Active file/folder target: sidebar selection when sidebar has focus
+            // (with `cursor` placed first for deterministic primary actions),
             // otherwise the active file or non-root folder tab.
             let active_targets: Vec<Uuid> = self
                 .session
@@ -1313,17 +1350,27 @@ impl ShellApp {
                 .map(|r| {
                     let root_id = r.workspace.files.read().unwrap().root().id;
                     if self.sidebar_focused {
-                        let sel: Vec<Uuid> = r
-                            .selected
-                            .iter()
-                            .copied()
-                            .filter(|&id| id != root_id)
-                            .collect();
+                        let mut sel = Vec::new();
+                        if let Some(c) = r.cursor {
+                            if c != root_id && r.selected.contains(&c) {
+                                sel.push(c);
+                            }
+                        }
+                        for &id in &r.nav_order {
+                            if id != root_id && r.selected.contains(&id) && !sel.contains(&id) {
+                                sel.push(id);
+                            }
+                        }
+                        for &id in &r.selected {
+                            if id != root_id && !sel.contains(&id) {
+                                sel.push(id);
+                            }
+                        }
                         if !sel.is_empty() {
                             return sel;
                         }
                     }
-                    if let Some(id) = r.workspace.current_tab_id() {
+                    if let Some(id) = r.active_tree_target_id() {
                         if id != root_id {
                             return vec![id];
                         }
@@ -1332,8 +1379,10 @@ impl ShellApp {
                 })
                 .unwrap_or_default();
 
-            let text_editing = ctx.memory(|m| m.focused().is_some())
-                || ctx.egui_wants_keyboard_input();
+            let sb_focus_id = Self::sidebar_focus_id();
+            let focused_id = ctx.memory(|m| m.focused());
+            let text_editing = focused_id.is_some_and(|id| id != sb_focus_id)
+                || (focused_id != Some(sb_focus_id) && ctx.egui_wants_keyboard_input());
 
             if !active_targets.is_empty() {
                 let primary = active_targets[0];
@@ -1362,7 +1411,7 @@ impl ShellApp {
                         .is_some_and(|c| c.cmd || c.alt);
                     if archive_has_mod {
                         if keymap.consume(ctx, commands::CommandId::FileArchive) {
-                            self.queue.push(A::ArchiveFiles(active_targets));
+                            self.queue.push(A::ArchiveFiles(active_targets.clone()));
                         }
                     } else if self.sidebar_focused && !text_editing {
                         if keymap.consume(ctx, commands::CommandId::FileArchive)
@@ -1371,10 +1420,21 @@ impl ShellApp {
                                     || i.consume_key(CMD, egui::Key::Backspace)
                             })
                         {
-                            self.queue.push(A::ArchiveFiles(active_targets));
+                            self.queue.push(A::ArchiveFiles(active_targets.clone()));
                         }
                     }
                 }
+            }
+
+            if self.sidebar_focused
+                && (self.sidebar_open || self.sidebar_hover.expanded)
+                && !any_overlay_open
+                && !text_editing
+                && !egui::DragAndDrop::has_payload_of_type::<
+                    crate::components::domain::tree::DragIds,
+                >(ctx)
+            {
+                self.process_sidebar_tree_keys(ctx);
             }
         }
 
@@ -1393,71 +1453,293 @@ impl ShellApp {
                 }
             }
 
-            // Share: ⏎ stages the field token; ⌘⏎ / Ctrl+⏎ commits Share.
+            // Share: ⏎ stages the field token; ⌘⏎ / Ctrl+⏎ commits Share (only while invite
+            // form is open so audit-only mode buttons still receive Enter cleanly).
             // Move / AcceptShare: handled directly inside the M1 fuzzy destination palette.
             // Delete: requires ⌘⏎ / Ctrl+⏎ to match its shortcut badge and prevent accidental
             // permanent deletion when the user only wants Archive.
-            // Other sheets: either modifier form commits the primary action.
-            if matches!(modal, Modal::Share { .. }) {
-                let cmd_enter = ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Enter));
-                let plain_enter =
-                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                if cmd_enter {
-                    self.queue.push(A::ShareInvite);
-                } else if plain_enter {
-                    self.queue.push(A::ShareStageField);
+            // Settings: only consumes Enter when a confirm subpanel is open and shortcut capture
+            // is idle, so inputs/buttons/rebinders inside Settings receive Enter normally.
+            if let Modal::Share { id, query, staged, .. } = modal {
+                if sheet_share::is_invite_open(self, ctx, *id, query, staged.is_empty()) {
+                    let cmd_enter = ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Enter));
+                    let plain_enter =
+                        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    if cmd_enter {
+                        self.queue.push(A::ShareInvite);
+                    } else if plain_enter {
+                        self.queue.push(A::ShareStageField);
+                    }
                 }
             } else if matches!(modal, Modal::Move { .. } | Modal::AcceptShare { .. }) {
-                // M1 palette owns Up / Down / Enter for both folder rows and "+ New folder".
+                // M1 palette owns Up / Down / Tab / Enter for both folder rows and "+ New folder".
             } else if matches!(modal, Modal::Delete { .. }) {
                 if ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Enter)) {
                     self.queue.push(A::ConfirmDelete);
                 }
-            } else {
-                // Other primaries: ⏎ or ⌘⏎.
-                let cmd_enter = ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Enter));
-                let plain_enter =
-                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                let commit = cmd_enter || plain_enter;
-                if commit {
-                    match modal {
-                        Modal::Delete { .. } => unreachable!(),
-                        Modal::Create { .. } => self.queue.push(A::ConfirmCreate),
-                        Modal::Move { .. } | Modal::AcceptShare { .. } => unreachable!(),
-                        Modal::Rename { id, name, ext } => {
-                            // Match sheet primary_enabled — do not dismiss on Enter
-                            // when live validation says the name cannot commit.
-                            let live = apply::rename_live_status(self, *id, name, ext.as_deref());
-                            if live.can_commit {
-                                self.queue.push(A::ConfirmRename);
-                            }
+            } else if let Modal::Settings { .. } = modal {
+                if !settings::shortcuts_capturing(ctx) {
+                    let confirm_action = match &self.account_panel {
+                        AccountPanel::Logout { .. } => Some(A::ConfirmLogout),
+                        AccountPanel::DeleteAccount { .. } => Some(A::ConfirmDeleteAccount),
+                        AccountPanel::CancelSub => Some(A::ConfirmCancelSub),
+                        AccountPanel::Upgrade { stage: action::UpgradeStage::Choose, .. } => {
+                            Some(A::UpgradeCheckout)
                         }
-                        Modal::DeclineShare { id, .. } => {
-                            self.queue.push(A::ConfirmDeclineShare(*id));
+                        AccountPanel::Upgrade { stage: action::UpgradeStage::Done, .. } => {
+                            Some(A::UpgradeDone)
                         }
-                        Modal::Settings { .. } => match &self.account_panel {
-                            AccountPanel::Logout { .. } => self.queue.push(A::ConfirmLogout),
-                            AccountPanel::DeleteAccount { .. } => {
-                                self.queue.push(A::ConfirmDeleteAccount)
-                            }
-                            AccountPanel::CancelSub => self.queue.push(A::ConfirmCancelSub),
-                            AccountPanel::Upgrade {
-                                stage: action::UpgradeStage::Choose, ..
-                            } => self.queue.push(A::UpgradeCheckout),
-                            AccountPanel::Upgrade { stage: action::UpgradeStage::Done, .. } => {
-                                self.queue.push(A::UpgradeDone)
-                            }
-                            _ => {}
-                        },
-                        Modal::ImportParent { .. } => self.queue.push(A::ConfirmImportParent),
-                        Modal::BackupKey(s) => {
-                            if s.can_complete() {
-                                self.queue.push(A::BackupKeyComplete);
-                            }
+                        _ => None,
+                    };
+                    if let Some(act) = confirm_action {
+                        let commit = ctx.input_mut(|i| {
+                            i.consume_key(CMD, egui::Key::Enter)
+                                || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        });
+                        if commit {
+                            self.queue.push(act);
                         }
-                        Modal::Share { .. } => unreachable!(),
                     }
                 }
+            } else {
+                // Other primaries: ⏎ or ⌘⏎ only when the sheet's primary action is ready.
+                let ready_action = match modal {
+                    Modal::Create { picking: true, .. } => None,
+                    Modal::Create { .. } => Some(A::ConfirmCreate),
+                    Modal::Rename { id, name, ext } => {
+                        let live = apply::rename_live_status(self, *id, name, ext.as_deref());
+                        live.can_commit.then_some(A::ConfirmRename)
+                    }
+                    Modal::DeclineShare { id, .. } => Some(A::ConfirmDeclineShare(*id)),
+                    Modal::ImportParent { plan: Some(plan), planning: None, .. }
+                        if plan.writes() > 0 && plan.over_cap().is_none() =>
+                    {
+                        Some(A::ConfirmImportParent)
+                    }
+                    Modal::ImportParent { .. } => None,
+                    Modal::BackupKey(s) if s.can_complete() => Some(A::BackupKeyComplete),
+                    Modal::BackupKey(_) => None,
+                    Modal::Delete { .. }
+                    | Modal::Move { .. }
+                    | Modal::AcceptShare { .. }
+                    | Modal::Settings { .. }
+                    | Modal::Share { .. } => None,
+                };
+                if let Some(act) = ready_action {
+                    let commit = ctx.input_mut(|i| {
+                        i.consume_key(CMD, egui::Key::Enter)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    });
+                    if commit {
+                        self.queue.push(act);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keyboard navigation for the focused sidebar Files tree:
+    /// - `↑` / `↓` (+ `Shift` for range select): move selection through `'Home'` and visible rows
+    /// - `←`: collapse expanded folder, or jump to parent (including `'Home'`)
+    /// - `→`: expand collapsed folder, or step into its first visible child
+    /// - `Enter` / `⌘Enter`: open selected item(s) and relax sidebar focus to the workspace
+    /// - `Esc`: collapse multi-select to cursor, or relax sidebar focus
+    fn process_sidebar_tree_keys(&mut self, ctx: &egui::Context) {
+        const CMD: egui::Modifiers = egui::Modifiers::COMMAND;
+        const SHIFT: egui::Modifiers = egui::Modifiers::SHIFT;
+        const NONE: egui::Modifiers = egui::Modifiers::NONE;
+
+        let shift_down = ctx.input_mut(|i| i.consume_key(SHIFT, egui::Key::ArrowDown));
+        let shift_up = ctx.input_mut(|i| i.consume_key(SHIFT, egui::Key::ArrowUp));
+        let plain_down =
+            !shift_down && ctx.input_mut(|i| i.consume_key(NONE, egui::Key::ArrowDown));
+        let plain_up = !shift_up && ctx.input_mut(|i| i.consume_key(NONE, egui::Key::ArrowUp));
+        let arrow_left = ctx.input_mut(|i| i.consume_key(NONE, egui::Key::ArrowLeft));
+        let arrow_right = ctx.input_mut(|i| i.consume_key(NONE, egui::Key::ArrowRight));
+        let cmd_enter = ctx.input_mut(|i| i.consume_key(CMD, egui::Key::Enter));
+        let plain_enter = !cmd_enter && ctx.input_mut(|i| i.consume_key(NONE, egui::Key::Enter));
+        let escape = ctx.input_mut(|i| i.consume_key(NONE, egui::Key::Escape));
+
+        if !(shift_down
+            || shift_up
+            || plain_down
+            || plain_up
+            || arrow_left
+            || arrow_right
+            || cmd_enter
+            || plain_enter
+            || escape)
+        {
+            return;
+        }
+
+        let Some(r) = self.session.ready_mut() else {
+            return;
+        };
+        let root_id = r.workspace.files.read().unwrap().root().id;
+
+        if escape {
+            if r.selected.len() > 1 {
+                if let Some(c) = r.cursor.or_else(|| r.selected.iter().next().copied()) {
+                    r.select_only(c);
+                }
+            } else {
+                self.blur_sidebar(ctx);
+            }
+            return;
+        }
+
+        if plain_down || plain_up || shift_down || shift_up {
+            let extend = shift_down || shift_up;
+            let down = plain_down || shift_down;
+            let next: Option<Uuid> = if r.nav_order.is_empty() {
+                (!extend).then_some(root_id)
+            } else if r.cursor == Some(root_id) {
+                if down {
+                    r.nav_order.first().copied()
+                } else {
+                    Some(root_id)
+                }
+            } else if let Some(cur) = r.cursor {
+                if let Some(idx) = r.nav_order.iter().position(|&id| id == cur) {
+                    if down {
+                        r.nav_order.get(idx + 1).copied().or(Some(cur))
+                    } else if idx > 0 {
+                        r.nav_order.get(idx - 1).copied()
+                    } else if extend {
+                        Some(cur)
+                    } else {
+                        Some(root_id)
+                    }
+                } else if down {
+                    r.nav_order.first().copied()
+                } else {
+                    r.nav_order.last().copied()
+                }
+            } else if down {
+                r.nav_order.first().copied().or(Some(root_id))
+            } else {
+                r.nav_order.last().copied().or(Some(root_id))
+            };
+
+            if let Some(target) = next {
+                if extend && target != root_id {
+                    if r.anchor == Some(root_id) {
+                        r.anchor = r.cursor.filter(|&c| c != root_id).or(Some(target));
+                    }
+                    r.select_range_to(target);
+                } else {
+                    r.select_only(target);
+                }
+                if target != root_id {
+                    reveal_and_scroll(r, target);
+                }
+            }
+            return;
+        }
+
+        if arrow_left {
+            let Some(cur) = r.cursor else {
+                return;
+            };
+            if cur == root_id {
+                return;
+            }
+            let (is_folder, parent_id) = {
+                let files = r.workspace.files.read().unwrap();
+                match files.get_by_id(cur) {
+                    Some(f) => (f.is_folder(), Some(f.parent)),
+                    None => return,
+                }
+            };
+            if is_folder && r.expanded.contains(&cur) {
+                r.expanded.remove(&cur);
+            } else if let Some(parent) = parent_id {
+                r.select_only(parent);
+                if parent != root_id {
+                    reveal_and_scroll(r, parent);
+                }
+            }
+            return;
+        }
+
+        if arrow_right {
+            let Some(cur) = r.cursor else {
+                return;
+            };
+            if cur == root_id {
+                if let Some(&first) = r.nav_order.first() {
+                    r.select_only(first);
+                    reveal_and_scroll(r, first);
+                }
+                return;
+            }
+            let is_folder = {
+                let files = r.workspace.files.read().unwrap();
+                files.get_by_id(cur).is_some_and(|f| f.is_folder())
+            };
+            if !is_folder {
+                return;
+            }
+            if !r.expanded.contains(&cur) {
+                r.expanded.insert(cur);
+            } else if let Some(idx) = r.nav_order.iter().position(|&id| id == cur) {
+                if let Some(&child_id) = r.nav_order.get(idx + 1) {
+                    let is_child = {
+                        let files = r.workspace.files.read().unwrap();
+                        files.get_by_id(child_id).is_some_and(|f| f.parent == cur)
+                    };
+                    if is_child {
+                        r.select_only(child_id);
+                        reveal_and_scroll(r, child_id);
+                    }
+                }
+            }
+            return;
+        }
+
+        if plain_enter || cmd_enter {
+            let new_tab = cmd_enter;
+            let Some(cur) = r.cursor else {
+                return;
+            };
+            if cur == root_id {
+                self.blur_sidebar(ctx);
+                self.queue.push(if new_tab {
+                    A::OpenFolderNewTab(root_id)
+                } else {
+                    A::OpenFolder(root_id)
+                });
+                return;
+            }
+            let selected_non_root: Vec<Uuid> = r
+                .nav_order
+                .iter()
+                .copied()
+                .filter(|id| *id != root_id && r.selected.contains(id))
+                .collect();
+            if selected_non_root.len() > 1 {
+                self.blur_sidebar(ctx);
+                self.queue.push(A::OpenDocuments { ids: selected_non_root, new_tab });
+                return;
+            }
+            let is_folder = {
+                let files = r.workspace.files.read().unwrap();
+                files.get_by_id(cur).is_some_and(|f| f.is_folder())
+            };
+            self.blur_sidebar(ctx);
+            if is_folder {
+                self.queue.push(if new_tab {
+                    A::OpenFolderNewTab(cur)
+                } else {
+                    A::OpenFolder(cur)
+                });
+            } else {
+                self.queue.push(if new_tab {
+                    A::OpenFileNewTab(cur)
+                } else {
+                    A::OpenFile(cur)
+                });
             }
         }
     }
@@ -1533,3 +1815,176 @@ fn boot_screen(ctx: &egui::Context, t: &Theme, msg: &str, spinner: bool) {
 /// macOS NSWindow chrome helpers (titlebar drag vs interactive tabs).
 #[cfg(target_os = "macos")]
 pub mod macos_window;
+
+#[cfg(test)]
+pub(crate) mod test_harness {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use egui::{Context, Event, FontDefinitions, Id, Key, Modifiers, Pos2, RawInput, Rect, vec2};
+    use lb::Uuid;
+    use lb::model::api::{ErrorWrapper, NewAccountError, NewAccountResponse};
+    use lb::model::core_config::{ClientType, Config};
+    use lb::model::file_metadata::FileType;
+    use lb::model::wire::WireFormat;
+    use workspace_rs::file_cache::FileCache;
+
+    use crate::design_lab::kit::elements;
+    use crate::shell::ShellApp;
+    use crate::shell::session::{Ready, Session};
+
+    #[allow(dead_code)]
+    pub struct SampleVault {
+        pub root_id: Uuid,
+        pub projects_id: Uuid,
+        pub sub_id: Uuid,
+        pub journal_id: Uuid,
+        pub spec_id: Uuid,
+        pub deep_id: Uuid,
+        pub log_id: Uuid,
+        pub alpha_id: Uuid,
+        pub beta_id: Uuid,
+    }
+
+    pub struct HeadlessShell {
+        pub ctx: Context,
+        pub app: ShellApp,
+        pub vault: SampleVault,
+        time: f64,
+    }
+
+    impl HeadlessShell {
+        pub fn new() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
+            let addr = listener.local_addr().unwrap();
+            let stub = thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp_bytes = WireFormat::CLIENT_DEFAULT
+                        .serialize(&Ok::<NewAccountResponse, ErrorWrapper<NewAccountError>>(
+                            NewAccountResponse { last_synced: 1 },
+                        ))
+                        .unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&resp_bytes);
+                    let _ = stream.flush();
+                }
+            });
+
+            let cfg = Config {
+                logs: false,
+                stdout_logs: false,
+                colored_logs: false,
+                background_work: false,
+                client_name: "desktop-headless-test".into(),
+                build_info: None,
+                client_type: ClientType::Unknown,
+                ..Default::default()
+            };
+            let net =
+                lb::io::network::Network { client_type: cfg.client_type, ..Default::default() };
+            let core = lb::blocking::Lb::in_memory(cfg, net).expect("in-memory lb");
+            core.create_account("tester", &format!("http://{addr}"), false)
+                .expect("create local test account");
+            let _ = stub.join();
+
+            let root_id = core.get_root().unwrap().id;
+            let projects = core.create_file("Projects", &root_id, FileType::Folder).unwrap();
+            let sub = core.create_file("Sub", &projects.id, FileType::Folder).unwrap();
+            let journal = core.create_file("Journal", &root_id, FileType::Folder).unwrap();
+
+            let spec = core.create_file("Spec.md", &projects.id, FileType::Document).unwrap();
+            core.write_document(spec.id, b"# Spec\n\nDetailed design notes.").unwrap();
+            let deep = core.create_file("Deep.md", &sub.id, FileType::Document).unwrap();
+            core.write_document(deep.id, b"# Deep\n\nNested document.").unwrap();
+            let log = core.create_file("Log.md", &journal.id, FileType::Document).unwrap();
+            core.write_document(log.id, b"# Log\n\nDaily entry.").unwrap();
+            let alpha = core.create_file("Alpha.md", &root_id, FileType::Document).unwrap();
+            core.write_document(alpha.id, b"# Alpha\n\nFirst top-level note.").unwrap();
+            let beta = core.create_file("Beta.md", &root_id, FileType::Document).unwrap();
+            core.write_document(beta.id, b"# Beta\n\nSecond top-level note.").unwrap();
+
+            let ctx = Context::default();
+            let mut fonts = FontDefinitions::default();
+            workspace_rs::register_fonts(&mut fonts);
+            elements::register_phosphor_weights(&mut fonts);
+            ctx.set_fonts(fonts);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("design_fonts_installed"), ()));
+            let _font_system = workspace_rs::register_font_system(&ctx);
+
+            let files = FileCache::new(&core).expect("init file cache");
+            files.notes.set_ready();
+            let ready = Ready::new(core, files, &ctx, None);
+            let mut app = ShellApp::default();
+            app.settings.zen_mode = false;
+            app.sidebar_open = true;
+            app.session = Session::Ready(Box::new(ready));
+
+            let mut harness = Self {
+                ctx,
+                app,
+                vault: SampleVault {
+                    root_id,
+                    projects_id: projects.id,
+                    sub_id: sub.id,
+                    journal_id: journal.id,
+                    spec_id: spec.id,
+                    deep_id: deep.id,
+                    log_id: log.id,
+                    alpha_id: alpha.id,
+                    beta_id: beta.id,
+                },
+                time: 0.0,
+            };
+            // Warm two frames so sidebar layout & `nav_order` settle.
+            harness.step(vec![]);
+            harness.step(vec![]);
+            harness
+        }
+
+        pub fn step(&mut self, events: Vec<Event>) {
+            self.time += 1.0 / 60.0;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            self.ctx
+                .run_pass(input, |ctx| self.app.ui(ctx))
+                .textures_delta
+                .clear();
+        }
+
+        pub fn press_key(&mut self, key: Key, modifiers: Modifiers) {
+            self.step(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+            self.step(vec![]);
+        }
+
+        pub fn type_text(&mut self, text: &str) {
+            self.step(vec![Event::Text(text.to_owned())]);
+            self.step(vec![]);
+        }
+
+        pub fn ready(&self) -> &Ready {
+            self.app.session.ready().expect("ready session")
+        }
+
+        pub fn ready_mut(&mut self) -> &mut Ready {
+            self.app.session.ready_mut().expect("ready session")
+        }
+    }
+}

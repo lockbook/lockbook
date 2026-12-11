@@ -755,7 +755,7 @@ pub fn show_popup_menu(
     ctx.data_mut(|d| d.insert_temp(active_popup_key(), active));
 
     let same_pass = active.opened_pass == pass;
-    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
     let lost_focus = !ctx.input(|i| i.focused);
     let outside_press = !same_pass
         && ctx.input(|i| i.pointer.any_pressed())

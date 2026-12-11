@@ -716,7 +716,7 @@ fn show_sync_popover(
         });
 
     let same_pass = app.sync_footer.popover_opened_pass == ctx.cumulative_pass_nr();
-    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
     let clicked_outside = !same_pass
         && ctx.input(|i| i.pointer.any_pressed())
         && ctx.pointer_interact_pos().is_some_and(|p| {

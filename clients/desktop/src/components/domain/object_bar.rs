@@ -1071,6 +1071,10 @@ fn toggle_info_popover(ctx: &egui::Context, file_id: Uuid) {
     });
 }
 
+pub fn is_any_info_popover_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<OpenInfoPopover>(info_popover_id()).is_some())
+}
+
 pub fn close_info_popover(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove_temp::<OpenInfoPopover>(info_popover_id()));
 }
@@ -1085,7 +1089,7 @@ fn show_info_popover(
         .unwrap_or(0);
     let pass = ctx.cumulative_pass_nr();
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         close_info_popover(ctx);
         return;
     }

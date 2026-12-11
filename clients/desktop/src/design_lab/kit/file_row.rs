@@ -709,6 +709,14 @@ pub struct FileStyle {
     pub unfocused_selection: UnfocusedSelection,
 }
 
+/// Right inset from a [`FileRow`]'s right edge for resting trailing indicators
+/// (sync dot, presence ring stack, badges, metadata, share/pin icons), matching
+/// the visual right margin of the hover-action glyph slot so nothing crowds the
+/// container border or jumps abruptly on hover.
+pub fn resting_trailing_right_inset(content_inset: f32) -> f32 {
+    Space::S8.pts() + content_inset + Space::S4.pts()
+}
+
 /// Exact horizontal center of a [`FileRow`]'s disclosure chevron at `indent_px`,
 /// used to align tree indent guides directly under each parent chevron.
 pub fn chevron_center_x(row_left: f32, indent_px: f32) -> f32 {
@@ -1433,6 +1441,10 @@ impl<'a> FileRow<'a> {
                 right_edge = right_edge.min(ar.left() - 6.0);
             }
         } else {
+            // Align resting trailing chrome with the hover-action glyph slot inset
+            // (`pad_x + 4pt`) so icons, presence rings, badges, and metadata breathe
+            // cleanly off the container's right edge and don't crowd the border.
+            right_edge = paint_rect.right() - resting_trailing_right_inset(self.content_inset);
             let base_ground = match self.ground {
                 SurfaceGround::Canvas => neu.app_bg(),
                 SurfaceGround::Chrome => neu.subtle_bg(),
@@ -1456,8 +1468,8 @@ impl<'a> FileRow<'a> {
             };
             if let Some(dot_col) = self.sync_dot {
                 ui.painter()
-                    .circle_filled(pos2(right_edge - 3.0, cy), 2.75, dot_col);
-                right_edge -= 11.0;
+                    .circle_filled(pos2(right_edge - 4.0, cy), 2.75, dot_col);
+                right_edge -= 12.0;
             }
             if !self.presence_peers.is_empty() {
                 let pw = paint_presence_ring_stack(
@@ -1524,7 +1536,7 @@ impl<'a> FileRow<'a> {
                 right_edge -= mw + Space::S8.pts();
             }
             if self.shared && self.presence_peers.is_empty() {
-                let sh_x = right_edge - 6.0;
+                let sh_x = right_edge - 7.5;
                 paint_icon_centered(
                     ui.painter(),
                     pos2(sh_x, cy),
@@ -1533,10 +1545,10 @@ impl<'a> FileRow<'a> {
                     el.icon_style,
                     meta_col,
                 );
-                right_edge -= 18.0;
+                right_edge -= 20.0;
             }
             if self.pinned {
-                let pin_x = right_edge - 6.0;
+                let pin_x = right_edge - 7.0;
                 paint_icon_centered(
                     ui.painter(),
                     pos2(pin_x, cy),
@@ -1545,7 +1557,7 @@ impl<'a> FileRow<'a> {
                     el.icon_style,
                     meta_col,
                 );
-                right_edge -= 16.0;
+                right_edge -= 18.0;
             }
         }
 
@@ -2165,5 +2177,19 @@ mod tests {
             split_display_name("Meeting notes v1.2", false, ExtensionStyle::ShowAll),
             ("Meeting notes v1.2", None)
         );
+    }
+
+    #[test]
+    fn resting_trailing_inset_matches_hover_action_visual_margin() {
+        // Hover action button (`24×24`, `12.5pt` glyph) centers its glyph at `pad_x + 12 = 20pt`
+        // from the row right edge (glyph right edge `13.75pt`). Resting trailing chrome uses
+        // `pad_x + 4 = 12pt`, placing the rightmost icon center at `19.5pt` (within `0.5pt`)
+        // instead of crowding the `8pt` row edge.
+        let base = resting_trailing_right_inset(0.0);
+        assert_eq!(base, Space::S8.pts() + Space::S4.pts());
+        let hover_glyph_center_from_right = Space::S8.pts() + 12.0;
+        let resting_share_icon_center_from_right = base + 7.5;
+        assert!((hover_glyph_center_from_right - resting_share_icon_center_from_right).abs() <= 0.5);
+        assert_eq!(resting_trailing_right_inset(8.0), base + 8.0);
     }
 }

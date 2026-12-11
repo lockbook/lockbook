@@ -48,10 +48,20 @@ pub fn show(
                 .layer_id_at(pos)
                 .is_some_and(|top| top != ui.layer_id());
             if rest.contains(pos) && !occluded {
-                app.sidebar_focused = false;
+                app.blur_sidebar(ui.ctx());
             }
         }
     }
+
+    // When a modal sheet, command palette, inline rename, or the sidebar tree
+    // owns keyboard focus, hide keyboard / text / clipboard events from the
+    // underlying workspace surface (Folder View, Thread View, or Document Editor)
+    // and restore them immediately afterward so later overlays (`⌘K`, menus) still
+    // receive them.
+    let withhold_workspace_keys = app.modal.is_some()
+        || app.command_palette.open
+        || app.inline_rename.is_some()
+        || app.sidebar_focused;
 
     // Inspect the current first-class tab destination and resolve its effective
     // hierarchical file/folder color (nearest colored ancestor wins; uncolored
@@ -117,7 +127,9 @@ pub fn show(
         object_bar::show(app, ui, ds, &content_ds, bar_rect, target, &mut scopes, queue);
         app.command_scopes = scopes;
 
+        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
         folder_view::show(app, ui, ds, &content_ds, body_rect, search_state, queue);
+        restore_keyboard_events(ui.ctx(), saved_events);
 
         let failures = if let Some(ready) = app.session.ready_mut() {
             let out = ready.workspace.end_host_frame(ui.ctx());
@@ -171,6 +183,7 @@ pub fn show(
             .ready()
             .map(|r| r.workspace.cfg.get_column_width())
             .unwrap_or(720.0);
+        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
         if let Some(ready) = app.session.ready_mut() {
             if let Some(tab) = ready.workspace.current_tab_mut() {
                 if let ContentState::Open(TabContent::Thread(thread)) = &mut tab.content {
@@ -178,6 +191,7 @@ pub fn show(
                 }
             }
         }
+        restore_keyboard_events(ui.ctx(), saved_events);
 
         let failures = if let Some(ready) = app.session.ready_mut() {
             let out = ready.workspace.end_host_frame(ui.ctx());
@@ -217,8 +231,7 @@ pub fn show(
 
     let sidebar_open = app.sidebar_open;
     let show_formatting_bar = app.settings.show_formatting_bar;
-    let overlay_blocks_keyboard =
-        app.modal.is_some() || app.command_palette.open || app.inline_rename.is_some();
+    let sidebar_focused = app.sidebar_focused;
     // Collect live remote collaborator cursors for the active Markdown document (`C2` gutter + carets).
     let remote_md_peers: Vec<workspace_rs::tab::markdown_editor::RemotePeerCursor> =
         match (&active_dest, app.session.ready()) {
@@ -256,31 +269,7 @@ pub fn show(
         ready.workspace.trackpad_history_swipe = trackpad_history_swipe();
         ready.workspace.focused_parent = ready.workspace.current_tab_id();
 
-        // When a modal sheet or the command palette is open, hide keyboard / text /
-        // clipboard events from the underlying workspace editor so typing in the
-        // overlay never leaks into the open document, then restore events immediately
-        // afterward so overlays rendered later in the pass (e.g. `⌘K`) still read them.
-        let saved_events = if overlay_blocks_keyboard {
-            ui.ctx().input_mut(|i| {
-                let mut kept = Vec::with_capacity(i.events.len());
-                let mut withheld = Vec::new();
-                for ev in i.events.drain(..) {
-                    match ev {
-                        egui::Event::Key { .. }
-                        | egui::Event::Text(_)
-                        | egui::Event::Paste(_)
-                        | egui::Event::Cut
-                        | egui::Event::Copy
-                        | egui::Event::Ime(_) => withheld.push(ev),
-                        other => kept.push(other),
-                    }
-                }
-                i.events = kept;
-                withheld
-            })
-        } else {
-            Vec::new()
-        };
+        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
 
         // Temporarily override workspace theme accent to the open file's effective
         // color, restoring the user's global theme immediately after so global chrome,
@@ -298,9 +287,18 @@ pub fn show(
             ui.ctx().set_lb_theme(saved);
         }
 
-        if !saved_events.is_empty() {
-            ui.ctx().input_mut(|i| i.events.extend(saved_events));
+        // If the sidebar still owns focus (e.g. a document was just opened by
+        // clicking a tree row and initialized on this frame), prevent the editor's
+        // first-frame `self.focus()` from stealing keyboard focus away from the tree.
+        if sidebar_focused {
+            if let Some(md) = ready.workspace.current_tab_markdown_mut() {
+                md.surrender_focus(ui.ctx());
+            }
+            ui.ctx()
+                .memory_mut(|m| m.request_focus(ShellApp::sidebar_focus_id()));
         }
+
+        restore_keyboard_events(ui.ctx(), saved_events);
 
         claim(ui, rest);
 
@@ -328,6 +326,35 @@ pub fn show(
     };
     for msg in failures {
         app.toasts.error(msg);
+    }
+}
+
+fn withhold_keyboard_events(ctx: &egui::Context, active: bool) -> Vec<egui::Event> {
+    if !active {
+        return Vec::new();
+    }
+    ctx.input_mut(|i| {
+        let mut kept = Vec::with_capacity(i.events.len());
+        let mut withheld = Vec::new();
+        for ev in i.events.drain(..) {
+            match ev {
+                egui::Event::Key { .. }
+                | egui::Event::Text(_)
+                | egui::Event::Paste(_)
+                | egui::Event::Cut
+                | egui::Event::Copy
+                | egui::Event::Ime(_) => withheld.push(ev),
+                other => kept.push(other),
+            }
+        }
+        i.events = kept;
+        withheld
+    })
+}
+
+fn restore_keyboard_events(ctx: &egui::Context, saved: Vec<egui::Event>) {
+    if !saved.is_empty() {
+        ctx.input_mut(|i| i.events.extend(saved));
     }
 }
 

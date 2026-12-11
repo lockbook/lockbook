@@ -61,8 +61,13 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::SetSelection(ids) => {
             if let Some(r) = app.session.ready_mut() {
-                r.selected = ids.iter().copied().collect();
-                r.cursor = ids.last().copied();
+                if ids.is_empty() {
+                    r.clear_selection();
+                } else {
+                    r.selected = ids.iter().copied().collect();
+                    r.cursor = ids.last().copied();
+                    r.anchor = r.cursor;
+                }
             }
         }
         A::ToggleSelect(id) => {
@@ -87,12 +92,12 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::OpenFile(id) => {
             app.workspace_view = None;
             app.folder_view.record_opened(id);
-            open_documents(app, &[id], false);
+            open_documents(app, ctx, &[id], false);
         }
         A::OpenFileNewTab(id) => {
             app.workspace_view = None;
             app.folder_view.record_opened(id);
-            open_documents(app, &[id], true);
+            open_documents(app, ctx, &[id], true);
         }
         A::OpenFileAtRange { id, range, new_tab } => {
             app.workspace_view = None;
@@ -125,6 +130,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             open_folder_in_tab(app, id, true);
         }
         A::NewFolderTab => {
+            app.blur_sidebar(ctx);
             let root = app
                 .session
                 .ready()
@@ -165,11 +171,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::OpenDocuments { ids, new_tab } => {
             app.workspace_view = None;
-            open_documents(app, &ids, new_tab);
+            open_documents(app, ctx, &ids, new_tab);
         }
         A::SelectTab(i) => {
             app.workspace_view = None;
-            app.sidebar_focused = false;
+            app.blur_sidebar(ctx);
             if let Some(r) = app.session.ready_mut() {
                 // Prefer by-index; if content is still loading, still force the slot.
                 if !r.workspace.make_current(i) {
@@ -180,18 +186,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                         r.workspace.ctx.request_repaint();
                     }
                 }
-                if let Some(id) = r.workspace.current_tab_id() {
-                    r.select_only(id);
-                    super::reveal_and_scroll(r, id);
-                } else if let Some(slot) = r.workspace.tab_strip.get(i) {
-                    if let Some(id) = slot.place.dest.backing_file() {
-                        r.select_only(id);
-                        super::reveal_and_scroll(r, id);
-                    }
-                }
+                r.sync_selection_to_current_tab(true);
             }
         }
         A::CloseTab(i) => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 if i < r.workspace.tab_strip.len() {
                     r.workspace.close_tab(i);
@@ -200,24 +199,28 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::CloseOtherTabs(keep) => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.close_other_tabs(keep);
                 sync_selection_after_tab_close(r);
             }
         }
         A::CloseTabsToLeft(i) => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.close_tabs_to_left(i);
                 sync_selection_after_tab_close(r);
             }
         }
         A::CloseTabsToRight(i) => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.close_tabs_to_right(i);
                 sync_selection_after_tab_close(r);
             }
         }
         A::CloseAllTabs => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 while !r.workspace.tab_strip.is_empty() {
                     r.workspace.close_tab(0);
@@ -227,12 +230,10 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::ReopenClosedTab => {
             app.workspace_view = None;
+            app.blur_sidebar(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.reopen_closed_tab();
-                if let Some(id) = r.workspace.current_tab_id() {
-                    r.select_only(id);
-                    super::reveal_and_scroll(r, id);
-                }
+                r.sync_selection_to_current_tab(true);
             }
         }
         A::ReorderTab { src, dst } => {
@@ -293,11 +294,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     for id in &ids {
                         r.selected.remove(id);
                     }
-                    if let Some(id) = r.workspace.current_tab_id() {
-                        r.select_only(id);
-                    } else {
-                        r.cursor = None;
-                    }
+                    r.sync_selection_to_current_tab(false);
                 }
             }
         }
@@ -344,11 +341,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     }
                 }
                 r.files_epoch = r.files_epoch.wrapping_add(1);
-                if let Some(id) = r.workspace.current_tab_id() {
-                    r.select_only(id);
-                } else {
-                    r.cursor = None;
-                }
+                r.sync_selection_to_current_tab(false);
             }
             if local_changed {
                 let _ = app.settings.to_file();
@@ -970,6 +963,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 r.select_only(id);
                 super::reveal_and_scroll(r, id);
             }
+            app.focus_sidebar(ctx);
             persist_zen(app);
         }
         A::Import => import_pick(app, ctx),
@@ -1078,7 +1072,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::OpenSearch(search_type) => {
             app.workspace_view = None;
-            app.sidebar_focused = false;
+            app.blur_sidebar(ctx);
             app.folder_view.focus_search = true;
             app.folder_view.preview_active = false;
             // Sidebar "Search vault" / `⌘K` "Search Vault…" passes `None` → always vault-wide.
@@ -1381,7 +1375,6 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::OpenWorkspaceView(view) => {
             app.workspace_view = None;
-            app.sidebar_focused = false;
             app.folder_view.reset_search_ui();
             let browse = match view {
                 super::action::WorkspaceSmartView::Recents => workspace_rs::search::BrowseMode::Recents,
@@ -1389,6 +1382,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             };
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.open_browse_tab(browse, String::new(), false);
+                r.clear_selection();
             }
         }
         A::OpenFolder(id) => {
@@ -1404,6 +1398,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.toasts.info("Folder activity view will open here once enabled");
         }
         A::OpenParentFolder => {
+            app.blur_sidebar(ctx);
             let parent = app.session.ready().and_then(|r| {
                 let files = r.workspace.files.read().unwrap();
                 let root = files.root().id;
@@ -1472,20 +1467,19 @@ fn nav_history(app: &mut ShellApp, back: bool) {
         } else if r.workspace.can_forward() {
             r.workspace.forward();
         }
-        if let Some(id) = r.workspace.current_tab_id() {
-            r.select_only(id);
-            super::reveal_and_scroll(r, id);
-        }
+        r.sync_selection_to_current_tab(true);
     }
 }
 
-/// After closing tabs: selection follows workspace current file, or clears.
+/// After closing tabs: selection follows workspace current file/folder tab, or clears.
 fn sync_selection_after_tab_close(r: &mut Ready) {
-    if let Some(id) = r.workspace.current_tab_id() {
-        r.select_only(id);
-    } else {
-        r.cursor = None;
-        r.selected.clear();
+    r.sync_selection_to_current_tab(false);
+}
+
+fn surrender_folder_search_focus(ctx: &egui::Context) {
+    let search_edit_id = egui::Id::unique("folder_tab_search_input").with("edit");
+    if ctx.memory(|m| m.has_focus(search_edit_id)) {
+        ctx.memory_mut(|m| m.surrender_focus(search_edit_id));
     }
 }
 
@@ -2016,7 +2010,8 @@ fn confirm_create(app: &mut ShellApp) {
 /// Open documents. Folders in `ids` are skipped except a sole folder (toggle expand).
 /// Multi open without `new_tab`: first reuses tab path, rest open as new tabs.
 #[instrument(level = "trace", skip_all)]
-fn open_documents(app: &mut ShellApp, ids: &[Uuid], new_tab: bool) {
+fn open_documents(app: &mut ShellApp, ctx: &egui::Context, ids: &[Uuid], new_tab: bool) {
+    let keep_sidebar_focus = app.sidebar_focused;
     let Some(r) = app.session.ready_mut() else {
         return;
     };
@@ -2062,10 +2057,19 @@ fn open_documents(app: &mut ShellApp, ids: &[Uuid], new_tab: bool) {
         let nt = new_tab || i > 0;
         r.workspace.open_file(*id, true, nt);
     }
+    // When opening a document via a sidebar click, keep keyboard focus on the
+    // sidebar tree instead of letting `workspace.open_file` steal focus into
+    // the Markdown editor (so ↑/↓ and Delete/Backspace keep working in the tree).
+    if keep_sidebar_focus {
+        if let Some(md) = r.workspace.current_tab_markdown_mut() {
+            md.surrender_focus(ctx);
+        }
+    }
     let last = *docs.last().unwrap();
     if docs.len() > 1 {
         r.selected = docs.iter().copied().collect();
         r.cursor = Some(last);
+        r.anchor = Some(last);
     } else {
         r.select_only(last);
     }
@@ -2074,7 +2078,6 @@ fn open_documents(app: &mut ShellApp, ids: &[Uuid], new_tab: bool) {
 
 fn open_folder_in_tab(app: &mut ShellApp, id: Uuid, new_tab: bool) {
     app.workspace_view = None;
-    app.sidebar_focused = false;
     app.folder_view.reset_search_ui();
     if let Some(r) = app.session.ready_mut() {
         let path = {

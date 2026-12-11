@@ -184,18 +184,24 @@ pub fn show_content(
 
     let side_fill = ds.sidebar_fill();
     let pending_shares = app.shared_cache.pending.len();
-    let (search_active, recents_active, shared_active) = app
+    let (search_active, recents_active, shared_active, has_tree_selection) = app
         .session
         .ready()
-        .map(|r| match r.workspace.current_dest() {
-            Some(Destination::Search(st)) => (
-                !st.query.trim().is_empty(),
-                st.browse == workspace_rs::search::BrowseMode::Recents,
-                st.browse == workspace_rs::search::BrowseMode::Shared,
-            ),
-            _ => (false, false, false),
+        .map(|r| {
+            let has_sel = !r.selected.is_empty() || r.cursor.is_some();
+            match r.workspace.current_dest() {
+                Some(Destination::Search(st)) => (
+                    !st.query.trim().is_empty(),
+                    st.browse == workspace_rs::search::BrowseMode::Recents,
+                    st.browse == workspace_rs::search::BrowseMode::Shared,
+                    has_sel,
+                ),
+                _ => (false, false, false, has_sel),
+            }
         })
-        .unwrap_or((false, false, false));
+        .unwrap_or((false, false, false, false));
+    let smart_focused = app.sidebar_focused && !has_tree_selection;
+    let mut focus_sidebar_after = false;
 
     egui::Panel::top(("shell_sidebar_head", id_tag))
         .resizable(false)
@@ -223,8 +229,12 @@ pub fn show_content(
                 "Recents",
                 None,
                 recents_active,
+                smart_focused,
                 Id::unique(("smart_recents", id_tag)),
-                || queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Recents)),
+                || {
+                    focus_sidebar_after = true;
+                    queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Recents));
+                },
             );
             let row_gap = ds.file.row_gap.pts();
             if row_gap > 0.0 {
@@ -237,8 +247,12 @@ pub fn show_content(
                 "Shared",
                 badge_txt.as_deref(),
                 shared_active,
+                smart_focused,
                 Id::unique(("smart_shared", id_tag)),
-                || queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Shared)),
+                || {
+                    focus_sidebar_after = true;
+                    queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Shared));
+                },
             );
 
             // 3) Quiet hairline divider separating Smart Rows from Pinned & Files.
@@ -250,6 +264,9 @@ pub fn show_content(
                 Stroke::new(1.0, ds.cs.neutral.border_subtle()),
             );
         });
+    if focus_sidebar_after {
+        app.focus_sidebar(ui.ctx());
+    }
 
     // Bottom stack: ImportCard + NudgeCard + F1 Quiet Sync Footer.
     let import = app.import_job.as_ref().map(|j| j.view());
@@ -417,7 +434,7 @@ fn show_new_menu(ctx: &egui::Context, ds: &DesktopDs, menu_id: Id, queue: &mut V
 #[allow(clippy::too_many_arguments)]
 fn paint_smart_row(
     ui: &mut Ui, ds: &DesktopDs, icon: &'static str, label: &str, badge: Option<&str>, active: bool,
-    id: Id, on_click: impl FnOnce(),
+    accent_sel: bool, id: Id, on_click: impl FnOnce(),
 ) {
     let pad = LIST_PAD.pts();
     let full_w = ui_width(ui);
@@ -428,10 +445,15 @@ fn paint_smart_row(
         vec2((full_w - 2.0 * pad).max(1.0), row_h),
     );
     let any_menu = ds::is_any_popup_open(ui.ctx());
+    let state = if active {
+        if accent_sel { FileRowState::SelectedFocused } else { FileRowState::SelectedUnfocused }
+    } else {
+        FileRowState::Rest
+    };
     let mut row = FileRow::new(&ds.cs, ds.btn, ds.file, FileIcon::Note, label)
         .ground(ds.sidebar_ground())
         .glyph(icon)
-        .state(if active { FileRowState::SelectedFocused } else { FileRowState::Rest })
+        .state(state)
         .suppress_hover(any_menu)
         .id(id);
     if let Some(b) = badge {
@@ -562,6 +584,7 @@ pub fn show_collapsed_rail(
         ds::paint_lockbook_mark(ui, ds, r_root.center(), 16.5, false);
         ds::show_tooltip(ui.ctx(), ds, &root_resp, "Home", None);
         if root_resp.clicked() {
+            app.blur_sidebar(ui.ctx());
             queue.push(A::OpenFolder(root_id));
         }
         y += btn_sz + Space::S4.pts();
@@ -581,6 +604,7 @@ pub fn show_collapsed_rail(
         None,
     );
     if activated(&rec_resp) {
+        app.blur_sidebar(ui.ctx());
         queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Recents));
     }
     y += btn_sz + Space::S4.pts();
@@ -606,6 +630,7 @@ pub fn show_collapsed_rail(
         );
     }
     if activated(&shr_resp) {
+        app.blur_sidebar(ui.ctx());
         queue.push(A::OpenWorkspaceView(WorkspaceSmartView::Shared));
     }
 
