@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 
+import base64
 import json
 import os
 import re
 import signal
+import struct
 import sys
 import tempfile
 import threading
 import time
+import zlib
 
 
 def flag(name):
@@ -191,6 +194,10 @@ def background(kind, call, title, ms):
         if about["stop"].wait(ms / 1000):
             return
         summary = f"Background command \"{title}\" completed (exit code 0)"
+        output = ""
+        if kind == "local_bash":
+            output = f"{kept}.{task}.output"
+            open(output, "w").write("notes.txt\n\n[exited with code 0]\n")
         if kind == "local_agent":
             summary = f"the report on {title}"
             assistant({"type": "text", "text": summary}, parent=call)
@@ -199,7 +206,7 @@ def background(kind, call, title, ms):
                 return
         system("task_updated", task_id=task, patch={"status": "completed"})
         system("task_notification", task_id=task, tool_use_id=call, status="completed",
-               summary=summary, output_file="", summary_is_report=kind == "local_agent")
+               summary=summary, output_file=output, summary_is_report=kind == "local_agent")
         listed()
         with changed:
             notices.append(title)
@@ -233,6 +240,12 @@ def turn(message):
         why = "it went wrong"
         assistant({"type": "text", "text": why}, model="<synthetic>")
         result(messages, subtype="success", is_error=True, result=why)
+        return done()
+
+    if prompt.strip().startswith("/context"):
+        usage = "## Context Usage\n\n12k of 200k"
+        assistant({"type": "text", "text": usage}, model="<synthetic>")
+        result(messages, subtype="success", is_error=False, result=usage)
         return done()
 
     call = f"toolu_{earlier + 1}"
@@ -278,10 +291,16 @@ def turn(message):
         steers.append(steer["text"].strip().splitlines()[-1])
 
     said = "Command running in background with ID: b1" if behind else "notes.txt"
+    content = said
+    if "shot" in words:
+        content = [{"type": "text", "text": said},
+                   {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                "data": base64.b64encode(picture()).decode()}}]
     emit({"type": "user", "parent_tool_use_id": None,
-          "tool_use_result": {"stdout": said, "stderr": ""},
+          "tool_use_result": {"stdout": "", "stderr": "", "backgroundTaskId": "b1"} if behind
+          else {"stdout": said, "stderr": ""},
           "message": {"content": [{"type": "tool_result", "tool_use_id": call,
-                                   "content": said, "is_error": False}]}})
+                                   "content": content, "is_error": False}]}})
     told = " with a record" if "<thread-history>" in prompt else ""
     answer = f"heard {earlier} earlier{told}: {prompt.strip().splitlines()[-1]}"
     answer += "".join(f" + {steer}" for steer in steers)
@@ -289,6 +308,16 @@ def turn(message):
     result(messages, subtype="success", is_error=False, result=answer,
            terminal_reason="completed")
     done()
+
+
+def picture():
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+    wide, tall = 40, 20
+    rows = (b"\x00" + b"\xd0\x30\x30" * wide) * tall
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", wide, tall, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 def noticed(titles):

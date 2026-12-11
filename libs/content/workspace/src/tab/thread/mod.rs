@@ -17,8 +17,10 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
 use crate::resolvers::FileCacheLinkResolver;
+use crate::resolvers::image_embed::ImageEmbedResolver;
 use crate::tab::TabResources;
 use crate::tab::markdown_editor::{MdEdit, MdLabel};
+use crate::widgets::image_cache::ImageCache;
 use crate::workspace::{ThreadPrefs, WsPersistentStore};
 
 #[cfg(test)]
@@ -28,6 +30,10 @@ mod view;
 /// How long a turn on another device can go without a word before it reads as gone quiet. A
 /// long build passes without one, so this is a guess at when to stop saying "working".
 const QUIET_MS: i64 = 10 * 60 * 1000;
+const COMPOSER_IMAGE: f32 = 140.0;
+const PROMPT_IMAGE: f32 = 260.0;
+const ANSWER_IMAGE: f32 = 480.0;
+const SHOT_IMAGE: f32 = 260.0;
 
 pub struct Thread {
     pub id: Uuid,
@@ -39,6 +45,7 @@ pub struct Thread {
     ctx: egui::Context,
     core: lb_rs::blocking::Lb,
     files: Arc<RwLock<FileCache>>,
+    images: ImageCache,
     persistence: WsPersistentStore,
     /// Who and where this is, as the thread's lines name them.
     me: String,
@@ -52,6 +59,10 @@ pub struct Thread {
     tasks: Vec<TaskView>,
     composer: MdEdit,
     editing: Option<Uuid>,
+    sending: Vec<Row>,
+    recalled: Option<usize>,
+    aside: Option<String>,
+    jump: bool,
     prefs: ThreadPrefs,
     run: Option<Run>,
     recovering: Option<Receiver<Vec<Line>>>,
@@ -71,9 +82,13 @@ pub struct Thread {
 
 struct Row {
     view: TurnView,
+    prompt: MdLabel,
     answer: MdLabel,
+    shots: HashMap<String, MdLabel>,
     fold: Fold,
     opened: HashSet<String>,
+    area: Rect,
+    copied: f64,
     /// Where the open trace drew last frame.
     trace: Rect,
 }
@@ -106,6 +121,8 @@ impl Thread {
         composer.renderer.files = Arc::clone(&res.files);
         composer.renderer.link_resolver =
             Box::new(FileCacheLinkResolver::new(Arc::clone(&res.files), id));
+        composer.renderer.embeds = Box::new(ImageEmbedResolver::new(res.images.clone(), id));
+        composer.renderer.image_cap = Some(COMPOSER_IMAGE);
         composer.file_id = id;
 
         let mut thread = Self {
@@ -117,6 +134,7 @@ impl Thread {
             ctx: res.ctx.clone(),
             core: res.core.clone(),
             files: Arc::clone(&res.files),
+            images: res.images.clone(),
             persistence: res.persistence.clone(),
             me: res.account.username.clone(),
             device: lb_thread::device_name(),
@@ -127,6 +145,10 @@ impl Thread {
             tasks: Vec::new(),
             composer,
             editing: None,
+            sending: Vec::new(),
+            recalled: None,
+            aside: None,
+            jump: false,
             prefs: res.persistence.get_thread_prefs(id),
             run: None,
             recovering: None,
@@ -158,25 +180,90 @@ impl Thread {
     fn rebuild(&mut self) {
         let mut rows: HashMap<Uuid, Row> = self.rows.drain(..).map(|r| (r.view.id, r)).collect();
         for view in render::turns(&self.buffer) {
-            let row = match rows.remove(&view.id) {
+            let mut row = match rows.remove(&view.id) {
                 Some(row) => Row { view, ..row },
-                None => {
-                    let mut answer = MdLabel::new(self.ctx.clone());
-                    answer.renderer.files = Arc::clone(&self.files);
-                    answer.renderer.link_resolver =
-                        Box::new(FileCacheLinkResolver::new(Arc::clone(&self.files), self.id));
-                    Row {
-                        view,
-                        answer,
-                        fold: Fold::default(),
-                        opened: HashSet::new(),
-                        trace: Rect::NOTHING,
+                None => self.row(view),
+            };
+            for step in &row.view.steps {
+                if let render::Step::Tool(tool) = step {
+                    if !tool.pictures.is_empty() && !row.shots.contains_key(&tool.id) {
+                        row.shots.insert(tool.id.clone(), self.label(SHOT_IMAGE));
                     }
                 }
-            };
+            }
             self.rows.push(row);
         }
         self.tasks = render::tasks(&self.buffer);
+    }
+
+    fn label(&self, image: f32) -> MdLabel {
+        let mut label = MdLabel::new(self.ctx.clone());
+        label.renderer.files = Arc::clone(&self.files);
+        label.renderer.link_resolver =
+            Box::new(FileCacheLinkResolver::new(Arc::clone(&self.files), self.id));
+        label.renderer.embeds = Box::new(ImageEmbedResolver::new(self.images.clone(), self.id));
+        label.renderer.image_cap = Some(image);
+        label
+    }
+
+    fn row(&self, view: TurnView) -> Row {
+        Row {
+            view,
+            prompt: self.label(PROMPT_IMAGE),
+            answer: self.label(ANSWER_IMAGE),
+            shots: HashMap::new(),
+            fold: Fold::default(),
+            opened: HashSet::new(),
+            area: Rect::NOTHING,
+            copied: 0.0,
+            trace: Rect::NOTHING,
+        }
+    }
+
+    fn draft(&self) -> &str {
+        &self.composer.renderer.buffer.current.text
+    }
+
+    fn write(&mut self, text: &str) {
+        self.composer.set_text(text);
+        let end = self
+            .composer
+            .renderer
+            .buffer
+            .current
+            .segs
+            .last_cursor_position();
+        self.composer.renderer.buffer.current.selection = (end, end);
+    }
+
+    fn mine(&self) -> Vec<String> {
+        let mine = |row: &&Row| !row.view.from_task && row.view.by == self.me;
+        let prompt = |row: &Row| row.view.prompt.clone();
+        self.rows.iter().filter(mine).map(prompt).collect()
+    }
+
+    fn recall(&mut self, back: bool) -> bool {
+        let mine = self.mine();
+        let at = |n: usize| mine.len().checked_sub(n + 1).map(|at| mine[at].clone());
+        let showing = self.recalled.and_then(at);
+        let unchanged = showing.as_deref() == Some(self.draft());
+        let next = match (back, self.recalled.filter(|_| unchanged)) {
+            (true, None) if self.draft().is_empty() => Some(0),
+            (true, Some(n)) => Some(n + 1),
+            (false, Some(0)) => {
+                self.recalled = None;
+                self.write("");
+                return true;
+            }
+            (false, Some(n)) => Some(n - 1),
+            _ => None,
+        };
+        let Some((n, prompt)) = next.and_then(|n| Some((n, at(n)?))) else {
+            return unchanged && back;
+        };
+        self.recalled = Some(n);
+        self.write(&prompt);
+        true
     }
 
     fn send(&mut self, text: String) {
@@ -185,6 +272,30 @@ impl Thread {
             self.error = Some("Choose a folder for turns to run in.".into());
             return;
         };
+        let now = chrono::Local::now().timestamp_millis();
+        let echo = self.row(TurnView {
+            id: Uuid::new_v4(),
+            by: self.me.clone(),
+            device: self.device.clone(),
+            prompt: text.clone(),
+            from_task: false,
+            delivered: None,
+            started: now,
+            ended: None,
+            last_activity: now,
+            model: None,
+            effort: self.prefs.effort.clone(),
+            permission: self.prefs.permission.clone(),
+            steps: Vec::new(),
+            answer: String::new(),
+        });
+        self.sending.push(echo);
+        self.recalled = None;
+        self.jump = true;
+        if self.editing.is_some() {
+            let draft = self.aside.take().unwrap_or_default();
+            self.write(&draft);
+        }
         let command = Command::Send {
             prompt: text,
             model: self.prefs.model.clone(),
@@ -212,10 +323,21 @@ impl Thread {
 
     fn edit(&mut self, turn: Uuid) {
         let Some(row) = self.rows.iter().find(|row| row.view.id == turn) else { return };
-        self.composer.set_text(&row.view.prompt);
+        let prompt = row.view.prompt.clone();
+        if self.editing.is_none() {
+            self.aside = Some(self.draft().to_string());
+        }
+        self.write(&prompt);
         self.editing = Some(turn);
+        self.recalled = None;
         let composer = self.salt.with("thread_composer");
         self.ctx.memory_mut(|m| m.request_focus(composer));
+    }
+
+    fn keep(&mut self) {
+        self.editing = None;
+        let draft = self.aside.take().unwrap_or_default();
+        self.write(&draft);
     }
 
     fn recover(&mut self) {
@@ -411,8 +533,11 @@ impl Thread {
                 Ok(Ran::Event(event)) => match *event {
                     Event::Line(line) => {
                         match &line.body {
-                            Body::Start { turn, .. } => {
+                            Body::Start { turn, from, .. } => {
                                 run.open.insert(*turn);
+                                if from.is_none() && !self.sending.is_empty() {
+                                    self.sending.remove(0);
+                                }
                             }
                             Body::End { turn, .. } => {
                                 run.open.remove(turn);
@@ -447,6 +572,10 @@ impl Thread {
             self.writing = None;
             if let Err(err) = result {
                 self.error = Some(err);
+            }
+            let unsent: Vec<String> = self.sending.drain(..).map(|row| row.view.prompt).collect();
+            if !unsent.is_empty() && self.draft().is_empty() {
+                self.write(&unsent.join("\n\n"));
             }
             self.recover();
         }
@@ -523,8 +652,17 @@ enum Host {
     },
 }
 
+fn message(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let body = text.trim_end();
+    let lead = body.len() - body.trim_start().len();
+    let from = body[..lead].rfind('\n').map_or(0, |at| at + 1);
+    body[from..].to_string()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum State {
+    Sending,
     Sent,
     Running,
     /// Never ended, and nothing is heard from it.

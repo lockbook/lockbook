@@ -1,10 +1,11 @@
 use crate::claude::{
-    self, Frame, Lifecycle, Picture, Running, Stream, TaskBegan, TaskEnded, Turned,
+    self, Frame, Lifecycle, Picture, Running, Shot, Stream, TaskBegan, TaskEnded, Turned,
 };
 use crate::{Error, Event, Me, Options, Writing, append, checkout, push, read, sync};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
+use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Origin, Outcome, TaskKind, TaskStatus};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -12,7 +13,7 @@ use std::future::pending;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
@@ -85,6 +86,7 @@ pub async fn host<S: Server, D: LocalDocuments>(
             stopping: None,
             passing: None,
             rewind: None,
+            answered: None,
             quiet_since: None,
             settling: false,
             closing: false,
@@ -220,6 +222,7 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     stopping: Option<Stopping>,
     passing: Option<Uuid>,
     rewind: Option<Uuid>,
+    answered: Option<Uuid>,
     quiet_since: Option<Instant>,
     settling: bool,
     closing: bool,
@@ -364,6 +367,20 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         if !self.checked {
             self.check().await?;
         }
+        let mut fork = None;
+        let mut lost = false;
+        let rewind = self.rewind.take();
+        if rewind.is_some() {
+            match self.open().is_empty() {
+                true => {
+                    self.rest().await;
+                    self.tasks_gone(TaskStatus::Stopped).await?;
+                }
+                false => self.kill().await?,
+            }
+            self.news.clear();
+            self.news_due = None;
+        }
         let quiet = self.open().is_empty() && self.tasks.is_empty();
         if self.running.is_some() && self.spawned != asked && quiet {
             self.rest().await;
@@ -372,11 +389,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Some(_) => self.spawned.clone(),
             None => asked,
         };
-
-        let mut fork = None;
-        let mut lost = false;
-        if let Some(to) = self.rewind.take().filter(|_| quiet) {
-            self.rest().await;
+        if let Some(to) = rewind {
             let at = match &self.native {
                 Some(native) => claude::before(&self.opts.sessions, native, to),
                 None => Some(None),
@@ -648,7 +661,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Ok(None) | Err(_) => return self.exited().await,
         };
         let frame = self.import.frame(&line);
-        if !matches!(frame, Frame::TaskBegan(_)) {
+        if !matches!(frame, Frame::TaskBegan(_) | Frame::Stream(_) | Frame::Other) {
             for task in std::mem::take(&mut self.listed) {
                 self.track(task).await?;
             }
@@ -666,7 +679,47 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Frame::Tasks(listed) => self.tasks_listed(listed).await,
             Frame::TaskEnded(ended) => self.task_reported(ended).await,
             Frame::Other => Ok(()),
+        }?;
+        for shot in self.import.shots() {
+            self.keep(shot).await?;
         }
+        Ok(())
+    }
+
+    async fn keep(&mut self, shot: Shot) -> Result<(), Error> {
+        let Some(turn) = self.owners.get(&shot.call).copied().or(self.current) else {
+            return Ok(());
+        };
+        let Ok(bytes) = base64::decode(&shot.data) else { return Ok(()) };
+        let Some(path) = self.kept(&bytes, shot.extension).await else { return Ok(()) };
+        let item = Item::Picture { call: shot.call, path };
+        self.write(Body::Item { turn, agent: None, item }).await
+    }
+
+    async fn kept(&self, bytes: &[u8], extension: &str) -> Option<String> {
+        let beside = self.lb.get_file_by_id(self.thread).await.ok()?.parent;
+        let imports = match self.child(beside, "imports").await {
+            Some(imports) => imports,
+            None => {
+                let made = self.lb.create_file("imports", &beside, FileType::Folder);
+                made.await.ok()?.id
+            }
+        };
+        let taken = self.lb.get_children(&imports).await.ok()?;
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis();
+        let name = (0..100)
+            .map(|n| match n {
+                0 => format!("thread_image_{at}.{extension}"),
+                n => format!("thread_image_{at}_{n}.{extension}"),
+            })
+            .find(|name| taken.iter().all(|file| file.name != *name))?;
+        let file = self.lb.create_file(&name, &imports, FileType::Document);
+        let file = file.await.ok()?;
+        self.lb.write_document(file.id, bytes).await.ok()?;
+        Some(format!("imports/{name}"))
     }
 
     async fn began(&mut self, session: String, cwd: String) -> Result<(), Error> {
@@ -740,6 +793,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             if let Item::Call { call, .. } | Item::Subagent { agent: call, .. } = &item {
                 self.owners.insert(call.clone(), turn);
             }
+            if agent.is_none() && matches!(item, Item::Said { .. }) {
+                self.answered = Some(turn);
+            }
             self.write(Body::Item { turn, agent, item }).await?;
         }
         Ok(())
@@ -790,8 +846,14 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             (true, _) if passed == Some(turn) && !asked(&turn) => (Outcome::Steered, None),
             (true, _) => (Outcome::Stopped, None),
             (false, false) => (Outcome::Done, None),
-            (false, true) => (Outcome::Failed, turned.text),
+            (false, true) => (Outcome::Failed, turned.text.clone()),
         };
+        if let (Outcome::Done, Some(text), false) =
+            (outcome, &turned.text, self.answered == Some(turn))
+        {
+            let item = Item::Said { text: text.trim().to_string(), model: String::new() };
+            self.write(Body::Item { turn, agent: None, item }).await?;
+        }
         self.end(turn, outcome, detail.clone()).await?;
         for message in turned.messages {
             if let Some(at) = self.waiting.iter().position(|turn| *turn == message) {
@@ -866,7 +928,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn task_reported(&mut self, ended: TaskEnded) -> Result<(), Error> {
         self.seen.remove(&ended.task);
         let Some(tracked) = self.tasks.get(&ended.task) else { return Ok(()) };
-        let (turn, call, runs) = (tracked.turn, tracked.call.clone(), tracked.runs);
+        let call = tracked.call.clone().or(ended.call.clone());
+        let (turn, runs) = (tracked.turn, tracked.runs);
         let came_out = match ended.status {
             TaskStatus::Failed => "failed",
             TaskStatus::Stopped => "was stopped",
@@ -881,9 +944,17 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             self.news.push(news);
             self.news_due = Some(Instant::now() + NEWS_GRACE);
         }
-        if let (true, Some(turn), Some(call)) = (ended.report, turn, call) {
-            let ok = ended.status == TaskStatus::Done;
-            let item = Item::Result { call, ok, detail: claude::report(&ended.summary) };
+        let ok = ended.status != TaskStatus::Failed;
+        let detail = match (ended.report, runs, &call) {
+            (true, _, _) => Some(claude::report(&ended.summary)),
+            (false, TaskKind::Command, Some(call)) => {
+                let output = ended.output.as_deref().map(claude::ending);
+                self.import.finished(call, &output.unwrap_or_default())
+            }
+            _ => None,
+        };
+        if let (Some(detail), Some(turn), Some(call)) = (detail, turn, call) {
+            let item = Item::Result { call, ok, detail };
             self.write(Body::Item { turn, agent: None, item }).await?;
         }
         let summary = claude::summary(&ended.summary).filter(|_| !ended.report);

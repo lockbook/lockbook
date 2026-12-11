@@ -15,6 +15,7 @@ use crate::Error;
 use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use uuid::Uuid;
 pub(crate) const HARNESS: &str = "claude_code";
 
 /// The most kept of a command's output, a patch, and anything else a result said.
+const SHOTS_MAX: usize = 4;
 const OUTPUT_MAX: usize = 2_000;
 const PATCH_MAX: usize = 4_000;
 const TEXT_MAX: usize = 1_000;
@@ -37,6 +39,13 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 
 pub(crate) struct Picture {
     pub media: &'static str,
+    pub data: String,
+}
+
+#[derive(PartialEq, Debug)]
+pub(crate) struct Shot {
+    pub call: String,
+    pub extension: &'static str,
     pub data: String,
 }
 
@@ -367,6 +376,7 @@ pub(crate) struct TaskEnded {
     pub status: TaskStatus,
     pub summary: String,
     pub report: bool,
+    pub output: Option<PathBuf>,
 }
 
 #[derive(PartialEq, Debug)]
@@ -386,6 +396,7 @@ pub(crate) struct Import {
     /// The folder the session works in, which paths are shown from.
     cwd: String,
     calls: HashMap<String, Called>,
+    shots: Vec<Shot>,
 }
 
 struct Called {
@@ -446,6 +457,9 @@ impl Import {
                     status,
                     summary: text("/summary").unwrap_or_default().to_string(),
                     report: frame.get("summary_is_report").and_then(Value::as_bool) == Some(true),
+                    output: text("/output_file")
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from),
                 })
             }
             (Some("command_lifecycle"), _) => {
@@ -561,6 +575,13 @@ impl Import {
             if own.get("status").and_then(Value::as_str) == Some("async_launched") {
                 continue;
             }
+            if ok && own.get("backgroundTaskId").is_some_and(Value::is_string) {
+                continue;
+            }
+            if agent.is_none() {
+                let shown = shown(call, block.get("content").unwrap_or(&Value::Null));
+                self.shots.extend(shown);
+            }
             let said = said(block.get("content").unwrap_or(&Value::Null));
             let detail = match self.calls.remove(call) {
                 Some(called) => self.detail(&called, ok, &said, own),
@@ -610,6 +631,17 @@ impl Import {
         }
     }
 
+    pub(crate) fn shots(&mut self) -> Vec<Shot> {
+        std::mem::take(&mut self.shots)
+    }
+
+    pub(crate) fn finished(&mut self, call: &str, output: &str) -> Option<Detail> {
+        let called = self.calls.remove(call)?;
+        let command = called.input.get("command").and_then(Value::as_str);
+        let (output, clipped) = tail(output, OUTPUT_MAX);
+        Some(Detail::Command { command: command.unwrap_or_default().to_string(), output, clipped })
+    }
+
     /// `path` from the folder the session works in, where it's inside it.
     fn inside(&self, path: &str) -> String {
         path.strip_prefix(&self.cwd)
@@ -618,6 +650,18 @@ impl Import {
             .unwrap_or(path)
             .to_string()
     }
+}
+
+pub(crate) fn ending(path: &Path) -> String {
+    let read = || {
+        let mut file = std::fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(4 * OUTPUT_MAX as u64)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        std::io::Result::Ok(bytes)
+    };
+    String::from_utf8_lossy(&read().unwrap_or_default()).into_owned()
 }
 
 pub(crate) fn report(summary: &str) -> Detail {
@@ -659,11 +703,11 @@ fn title(input: &Value) -> String {
     const KEYS: [&str; 10] = [
         "file_path",
         "notebook_path",
-        "path",
         "command",
         "pattern",
         "query",
         "url",
+        "path",
         "description",
         "prompt",
         "skill",
@@ -695,6 +739,25 @@ fn said(content: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+fn shown(call: &str, content: &Value) -> Vec<Shot> {
+    let parts = content.as_array().map(Vec::as_slice).unwrap_or_default();
+    let shot = |part: &Value| {
+        let text = |at: &str| part.pointer(at).and_then(Value::as_str);
+        if text("/type") != Some("image") || text("/source/type") != Some("base64") {
+            return None;
+        }
+        let extension = match text("/source/media_type")? {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            _ => return None,
+        };
+        Some(Shot { call: call.to_string(), extension, data: text("/source/data")?.to_string() })
+    };
+    parts.iter().filter_map(shot).take(SHOTS_MAX).collect()
 }
 
 /// The patch Claude Code reports for an edit, with the lines it added and took away.
@@ -1046,7 +1109,7 @@ mod tests {
 
         let ended = json!({"type": "system", "subtype": "task_notification", "task_id": "a1",
             "tool_use_id": "t2", "status": "completed", "summary": "It's in claim().",
-            "summary_is_report": true});
+            "summary_is_report": true, "output_file": "/tmp/a1.output"});
         assert_eq!(
             import.frame(&ended.to_string()),
             Frame::TaskEnded(TaskEnded {
@@ -1055,8 +1118,30 @@ mod tests {
                 status: TaskStatus::Done,
                 summary: "It's in claim().".into(),
                 report: true,
+                output: Some("/tmp/a1.output".into()),
             })
         );
+    }
+
+    #[test]
+    fn a_command_left_running_has_no_result_until_it_ends() {
+        let mut import = import();
+        let call = json!([{"type": "tool_use", "id": "t1", "name": "Bash",
+            "input": {"command": "cargo watch", "run_in_background": true}}]);
+        items(&mut import, assistant(None, call));
+        let launched = json!({"stdout": "", "stderr": "", "backgroundTaskId": "b1"});
+        let said = "Command running in background with ID: b1.";
+        let frame = result(None, "t1", said, false, launched).to_string();
+        assert_eq!(import.frame(&frame), Frame::Other);
+        assert_eq!(
+            import.finished("t1", "built\n"),
+            Some(Detail::Command {
+                command: "cargo watch".into(),
+                output: "built".into(),
+                clipped: false
+            })
+        );
+        assert_eq!(import.finished("t1", ""), None);
     }
 
     #[test]

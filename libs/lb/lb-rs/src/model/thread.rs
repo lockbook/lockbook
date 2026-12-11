@@ -141,9 +141,14 @@ pub enum TaskStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Item {
     /// Words for the reader.
-    Said { text: String, model: String },
+    Said {
+        text: String,
+        model: String,
+    },
     /// What it showed of its thinking.
-    Thought { text: String },
+    Thought {
+        text: String,
+    },
     /// A tool it called. Its [`Item::Result`] follows; a call left without one was cut short.
     Call {
         call: String,
@@ -153,9 +158,21 @@ pub enum Item {
         title: String,
     },
     /// How a call or a subagent came out.
-    Result { call: String, ok: bool, detail: Detail },
+    Result {
+        call: String,
+        ok: bool,
+        detail: Detail,
+    },
+    Picture {
+        call: String,
+        path: String,
+    },
     /// Work it handed to a subagent, whose own items carry `agent`.
-    Subagent { agent: String, title: String, prompt: String },
+    Subagent {
+        agent: String,
+        title: String,
+        prompt: String,
+    },
     /// The harness summarized the conversation so far to make room.
     Compacted {
         /// Tokens in context before it did.

@@ -110,7 +110,7 @@ pub struct Ended {
 pub enum Step {
     Thought(String),
     Said(String),
-    Tool(Tool),
+    Tool(Box<Tool>),
     /// Something that happened to the session, in a few words.
     Note(String),
 }
@@ -129,7 +129,16 @@ pub struct Tool {
     pub failed: bool,
     pub background: Option<TaskStatus>,
     pub prompt: Option<String>,
+    pub inner: Vec<String>,
+    pub pictures: Vec<String>,
     pub detail: Detail,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Part {
+    pub label: Option<&'static str>,
+    pub text: String,
+    pub prose: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -157,57 +166,123 @@ pub fn tasks(buffer: &Buffer) -> Vec<TaskView> {
 }
 
 impl Tool {
-    pub fn more(&self) -> Option<String> {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(prompt) = &self.prompt {
-            parts.push(prompt.trim().to_string());
-        }
-        let (body, clipped) = match &self.detail {
-            Detail::Text { text, clipped } => (text.as_str(), *clipped),
-            Detail::Diff { patch, clipped, .. } => (patch.as_str(), *clipped),
-            Detail::Command { output, clipped, .. } => (output.as_str(), *clipped),
-            Detail::None | Detail::Unknown => ("", false),
+    pub fn has_more(&self) -> bool {
+        let body = match &self.detail {
+            Detail::Text { text, .. } => text.as_str(),
+            Detail::Diff { patch, .. } => patch.as_str(),
+            Detail::Command { output, .. } => output.as_str(),
+            Detail::None | Detail::Unknown => "",
         };
+        !body.trim().is_empty()
+            || self.prompt.is_some()
+            || !self.inner.is_empty()
+            || self.whole().is_some()
+    }
+
+    fn whole(&self) -> Option<&str> {
         let whole = match &self.detail {
-            Detail::Command { command, .. } => command.as_str(),
+            Detail::Command { command, .. } if !command.is_empty() => command.as_str(),
             _ => self.target.as_str(),
         };
-        if whole.trim().contains('\n') || whole.chars().count() > 60 {
-            parts.insert(0, whole.trim().to_string());
+        let whole = whole.trim();
+        (whole.contains('\n') || whole.chars().count() > 60).then_some(whole)
+    }
+
+    pub fn more(&self) -> Vec<Part> {
+        let delegated = matches!(self.name.as_str(), "Task" | "Agent");
+        let part = |label, text: &str, prose| Part { label, text: text.trim_end().into(), prose };
+        let mut parts = Vec::new();
+        if let Some(whole) = self.whole() {
+            parts.push(part(None, whole, false));
         }
-        if clipped {
-            parts.push("Only the end of this was kept.".into());
+        if let Some(prompt) = &self.prompt {
+            parts.push(part(Some("Asked"), prompt.trim(), true));
         }
+        if !self.inner.is_empty() {
+            parts.push(part(Some("Did"), &self.inner.join("\n"), false));
+        }
+        let (body, clipped, kept_end) = match &self.detail {
+            Detail::Text { text, clipped } => (text.as_str(), *clipped, false),
+            Detail::Diff { patch, clipped, .. } => (patch.as_str(), *clipped, false),
+            Detail::Command { output, clipped, .. } => (output.as_str(), *clipped, true),
+            Detail::None | Detail::Unknown => ("", false, false),
+        };
         if !body.trim().is_empty() {
-            parts.push(body.trim_end().to_string());
+            let label = match (delegated, clipped, kept_end) {
+                (true, false, _) => Some("Reported"),
+                (true, true, _) => Some("Reported, in part"),
+                (false, true, true) => Some("The end of the output"),
+                (false, true, false) => Some("The start of it"),
+                (false, false, _) if !parts.is_empty() => Some("Output"),
+                (false, false, _) => None,
+            };
+            parts.push(part(label, body, delegated));
         }
-        match parts.is_empty() {
-            true => None,
-            false => Some(parts.join("\n\n")),
-        }
+        parts
     }
 
     /// What the call did, in a word, or is doing while its result is out.
-    pub fn verb(&self) -> &str {
-        let (done, doing) = match self.name.as_str() {
-            "Read" => ("Read", "Reading"),
-            "Edit" | "MultiEdit" | "NotebookEdit" => ("Edited", "Editing"),
-            "Write" => ("Wrote", "Writing"),
-            "Bash" => ("Ran", "Running"),
-            "Grep" | "WebSearch" => ("Searched", "Searching"),
-            "Glob" => ("Listed", "Listing"),
-            "WebFetch" => ("Fetched", "Fetching"),
-            "Agent" | "Task" => ("Delegated", "Delegating"),
-            "Skill" => ("Used", "Using"),
-            "TodoWrite" => ("Updated todos", "Updating todos"),
-            name => (name, name),
+    pub fn verb(&self) -> String {
+        self.word(self.done)
+    }
+
+    pub fn verb_after(&self) -> String {
+        self.word(true)
+    }
+
+    fn word(&self, done: bool) -> String {
+        let (done_word, doing, to) = match self.name.as_str() {
+            "Read" => ("Read", "Reading", "read"),
+            "Edit" | "MultiEdit" | "NotebookEdit" => ("Edited", "Editing", "edit"),
+            "Write" => ("Wrote", "Writing", "write"),
+            "Bash" => ("Ran", "Running", "run"),
+            "Grep" | "WebSearch" => ("Searched", "Searching", "search"),
+            "Glob" => ("Listed", "Listing", "list"),
+            "WebFetch" => ("Fetched", "Fetching", "fetch"),
+            "Agent" | "Task" => ("Delegated", "Delegating", "delegate"),
+            "Skill" => ("Used", "Using", "use"),
+            "TodoWrite" => return "Updated todos".into(),
+            "ToolSearch" => return "Looked up tools".into(),
+            name => return plain(name),
         };
-        if self.done && !self.behind() { done } else { doing }
+        let ran = matches!(self.name.as_str(), "Bash" | "Agent" | "Task");
+        match (done && !self.behind(), self.failed) {
+            (false, _) => doing.into(),
+            (true, true) if self.refused() => format!("Not allowed to {to}"),
+            (true, true) if !ran => format!("Couldn't {to}"),
+            (true, _) => done_word.into(),
+        }
+    }
+
+    pub fn refused(&self) -> bool {
+        let said = match &self.detail {
+            Detail::Text { text, .. } => text.as_str(),
+            Detail::Command { output, .. } => output.as_str(),
+            _ => "",
+        };
+        self.failed && said.contains("haven't granted it yet")
     }
 
     pub fn behind(&self) -> bool {
         self.background == Some(TaskStatus::Running)
     }
+}
+
+fn plain(name: &str) -> String {
+    let last = name.rsplit("__").next().unwrap_or(name);
+    let mut words = String::new();
+    for (at, letter) in last.chars().enumerate() {
+        match letter {
+            '_' | '-' => words.push(' '),
+            letter if letter.is_uppercase() && at > 0 => {
+                words.push(' ');
+                words.extend(letter.to_lowercase());
+            }
+            letter if at == 0 => words.extend(letter.to_uppercase()),
+            letter => words.push(letter),
+        }
+    }
+    words
 }
 
 /// Every turn of the thread, in the order they began.
@@ -241,10 +316,13 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
         .collect();
     let mut answered: Vec<bool> = vec![false; views.len()];
     for line in buffer.lines() {
-        // a subagent's work stays behind the step that began it
-        let Body::Item { turn, agent: None, item } = &line.body else { continue };
+        let Body::Item { turn, agent, item } = &line.body else { continue };
         let Some(at) = views.iter().position(|view| view.id == *turn) else { continue };
-        answered[at] |= follow(&mut views[at], item, answered[at]);
+        match agent {
+            None => answered[at] |= follow(&mut views[at], item, answered[at]),
+            // a subagent's work stays behind the step that began it
+            Some(agent) => within(&mut views[at], agent, item),
+        }
     }
     for task in buffer.tasks() {
         let Some(call) = task.call else { continue };
@@ -254,6 +332,7 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
                 && tool.id == call
             {
                 tool.background = Some(task.status);
+                tool.done |= task.status != TaskStatus::Running;
             }
         }
     }
@@ -277,10 +356,35 @@ pub fn turns(buffer: &Buffer) -> Vec<TurnView> {
     views
 }
 
+fn within(view: &mut TurnView, agent: &str, item: &thread::Item) {
+    let thread::Item::Call { name, title, .. } = item else { return };
+    let call = Tool {
+        id: String::new(),
+        name: name.clone(),
+        target: title.clone(),
+        added: None,
+        removed: None,
+        done: true,
+        failed: false,
+        background: None,
+        prompt: None,
+        inner: Vec::new(),
+        pictures: Vec::new(),
+        detail: Detail::None,
+    };
+    for step in &mut view.steps {
+        if let Step::Tool(tool) = step
+            && tool.id == agent
+        {
+            tool.inner.push(format!("{} {}", call.verb(), call.target));
+        }
+    }
+}
+
 /// Adds what `item` shows to `view`. Returns whether the item named the model that answered.
 fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
     let tool = |id: &str, name: &str, target: &str| {
-        Step::Tool(Tool {
+        Step::Tool(Box::new(Tool {
             id: id.to_string(),
             name: name.to_string(),
             target: target.to_string(),
@@ -290,16 +394,18 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
             failed: false,
             background: None,
             prompt: None,
+            inner: Vec::new(),
+            pictures: Vec::new(),
             detail: Detail::None,
-        })
+        }))
     };
     match item {
         thread::Item::Said { text, model } => {
-            if !answered {
+            if !answered && !model.is_empty() {
                 view.model = Some(model.clone());
             }
             view.steps.push(Step::Said(text.clone()));
-            return true;
+            return !model.is_empty();
         }
         thread::Item::Thought { text } => view.steps.push(Step::Thought(text.clone())),
         thread::Item::Call { call, name, title } => view.steps.push(tool(call, name, title)),
@@ -322,6 +428,15 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
                         tool.added = Some(*added);
                         tool.removed = Some(*removed).filter(|removed| *removed > 0);
                     }
+                }
+            }
+        }
+        thread::Item::Picture { call, path } => {
+            for step in &mut view.steps {
+                if let Step::Tool(tool) = step
+                    && tool.id == *call
+                {
+                    tool.pictures.push(path.clone());
                 }
             }
         }
@@ -455,7 +570,7 @@ mod tests {
         assert_eq!(view.ended.as_ref().map(|e| e.at - view.started), Some(72_000));
         let tool = |id: &str, name: &str, target: &str, added, removed, done| {
             let detail = if id == "t2" { diff.clone() } else { Detail::None };
-            Step::Tool(Tool {
+            Step::Tool(Box::new(Tool {
                 id: id.into(),
                 name: name.into(),
                 target: target.into(),
@@ -465,8 +580,10 @@ mod tests {
                 failed: false,
                 background: None,
                 prompt: None,
+                inner: Vec::new(),
+                pictures: Vec::new(),
                 detail,
-            })
+            }))
         };
         assert_eq!(
             view.steps,
@@ -479,7 +596,7 @@ mod tests {
                 Step::Note("Summarized the conversation to make room".into()),
             ]
         );
-        let verbs: Vec<&str> = view
+        let verbs: Vec<String> = view
             .steps
             .iter()
             .filter_map(|step| match step {
@@ -525,18 +642,86 @@ mod tests {
         }
         let running = turns(&buffer);
         let Step::Tool(tool) = &running[0].steps[0] else { panic!("not a tool") };
-        assert_eq!((tool.verb(), tool.behind()), ("Running", true));
+        assert_eq!((tool.verb().as_str(), tool.behind()), ("Running", true));
         assert_eq!(running[0].delivered, Some(0));
         assert_eq!(tasks(&buffer)[0].status, TaskStatus::Running);
 
         buffer.push(line(task(TaskStatus::Done)));
         let done = turns(&buffer);
         let Step::Tool(tool) = &done[0].steps[0] else { panic!("not a tool") };
-        assert_eq!((tool.verb(), tool.behind()), ("Ran", false));
+        assert_eq!((tool.verb().as_str(), tool.behind()), ("Ran", false));
         assert_eq!(
             items(&line(task(TaskStatus::Done))),
             vec![Item::Note("Background task \"cargo watch\" finished".into())]
         );
+    }
+
+    #[test]
+    fn a_call_opens_to_what_it_was_asked_what_it_did_and_what_came_back() {
+        let turn = Uuid::new_v4();
+        let mut buffer = Buffer::default();
+        let start = Body::Start {
+            turn,
+            prompt: "look around".into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        };
+        let handed = thread::Item::Subagent {
+            agent: "a1".into(),
+            title: "survey".into(),
+            prompt: "List what's here.".into(),
+        };
+        let report = Detail::Text { text: "Two files.".into(), clipped: false };
+        let refusal = Detail::Text {
+            text: "Claude requested permissions to write to x, but you haven't granted it yet."
+                .into(),
+            clipped: false,
+        };
+        let result =
+            |call: &str, ok, detail| thread::Item::Result { call: call.into(), ok, detail };
+        let inside = Some("a1".to_string());
+        for body in [
+            start,
+            Body::Item { turn, agent: None, item: handed },
+            Body::Item { turn, agent: inside.clone(), item: call("i1", "Glob", "**/*.rs") },
+            Body::Item { turn, agent: inside, item: call("i2", "Read", "src/lib.rs") },
+            Body::Item { turn, agent: None, item: result("a1", true, report) },
+            Body::Item { turn, agent: None, item: call("t1", "Write", "x") },
+            Body::Item { turn, agent: None, item: result("t1", false, refusal) },
+            Body::Item { turn, agent: None, item: call("t2", "Read", "missing") },
+            Body::Item { turn, agent: None, item: result("t2", false, Detail::None) },
+            Body::Item { turn, agent: None, item: call("t3", "mcp__notes__add_page", "") },
+            Body::Item { turn, agent: None, item: call("t4", "ExitPlanMode", "") },
+        ] {
+            buffer.push(line(body));
+        }
+        let views = turns(&buffer);
+        let tools: Vec<&Tool> = views[0]
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Tool(tool) => Some(&**tool),
+                _ => None,
+            })
+            .collect();
+        let verbs: Vec<String> = tools.iter().map(|tool| tool.verb()).collect();
+        assert_eq!(
+            verbs,
+            ["Delegated", "Not allowed to write", "Couldn't read", "Add page", "Exit plan mode"]
+        );
+        let part = |label, text: &str, prose| Part { label, text: text.into(), prose };
+        assert_eq!(
+            tools[0].more(),
+            vec![
+                part(Some("Asked"), "List what's here.", true),
+                part(Some("Did"), "Listed **/*.rs\nRead src/lib.rs", false),
+                part(Some("Reported"), "Two files.", true),
+            ]
+        );
+        assert!(tools[1].has_more() && !tools[2].has_more());
     }
 
     #[test]

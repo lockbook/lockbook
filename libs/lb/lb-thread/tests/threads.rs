@@ -590,6 +590,93 @@ async fn work_left_running_is_followed_and_begins_a_turn_when_it_ends() {
     assert!(turns[1].prompt.contains("ls in the background"), "{}", turns[1].prompt);
     assert_eq!(answers(&buffer).last(), Some(&"noticed: ls in the background"));
     assert!(turns[0].end.unwrap().0.ts <= tasks[0].updated, "the turn ended first");
+
+    let results: Vec<&Item> = items(&buffer)
+        .into_iter()
+        .filter(|item| matches!(item, Item::Result { .. }))
+        .collect();
+    let printed = Detail::Command {
+        command: "ls".into(),
+        output: "notes.txt\n\n[exited with code 0]".into(),
+        clipped: false,
+    };
+    assert_eq!(
+        results,
+        [&Item::Result { call: "toolu_1".into(), ok: true, detail: printed }],
+        "the call's result is what the command printed, not word that it was left running"
+    );
+}
+
+#[tokio::test]
+async fn a_picture_a_call_returns_is_kept_beside_the_thread() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    assert_eq!(say(&lb, id, "shot please", &opts).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    let pictures: Vec<(&str, &str)> = items(&buffer)
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Picture { call, path } => Some((call.as_str(), path.as_str())),
+            _ => None,
+        })
+        .collect();
+    let [(call, path)] = pictures[..] else { panic!("one picture: {pictures:?}") };
+    assert_eq!(call, "toolu_1");
+
+    let name = path
+        .strip_prefix("imports/")
+        .expect("it's among the thread's imports");
+    let beside = lb.get_file_by_id(id).await.unwrap().parent;
+    let siblings = lb.get_children(&beside).await.unwrap();
+    let imports = siblings.iter().find(|file| file.name == "imports").unwrap();
+    let kept = lb.get_children(&imports.id).await.unwrap();
+    let file = kept.iter().find(|file| file.name == name).unwrap();
+    let bytes = lb.read_document(file.id).await.unwrap();
+    assert!(bytes.starts_with(b"\x89PNG"));
+}
+
+#[tokio::test]
+async fn a_command_of_claude_codes_own_answers_with_what_it_printed() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    assert_eq!(say(&lb, id, "/context", &opts).await.unwrap(), Outcome::Done);
+    assert_eq!(say(&lb, id, "hello", &opts).await.unwrap(), Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["## Context Usage\n\n12k of 200k", "heard 1 earlier: hello"]);
+}
+
+#[tokio::test]
+async fn going_back_stops_what_is_running_first() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands.send(message("first")).unwrap();
+        line(&mut events, "the first ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(message("bg:60000 second")).unwrap();
+        let second =
+            line(&mut events, "the second ends", |body| matches!(body, Body::End { .. })).await;
+        commands
+            .send(Command::Rewind(second.body.turn().unwrap()))
+            .unwrap();
+        commands.send(message("second, again")).unwrap();
+        commands.send(Command::Settle).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(
+        standing(&buffer),
+        ["heard 0 earlier: first", "heard 1 earlier: second, again"],
+        "the message was replaced though work was running behind it"
+    );
+    let stopped = |task: &lb_rs::model::thread::Task| task.status == TaskStatus::Stopped;
+    assert!(buffer.tasks().iter().all(stopped));
 }
 
 #[tokio::test]

@@ -112,6 +112,7 @@ pub fn seed(buffer: &Buffer) -> String {
                 Item::Compacted { .. }
                 | Item::Thought { .. }
                 | Item::Call { .. }
+                | Item::Picture { .. }
                 | Item::Unknown => {}
             }
         }

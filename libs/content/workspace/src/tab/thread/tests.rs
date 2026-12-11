@@ -456,6 +456,143 @@ fn a_message_runs_a_turn_and_its_answer_arrives() {
     assert!(!thread.working());
 }
 
+fn key(key: egui::Key) -> egui::Event {
+    let modifiers = egui::Modifiers::NONE;
+    egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+}
+
+#[test]
+fn the_message_box_takes_keys_as_claude_code_does() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.frame();
+    t.frame();
+    t.frame_with(vec![egui::Event::Text("hello".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    let thread_now = thread(&mut t);
+    assert_eq!(thread_now.draft(), "");
+    assert_eq!(
+        thread_now.rows.len() + thread_now.sending.len(),
+        1,
+        "the message shows from the moment it's sent"
+    );
+    until(&mut t, "the first ends", |thread| all_ended(thread, 1));
+    assert!(thread(&mut t).sending.is_empty());
+
+    t.frame_with(vec![key(egui::Key::ArrowUp)]);
+    assert_eq!(thread(&mut t).draft(), "hello", "up brings back what was sent");
+    t.frame_with(vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(thread(&mut t).draft(), "");
+
+    t.frame_with(vec![egui::Event::Text("sleep:20000 long".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    until(&mut t, "the second is underway", |thread| {
+        thread
+            .rows
+            .get(1)
+            .is_some_and(|row| !row.view.steps.is_empty())
+    });
+    t.frame_with(vec![key(egui::Key::Escape)]);
+    until(&mut t, "the second ends", |thread| all_ended(thread, 2));
+    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Done), Some(Outcome::Stopped)]);
+}
+
+#[test]
+fn a_message_no_session_took_returns_to_the_box() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    let locks = std::env::temp_dir().join("lockbook-threads");
+    std::fs::create_dir_all(&locks).unwrap();
+    let held = std::fs::File::create(locks.join(format!("{id}.lock"))).unwrap();
+    held.lock().unwrap();
+
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the session gives up", |thread| thread.run.is_none());
+    let thread = thread(&mut t);
+    assert!(thread.error.is_some());
+    assert!(thread.rows.is_empty() && thread.sending.is_empty());
+    assert_eq!(thread.draft(), "hello");
+}
+
+#[test]
+fn a_command_of_claude_codes_own_is_answered_with_what_it_printed() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("/context".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert!(thread.rows[0].view.answer.starts_with("## Context Usage"));
+    assert!(thread.rows[0].view.delivered.is_some());
+}
+
+#[test]
+fn a_message_with_markup_gets_a_plate_as_wide_as_its_line() {
+    let turn = Uuid::new_v4();
+    let mut buffer = Buffer::default();
+    let prompt = "Run `seq 1 60` with Bash, then reply with the single word done.";
+    buffer.push(line(0, "travis", ask(turn, prompt)));
+    buffer.push(line(1, "travis", Body::End { turn, outcome: Outcome::Done, detail: None }));
+    let Some((mut t, _)) = open(&buffer) else { return };
+    t.frame();
+    t.frame();
+    let wide = thread(&mut t).rows[0].prompt.rendered_width();
+    assert!(wide > 200.0, "the plate would stop {wide} points in, at the first run of the line");
+}
+
+#[test]
+fn a_picture_in_the_message_box_shows_small() {
+    use crate::tab::markdown_editor::widget::utils::wrap_layout::FragmentContent;
+    use crate::widgets::image_cache::encode_png as png;
+    use lb_rs::model::file_metadata::FileType;
+
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let root = t.ws.core.get_root().unwrap().id;
+    let shot =
+        t.ws.create_file_at(root, "shot.png", FileType::Document, false)
+            .unwrap();
+    let picture = egui::ColorImage::filled([300, 600], egui::Color32::RED);
+    t.ws.core
+        .write_document(shot.id, &png(&picture).unwrap())
+        .unwrap();
+    thread(&mut t).write("![shot](shot.png)");
+
+    let drawn = |thread: &Thread| {
+        let fragments = thread.composer.renderer.fragments.iter();
+        let mut embeds = fragments.filter(|f| matches!(f.content, FragmentContent::Embed { .. }));
+        embeds.next().map(|f| f.rect)
+    };
+    until(&mut t, "the picture shows in its own shape", |thread| {
+        drawn(thread).is_some_and(|rect| (rect.height() / rect.width() - 2.0).abs() < 0.05)
+    });
+    let rect = drawn(thread(&mut t)).unwrap();
+    assert!(rect.height() <= COMPOSER_IMAGE, "{rect:?}");
+}
+
+#[test]
+fn a_picture_a_call_returns_shows_under_the_call() {
+    use crate::tab::markdown_editor::widget::utils::wrap_layout::FragmentContent;
+
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("shot please".into());
+    until(&mut t, "the turn ends", |thread| ended(thread) == [Some(Outcome::Done)]);
+    thread(&mut t).rows[0].fold.chosen = Some(true);
+
+    let drawn = |thread: &Thread| {
+        let shots = thread.rows[0].shots.values().next()?;
+        let fragments = shots.renderer.fragments.iter();
+        let mut embeds = fragments.filter(|f| matches!(f.content, FragmentContent::Embed { .. }));
+        embeds.next().map(|f| f.rect)
+    };
+    until(&mut t, "the picture shows in its own shape", |thread| {
+        drawn(thread).is_some_and(|rect| (rect.width() / rect.height() - 2.0).abs() < 0.05)
+    });
+    let rect = drawn(thread(&mut t)).unwrap();
+    assert!(rect.height() <= SHOT_IMAGE, "{rect:?}");
+}
+
+#[test]
+fn a_message_is_sent_as_typed_less_the_blank_lines_around_it() {
+    assert_eq!(message("\n \n    indented\r\n\tline2\n\n"), "    indented\n\tline2");
+    assert_eq!(message("  hello  "), "  hello");
+}
+
 #[test]
 fn a_queued_message_can_be_sent_now_or_removed() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
@@ -495,9 +632,14 @@ fn editing_a_message_replaces_it_and_what_followed() {
     until(&mut t, "the third ends", |thread| all_ended(thread, 3));
 
     let second = thread(&mut t).rows[1].view.id;
+    thread(&mut t).composer.set_text("half a thought");
     thread(&mut t).edit(second);
-    assert_eq!(thread(&mut t).composer.renderer.buffer.current.text, "second");
+    assert_eq!(thread(&mut t).draft(), "second");
+    thread(&mut t).keep();
+    assert_eq!(thread(&mut t).draft(), "half a thought", "leaving the edit brings the draft back");
+    thread(&mut t).edit(second);
     thread(&mut t).send("second, again".into());
+    assert_eq!(thread(&mut t).draft(), "half a thought", "and so does sending it");
     until(&mut t, "the edit is answered", |thread| {
         all_ended(thread, 2) && thread.rows[1].view.id != second
     });

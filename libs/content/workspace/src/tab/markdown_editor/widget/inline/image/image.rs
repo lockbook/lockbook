@@ -100,9 +100,9 @@ impl<'ast> MdRender {
         // satisfy the margin (initial frames before viewport is known,
         // zero-height containers), the image collapses to 0 rather than
         // letting negative dimensions corrupt the surrounding block layout.
-        let image_max_size = (Vec2::new(self.width, self.viewport_height)
-            - Vec2::splat(self.layout.margin))
-        .max(Vec2::ZERO);
+        let tall = self.image_cap.unwrap_or(self.viewport_height);
+        let image_max_size =
+            (Vec2::new(self.width, tall) - Vec2::splat(self.layout.margin)).max(Vec2::ZERO);
 
         // Texture dims are device pixels; the layout works in logical points.
         // Convert so a Retina screenshot (ppp 2) isn't shown at 2x real size.
