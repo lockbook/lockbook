@@ -1237,7 +1237,7 @@ impl Editor {
             layout.max_width = persistence.get_column_width();
         }
 
-        let client = crate::egress::http_client();
+        let client: HttpClient = Default::default();
         let ws_seq = crate::seq::ws_seq(&ctx);
         // the external URL's origin, as lb-rs writes it for this account
         let open_origin = core.get_file_link_url(file_id).ok().and_then(|url| {

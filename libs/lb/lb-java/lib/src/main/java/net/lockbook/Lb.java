@@ -8,6 +8,7 @@ public class Lb {
     public static long eventsReceiver = 0;
 
 
+    public static native void initTls(Object context);
     public static native void init(String path) throws LbError;
     public static native String getDebugInfo() throws LbError;
 
