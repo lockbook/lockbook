@@ -2,11 +2,12 @@
 //! across Notes, Drawings, PDFs, Images, and Folder / Recents / Shared tabs.
 //!
 //! Combines clickable breadcrumbs (with the real Lockbook logo for Root), a
-//! collaborator & info popover anchored to an overlapping avatar stack (ready
-//! for live presence indicators), Pin toggle (files & folders), persisted `Aa`
-//! formatting bar toggle, active `Source ×` exit pill, `Outline` toggle (when
-//! headings exist), and a unified `•••` trigger that opens the searchable
-//! contextual Action Panel (`⌘K`).
+//! collaborator & info popover anchored to a calm `USERS` (+ count) trigger
+//! when offline or an overlapping `O1` live presence ring stack when peers are
+//! active, Pin toggle (files & folders), persisted `Aa` formatting bar toggle,
+//! active `Source ×` exit pill, `Outline` toggle (when headings exist), and a
+//! unified `•••` trigger that opens the searchable contextual Action Panel
+//! (`⌘K`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -425,50 +426,70 @@ pub fn show(
         }
     }
 
-    // 6) Collaborator Avatar Stack (`O1 · Live Ring Stack` when live peers are active) / Share button + Info Popover.
+    // 6) Collaborator / Presence trigger + Info Popover.
+    //    Bright colored avatar circles (`O1 · Live Ring Stack`) are reserved
+    //    exclusively for live peers; shared-but-offline items show a calm ghost
+    //    `USERS` + count pill matching `[ 📎 N ]` Attachments and `[ 💬 N ]` Comments.
     let mut popover_anchor: Option<Pos2> = None;
     let mut popover_trigger: Option<Rect> = None;
     if let Some(id) = meta.id.filter(|_| !meta.is_root && !meta.is_archived) {
         let open = is_info_popover_open(ui.ctx(), id);
-        let (slot, resp) = if !meta.live_peers.is_empty() {
-            let live_refs: Vec<&lb::model::api::PeerPresence> = meta.live_peers.iter().collect();
-            let avatars = ds::presence_avatars(&live_refs);
-            let stack_w = (ds::presence_ring_stack_width(9.5, avatars.len()) + 12.0).max(BAR_BTN_H);
-            let slot = Rect::from_center_size(
-                pos2(right_x - stack_w * 0.5, cy),
-                vec2(stack_w, BAR_BTN_H),
-            );
-            let resp = ui.interact(slot, ui.make_persistent_id("obj_live_ring_stack"), Sense::click());
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let (slot, resp) = match resolve_share_trigger(meta.live_peers.len(), meta.people.len()) {
+            ShareTriggerKind::LivePresence => {
+                let live_refs: Vec<&lb::model::api::PeerPresence> =
+                    meta.live_peers.iter().collect();
+                let avatars = ds::presence_avatars(&live_refs);
+                let stack_w =
+                    (ds::presence_ring_stack_width(9.5, avatars.len()) + 12.0).max(BAR_BTN_H);
+                let slot = Rect::from_center_size(
+                    pos2(right_x - stack_w * 0.5, cy),
+                    vec2(stack_w, BAR_BTN_H),
+                );
+                let resp = ui.interact(
+                    slot,
+                    ui.make_persistent_id("obj_live_ring_stack"),
+                    Sense::click(),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let bg_active = open || resp.hovered();
+                if bg_active {
+                    let r = ds.el().corner.control_radius(slot.height()).round() as u8;
+                    ui.painter()
+                        .rect_filled(slot, CornerRadius::same(r), ds.cs.neutral.ui_bg_hover());
+                }
+                let ground = if bg_active {
+                    ds.cs.neutral.ui_bg_hover()
+                } else {
+                    ds.cs.neutral.app_bg()
+                };
+                let _ = ds::paint_presence_ring_stack(
+                    ui,
+                    ds,
+                    slot.right() - 6.0,
+                    slot.center().y,
+                    9.5,
+                    &avatars,
+                    ground,
+                    None,
+                );
+                let tip = avatars
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{} · {}",
+                            p.username,
+                            if p.editing { "Editing" } else { "Viewing" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
+                right_x = slot.left() - gap;
+                (slot, resp)
             }
-            let bg_active = open || resp.hovered();
-            if bg_active {
-                let r = ds.el().corner.control_radius(slot.height()).round() as u8;
-                ui.painter()
-                    .rect_filled(slot, CornerRadius::same(r), ds.cs.neutral.ui_bg_hover());
-            }
-            let ground = if bg_active { ds.cs.neutral.ui_bg_hover() } else { ds.cs.neutral.app_bg() };
-            let _ = ds::paint_presence_ring_stack(
-                ui,
-                ds,
-                slot.right() - 6.0,
-                slot.center().y,
-                9.5,
-                &avatars,
-                ground,
-                None,
-            );
-            let tip = avatars
-                .iter()
-                .map(|p| format!("{} · {}", p.username, if p.editing { "Editing" } else { "Viewing" }))
-                .collect::<Vec<_>>()
-                .join("\n");
-            ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
-            right_x = slot.left() - gap;
-            (slot, resp)
-        } else if meta.people.is_empty() {
-            show_bar_button(
+            ShareTriggerKind::Unshared { tooltip } => show_bar_button(
                 ui,
                 ds,
                 &mut right_x,
@@ -481,20 +502,26 @@ pub fn show(
                     .selected(open)
                     .icon_morph(true)
                     .id(ui.make_persistent_id("obj_share_info_btn")),
-                "Share & info",
+                tooltip,
                 None,
-            )
-        } else {
-            let shown = meta.people.len().min(3);
-            let stack_w = (19.0 + (shown.saturating_sub(1) as f32) * 14.0 + 12.0).max(BAR_BTN_H);
-            let slot = Rect::from_center_size(
-                pos2(right_x - stack_w * 0.5, cy),
-                vec2(stack_w, BAR_BTN_H),
-            );
-            let resp = avatar_stack_btn(ui, ds, slot, &meta.people, open);
-            ds::show_tooltip(ui.ctx(), ds, &resp, "Collaborators & info", None);
-            right_x = slot.left() - gap;
-            (slot, resp)
+            ),
+            ShareTriggerKind::SharedQuiet { label, tooltip } => show_bar_button(
+                ui,
+                ds,
+                &mut right_x,
+                cy,
+                gap,
+                Button::ghost(&ds.cs, &label)
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Canvas)
+                    .icon(phosphor::USERS)
+                    .selected(open)
+                    .icon_morph(true)
+                    .id(ui.make_persistent_id("obj_share_info_btn")),
+                &tooltip,
+                None,
+            ),
         };
         if activated(&resp) {
             crate::components::domain::attachments::close_popover(ui.ctx());
@@ -935,6 +962,33 @@ fn show_bar_button(
     (slot, resp)
 }
 
+/// Visual mode for the Object Bar's Share / Collaborators / Presence trigger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShareTriggerKind {
+    /// Active peers viewing or editing right now → bright `O1` Live Ring Stack.
+    LivePresence,
+    /// Shared with collaborators, nobody live right now → calm ghost `USERS` + count pill.
+    SharedQuiet { label: String, tooltip: String },
+    /// Unshared, nobody live → quiet icon-only ghost `USERS` button.
+    Unshared { tooltip: &'static str },
+}
+
+fn resolve_share_trigger(live_peer_count: usize, collaborator_count: usize) -> ShareTriggerKind {
+    if live_peer_count > 0 {
+        ShareTriggerKind::LivePresence
+    } else if collaborator_count == 0 {
+        ShareTriggerKind::Unshared { tooltip: "Share & info" }
+    } else {
+        let tooltip = if collaborator_count == 1 {
+            "Shared with 1 person · Info".to_string()
+        } else {
+            format!("Shared with {collaborator_count} people · Info")
+        };
+        ShareTriggerKind::SharedQuiet { label: collaborator_count.to_string(), tooltip }
+    }
+}
+
+#[allow(dead_code)]
 fn avatar_colors(ds: &DesktopDs, name: &str) -> (Color32, Color32) {
     let scale = ds.cs.scale(ds::peer_hue(name));
     (scale.solid(), scale.on_solid)
@@ -943,60 +997,6 @@ fn avatar_colors(ds: &DesktopDs, name: &str) -> (Color32, Color32) {
 #[cfg(test)]
 fn avatar_color(ds: &DesktopDs, name: &str) -> Color32 {
     avatar_colors(ds, name).0
-}
-
-fn paint_avatar_circle(
-    ui: &Ui, ds: &DesktopDs, center: Pos2, radius: f32, username: &str,
-) {
-    let (bg, fg) = avatar_colors(ds, username);
-    ui.painter().circle_filled(center, radius, bg);
-    ui.painter()
-        .circle_stroke(center, radius, Stroke::new(1.5, ds.cs.neutral.app_bg()));
-    let initial: String = username
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".into());
-    let (sh, m) = prepare_custom(
-        ui.ctx(),
-        &initial,
-        radius * 1.05,
-        radius * 1.3,
-        Weight::Strong,
-        fg,
-        radius * 2.0,
-        1,
-        false,
-        false,
-    );
-    paint_on_baseline(
-        ui.painter(),
-        sh,
-        m,
-        center.x - m.box_rect.width() * 0.5,
-        center.y + m.ascender_h * 0.5,
-    );
-}
-
-fn avatar_stack_btn(
-    ui: &mut Ui, ds: &DesktopDs, slot: Rect, people: &[SharePerson], open: bool,
-) -> egui::Response {
-    let resp = ui.interact(slot, ui.make_persistent_id("obj_avatar_stack"), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if open || resp.hovered() {
-        let r = ds.el().corner.control_radius(slot.height()).round() as u8;
-        ui.painter()
-            .rect_filled(slot, CornerRadius::same(r), ds.cs.neutral.ui_bg_hover());
-    }
-    let r = 9.5;
-    let mut cx = slot.left() + r + 6.0;
-    for person in people.iter().take(3) {
-        paint_avatar_circle(ui, ds, pos2(cx, slot.center().y), r, &person.username);
-        cx += 14.0;
-    }
-    resp
 }
 
 // ---------------------------------------------------------------------------
@@ -3076,5 +3076,36 @@ mod tests {
                 "Yellow avatar solid must use dark on_solid ink, never hardcoded WHITE"
             );
         }
+    }
+
+    #[test]
+    fn share_trigger_reserves_colored_presence_stack_for_live_peers_only() {
+        // Unshared, nobody live → quiet icon-only button.
+        assert_eq!(
+            resolve_share_trigger(0, 0),
+            ShareTriggerKind::Unshared { tooltip: "Share & info" }
+        );
+
+        // Shared with 1 collaborator, nobody live → calm ghost count button, never live stack.
+        assert_eq!(
+            resolve_share_trigger(0, 1),
+            ShareTriggerKind::SharedQuiet {
+                label: "1".into(),
+                tooltip: "Shared with 1 person · Info".into(),
+            }
+        );
+
+        // Shared with multiple collaborators, nobody live → calm ghost count button.
+        assert_eq!(
+            resolve_share_trigger(0, 3),
+            ShareTriggerKind::SharedQuiet {
+                label: "3".into(),
+                tooltip: "Shared with 3 people · Info".into(),
+            }
+        );
+
+        // Live peers present → colored O1 Live Ring Stack (whether or not static list is larger).
+        assert_eq!(resolve_share_trigger(1, 0), ShareTriggerKind::LivePresence);
+        assert_eq!(resolve_share_trigger(2, 4), ShareTriggerKind::LivePresence);
     }
 }
