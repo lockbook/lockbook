@@ -2026,7 +2026,7 @@ fn paint_card_grid(
                     }
                 }
             }
-        } else if hovered || item.pinned {
+        } else if hovered {
             let pin_resp =
                 ui.interact(pin_r, ui.scope_id().with(("fcard_pin", item.id)), Sense::click());
             let pin_fill = if pin_resp.hovered() {
@@ -2052,8 +2052,8 @@ fn paint_card_grid(
                 ui.painter(),
                 pin_r.center(),
                 phosphor::PUSH_PIN,
-                12.0,
-                if item.pinned { IconStyle::Fill } else { ds.el().icon_style },
+                13.0,
+                if item.pinned { IconStyle::Duotone } else { ds.el().icon_style },
                 pin_ink,
             );
             if pin_resp.hovered() {
@@ -2176,6 +2176,17 @@ fn paint_card_grid(
             ui.painter()
                 .circle_filled(pos2(right_edge - 3.0, cy), 3.0, ds.cs.accent().solid());
             right_edge -= 12.0;
+        }
+        if item.pinned && !is_archived {
+            paint_icon_centered(
+                ui.painter(),
+                pos2(right_edge - 6.0, cy),
+                phosphor::PUSH_PIN,
+                12.5,
+                IconStyle::Duotone,
+                ds.cs.accent().text_low(),
+            );
+            right_edge -= 18.0;
         }
 
         let mut crumb_clicked = false;

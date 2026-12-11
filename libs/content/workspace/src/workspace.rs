@@ -67,6 +67,7 @@ enum CardPreviewState {
 
 struct CardPreviewEntry {
     last_modified: u64,
+    live_seq: Option<usize>,
     last_used: u64,
     state: CardPreviewState,
 }
@@ -544,16 +545,26 @@ impl Workspace {
     pub fn show_card_preview(&mut self, ui: &mut egui::Ui, id: lb_rs::Uuid) -> bool {
         const MAX_CARD_PREVIEWS: usize = 24;
 
-        let (is_doc, last_modified) = {
+        let (is_doc, file_name, last_modified) = {
             let files = self.files.read().unwrap();
             match files.get_by_id(id) {
-                Some(f) if f.is_document() => (true, f.last_modified),
-                _ => (false, 0),
+                Some(f) if f.is_document() => (true, f.name.clone(), f.last_modified),
+                _ => (false, String::new(), 0),
             }
         };
         if !is_doc {
             return false;
         }
+
+        // Track any live open tab for `id` so edits reflect immediately on grid cards
+        // even before `File::last_modified` changes on sync.
+        let live_tab_seq = self
+            .tab_strip
+            .iter()
+            .find(|s| s.place.dest == Destination::File(id))
+            .and_then(|s| self.tabs.get(&s.id))
+            .filter(|t| matches!(t.content, ContentState::Open(_)))
+            .map(|t| t.seq());
 
         self.card_preview_tick = self.card_preview_tick.wrapping_add(1);
         let tick = self.card_preview_tick;
@@ -561,7 +572,7 @@ impl Workspace {
         let stale = self
             .card_previews
             .get(&id)
-            .is_some_and(|e| e.last_modified != last_modified);
+            .is_some_and(|e| e.last_modified != last_modified || e.live_seq != live_tab_seq);
         if stale {
             self.card_previews.remove(&id);
         }
@@ -583,6 +594,23 @@ impl Workspace {
             let mut res = self.resources();
             res.watched = false;
             let dest = Destination::File(id);
+            let live_doc = if !res.is_image(id) {
+                self.tab_strip
+                    .iter()
+                    .find(|s| s.place.dest == Destination::File(id))
+                    .and_then(|s| self.tabs.get(&s.id))
+                    .and_then(|t| {
+                        let bytes = t.clone_content()?.bytes().into_owned();
+                        Some(crate::tab::Doc {
+                            name: file_name.clone(),
+                            hmac: t.hmac(),
+                            bytes,
+                        })
+                    })
+            } else {
+                None
+            };
+
             if res.is_image(id) {
                 let salt = egui::Id::unique(("card_preview", id));
                 let state = match TabContent::open(&dest, None, &res, salt, true) {
@@ -593,8 +621,39 @@ impl Workspace {
                     }
                     Err(_) => CardPreviewState::Failed,
                 };
-                self.card_previews
-                    .insert(id, CardPreviewEntry { last_modified, last_used: tick, state });
+                self.card_previews.insert(
+                    id,
+                    CardPreviewEntry {
+                        last_modified,
+                        live_seq: live_tab_seq,
+                        last_used: tick,
+                        state,
+                    },
+                );
+            } else if let Some(doc) = live_doc {
+                let salt = egui::Id::unique(("card_preview", id));
+                let state = match TabContent::open(&dest, Some(doc), &res, salt, true) {
+                    Ok(mut content) => {
+                        if let TabContent::Markdown(md) = &mut content {
+                            md.edit.renderer.tab_embeds.res = None;
+                            md.edit.renderer.layout =
+                                crate::tab::markdown_editor::MdLayout::card();
+                        }
+                        let mut tab = Tab::new(dest, ContentState::Open(content), salt, true);
+                        tab.presentation = crate::tab::Presentation::Card;
+                        CardPreviewState::Open(Box::new(tab))
+                    }
+                    Err(_) => CardPreviewState::Failed,
+                };
+                self.card_previews.insert(
+                    id,
+                    CardPreviewEntry {
+                        last_modified,
+                        live_seq: live_tab_seq,
+                        last_used: tick,
+                        state,
+                    },
+                );
             } else {
                 #[cfg(not(target_family = "wasm"))]
                 {
@@ -609,6 +668,7 @@ impl Workspace {
                         id,
                         CardPreviewEntry {
                             last_modified,
+                            live_seq: live_tab_seq,
                             last_used: tick,
                             state: CardPreviewState::Loading(rx),
                         },
@@ -620,6 +680,7 @@ impl Workspace {
                         id,
                         CardPreviewEntry {
                             last_modified,
+                            live_seq: live_tab_seq,
                             last_used: tick,
                             state: CardPreviewState::Failed,
                         },
@@ -671,10 +732,14 @@ impl Workspace {
         entry.last_used = tick;
         match &mut entry.state {
             CardPreviewState::Open(tab) => {
+                // Preserve the host card's cursor (e.g. `PointingHand`) so internal
+                // read-only editor surfaces never leak an I-beam `CursorIcon::Text`.
+                let prev_cursor = ui.ctx().output(|o| o.cursor_icon);
                 ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                 ui.push_id(("folder_card_preview", id), |ui| {
                     let _ = tab.show(ui);
                 });
+                ui.ctx().set_cursor_icon(prev_cursor);
                 true
             }
             _ => false,
@@ -1671,6 +1736,7 @@ impl Workspace {
                 Ok(evt) => match evt {
                     Event::DocumentWritten(id, actor) => {
                         self.images.reload(id);
+                        self.card_previews.remove(&id);
                         let event_origin = match actor {
                             Actor::Sync => {
                                 self.core.app_foregrounded();
@@ -1696,6 +1762,7 @@ impl Workspace {
                     }
                     Event::IpcChangesApplied => {
                         self.images.reload_files();
+                        self.card_previews.clear();
                         for session in &self.tab_strip {
                             if let Some(id) = session.place.dest.backing_file() {
                                 self.tasks.queue_load(LoadRequest {

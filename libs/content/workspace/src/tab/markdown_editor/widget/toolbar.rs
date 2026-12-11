@@ -2021,8 +2021,8 @@ impl Editor {
             "Text"
         };
 
-        let pill_h = 34.0;
-        let est_w = if state.in_table { 456.0 } else { 398.0 };
+        let pill_h = 40.0;
+        let est_w = if state.in_table { 520.0 } else { 464.0 };
         let anchor_cx = first_line.center().x;
         let desired_x = (anchor_cx - est_w * 0.5).clamp(
             canvas_rect.left() + 8.0,
@@ -2053,10 +2053,10 @@ impl Editor {
                     .stroke(Stroke::new(1.0, t.neutral_bg_tertiary()))
                     .corner_radius(crate::style::Radius::Control.corner())
                     .shadow(crate::style::pin_shadow(&t))
-                    .inner_margin(Margin::symmetric(4, 3));
+                    .inner_margin(Margin::symmetric(6, 5));
                 frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
 
                         if state.in_table {
                             let table_btns = [
@@ -2210,8 +2210,8 @@ impl Editor {
                             .shadow(crate::style::pin_shadow(&t))
                             .inner_margin(Margin::same(4));
                         frame.show(ui, |ui| {
-                            ui.set_width(156.0);
-                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+                            ui.set_width(184.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                             let is_plain = state.heading_level.is_none()
                                 && !active_has(MarkdownToolbarAction::BulletedList)
                                 && !active_has(MarkdownToolbarAction::NumberedList)
@@ -2331,7 +2331,7 @@ impl Editor {
                 let drop_area = egui::Area::new(drop_id)
                     .order(egui::Order::Foreground)
                     .fixed_pos(Pos2::new(
-                        (anchor.right() - 144.0).max(canvas_rect.left() + 8.0),
+                        (anchor.right() - 164.0).max(canvas_rect.left() + 8.0),
                         anchor.bottom() + 4.0,
                     ))
                     .constrain(true)
@@ -2342,10 +2342,10 @@ impl Editor {
                             .stroke(Stroke::new(1.0, t.neutral_bg_tertiary()))
                             .corner_radius(crate::style::Radius::Control.corner())
                             .shadow(crate::style::pin_shadow(&t))
-                            .inner_margin(Margin::same(4));
+                            .inner_margin(Margin::same(5));
                         frame.show(ui, |ui| {
-                            ui.set_width(140.0);
-                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+                            ui.set_width(160.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                             for (badge, label, act, style) in [
                                 ("||", "Spoiler", MarkdownToolbarAction::Spoiler, NodeValue::SpoileredText),
                                 ("x₂", "Subscript", MarkdownToolbarAction::Subscript, NodeValue::Subscript),
@@ -2379,7 +2379,7 @@ impl Editor {
 }
 
 fn sel_menu_divider(ui: &mut Ui, t: &crate::style::Theme) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(5.0, 26.0), egui::Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(6.0, 30.0), egui::Sense::hover());
     ui.painter().vline(
         r.center().x,
         (r.top() + 5.0)..=(r.bottom() - 5.0),
@@ -2390,7 +2390,7 @@ fn sel_menu_divider(ui: &mut Ui, t: &crate::style::Theme) {
 fn sel_menu_icon_btn_resp(
     ui: &mut Ui, t: &crate::style::Theme, glyph: &'static str, applied: bool, tip: &str,
 ) -> Response {
-    let r = icon_button_glyph(ui, t, glyph, applied, t.neutral_bg_secondary(), 26.0, 14.0);
+    let r = icon_button_glyph(ui, t, glyph, applied, t.neutral_bg_secondary(), 30.0, 16.5);
     tip_text(ui.ctx(), &r, tip);
     r
 }
@@ -2405,12 +2405,12 @@ fn sel_menu_dropdown_btn(
     ui: &mut Ui, t: &crate::style::Theme, label: &str, open: bool, tip: &str,
 ) -> Response {
     let lbl = GlyphonLabel::new(label, if open { t.accent() } else { t.neutral_fg() })
-        .role(crate::style::TypeRole::Caption)
+        .font_size(13.5)
         .interface()
         .build(ui.ctx());
     let lbl_sz = lbl.size;
-    let w = (lbl_sz.x + 26.0).max(48.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::click());
+    let w = (lbl_sz.x + 30.0).max(56.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), egui::Sense::click());
     if open || resp.hovered() {
         let wash = if open {
             t.accent().gamma_multiply(0.14)
@@ -2422,15 +2422,15 @@ fn sel_menu_dropdown_btn(
     }
     lbl.paint(
         ui.painter(),
-        Pos2::new(rect.left() + 7.0, rect.center().y - lbl_sz.y * 0.5),
+        Pos2::new(rect.left() + 8.0, rect.center().y - lbl_sz.y * 0.5),
     );
     let caret = ui.painter().layout_no_wrap(
         phosphor::CARET_DOWN.into(),
-        crate::style::phosphor_font_id(10.0),
+        crate::style::phosphor_font_id(11.5),
         Color32::PLACEHOLDER,
     );
     ui.painter().galley(
-        Pos2::new(rect.right() - 7.0 - caret.size().x, rect.center().y - caret.size().y * 0.5),
+        Pos2::new(rect.right() - 8.0 - caret.size().x, rect.center().y - caret.size().y * 0.5),
         caret,
         if open { t.accent() } else { t.neutral_fg_secondary() },
     );
@@ -2441,17 +2441,17 @@ fn sel_menu_dropdown_btn(
 fn sel_menu_comment_btn(ui: &mut Ui, t: &crate::style::Theme, tip: &str) -> bool {
     let icon = ui.painter().layout_no_wrap(
         phosphor::CHAT.into(),
-        crate::style::phosphor_font_id(13.5),
+        crate::style::phosphor_font_id(15.5),
         Color32::PLACEHOLDER,
     );
     let lbl = GlyphonLabel::new("Comment", t.neutral_fg())
-        .role(crate::style::TypeRole::Caption)
+        .font_size(13.5)
         .interface()
         .build(ui.ctx());
     let lbl_sz = lbl.size;
     let icon_sz = icon.size();
-    let w = 7.0 + icon_sz.x + 5.0 + lbl_sz.x + 8.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), egui::Sense::click());
+    let w = 8.0 + icon_sz.x + 6.0 + lbl_sz.x + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), egui::Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         let wash = t.wash_toward_neutral_fg(t.neutral_bg_secondary(), crate::style::FG_HOVER);
@@ -2459,13 +2459,13 @@ fn sel_menu_comment_btn(ui: &mut Ui, t: &crate::style::Theme, tip: &str) -> bool
             .rect_filled(rect, crate::style::Radius::Sm.corner(), wash);
     }
     ui.painter().galley(
-        Pos2::new(rect.left() + 7.0, rect.center().y - icon_sz.y * 0.5),
+        Pos2::new(rect.left() + 8.0, rect.center().y - icon_sz.y * 0.5),
         icon,
         t.neutral_fg(),
     );
     lbl.paint(
         ui.painter(),
-        Pos2::new(rect.left() + 7.0 + icon_sz.x + 5.0, rect.center().y - lbl_sz.y * 0.5),
+        Pos2::new(rect.left() + 8.0 + icon_sz.x + 6.0, rect.center().y - lbl_sz.y * 0.5),
     );
     tip_text(ui.ctx(), &resp, tip);
     resp.clicked()
@@ -2474,8 +2474,8 @@ fn sel_menu_comment_btn(ui: &mut Ui, t: &crate::style::Theme, tip: &str) -> bool
 fn sel_menu_row(
     ui: &mut Ui, t: &crate::style::Theme, badge: &str, label: &str, hint: &str, active: bool,
 ) -> bool {
-    let w = ui.available_width().max(100.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), egui::Sense::click());
+    let w = ui.available_width().max(112.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), egui::Sense::click());
     if active {
         ui.painter().rect_filled(
             rect,
@@ -2491,26 +2491,26 @@ fn sel_menu_row(
     }
     let ink = if active { t.accent() } else { t.neutral_fg() };
     let b = GlyphonLabel::new(badge, if active { t.accent() } else { t.neutral_fg_secondary() })
-        .role(crate::style::TypeRole::Caption)
+        .font_size(12.5)
         .interface()
         .build(ui.ctx());
     let b_sz = b.size;
-    b.paint(ui.painter(), Pos2::new(rect.left() + 8.0, rect.center().y - b_sz.y * 0.5));
+    b.paint(ui.painter(), Pos2::new(rect.left() + 10.0, rect.center().y - b_sz.y * 0.5));
     let l = GlyphonLabel::new(label, ink)
-        .role(crate::style::TypeRole::Caption)
+        .font_size(13.5)
         .interface()
         .build(ui.ctx());
     let l_sz = l.size;
-    l.paint(ui.painter(), Pos2::new(rect.left() + 30.0, rect.center().y - l_sz.y * 0.5));
+    l.paint(ui.painter(), Pos2::new(rect.left() + 36.0, rect.center().y - l_sz.y * 0.5));
     if !hint.is_empty() {
         let h = GlyphonLabel::new(hint, t.neutral_fg_secondary())
-            .role(crate::style::TypeRole::Caption)
+            .font_size(12.5)
             .interface()
             .build(ui.ctx());
         let h_sz = h.size;
         h.paint(
             ui.painter(),
-            Pos2::new(rect.right() - 8.0 - h_sz.x, rect.center().y - h_sz.y * 0.5),
+            Pos2::new(rect.right() - 10.0 - h_sz.x, rect.center().y - h_sz.y * 0.5),
         );
     }
     resp.clicked()
