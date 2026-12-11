@@ -4,10 +4,12 @@
 //! natively in Lockbook's Design System (`DesktopDs` + `design_lab::kit`):
 //! - Editorial centered reading column (`680–720pt`) inside a DS `ScrollView`
 //! - Layered `FileIcon::Thread` empty state & `AccentRail` forked-from / error callouts
-//! - Elevated prompt cards (`Contact` shadow, `SurfaceBorder::None`) with sender
-//!   attribution, live DS arc spinner, and matched turn-metadata tooltip
+//! - Right-aligned compact human prompt bubbles (`subtle_bg` + `border_subtle`,
+//!   asymmetric tail corner, zero shadow) with compact attribution above and
+//!   turn-metadata hover tooltip
 //! - Collapsible agent work trace with vertical rail, step summary badge,
-//!   structured tool-call verb chips, `Code` monospace targets, and OKLCH diff pills
+//!   differential intra-trace rhythm, structured tool-call verb chips, `Code`
+//!   monospace targets, and OKLCH diff pills
 //! - `SoftGlow`-ringed composer card with `MenuMotion::Paper` folder/permissions,
 //!   model, and thinking-effort menus, or a clean DS Fork dock on non-host devices
 
@@ -42,14 +44,74 @@ use crate::shell::action::Action;
 
 const MAX_COLUMN_W: f32 = 720.0;
 const EDGE_PAD: f32 = 20.0;
-const TURN_GAP: f32 = 24.0;
-const TRACE_INDENT: f32 = 18.0;
+const TURN_GAP: f32 = 42.0;
+const PROMPT_META_GAP: f32 = 5.0;
+const PROMPT_MIN_W: f32 = 160.0;
+const PROMPT_MAX_W_FRAC: f32 = 0.80;
+const PROMPT_PAD_X: f32 = 14.0;
+const PROMPT_PAD_TOP: f32 = 10.0;
+const PROMPT_PAD_BOTTOM: f32 = 7.0;
+const PROMPT_CORNERS: CornerRadius = CornerRadius { nw: 12, ne: 12, sw: 12, se: 4 };
+const SPEAKER_HANDOFF_GAP: f32 = 18.0;
+const TRACE_HEADER_GAP: f32 = 8.0;
+const TRACE_INDENT: f32 = 16.0;
+const TRACE_RAIL_OFFSET: f32 = 6.0;
+const TRACE_TOOL_GAP: f32 = 3.0;
+const TRACE_PROSE_GAP: f32 = 10.0;
+const ANSWER_GAP_COLLAPSED: f32 = 8.0;
+const ANSWER_GAP_EXPANDED: f32 = 20.0;
 const COMPOSER_PAD_X: f32 = 14.0;
 const COMPOSER_PAD_TOP: f32 = 12.0;
 const COMPOSER_PAD_BOTTOM: f32 = 8.0;
 const COMPOSER_TEXT_MAX: f32 = 200.0;
 const TOOLBAR_H: f32 = 30.0;
 const NOTE_GAP: f32 = 6.0;
+const QUEUED_DOCK_GAP: f32 = 6.0;
+const TURNS_BOTTOM_CUSHION: f32 = 14.0;
+const ERR_STRIP_H: f32 = 44.0;
+const QUEUE_STRIP_H: f32 = 30.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StripsLayout {
+    strips_h: f32,
+    strips_top: f32,
+    turns_bottom: f32,
+}
+
+fn prompt_bubble_bounds(col_w: f32) -> (f32, f32) {
+    let min_w = PROMPT_MIN_W.min(col_w);
+    let max_w = (col_w * PROMPT_MAX_W_FRAC).max(min_w).min(col_w);
+    (min_w, max_w)
+}
+
+fn prompt_bubble_width(col_w: f32, text_w: f32) -> f32 {
+    let (min_w, max_w) = prompt_bubble_bounds(col_w);
+    (text_w.ceil() + PROMPT_PAD_X * 2.0).clamp(min_w, max_w)
+}
+
+fn trace_item_gap(prev_is_tool: bool, curr_is_tool: bool) -> f32 {
+    if prev_is_tool && curr_is_tool { TRACE_TOOL_GAP } else { TRACE_PROSE_GAP }
+}
+
+fn answer_transition_gap(trace_expanded: bool) -> f32 {
+    if trace_expanded { ANSWER_GAP_EXPANDED } else { ANSWER_GAP_COLLAPSED }
+}
+
+fn status_strips_layout(
+    rect_top: f32, dock_top: f32, has_error: bool, queued_count: usize,
+) -> StripsLayout {
+    let err_h = if has_error { ERR_STRIP_H } else { 0.0 };
+    let queue_h = if queued_count > 0 {
+        queued_count as f32 * QUEUE_STRIP_H + (queued_count - 1) as f32 * NOTE_GAP
+    } else {
+        0.0
+    };
+    let between = if has_error && queued_count > 0 { NOTE_GAP } else { 0.0 };
+    let strips_h = err_h + between + queue_h;
+    let strips_top = if strips_h > 0.0 { dock_top - QUEUED_DOCK_GAP - strips_h } else { dock_top };
+    let turns_bottom = (strips_top - TURNS_BOTTOM_CUSHION).max(rect_top + 80.0);
+    StripsLayout { strips_h, strips_top, turns_bottom }
+}
 
 #[derive(Clone, Copy)]
 enum PickerAction {
@@ -107,19 +169,16 @@ pub fn show(
         vec2(col_w, dock_h),
     );
 
-    let err_h = if thread.error().is_some() { 44.0 + NOTE_GAP } else { 0.0 };
-    let queue_h = if thread.queue().is_empty() {
-        0.0
-    } else {
-        thread.queue().len() as f32 * (30.0 + NOTE_GAP)
-    };
-    let strips_h = err_h + queue_h;
-    let strips_top = dock_rect.top() - 8.0 - strips_h;
-
-    let turns_rect = Rect::from_min_max(
-        rect.min,
-        pos2(rect.right(), (strips_top - 4.0).max(rect.top() + 80.0)),
+    let strips = status_strips_layout(
+        rect.top(),
+        dock_rect.top(),
+        thread.error().is_some(),
+        thread.queue().len(),
     );
+    let strips_h = strips.strips_h;
+    let strips_top = strips.strips_top;
+
+    let turns_rect = Rect::from_min_max(rect.min, pos2(rect.right(), strips.turns_bottom));
 
     // 3. Scrollable turn timeline inside DS ScrollView (`Scrollbar::OnHover`).
     let mut open_parent: Option<Uuid> = None;
@@ -317,10 +376,82 @@ fn paint_turn(
     let el = ds.el();
     let running = state == State::Running;
 
-    // --- 1. User Prompt Card (elevated DS plate + Contact shadow + attribution header) ---
-    let prompt_pad_x = 14.0;
-    let prompt_pad_y = 11.0;
-    let inner_w = (col_w - prompt_pad_x * 2.0).max(80.0);
+    // --- 1. Human Prompt Attribution + Right-Aligned Compact Bubble (S3) ---
+    let meta_h = 16.0;
+    let (meta_r, _) = ui.allocate_exact_size(vec2(col_w, meta_h), Sense::hover());
+    let meta_cy = meta_r.center().y;
+
+    let sender = (!row.view.by.is_empty()).then(|| format!("@{}", row.view.by));
+    let time_str = clock(row.view.started);
+    let time_suffix = if !time_str.is_empty() {
+        Some(if sender.is_some() { format!(" · {time_str}") } else { time_str })
+    } else {
+        None
+    };
+
+    let sender_shaped = sender.as_deref().map(|s| {
+        prepare_custom(
+            ui.ctx(),
+            s,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Strong,
+            ds.cs.neutral.text_low(),
+            (col_w * 0.5).max(80.0),
+            1,
+            false,
+            false,
+        )
+    });
+    let time_shaped = time_suffix.as_deref().map(|t| {
+        prepare_custom(
+            ui.ctx(),
+            t,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Regular,
+            ds.cs.muted_text,
+            (col_w * 0.5).max(80.0),
+            1,
+            false,
+            false,
+        )
+    });
+
+    let sender_w = sender_shaped
+        .as_ref()
+        .map_or(0.0, |(_, m)| m.box_rect.width());
+    let time_w = time_shaped
+        .as_ref()
+        .map_or(0.0, |(_, m)| m.box_rect.width());
+    let text_total_w = sender_w + time_w;
+    let mut meta_x = (meta_r.right() - 2.0 - text_total_w).max(meta_r.left());
+    let meta_hit_left = if running { (meta_x - 16.0).max(meta_r.left()) } else { meta_x };
+
+    if running {
+        paint_spinner(
+            ui.painter(),
+            pos2((meta_x - 10.5).max(meta_r.left() + 4.5), meta_cy),
+            4.5,
+            now_s,
+            ds.cs.accent().solid(),
+            ds.cs.neutral.border_subtle(),
+        );
+    }
+    if let Some((s_sh, s_m)) = sender_shaped {
+        paint_on_baseline(ui.painter(), s_sh, s_m, meta_x, meta_cy + s_m.ascender_h * 0.5);
+        meta_x += s_m.box_rect.width();
+    }
+    if let Some((t_sh, t_m)) = time_shaped {
+        paint_on_baseline(ui.painter(), t_sh, t_m, meta_x, meta_cy + t_m.ascender_h * 0.5);
+    }
+    let meta_hit_r = Rect::from_min_max(pos2(meta_hit_left, meta_r.top()), meta_r.max);
+    let meta_resp = ui.interact(meta_hit_r, salt.with("ds_prompt_meta"), Sense::hover());
+
+    ui.add_space(PROMPT_META_GAP);
+
+    let (_, max_bubble_w) = prompt_bubble_bounds(col_w);
+    let max_text_w = (max_bubble_w - PROMPT_PAD_X * 2.0).max(80.0);
 
     let (p_sh, p_m) = prepare_custom(
         ui.ctx(),
@@ -329,138 +460,40 @@ fn paint_turn(
         22.0,
         Weight::Regular,
         ds.cs.neutral.text_high(),
-        inner_w,
+        max_text_w,
         32,
         false,
         false,
     );
-    let head_h = 18.0;
-    let card_h = prompt_pad_y + head_h + 6.0 + p_m.box_rect.height().max(20.0) + prompt_pad_y;
-    let (card_r, card_resp) = ui.allocate_exact_size(vec2(col_w, card_h), Sense::hover());
+    let bubble_w = prompt_bubble_width(col_w, p_m.box_rect.width());
+    let bubble_h = PROMPT_PAD_TOP + p_m.box_rect.height().max(22.0) + PROMPT_PAD_BOTTOM;
+    let (row_r, _) = ui.allocate_exact_size(vec2(col_w, bubble_h), Sense::hover());
+    let bubble_r = Rect::from_min_max(pos2(row_r.right() - bubble_w, row_r.top()), row_r.max);
+    let bubble_resp = ui.interact(bubble_r, salt.with("ds_prompt_bubble"), Sense::hover());
 
-    let radius = el.corner.surface_radius();
-    let corners = CornerRadius::same(radius.round() as u8);
-    el.surface.paint_shadow(ui.painter(), card_r, radius, &ds.cs);
     ui.painter()
-        .rect_filled(card_r, corners, el.surface.card_fill(&ds.cs));
-    let stroke = el.surface.stroke(ds.cs.neutral.border_subtle());
-    if stroke != Stroke::NONE {
-        ui.painter()
-            .rect_stroke(card_r, corners, stroke, StrokeKind::Inside);
-    }
-
-    // Attribution header inside prompt card: bold sender · muted device · clock · spinner
-    let hx = card_r.left() + prompt_pad_x;
-    let h_cy = card_r.top() + prompt_pad_y + head_h * 0.5;
-    let mut cx = hx;
-
-    let sender = format!("@{}", row.view.by);
-    let (s_sh, s_m) = prepare_custom(
-        ui.ctx(),
-        &sender,
-        TextRole::Caption.size(),
-        TextRole::Caption.line_height(),
-        Weight::Strong,
-        ds.cs.neutral.text_high(),
-        180.0,
-        1,
-        false,
-        false,
+        .rect_filled(bubble_r, PROMPT_CORNERS, ds.cs.neutral.subtle_bg());
+    ui.painter().rect_stroke(
+        bubble_r,
+        PROMPT_CORNERS,
+        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+        StrokeKind::Inside,
     );
-    paint_on_baseline(ui.painter(), s_sh, s_m, cx, h_cy + s_m.ascender_h * 0.5);
-    cx += s_m.box_rect.width() + 8.0;
 
-    if !row.view.device.is_empty() {
-        let (d_sh, d_m) = prepare_custom(
-            ui.ctx(),
-            &row.view.device,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
-            ds.cs.muted_text,
-            160.0,
-            1,
-            false,
-            false,
-        );
-        let pill_w = d_m.box_rect.width() + 10.0;
-        let pill_r = Rect::from_center_size(pos2(cx + pill_w * 0.5, h_cy), vec2(pill_w, 17.0));
-        ui.painter()
-            .rect_filled(pill_r, CornerRadius::same(4), ds.cs.neutral.ui_bg());
-        paint_on_baseline(
-            ui.painter(),
-            d_sh,
-            d_m,
-            pill_r.left() + 5.0,
-            h_cy + d_m.ascender_h * 0.5,
-        );
-        cx = pill_r.right() + 8.0;
-    }
+    p_sh.paint(ui.painter(), pos2(bubble_r.left() + PROMPT_PAD_X, bubble_r.top() + PROMPT_PAD_TOP));
 
-    let time_str = clock(row.view.started);
-    if !time_str.is_empty() {
-        let (t_sh, t_m) = prepare_custom(
-            ui.ctx(),
-            &time_str,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
-            ds.cs.muted_text,
-            120.0,
-            1,
-            false,
-            false,
-        );
-        paint_on_baseline(ui.painter(), t_sh, t_m, cx, h_cy + t_m.ascender_h * 0.5);
-    }
-
-    // Right side of attribution row: running DS spinner or model tag
-    let right_x = card_r.right() - prompt_pad_x;
-    if running {
-        paint_spinner(
-            ui.painter(),
-            pos2(right_x - 6.0, h_cy),
-            5.5,
-            now_s,
-            ds.cs.accent().solid(),
-            ds.cs.neutral.border_subtle(),
-        );
-    } else if let Some(model) = row.view.model.as_deref() {
-        let m_lbl = model_name(model);
-        let (m_sh, m_m) = prepare_custom(
-            ui.ctx(),
-            &m_lbl,
-            TextRole::Kicker.size(),
-            TextRole::Kicker.line_height(),
-            Weight::Regular,
-            ds.cs.muted_text,
-            140.0,
-            1,
-            false,
-            false,
-        );
-        paint_on_baseline(
-            ui.painter(),
-            m_sh,
-            m_m,
-            right_x - m_m.box_rect.width(),
-            h_cy + m_m.ascender_h * 0.5,
-        );
-    }
-
-    // Prompt body
-    let body_top = card_r.top() + prompt_pad_y + head_h + 6.0;
-    paint_on_baseline(ui.painter(), p_sh, p_m, hx, body_top + p_m.ascender_h);
-
-    // Matched DS hover tooltip with full turn metadata
-    if card_resp.hovered() {
+    // Matched DS hover tooltip with full turn metadata (including device & model)
+    if bubble_resp.hovered() {
         let meta_tip = turn_meta_tooltip(&row.view);
-        ds::show_tooltip(ui.ctx(), ds, &card_resp, &meta_tip, None);
+        ds::show_tooltip(ui.ctx(), ds, &bubble_resp, &meta_tip, None);
+    } else if meta_resp.hovered() {
+        let meta_tip = turn_meta_tooltip(&row.view);
+        ds::show_tooltip(ui.ctx(), ds, &meta_resp, &meta_tip, None);
     }
 
-    ui.add_space(10.0);
+    ui.add_space(SPEAKER_HANDOFF_GAP);
 
-    // --- 2. Collapsible Work Trace Disclosure Row (`>= 26pt` hit target) ---
+    // --- 2. Agent Preamble / Collapsible Work Trace Disclosure Row (`>= 26pt` hit target) ---
     let reading = ui.rect_contains_pointer(row.trace) || !following;
     let open = row.resolve_fold_open(running, reading);
 
@@ -503,18 +536,6 @@ fn paint_turn(
         None
     };
 
-    let (fold_sh, fold_m) = prepare_custom(
-        ui.ctx(),
-        &status_label,
-        TextRole::Caption.size(),
-        TextRole::Caption.line_height(),
-        Weight::Strong,
-        status_ink,
-        col_w - 140.0,
-        1,
-        false,
-        false,
-    );
     let summary_shaped = summary_badge.as_deref().map(|s| {
         prepare_custom(
             ui.ctx(),
@@ -529,18 +550,54 @@ fn paint_turn(
             false,
         )
     });
+    let summary_w = summary_shaped
+        .as_ref()
+        .map_or(0.0, |(_, sm)| 8.0 + sm.box_rect.width() + 10.0);
 
-    let pill_w = 8.0
-        + if has_work { 16.0 } else { 0.0 }
-        + fold_m.box_rect.width()
-        + summary_shaped
-            .as_ref()
-            .map_or(0.0, |(_, sm)| 10.0 + sm.box_rect.width() + 10.0)
-        + 10.0;
-    let (fold_r, fold_resp) = ui.allocate_exact_size(
-        vec2(pill_w.min(col_w), 26.0),
+    let model_shaped = row.view.model.as_deref().map(|model| {
+        let m_lbl = model_name(model);
+        prepare_custom(
+            ui.ctx(),
+            &m_lbl,
+            TextRole::Kicker.size(),
+            TextRole::Kicker.line_height(),
+            Weight::Regular,
+            ds.cs.muted_text,
+            140.0,
+            1,
+            false,
+            false,
+        )
+    });
+
+    let status_max_w =
+        (col_w - if has_work { TRACE_INDENT } else { 0.0 } - summary_w - 16.0).max(80.0);
+    let (fold_sh, fold_m) = prepare_custom(
+        ui.ctx(),
+        &status_label,
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
+        Weight::Strong,
+        status_ink,
+        status_max_w,
+        1,
+        false,
+        false,
+    );
+
+    let pill_w = if has_work {
+        TRACE_INDENT + fold_m.box_rect.width() + summary_w + 8.0
+    } else {
+        fold_m.box_rect.width()
+    };
+    let (header_r, _) = ui.allocate_exact_size(vec2(col_w, 26.0), Sense::hover());
+    let fold_r = Rect::from_min_size(header_r.min, vec2(pill_w.min(col_w), header_r.height()));
+    let fold_resp = ui.interact(
+        fold_r,
+        salt.with("ds_trace_fold"),
         if has_work { Sense::click() } else { Sense::hover() },
     );
+
     if has_work && fold_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         let rad = el.corner.control_radius(fold_r.height());
@@ -550,19 +607,20 @@ fn paint_turn(
             ds.cs.neutral.ui_bg(),
         );
     }
-    let mut fx = fold_r.left() + 6.0;
+
     let f_cy = fold_r.center().y;
+    let mut fx = fold_r.left();
     if has_work {
         let glyph = if open { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
         paint_icon_centered(
             ui.painter(),
-            pos2(fx + 5.0, f_cy),
+            pos2(fold_r.left() + TRACE_RAIL_OFFSET + 1.0, f_cy),
             glyph,
             11.0,
             el.icon_style,
             ds.cs.muted_text,
         );
-        fx += 16.0;
+        fx = fold_r.left() + TRACE_INDENT;
     }
     paint_on_baseline(ui.painter(), fold_sh, fold_m, fx, f_cy + fold_m.ascender_h * 0.5);
     fx += fold_m.box_rect.width() + 8.0;
@@ -572,22 +630,31 @@ fn paint_turn(
         let sr = Rect::from_center_size(pos2(fx + sw * 0.5, f_cy), vec2(sw, 18.0));
         ui.painter()
             .rect_filled(sr, CornerRadius::same(9), ds.cs.neutral.subtle_bg());
-        paint_on_baseline(
-            ui.painter(),
-            sm_sh,
-            sm_m,
-            sr.left() + 5.0,
-            f_cy + sm_m.ascender_h * 0.5,
-        );
+        paint_on_baseline(ui.painter(), sm_sh, sm_m, sr.left() + 5.0, f_cy + sm_m.ascender_h * 0.5);
     }
+
+    if let Some((m_sh, m_m)) = model_shaped {
+        let m_w = m_m.box_rect.width();
+        if fold_r.right() + 12.0 + m_w <= header_r.right() {
+            paint_on_baseline(
+                ui.painter(),
+                m_sh,
+                m_m,
+                header_r.right() - m_w,
+                f_cy + m_m.ascender_h * 0.5,
+            );
+        }
+    }
+
     if has_work && fold_resp.clicked() {
         row.set_fold_chosen(!open);
     }
 
-    // --- 3. Expanded Work Trace (vertical rail + muted thinking + structured tool rows) ---
+    // --- 3. Expanded Work Trace (vertical rail + differential rhythm) ---
     row.trace = Rect::NOTHING;
-    if open && has_work {
-        ui.add_space(6.0);
+    let trace_expanded = open && has_work;
+    if trace_expanded {
+        ui.add_space(TRACE_HEADER_GAP);
         let trace_top = ui.cursor().min.y;
         let trace_w = (col_w - TRACE_INDENT).max(80.0);
 
@@ -596,22 +663,34 @@ fn paint_turn(
             ui.add_space(TRACE_INDENT);
             ui.vertical(|ui| {
                 ui.set_width(trace_w);
-                ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                let mut prev_is_tool: Option<bool> = None;
+                let mut add_gap = |ui: &mut Ui, curr_is_tool: bool| {
+                    if let Some(prev) = prev_is_tool {
+                        ui.add_space(trace_item_gap(prev, curr_is_tool));
+                    }
+                    prev_is_tool = Some(curr_is_tool);
+                };
 
                 for step in &row.view.steps {
                     match step {
                         Step::Thought(text) | Step::Said(text) | Step::Note(text) => {
+                            add_gap(ui, false);
                             paint_trace_prose(ui, ds, text, trace_w);
                         }
                         Step::Tool(tool) => {
+                            add_gap(ui, true);
                             paint_tool_row(ui, ds, tool, state == State::Running, trace_w);
                         }
                     }
                 }
                 if has_remark {
+                    add_gap(ui, false);
                     paint_trace_prose(ui, ds, row.view.answer.as_str(), trace_w);
                 }
                 if let Some(th) = thought {
+                    add_gap(ui, false);
                     paint_trace_prose(ui, ds, th.text.trim(), trace_w);
                 }
             });
@@ -623,7 +702,7 @@ fn paint_turn(
             pos2(fold_r.left() + col_w, trace_bottom),
         );
         // Quiet 2px vertical thread rail beside the work trace
-        let rail_x = fold_r.left() + 9.0;
+        let rail_x = fold_r.left() + TRACE_RAIL_OFFSET;
         if trace_bottom > trace_top + 4.0 {
             ui.painter().rect_filled(
                 Rect::from_min_max(
@@ -643,7 +722,7 @@ fn paint_turn(
         None => row.view.answer.as_str(),
     };
     if !answer.trim().is_empty() {
-        ui.add_space(10.0);
+        ui.add_space(answer_transition_gap(trace_expanded));
         let ans_h = row.answer.height(answer, col_w);
         let (ans_r, _) = ui.allocate_exact_size(vec2(col_w, ans_h), Sense::hover());
         if ui.is_rect_visible(ans_r) {
@@ -788,7 +867,7 @@ fn paint_status_strips(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: R
     let w = rect.width();
 
     if let Some(err) = thread.error().map(str::to_owned) {
-        let err_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, 40.0));
+        let err_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, ERR_STRIP_H));
         let mut clear = false;
         ui.scope_builder(UiBuilder::new().max_rect(err_r), |ui| {
             let cresp = Callout::new(StatusTone::Danger, &err.replace('\n', " "))
@@ -799,13 +878,13 @@ fn paint_status_strips(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: R
         if clear {
             thread.clear_error();
         }
-        y += 44.0 + NOTE_GAP;
+        y += ERR_STRIP_H + NOTE_GAP;
     }
 
     let mut remove_idx = None;
     let queued: Vec<String> = thread.queue().iter().cloned().collect();
     for (idx, msg) in queued.iter().enumerate() {
-        let row_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, 30.0));
+        let row_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, QUEUE_STRIP_H));
         let rad = el.corner.control_radius(row_r.height());
         let cr = CornerRadius::same(rad.round() as u8);
         ui.painter()
@@ -874,7 +953,7 @@ fn paint_status_strips(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, rect: R
         );
         paint_on_baseline(ui.painter(), m_sh, m_m, msg_left, cy + m_m.ascender_h * 0.5);
 
-        y += 30.0 + NOTE_GAP;
+        y += QUEUE_STRIP_H + NOTE_GAP;
     }
     if let Some(i) = remove_idx {
         thread.remove_queued(i);
@@ -1414,7 +1493,9 @@ fn turn_meta_tooltip(view: &TurnView) -> String {
         .model
         .as_deref()
         .map_or_else(|| "Default".to_string(), model_name);
-    format!("Sent {} · Claude Code · {model} · Thinking: {effort}", clock(view.started))
+    let device =
+        if view.device.is_empty() { String::new() } else { format!(" from {}", view.device) };
+    format!("Sent {}{device} · Claude Code · {model} · Thinking: {effort}", clock(view.started))
 }
 
 fn clock(ms: i64) -> String {
@@ -1432,6 +1513,61 @@ fn clock(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s3_prompt_bubble_width_clamps_and_shrinks() {
+        // Wide editorial column (720pt): 80% cap = 576pt, floor = 160pt
+        assert_eq!(prompt_bubble_bounds(720.0), (160.0, 576.0));
+        // Very short single-word prompt clamps to 160pt min width
+        assert_eq!(prompt_bubble_width(720.0, 42.0), 160.0);
+        // Medium single-line prompt shrinks to content + 2 * 14pt horizontal padding
+        assert_eq!(prompt_bubble_width(720.0, 310.2), 339.0);
+        // Long prompt caps at 80% of column width
+        assert_eq!(prompt_bubble_width(720.0, 620.0), 576.0);
+
+        // Narrow viewport column (240pt): 80% = 192pt, still >= 160pt
+        assert_eq!(prompt_bubble_bounds(240.0), (160.0, 192.0));
+        assert_eq!(prompt_bubble_width(240.0, 300.0), 192.0);
+        // Ultra-narrow safety (< 160pt): never exceeds col_w
+        assert_eq!(prompt_bubble_bounds(140.0), (140.0, 140.0));
+        assert_eq!(prompt_bubble_width(140.0, 50.0), 140.0);
+    }
+
+    #[test]
+    fn s3_trace_and_answer_spacing_rhythm() {
+        // Tool -> Tool tight batch = 3pt; any transition involving prose/thought = 10pt
+        assert_eq!(trace_item_gap(true, true), 3.0);
+        assert_eq!(trace_item_gap(false, true), 10.0);
+        assert_eq!(trace_item_gap(true, false), 10.0);
+        assert_eq!(trace_item_gap(false, false), 10.0);
+
+        // Asymmetric stage transition: collapsed = 8pt, expanded = 20pt
+        assert_eq!(answer_transition_gap(false), 8.0);
+        assert_eq!(answer_transition_gap(true), 20.0);
+    }
+
+    #[test]
+    fn s3_status_strips_and_dock_cushions() {
+        // No strips: 14pt cushion directly above composer dock
+        let empty = status_strips_layout(0.0, 700.0, false, 0);
+        assert_eq!(empty.strips_h, 0.0);
+        assert_eq!(empty.strips_top, 700.0);
+        assert_eq!(empty.turns_bottom, 686.0);
+
+        // 1 queued strip: 6pt gap to dock, 14pt cushion above strip
+        let one_q = status_strips_layout(0.0, 700.0, false, 1);
+        assert_eq!(one_q.strips_h, 30.0);
+        assert_eq!(one_q.strips_top, 664.0);
+        assert_eq!(700.0 - (one_q.strips_top + one_q.strips_h), 6.0);
+        assert_eq!(one_q.strips_top - one_q.turns_bottom, 14.0);
+
+        // 2 queued strips + error: 44 + 6 + 30 + 6 + 30 = 116pt, still 6pt above dock & 14pt below turns
+        let both = status_strips_layout(0.0, 700.0, true, 2);
+        assert_eq!(both.strips_h, 116.0);
+        assert_eq!(both.strips_top, 578.0);
+        assert_eq!(700.0 - (both.strips_top + both.strips_h), 6.0);
+        assert_eq!(both.strips_top - both.turns_bottom, 14.0);
+    }
 
     #[test]
     #[ignore = "renders 2x Retina Thread View showcase screenshots to THREAD_DS_OUT"]
