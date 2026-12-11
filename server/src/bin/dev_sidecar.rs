@@ -35,6 +35,8 @@ const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct DevMetaOverlay {
     pub color: Option<FileColor>,
     pub is_archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_of: Option<Uuid>,
     pub updated_at_ms: i64,
 }
 
@@ -52,10 +54,10 @@ where
 
 /// Signed request payload for `POST /dev/meta-overlay`.
 ///
-/// For `color`:
-/// - `None` (omitted in JSON) leaves the stored color untouched.
-/// - `Some(None)` (`"color": null` in JSON) clears the color.
-/// - `Some(Some(c))` (`"color": "Cyan"` in JSON) sets the color to `c`.
+/// For `color` and `attachment_of`:
+/// - `None` (omitted in JSON) leaves the stored value untouched.
+/// - `Some(None)` (`null` in JSON) clears the value.
+/// - `Some(Some(v))` sets the value to `v`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DevMetaOverlayUpdateRequest {
     pub file_id: Uuid,
@@ -67,6 +69,12 @@ pub struct DevMetaOverlayUpdateRequest {
     pub color: Option<Option<FileColor>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_archived: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub attachment_of: Option<Option<Uuid>>,
 }
 
 /// Wrapper matching Lockbook's [`RequestWrapper`] wire shape for signed sidecar requests.
@@ -148,8 +156,17 @@ impl MetaOverlayStore {
             if let Some(archived) = req.is_archived {
                 entry.is_archived = Some(archived);
             }
+            if let Some(attachment_patch) = req.attachment_of {
+                entry.attachment_of = attachment_patch;
+            }
             entry.updated_at_ms = now_ms;
             let updated = entry.clone();
+            if entry.color.is_none()
+                && entry.is_archived.is_none()
+                && entry.attachment_of.is_none()
+            {
+                map.remove(&req.file_id);
+            }
             let bytes = serde_json::to_vec_pretty(&*map).map_err(|e| e.to_string())?;
             (updated, bytes)
         };
@@ -597,18 +614,28 @@ mod tests {
     fn double_option_overlay_json_and_signature_roundtrip() {
         let sk = pubkey::generate_key();
         let file_id = Uuid::new_v4();
+        let doc_id = Uuid::new_v4();
 
-        for (color, is_archived) in [
-            (None, Some(true)),
-            (Some(None), None),
-            (Some(Some(FileColor::Cyan)), Some(false)),
+        for (color, is_archived, attachment_of) in [
+            (None, Some(true), None),
+            (Some(None), None, Some(None)),
+            (Some(Some(FileColor::Cyan)), Some(false), Some(Some(doc_id))),
+            (None, None, Some(Some(doc_id))),
         ] {
-            let req = DevMetaOverlayUpdateRequest { file_id, color, is_archived };
+            let req = DevMetaOverlayUpdateRequest { file_id, color, is_archived, attachment_of };
             let bytes = sign_overlay_request(&sk, req.clone());
             let verified =
                 verify_signed_overlay(&bytes, DEFAULT_MAX_AUTH_DELAY_MS, get_time()).unwrap();
             assert_eq!(verified.signed_request.timestamped_value.value, req);
         }
+
+        // Legacy overlay.json without `attachment_of` deserializes cleanly.
+        let legacy_json = r#"{"color":"Cyan","is_archived":null,"updated_at_ms":123}"#;
+        let parsed: DevMetaOverlay = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.color, Some(FileColor::Cyan));
+        assert_eq!(parsed.is_archived, None);
+        assert_eq!(parsed.attachment_of, None);
+        assert_eq!(parsed.updated_at_ms, 123);
     }
 
     #[tokio::test]
@@ -650,6 +677,7 @@ mod tests {
                     file_id: engineering_id,
                     color: Some(Some(FileColor::Cyan)),
                     is_archived: None,
+                    attachment_of: None,
                 },
             ))
             .send()
@@ -692,6 +720,7 @@ mod tests {
                     file_id: engineering_id,
                     color: None,
                     is_archived: Some(true),
+                    attachment_of: None,
                 },
             ))
             .send()
@@ -717,6 +746,7 @@ mod tests {
                     file_id: engineering_id,
                     color: Some(None),
                     is_archived: None,
+                    attachment_of: None,
                 },
             ))
             .send()
@@ -755,6 +785,161 @@ mod tests {
             .unwrap();
         assert_eq!(health.status, "ok");
         assert_eq!(health.overlay_entries, 1);
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&state_file);
+    }
+
+    #[tokio::test]
+    async fn attachment_of_persists_across_reload_streams_sse_and_prunes_on_clear() {
+        let travis_sk = pubkey::generate_key();
+        let parth_sk = pubkey::generate_key();
+        let resolver = Arc::new(MapUsernameResolver::new(vec![
+            (PublicKey::from_secret_key(&travis_sk), "travis"),
+            (PublicKey::from_secret_key(&parth_sk), "parth"),
+        ]));
+
+        let state_file = temp_state_path("attachment_of");
+        let hub = PresenceHub::new();
+        let (addr, server_handle) =
+            spawn_test_server(hub, state_file.clone(), resolver.clone(), DEFAULT_PRESENCE_TTL_MS);
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Parth subscribes to overlay SSE events.
+        let sse_resp = client
+            .get(format!("{base}/dev/meta-overlay-events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let mut parth_sse = SseReader::new(sse_resp);
+        assert_eq!(
+            parth_sse.next_json::<DevMetaOverlayEvent>().await,
+            DevMetaOverlayEvent::Snapshot(HashMap::new())
+        );
+
+        let folder_id = Uuid::new_v4();
+        let note_id = Uuid::new_v4();
+
+        // Travis marks `folder_id` as attachment folder of `note_id`.
+        let resp = client
+            .post(format!("{base}/dev/meta-overlay"))
+            .body(sign_overlay_request(
+                &travis_sk,
+                DevMetaOverlayUpdateRequest {
+                    file_id: folder_id,
+                    color: None,
+                    is_archived: None,
+                    attachment_of: Some(Some(note_id)),
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        match parth_sse.next_json::<DevMetaOverlayEvent>().await {
+            DevMetaOverlayEvent::Updated { file_id, overlay } => {
+                assert_eq!(file_id, folder_id);
+                assert_eq!(overlay.attachment_of, Some(note_id));
+                assert_eq!(overlay.color, None);
+                assert_eq!(overlay.is_archived, None);
+            }
+            other => panic!("expected Updated with attachment_of, got {other:?}"),
+        }
+
+        // Reloading MetaOverlayStore from disk retains `attachment_of`.
+        let reloaded = MetaOverlayStore::load(state_file.clone());
+        assert_eq!(
+            reloaded.snapshot().get(&folder_id).and_then(|o| o.attachment_of),
+            Some(note_id)
+        );
+
+        // Sending `attachment_of: None` (omitted) leaves it unchanged while setting `is_archived`.
+        let resp = client
+            .post(format!("{base}/dev/meta-overlay"))
+            .body(sign_overlay_request(
+                &parth_sk,
+                DevMetaOverlayUpdateRequest {
+                    file_id: folder_id,
+                    color: None,
+                    is_archived: Some(true),
+                    attachment_of: None,
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        match parth_sse.next_json::<DevMetaOverlayEvent>().await {
+            DevMetaOverlayEvent::Updated { file_id, overlay } => {
+                assert_eq!(file_id, folder_id);
+                assert_eq!(overlay.attachment_of, Some(note_id));
+                assert_eq!(overlay.is_archived, Some(true));
+            }
+            other => panic!("expected Updated preserving attachment_of, got {other:?}"),
+        }
+
+        // Clearing `attachment_of` on an entry with no color/is_archived prunes it from disk.
+        let empty_folder_id = Uuid::new_v4();
+        let _ = client
+            .post(format!("{base}/dev/meta-overlay"))
+            .body(sign_overlay_request(
+                &travis_sk,
+                DevMetaOverlayUpdateRequest {
+                    file_id: empty_folder_id,
+                    color: None,
+                    is_archived: None,
+                    attachment_of: Some(Some(note_id)),
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        let _ = parth_sse.next_json::<DevMetaOverlayEvent>().await;
+
+        let resp = client
+            .post(format!("{base}/dev/meta-overlay"))
+            .body(sign_overlay_request(
+                &travis_sk,
+                DevMetaOverlayUpdateRequest {
+                    file_id: empty_folder_id,
+                    color: None,
+                    is_archived: None,
+                    attachment_of: Some(None),
+                },
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        match parth_sse.next_json::<DevMetaOverlayEvent>().await {
+            DevMetaOverlayEvent::Updated { file_id, overlay } => {
+                assert_eq!(file_id, empty_folder_id);
+                assert_eq!(overlay.attachment_of, None);
+            }
+            other => panic!("expected Updated clearing attachment_of, got {other:?}"),
+        }
+
+        // Pruned entry is absent from fresh snapshot and reloaded store.
+        let fresh: HashMap<Uuid, DevMetaOverlay> = client
+            .get(format!("{base}/dev/meta-overlay"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!fresh.contains_key(&empty_folder_id));
+        assert_eq!(fresh[&folder_id].attachment_of, Some(note_id));
+
+        let reloaded2 = MetaOverlayStore::load(state_file.clone());
+        assert!(!reloaded2.snapshot().contains_key(&empty_folder_id));
+        assert_eq!(
+            reloaded2.snapshot().get(&folder_id).and_then(|o| o.attachment_of),
+            Some(note_id)
+        );
 
         server_handle.abort();
         let _ = std::fs::remove_file(&state_file);
