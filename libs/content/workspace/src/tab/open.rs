@@ -134,9 +134,9 @@ impl TabContent {
         let id = match dest {
             Destination::File(id) => *id,
             #[cfg(not(target_family = "wasm"))]
-            Destination::MindMap(_) => {
+            Destination::MindMap(folder_id) => {
                 let contact = res.persistence.get_contact_linked_sites();
-                return Ok(TabContent::MindMap(MindMap::new(&res.core, contact)));
+                return Ok(TabContent::MindMap(MindMap::new(&res.core, *folder_id, contact)));
             }
             #[cfg(target_family = "wasm")]
             Destination::MindMap(_) => {

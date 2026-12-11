@@ -1,6 +1,7 @@
 use super::data::{
     DONE, Graph, LinkNode, URL_NAME_STORE, lockbook_data, start_extraction_names, stop_extraction,
 };
+use crate::style::{ThemeExt as _, message_indicator, phosphor};
 use egui::epaint::Shape;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 use lb_rs::blocking::Lb;
@@ -37,6 +38,7 @@ pub struct MindMap {
     last_fps_update: Instant,
     inside: Option<Uuid>,
     inside_found: bool,
+    has_web_urls: bool,
     urls_complete: bool,
     names_uploaded: bool,
     url_titles: Vec<String>,
@@ -79,9 +81,11 @@ impl Grid {
 }
 
 impl MindMap {
+    /// `folder_id`: folder subtree to visualize (root or nil = whole vault).
     /// `contact`: the reader lets linked sites be fetched for their titles.
-    pub fn new(core: &Lb, contact: bool) -> Self {
-        let graph = lockbook_data(core);
+    pub fn new(core: &Lb, folder_id: Uuid, contact: bool) -> Self {
+        let graph = lockbook_data(core, folder_id);
+        let has_web_urls = graph.iter().any(|n| !n.internal);
         let positions = vec![egui::Pos2::ZERO; graph.len()];
         let thread_positions = vec![egui::Pos2::ZERO; graph.len()];
         Self {
@@ -104,7 +108,8 @@ impl MindMap {
             last_fps_update: Instant::now(),
             inside: None,
             inside_found: false,
-            urls_complete: !contact,
+            has_web_urls,
+            urls_complete: !contact || !has_web_urls,
             names_uploaded: false,
             url_titles: vec!["".to_string(); graph.len()],
             touch_positions: HashMap::new(),
@@ -195,11 +200,20 @@ impl MindMap {
         let total_outer_nodes = unlinked_nodes.len();
 
         if total_outer_nodes > 0 {
-            for &node_id in unlinked_nodes.iter() {
-                let nocluster: Option<usize> = None;
-                self.linkless_nodes[node_id] = true;
-                self.graph[node_id].cluster_id = nocluster;
-                let node_pos = Pos2::new(main_circle_radius * 3.0, main_circle_radius * 3.0);
+            let outer_radius = if num_multi_clusters > 0 {
+                main_circle_radius * 1.15
+            } else if total_outer_nodes == 1 {
+                0.0
+            } else {
+                screen.width().min(screen.height()).clamp(160.0, 600.0) * 0.24
+            };
+            let angle_step = 2.0 * std::f32::consts::PI / total_outer_nodes as f32;
+            for (idx, &node_id) in unlinked_nodes.iter().enumerate() {
+                let angle = idx as f32 * angle_step;
+                let node_pos = Pos2::new(
+                    main_center.x + outer_radius * angle.cos(),
+                    main_center.y + outer_radius * angle.sin(),
+                );
                 positions_map.insert(node_id, node_pos);
             }
         }
@@ -216,13 +230,16 @@ impl MindMap {
     #[tracing::instrument(level = "trace", skip_all)]
     fn apply_spring_layout(
         thread_positions: Arc<RwLock<Vec<Pos2>>>, graph: &[LinkNode], max_iterations: usize,
-        screen: Rect, stop: Arc<RwLock<bool>>, linkless_node: Vec<bool>,
+        screen: Rect, stop: Arc<RwLock<bool>>, linkless_node: Vec<bool>, ctx: egui::Context,
     ) {
+        if graph.len() <= 1 {
+            return;
+        }
         let center =
             Pos2::new((screen.max.x + screen.min.x) / 2.0, (screen.max.y + screen.min.y) / 2.0);
         let num_nodes = graph.len() as f32;
-        let width = screen.max.x - screen.min.x;
-        let height = screen.max.y - screen.min.y;
+        let width = (screen.max.x - screen.min.x).max(100.0);
+        let height = (screen.max.y - screen.min.y).max(100.0);
         let k_spring = 0.005;
         let k_repel = 3.0;
         let c = 0.05;
@@ -230,8 +247,8 @@ impl MindMap {
 
         let gravity_strength = 0.0001;
 
-        for _n in 0..max_iterations {
-            let cell_size = (width * height / num_nodes).sqrt();
+        for iter in 0..max_iterations {
+            let cell_size = (width * height / num_nodes).sqrt().max(16.0);
             let mut grid = Grid::new(cell_size);
 
             let positions = {
@@ -301,6 +318,7 @@ impl MindMap {
             }
 
             let mut new_positions = positions.clone();
+            let mut max_step = 0.0_f32;
             for i in 0..graph.len() {
                 if linkless_node[i] {
                     continue;
@@ -313,15 +331,21 @@ impl MindMap {
                 } else {
                     forces[i]
                 };
-                new_positions[i] += movement * c;
+                let step = movement * c;
+                max_step = max_step.max(step.length());
+                new_positions[i] += step;
             }
 
             {
                 let mut pos_lock = thread_positions.write().unwrap();
-                *pos_lock = new_positions.clone();
+                *pos_lock = new_positions;
             }
 
-            if _n >= max_iterations {
+            if iter % 40 == 0 {
+                ctx.request_repaint();
+            }
+
+            if iter >= 20 && max_step < 0.05 {
                 break;
             }
             let stop = {
@@ -330,7 +354,6 @@ impl MindMap {
             };
             if stop {
                 stop_extraction(true);
-                // println!("stoped and close");
                 break;
             }
 
@@ -339,10 +362,15 @@ impl MindMap {
     }
 
     fn draw_graph(&mut self, ui: &mut egui::Ui, screen_size: egui::Vec2) {
-        // println!("running");
+        let t = ui.ctx().get_lb_theme();
         let screen = ui.available_rect_before_wrap();
-        ui.painter()
-            .rect_filled(screen, 0., ui.visuals().extreme_bg_color);
+        ui.painter().rect_filled(screen, 0., t.neutral_bg());
+
+        if self.graph.is_empty() {
+            message_indicator(ui, phosphor::GRAPH, "No notes in this folder yet");
+            self.last_screen_size = screen_size;
+            return;
+        }
 
         let center =
             Pos2::new((screen.max.x + screen.min.x) / 2.0, (screen.max.y + screen.min.y) / 2.0);
@@ -351,19 +379,19 @@ impl MindMap {
             let pos_lock = self.thread_positions.read().unwrap();
             pos_lock.clone()
         };
-        if DONE.load(Ordering::SeqCst) && !self.names_uploaded {
+        if self.has_web_urls && DONE.load(Ordering::SeqCst) && !self.names_uploaded {
             let info = &URL_NAME_STORE.lock().unwrap().clone();
             let completed = info.iter().any(|item| item.found);
             if completed {
-                // println!("done2");
                 self.urls_complete = true;
                 self.populate_url_titles();
             }
         }
         self.last_pan += self.pan / self.zoom_factor;
         self.pan = Vec2::ZERO;
-        let is_dark_mode = ui.ctx().global_style().visuals.dark_mode;
-        let text_color: egui::Color32 = if is_dark_mode { Color32::WHITE } else { Color32::BLACK };
+        let text_color = t.neutral_fg();
+        let subtle_text_color = t.neutral_fg_secondary();
+        let edge_color = t.neutral_fg_secondary().gamma_multiply(0.35);
         let base_size = radius;
         let k = 1.0;
         let mut drawingstuf: Option<(usize, &LinkNode)> = None;
@@ -408,51 +436,79 @@ impl MindMap {
                     } else {
                         ui.painter().line_segment(
                             [pos, target],
-                            Stroke::new(1.0 * self.zoom_factor, Color32::GRAY),
+                            Stroke::new(1.0 * self.zoom_factor, edge_color),
                         );
                     }
                 }
             }
         }
 
+        let show_node_labels = self.graph.len() <= 60;
         let mut text_info: Option<(Pos2, Align2, String, FontId, Color32)> = None;
         self.inside_found = false;
         for (i, node) in self.graph.iter().enumerate() {
-            let rgb_color = Color32::from_rgb(
-                (node.color[0] * 255.0) as u8,
-                (node.color[1] * 255.0) as u8,
-                (node.color[2] * 255.0) as u8,
-            );
+            let is_unlinked = node.links.is_empty();
+            let fill_color = if is_unlinked {
+                t.neutral_bg_tertiary()
+            } else {
+                Color32::from_rgb(
+                    (node.color[0] * 255.0) as u8,
+                    (node.color[1] * 255.0) as u8,
+                    (node.color[2] * 255.0) as u8,
+                )
+            };
 
             let size = node_sizes[i];
-            let mut outline_color = Color32::BLACK;
+            let mut outline_color = if is_unlinked {
+                t.neutral_fg_secondary()
+            } else {
+                t.neutral_bg()
+            };
             let mut text = node.title.clone();
-            if node.title.ends_with(".md") {
-                outline_color = Color32::LIGHT_BLUE;
-                text = node.title.trim_end_matches(".md").to_string();
+            if node.title.to_ascii_lowercase().ends_with(".md") {
+                if !is_unlinked {
+                    outline_color = t.accent();
+                }
+                text = node.title[..node.title.len() - 3].to_string();
 
                 if text.ends_with(")") {
                     text = text.trim_end_matches(")").to_string();
                 }
-            } else if self.names_uploaded {
+            } else if self.names_uploaded && i < self.url_titles.len() && !self.url_titles[i].is_empty() {
                 text = self.url_titles[i].clone();
             }
             text = truncate_after_second_punct(&text);
-            if node.cluster_id.is_some() {
-                let pos = transformed_positions[i];
-                ui.painter().circle(
-                    pos,
-                    size,
-                    rgb_color,
-                    Stroke::new(0.75 * self.zoom_factor, outline_color),
-                );
 
-                if size > 5.0 && circle_contains(self.cursor_loc, pos, size) {
-                    self.inside = node.file_id;
-                    self.inside_found = true;
-                    let font_id = egui::FontId::proportional(15.0 * (self.zoom_factor.sqrt()));
-                    text_info = Some((pos, egui::Align2::CENTER_CENTER, text, font_id, text_color));
-                }
+            let pos = transformed_positions[i];
+            let is_hovered = size > 5.0 && circle_contains(self.cursor_loc, pos, size);
+            let stroke_w = if is_hovered { 1.5 } else { 0.9 } * self.zoom_factor.clamp(0.6, 2.0);
+            ui.painter().circle(
+                pos,
+                size,
+                fill_color,
+                Stroke::new(stroke_w, if is_hovered { t.accent() } else { outline_color }),
+            );
+
+            if is_hovered {
+                self.inside = node.file_id;
+                self.inside_found = true;
+                let font_id = egui::FontId::proportional(14.0 * self.zoom_factor.sqrt().clamp(0.85, 1.5));
+                text_info = Some((
+                    Pos2::new(pos.x, pos.y + size + 10.0),
+                    egui::Align2::CENTER_TOP,
+                    text,
+                    font_id,
+                    text_color,
+                ));
+            } else if show_node_labels && size >= 5.0 {
+                let font_id = egui::FontId::proportional(11.0 * self.zoom_factor.clamp(0.75, 1.25));
+                ui.painter().text(
+                    Pos2::new(pos.x, pos.y + size + 6.0),
+                    egui::Align2::CENTER_TOP,
+                    &text,
+                    font_id,
+                    subtle_text_color,
+                );
             }
         }
         if let Some((i, node)) = drawingstuf {
@@ -594,7 +650,7 @@ impl MindMap {
 
     /// The layout thread has stopped moving the nodes.
     pub fn settled(&self) -> bool {
-        self.graph_complete && self.laid_out.load(std::sync::atomic::Ordering::Relaxed)
+        self.graph_complete && self.laid_out.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn stop(&mut self) {
@@ -723,23 +779,52 @@ impl MindMap {
         if !self.graph_complete {
             self.initialize_positions(ui);
             self.graph_complete = true;
-            let linkess = self.linkless_nodes.clone();
-            let positioninfo = Arc::clone(&self.thread_positions);
-            let stop = Arc::clone(&self.stop);
-            let graph = self.graph.clone();
-            let laid_out = Arc::clone(&self.laid_out);
-            spawn!({
-                Self::apply_spring_layout(positioninfo, &graph, 2500000, screen, stop, linkess);
-                laid_out.store(true, std::sync::atomic::Ordering::Relaxed);
-            });
+            if self.graph.len() <= 1 {
+                self.laid_out.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let linkess = self.linkless_nodes.clone();
+                let positioninfo = Arc::clone(&self.thread_positions);
+                let stop = Arc::clone(&self.stop);
+                let graph = self.graph.clone();
+                let laid_out = Arc::clone(&self.laid_out);
+                let ctx = ui.ctx().clone();
+                spawn!({
+                    Self::apply_spring_layout(
+                        positioninfo,
+                        &graph,
+                        1_200,
+                        screen,
+                        stop,
+                        linkess,
+                        ctx.clone(),
+                    );
+                    // Wake UI before publishing `laid_out = true` so once `settled()` is
+                    // observed, the worker will never call `request_repaint()` again.
+                    ctx.request_repaint();
+                    laid_out.store(true, std::sync::atomic::Ordering::Release);
+                });
+            }
         }
-        if !self.urls_complete {
-            spawn!(start_extraction_names);
+        if !self.urls_complete && self.has_web_urls {
+            let ctx = ui.ctx().clone();
+            spawn!({
+                start_extraction_names();
+                ctx.request_repaint();
+            });
             self.urls_complete = true;
         }
 
         self.draw_graph(ui, screen_size);
-        ui.ctx().request_repaint();
+
+        let interacting = !self.touch_positions.is_empty()
+            || ui.input(|i| {
+                i.pointer.any_down()
+                    || i.smooth_scroll_delta() != Vec2::ZERO
+                    || (i.zoom_delta() - 1.0).abs() > f32::EPSILON
+            });
+        if !self.settled() || interacting {
+            ui.ctx().request_repaint();
+        }
 
         self.frame_count += 1;
         let now = Instant::now();
@@ -893,4 +978,77 @@ fn truncate_after_second_punct(text: &str) -> String {
     }
     text
     // If no truncation condition was met, still check the entire text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::ws::TestWs;
+    use crate::theme::palette_v2::{Mode, Theme};
+    use lb_rs::model::file_metadata::FileType;
+
+    #[test]
+    fn settled_mind_map_stops_requesting_idle_repaints() {
+        let t = TestWs::offline();
+        let root = t.ws.core.get_root().unwrap().id;
+        let empty = t.ws.core.create_file("Empty", &root, FileType::Folder).unwrap().id;
+        let notes_dir = t.ws.core.create_file("Notes", &root, FileType::Folder).unwrap().id;
+        let a = t.ws.core.create_file("A.md", &notes_dir, FileType::Document).unwrap().id;
+        let b = t.ws.core.create_file("B.md", &notes_dir, FileType::Document).unwrap().id;
+        t.ws.core.write_document(a, b"Links to [[B]]").unwrap();
+        t.ws.core.write_document(b, b"Unlinked body").unwrap();
+
+        let ctx = t.ws.ctx.clone();
+        ctx.set_lb_theme(Theme::default(Mode::Dark));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+
+        let run_frame = |mm: &mut MindMap| {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    mm.show(ui);
+                },
+            );
+            let immediate = out.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+            out.textures_delta.clear();
+            immediate
+        };
+
+        // 1) Empty folder settles immediately and requests zero idle repaints after warmup.
+        let mut empty_mm = MindMap::new(&t.ws.core, empty, false);
+        for _ in 0..3 {
+            let _ = run_frame(&mut empty_mm);
+        }
+        assert!(empty_mm.settled());
+        assert!(
+            !run_frame(&mut empty_mm),
+            "empty mind map must not request continuous repaints"
+        );
+
+        // 2) Populated folder settles quickly and stops requesting repaints once settled.
+        let mut mm = MindMap::new(&t.ws.core, notes_dir, false);
+        let start = Instant::now();
+        loop {
+            let _ = run_frame(&mut mm);
+            if mm.settled() {
+                // Drain the final wake-up repaint queued before `laid_out` became true,
+                // then assert subsequent idle frames request zero repaints.
+                for _ in 0..2 {
+                    let _ = run_frame(&mut mm);
+                }
+                for _ in 0..3 {
+                    assert!(
+                        !run_frame(&mut mm),
+                        "settled mind map must not repaint while idle"
+                    );
+                }
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "mind map layout did not settle in time"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
