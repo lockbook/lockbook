@@ -179,8 +179,8 @@ impl ThreadSupervisor {
 
         let (tx, rx) = channel();
         let stop = Arc::new(Notify::new());
-        let (lb, ctx, stopped) =
-            (self.core.async_lb().clone(), self.ctx.clone(), Arc::clone(&stop));
+        let (core, ctx, stopped) = (self.core.clone(), self.ctx.clone(), Arc::clone(&stop));
+        let harness = opts.harness;
         std::thread::spawn(move || {
             let said = |ran: Ran| {
                 let _ = tx.send(ran);
@@ -190,14 +190,27 @@ impl ThreadSupervisor {
                 .worker_threads(2)
                 .enable_all()
                 .build();
+            let heard = |event| said(Ran::Event(event));
             let result = match runtime {
-                Ok(runtime) => runtime
+                // a program's session is this device's to resume, and Lockbook's own agent
+                // goes on from the thread
+                Ok(runtime) if harness.hosted() => runtime
                     .block_on(lb_thread::send(
-                        &lb,
+                        core.async_lb(),
                         id,
                         &prompt,
                         &opts,
-                        |event| said(Ran::Event(event)),
+                        heard,
+                        stopped.notified(),
+                    ))
+                    .map_err(|err| err.to_string()),
+                Ok(runtime) => runtime
+                    .block_on(lb_thread::lockbook::send(
+                        &core,
+                        id,
+                        &prompt,
+                        &opts,
+                        heard,
                         stopped.notified(),
                     ))
                     .map_err(|err| err.to_string()),

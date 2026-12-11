@@ -270,6 +270,39 @@ impl Provider {
         })
     }
 
+    /// The models the vault is set up to ask, as what each is called and its
+    /// `provider/model`: those the user pinned, in their order, then each
+    /// provider's own. A pin whose provider file is gone is left out.
+    pub fn offered(lb: &Lb) -> Vec<(String, String)> {
+        let pinned: Vec<String> = read(lb, FAVORITES)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let pinned = pinned.iter().map(|selection| split(selection));
+        let mut files: Vec<String> = lb
+            .get_by_path("/.agent/providers")
+            .and_then(|folder| lb.get_children(&folder.id))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|file| file.is_document())
+            .filter_map(|file| file.name.strip_suffix(".json").map(str::to_string))
+            .collect();
+        files.sort();
+        let own = files.into_iter().map(|name| (name, String::new()));
+        let mut offered: Vec<(String, String)> = Vec::new();
+        for (name, model) in pinned.chain(own) {
+            let Ok(provider) = Self::load(lb, &name, &model) else { continue };
+            let selection = provider.selection();
+            if provider.model.is_empty() || offered.iter().any(|(_, s)| *s == selection) {
+                continue;
+            }
+            let called = format!("{} · {}", crate::prettify(&provider.model), provider.label());
+            offered.push((called, selection));
+        }
+        offered
+    }
+
     /// What the interface calls this provider: the file's `display_name`,
     /// else its name made readable.
     pub fn label(&self) -> String {

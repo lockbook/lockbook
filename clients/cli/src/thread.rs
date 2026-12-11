@@ -1,5 +1,6 @@
-//! Threads: a Claude Code session kept as a `.thread` document others can follow. Its messages
-//! run on the device that began it; anyone else continues by forking.
+//! Threads: an agent's session kept as a `.thread` document others can follow. A coding agent's
+//! (Claude Code's, say) runs its messages on the device that began it, and anyone else continues
+//! by forking. Lockbook's own is kept in the thread, and takes messages from any device.
 
 use crate::input::find_file;
 use crate::{core, ensure_account_and_root};
@@ -8,43 +9,78 @@ use colored::Colorize;
 use lb_rs::model::thread::{Line, Outcome};
 use lb_rs::{Lb, Uuid};
 use lb_thread::render::{self, Item};
-use lb_thread::{Event, Options};
+use lb_thread::{Event, Harness, Options};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-#[tokio::main]
-pub async fn send(
+/// Sends to a thread of Lockbook's own agent, or begins one.
+pub fn ask(
+    target: String, message: String, model: Option<String>, effort: Option<String>,
+) -> CliResult<()> {
+    run(target, message, Some(Harness::Lockbook), None, model, effort, None)
+}
+
+/// Sends to a thread and runs the turn with the harness its session began with: Claude Code
+/// where it has none yet.
+pub fn send(
     target: String, message: String, dir: Option<PathBuf>, model: Option<String>,
     effort: Option<String>, permission_mode: Option<String>,
 ) -> CliResult<()> {
-    let lb = &core().await?;
-    ensure_account_and_root(lb).await?;
-    // so a thread begun on another device is found, not begun again under the same name
-    let _ = lb.sync().await;
-    let thread = resolve_or_create(lb, &target).await?;
+    run(target, message, None, dir, model, effort, permission_mode)
+}
 
-    let dir = match dir {
-        Some(dir) => dir,
-        None => std::env::current_dir()?,
-    };
-    let mut opts = Options::new(dir);
-    opts.model = model;
-    opts.effort = effort;
-    opts.permission_mode = permission_mode;
+fn run(
+    target: String, message: String, asked: Option<Harness>, dir: Option<PathBuf>,
+    model: Option<String>, effort: Option<String>, permission_mode: Option<String>,
+) -> CliResult<()> {
+    // Lockbook's own agent works through this, and the rest through what it wraps: it's made
+    // out here because it brings a runtime of its own
+    let core = lb_rs::blocking::Lb::init(lb_rs::model::core_config::Config::cli_config("cli"))
+        .map_err(|err| CliError::from(err.to_string()))?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let lb = core.async_lb();
+        ensure_account_and_root(lb).await?;
+        // so a thread begun on another device is found, not begun again under the same name
+        let _ = lb.sync().await;
+        let thread = resolve_or_create(lb, &target).await?;
+        // a session stays with the harness that began it; asked for another, that one says
+        // why not
+        let buffer = lb_thread::read(lb, thread).await?;
+        let begun = buffer
+            .session()
+            .and_then(|session| Harness::named(session.harness));
+        let harness = asked.or(begun).unwrap_or_default();
 
-    let stop = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    let on_event = |event| match event {
-        Event::Line(line) => print_line(&line),
-        // the item prints once it's whole
-        Event::Writing(_) => {}
-    };
-    match lb_thread::send(lb, thread, &message, &opts, on_event, stop).await? {
-        Outcome::Failed => Err(CliError::from("the turn failed")),
-        _ => Ok(()),
-    }
+        let dir = match dir {
+            Some(dir) => dir,
+            None => std::env::current_dir()?,
+        };
+        let mut opts = Options::with(harness, dir);
+        opts.model = model;
+        opts.effort = effort;
+        opts.permission_mode = permission_mode;
+
+        let stop = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let on_event = |event| match event {
+            Event::Line(line) => print_line(&line),
+            // the item prints once it's whole
+            Event::Writing(_) => {}
+        };
+        let outcome = match harness.hosted() {
+            true => lb_thread::send(lb, thread, &message, &opts, on_event, stop).await?,
+            false => {
+                lb_thread::lockbook::send(&core, thread, &message, &opts, on_event, stop).await?
+            }
+        };
+        match outcome {
+            Outcome::Failed => Err(CliError::from("the turn failed")),
+            _ => Ok(()),
+        }
+    })
 }
 
 #[tokio::main]

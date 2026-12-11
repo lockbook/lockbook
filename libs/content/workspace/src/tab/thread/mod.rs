@@ -1,6 +1,7 @@
-//! A thread: one coding agent's session (Claude Code's, say, or Grok Build's), kept as a document
-//! others can follow. Its messages run on the device that began it; on any other, the tab reads
-//! it and offers a fork to continue from.
+//! A thread: one agent's session, kept as a document others can follow. A coding agent's (Claude
+//! Code's, say, or Grok Build's) runs its messages on the device that began it; on any other, the
+//! tab reads it and offers a fork to continue from. Lockbook's own is kept in the thread, and
+//! takes messages on any device from anyone the thread is shared with.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -51,6 +52,38 @@ fn pi_models(pi: &std::path::Path) -> &'static [(&'static str, Option<&'static s
         });
     });
     MODELS.get().map_or(&[("Default", None)], Vec::as_slice)
+}
+/// The models the vault is set up to ask, for Lockbook's own agent, each asked for as
+/// `provider/model`. They're read apart from the frames being drawn, again whenever a thread
+/// opens; until the first reading there is only the vault's default.
+fn lockbook_models(
+    read: Option<&lb_rs::blocking::Lb>,
+) -> &'static [(&'static str, Option<&'static str>)] {
+    type Models = &'static [(&'static str, Option<&'static str>)];
+    static MODELS: Mutex<Models> = Mutex::new(&[("Default", None)]);
+    if let Some(lb) = read.cloned() {
+        std::thread::spawn(move || {
+            let offered = lb_chat::Provider::offered(&lb);
+            let mut models = MODELS.lock().unwrap();
+            let same = models.len() == offered.len() + 1
+                && models[1..]
+                    .iter()
+                    .zip(&offered)
+                    .all(|(have, (called, asked))| (have.0, have.1) == (called, Some(asked)));
+            if !same {
+                // kept for as long as the app runs, as the other harnesses' are: once for each
+                // way the vault has been set up
+                let mut read = vec![("Default", None)];
+                for (called, asked) in offered {
+                    let called: &'static str = Box::leak(called.into_boxed_str());
+                    let asked: &'static str = Box::leak(asked.into_boxed_str());
+                    read.push((called, Some(asked)));
+                }
+                *models = Box::leak(read.into_boxed_slice());
+            }
+        });
+    }
+    *MODELS.lock().unwrap()
 }
 pub const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
@@ -107,6 +140,8 @@ pub struct Thread {
     antigravity: PathBuf,
     grok: PathBuf,
     pi: PathBuf,
+    /// The folder the thread is in, as the vault names it: where Lockbook's own agent works.
+    beside: String,
 
     buffer: Buffer,
     rows: Vec<Row>,
@@ -196,6 +231,11 @@ impl Thread {
             antigravity: Harness::Antigravity.find(),
             grok: Harness::GrokBuild.find(),
             pi: Harness::Pi.find(),
+            beside: res
+                .core
+                .get_path_by_id(id)
+                .map(|path| path[..path.rfind('/').map_or(0, |at| at + 1)].to_string())
+                .unwrap_or_else(|_| "/".into()),
             buffer: Buffer::new(bytes),
             rows: Vec::new(),
             composer,
@@ -220,6 +260,7 @@ impl Thread {
             });
             (fork.thread, name)
         });
+        lockbook_models(Some(&res.core));
         thread.sync_from_supervisor();
         thread.rebuild();
         thread
@@ -287,6 +328,7 @@ impl Thread {
             Harness::Antigravity => self.antigravity.clone(),
             Harness::GrokBuild => self.grok.clone(),
             Harness::Pi => self.pi.clone(),
+            Harness::Lockbook => PathBuf::new(),
         };
         let config = self.dir().map(|dir| RunConfig {
             dir,
@@ -299,17 +341,24 @@ impl Thread {
         self.sync_from_supervisor();
     }
 
-    /// Whose the thread's session is.
+    /// Whose the thread's session is. One kept in the thread is anyone's who has the thread,
+    /// which here is the same as its being this device's.
     pub fn host(&self) -> Host {
         match self.buffer.session() {
             None => Host::Nobody,
+            Some(_) if !self.harness().hosted() => Host::Here,
             Some(s) if s.by == self.me && s.device == self.device => Host::Here,
             Some(s) => Host::Elsewhere { by: s.by.to_string(), device: s.device.to_string() },
         }
     }
 
     /// The folder turns run in: the session's once it has begun, till then the one chosen.
+    /// Lockbook's own agent has no choosing: it works in the folder the thread is in, which
+    /// is a folder of the vault's and named as the vault names it.
     pub fn dir(&self) -> Option<PathBuf> {
+        if !self.harness().hosted() {
+            return Some(PathBuf::from(&self.beside));
+        }
         match self.buffer.session() {
             Some(session) => Some(PathBuf::from(session.cwd)),
             None => self.prefs.dir.clone(),
@@ -351,6 +400,7 @@ impl Thread {
             Harness::Antigravity => &ANTIGRAVITY_MODELS,
             Harness::GrokBuild => &GROK_MODELS,
             Harness::Pi => pi_models(&self.pi),
+            Harness::Lockbook => lockbook_models(None),
         }
     }
 

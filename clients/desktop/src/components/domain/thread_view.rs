@@ -247,7 +247,7 @@ pub fn show(
                                 col_w,
                                 thread.dir().as_deref(),
                                 elsewhere,
-                                thread.harness().label(),
+                                thread.harness(),
                             );
                         }
 
@@ -329,7 +329,7 @@ pub fn show(
 
 fn paint_empty_state(
     ui: &mut Ui, ds: &DesktopDs, col_w: f32, dir: Option<&std::path::Path>, elsewhere: bool,
-    agent: &str,
+    harness: Harness,
 ) -> bool {
     let mut pick_clicked = false;
     ui.add_space(28.0);
@@ -350,7 +350,7 @@ fn paint_empty_state(
         TextRole::Heading,
         Ink::Primary,
         Some(Weight::Strong),
-        "Start a coding thread",
+        if harness.hosted() { "Start a coding thread" } else { "Start a thread" },
         col_w,
         1,
     );
@@ -361,7 +361,11 @@ fn paint_empty_state(
         TextRole::Ui,
         Ink::Secondary,
         None,
-        &format!("Run a {agent} session on this device. Anyone with this thread can follow progress live in Lockbook and fork to continue on their own machine."),
+        &match harness.hosted() {
+            true => format!("Run a {} session on this device. Anyone with this thread can follow progress live in Lockbook and fork to continue on their own machine.", harness.label()),
+            // Lockbook's own keeps its session in the thread, so there's no device to be on
+            false => "Lockbook's own agent works on the notes in this folder, with a model set up in this vault. Anyone with this thread can follow along and send to it, from any device.".to_string(),
+        },
         col_w.min(540.0),
         3,
     );
@@ -1162,12 +1166,15 @@ fn paint_composer_dock(
                 PICKER_CHIPS_AFTER_FOLDER,
             );
             let f_tip = match &dir {
+                Some(d) if !harness.hosted() => format!("Works on the notes in {}", d.display()),
                 Some(d) if begun => format!("Session folder: {}", d.display()),
                 Some(d) => format!("Will run in {}", d.display()),
                 None => "Choose folder where the harness runs".into(),
             };
             ds::show_tooltip(ui.ctx(), ds, &f_resp, &f_tip, None);
-            if f_resp.clicked() {
+            // Lockbook's own works where the thread is, and asks leave for nothing: there's
+            // nothing of either to choose
+            if f_resp.clicked() && harness.hosted() {
                 ds::toggle_popup(
                     ui.ctx(),
                     f_menu_id,
@@ -1239,6 +1246,7 @@ fn paint_composer_dock(
             if !begun && ds::is_popup_open(ui.ctx(), h_menu_id) {
                 let entries: Vec<MenuEntry> = Harness::ALL
                     .iter()
+                    .filter(|option| option.runs_here())
                     .map(|option| {
                         MenuEntry::toggle(
                             option.name(),

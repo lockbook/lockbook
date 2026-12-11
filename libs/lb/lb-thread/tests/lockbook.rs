@@ -423,3 +423,42 @@ fn a_session_is_one_harnesss_from_its_first_turn_to_its_last() {
     assert!(matches!(&refused, Err(Error::Thread(why)) if why.contains("Lockbook")), "{refused:?}");
     assert_eq!(kinds(&thread_of(&lb, ours)), ["session", "start", "said", "end"]);
 }
+
+#[test]
+fn the_models_offered_are_the_pinned_then_each_providers_own() {
+    let lb = vault();
+    assert!(lb_chat::Provider::offered(&lb).is_empty());
+
+    let house = json!({ "kind": "openai", "base_url": "http://localhost:1", "model": "small" });
+    write(&lb, "/.agent/providers/house.json", &house.to_string());
+    let lab = json!({
+        "display_name": "The Lab",
+        "kind": "anthropic",
+        "base_url": "https://lab.example",
+        "model": "claude-opus-5-5",
+        "api_key": "k",
+    });
+    write(&lb, "/.agent/providers/lab.json", &lab.to_string());
+    // a provider with no model of its own offers none, nor does a note that isn't one
+    let bare = json!({ "kind": "openai", "base_url": "http://localhost:2" });
+    write(&lb, "/.agent/providers/bare.json", &bare.to_string());
+    write(&lb, "/.agent/providers/readme.md", "notes");
+    // a pin on a provider that's gone is left out, and one on a provider's own model isn't
+    // offered twice
+    let pinned = json!(["lab/claude-haiku-5-5", "gone/x", "house/small"]);
+    write(&lb, "/.agent/favorites.json", &pinned.to_string());
+
+    let offered = lb_chat::Provider::offered(&lb);
+    let offered: Vec<(&str, &str)> = offered
+        .iter()
+        .map(|(called, asked)| (called.as_str(), asked.as_str()))
+        .collect();
+    assert_eq!(
+        offered,
+        [
+            ("Claude Haiku 5.5 · The Lab", "lab/claude-haiku-5-5"),
+            ("Small · House", "house/small"),
+            ("Claude Opus 5.5 · The Lab", "lab/claude-opus-5-5"),
+        ]
+    );
+}

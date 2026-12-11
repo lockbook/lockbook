@@ -114,6 +114,7 @@ reqwest = { version = "0.13", default-features = false, features = [
     "stream",
 ] }
 tokio = { version = "1.0", features = ["full"] }
+lb-chat = { path = "../../lb/lb-chat" }
 lb-thread = { path = "../../lb/lb-thread" }
 num_cpus = "1.15"
 memmap2 = "0.9"

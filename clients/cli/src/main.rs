@@ -344,15 +344,26 @@ fn run() -> CliResult<()> {
                 )
         )
         .subcommand(
-            Command::name("thread").description("a Claude Code session others can follow and fork: its messages run on the device that began it")
+            Command::name("thread").description("an agent's session others can follow: a coding agent's messages run on the device that began it, to be forked elsewhere; those of Lockbook's own agent run on any")
                 .subcommand(
-                    Command::name("send").description("send a message to a thread and run the turn here, with your Claude Code; creates the thread if it does not exist")
+                    Command::name("ask").description("send a message to a thread of Lockbook's own agent and run the turn here: it works on the notes beside the thread, and anyone the thread is shared with can send to it from any device; creates the thread if it does not exist")
+                        .input(Arg::str("target").description("lockbook file path or ID of a .thread document")
+                            .completor(|prompt| input::file_completor(prompt, None)))
+                        .input(Arg::str("message"))
+                        .input(Flag::<String>::new("model").description("the model to run this turn with, as provider/model where /.agent/providers has the provider; the one /.agent/default.json names if not given"))
+                        .input(Flag::<String>::new("effort").description("how hard the model thinks this turn, e.g. --effort=high; the model's default if not given"))
+                        .handler(|target, message, model, effort| {
+                            thread::ask(target.get(), message.get(), model.value.clone(), effort.value.clone())
+                        })
+                )
+                .subcommand(
+                    Command::name("send").description("send a message to a thread and run the turn here, with the agent its session began with: your Claude Code where the thread is new, which this creates if it does not exist")
                         .input(Arg::str("target").description("lockbook file path or ID of a .thread document")
                             .completor(|prompt| input::file_completor(prompt, None)))
                         .input(Arg::str("message"))
                         .input(Flag::<PathBuf>::new("dir").description("the folder a new thread's session works in, e.g. --dir=~/code/project; the current folder if not given"))
-                        .input(Flag::<String>::new("model").description("the model to run this turn with; your Claude Code default if not given"))
-                        .input(Flag::<String>::new("effort").description("how hard the model thinks this turn, e.g. --effort=high; your Claude Code default if not given"))
+                        .input(Flag::<String>::new("model").description("the model to run this turn with; the agent's default if not given"))
+                        .input(Flag::<String>::new("effort").description("how hard the model thinks this turn, e.g. --effort=high; the agent's default if not given"))
                         .input(Flag::<String>::new("permission-mode").description("Claude Code's permission mode for this turn, e.g. --permission-mode=acceptEdits; your Claude Code default if not given"))
                         .handler(|target, message, dir, model, effort, permission_mode| {
                             thread::send(target.get(), message.get(), dir.value.clone(), model.value.clone(), effort.value.clone(), permission_mode.value.clone())

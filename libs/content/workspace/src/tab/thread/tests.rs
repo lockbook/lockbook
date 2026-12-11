@@ -702,3 +702,96 @@ fn an_answer_is_selected_by_dragging_across_it() {
     assert!(!selected.is_empty(), "a drag across the answer selects some of it");
     assert!(row.view.answer.contains(&selected), "{selected:?} is the answer's text");
 }
+
+/// A provider that answers every completion asked of it by saying `text`, in the dialect most
+/// of them speak. It lists no models.
+fn provider(text: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut sock in listener.incoming().flatten() {
+            let (mut asked, mut chunk) = (Vec::new(), [0u8; 4096]);
+            // the whole of what's asked is read before any of it is answered
+            let whole = |asked: &[u8]| {
+                let Some(head) = asked.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    return false;
+                };
+                let said = String::from_utf8_lossy(&asked[..head]).to_lowercase();
+                let length = said
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0usize);
+                asked.len() >= head + 4 + length
+            };
+            while !whole(&asked) {
+                match sock.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => asked.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let completion = String::from_utf8_lossy(&asked).contains("/chat/completions");
+            let answer = match completion {
+                true => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                     data: {}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({ "choices": [{ "delta": { "content": text } }] })
+                ),
+                false => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            };
+            let _ = sock.write_all(answer.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn a_thread_of_lockbooks_own_agent_needs_no_folder_and_has_no_host() {
+    let mut t = TestWs::offline();
+    let house = serde_json::json!({
+        "kind": "openai",
+        "base_url": provider("There are no notes here yet."),
+        "model": "small",
+    });
+    for (path, text) in [
+        ("/.agent/providers/house.json", house.to_string()),
+        ("/.agent/default.json", r#"{"provider":"house","model":"small"}"#.to_string()),
+    ] {
+        let file = t.ws.core.create_at_path(path).unwrap();
+        t.ws.core.write_document(file.id, text.as_bytes()).unwrap();
+    }
+    let id = t.doc("planning.thread", "");
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+
+    // no folder of the device's is chosen: it works where the thread is
+    let tab = thread(&mut t);
+    tab.prefs = ThreadPrefs { harness: Some("lockbook".into()), ..Default::default() };
+    assert_eq!(tab.harness(), Harness::Lockbook);
+    assert_eq!(tab.dir(), Some(PathBuf::from("/")));
+    assert_eq!(tab.host(), Host::Nobody);
+    tab.send("what's here?".into());
+    until(&mut t, "the turn ends", |thread| !thread.is_running() && !thread.rows.is_empty());
+    t.idle(id);
+
+    let tab = thread(&mut t);
+    assert_eq!(tab.error(), None);
+    assert_eq!(ended(tab), [Some(Outcome::Done)]);
+    assert_eq!(tab.rows[0].view.answer, "There are no notes here yet.");
+    assert_eq!(tab.buffer.session().unwrap().harness, "lockbook");
+
+    // the session is the thread's, so on another device, and to anyone else it's shared with,
+    // it's theirs to send to as much as it was the first's
+    tab.device = "a-phone".into();
+    assert_eq!(tab.host(), Host::Here);
+    tab.me = "parth".into();
+    assert_eq!(tab.host(), Host::Here);
+    // and it stays Lockbook's, whatever is chosen for new ones
+    tab.prefs = ThreadPrefs::default();
+    assert_eq!(tab.harness(), Harness::Lockbook);
+    tab.send("and now?".into());
+    until(&mut t, "the second turn ends", |thread| !thread.is_running() && thread.rows.len() == 2);
+    let tab = thread(&mut t);
+    assert_eq!(tab.error(), None);
+    assert_eq!(ended(tab), [Some(Outcome::Done), Some(Outcome::Done)]);
+}

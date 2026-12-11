@@ -163,9 +163,19 @@ impl Thread {
                             note.paint(ui.painter(), rect.min);
                             y = rect.bottom() + TURN_GAP;
                         } else if self.rows.is_empty() {
-                            let hint = "Send a message to start a session on this device. \
-                                        Anyone with the thread can follow it, and fork it to \
-                                        continue on theirs.";
+                            let hint = match self.harness().hosted() {
+                                true => {
+                                    "Send a message to start a session on this device. Anyone \
+                                     with the thread can follow it, and fork it to continue on \
+                                     theirs."
+                                }
+                                false => {
+                                    "Send a message to start a session with Lockbook's own \
+                                     agent, which works on the notes in this folder. Anyone \
+                                     with the thread can follow it and send to it, from any \
+                                     device."
+                                }
+                            };
                             let hint = GlyphonLabel::new(hint, t.neutral_fg_secondary())
                                 .role(TypeRole::Body)
                                 .max_width(lay.width)
@@ -338,32 +348,39 @@ impl Thread {
             let label = folder.as_deref().unwrap_or("Choose folder");
             let resp = chip(ui, t, Some(phosphor::FOLDER), label, ink);
             let tip = match &dir {
+                Some(dir) if !harness.hosted() => {
+                    format!("Lockbook's agent works on the notes in {}", dir.display())
+                }
                 Some(dir) if begun => format!("This thread's session works in {}", dir.display()),
                 Some(dir) => format!("The session will work in {}", dir.display()),
                 None => "The folder on this device that the session works in".to_string(),
             };
             tip_text(ui.ctx(), &resp, tip);
-            let choice = context_menu::show_click(&resp, t, |entries| {
-                // a session stays in the folder it began in
-                if !begun {
-                    entries.item(phosphor::FOLDER_OPEN, "Choose folder…", Pick::Folder);
-                    entries.separator();
-                }
-                // Pi asks leave for nothing, whatever it's told
-                if harness == Harness::Pi {
-                    let (label, value) = PERMISSIONS[2];
-                    entries.item(phosphor::CHECK, label, Pick::Permission(value));
-                    return;
-                }
-                for (label, value) in PERMISSIONS {
-                    let pick = Pick::Permission(value);
-                    match prefs.permission.as_deref() == value {
-                        true => entries.item(phosphor::CHECK, label, pick),
-                        false => entries.item_plain(label, pick),
+            // Lockbook's own works where the thread is, and asks leave for nothing: there's
+            // nothing of either to choose
+            let choice = harness.hosted().then(|| {
+                context_menu::show_click(&resp, t, |entries| {
+                    // a session stays in the folder it began in
+                    if !begun {
+                        entries.item(phosphor::FOLDER_OPEN, "Choose folder…", Pick::Folder);
+                        entries.separator();
                     }
-                }
+                    // Pi asks leave for nothing, whatever it's told
+                    if harness == Harness::Pi {
+                        let (label, value) = PERMISSIONS[2];
+                        entries.item(phosphor::CHECK, label, Pick::Permission(value));
+                        return;
+                    }
+                    for (label, value) in PERMISSIONS {
+                        let pick = Pick::Permission(value);
+                        match prefs.permission.as_deref() == value {
+                            true => entries.item(phosphor::CHECK, label, pick),
+                            false => entries.item_plain(label, pick),
+                        }
+                    }
+                })
             });
-            picked = picked.or(choice);
+            picked = picked.or(choice.flatten());
 
             let chosen = |options: &[(&'static str, Option<&'static str>)],
                           now: &Option<String>| {
@@ -382,7 +399,8 @@ impl Thread {
                 );
             } else {
                 let choice = context_menu::show_click(&resp, t, |entries| {
-                    for option in Harness::ALL {
+                    // those this kind of device can run
+                    for option in Harness::ALL.into_iter().filter(|option| option.runs_here()) {
                         match option == harness {
                             true => {
                                 entries.item(phosphor::CHECK, option.label(), Pick::Harness(option))

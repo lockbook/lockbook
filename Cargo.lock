@@ -11808,6 +11808,7 @@ dependencies = [
  "krilla",
  "krilla-svg",
  "lazy_static",
+ "lb-chat",
  "lb-fonts",
  "lb-rs",
  "lb-thread",
