@@ -16,7 +16,9 @@ async fn pushed_doc<S: Server>(lb: &lb_rs::Lb<S>, content: &[u8]) -> Uuid {
     let file = lb.create_file(&name, &root.id, FileType::Document).await;
     let id = file.unwrap().id;
     lb.sync().await.unwrap();
-    lb.safe_write_diff(id, None, content, None).await.unwrap();
+    lb.safe_write_diff_v3(id, None, content, None)
+        .await
+        .unwrap();
     lb.sync_doc_v3(id).await.unwrap();
     id
 }
@@ -24,7 +26,9 @@ async fn pushed_doc<S: Server>(lb: &lb_rs::Lb<S>, content: &[u8]) -> Uuid {
 async fn push_more(lb: &Lb, id: Uuid, more: &[u8]) -> Vec<u8> {
     let (hmac, mut content) = lb.read_doc_v3(id).await.unwrap();
     content.extend_from_slice(more);
-    lb.safe_write_diff(id, hmac, &content, None).await.unwrap();
+    lb.safe_write_diff_v3(id, hmac, &content, None)
+        .await
+        .unwrap();
     lb.sync_doc_v3(id).await.unwrap();
     content
 }

@@ -163,7 +163,7 @@ pub async fn write(snapshot: bool, target: String) -> CliResult<()> {
         lb.write_snapshot_v3(file.id, content).await?;
     } else {
         let (hmac, _) = lb.read_doc_v3(file.id).await?;
-        lb.safe_write_diff(file.id, hmac, &content, None).await?;
+        lb.safe_write_diff_v3(file.id, hmac, &content, None).await?;
     }
     Ok(())
 }

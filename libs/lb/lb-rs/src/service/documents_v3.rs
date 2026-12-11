@@ -61,7 +61,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         self.read_v3(id, &key)
     }
 
-    pub async fn safe_write_diff(
+    pub async fn safe_write_diff_v3(
         &self, id: Uuid, old_hmac: Option<DocumentHmac>, content: &[u8], origin: Option<Uuid>,
     ) -> LbResult<DocumentHmac> {
         let (id, key, _) = self.v3_doc(id).await?;
