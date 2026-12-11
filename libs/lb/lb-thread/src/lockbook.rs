@@ -421,7 +421,12 @@ pub fn chat(buffer: &Buffer) -> Chat {
                 }
                 Item::Thought { .. } | Item::Subagent { .. } | Item::Compacted { .. } => continue,
             },
-            Body::Item { agent: Some(_), .. } | Body::Session { .. } | Body::End { .. } => continue,
+            Body::Item { agent: Some(_), .. }
+            | Body::Session { .. }
+            | Body::End { .. }
+            | Body::Anchor { .. }
+            | Body::Message { .. }
+            | Body::Resolved { .. } => continue,
         };
         entries.push(Entry { id: line.id, ts: 0, from: line.by.clone(), body, extra: Map::new() });
     }

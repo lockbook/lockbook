@@ -200,6 +200,9 @@ fn kinds(buffer: &Buffer) -> Vec<&'static str> {
             Body::Session { .. } => "session",
             Body::Start { .. } => "start",
             Body::End { .. } => "end",
+            Body::Anchor { .. } => "anchor",
+            Body::Message { .. } => "message",
+            Body::Resolved { .. } => "resolved",
             Body::Item { item, .. } => match item {
                 Item::Said { .. } => "said",
                 Item::Thought { .. } => "thought",
