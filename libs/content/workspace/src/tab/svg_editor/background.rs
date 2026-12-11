@@ -7,6 +7,9 @@ use crate::{
 
 impl SVGEditor {
     pub fn paint_background_colors(&mut self, ui: &mut egui::Ui) {
+        if self.in_card {
+            return;
+        }
         ui.painter().rect_filled(
             self.viewport_settings.container_rect,
             0.0,
@@ -23,6 +26,9 @@ impl SVGEditor {
     }
 
     pub fn show_background_overlay(&self) {
+        if self.in_card {
+            return;
+        }
         match self.settings.background_type {
             BackgroundOverlay::Dots => {
                 show_dot_grid(

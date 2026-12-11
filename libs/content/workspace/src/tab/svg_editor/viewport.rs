@@ -75,6 +75,21 @@ impl ViewportSettings {
         }
     }
 
+    /// Fit the drawing's elements cleanly into `container` for card previews,
+    /// ignoring any full-tab saved or legacy viewport transform.
+    pub fn initialize_fit(&mut self, container: egui::Rect, buffer: &Buffer) {
+        self.container_rect = container;
+        self.master_transform = Transform::identity();
+        let bounds = calc_elements_bounds(buffer);
+        self.bounded_rect = bounds;
+        if let Some(transform) = get_zoom_fit_transform(self) {
+            transform_canvas(self, transform);
+        }
+        if self.bounded_rect.is_none() {
+            self.bounded_rect = Some(self.screen_rect_to_document(container));
+        }
+    }
+
     pub fn initialize(&mut self, container: egui::Rect, buffer: &Buffer, saved: Option<Transform>) {
         self.container_rect = container;
         let bounds = calc_elements_bounds(buffer);

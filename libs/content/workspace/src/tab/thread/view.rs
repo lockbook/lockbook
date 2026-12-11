@@ -87,12 +87,16 @@ impl Thread {
         if let Some(forked) = self.pump_frame() {
             ui.ctx().open_file(forked, true);
         }
-        let host = self.host();
-        let elsewhere = matches!(host, Host::Elsewhere { .. });
-
         let t = ui.ctx().get_lb_theme();
         let now = Local::now().timestamp_millis();
         let full = ui.available_rect_before_wrap();
+        if self.in_card {
+            self.show_card_preview(ui, &t, full, now);
+            return;
+        }
+        let host = self.host();
+        let elsewhere = matches!(host, Host::Elsewhere { .. });
+
         let narrow = full.width() < NARROW;
         let margin = if narrow { 0.0 } else { GUTTER + GAP };
         let width = (full.width() - 2.0 * EDGE - margin).clamp(120.0, COLUMN);
@@ -145,6 +149,123 @@ impl Thread {
                     self.show_box(ui, &t, box_rect, text_height, composer_id, send);
                     self.composer.show_completions(ui);
                 }
+            }
+        }
+    }
+
+    /// Compact, non-interactive `Presentation::Card` preview for folder grids:
+    /// inherits the card's surface transparently (no dark top band, no ScrollArea)
+    /// and scales typography down to match `MdLayout::card()`.
+    fn show_card_preview(&self, ui: &mut Ui, t: &Theme, full: Rect, now: i64) {
+        if full.width() <= 4.0 || full.height() <= 4.0 {
+            return;
+        }
+        let painter = ui.painter_at(full.intersect(ui.clip_rect()));
+        let (ink, dim) = (t.neutral_fg(), t.neutral_fg_secondary());
+        let width = full.width();
+        let mut y = full.top();
+
+        if self.rows.is_empty() {
+            let empty = GlyphonLabel::new("Empty thread", dim)
+                .font_size(10.0)
+                .max_width(width)
+                .build(ui.ctx());
+            empty.paint(&painter, pos2(full.left(), y));
+            return;
+        }
+
+        // Show the most recent turns (up to 2), starting cleanly at the top of the card.
+        let start = self.rows.len().saturating_sub(2);
+        let bubble_fill = t.wash_toward_neutral_fg(t.neutral_bg_secondary(), 0.05);
+        let bubble_pad = vec2(7.0, 4.5);
+
+        for row in &self.rows[start..] {
+            if y >= full.bottom() {
+                break;
+            }
+            let view = &row.view;
+
+            // Compact sender caption.
+            let sender = GlyphonLabel::new_rich(vec![(view.by.as_str(), true)], dim)
+                .font_size(9.0)
+                .max_width(width)
+                .max_lines(1)
+                .text_overflow(TextOverflow::EndEllipsis)
+                .build(ui.ctx());
+            let sender_h = sender.size.y;
+            sender.paint(&painter, pos2(full.left(), y));
+            y += sender_h + 3.0;
+            if y >= full.bottom() {
+                break;
+            }
+
+            // Compact prompt pill.
+            let prompt_text = view.prompt.trim();
+            if !prompt_text.is_empty() {
+                let prompt = GlyphonLabel::new(prompt_text, ink)
+                    .font_size(10.0)
+                    .max_width((width - 2.0 * bubble_pad.x).max(24.0))
+                    .max_lines(2)
+                    .text_overflow(TextOverflow::EndEllipsis)
+                    .build(ui.ctx());
+                let plate_w = (prompt.size.x + 2.0 * bubble_pad.x).min(width);
+                let plate = Rect::from_min_size(
+                    pos2(full.left(), y),
+                    vec2(plate_w, prompt.size.y + 2.0 * bubble_pad.y),
+                );
+                painter.rect_filled(plate, egui::CornerRadius::same(5), bubble_fill);
+                prompt.paint(&painter, plate.min + bubble_pad);
+                y = plate.bottom() + 5.0;
+                if y >= full.bottom() {
+                    break;
+                }
+            }
+
+            // Compact answer excerpt (or quiet status line if no answer yet).
+            let answer_text = view.answer.trim();
+            if !answer_text.is_empty() {
+                let condensed: String = answer_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ans = GlyphonLabel::new(&condensed, dim)
+                    .font_size(9.5)
+                    .max_width(width)
+                    .max_lines(3)
+                    .text_overflow(TextOverflow::EndEllipsis)
+                    .build(ui.ctx());
+                let ans_h = ans.size.y;
+                ans.paint(&painter, pos2(full.left(), y));
+                y += ans_h + 9.0;
+            } else {
+                let state = self.state(view, now);
+                let took = |until: i64| duration(until - view.started);
+                let status = match (state, &view.ended) {
+                    (State::Running, _) => format!("Working for {}", took(now)),
+                    (State::Quiet, _) => format!("No word since {}", clock(view.last_activity)),
+                    (State::Ended(Outcome::Done), Some(end)) => {
+                        format!("Worked for {}", took(end.at))
+                    }
+                    (State::Ended(Outcome::Stopped), Some(end)) => {
+                        format!("Stopped after {}", took(end.at))
+                    }
+                    (State::Ended(Outcome::Failed), Some(end)) => {
+                        format!("Failed after {}", took(end.at))
+                    }
+                    (State::Ended(_), _) => "Ended".to_string(),
+                };
+                let st = GlyphonLabel::new(&status, dim)
+                    .font_size(9.0)
+                    .max_width(width)
+                    .max_lines(1)
+                    .text_overflow(TextOverflow::EndEllipsis)
+                    .build(ui.ctx());
+                let st_h = st.size.y;
+                st.paint(&painter, pos2(full.left(), y));
+                y += st_h + 9.0;
             }
         }
     }

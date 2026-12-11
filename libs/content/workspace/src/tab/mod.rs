@@ -1493,10 +1493,11 @@ impl TabContent {
 
     fn set_presentation(&mut self, presentation: Presentation) {
         let embedded = presentation != Presentation::Full;
+        let in_card = presentation == Presentation::Card;
         match self {
             TabContent::Markdown(md) => {
                 md.embedded = embedded;
-                md.in_card = presentation == Presentation::Card;
+                md.in_card = in_card;
                 md.edit.takes_focus = !embedded;
                 md.edit.clip_to_host = embedded;
                 md.edit.renderer.interactive = !embedded;
@@ -1505,11 +1506,20 @@ impl TabContent {
                     md.edit.renderer.layout.max_width = f32::INFINITY;
                 }
             }
-            TabContent::Image(img) => img.embedded = embedded,
+            TabContent::Image(img) => {
+                img.embedded = embedded;
+                img.in_card = in_card;
+            }
             TabContent::Pdf(pdf) => pdf.embedded = embedded,
-            TabContent::Svg(svg) => svg.embedded = embedded,
+            TabContent::Svg(svg) => {
+                svg.embedded = embedded;
+                svg.in_card = in_card;
+            }
             #[cfg(not(target_family = "wasm"))]
-            TabContent::Thread(thread) => thread.embedded = embedded,
+            TabContent::Thread(thread) => {
+                thread.embedded = embedded;
+                thread.in_card = in_card;
+            }
             _ => {}
         }
     }

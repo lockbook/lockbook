@@ -2013,7 +2013,7 @@ fn paint_card_grid(
         let painted_live = if !item.is_folder {
             if let Some(ready) = app.session.ready_mut() {
                 let content_vp = if is_visual_media {
-                    vp_r.shrink(1.0)
+                    vp_r
                 } else {
                     Rect::from_min_max(
                         pos2(vp_r.left() + 14.0, vp_r.top() + 13.0),
@@ -2031,6 +2031,9 @@ fn paint_card_grid(
                 });
                 if let Some(s) = saved {
                     ui.ctx().set_lb_theme(s);
+                }
+                if ok && is_visual_media {
+                    paint_top_corner_masks(ui.painter(), vp_r, card_radius, ds.cs.neutral.app_bg());
                 }
                 ok
             } else {
@@ -5866,6 +5869,54 @@ fn paint_bottom_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
     mesh.vertices.push(v(rect.right_bottom(), bg));
     mesh.vertices.push(v(rect.left_bottom(), bg));
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Mask the top-left and top-right corners of a full-bleed card preview viewport so
+/// preview content never squares off over the card's rounded corners before the card
+/// border stroke paints on top.
+fn paint_top_corner_masks(painter: &egui::Painter, rect: Rect, radius: f32, mask_color: Color32) {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    if r <= 0.5 {
+        return;
+    }
+    const SEGMENTS: usize = 12;
+    let mut mesh = Mesh::default();
+    let v = |pos: egui::Pos2| egui::epaint::Vertex {
+        pos,
+        uv: egui::epaint::WHITE_UV,
+        color: mask_color,
+    };
+
+    // Top-left concave corner wedge (`rect.left_top()` -> arc from PI to 1.5*PI).
+    let nw_base = mesh.vertices.len() as u32;
+    mesh.vertices.push(v(rect.left_top()));
+    let nw_center = pos2(rect.left() + r, rect.top() + r);
+    for k in 0..=SEGMENTS {
+        let theta = std::f32::consts::PI + (std::f32::consts::FRAC_PI_2 * k as f32 / SEGMENTS as f32);
+        mesh.vertices
+            .push(v(pos2(nw_center.x + r * theta.cos(), nw_center.y + r * theta.sin())));
+    }
+    for k in 0..SEGMENTS as u32 {
+        mesh.indices
+            .extend_from_slice(&[nw_base, nw_base + 1 + k, nw_base + 2 + k]);
+    }
+
+    // Top-right concave corner wedge (`rect.right_top()` -> arc from 1.5*PI to 2*PI).
+    let ne_base = mesh.vertices.len() as u32;
+    mesh.vertices.push(v(rect.right_top()));
+    let ne_center = pos2(rect.right() - r, rect.top() + r);
+    for k in 0..=SEGMENTS {
+        let theta = 1.5 * std::f32::consts::PI
+            + (std::f32::consts::FRAC_PI_2 * k as f32 / SEGMENTS as f32);
+        mesh.vertices
+            .push(v(pos2(ne_center.x + r * theta.cos(), ne_center.y + r * theta.sin())));
+    }
+    for k in 0..SEGMENTS as u32 {
+        mesh.indices
+            .extend_from_slice(&[ne_base, ne_base + 1 + k, ne_base + 2 + k]);
+    }
+
     painter.add(Shape::mesh(mesh));
 }
 

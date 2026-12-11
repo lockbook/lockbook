@@ -30,6 +30,9 @@ pub struct ImageViewer {
     /// Drawn alone inside another surface: no controls, and the context's
     /// events are left for the host.
     pub embedded: bool,
+    /// Drawn inside a folder/hover card: inherit the host card's surface fill
+    /// instead of overwriting it with `app_bg`, and disable pan/zoom input.
+    pub in_card: bool,
     images: ImageCache,
     input_controller: InputController,
     master_transform: Transform,
@@ -76,6 +79,7 @@ impl ImageViewer {
         Self {
             picture,
             embedded: false,
+            in_card: false,
             images,
             input_controller: InputController::new(InputControllerConfig::new(true, true, |_| {
                 None
@@ -107,12 +111,14 @@ impl ImageViewer {
         let mut painter = ui.painter().clone();
         let available = ui.available_rect_before_wrap();
         painter.set_clip_rect(available);
-        painter.rect_filled(painter.clip_rect(), 0., t.neutral_bg());
+        if !self.in_card {
+            painter.rect_filled(painter.clip_rect(), 0., t.neutral_bg());
+        }
 
         self.menu_open = context_menu::is_any_open(ui.ctx());
         // an embed's host scrolls by the wheel
         self.input_controller.pan_on_wheel = !self.embedded;
-        if !self.menu_open {
+        if !self.menu_open && !self.in_card {
             self.process_events(ui, available);
         }
 

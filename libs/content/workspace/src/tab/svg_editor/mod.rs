@@ -51,6 +51,9 @@ pub struct SVGEditor {
     /// Drawn alone inside another surface: no toolbar, and the context's
     /// events are left for the host.
     pub embedded: bool,
+    /// Drawn inside a folder/hover card: inherit card surface fill, suppress
+    /// the editor background overlay (dot grid / lines), and fit drawing bounds.
+    pub in_card: bool,
     pub buffer: Buffer,
     pub opened_content: Buffer,
     pub open_file_hmac: Option<DocumentHmac>,
@@ -248,6 +251,7 @@ impl SVGEditor {
 
         Self {
             embedded: false,
+            in_card: false,
             buffer,
             opened_content: Buffer::new(content),
             open_file_hmac: hmac,
@@ -290,7 +294,18 @@ impl SVGEditor {
         self.buffer.promote_weak_images(&*self.images);
         let container = ui.available_rect_before_wrap();
         if container.is_finite() && container.is_positive() {
-            if !self.viewport_initialized {
+            if self.in_card {
+                if !self.viewport_initialized
+                    || (self.viewport_settings.container_rect.size() - container.size())
+                        .length_sq()
+                        > 0.5
+                {
+                    self.viewport_settings.initialize_fit(container, &self.buffer);
+                    self.viewport_initialized = true;
+                } else {
+                    self.viewport_settings.update_container(container);
+                }
+            } else if !self.viewport_initialized {
                 self.viewport_settings.initialize(
                     container,
                     &self.buffer,
@@ -311,7 +326,7 @@ impl SVGEditor {
             self.settings,
             &self.buffer,
             &DiffState::default(),
-            self.toolbar.hide_overlay,
+            self.toolbar.hide_overlay || self.in_card,
         );
 
         for el in self.buffer.elements.values_mut() {
@@ -329,13 +344,15 @@ impl SVGEditor {
         // an embed's host scrolls by the wheel
         self.input_controller.pan_on_wheel = !self.embedded;
 
-        self.process_events(ui, previous_brush_size);
+        if !self.in_card {
+            self.process_events(ui, previous_brush_size);
+        }
 
         self.viewport_settings.update_working_rect(
             self.settings,
             &self.buffer,
             &DiffState::default(),
-            self.toolbar.hide_overlay,
+            self.toolbar.hide_overlay || self.in_card,
         );
 
         self.painter = ui.painter_at(self.viewport_settings.working_rect);
@@ -376,7 +393,9 @@ impl SVGEditor {
                 false
             };
 
-        self.persist_viewport(ui.ctx());
+        if !self.in_card {
+            self.persist_viewport(ui.ctx());
+        }
         if !self.embedded {
             ui.ctx().pop_events();
         }
