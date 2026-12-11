@@ -146,6 +146,10 @@ pub struct Workspace {
     pub show_markdown_toolbar: bool,
     /// Show the desktop empty-vault welcome landing (including Import) when root has 0 files.
     pub empty_vault_welcome: bool,
+    /// When true, clipboard image/file pastes in writable Markdown notes are returned in
+    /// `out.pasted_attachments` for the host to attach off the UI thread instead of using
+    /// the synchronous `imports/` folder fallback.
+    pub delegate_clip_attachments: bool,
     pub sidebar_open: bool,
     pub focused_parent: Option<Uuid>, // set to the folder where new files should be created
     pub trackpad_history_swipe: bool,
@@ -239,6 +243,7 @@ impl Workspace {
             desktop_tab_policy: false,
             show_markdown_toolbar: true,
             empty_vault_welcome: false,
+            delegate_clip_attachments: false,
             sidebar_open: false,
             focused_parent: Default::default(),
             trackpad_history_swipe: false,
@@ -1750,6 +1755,41 @@ impl Workspace {
                 | crate::tab::Event::Paste { content, .. } => content,
                 _ => continue,
             };
+            if self.delegate_clip_attachments {
+                for clip in content {
+                    match clip {
+                        crate::tab::ClipContent::Image(data) => {
+                            self.out.pasted_attachments.push(
+                                crate::output::PastedAttachment::Bytes {
+                                    doc_id: file_id,
+                                    name: None,
+                                    data,
+                                },
+                            );
+                        }
+                        crate::tab::ClipContent::NamedImage { name, data } => {
+                            self.out.pasted_attachments.push(
+                                crate::output::PastedAttachment::Bytes {
+                                    doc_id: file_id,
+                                    name: Some(name),
+                                    data,
+                                },
+                            );
+                        }
+                        crate::tab::ClipContent::Files(paths) => {
+                            if !paths.is_empty() {
+                                self.out.pasted_attachments.push(
+                                    crate::output::PastedAttachment::Paths {
+                                        doc_id: file_id,
+                                        paths,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             for clip in content {
                 let (name, data) = match clip {
                     crate::tab::ClipContent::Image(data) => (None, data),

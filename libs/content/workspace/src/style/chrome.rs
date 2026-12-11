@@ -364,6 +364,8 @@ pub mod phosphor {
     pub const MICROPHONE_SLASH: &str = "\u{e328}";
     /// `ph-paper-plane-tilt` (regular). Not U+E38A (`number-square-zero`).
     pub const PAPER_PLANE_TILT: &str = "\u{e398}";
+    /// `ph-paperclip` (regular) — Note attachments trigger & drop cue.
+    pub const PAPERCLIP: &str = "\u{e39a}";
     pub const SEARCH: &str = "\u{e30c}";
     /// Web search tool row (`ph-globe`).
     pub const GLOBE: &str = "\u{e288}";

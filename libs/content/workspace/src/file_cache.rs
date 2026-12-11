@@ -52,9 +52,16 @@ pub struct FileCache {
     /// Attachments folders and their contents: rows that links and plans reach, but that nothing
     /// lists, as lb leaves them out of its own listings.
     hidden: UuidSet,
+    /// Native hidden attachment ids from `lb-rs` / `with_hidden`.
+    native_hidden: UuidSet,
     /// Each note's attachments folder, by what the folder is for (lb's `attachments_of`), not
     /// its name or place: what [`FilesExt::locate_link`] reads a link against when its path fails.
     attachments: UuidMap<Uuid>,
+    /// Native `(note_id -> folder_id)` attachments from `lb-rs` / `with_attachments`.
+    native_attachments: UuidMap<Uuid>,
+    /// Runtime overlay attachment folders (`folder_id -> owner_doc_id`) supplied by the desktop
+    /// shell / `dev_sidecar`, carried across `replace()` and `after()` rebuilds.
+    overlay_attachment_folders: UuidMap<Uuid>,
     pub shared_roots: Vec<File>,
     pub size_bytes_recursive: UuidMap<u64>,
     pub last_modified_recursive: UuidMap<u64>,
@@ -121,7 +128,10 @@ impl FileCache {
             rows: vec![root],
             by_id: [(root_id, 0)].into_iter().collect(),
             hidden: Default::default(),
+            native_hidden: Default::default(),
             attachments: Default::default(),
+            native_attachments: Default::default(),
+            overlay_attachment_folders: Default::default(),
             notes: Default::default(),
             titles: Default::default(),
             generation: 0,
@@ -138,15 +148,57 @@ impl FileCache {
 
     /// This cache with `hidden`, attachments folders and what's in them, left out of listings.
     pub fn with_hidden(mut self, hidden: impl IntoIterator<Item = Uuid>) -> Self {
-        self.hidden = hidden.into_iter().collect();
-        self.titles = Default::default();
+        self.native_hidden = hidden.into_iter().collect();
+        self.recompute_attachment_maps();
         self
     }
 
     /// This cache with each `(note, folder)`: the note's attachments folder.
     pub fn with_attachments(mut self, folders: impl IntoIterator<Item = (Uuid, Uuid)>) -> Self {
-        self.attachments = folders.into_iter().collect();
+        self.native_attachments = folders.into_iter().collect();
+        self.recompute_attachment_maps();
         self
+    }
+
+    /// Update the runtime overlay attachment folder map (`folder_id -> owner_doc_id`)
+    /// so desktop/sidecar attachment folders and their children stay hidden from every
+    /// listing while remaining reachable via links and `attachments_folder(note)`.
+    pub fn set_overlay_attachment_folders(
+        &mut self, folders: impl IntoIterator<Item = (Uuid, Uuid)>,
+    ) {
+        self.overlay_attachment_folders = folders.into_iter().collect();
+        self.recompute_attachment_maps();
+    }
+
+    /// Direct non-folder attachment files inside `note`'s attachments folder.
+    pub fn attachment_files(&self, note: Uuid) -> Vec<&File> {
+        let Some(folder_id) = self.attachments_folder(note) else {
+            return Vec::new();
+        };
+        self.contents(folder_id)
+            .into_iter()
+            .filter(|f| f.is_document())
+            .collect()
+    }
+
+    fn recompute_attachment_maps(&mut self) {
+        self.hidden = self.native_hidden.clone();
+        self.attachments = self.native_attachments.clone();
+        let pairs: Vec<(Uuid, Uuid)> = self
+            .overlay_attachment_folders
+            .iter()
+            .map(|(&folder_id, &owner_doc_id)| (folder_id, owner_doc_id))
+            .collect();
+        for (folder_id, owner_doc_id) in pairs {
+            self.attachments.entry(owner_doc_id).or_insert(folder_id);
+            self.hidden.insert(folder_id);
+            let desc_ids: Vec<Uuid> = self.descendents(folder_id).into_iter().map(|f| f.id).collect();
+            for id in desc_ids {
+                self.hidden.insert(id);
+            }
+        }
+        self.titles = Default::default();
+        self.notes.tree_changed();
     }
 
     /// Whether `id` is an attachments folder or in one: reached by links, listed nowhere.
@@ -168,8 +220,11 @@ impl FileCache {
             root,
             rows,
             by_id,
+            native_hidden: hidden.clone(),
             hidden,
             attachments: Default::default(),
+            native_attachments: Default::default(),
+            overlay_attachment_folders: Default::default(),
             shared_roots,
             size_bytes_recursive: uuid_map(),
             last_modified_recursive: uuid_map(),
@@ -259,6 +314,10 @@ impl FileCache {
         if self.by_id.contains_key(&file.id) {
             return;
         }
+        if let Some(&owner) = self.overlay_attachment_folders.get(&file.id) {
+            self.hidden.insert(file.id);
+            self.attachments.entry(owner).or_insert(file.id);
+        }
         if self.hidden.contains(&file.parent) {
             self.hidden.insert(file.id);
         }
@@ -312,6 +371,11 @@ impl FileCache {
         notes.retain_in(&cache);
         cache.notes = notes;
         cache.workers = std::mem::take(&mut self.workers);
+        let overlay = std::mem::take(&mut self.overlay_attachment_folders);
+        if !overlay.is_empty() && cache.overlay_attachment_folders.is_empty() {
+            cache.overlay_attachment_folders = overlay;
+            cache.recompute_attachment_maps();
+        }
         cache.generation = self.generation + 1;
         *self = cache;
     }
@@ -432,9 +496,11 @@ impl FileCache {
             self.root.clone(),
             rows.chain(created).collect::<Vec<_>>(),
             self.shared_roots.clone(),
-            self.hidden.clone(),
+            self.native_hidden.clone(),
         );
-        after.attachments = self.attachments.clone();
+        after.native_attachments = self.native_attachments.clone();
+        after.overlay_attachment_folders = self.overlay_attachment_folders.clone();
+        after.recompute_attachment_maps();
         after.size_bytes_recursive = self.size_bytes_recursive.clone();
         after.last_modified_recursive = self.last_modified_recursive.clone();
         after
@@ -490,6 +556,11 @@ pub trait FilesExt {
     /// `note`'s attachments folder, found by what it's for, whatever its name or place.
     fn attachments_folder(&self, _note: Uuid) -> Option<Uuid> {
         None
+    }
+
+    /// Whether `id` is an attachments folder or inside one (hidden from user-facing listings).
+    fn is_hidden(&self, _id: Uuid) -> bool {
+        false
     }
 
     /// Every file whose parent is `id`, attachments folders and their contents included: what
@@ -1134,6 +1205,10 @@ impl FilesExt for FileCache {
 
     fn attachments_folder(&self, note: Uuid) -> Option<Uuid> {
         self.attachments.get(&note).copied()
+    }
+
+    fn is_hidden(&self, id: Uuid) -> bool {
+        self.hidden.contains(&id)
     }
 
     fn contents(&self, id: Uuid) -> Vec<&File> {
@@ -1903,5 +1978,60 @@ pub(crate) mod tests {
         });
         drop(cache);
         assert!(worker.join().unwrap());
+    }
+
+    #[test]
+    fn overlay_attachment_folders_hide_tree_survive_replace_and_resolve_attachments() {
+        use crate::test_utils::files::cache;
+
+        let root = Uuid::new_v4();
+        let note = Uuid::new_v4();
+        let att_dir = Uuid::new_v4();
+        let att_img = Uuid::new_v4();
+        let att_pdf = Uuid::new_v4();
+
+        let make_files = || {
+            vec![
+                file(root, root, "root", FileType::Folder),
+                file(note, root, "Roadmap.md", FileType::Document),
+                file(att_dir, root, ".lb-attachments-12345678", FileType::Folder),
+                file(att_img, att_dir, "hero.png", FileType::Document),
+                file(att_pdf, att_dir, "spec.pdf", FileType::Document),
+            ]
+        };
+
+        let mut c = cache(make_files());
+        assert_eq!(c.children(root).len(), 2);
+
+        c.set_overlay_attachment_folders([(att_dir, note)]);
+        assert!(c.is_hidden(att_dir));
+        assert!(c.is_hidden(att_img));
+        assert!(c.is_hidden(att_pdf));
+        assert!(!c.is_hidden(note));
+        assert_eq!(c.attachments_folder(note), Some(att_dir));
+        assert_eq!(c.children(root).iter().map(|f| f.id).collect::<Vec<_>>(), vec![note]);
+        assert_eq!(
+            c.all_files().map(|f| f.id).collect::<Vec<_>>(),
+            vec![root, note]
+        );
+        assert_eq!(
+            c.attachment_files(note).iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![att_img, att_pdf]
+        );
+
+        // Surviving a `FileCache::replace` rebuild from `lb-rs` preserves overlay hiding!
+        let fresh = cache(make_files());
+        c.replace(fresh);
+        assert!(c.is_hidden(att_dir));
+        assert!(c.is_hidden(att_img));
+        assert_eq!(c.attachments_folder(note), Some(att_dir));
+        assert_eq!(c.children(root).iter().map(|f| f.id).collect::<Vec<_>>(), vec![note]);
+
+        // Clearing overlay unhides cleanly.
+        c.set_overlay_attachment_folders([]);
+        assert!(!c.is_hidden(att_dir));
+        assert!(!c.is_hidden(att_img));
+        assert_eq!(c.attachments_folder(note), None);
+        assert_eq!(c.children(root).len(), 2);
     }
 }

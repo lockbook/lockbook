@@ -1,6 +1,14 @@
 use crate::tab::SessionId;
 use lb_rs::Uuid;
 use lb_rs::model::file::File;
+use std::path::PathBuf;
+
+/// A clipboard image or file paste delegated to the host so attachment IO runs off the UI thread.
+#[derive(Debug, Clone)]
+pub enum PastedAttachment {
+    Bytes { doc_id: Uuid, name: Option<String>, data: Vec<u8> },
+    Paths { doc_id: Uuid, paths: Vec<PathBuf> },
+}
 
 // todo: dirty docs
 #[derive(Debug, Default, Clone)]
@@ -42,4 +50,7 @@ pub struct Response {
     pub open_import: bool,
 
     pub file_cache_updated: bool,
+
+    /// Clipboard image/file pastes delegated to the host when `Workspace::delegate_clip_attachments` is set.
+    pub pasted_attachments: Vec<PastedAttachment>,
 }
