@@ -251,13 +251,23 @@ enum PickerAction {
     Effort(Option<&'static str>),
 }
 
+fn thread_column_metrics(ctx: &egui::Context, rect: Rect, column_pref: f32) -> (f32, f32) {
+    let max_col = column_pref.clamp(560.0, MAX_COLUMN_W);
+    let col_w = (rect.width() - EDGE_PAD * 2.0).clamp(240.0, max_col);
+    let col_left = ds::kit::space::stable_centered_column_x(
+        ds::kit::space::stable_content_center_x(ctx),
+        rect,
+        col_w,
+        EDGE_PAD,
+    );
+    (col_left, col_w)
+}
+
 /// Calm Design-System loading placeholder painted while a `.thread` tab is still
 /// `ContentState::Loading` so opening a `.thread` NEVER flashes the legacy workspace
 /// thread UI (`M15`).
 pub fn show_loading(ui: &mut Ui, ds: &DesktopDs, rect: Rect, column_pref: f32) {
-    let max_col = column_pref.clamp(560.0, MAX_COLUMN_W);
-    let col_w = (rect.width() - EDGE_PAD * 2.0).clamp(240.0, max_col);
-    let col_left = rect.left() + (rect.width() - col_w) * 0.5;
+    let (col_left, col_w) = thread_column_metrics(ui.ctx(), rect, column_pref);
     let now_s = ui.input(|i| i.time);
     let center = pos2(col_left + col_w * 0.5, rect.top() + (rect.height() * 0.42).clamp(64.0, 260.0));
     paint_spinner(
@@ -273,9 +283,7 @@ pub fn show_loading(ui: &mut Ui, ds: &DesktopDs, rect: Rect, column_pref: f32) {
 
 /// Calm Design-System error placeholder when a `.thread` tab fails to load.
 pub fn show_failed(ui: &mut Ui, ds: &DesktopDs, rect: Rect, column_pref: f32, message: &str) {
-    let max_col = column_pref.clamp(560.0, MAX_COLUMN_W);
-    let col_w = (rect.width() - EDGE_PAD * 2.0).clamp(240.0, max_col);
-    let col_left = rect.left() + (rect.width() - col_w) * 0.5;
+    let (col_left, col_w) = thread_column_metrics(ui.ctx(), rect, column_pref);
     let body_rect = Rect::from_min_max(
         pos2(col_left, rect.top() + 32.0),
         pos2(col_left + col_w, rect.bottom()),
@@ -478,9 +486,7 @@ pub fn show(
         queue.push(Action::OpenFileNewTab(forked_id));
     }
 
-    let max_col = column_pref.clamp(560.0, MAX_COLUMN_W);
-    let col_w = (rect.width() - EDGE_PAD * 2.0).clamp(240.0, max_col);
-    let col_left = rect.left() + (rect.width() - col_w) * 0.5;
+    let (col_left, col_w) = thread_column_metrics(ui.ctx(), rect, column_pref);
 
     // Standalone comment `.thread` safety: if a `.comment-*.thread` file is ever opened
     // directly as a tab, render its anchor + human messages cleanly read-only.
