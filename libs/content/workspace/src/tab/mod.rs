@@ -30,6 +30,7 @@ use web_time::{Instant, SystemTime, UNIX_EPOCH};
 pub mod chat;
 pub mod image_viewer;
 pub mod input_controller;
+pub mod live;
 pub mod markdown_editor;
 pub mod open;
 pub mod pdf_viewer;
@@ -473,6 +474,8 @@ pub struct Tab {
 
     /// Where the content lands once it can: its session's fragment.
     pub reveal: Option<Reveal>,
+
+    pub live: Option<live::Live>,
 }
 
 /// Height over width for content with no height of its own: a drawing, a
@@ -521,6 +524,7 @@ impl Tab {
             first_draw: true,
             watch: None,
             reveal: None,
+            live: None,
         }
     }
 
@@ -652,6 +656,28 @@ impl Tab {
         }
     }
 
+    pub fn saved(&mut self, hmac: DocumentHmac, content: TabSaveContent) {
+        if let Some(md) = self.markdown_mut() {
+            if let TabSaveContent::String(content) = content {
+                md.saved(hmac, content);
+            }
+        } else if let Some(svg) = self.svg_mut() {
+            if let TabSaveContent::Svg(content) = content {
+                svg.open_file_hmac = Some(hmac);
+                // The merge base must match the representation written
+                // to disk (including baked element stroke scaling).
+                svg.opened_content = svg::buffer::Buffer::new(&content.serialize());
+            }
+        } else {
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(chat) = self.chat_mut() {
+                if let TabSaveContent::Bytes(content) = content {
+                    chat.saved(hmac, content);
+                }
+            }
+        }
+    }
+
     fn kind_name(&self) -> &'static str {
         match &self.content {
             ContentState::Loading(_) => "loading",
@@ -681,7 +707,21 @@ impl Tab {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::NULL, crate::Printing));
         }
+        let rect = ui.max_rect();
+        if let (Some(live), ContentState::Open(TabContent::Markdown(md))) =
+            (&self.live, &mut self.content)
+        {
+            md.peers = live.cursors(ui.ctx(), &md.edit.renderer.buffer.current);
+        }
         let resp = ui.push_id(self.salt, |ui| self.show_inner(ui)).inner;
+        if let (Some(live), false) = (&self.live, embedded) {
+            let canvas = self.markdown().map(|md| md.canvas());
+            let under_controls = rect.translate(egui::vec2(0.0, live::CONTROLS_HEIGHT));
+            let rect = canvas
+                .filter(|canvas| canvas.is_finite())
+                .unwrap_or(under_controls);
+            ui.push_id(self.salt, |ui| live.show_presence(ui, rect));
+        }
         if printing {
             ui.ctx()
                 .data_mut(|d| d.remove::<crate::Printing>(egui::Id::NULL));
