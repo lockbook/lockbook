@@ -4925,6 +4925,7 @@ name = "lockbook-desktop"
 version = "26.12.4"
 dependencies = [
  "arboard",
+ "base64 0.13.1",
  "chrono",
  "dark-light",
  "dispatch2",
@@ -4947,6 +4948,8 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "similar",
  "tokio",
  "tracing",
  "wgpu",
