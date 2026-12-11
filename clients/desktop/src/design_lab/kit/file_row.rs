@@ -825,6 +825,9 @@ pub struct FileRow<'a> {
     hover_actions: &'a [&'static str],
     /// Optional hover action index highlighted with an active warning/accent tint (e.g. Unpin).
     hover_action_tint: Option<(usize, Color32)>,
+    /// Optional hover action index currently holding an open popup (`+`, `⋯`), keeping the
+    /// row's hover action strip visible and that trigger pressed even when the pointer leaves.
+    active_hover_action: Option<usize>,
     /// Allow pointer drag gestures (`Sense::click_and_drag`).
     draggable: bool,
     /// Ghost the row content (e.g. source row while dragging).
@@ -872,6 +875,7 @@ impl<'a> FileRow<'a> {
             interactive: true,
             hover_actions: &[],
             hover_action_tint: None,
+            active_hover_action: None,
             draggable: false,
             dimmed: false,
             suppress_hover: false,
@@ -971,6 +975,12 @@ impl<'a> FileRow<'a> {
 
     pub fn hover_action_tint(mut self, idx: usize, color: Color32) -> Self {
         self.hover_action_tint = Some((idx, color));
+        self
+    }
+
+    /// Pin a trailing hover action index visible & pressed while its anchored popup is open.
+    pub fn active_hover_action(mut self, idx: Option<usize>) -> Self {
+        self.active_hover_action = idx;
         self
     }
 
@@ -1076,8 +1086,9 @@ impl<'a> FileRow<'a> {
         let action_hit = 24.0;
         let action_vis = (h - 6.0).clamp(20.0, 22.0);
         let action_gap = 2.0;
-        let show_actions =
-            !self.hover_actions.is_empty() && hovered && self.state != FileRowState::DropTarget;
+        let show_actions = !self.hover_actions.is_empty()
+            && (hovered || self.active_hover_action.is_some())
+            && self.state != FileRowState::DropTarget;
         let mut hover_action_clicked = None;
         let mut hover_action_rect = None;
         let mut indexed_actions: Vec<(usize, Rect, bool)> = Vec::new();
@@ -1409,7 +1420,8 @@ impl<'a> FileRow<'a> {
         let mut right_edge = paint_rect.right() - pad_x;
         if show_actions {
             for (idx, ar, a_hov) in &indexed_actions {
-                if *a_hov {
+                let is_active = self.active_hover_action == Some(*idx);
+                if *a_hov || is_active {
                     let hov_fill = match self.state {
                         FileRowState::SelectedFocused
                             if el.selection_surface == SelectionSurface::AccentSolid =>
@@ -1428,7 +1440,7 @@ impl<'a> FileRow<'a> {
                 let is_tinted = matches!(self.hover_action_tint, Some((ti, _)) if ti == *idx);
                 let action_ink = match self.hover_action_tint {
                     Some((ti, col)) if ti == *idx => col,
-                    _ if *a_hov => title_col,
+                    _ if *a_hov || is_active => title_col,
                     _ => meta_col,
                 };
                 paint_icon_centered(

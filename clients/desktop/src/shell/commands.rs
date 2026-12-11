@@ -491,6 +491,9 @@ impl<'a> Keymap<'a> {
 pub struct Command {
     pub id: CommandId,
     pub label: String,
+    /// Optional name-free action title scored by fuzzy search so letters inside
+    /// an interpolated filename never pollute palette matches (`L4`).
+    pub search_label: Option<&'static str>,
     pub icon: Option<&'static str>,
     pub landmark: bool,
     pub keywords: &'static str,
@@ -507,6 +510,7 @@ impl Command {
         Self {
             id,
             label: label.into(),
+            search_label: None,
             icon,
             landmark,
             keywords,
@@ -514,6 +518,11 @@ impl Command {
             separator_before: false,
             action,
         }
+    }
+
+    pub fn with_search_label(mut self, search_label: &'static str) -> Self {
+        self.search_label = Some(search_label);
+        self
     }
 
     pub fn destructive(mut self) -> Self {
@@ -587,7 +596,8 @@ impl CommandScopeStack {
                         score: proximity_bonus,
                     });
                 } else {
-                    let s_lbl = fuzzy_score(q, &cmd.label);
+                    let match_title = cmd.search_label.unwrap_or(cmd.label.as_str());
+                    let s_lbl = fuzzy_score(q, match_title);
                     let s_kw = (fuzzy_score(q, cmd.keywords) * 4) / 5;
                     let s_tag = (fuzzy_score(q, &scope.tag) * 3) / 5;
                     let best = s_lbl.max(s_kw).max(s_tag);
@@ -760,15 +770,18 @@ pub fn file_lifecycle_commands(
         ));
     }
 
+    let display = if is_folder { name } else { crate::components::display_file_name(name) };
+
     if !is_root {
         let mut ren = Command::new(
             CommandId::FileRename,
-            format!("Rename \"{name}\"…"),
+            format!("Rename \"{display}\"…"),
             Some(phosphor::PENCIL),
             true,
             "rename title edit name",
             Action::OpenRename(id),
-        );
+        )
+        .with_search_label("Rename");
         if !cmds.is_empty() {
             ren = ren.with_separator();
         }
@@ -776,48 +789,58 @@ pub fn file_lifecycle_commands(
     }
 
     if !is_root && in_files {
-        cmds.push(Command::new(
-            CommandId::FilePin,
-            if pinned { format!("Unpin \"{name}\"") } else { format!("Pin \"{name}\"") },
-            Some(phosphor::PUSH_PIN),
-            true,
-            "pin unpin star favorite bookmark",
-            Action::TogglePin(id),
-        ));
+        cmds.push(
+            Command::new(
+                CommandId::FilePin,
+                if pinned { format!("Unpin \"{display}\"") } else { format!("Pin \"{display}\"") },
+                Some(phosphor::PUSH_PIN),
+                true,
+                "pin unpin star favorite bookmark",
+                Action::TogglePin(id),
+            )
+            .with_search_label(if pinned { "Unpin" } else { "Pin" }),
+        );
     }
 
     if !is_root && in_files {
-        cmds.push(Command::new(
-            CommandId::FileMove,
-            format!("Move \"{name}\"…"),
-            Some(phosphor::FOLDERS),
-            false,
-            "move folder relocate",
-            Action::OpenMove(vec![id]),
-        ));
+        cmds.push(
+            Command::new(
+                CommandId::FileMove,
+                format!("Move \"{display}\"…"),
+                Some(phosphor::FOLDERS),
+                false,
+                "move folder relocate",
+                Action::OpenMove(vec![id]),
+            )
+            .with_search_label("Move"),
+        );
     }
 
     if !is_folder && in_files {
-        cmds.push(Command::new(
-            CommandId::FileDuplicate,
-            format!("Duplicate \"{name}\""),
-            Some(phosphor::COPY),
-            false,
-            "duplicate clone copy",
-            Action::Duplicate(vec![id]),
-        ));
+        cmds.push(
+            Command::new(
+                CommandId::FileDuplicate,
+                format!("Duplicate \"{display}\""),
+                Some(phosphor::COPY),
+                false,
+                "duplicate clone copy",
+                Action::Duplicate(vec![id]),
+            )
+            .with_search_label("Duplicate"),
+        );
     }
 
     if !is_root {
         cmds.push(
             Command::new(
                 CommandId::FileShare,
-                format!("Share \"{name}\"…"),
+                format!("Share \"{display}\"…"),
                 Some(phosphor::USERS),
                 true,
                 "share collaborate invite access",
                 Action::OpenShare(id),
             )
+            .with_search_label("Share")
             .with_separator(),
         );
     }
@@ -875,19 +898,20 @@ pub fn file_lifecycle_commands(
             cmds.push(
                 Command::new(
                     CommandId::FileArchive,
-                    format!("Archive \"{name}\""),
+                    format!("Archive \"{display}\""),
                     Some(phosphor::FOLDER_MINUS),
                     true,
                     "archive hide stow remove",
                     Action::ArchiveFiles(vec![id]),
                 )
+                .with_search_label("Archive")
                 .with_separator(),
             );
         }
         let del_label = if is_saved_share {
-            format!("Remove \"{name}\" from Files…")
+            format!("Remove \"{display}\" from Files…")
         } else {
-            format!("Delete \"{name}\"…")
+            format!("Delete \"{display}\"…")
         };
         let mut del = Command::new(
             CommandId::FileDelete,
@@ -896,7 +920,8 @@ pub fn file_lifecycle_commands(
             is_saved_share,
             "delete trash remove destroy permanent",
             Action::OpenDelete(vec![id]),
-        );
+        )
+        .with_search_label(if is_saved_share { "Remove from Files" } else { "Delete" });
         if is_saved_share {
             del = del.with_separator();
         } else {
@@ -958,5 +983,46 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].command.id, CommandId::FileDelete);
         assert_eq!(hits[0].scope_tag, "Spec.md");
+    }
+
+    #[test]
+    fn lifecycle_commands_strip_extension_and_do_not_fuzzy_match_filename_letters() {
+        let id = Uuid::new_v4();
+        let cmds = file_lifecycle_commands(
+            id,
+            "New Architecture Review.md",
+            false,
+            false,
+            true,
+            false,
+            true,
+            false,
+            None,
+        );
+        let rename = cmds.iter().find(|c| c.id == CommandId::FileRename).unwrap();
+        assert_eq!(rename.label, "Rename \"New Architecture Review\"…");
+        assert!(!rename.label.contains(".md"));
+
+        let mut stack = CommandScopeStack::default();
+        stack.push_inner(CommandScope {
+            title: "New Architecture Review".into(),
+            tag: "File".into(),
+            commands: cmds,
+        });
+        let hits = stack.ranked_matches("new");
+        let hit_ids: Vec<CommandId> = hits.iter().map(|h| h.command.id).collect();
+        assert!(hit_ids.contains(&CommandId::FileNewAlongside));
+        assert!(
+            !hit_ids.contains(&CommandId::FileRename),
+            "query 'new' must not match Rename via interpolated filename"
+        );
+        assert!(
+            !hit_ids.contains(&CommandId::FilePin),
+            "query 'new' must not match Pin via interpolated filename"
+        );
+        assert!(
+            !hit_ids.contains(&CommandId::FileDelete),
+            "query 'new' must not match Delete via interpolated filename"
+        );
     }
 }

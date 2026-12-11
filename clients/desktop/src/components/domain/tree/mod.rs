@@ -619,7 +619,10 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             vec2((full_w - 2.0 * pad).max(1.0), row_h),
         );
         let home_menu_id = Id::unique("shell_tree_root_menu");
-        let home_menu_open = ds::is_popup_open(ui.ctx(), home_menu_id);
+        let home_plus_menu_id = Id::unique("shell_tree_root_plus_menu");
+        let home_dots_open = ds::is_popup_open(ui.ctx(), home_menu_id);
+        let home_plus_open = ds::is_popup_open(ui.ctx(), home_plus_menu_id);
+        let home_menu_open = home_dots_open || home_plus_open;
         let any_menu = ds::is_any_popup_open(ui.ctx());
         let home_state = if home_selected {
             if accent_sel { FileRowState::SelectedFocused } else { FileRowState::SelectedUnfocused }
@@ -637,6 +640,11 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             .id(ui.make_persistent_id("shell_tree_root_row"));
         if !dragging {
             fr = fr.hover_actions(&[phosphor::PLUS, phosphor::DOTS_THREE]);
+            if home_plus_open {
+                fr = fr.active_hover_action(Some(0));
+            } else if home_dots_open {
+                fr = fr.active_hover_action(Some(1));
+            }
         }
         let out = fr.paint_at(ui, r, r.intersect(ui.clip_rect()));
 
@@ -652,7 +660,6 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             });
         }
 
-        let home_plus_menu_id = Id::unique("shell_tree_root_plus_menu");
         if let Some(act_idx) = out.hover_action_clicked {
             app.focus_sidebar(ui.ctx());
             match act_idx {
@@ -1215,7 +1222,10 @@ fn paint_row(
 
     let row_id = ui.make_persistent_id(("shell_tree_row", row.id, rctx.elevated));
     let menu_id = Id::unique(("shell_tree_menu", row.id));
-    let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
+    let plus_menu_id = Id::unique(("shell_tree_plus_menu", row.id));
+    let dots_open = ds::is_popup_open(ui.ctx(), menu_id);
+    let plus_open = row.is_folder && ds::is_popup_open(ui.ctx(), plus_menu_id);
+    let menu_open = dots_open || plus_open;
     let any_menu = ds::is_any_popup_open(ui.ctx());
     let is_dragged = dragging
         && DragAndDrop::payload::<DragIds>(ui.ctx()).is_some_and(|p| p.0.contains(&row.id));
@@ -1265,6 +1275,11 @@ fn paint_row(
         fr = fr.chevron(expanded);
         if !multi_sel {
             fr = fr.hover_actions(&[phosphor::PLUS, phosphor::DOTS_THREE]);
+            if plus_open {
+                fr = fr.active_hover_action(Some(0));
+            } else if dots_open {
+                fr = fr.active_hover_action(Some(1));
+            }
         }
     } else {
         fr = fr.reserve_chevron(true);
@@ -1272,6 +1287,9 @@ fn paint_row(
             fr = fr.hover_actions(&[phosphor::PUSH_PIN, phosphor::DOTS_THREE]);
             if pinned {
                 fr = fr.hover_action_tint(0, ds.cs.warning().text_low());
+            }
+            if dots_open {
+                fr = fr.active_hover_action(Some(1));
             }
         }
     }
@@ -1310,7 +1328,6 @@ fn paint_row(
         });
     }
 
-    let plus_menu_id = Id::unique(("shell_tree_plus_menu", row.id));
     // Interactions: drag start, hover action buttons, chevron, click, middle-click, right-click.
     if out.resp.drag_started_by(PointerButton::Primary) && out.hover_action_clicked.is_none() {
         let ids =
