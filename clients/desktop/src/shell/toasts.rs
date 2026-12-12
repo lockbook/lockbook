@@ -28,6 +28,25 @@ const ACTION_LIFETIME: Duration = Duration::from_secs(6);
 const MAX_VISIBLE: usize = 3;
 const MAX_QUEUE: usize = 8;
 
+fn toast_hit_rects_id() -> Id {
+    Id::unique("shell_toast_hit_rects")
+}
+
+fn set_hit_rects(ctx: &egui::Context, rects: Vec<Rect>) {
+    ctx.data_mut(|d| d.insert_temp(toast_hit_rects_id(), rects));
+}
+
+/// Screen-space bounding rects of all toasts rendered on the latest frame.
+pub fn hit_rects(ctx: &egui::Context) -> Vec<Rect> {
+    ctx.data(|d| d.get_temp::<Vec<Rect>>(toast_hit_rects_id())).unwrap_or_default()
+}
+
+/// Returns `true` when `pos` lands inside a currently visible toast (`N19`),
+/// so popovers (e.g. Attachments) do not dismiss when clicking toast actions like `Undo`.
+pub fn point_in_toast(ctx: &egui::Context, pos: egui::Pos2) -> bool {
+    hit_rects(ctx).iter().any(|r| r.contains(pos))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
     Error,
@@ -166,6 +185,7 @@ impl ToastHost {
         self.items
             .retain(|it| now.duration_since(it.born) < it.lifetime);
         if self.items.is_empty() {
+            set_hit_rects(ctx, Vec::new());
             return restores;
         }
 
@@ -186,6 +206,7 @@ impl ToastHost {
             .max(if bottom_clearance > 0.0 { bottom_clearance + DsSpace::S12.pts() } else { 0.0 });
         let mut bottom_y = screen.bottom() - base_bottom_pad;
         let mut dismiss_ids: Vec<u64> = Vec::new();
+        let mut rendered_rects: Vec<Rect> = Vec::with_capacity(self.items.len());
 
         for it in self.items.iter().rev() {
             let age = now.duration_since(it.born);
@@ -305,11 +326,58 @@ impl ToastHost {
                     ui.painter().set(bg_idx, Shape::Vec(shapes));
                 });
 
+            rendered_rects.push(resp.response.rect);
             bottom_y -= resp.response.rect.height().max(38.0) + gap;
         }
         if !dismiss_ids.is_empty() {
             self.items.retain(|it| !dismiss_ids.contains(&it.id));
         }
+        set_hit_rects(ctx, rendered_rects);
         restores
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::install;
+    use egui::{Context, Pos2, RawInput, Vec2};
+
+    #[test]
+    fn toast_hit_rects_cover_rendered_toast_and_clear_when_empty() {
+        let ctx = Context::default();
+        let _ = workspace_rs::register_font_system(&ctx);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+            ..Default::default()
+        };
+        let mut host = ToastHost::default();
+        host.info_action("Removed attachment", "Undo", Action::CloseModal);
+        let theme = Theme::default(workspace_rs::theme::palette_v2::Mode::Dark);
+
+        ctx.run_pass(input.clone(), |ctx| {
+            install(ctx);
+            let mut q = Vec::new();
+            let _ = host.show(ctx, &theme, 0.0, &mut q);
+        })
+        .textures_delta
+        .clear();
+
+        let rects = hit_rects(&ctx);
+        assert_eq!(rects.len(), 1);
+        assert!(point_in_toast(&ctx, rects[0].center()));
+        assert!(!point_in_toast(&ctx, pos2(10.0, 10.0)));
+
+        // Clearing items empties stored hit rects on the next frame.
+        host.items.clear();
+        ctx.run_pass(input, |ctx| {
+            install(ctx);
+            let mut q = Vec::new();
+            let _ = host.show(ctx, &theme, 0.0, &mut q);
+        })
+        .textures_delta
+        .clear();
+        assert!(hit_rects(&ctx).is_empty());
+        assert!(!point_in_toast(&ctx, rects[0].center()));
     }
 }

@@ -556,6 +556,8 @@ pub fn show_collapsed_rail(
 
     let plus_menu_id = Id::unique("rail_plus_menu");
     let r_plus = Rect::from_center_size(pos2(cx, y + btn_sz * 0.5), vec2(btn_sz, btn_sz));
+    // Keep `phosphor::PLUS` in Regular weight even when open (`N13`): Phosphor's
+    // Duotone `PLUS` glyph adds a filled square around the plus.
     let plus_resp = paint_rail_button(
         ui,
         ds,
@@ -563,7 +565,7 @@ pub fn show_collapsed_rail(
         Emphasis::Secondary,
         phosphor::PLUS,
         ds::is_popup_open(ui.ctx(), plus_menu_id),
-        true,
+        false,
         "rail_plus_btn",
         "New",
         None,
@@ -779,8 +781,12 @@ fn paint_rail_button(
             .max_rect(rect)
             .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
         |ui| {
+            let mut btn_style = ds.btn;
+            if !icon_morph && glyph == phosphor::PLUS {
+                btn_style.elements.icon_style = ds::kit::elements::IconStyle::Regular;
+            }
             let r = Button::icon_only(&ds.cs, emphasis, glyph)
-                .style(ds.btn)
+                .style(btn_style)
                 .size(ButtonSize::Compact)
                 .ground(ds.sidebar_ground())
                 .selected(selected)

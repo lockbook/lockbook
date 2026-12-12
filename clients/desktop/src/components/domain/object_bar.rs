@@ -485,7 +485,9 @@ pub fn show(
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
+                if !open {
+                    ds::show_tooltip_below(ui.ctx(), ds, &resp, &tip, None);
+                }
                 right_x = slot.left() - gap;
                 (slot, resp)
             }
@@ -502,7 +504,7 @@ pub fn show(
                     .selected(open)
                     .icon_morph(true)
                     .id(ui.make_persistent_id("obj_share_info_btn")),
-                tooltip,
+                if open { "" } else { tooltip },
                 None,
             ),
             ShareTriggerKind::SharedQuiet { label, tooltip } => show_bar_button(
@@ -519,7 +521,7 @@ pub fn show(
                     .selected(open)
                     .icon_morph(true)
                     .id(ui.make_persistent_id("obj_share_info_btn")),
-                &tooltip,
+                if open { "" } else { &tooltip },
                 None,
             ),
         };
@@ -702,7 +704,7 @@ fn paint_breadcrumbs(
                     .rect_filled(pill_r, CornerRadius::same(r), ds.cs.neutral.ui_bg_hover());
             }
             ds::paint_lockbook_mark(ui, global_ds, pos2(pill_r.center().x, cy - 0.5), 18.0, false);
-            ds::show_tooltip(ui.ctx(), ds, &resp, "Home", None);
+            ds::show_tooltip_below(ui.ctx(), ds, &resp, "Home", None);
             if resp.clicked() {
                 if let Some(id) = seg.id {
                     queue.push(A::OpenFolder(id));
@@ -825,20 +827,20 @@ fn paint_breadcrumbs(
 
         if clickable {
             if seg.nav_archive {
-                ds::show_tooltip(ui.ctx(), ds, &resp, "Open Archive", None);
+                ds::show_tooltip_below(ui.ctx(), ds, &resp, "Open Archive", None);
                 if resp.clicked() {
                     queue.push(A::OpenWorkspaceView(crate::shell::action::WorkspaceSmartView::Archive));
                 }
             } else if seg.is_leaf && !seg.is_root {
                 let kbd = keymap.label(CommandId::FileRename);
-                ds::show_tooltip(ui.ctx(), ds, &resp, "Rename", kbd.as_deref());
+                ds::show_tooltip_below(ui.ctx(), ds, &resp, "Rename", kbd.as_deref());
                 if resp.clicked() {
                     if let Some(id) = seg.id {
                         queue.push(A::OpenRename(id));
                     }
                 }
             } else if let Some(id) = seg.id {
-                ds::show_tooltip(ui.ctx(), ds, &resp, "Open folder", None);
+                ds::show_tooltip_below(ui.ctx(), ds, &resp, "Open folder", None);
                 if resp.clicked() {
                     if read_only_leaf {
                         queue.push(A::OpenArchivedFolder(id));
@@ -928,14 +930,14 @@ fn paint_active_msg_chip(
         if close_resp.hovered() { amber.text_high() } else { amber.text_low() },
     );
 
-    ds::show_tooltip(
+    ds::show_tooltip_below(
         ui.ctx(),
         ds,
         &jump_resp,
         &format!("Jump to message #{msg_num}"),
         None,
     );
-    ds::show_tooltip(ui.ctx(), ds, &close_resp, "Dismiss message link", None);
+    ds::show_tooltip_below(ui.ctx(), ds, &close_resp, "Dismiss message link", None);
 
     if close_resp.clicked() {
         queue.push(A::ClearActiveMessageLink);
@@ -956,7 +958,7 @@ fn show_bar_button(
     let slot = Rect::from_center_size(pos2(*right_x - sz.x * 0.5, cy), vec2(sz.x, BAR_BTN_H));
     let resp = btn.show_in(ui, slot);
     if !tip.is_empty() {
-        ds::show_tooltip(ui.ctx(), ds, &resp, tip, shortcut);
+        ds::show_tooltip_below(ui.ctx(), ds, &resp, tip, shortcut);
     }
     *right_x = slot.left() - gap;
     (slot, resp)
@@ -1505,10 +1507,13 @@ fn show_info_popover(
             ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
         });
 
-    // Outside click dismisses (after opening frame).
+    // Outside click dismisses (after opening frame), ignoring clicks inside active toasts (`N19`).
     if pass > opened_pass && ctx.input(|i| i.pointer.any_pressed()) {
         if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-            if !area_resp.response.rect.contains(pos) && !trigger.contains(pos) {
+            if !area_resp.response.rect.contains(pos)
+                && !trigger.contains(pos)
+                && !crate::shell::toasts::point_in_toast(ctx, pos)
+            {
                 close_info_popover(ctx);
             }
         }

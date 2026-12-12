@@ -593,6 +593,22 @@ pub fn classify_os_drop_target(
     None
 }
 
+/// Bottom clearance keeping the sidebar OS-drop pill cleanly above the sync
+/// footer (`43pt` standard footer + `12pt` air; also clears the `55pt` warning-bar state) (`N21`).
+const SIDEBAR_DROP_PILL_BOTTOM_CLEARANCE: f32 = 56.0;
+
+fn os_drop_pill_center(container: Rect, pill_h: f32, pill_at_bottom: bool) -> Pos2 {
+    if pill_at_bottom {
+        pos2(
+            container.center().x,
+            (container.bottom() - SIDEBAR_DROP_PILL_BOTTOM_CLEARANCE - pill_h * 0.5)
+                .max(container.top() + pill_h * 0.5 + 8.0),
+        )
+    } else {
+        container.center()
+    }
+}
+
 /// Paint the calm drop cue pill (`Attach to <NoteName>` or `Import to <FolderName>`)
 /// with a subtle accent border wash around `visual.highlight_rect`.
 pub fn paint_os_drop_overlay(
@@ -663,14 +679,7 @@ pub fn paint_os_drop_overlay(
             let pill_h = 40.0;
             let pill_w = (pad_x * 2.0 + icon_w + gap + m.box_rect.width())
                 .min((container.width() - 20.0).max(80.0));
-            let pill_center = if visual.pill_at_bottom {
-                pos2(
-                    container.center().x,
-                    (container.bottom() - 16.0 - pill_h * 0.5).max(container.top() + pill_h * 0.5 + 8.0),
-                )
-            } else {
-                container.center()
-            };
+            let pill_center = os_drop_pill_center(container, pill_h, visual.pill_at_bottom);
             let pill_rect = Rect::from_center_size(pill_center, vec2(pill_w, pill_h));
             let pill_radius = 12.0;
             let corners = CornerRadius::same(pill_radius as u8);
@@ -1016,7 +1025,9 @@ pub fn show_object_bar_control(
         } else {
             format!("{count} attachments")
         };
-        ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
+        if !open {
+            ds::show_tooltip_below(ui.ctx(), ds, &resp, &tip, None);
+        }
         if activated(&resp) {
             crate::components::domain::object_bar::close_info_popover(ui.ctx());
             toggle_popover(ui.ctx(), doc_id);
@@ -1361,10 +1372,14 @@ fn show_attachments_popover(
             ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
         });
 
-    // Outside click dismisses (after opening frame).
+    // Outside click dismisses (after opening frame), ignoring clicks on active
+    // toasts so clicking `Undo` restores right into the still-open popover (`N19`).
     if pass > opened_pass && ctx.input(|i| i.pointer.any_pressed()) {
         if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-            if !area_resp.response.rect.contains(pos) && !trigger.contains(pos) {
+            if !area_resp.response.rect.contains(pos)
+                && !trigger.contains(pos)
+                && !crate::shell::toasts::point_in_toast(ctx, pos)
+            {
                 close_popover(ctx);
             }
         }
@@ -1954,5 +1969,20 @@ mod tests {
         assert_eq!(recreated.folder.id, attached.folder.id);
         assert_eq!(recreated.file.name, "threat-model-notes.txt");
         assert_eq!(core.read_document(recreated.file.id).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn sidebar_os_drop_pill_clears_footer_sync_label() {
+        let sb_rect = Rect::from_min_max(pos2(0.0, 40.0), pos2(252.0, 860.0));
+        let pill_h = 40.0;
+        let center = os_drop_pill_center(sb_rect, pill_h, true);
+        let pill_rect = Rect::from_center_size(center, vec2(180.0, pill_h));
+        let standard_footer_top = sb_rect.bottom() - (ButtonSize::Compact.height() + 13.0);
+        assert!(
+            pill_rect.bottom() <= standard_footer_top - 12.0 + 0.01,
+            "sidebar drop pill bottom ({:.1}) must sit cleanly above footer top ({:.1})",
+            pill_rect.bottom(),
+            standard_footer_top
+        );
     }
 }
