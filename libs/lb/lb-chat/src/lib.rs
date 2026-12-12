@@ -9,7 +9,6 @@ mod driver;
 mod models;
 mod provider;
 mod store;
-mod territory;
 mod tools;
 mod vault;
 mod web;

@@ -67,13 +67,7 @@ impl Media {
 
 pub const PDF: &str = "application/pdf";
 
-/// A flat JSON-schema object with `additionalProperties: false`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolSchema {
-    pub name: String,
-    pub description: String,
-    pub parameters: Value,
-}
+pub use lb_rs::tools::ToolSchema;
 
 /// A piece of a completion as it streams.
 #[derive(Clone, Debug, PartialEq)]

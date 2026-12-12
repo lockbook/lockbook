@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
 use lb_rs::model::thread::{Body, Detail, Item, Line, Outcome};
+use lb_rs::tools::normalize;
 use lb_thread::{Command, Event, Lease, Writing};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -19,7 +20,6 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use crate::context::{self, What, truncate};
 use crate::provider::Provider;
 use crate::store::{LbStore, Store};
-use crate::territory::{Territory, normalize};
 use crate::tools::{ToolOutcome, Tools, shown};
 use crate::vault::VaultTools;
 use crate::wire::{self, Call, Completion, Piece, Request};
@@ -62,7 +62,7 @@ pub fn host(
             .username
             .clone(),
         device: device.to_string(),
-        working_dir: Territory::new(&folder).working_dir,
+        working_dir: normalize(&format!("{folder}/")),
         provider: Box::new(|model, effort| Provider::resolve(lb, model, effort)),
     };
     let store = LbStore::new(lb.clone(), thread, &rt);
@@ -454,7 +454,7 @@ impl<'a> Worker<'a> {
         let dir = &self.config.working_dir;
         self.tools.prepare(dir, given.collect());
         let instructions = self.tools.instructions(dir);
-        let system = context::system_prompt(&Territory::new(dir), &instructions);
+        let system = context::system_prompt(dir, &instructions);
         let tools = self.tools.schemas();
         // The conversation gets three quarters of the window, at four bytes
         // a token, less the prompt and the schemas; the rest is the reply's.

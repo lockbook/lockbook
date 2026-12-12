@@ -128,10 +128,13 @@ fn librarian_over_a_small_vault() {
 
     for folder in ["/home/team", "/home/"] {
         let (text, ok) = done(call(&mut tools, "delete", json!({"path": folder})));
-        assert!(!ok && text.contains("note by note"), "{text}");
+        assert!(!ok && text.contains("is not empty"), "{text}");
         let moved = json!({"path": folder, "to": "/home/notes/moved"});
         assert!(!done(call(&mut tools, "move", moved)).1);
     }
+    let (text, ok) = done(call(&mut tools, "delete", json!({"path": "/home/notes"})));
+    assert!(!ok && text.contains("is not empty"), "{text}");
+    assert!(done(call(&mut tools, "delete", json!({"path": "/home/notes/plan.md"}))).1);
     let (text, ok) = done(call(&mut tools, "delete", json!({"path": "/home/notes"})));
     assert!(ok, "{text}");
     assert_eq!(done(call(&mut tools, "list", json!({}))).0, "team/\ntodo.md");
@@ -396,5 +399,5 @@ fn a_download_is_kept_where_asked() {
     assert_eq!((text.as_str(), ok), ("saved /home/taxes/2025/f1040.pdf (1 KB)", true));
     let out = json!({"url": url, "to": "/elsewhere/f1040.pdf"});
     let (text, ok) = done(call(&mut tools, "download", out));
-    assert!(!ok && text.contains("outside this thread's folder"), "{text}");
+    assert!(!ok && text.contains("outside the folders you can work in"), "{text}");
 }

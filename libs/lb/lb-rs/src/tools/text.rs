@@ -1,3 +1,6 @@
+use crate::model::thread::{Body, Buffer, Item};
+
+const THREAD_HEADING: usize = 60;
 const PAGE: usize = 12 * 1024;
 const SNIPPET: usize = 80;
 
@@ -110,6 +113,34 @@ pub(super) fn truncate(text: &str, cap: usize) -> String {
     format!("{}\n(truncated)", &text[..end])
 }
 
+pub(super) fn thread_text(thread: &Buffer) -> String {
+    let mut out = String::new();
+    for turn in thread.turns() {
+        let when = chrono::DateTime::from_timestamp_millis(turn.start.ts)
+            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default();
+        let line = turn.prompt.lines().next().unwrap_or_default();
+        let opening: String = line.chars().take(THREAD_HEADING).collect();
+        let (by, text) = (&turn.start.by, turn.prompt);
+        out.push_str(&format!("## {when} {by}: {opening}\n\n{text}\n\n"));
+        for line in thread.lines() {
+            match &line.body {
+                Body::Item { turn: of, agent: None, item } if *of == turn.id => match item {
+                    Item::Said { text, .. } if !text.is_empty() => {
+                        out.push_str(&format!("{text}\n\n"))
+                    }
+                    Item::Call { name, title, .. } => {
+                        out.push_str(&format!("- `{name}` {title}\n\n"))
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +197,41 @@ mod tests {
             assert!(s.contains("Pricing Decision") && s.starts_with('…') && s.ends_with('…'));
         }
         assert_eq!(snippet("short", 2), "short");
+    }
+
+    #[test]
+    fn a_thread_has_a_section_for_each_message() {
+        use crate::model::thread::Line;
+        use uuid::Uuid;
+        let mut thread = Buffer::default();
+        let mut push = |body| {
+            let line = Line { id: Uuid::new_v4(), ts: 0, by: "u".into(), device: "d".into(), body };
+            thread.push(line);
+        };
+        for (prompt, answer) in [
+            ("plan the Hartford trip\nwith the dog", "Booked the sitter."),
+            ("now the Seattle talk", "Rehearse twice."),
+        ] {
+            let turn = Uuid::new_v4();
+            push(Body::Start {
+                turn,
+                prompt: prompt.into(),
+                checkout: None,
+                model: None,
+                effort: None,
+                permission: None,
+                from: None,
+            });
+            let item = Item::Said { text: answer.into(), model: "m".into() };
+            push(Body::Item { turn, agent: None, item });
+        }
+        let text = thread_text(&thread);
+        let found = headings(&text);
+        assert_eq!(found.len(), 2);
+        assert!(found[0].2.ends_with("u: plan the Hartford trip"), "{}", found[0].2);
+        let hartford = section_of(&text, "hartford").unwrap();
+        assert!(hartford.contains("with the dog") && hartford.contains("Booked the sitter."));
+        assert!(!hartford.contains("Seattle"));
+        assert_eq!(section_of(&text, "the"), None);
     }
 }

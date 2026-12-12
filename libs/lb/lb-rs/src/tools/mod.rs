@@ -13,11 +13,12 @@ use crate::io::network::Network;
 use crate::io::server::Server;
 use crate::model::errors::{LbErr, LbErrKind};
 use crate::model::file::{File, link_id};
+use crate::model::thread::Buffer;
 use crate::search::ContentSearcher;
 
-pub use scope::{IGNORE_FILE, Scope};
-use scope::{folder, normalize};
-use text::{headings, outline, page, section_of, snippet, truncate};
+use scope::folder;
+pub use scope::{IGNORE_FILE, Scope, normalize};
+use text::{headings, outline, page, section_of, snippet, thread_text, truncate};
 
 const SEARCH_HITS: usize = 20;
 const LIST_CAP: usize = 200;
@@ -211,7 +212,7 @@ impl<S: Server, D: LocalDocuments> Tools<S, D> {
             .read_document(file.id)
             .await
             .map_err(|e| e.to_string())?;
-        String::from_utf8(bytes).map_err(|_| format!("{path} is not text"))
+        readable(path, bytes).ok_or(format!("{path} is not text"))
     }
 
     async fn free(&self, path: &str) -> Result<String, Outcome> {
@@ -250,7 +251,7 @@ impl<S: Server, D: LocalDocuments> Tools<S, D> {
                     continue;
                 }
                 let Ok(bytes) = self.lb.read_document(*id).await else { continue };
-                if let Ok(text) = String::from_utf8(bytes) {
+                if let Some(text) = readable(path, bytes) {
                     contents.push((*id, text));
                 }
             }
@@ -298,8 +299,8 @@ impl<S: Server, D: LocalDocuments> Tools<S, D> {
                 Some(_) => self.lb.read_document(id).await.ok(),
                 None => None,
             };
-            match (at, text.map(String::from_utf8)) {
-                (Some(at), Some(Ok(text))) => out.push(format!("{path}\n  {}", snippet(&text, at))),
+            match (at, text.and_then(|bytes| readable(&path, bytes))) {
+                (Some(at), Some(text)) => out.push(format!("{path}\n  {}", snippet(&text, at))),
                 _ => out.push(path),
             }
         }
@@ -402,6 +403,9 @@ impl<S: Server, D: LocalDocuments> Tools<S, D> {
         let file = self.visible_file(&path).await?;
         if file.is_folder() {
             return Err(format!("{path} is a folder").into());
+        }
+        if path.ends_with(".thread") {
+            return Err(format!("{path} is not an editable note").into());
         }
         for _ in 0..8 {
             let (hmac, bytes) = self.lb.read_document_with_hmac(file.id).await?;
@@ -526,7 +530,14 @@ pub fn shown(path: &str) -> bool {
 }
 
 fn searched(path: &str) -> bool {
-    path.ends_with(".md") || path.ends_with(".txt")
+    path.ends_with(".md") || path.ends_with(".txt") || path.ends_with(".thread")
+}
+
+fn readable(path: &str, bytes: Vec<u8>) -> Option<String> {
+    match path.ends_with(".thread") {
+        true => Some(thread_text(&Buffer::new(&bytes))),
+        false => String::from_utf8(bytes).ok(),
+    }
 }
 
 fn fragment(raw: &str) -> Option<String> {
@@ -566,7 +577,7 @@ pub fn schemas() -> Vec<ToolSchema> {
         ),
         schema(
             "read",
-            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A picture or a PDF answers with its size.",
+            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A thread reads as a note with a heading per message. A picture or a PDF answers with its size.",
             json!({
                 "path": { "type": "string", "description": file },
                 "section": { "type": "string", "description": "optional heading to read under; a distinct part of it is enough" },

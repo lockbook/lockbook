@@ -2,42 +2,9 @@
 //! each call through `call()`; the vault toolset lives with the territory
 //! rules, this module only fixes the shape.
 
-use lb_rs::model::errors::LbErr;
+pub use lb_rs::tools::{Outcome as ToolOutcome, shown};
 
 use crate::wire::{Call, Media, ToolSchema};
-
-pub enum ToolOutcome {
-    Done {
-        text: String,
-        ok: bool,
-    },
-    /// The run ends and the model never learns why.
-    Abort {
-        text: String,
-    },
-}
-
-impl ToolOutcome {
-    pub fn ok(text: impl Into<String>) -> Self {
-        Self::Done { text: text.into(), ok: true }
-    }
-
-    pub fn err(text: impl Into<String>) -> Self {
-        Self::Done { text: text.into(), ok: false }
-    }
-}
-
-impl From<String> for ToolOutcome {
-    fn from(text: String) -> Self {
-        Self::err(text)
-    }
-}
-
-impl From<LbErr> for ToolOutcome {
-    fn from(err: LbErr) -> Self {
-        Self::err(err.to_string())
-    }
-}
 
 pub trait Tools {
     fn schemas(&self) -> Vec<ToolSchema>;
@@ -55,18 +22,4 @@ pub trait Tools {
     fn media(&mut self, _path: &str) -> Option<Media> {
         None
     }
-}
-
-/// Whether `path` names a picture: something to be looked at, not read.
-pub fn pictured(path: &str) -> bool {
-    let name = path.to_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]
-        .iter()
-        .any(|ext| name.ends_with(ext))
-}
-
-/// Whether `path` names something a model is shown and not read to: a
-/// picture or a PDF.
-pub fn shown(path: &str) -> bool {
-    pictured(path) || path.to_lowercase().ends_with(".pdf")
 }
