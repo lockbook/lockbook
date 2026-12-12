@@ -505,7 +505,22 @@ pub fn show(
     let show_formatting_bar = app.settings.show_formatting_bar;
     let sidebar_focused = app.sidebar_focused;
     // Collect live remote collaborator cursors for the active Markdown document (`C2` gutter + carets).
-    let remote_md_peers: Vec<workspace_rs::tab::markdown_editor::RemotePeerCursor> =
+    // Native v3 live cursors take precedence over `dev_sidecar` presence heartbeats for the same
+    // collaborator so v3 live tabs and `dev_sidecar` never double-paint or fight over cursors.
+    let live_v3_peers: Vec<workspace_rs::tab::live::PeerCursor> = match (&active_dest, app.session.ready()) {
+        (Some(Destination::File(file_id)), Some(r)) => r
+            .workspace
+            .current_tab()
+            .filter(|tab| tab.destination.backing_file() == Some(*file_id))
+            .and_then(|tab| {
+                let live = tab.live.as_ref()?;
+                let md = tab.markdown()?;
+                Some(live.cursors(ui.ctx(), &md.edit.renderer.buffer.current))
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let sidecar_md_peers: Vec<workspace_rs::tab::markdown_editor::RemotePeerCursor> =
         if app.presence.is_empty() {
             Vec::new()
         } else {
@@ -529,6 +544,7 @@ pub fn show(
                 _ => Vec::new(),
             }
         };
+    let remote_md_peers = merge_remote_peer_cursors(live_v3_peers, sidecar_md_peers);
     let active_md_doc = match active_dest {
         Some(Destination::File(file_id))
             if app
@@ -558,6 +574,7 @@ pub fn show(
         }
         if let Some(md) = ready.workspace.current_tab_markdown_mut() {
             md.edit.remote_peers = remote_md_peers;
+            md.use_host_peer_carets = true;
             md.anchor_center_x = Some(anchor_cx);
             md.suppress_selection_toolbar =
                 md_sidecar_layout.is_some_and(|l| l.is_overlay && l.sidecar_rect.is_some());
@@ -899,11 +916,79 @@ fn maybe_paint_archived_banner(
     Some(banner_h)
 }
 
+/// Merge native v3 live peer cursors with `dev_sidecar` presence cursors for
+/// Desktop's unified `C2` margin gutter + flagless caret renderer.
+///
+/// Live v3 cursors take precedence over sidecar heartbeats for the same
+/// collaborator username so both sources never fight or double-paint.
+fn merge_remote_peer_cursors(
+    live_peers: Vec<workspace_rs::tab::live::PeerCursor>,
+    sidecar_peers: Vec<workspace_rs::tab::markdown_editor::RemotePeerCursor>,
+) -> Vec<workspace_rs::tab::markdown_editor::RemotePeerCursor> {
+    let mut merged: Vec<workspace_rs::tab::markdown_editor::RemotePeerCursor> = live_peers
+        .into_iter()
+        .map(|peer| {
+            let (anchor, head) = peer.selection;
+            workspace_rs::tab::markdown_editor::RemotePeerCursor {
+                username: peer.name,
+                offset: head.0,
+                selection_end: (anchor != head).then_some(anchor.0),
+                editing: peer.moved.elapsed().as_secs_f32() < 4.0,
+            }
+        })
+        .collect();
+    for peer in sidecar_peers {
+        if !merged.iter().any(|live| live.username == peer.username) {
+            merged.push(peer);
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lb::model::file::FileColor;
+    use lb::model::text::offset_types::Grapheme;
+    use workspace_rs::tab::live::PeerCursor;
+    use workspace_rs::tab::markdown_editor::RemotePeerCursor;
     use workspace_rs::theme::palette_v2::Mode;
+
+    #[test]
+    fn merge_remote_peer_cursors_prefers_live_v3_and_preserves_sidecar_only_peers() {
+        let now = std::time::Instant::now();
+        let live = vec![PeerCursor {
+            name: "parth".into(),
+            color: egui::Color32::from_rgb(0, 200, 120),
+            selection: (Grapheme(3), Grapheme(11)),
+            moved: now,
+        }];
+        let sidecar = vec![
+            RemotePeerCursor {
+                username: "parth".into(),
+                offset: 1,
+                selection_end: None,
+                editing: false,
+            },
+            RemotePeerCursor {
+                username: "smail".into(),
+                offset: 42,
+                selection_end: Some(48),
+                editing: true,
+            },
+        ];
+
+        let merged = merge_remote_peer_cursors(live, sidecar);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].username, "parth");
+        assert_eq!(merged[0].offset, 11);
+        assert_eq!(merged[0].selection_end, Some(3));
+        assert!(merged[0].editing);
+        assert_eq!(merged[1].username, "smail");
+        assert_eq!(merged[1].offset, 42);
+        assert_eq!(merged[1].selection_end, Some(48));
+        assert!(merged[1].editing);
+    }
 
     #[test]
     fn editor_accent_theme_unifies_with_desktop_ds_text_low() {

@@ -416,6 +416,12 @@ impl ShadowHistoryRecorder {
                             timestamp_ms,
                             is_shared,
                         } => {
+                            // Native v3 documents record every edit directly in their per-document
+                            // log (and sync/fetch chunks via `doc_history`), so skip shadow and
+                            // sidecar snapshotting to avoid redundant IO during live 150ms edits.
+                            if core.is_v3(file_id).unwrap_or(false) {
+                                continue;
+                            }
                             let bytes = match core.read_document(file_id) {
                                 Ok(b) if b.len() <= MAX_SHADOW_SNAPSHOT_BYTES => b,
                                 _ => continue,
@@ -493,7 +499,7 @@ impl ShadowHistoryRecorder {
                             }
                         }
                         RecorderCmd::SeedBaseline { file_id, author, timestamp_ms, is_shared } => {
-                            if store.has_records(file_id) {
+                            if store.has_records(file_id) || core.is_v3(file_id).unwrap_or(false) {
                                 continue;
                             }
                             let bytes = match core.read_document(file_id) {
@@ -784,9 +790,11 @@ pub fn load_unified_revisions(
         })
         .collect();
 
-    // Privacy boundary: NEVER query `dev_sidecar` for private files.
+    let is_v3 = core.is_v3(file_id).unwrap_or(false);
+    // Privacy boundary: NEVER query `dev_sidecar` for private files, and let native v3
+    // documents rely on their own synced per-document log (`doc_history` auto-fetches chunks).
     let mut remote_revs = Vec::new();
-    if is_shared {
+    if is_shared && !is_v3 {
         if let Some(remote_client) = remote {
             if let Ok(entries) = remote_client.fetch_file_history(file_id) {
                 let file_key = core.doc_key(file_id).ok();
