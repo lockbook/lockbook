@@ -3269,8 +3269,8 @@ fn paint_bottom_composer(
     ui.scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
         let accent = ds.cs.accent();
         ui.visuals_mut().selection.bg_fill = accent.ui_bg();
-        ui.visuals_mut().selection.stroke.color = accent.solid();
-        ui.visuals_mut().text_cursor.stroke.color = accent.solid();
+        ui.visuals_mut().selection.stroke.color = ds.cs.neutral.text_high();
+        ui.visuals_mut().text_cursor.stroke.color = accent.text_low();
         let resp = ui.add_sized(
             text_rect.size(),
             TextEdit::multiline(&mut app.comments.composer_text)
@@ -4413,8 +4413,8 @@ fn paint_thread_bottom_composer(
     ui.scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
         let accent = ds.cs.accent();
         ui.visuals_mut().selection.bg_fill = accent.ui_bg();
-        ui.visuals_mut().selection.stroke.color = accent.solid();
-        ui.visuals_mut().text_cursor.stroke.color = accent.solid();
+        ui.visuals_mut().selection.stroke.color = ds.cs.neutral.text_high();
+        ui.visuals_mut().text_cursor.stroke.color = accent.text_low();
         let resp = ui.add_sized(
             text_rect.size(),
             TextEdit::multiline(&mut app.comments.composer_text)
@@ -4755,8 +4755,8 @@ pub fn paint_inline_turn_comments(
             ui.scope_builder(UiBuilder::new().max_rect(text_r), |ui| {
                 let accent = ds.cs.accent();
                 ui.visuals_mut().selection.bg_fill = accent.ui_bg();
-                ui.visuals_mut().selection.stroke.color = accent.solid();
-                ui.visuals_mut().text_cursor.stroke.color = accent.solid();
+                ui.visuals_mut().selection.stroke.color = ds.cs.neutral.text_high();
+                ui.visuals_mut().text_cursor.stroke.color = accent.text_low();
                 let resp = ui.add_sized(
                     text_r.size(),
                     TextEdit::multiline(&mut comments.composer_text)

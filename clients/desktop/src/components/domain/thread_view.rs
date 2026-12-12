@@ -2916,7 +2916,7 @@ fn paint_status_strips(
             send_now_idx = Some(idx);
         }
 
-        let clean = msg.replace('\n', " ");
+        let clean = clean_queued_preview(msg);
         let msg_left = kr.right() + 8.0;
         let msg_w = (sn_r.left() - 8.0 - msg_left).max(40.0);
         let (m_sh, m_m) = prepare_custom(
@@ -2940,6 +2940,16 @@ fn paint_status_strips(
     } else if let Some(i) = remove_idx {
         thread.remove_queued(i);
     }
+}
+
+/// Clean single-line preview for queued thread strips (`N12`), stripping inline
+/// Markdown formatting (`code`, **bold**, *italic*, [links](url)) and collapsing
+/// line breaks into spaces.
+fn clean_queued_preview(msg: &str) -> String {
+    comments::strip_inline_markdown(msg)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4216,5 +4226,17 @@ mod tests {
         assert_eq!(spans[0].thread_id, ct_id);
         assert_eq!(spans[0].range, target);
         assert!(spans[0].active);
+    }
+
+    #[test]
+    fn queued_strip_preview_strips_inline_markdown_and_collapses_lines() {
+        assert_eq!(
+            clean_queued_preview("Re-run with the `claim_order` fix\nand **verify** [docs](lb://1)"),
+            "Re-run with the claim_order fix and verify docs"
+        );
+        assert_eq!(
+            clean_queued_preview("  Keep `foo_bar` and *italic* ~~old~~  "),
+            "Keep foo_bar and italic old"
+        );
     }
 }

@@ -106,6 +106,7 @@ pub fn show(
         ds::effective_file_color(&*files, &app.settings.local_file_colors, id)
     });
     let content_ds = ds.with_file_color(active_color);
+    app.command_palette.anchored_color = active_color;
 
     // ── Case 1: Unified First-Class Folder / Activity / Recents / Shared / Mixed Search Tab ──
     if let Some(Destination::Search(search_state)) = active_dest {
@@ -249,6 +250,7 @@ pub fn show(
         app.command_scopes = scopes;
 
         let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
+        let saved_theme = push_editor_accent_theme(ui.ctx(), active_color, &content_ds);
         file_history_view::show(
             app,
             ui,
@@ -261,6 +263,7 @@ pub fn show(
             to,
             queue,
         );
+        ui.ctx().set_lb_theme(saved_theme);
         restore_keyboard_events(ui.ctx(), saved_events);
 
         let failures = if let Some(ready) = app.session.ready_mut() {
@@ -361,15 +364,10 @@ pub fn show(
             std::collections::HashMap::new();
         let mut thread_view_out = thread_view::ThreadViewOutput::default();
         let mut thread_user_scrolled = false;
-        // Temporarily override workspace theme accent to the `.thread` file's
-        // effective folder color so the composer caret, composer inline code,
-        // selection wash, and assistant inline code/links match Case 3 notes.
-        let saved_theme = active_color.map(|c| {
-            let saved = ui.ctx().get_lb_theme();
-            ui.ctx()
-                .set_lb_theme(saved.with_accent(ds::palette_from_file_color(c)));
-            saved
-        });
+        // Temporarily override workspace theme accent to match `content_ds` so
+        // the composer caret, composer inline code, selection wash, and assistant
+        // inline code/links all share one crisp hue with the comment composer (`N2`).
+        let saved_theme = push_editor_accent_theme(ui.ctx(), active_color, &content_ds);
         if let Some(ready) = app.session.ready_mut() {
             if let Some(tab) = ready.workspace.current_tab_mut() {
                 tab.apply_reveal();
@@ -410,9 +408,7 @@ pub fn show(
                 ready.workspace.note_fragment_left(true);
             }
         }
-        if let Some(saved) = saved_theme {
-            ui.ctx().set_lb_theme(saved);
-        }
+        ui.ctx().set_lb_theme(saved_theme);
         restore_keyboard_events(ui.ctx(), saved_events);
         app.toast_bottom_clearance = thread_view_out.dock_clearance;
 
@@ -563,6 +559,8 @@ pub fn show(
         if let Some(md) = ready.workspace.current_tab_markdown_mut() {
             md.edit.remote_peers = remote_md_peers;
             md.anchor_center_x = Some(anchor_cx);
+            md.suppress_selection_toolbar =
+                md_sidecar_layout.is_some_and(|l| l.is_overlay && l.sidecar_rect.is_some());
         }
 
         ready.workspace.desktop_tab_policy = true;
@@ -575,21 +573,15 @@ pub fn show(
 
         let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
 
-        // Temporarily override workspace theme accent to the open file's effective
-        // color, restoring the user's global theme immediately after so global chrome,
-        // modals, sidebar, and subsequent frames always stay on the global accent.
-        let saved_theme = active_color.map(|c| {
-            let saved = ui.ctx().get_lb_theme();
-            ui.ctx()
-                .set_lb_theme(saved.with_accent(ds::palette_from_file_color(c)));
-            saved
-        });
+        // Temporarily override workspace theme accent to match `content_ds`
+        // (folder accent + DesktopDs readable `text_low()` ink), restoring the
+        // user's global theme immediately after so global chrome, modals,
+        // sidebar, and subsequent frames stay on the global accent (`N2`).
+        let saved_theme = push_editor_accent_theme(ui.ctx(), active_color, &content_ds);
         let (out, _) = place_at(ui, effective_ws_rect, Layout::top_down(Align::Min), |ui| {
             ready.workspace.show(ui)
         });
-        if let Some(saved) = saved_theme {
-            ui.ctx().set_lb_theme(saved);
-        }
+        ui.ctx().set_lb_theme(saved_theme);
 
         // If the sidebar still owns focus (e.g. a document was just opened by
         // clicking a tree row and initialized on this frame), prevent the editor's
@@ -657,6 +649,33 @@ pub fn show(
     for msg in failures {
         app.toasts.error(msg);
     }
+}
+
+/// Temporarily override the workspace editor theme so its active accent ink
+/// matches `content_ds.cs.accent().text_low()` (for both colored folders and
+/// uncolored files using the global accent), keeping Markdown notes, `.thread`
+/// composers, File History, and comment composers on one crisp hue (`N2`).
+fn push_editor_accent_theme(
+    ctx: &egui::Context, active_color: Option<lb::model::file::FileColor>, content_ds: &DesktopDs,
+) -> Theme {
+    use workspace_rs::theme::palette_v2::{Mode, Palette};
+
+    let saved = ctx.get_lb_theme();
+    let mut themed = match active_color {
+        Some(c) => saved.with_accent(ds::palette_from_file_color(c)),
+        None => saved,
+    };
+    if content_ds.cs.seed.accent != ds::kit::color::Accent::Ink
+        && !matches!(themed.accent_hue, Palette::Black | Palette::White)
+    {
+        let unified = content_ds.cs.accent().text_low();
+        match themed.current {
+            Mode::Light => *themed.dim.get_color_mut(themed.accent_hue) = unified,
+            Mode::Dark => *themed.bright.get_color_mut(themed.accent_hue) = unified,
+        }
+    }
+    ctx.set_lb_theme(themed);
+    saved
 }
 
 fn withhold_keyboard_events(ctx: &egui::Context, active: bool) -> Vec<egui::Event> {
@@ -878,4 +897,36 @@ fn maybe_paint_archived_banner(
     paint_on_baseline(ui.painter(), sh, m, text_x, cy + m.ascender_h * 0.5);
 
     Some(banner_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lb::model::file::FileColor;
+    use workspace_rs::theme::palette_v2::Mode;
+
+    #[test]
+    fn editor_accent_theme_unifies_with_desktop_ds_text_low() {
+        for (label, mode) in [("light", Mode::Light), ("dark", Mode::Dark)] {
+            let ctx = egui::Context::default();
+            ctx.set_lb_theme(Theme::default(mode));
+            let base_ds = DesktopDs::resolve(&ctx);
+            for color in ds::ALL_FILE_COLORS {
+                let content_ds = base_ds.with_file_color(Some(color));
+                let saved = push_editor_accent_theme(&ctx, Some(color), &content_ds);
+                let active = ctx.get_lb_theme();
+                if color == FileColor::Mono {
+                    assert_eq!(active.accent(), active.neutral_fg());
+                } else {
+                    assert_eq!(
+                        active.accent(),
+                        content_ds.cs.accent().text_low(),
+                        "{label} {color:?} editor accent must match DesktopDs text_low()"
+                    );
+                }
+                ctx.set_lb_theme(saved);
+                assert_eq!(ctx.get_lb_theme().accent_hue, saved.accent_hue);
+            }
+        }
+    }
 }

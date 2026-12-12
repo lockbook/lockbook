@@ -36,6 +36,9 @@ pub struct CommandPaletteState {
     /// anchored directly below `•••` with no dark backdrop scrim. When `None`,
     /// renders as the centered `⌘K` modal palette.
     pub anchor: Option<Rect>,
+    /// Effective folder/file color of the active Object Bar target so the
+    /// anchored Actions popover (`•••`) matches its trigger's accent (`N16`).
+    pub anchored_color: Option<lb::model::file::FileColor>,
     pub query: String,
     pub selected_idx: usize,
     pub snapshot: CommandScopeStack,
@@ -139,6 +142,14 @@ fn measure_list_geometry(
     ListGeometry { row_ranges, total_height: y }
 }
 
+fn resolve_effective_ds(ds: &DesktopDs, state: &CommandPaletteState) -> DesktopDs {
+    if state.anchor.is_some() {
+        ds.with_file_color(state.anchored_color)
+    } else {
+        *ds
+    }
+}
+
 /// Render the unified contextual Actions / `⌘K` palette when open. Returns `true` if open.
 pub fn show(
     ctx: &Context, ds: &DesktopDs, state: &mut CommandPaletteState, keymap: &Keymap<'_>,
@@ -149,6 +160,8 @@ pub fn show(
     }
 
     let anchored = state.anchor;
+    let effective_ds = resolve_effective_ds(ds, state);
+    let ds = &effective_ds;
     let query_empty = state.query.trim().is_empty();
 
     // When opened from `•••` with an empty query, keep the list focused on the
@@ -1289,5 +1302,25 @@ mod tests {
             ],
         ));
         assert!(!st.open, "clicking outside anchored menu must close it");
+    }
+
+    #[test]
+    fn anchored_actions_menu_uses_folder_accent_while_modal_stays_global() {
+        let ctx = test_ctx();
+        let ds = DesktopDs::resolve(&ctx);
+        let mut st = CommandPaletteState::default();
+        st.anchored_color = Some(lb::model::file::FileColor::Cyan);
+
+        // Anchored mode resolves its effective DS to the active folder color (`N16`).
+        let trigger = Rect::from_min_size(pos2(720.0, 44.0), vec2(28.0, 28.0));
+        st.open_anchored(&ctx, trigger, many_command_scopes(4));
+        let anchored_ds = resolve_effective_ds(&ds, &st);
+        assert_eq!(anchored_ds.cs.seed.accent, crate::components::ds::kit::color::Accent::Cyan);
+        assert_ne!(anchored_ds.cs.accent().ui_bg(), ds.cs.accent().ui_bg());
+
+        // Centered ⌘K modal ignores `anchored_color` and stays on the global accent.
+        st.open_with(&ctx, many_command_scopes(4));
+        let modal_ds = resolve_effective_ds(&ds, &st);
+        assert_eq!(modal_ds.cs.seed.accent, ds.cs.seed.accent);
     }
 }
