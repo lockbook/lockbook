@@ -69,6 +69,7 @@ const MODELS: [(&str, Option<&str>); 5] = [
     ("Sonnet", Some("sonnet")),
     ("Haiku", Some("haiku")),
 ];
+const ADD_KEY: &str = "anthropic-key";
 const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
     ("Low", Some("low")),
@@ -170,7 +171,10 @@ impl Thread {
                     |key: Key| ui.input(|i| i.key_pressed(key) && i.modifiers == Modifiers::NONE);
                 let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
                 let mut took = None;
-                if pressed(Key::Escape) && (self.editing.is_some() || running) {
+                if pressed(Key::Escape) && self.keying {
+                    self.keying = false;
+                    took = Some(Key::Escape);
+                } else if pressed(Key::Escape) && (self.editing.is_some() || running) {
                     match self.editing {
                         Some(_) => self.keep(),
                         None => self.tell(Command::Stop),
@@ -748,11 +752,15 @@ impl Thread {
         self.composer.show(ui, text_rect, composer_id);
         self.text_rect = text_rect;
         let lockbook = self.lockbook();
-        let keying = lockbook && self.keyless;
+        let keying = lockbook && (self.keyless || self.keying);
         let typed = !self.draft().trim().is_empty();
         if self.draft().is_empty() {
             let row = self.composer.row_height();
-            let hint = if keying { "Paste your Anthropic API key" } else { "Message this thread" };
+            let hint = match (keying, self.keyless) {
+                (true, true) => "Paste your Anthropic API key",
+                (true, false) => "Paste your Anthropic API key (Esc to go back)",
+                (false, _) => "Message this thread",
+            };
             let hint = ui.painter().layout_no_wrap(
                 hint.into(),
                 FontId::proportional(row * 0.85),
@@ -827,8 +835,10 @@ impl Thread {
         });
         let choosing = !begun && self.claude.is_file();
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
-        let models = match lockbook {
-            true => self.models.iter().map(offered).collect(),
+        let key =
+            (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
+        let models: Options = match lockbook {
+            true => self.models.iter().map(offered).chain(key).collect(),
             false => options(&MODELS),
         };
         let own = self.models.first().filter(|_| lockbook);
@@ -899,6 +909,7 @@ impl Thread {
             Some(Pick::Permission(permission)) => {
                 self.set_prefs(ThreadPrefs { permission, ..prefs })
             }
+            Some(Pick::Model(model)) if model.as_deref() == Some(ADD_KEY) => self.keying = true,
             Some(Pick::Model(model)) => self.set_prefs(ThreadPrefs { model, ..prefs }),
             Some(Pick::Effort(effort)) => self.set_prefs(ThreadPrefs { effort, ..prefs }),
             None => {}
@@ -914,6 +925,7 @@ impl Thread {
                 match keying {
                     true => {
                         self.keyless = false;
+                        self.keying = true;
                         self.offer(Some(text));
                     }
                     false => self.send(text),

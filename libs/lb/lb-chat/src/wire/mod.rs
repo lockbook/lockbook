@@ -1,14 +1,27 @@
-//! Request and completion types, and the wire that carries them: Anthropic
-//! messages.
+//! Request and completion types, and the wires that carry them: Anthropic
+//! messages, and Apple's models on the device and in Private Cloud Compute.
 
 pub mod anthropic;
+pub mod apple;
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use anthropic::complete;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::provider::Provider;
+
+pub async fn complete(
+    client: &reqwest::Client, provider: &Provider, req: &Request, deltas: &UnboundedSender<Piece>,
+    asking: &UnboundedSender<apple::Asked>,
+) -> Result<Completion, String> {
+    match apple::is(&provider.model) {
+        true => apple::complete(provider, req, deltas, asking).await,
+        false => anthropic::complete(client, provider, req, deltas).await,
+    }
+}
 
 #[derive(Default)]
 pub struct Request {

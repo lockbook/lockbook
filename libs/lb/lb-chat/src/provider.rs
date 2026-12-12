@@ -1,11 +1,13 @@
 //! Provider configuration lives in the vault as `/.agent/providers/<name>.json`,
-//! encrypted and synced like any note. Anthropic is the one provider spoken to.
+//! encrypted and synced like any note. Anthropic is the one provider kept there;
+//! Apple's models need no file, only a device that has them.
 
 use lb_rs::blocking::Lb;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::models::{self, ModelInfo};
+use crate::wire::apple;
 
 pub const FOLDER: &str = "/.agent/providers";
 const KIND: &str = "anthropic";
@@ -50,6 +52,35 @@ impl Provider {
     /// thread.
     pub fn resolve(lb: &Lb, model: Option<&str>, effort: Option<&str>) -> Result<Provider, String> {
         let keyed = Self::load(lb).filter(|p| p.api_key.is_some());
+        let apples = apple::models();
+        let asked = model.filter(|model| apple::is(model));
+        let apple = match (asked, &keyed) {
+            (Some(asked), _) => {
+                let unavailable = || match apple::unavailable().iter().find(|(id, _)| id == asked) {
+                    Some((_, why)) => format!("{asked} can't answer: {why}"),
+                    None => format!("{asked} isn't on this device"),
+                };
+                Some(
+                    apples
+                        .into_iter()
+                        .find(|m| m.id == asked)
+                        .ok_or_else(unavailable)?,
+                )
+            }
+            (None, None) => apples.into_iter().next(),
+            (None, Some(_)) => None,
+        };
+        if let Some(listed) = apple {
+            let effort = effort.filter(|effort| listed.efforts.iter().any(|e| e == effort));
+            return Ok(Provider {
+                name: "apple".into(),
+                base_url: String::new(),
+                api_key: None,
+                model: listed.id.clone(),
+                effort: effort.map(str::to_string),
+                listed: Some(listed),
+            });
+        }
         let mut provider = keyed.ok_or("Lockbook's agent needs an Anthropic API key")?;
         if let Some(model) = model {
             provider.model = model.to_string();
@@ -65,6 +96,15 @@ impl Provider {
     }
 
     pub fn offered(lb: &Lb) -> Option<Vec<ModelInfo>> {
+        let offered: Vec<ModelInfo> = Self::keyed(lb)
+            .into_iter()
+            .flatten()
+            .chain(apple::models())
+            .collect();
+        (!offered.is_empty()).then_some(offered)
+    }
+
+    pub fn keyed(lb: &Lb) -> Option<Vec<ModelInfo>> {
         let provider = Self::load(lb).filter(|p| p.api_key.is_some())?;
         let listed = match models::listed(&provider) {
             Err(refused) if refused.starts_with("401") => return None,
