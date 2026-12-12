@@ -1521,7 +1521,7 @@ pub fn show(
             None,
         )
     } else {
-        let top_h = 84.0;
+        let top_h = 102.0;
         let top_r = Rect::from_min_size(rect.min, vec2(rect.width(), top_h));
         let doc_r = Rect::from_min_max(pos2(rect.left(), top_r.bottom()), rect.max);
         (doc_r, None, Some(top_r))
@@ -2055,10 +2055,14 @@ fn paint_u1_right_rail(
     paint_mode_segmented_pill(app, ui, ds, seg_r, multi);
     y = seg_r.bottom() + 10.0;
 
-    // 3) Compact `SC1` QuickTime Dimmed-Mask Uniform-Tick Scrubber.
+    // 3) Compact `SC1` QuickTime Dimmed-Mask Uniform-Tick Scrubber + quiet inline
+    //    single-line scrub readout (`N20` — never overlaps `Version | Changes` or
+    //    the first session card below).
     let scrub_r = Rect::from_min_size(pos2(rail_rect.left(), y), vec2(w, COMPACT_TRACK_H));
-    paint_compact_sc1_scrubber(app, ui, ds, scrub_r, loaded);
-    y = scrub_r.bottom() + 14.0;
+    let hovered_tick = paint_compact_sc1_scrubber(app, ui, ds, scrub_r, loaded);
+    let readout_r = Rect::from_min_size(pos2(rail_rect.left(), scrub_r.bottom() + 4.0), vec2(w, 16.0));
+    paint_scrubber_readout(app, ui, ds, readout_r, loaded, hovered_tick);
+    y = readout_r.bottom() + 8.0;
 
     // 4) Human-Grouped Editing Sessions List with `DH3` Range Spine.
     let list_bottom = (rail_rect.bottom() - footer_h).max(y + 40.0);
@@ -2143,12 +2147,18 @@ fn paint_narrow_top_strip(
     );
     paint_mode_segmented_pill(app, ui, ds, seg_r, multi);
 
-    // Row 2: Compact `SC1` scrubber spanning the strip.
+    // Row 2: Compact `SC1` scrubber spanning the strip + quiet inline readout (`N20`).
+    let scrub_w = (strip_rect.width() - pad_x * 2.0).max(80.0);
     let scrub_r = Rect::from_min_size(
         pos2(strip_rect.left() + pad_x, row1_y + row1_h + 6.0),
-        vec2((strip_rect.width() - pad_x * 2.0).max(80.0), COMPACT_TRACK_H),
+        vec2(scrub_w, COMPACT_TRACK_H),
     );
-    paint_compact_sc1_scrubber(app, ui, ds, scrub_r, loaded);
+    let hovered_tick = paint_compact_sc1_scrubber(app, ui, ds, scrub_r, loaded);
+    let readout_r = Rect::from_min_size(
+        pos2(strip_rect.left() + pad_x, scrub_r.bottom() + 4.0),
+        vec2(scrub_w, 16.0),
+    );
+    paint_scrubber_readout(app, ui, ds, readout_r, loaded, hovered_tick);
 }
 
 fn paint_mode_segmented_pill(
@@ -2267,7 +2277,7 @@ fn paint_mode_segmented_pill(
 
 fn paint_compact_sc1_scrubber(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, track: Rect, loaded: &LoadedHistory,
-) {
+) -> Option<usize> {
     let corners = CornerRadius::same(7);
     ui.painter()
         .rect_filled(track, corners, ds.cs.neutral.subtle_bg());
@@ -2497,23 +2507,80 @@ fn paint_compact_sc1_scrubber(
     }
 
     if track_resp.hovered() && app.file_history.drag.is_none() {
-        if let Some(pos) = ui.ctx().pointer_latest_pos() {
-            let idx = nearest_tick(pos.x);
-            if let Some(rev) = loaded.revisions.get(idx) {
-                let tip = if loaded.is_legacy {
-                    format!("{} · {}", format_short_timestamp(rev.timestamp_ms), rev.author)
-                } else {
-                    format!(
-                        "#{} · {} · {}",
-                        rev.seq,
-                        format_short_timestamp(rev.timestamp_ms),
-                        rev.author
-                    )
-                };
-                ds::show_tooltip_below(ui.ctx(), ds, &track_resp, &tip, None);
-            }
-        }
+        ui.ctx().pointer_latest_pos().map(|pos| nearest_tick(pos.x))
+    } else {
+        None
     }
+}
+
+fn format_scrubber_tick_label(rev: &HistoryRevision, is_legacy: bool) -> String {
+    if is_legacy {
+        format!("{} · {}", format_short_timestamp(rev.timestamp_ms), rev.author)
+    } else {
+        format!("#{} · {} · {}", rev.seq, format_short_timestamp(rev.timestamp_ms), rev.author)
+    }
+}
+
+fn format_scrubber_readout(
+    loaded: &LoadedHistory, mode: HistoryViewMode, range: ScrubRange, hovered_idx: Option<usize>,
+) -> (String, bool) {
+    if let Some(rev) = hovered_idx.and_then(|idx| loaded.revisions.get(idx)) {
+        return (format_scrubber_tick_label(rev, loaded.is_legacy), true);
+    }
+    let n = loaded.revisions.len();
+    if n == 0 {
+        return (String::new(), false);
+    }
+    let from_idx = range.from.min(n - 1);
+    let to_idx = range.to.min(n - 1);
+    let from_rev = &loaded.revisions[from_idx];
+    let to_rev = &loaded.revisions[to_idx];
+    if mode == HistoryViewMode::Changes && n >= 2 && from_idx < to_idx {
+        let label = if loaded.is_legacy {
+            format!(
+                "{} – {}",
+                format_short_timestamp(from_rev.timestamp_ms),
+                format_short_timestamp(to_rev.timestamp_ms),
+            )
+        } else {
+            format!(
+                "#{} → #{} · {} – {}",
+                from_rev.seq,
+                to_rev.seq,
+                format_short_timestamp(from_rev.timestamp_ms),
+                format_short_timestamp(to_rev.timestamp_ms),
+            )
+        };
+        (label, false)
+    } else {
+        (format_scrubber_tick_label(to_rev, loaded.is_legacy), false)
+    }
+}
+
+/// Quiet single-line inline scrub readout directly under the scrubber track (`N20`).
+fn paint_scrubber_readout(
+    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, loaded: &LoadedHistory,
+    hovered_idx: Option<usize>,
+) {
+    let (label, is_hover) =
+        format_scrubber_readout(loaded, app.file_history.mode, app.file_history.range, hovered_idx);
+    if label.is_empty() {
+        return;
+    }
+    let ink = if is_hover { ds.cs.neutral.text_low() } else { ds.cs.muted_text };
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &label,
+        11.0,
+        15.0,
+        Weight::Regular,
+        ink,
+        rect.width().max(24.0),
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), sh, m, rect.left() + 2.0, rect.center().y + m.ascender_h * 0.5);
 }
 
 fn paint_compact_handle(ui: &Ui, rect: Rect, is_left: bool, fill: Color32, grip_ink: Color32) {

@@ -200,9 +200,9 @@ impl Thread {
             }
 
             // Compact prompt pill.
-            let prompt_text = view.prompt.trim();
-            if !prompt_text.is_empty() {
-                let prompt = GlyphonLabel::new(prompt_text, ink)
+            let prompt_clean = clean_card_markdown(view.prompt.trim(), 4);
+            if !prompt_clean.is_empty() {
+                let prompt = GlyphonLabel::new(&prompt_clean, ink)
                     .font_size(10.0)
                     .max_width((width - 2.0 * bubble_pad.x).max(24.0))
                     .max_lines(2)
@@ -222,16 +222,9 @@ impl Thread {
             }
 
             // Compact answer excerpt (or quiet status line if no answer yet).
-            let answer_text = view.answer.trim();
-            if !answer_text.is_empty() {
-                let condensed: String = answer_text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let ans = GlyphonLabel::new(&condensed, dim)
+            let answer_clean = clean_card_markdown(view.answer.trim(), 4);
+            if !answer_clean.is_empty() {
+                let ans = GlyphonLabel::new(&answer_clean, dim)
                     .font_size(9.5)
                     .max_width(width)
                     .max_lines(3)
@@ -1046,5 +1039,271 @@ fn clock(ms: i64) -> String {
     match at.date_naive() == Local::now().date_naive() {
         true => at.format("%-I:%M %p").to_string(),
         false => at.format("%b %-d, %-I:%M %p").to_string(),
+    }
+}
+
+/// Strip raw inline and block-prefix Markdown syntax from compact thread card
+/// preview text so folder grid cards read as clean prose (`N12`).
+fn clean_card_markdown(input: &str, max_lines: usize) -> String {
+    let joined = input
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with("~~~"))
+        .map(strip_line_markdown_prefix)
+        .filter(|l| !l.is_empty())
+        .take(max_lines)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let stripped = strip_inline_markdown(&joined);
+    collapse_whitespace(&stripped)
+}
+
+fn strip_line_markdown_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest;
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if hashes > 0 && hashes <= 6 {
+            if let Some(rest) = trimmed[hashes..].strip_prefix([' ', '\t']) {
+                line = rest;
+                continue;
+            }
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("- [x] "))
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+            .or_else(|| trimmed.strip_prefix("* [ ] "))
+            .or_else(|| trimmed.strip_prefix("* [x] "))
+            .or_else(|| trimmed.strip_prefix("* [X] "))
+            .or_else(|| trimmed.strip_prefix("- "))
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+        {
+            line = rest;
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn strip_inline_markdown(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+
+        // Backslash escape for punctuation (`\*`, `` \` ``, `\[`, `\_`, etc.).
+        if b == b'\\' && i + 1 < len && bytes[i + 1].is_ascii_punctuation() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+
+        // Inline code spans: `` `code` `` or ``` ``code`` ``` -> `code` (verbatim).
+        if b == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            let content_start = i + ticks;
+            if let Some(close_rel) = find_closing_backticks(&bytes[content_start..], ticks) {
+                let mut inner = &s[content_start..content_start + close_rel];
+                if inner.len() >= 2 && inner.starts_with(' ') && inner.ends_with(' ') {
+                    inner = &inner[1..inner.len() - 1];
+                }
+                out.push_str(inner);
+                i = content_start + close_rel + ticks;
+                continue;
+            }
+        }
+
+        // Images `![alt](url)` and links `[label](url)` -> `alt` / `label`.
+        if (b == b'!' && i + 1 < len && bytes[i + 1] == b'[') || b == b'[' {
+            let is_img = b == b'!';
+            let bracket_open = if is_img { i + 1 } else { i };
+            if let Some((label, after_url)) = parse_markdown_link(s, bracket_open) {
+                out.push_str(&strip_inline_markdown(label));
+                i = after_url;
+                continue;
+            }
+        }
+
+        // Strikethrough `~~text~~` -> `text`.
+        if b == b'~' && i + 1 < len && bytes[i + 1] == b'~' {
+            if let Some(close_rel) = s[i + 2..].find("~~") {
+                if close_rel > 0 {
+                    out.push_str(&strip_inline_markdown(&s[i + 2..i + 2 + close_rel]));
+                    i = i + 2 + close_rel + 2;
+                    continue;
+                }
+            }
+        }
+
+        // Bold / italic delimiters (`***`, `**`, `*`, `___`, `__`, `_`).
+        if b == b'*' || b == b'_' {
+            let run = bytes[i..].iter().take_while(|&&c| c == b).count().min(3);
+            let prev_is_word = i > 0 && is_word_byte(bytes[i - 1]);
+            let next_after = i + run;
+            let next_is_ws =
+                next_after >= len || bytes[next_after].is_ascii_whitespace();
+            let can_open = !next_is_ws && (b == b'*' || !prev_is_word);
+            if can_open {
+                if let Some(close_rel) = find_closing_delim(bytes, next_after, b, run) {
+                    out.push_str(&strip_inline_markdown(&s[next_after..next_after + close_rel]));
+                    i = next_after + close_rel + run;
+                    continue;
+                }
+            }
+        }
+
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_closing_backticks(bytes: &[u8], ticks: usize) -> Option<usize> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            if run == ticks {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_markdown_link(s: &str, bracket_open: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = bracket_open + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if depth != 0 || i + 1 >= bytes.len() || bytes[i + 1] != b'(' {
+        return None;
+    }
+    let label = &s[bracket_open + 1..i];
+    let mut j = i + 2;
+    let mut pdepth = 1usize;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'(' {
+            pdepth += 1;
+        } else if bytes[j] == b')' {
+            pdepth -= 1;
+            if pdepth == 0 {
+                return Some((label, j + 1));
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_closing_delim(bytes: &[u8], start: usize, delim: u8, run: usize) -> Option<usize> {
+    let mut i = start;
+    while i + run <= bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            if let Some(close_rel) = find_closing_backticks(&bytes[i + ticks..], ticks) {
+                i = i + ticks + close_rel + ticks;
+                continue;
+            }
+        }
+        if bytes[i..i + run].iter().all(|&c| c == delim) {
+            let prev_is_ws = i == start || bytes[i - 1].is_ascii_whitespace();
+            let after = i + run;
+            let next_is_word = after < bytes.len() && is_word_byte(bytes[after]);
+            let can_close = !prev_is_ws && (delim == b'*' || !next_is_word);
+            if can_close {
+                return Some(i - start);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod card_markdown_tests {
+    use super::*;
+
+    #[test]
+    fn strips_inline_markdown_while_preserving_identifiers_and_prose() {
+        assert_eq!(
+            clean_card_markdown("Check with the `claim_order` fix", 4),
+            "Check with the claim_order fix"
+        );
+        assert_eq!(
+            clean_card_markdown("Use **bold**, *italic*, and [API Design](lb://abc-123).", 4),
+            "Use bold, italic, and API Design."
+        );
+        assert_eq!(
+            clean_card_markdown("Keep snake_case_name and 2 * 3 while _italic_ cleans up", 4),
+            "Keep snake_case_name and 2 * 3 while italic cleans up"
+        );
+        assert_eq!(
+            clean_card_markdown("See ![architecture diagram](img.png) and ~~old~~ new", 4),
+            "See architecture diagram and old new"
+        );
+        assert_eq!(
+            clean_card_markdown("## Summary\n```rust\nlet x = 1;\n```\n- Fixed `sync.rs`", 4),
+            "Summary let x = 1; Fixed sync.rs"
+        );
     }
 }

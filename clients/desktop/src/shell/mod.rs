@@ -1462,14 +1462,29 @@ impl ShellApp {
     fn process_keys(&mut self, ctx: &egui::Context) {
         const CMD: egui::Modifiers = egui::Modifiers::COMMAND;
 
-        // An open menu or sync popover takes Escape first.
+        // An open menu, popover, or shortcut capture takes Escape first.
         let any_overlay_open = egui::Popup::is_any_open(ctx)
             || ds::is_any_popup_open(ctx)
             || object_bar::is_any_info_popover_open(ctx)
+            || attachments::is_any_popover_open(ctx)
             || self.sync_footer.popover_open
             || settings::shortcuts_capturing(ctx);
+        let active_file_history_id = if self.command_palette.open
+            || self.inline_rename.is_some()
+            || self.sidebar_focused
+        {
+            None
+        } else {
+            self.session.ready().and_then(|r| match r.workspace.current_dest() {
+                Some(workspace_rs::tab::Destination::FileHistory { id, .. }) => Some(*id),
+                _ => None,
+            })
+        };
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            && (self.modal.is_some() || self.onboard.is_some() || self.workspace_view.is_some())
+            && (self.modal.is_some()
+                || self.onboard.is_some()
+                || self.workspace_view.is_some()
+                || active_file_history_id.is_some())
             && !any_overlay_open
         {
             if self.modal.is_some() {
@@ -1529,6 +1544,9 @@ impl ShellApp {
                 }
             } else if self.workspace_view.is_some() {
                 self.queue.push(A::CloseWorkspaceView);
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            } else if let Some(id) = active_file_history_id {
+                self.queue.push(A::CloseFileHistory(id));
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             }
         }
@@ -2756,6 +2774,44 @@ pub(crate) mod test_harness {
         assert!(
             h.app.resolve_os_drop_target(&h.ctx).is_none(),
             "Archive view must not advertise a full-window drop target"
+        );
+    }
+
+    #[test]
+    fn escape_closes_file_history_when_no_overlay_is_open() {
+        let mut h = HeadlessShell::new();
+        let spec_id = h.vault.spec_id;
+
+        // Open File History for `Spec.md`.
+        h.app.push(super::action::Action::OpenFileHistory {
+            id: spec_id,
+            from: None,
+            to: None,
+        });
+        h.step(vec![]);
+        assert!(matches!(
+            h.ready().workspace.current_dest(),
+            Some(workspace_rs::tab::Destination::FileHistory { id, .. }) if *id == spec_id
+        ));
+
+        // While Command Palette is open, Escape dismisses the palette first without leaving History.
+        h.app.command_palette.open = true;
+        h.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(
+            matches!(
+                h.ready().workspace.current_dest(),
+                Some(workspace_rs::tab::Destination::FileHistory { id, .. }) if *id == spec_id
+            ),
+            "Escape with Command Palette open must not exit File History"
+        );
+        h.app.command_palette.open = false;
+
+        // With no modal/palette/popup/rename open, Escape exits File History back to the file (`N18`).
+        h.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(
+            h.ready().workspace.current_dest(),
+            Some(&workspace_rs::tab::Destination::File(spec_id)),
+            "Escape in File History should return the active tab to the document"
         );
     }
 }

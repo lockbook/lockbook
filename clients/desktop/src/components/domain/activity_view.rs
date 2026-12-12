@@ -182,6 +182,7 @@ impl TimelineLayout {
 
 #[derive(Clone, Debug, Default)]
 struct ActivityDataset {
+    scoped_folder_color: Option<FileColor>,
     sessions: Vec<ActivitySession>,
     session_dates: Vec<Option<NaiveDate>>,
     grid: Vec<DayActivityCell>,
@@ -252,15 +253,17 @@ impl ActivityViewState {
         self.loading.store(true, Ordering::SeqCst);
 
         let fallback_user = app_ready.workspace.account.username.clone();
-        let docs = {
+        let (scoped_folder_color, docs) = {
             let files = app_ready.workspace.files.read().unwrap();
-            collect_descendant_doc_inputs(
+            let scoped_color = ds::effective_file_color(&*files, local_colors, folder_id);
+            let docs = collect_descendant_doc_inputs(
                 &*files,
                 local_colors,
                 local_archived,
                 folder_id,
                 &fallback_user,
-            )
+            );
+            (scoped_color, docs)
         };
 
         let core = app_ready.workspace.core.clone();
@@ -349,6 +352,7 @@ impl ActivityViewState {
             let all_timeline = TimelineLayout::build(&sessions, &session_dates, today, None);
             if gen_ref.load(Ordering::SeqCst) == next_gen {
                 let dataset = Arc::new(ActivityDataset {
+                    scoped_folder_color,
                     sessions,
                     session_dates,
                     grid,
@@ -431,7 +435,10 @@ fn collect_descendant_doc_inputs(
                     format!("{} / {}", frame.rel_path, f.name)
                 };
                 let (gov_id, gov_name, gov_color) = if frame.at_root_level {
-                    (f.id, f.name.clone(), eff_color)
+                    // Use only the subfolder's explicit own color (`M4`) so uncolored
+                    // child folders inside a colored parent don't all collapse to the
+                    // parent's inherited hue in the heatmap and legend.
+                    (f.id, f.name.clone(), own_color)
                 } else {
                     (frame.gov_id, frame.gov_name.clone(), frame.gov_color)
                 };
@@ -463,7 +470,7 @@ fn collect_descendant_doc_inputs(
                     file_color: eff_color,
                     governing_folder_id: frame.gov_id,
                     governing_folder_name: frame.gov_name.clone(),
-                    governing_folder_color: frame.gov_color.or(eff_color),
+                    governing_folder_color: frame.gov_color,
                 });
             }
         }
@@ -818,6 +825,7 @@ pub fn show(
                     rect.width(),
                     left_pad,
                     inner_w,
+                    dataset.scoped_folder_color,
                     &dataset.grid,
                     &dataset.legend,
                     &mut selected_day,
@@ -959,12 +967,141 @@ pub fn show(
     claim(ui, rect);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BucketSwatch {
+    solid: Color32,
+    ui_bg_hover: Color32,
+    text_low: Color32,
+}
+
+impl BucketSwatch {
+    fn from_scale(scale: ds::kit::color::Scale12) -> Self {
+        Self {
+            solid: scale.solid(),
+            ui_bg_hover: scale.ui_bg_hover(),
+            text_low: scale.text_low(),
+        }
+    }
+
+    fn blend(base: Self, target: Self, t: f32) -> Self {
+        Self {
+            solid: base.solid.lerp_to_gamma(target.solid, t),
+            ui_bg_hover: base.ui_bg_hover.lerp_to_gamma(target.ui_bg_hover, t),
+            text_low: base.text_low.lerp_to_gamma(target.text_low, t),
+        }
+    }
+
+    fn cell_fill(self, level: u8) -> Color32 {
+        match level {
+            1 => self.ui_bg_hover.lerp_to_gamma(self.solid, 0.28),
+            2 => self.ui_bg_hover.lerp_to_gamma(self.solid, 0.56),
+            3 => self.ui_bg_hover.lerp_to_gamma(self.solid, 0.80),
+            _ => self.solid,
+        }
+    }
+}
+
+fn file_color_to_hue(color: FileColor) -> Option<Hue> {
+    match color {
+        FileColor::Mono => None,
+        FileColor::Red => Some(Hue::Red),
+        FileColor::Green => Some(Hue::Green),
+        FileColor::Yellow => Some(Hue::Yellow),
+        FileColor::Blue => Some(Hue::Blue),
+        FileColor::Magenta => Some(Hue::Magenta),
+        FileColor::Cyan => Some(Hue::Cyan),
+    }
+}
+
+/// Resolve a distinct visual swatch for each folder bucket in the heatmap and
+/// legend (`M4`).
+///
+/// - On Home (`scoped_folder_color == None`), colored folders keep their
+///   explicit `FileColor` and uncolored folders stay calm neutral slate.
+/// - Inside a colored scoped folder (e.g. Cyan `/Engineering`), direct edits
+///   keep the scoped folder's accent, explicitly colored subfolders keep their
+///   own `FileColor`, and uncolored child subfolders that only inherited the
+///   parent's hue receive distinct deterministic neutral / muted chart tones so
+///   sibling buckets remain genuinely distinguishable.
+fn resolve_bucket_swatch_map(
+    cs: &ds::kit::color::ColorSystem, scoped_folder_color: Option<FileColor>,
+    legend: &[FolderLegendEntry],
+) -> HashMap<Uuid, BucketSwatch> {
+    let neutral = BucketSwatch::from_scale(cs.neutral);
+    let mut out = HashMap::with_capacity(legend.len());
+
+    let mut used_hues: Vec<Hue> = Vec::new();
+    if let Some(h) = scoped_folder_color.and_then(file_color_to_hue) {
+        used_hues.push(h);
+    }
+    for entry in legend {
+        if let Some(c) = entry.color {
+            if let Some(h) = file_color_to_hue(c) {
+                if !used_hues.contains(&h) {
+                    used_hues.push(h);
+                }
+            }
+            out.insert(
+                entry.folder_id,
+                BucketSwatch::from_scale(cs.accent_scale(ds::accent_from_file_color(c))),
+            );
+        }
+    }
+
+    let fallback_hues: Vec<Hue> =
+        [Hue::Blue, Hue::Green, Hue::Yellow, Hue::Magenta, Hue::Cyan, Hue::Red]
+            .into_iter()
+            .filter(|h| !used_hues.contains(h))
+            .collect();
+
+    let mut uncolored_idx = 0usize;
+    for entry in legend {
+        if entry.color.is_some() {
+            continue;
+        }
+        let swatch = if scoped_folder_color.is_some() {
+            if uncolored_idx == 0 {
+                neutral
+            } else if let Some(&hue) = fallback_hues.get(uncolored_idx - 1) {
+                let hue_swatch = BucketSwatch::from_scale(cs.scale(hue));
+                BucketSwatch::blend(neutral, hue_swatch, 0.65)
+            } else {
+                let step_t =
+                    (((uncolored_idx - 1 - fallback_hues.len()) % 3) + 1) as f32 * 0.22;
+                BucketSwatch {
+                    solid: neutral.solid.lerp_to_gamma(cs.neutral.text_high(), step_t),
+                    ui_bg_hover: neutral.ui_bg_hover,
+                    text_low: neutral.text_low,
+                }
+            }
+        } else {
+            neutral
+        };
+        uncolored_idx += 1;
+        out.insert(entry.folder_id, swatch);
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_heatmap_section(
     ui: &mut Ui, ds: &DesktopDs, full_w: f32, left_pad: f32, inner_w: f32,
-    grid: &[DayActivityCell], legend: &[FolderLegendEntry], selected_day: &mut Option<NaiveDate>,
-    hovered_day: &mut Option<NaiveDate>,
+    scoped_folder_color: Option<FileColor>, grid: &[DayActivityCell], legend: &[FolderLegendEntry],
+    selected_day: &mut Option<NaiveDate>, hovered_day: &mut Option<NaiveDate>,
 ) {
+    let neutral_swatch = BucketSwatch::from_scale(ds.cs.neutral);
+    let swatches = resolve_bucket_swatch_map(&ds.cs, scoped_folder_color, legend);
+    let swatch_for = |folder_id: Option<Uuid>, color: Option<FileColor>| -> BucketSwatch {
+        if let Some(fid) = folder_id {
+            if let Some(&sw) = swatches.get(&fid) {
+                return sw;
+            }
+        }
+        color
+            .map(|c| BucketSwatch::from_scale(ds.cs.accent_scale(ds::accent_from_file_color(c))))
+            .unwrap_or(neutral_swatch)
+    };
     // Top kicker + dominant-folder color legend row.
     let (kicker_r, _) = ui.allocate_exact_size(vec2(full_w, 24.0), Sense::hover());
     let row_l = kicker_r.left() + left_pad;
@@ -1005,7 +1142,7 @@ fn paint_heatmap_section(
                 false,
             );
             let item_w = 10.0 + lm.box_rect.width();
-            shaped_items.push((entry.color, lsh, lm, item_w));
+            shaped_items.push((entry.folder_id, entry.color, lsh, lm, item_w));
         }
 
         // Fit as many top folders as fit alongside `+N more` when any folders remain hidden.
@@ -1031,7 +1168,7 @@ fn paint_heatmap_section(
             } else {
                 None
             };
-            let items_w: f32 = shaped_items[..shown].iter().map(|(_, _, _, w)| *w).sum::<f32>()
+            let items_w: f32 = shaped_items[..shown].iter().map(|(_, _, _, _, w)| *w).sum::<f32>()
                 + 12.0 * shown.saturating_sub(1) as f32;
             let more_w = more
                 .as_ref()
@@ -1043,7 +1180,7 @@ fn paint_heatmap_section(
             shown -= 1;
         };
 
-        let items_w: f32 = shaped_items[..shown].iter().map(|(_, _, _, w)| *w).sum::<f32>()
+        let items_w: f32 = shaped_items[..shown].iter().map(|(_, _, _, _, w)| *w).sum::<f32>()
             + 12.0 * shown.saturating_sub(1) as f32;
         let more_w = overflow_shaped
             .as_ref()
@@ -1052,15 +1189,13 @@ fn paint_heatmap_section(
         let total_w = items_w + more_w;
         if total_w <= legend_budget {
             let mut lx = row_r - total_w;
-            for (idx, (color, lsh, lm, item_w)) in
+            for (idx, (folder_id, color, lsh, lm, item_w)) in
                 shaped_items.into_iter().take(shown).enumerate()
             {
                 if idx > 0 {
                     lx += 12.0;
                 }
-                let dot_col = color
-                    .map(|c| ds.cs.accent_scale(ds::accent_from_file_color(c)).solid())
-                    .unwrap_or_else(|| ds.cs.neutral.solid());
+                let dot_col = swatch_for(Some(folder_id), color).solid;
                 ui.painter()
                     .circle_filled(pos2(lx + 3.5, kcy), 3.0, dot_col);
                 paint_on_baseline(ui.painter(), lsh, lm, lx + 10.0, kcy + lm.ascender_h * 0.5);
@@ -1116,17 +1251,9 @@ fn paint_heatmap_section(
         let fill = if cell.edit_count == 0 {
             empty_fill
         } else {
-            let scale = cell
-                .dominant_color
-                .map(|c| ds.cs.accent_scale(ds::accent_from_file_color(c)))
-                .unwrap_or(ds.cs.neutral);
+            let sw = swatch_for(cell.dominant_folder_id, cell.dominant_color);
             let level = intensity_step(cell.edit_count, max_edits);
-            match level {
-                1 => scale.ui_bg_hover().lerp_to_gamma(scale.solid(), 0.28),
-                2 => scale.ui_bg_hover().lerp_to_gamma(scale.solid(), 0.56),
-                3 => scale.ui_bg_hover().lerp_to_gamma(scale.solid(), 0.80),
-                _ => scale.solid(),
-            }
+            sw.cell_fill(level)
         };
 
         ui.painter().rect_filled(cr, CornerRadius::same(3), fill);
@@ -1193,9 +1320,7 @@ fn paint_heatmap_section(
         let sub_col = if cell.edit_count == 0 {
             ds.cs.muted_text
         } else {
-            cell.dominant_color
-                .map(|c| ds.cs.accent_scale(ds::accent_from_file_color(c)).text_low())
-                .unwrap_or_else(|| ds.cs.neutral.text_low())
+            swatch_for(cell.dominant_folder_id, cell.dominant_color).text_low
         };
         let (ssh, sm) = prepare_custom(
             ui.ctx(),
@@ -1682,5 +1807,64 @@ mod tests {
             .collect();
         let (_grid, legend) = build_dominant_folder_grid(&sessions, today, 4);
         assert_eq!(legend.len(), 7, "full legend should be preserved so UI can render +N more");
+    }
+
+    #[test]
+    fn scoped_colored_folder_buckets_resolve_to_distinct_rgbs() {
+        let eng = Uuid::from_u128(10);
+        let infra = Uuid::from_u128(11);
+        let imports = Uuid::from_u128(12);
+        let secrets = Uuid::from_u128(13);
+
+        // Inside Cyan `/Engineering`:
+        // - Direct `/Engineering` edits keep Cyan
+        // - Explicit Red `Secrets` keeps Red
+        // - Uncolored subfolders `Infra` and `imports` have `color: None` (not inherited Cyan)
+        let legend = vec![
+            FolderLegendEntry {
+                folder_id: eng,
+                name: "Engineering".into(),
+                color: Some(FileColor::Cyan),
+                total_edits: 10,
+            },
+            FolderLegendEntry {
+                folder_id: infra,
+                name: "Infra".into(),
+                color: None,
+                total_edits: 6,
+            },
+            FolderLegendEntry {
+                folder_id: imports,
+                name: "imports".into(),
+                color: None,
+                total_edits: 4,
+            },
+            FolderLegendEntry {
+                folder_id: secrets,
+                name: "Secrets".into(),
+                color: Some(FileColor::Red),
+                total_edits: 2,
+            },
+        ];
+
+        for (mode_name, mode) in [("Dark", Mode::Dark), ("Light", Mode::Light)] {
+            let cs = ds::kit::color::ColorSystem::derive(ds::kit::color::ThemeSeed::mnemonic(), mode);
+            let swatches = resolve_bucket_swatch_map(&cs, Some(FileColor::Cyan), &legend);
+
+            let c_eng = swatches[&eng].solid;
+            let c_infra = swatches[&infra].solid;
+            let c_imports = swatches[&imports].solid;
+            let c_secrets = swatches[&secrets].solid;
+
+            assert_eq!(c_eng, cs.accent_scale(ds::accent_from_file_color(FileColor::Cyan)).solid());
+            assert_eq!(
+                c_secrets,
+                cs.accent_scale(ds::accent_from_file_color(FileColor::Red)).solid()
+            );
+            assert_ne!(c_eng, c_infra, "Infra must not collapse to parent Cyan ({mode_name})");
+            assert_ne!(c_eng, c_imports, "imports must not collapse to parent Cyan ({mode_name})");
+            assert_ne!(c_infra, c_imports, "uncolored siblings must be distinct ({mode_name})");
+            assert_ne!(c_imports, c_secrets, "imports must not collide with explicit Red ({mode_name})");
+        }
     }
 }
