@@ -2183,6 +2183,60 @@ fn bounded_composer_scrolls_cursor_into_view() {
     assert_eq!(edit.overflow_scroll, 0.0, "cursor at start should scroll back to the top");
 }
 
+#[test]
+fn a_box_rounded_a_hair_short_of_its_text_leaves_the_wheel_to_the_page() {
+    use crate::tab::markdown_editor::MdEdit;
+    use crate::theme::palette_v2::{Mode, Theme, ThemeExt as _};
+
+    let ctx = crate::tab::markdown_editor::test_egui_ctx();
+    let mut edit = MdEdit::empty(ctx.clone());
+    edit.renderer.readonly = true;
+    edit.set_text("one\n\ntwo\n\nthree\n");
+
+    let width = 600.;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800., 600.));
+    let frame = |edit: &mut MdEdit, rect: egui::Rect, events: Vec<egui::Event>| {
+        let mut left = 0.;
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        ctx.run_pass(input, |ctx| {
+            ctx.set_lb_theme(Theme::default(Mode::Dark));
+            crate::register_font_system(ctx);
+            ctx.root_ui(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    edit.show(ui, rect, egui::Id::unique("reader"));
+                    left = ui.input(|i| i.smooth_scroll_delta.y);
+                })
+            });
+        })
+        .textures_delta
+        .clear();
+        left
+    };
+
+    let whole = egui::Rect::from_min_size(egui::pos2(100., 100.), egui::vec2(width, 400.));
+    frame(&mut edit, whole, vec![]);
+    let height = edit.measure_height(width);
+    let rect = (0..10_000)
+        .map(|n| egui::pos2(100., 100. + n as f32 * 0.013))
+        .map(|min| egui::Rect::from_min_size(min, egui::vec2(width, height)))
+        .find(|rect| rect.height() < height)
+        .unwrap();
+
+    let pointer = egui::Event::PointerMoved(rect.center());
+    frame(&mut edit, rect, vec![pointer.clone()]);
+    let wheel = |phase, delta| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta,
+        phase,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers: Default::default(),
+    };
+    let start = wheel(egui::TouchPhase::Start, egui::Vec2::ZERO);
+    let up = wheel(egui::TouchPhase::Move, egui::vec2(0., 40.));
+    assert_eq!(frame(&mut edit, rect, vec![pointer, start, up]), 40.);
+    assert_eq!(edit.overflow_scroll, 0.);
+}
+
 /// Touch tap on a plain rendered link: selects the whole link and pops the
 /// `Atom` context menu ("Open Link" / "Edit" on the platform side) instead
 /// of opening the link or placing the cursor.
