@@ -7,11 +7,14 @@
 //! is replaced each time, which invalidates the text-change cache inside
 //! `LayoutCache`, but that's inherent to label-style use.
 
+use comrak::nodes::NodeValue;
 use egui::{Pos2, Rect, Ui, UiBuilder, Vec2};
 use lb_rs::model::text::buffer::Buffer;
 
 use crate::TextBufferArea;
+use crate::style::button::COPY_FEEDBACK_SECS;
 
+use super::input::Event;
 use super::{Arena, MdRender};
 
 pub struct MdLabel {
@@ -92,6 +95,7 @@ impl MdLabel {
         self.renderer.table_header_slots.clear();
         self.renderer.bounds.wrap_lines.clear();
         self.renderer.text_areas.clear();
+        self.renderer.deco_lines.clear();
         self.renderer.clear_row_scroll_frame();
 
         // Scoped ui for clipping; the scope's cursor side-effects stay local.
@@ -109,7 +113,43 @@ impl MdLabel {
             self.renderer.handle_link_interactions(root, ui, true);
         });
 
+        for event in std::mem::take(&mut self.renderer.render_events) {
+            match event {
+                Event::OpenLink { url, wikilink } => {
+                    self.renderer.open_dest(&url, wikilink, ui.ctx())
+                }
+                Event::CopyCode { node: range } => {
+                    let code =
+                        root.descendants()
+                            .find_map(|node| match &node.data.borrow().value {
+                                NodeValue::CodeBlock(code)
+                                    if self.renderer.node_range(node) == range =>
+                                {
+                                    Some(code.literal.clone())
+                                }
+                                _ => None,
+                            });
+                    if let Some(code) = code {
+                        ui.ctx()
+                            .copy_text(code.strip_suffix('\n').unwrap_or(&code).into());
+                        let until = ui.input(|i| i.time) + COPY_FEEDBACK_SECS;
+                        self.renderer.code_copied = Some((range, until));
+                    }
+                }
+                _ => {}
+            }
+        }
+
         (std::mem::take(&mut self.renderer.text_areas), rect)
+    }
+
+    pub fn paint_over(&mut self, ui: &Ui) {
+        for deco in std::mem::take(&mut self.renderer.deco_lines) {
+            deco.paint(ui.painter());
+        }
+        for button in std::mem::take(&mut self.renderer.copy_buttons) {
+            button.paint(ui);
+        }
     }
 
     fn prepare(&mut self, md: &str, width: f32) {
@@ -141,14 +181,16 @@ impl MdLabel {
         self.renderer.bump_text_seq();
     }
 
-    /// Widest galley rect from the last render — for callers that size a
+    /// How wide the text of the last render spans, for callers that size a
     /// container to fit the rendered content (e.g. chat bubble width).
     /// Returns 0 when nothing has rendered yet.
     pub fn rendered_width(&self) -> f32 {
-        self.renderer
-            .fragments
-            .iter()
-            .map(|f| f.rect.width())
-            .fold(0.0_f32, f32::max)
+        let fragments = &self.renderer.fragments;
+        let left = fragments.iter().map(|f| f.rect.left()).reduce(f32::min);
+        let right = fragments.iter().map(|f| f.rect.right()).reduce(f32::max);
+        match (left, right) {
+            (Some(left), Some(right)) => right - left,
+            _ => 0.0,
+        }
     }
 }

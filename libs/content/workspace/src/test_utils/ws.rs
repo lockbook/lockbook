@@ -17,6 +17,7 @@ pub struct TestWs {
     pub size: egui::Vec2,
     /// The cursor the last frame asked for.
     pub cursor: egui::CursorIcon,
+    pub opened_urls: Vec<String>,
     /// Editor input for the next frame.
     pending: Vec<Event>,
 }
@@ -54,7 +55,14 @@ impl TestWs {
     pub fn on(core: &Lb) -> Self {
         let ctx = test_ctx();
         let ws = Workspace::new(core, &ctx, false, None);
-        Self { ws, ctx, size: vec2(800.0, 600.0), cursor: Default::default(), pending: vec![] }
+        Self {
+            ws,
+            ctx,
+            size: vec2(800.0, 600.0),
+            cursor: Default::default(),
+            opened_urls: vec![],
+            pending: vec![],
+        }
     }
 
     /// Editor input, delivered with the next frame.
@@ -118,6 +126,11 @@ impl TestWs {
         });
         full.textures_delta.clear();
         self.cursor = full.platform_output.cursor_icon;
+        for command in &full.platform_output.commands {
+            if let egui::OutputCommand::OpenUrl(open) = command {
+                self.opened_urls.push(open.url.clone());
+            }
+        }
         out.unwrap()
     }
 

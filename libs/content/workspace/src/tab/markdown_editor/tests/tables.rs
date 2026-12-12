@@ -595,6 +595,48 @@ fn a_wheel_gesture_scrolls_the_table_or_the_page_never_both() {
 }
 
 #[test]
+fn a_gesture_that_turns_down_the_page_leaves_the_table() {
+    use super::super::row_scroll::RowScroller;
+
+    let md = format!("{}\n\n{}", wide(), "paragraph\n\n".repeat(200));
+    let mut editor = TestEditor::new(&md);
+    editor.enter_frame();
+    editor.enter_frame_with_input(vec![]);
+    let table = RowScroller::Table(0);
+    let scrollers = &editor.editor.edit.renderer.row_scrollers;
+    let (rect, _) = scrollers.iter().find(|(_, key)| *key == table).unwrap();
+    let pointer = egui::Event::PointerMoved(rect.center());
+    let wheel = |phase, source, delta| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta,
+        phase,
+        source,
+        modifiers: Default::default(),
+    };
+    let finger = egui::MouseWheelSource::Trackpad;
+    let momentum = egui::MouseWheelSource::Momentum;
+
+    let start = wheel(egui::TouchPhase::Start, finger, egui::Vec2::ZERO);
+    let lean = wheel(egui::TouchPhase::Move, finger, egui::vec2(-7.0, -3.0));
+    editor.enter_frame_with_input(vec![pointer.clone(), start, lean]);
+    let row = editor.editor.edit.renderer.row_scrolled(table);
+    assert_ne!(row, 0.0);
+    let page = editor.editor.edit.scroll_area.stored_offset();
+
+    let down = wheel(egui::TouchPhase::Move, finger, egui::vec2(-1.0, -30.0));
+    let lift = wheel(egui::TouchPhase::End, finger, egui::Vec2::ZERO);
+    editor.enter_frame_with_input(vec![pointer.clone(), down, lift]);
+    let coast = wheel(egui::TouchPhase::Start, momentum, egui::Vec2::ZERO);
+    editor.enter_frame_with_input(vec![pointer.clone(), coast]);
+    for _ in 0..3 {
+        let coast = wheel(egui::TouchPhase::Move, momentum, egui::vec2(0.0, -30.0));
+        editor.enter_frame_with_input(vec![pointer.clone(), coast]);
+    }
+    assert_ne!(editor.editor.edit.scroll_area.stored_offset(), page);
+    assert_eq!(editor.editor.edit.renderer.row_scrolled(table), row);
+}
+
+#[test]
 fn a_press_on_the_note_stops_a_coasting_table() {
     use super::super::row_scroll::RowScroller;
 

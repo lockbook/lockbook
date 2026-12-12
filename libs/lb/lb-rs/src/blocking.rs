@@ -43,7 +43,7 @@ impl Lb {
     }
 
     #[cfg(target_family = "wasm")]
-    fn block_on<F>(&self, future: F) -> F::Output
+    pub(crate) fn block_on<F>(&self, future: F) -> F::Output
     where
         F: Future,
     {
@@ -51,7 +51,7 @@ impl Lb {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn block_on<F>(&self, future: F) -> F::Output
+    pub(crate) fn block_on<F>(&self, future: F) -> F::Output
     where
         F: Future,
     {

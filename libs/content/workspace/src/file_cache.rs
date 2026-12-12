@@ -10,6 +10,7 @@ use lb_rs::blocking::Lb;
 use lb_rs::model::access_info::UserAccessMode;
 use lb_rs::model::account::Account;
 use lb_rs::model::errors::LbResult;
+pub use lb_rs::model::file::link_id;
 use lb_rs::model::file::{File, ShareMode};
 use lb_rs::model::file_metadata::FileType;
 use tracing::instrument;
@@ -1223,21 +1224,6 @@ fn has_scheme(url: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
 }
 
-/// The file an id link names: `lb://<uuid>`, or the external URL
-/// `http(s)://<host>/open/<uuid>`. A query or `#fragment` rides along.
-pub fn link_id(url: &str) -> Option<Uuid> {
-    let url = url.split(['#', '?']).next()?;
-    let id = match strip_prefix_ci(url, "lb://") {
-        Some(id) => id,
-        None => {
-            let rest =
-                strip_prefix_ci(url, "https://").or_else(|| strip_prefix_ci(url, "http://"))?;
-            rest.split_once('/')?.1.strip_prefix("open/")?
-        }
-    };
-    Uuid::parse_str(id.trim_end_matches('/')).ok()
-}
-
 /// Whether an unresolved destination is a URL for the host to open: a
 /// `scheme://` URL other than Lockbook's own, or `mailto:`, `tel:`, or
 /// `sms:`. A bare `word:` is a file name (`Q3:plan.md`). An
@@ -1285,7 +1271,7 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// A lockbook path split into its non-empty segments — the shared step
-/// behind every path-boundary comparison here (and `chat::tools::in_scope`):
+/// behind every path-boundary comparison here:
 /// segment-vector equality is immune to the sibling-prefix trap raw string
 /// slicing invites (`/notes` is not a prefix-match for `/notes2/a.md` once
 /// paths are segments rather than characters).

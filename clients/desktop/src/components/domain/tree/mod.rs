@@ -790,6 +790,7 @@ fn paint_row(
         let links = ids_are_saved_shares(&*files, targets, &ready.workspace.account.username);
         (f.name.clone(), parent, shared, links)
     };
+    let thread_badge = ready.workspace.thread_badge(row.id);
     let sync_dot = app.sync_dots.color_for(row.id, t);
 
     // Open/closed folder icon (no chevron). Whole-row click toggles.
@@ -808,6 +809,7 @@ fn paint_row(
         r.pinned(pinned)
             .shared(is_shared)
             .sync_dot(sync_dot)
+            .thread_badge(thread_badge)
             .sense(Sense::click_and_drag())
     });
 

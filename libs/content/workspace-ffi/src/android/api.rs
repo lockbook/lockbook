@@ -635,7 +635,7 @@ pub extern "system" fn Java_app_lockbook_workspace_Workspace_willConsumeTouches(
             ContentState::Open(TabContent::Svg(svg)) => svg.detect_islands_interaction(pos),
             ContentState::Open(TabContent::Image(image)) => image.detect_islands_interaction(pos),
             ContentState::Open(TabContent::Markdown(md)) => md.will_consume_touch(pos),
-            ContentState::Open(TabContent::Chat(chat)) => chat.will_consume_touch(pos),
+            ContentState::Open(TabContent::Thread(thread)) => thread.will_consume_touch(pos),
             _ => false,
         }
     } else {

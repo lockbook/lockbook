@@ -1,0 +1,1120 @@
+//! The turn loop. One host per thread on a device, on the caller's thread. A
+//! message opens a turn: completions with tool calls until the model stops
+//! calling tools, each finished piece settled into the thread as it lands.
+//! Stop cancels the stream and settles what was streamed. The thread is
+//! synchronous; only the streaming completion runs on the runtime, so the
+//! store and the tools may block freely.
+
+use std::collections::VecDeque;
+
+use lb_rs::Uuid;
+use lb_rs::blocking::Lb;
+use lb_rs::model::thread::{Body, Detail, Item, Line, Outcome};
+use lb_rs::tools::normalize;
+use lb_thread::{Command, Event, Lease, Writing};
+use serde_json::{Value, json};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+use crate::context::{self, What, truncate};
+use crate::provider::Provider;
+use crate::store::{LbStore, Store};
+use crate::tools::{ToolOutcome, Tools, shown};
+use crate::vault::VaultTools;
+use crate::wire::{self, Call, Completion, Piece, Request};
+
+pub const HARNESS: &str = "lockbook";
+/// Bytes of a tool result written to the thread.
+pub const TOOL_RESULT_CAP: usize = 16 * 1024;
+
+/// What a call is answered with once it has answered the same twice.
+const REPEATED: &str = "you have made this call twice already and it answered the same; \
+    do something else or answer the user";
+
+type Commands = UnboundedReceiver<Command>;
+type Ended = (Outcome, Option<String>);
+
+pub fn host(
+    lb: &Lb, thread: Uuid, device: &str, commands: Commands, mut on_event: impl FnMut(Event),
+) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let core = lb.async_lb();
+    let lost = rt.block_on(lb_thread::recover(core, thread, device));
+    for line in lost.map_err(|e| e.to_string())? {
+        on_event(Event::Line(line));
+    }
+    let _lease = rt
+        .block_on(Lease::take(core, thread))
+        .map_err(|e| e.to_string())?;
+    let folder = lb
+        .get_file_by_id(thread)
+        .and_then(|file| lb.get_path_by_id(file.parent))
+        .map_err(|e| e.to_string())?;
+    let config = Config {
+        user: lb
+            .get_account()
+            .map_err(|e| e.to_string())?
+            .username
+            .clone(),
+        device: device.to_string(),
+        working_dir: normalize(&format!("{folder}/")),
+        provider: Box::new(|model, effort| Provider::resolve(lb, model, effort)),
+    };
+    let store = LbStore::new(lb.clone(), thread, &rt);
+    let tools = VaultTools::new(lb.clone(), thread);
+    let mut worker = Worker::new(&rt, Box::new(store), Box::new(tools), config, &mut on_event);
+    let hosted = worker.run(commands);
+    if worker.wrote {
+        let _ = rt.block_on(lb_thread::push(core, thread));
+    }
+    hosted
+}
+
+type Resolve<'a> = dyn Fn(Option<&str>, Option<&str>) -> Result<Provider, String> + 'a;
+
+pub struct Config<'a> {
+    pub user: String,
+    pub device: String,
+    pub working_dir: String,
+    pub provider: Box<Resolve<'a>>,
+}
+
+struct Worker<'a> {
+    store: Box<dyn Store + 'a>,
+    tools: Box<dyn Tools + 'a>,
+    config: Config<'a>,
+    on_event: &'a mut dyn FnMut(Event),
+    client: reqwest::Client,
+    rt: &'a Runtime,
+    made: Made,
+    /// The share of the estimated budget used, lowered when a provider
+    /// refuses a prompt as too long for its window.
+    squeeze: f64,
+    queue: VecDeque<Queued>,
+    rewind: Option<Uuid>,
+    live: bool,
+    cut: Option<Outcome>,
+    settling: bool,
+    closing: bool,
+    wrote: bool,
+}
+
+struct Queued {
+    turn: Uuid,
+    prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+#[derive(Default)]
+struct Heard {
+    thinking: String,
+    text: String,
+    thought: usize,
+}
+
+/// The calls made in a run and what each answered: one made again to the
+/// same answer is refused, and made once more it ends the run.
+#[derive(Default)]
+pub(crate) struct Made(Vec<MadeCall>);
+
+struct MadeCall {
+    name: String,
+    args: Value,
+    answer: Option<(String, bool)>,
+    repeats: usize,
+}
+
+impl Made {
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Runs `call` through `run`, unless it has answered the same twice.
+    pub(crate) fn call(
+        &mut self, call: &Call, run: impl FnOnce(&Call) -> ToolOutcome,
+    ) -> ToolOutcome {
+        let same = |m: &MadeCall| m.name == call.name && m.args == call.args;
+        let at = self.0.iter().position(same).unwrap_or_else(|| {
+            let (name, args) = (call.name.clone(), call.args.clone());
+            self.0
+                .push(MadeCall { name, args, answer: None, repeats: 0 });
+            self.0.len() - 1
+        });
+        match self.0[at].repeats {
+            0 => {}
+            1 => {
+                self.0[at].repeats = 2;
+                return ToolOutcome::err(REPEATED);
+            }
+            _ => return ToolOutcome::Abort { text: format!("{} kept repeating", call.name) },
+        }
+        let outcome = run(call);
+        if let ToolOutcome::Done { text, ok } = &outcome {
+            let answer = Some((text.clone(), *ok));
+            if self.0[at].answer == answer {
+                self.0[at].repeats = 1;
+            } else {
+                // A new answer is progress: earlier repeats no longer count.
+                self.0.iter_mut().for_each(|m| m.repeats = 0);
+                self.0[at].answer = answer;
+            }
+        }
+        outcome
+    }
+}
+
+impl<'a> Worker<'a> {
+    fn new(
+        rt: &'a Runtime, store: Box<dyn Store + 'a>, tools: Box<dyn Tools + 'a>,
+        config: Config<'a>, on_event: &'a mut dyn FnMut(Event),
+    ) -> Self {
+        let client = rt.block_on(async {
+            lb_rs::io::network::client_builder()
+                .build()
+                .unwrap_or_default()
+        });
+        Self {
+            store,
+            tools,
+            config,
+            on_event,
+            client,
+            rt,
+            made: Made::default(),
+            squeeze: 1.0,
+            queue: VecDeque::new(),
+            rewind: None,
+            live: false,
+            cut: None,
+            settling: false,
+            closing: false,
+            wrote: false,
+        }
+    }
+
+    fn run(&mut self, mut commands: Commands) -> Result<(), String> {
+        loop {
+            match self.queue.pop_front() {
+                Some(next) => self.turn(next, &mut commands)?,
+                None if self.closing || self.settling => return Ok(()),
+                None => match commands.blocking_recv() {
+                    Some(command) => self.heed(command)?,
+                    None => self.closing = true,
+                },
+            }
+        }
+    }
+
+    fn heed(&mut self, command: Command) -> Result<(), String> {
+        match command {
+            Command::Send { .. } if self.closing => {}
+            Command::Send { prompt, model, effort, .. } => self.send(prompt, model, effort)?,
+            Command::Stop => self.stop()?,
+            Command::SendNow if self.live && !self.queue.is_empty() => {
+                self.cut.get_or_insert(Outcome::Steered);
+            }
+            Command::Unsend(turn) => {
+                if let Some(at) = self.queue.iter().position(|queued| queued.turn == turn) {
+                    self.queue.remove(at);
+                    self.write(Body::End { turn, outcome: Outcome::Stopped, detail: None })?;
+                }
+            }
+            Command::Rewind(turn) => self.rewind = Some(turn),
+            Command::Settle => self.settling = true,
+            Command::Close => self.close()?,
+            Command::SendNow | Command::StopTask(_) => {}
+        }
+        Ok(())
+    }
+
+    fn send(
+        &mut self, prompt: String, model: Option<String>, effort: Option<String>,
+    ) -> Result<(), String> {
+        let thread = self.store.load()?;
+        match thread.session() {
+            Some(session) if session.harness != HARNESS => {
+                return Err("This thread is run by another agent.".into());
+            }
+            Some(_) => {}
+            None => {
+                let (harness, cwd) = (HARNESS.to_string(), self.config.working_dir.clone());
+                self.write(Body::Session { harness, native: String::new(), cwd })?;
+            }
+        }
+        if let Some(turn) = self
+            .rewind
+            .take()
+            .filter(|turn| thread.turn(*turn).is_some())
+        {
+            self.stop()?;
+            self.write(Body::Rewind { turn })?;
+        }
+        let turn = Uuid::new_v4();
+        self.write(Body::Start {
+            turn,
+            prompt: prompt.clone(),
+            checkout: None,
+            model: model.clone(),
+            effort: effort.clone(),
+            permission: None,
+            from: None,
+        })?;
+        self.queue.push_back(Queued { turn, prompt, model, effort });
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        if self.live {
+            self.cut = Some(Outcome::Stopped);
+        }
+        for queued in std::mem::take(&mut self.queue) {
+            let turn = queued.turn;
+            self.write(Body::End { turn, outcome: Outcome::Stopped, detail: None })?;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.closing = true;
+        self.stop()
+    }
+
+    fn write(&mut self, body: Body) -> Result<(), String> {
+        let line = Line {
+            id: Uuid::new_v4(),
+            ts: chrono::Utc::now().timestamp_millis(),
+            by: self.config.user.clone(),
+            device: self.config.device.clone(),
+            body,
+        };
+        self.store.append(&line)?;
+        self.wrote = true;
+        (self.on_event)(Event::Line(line));
+        Ok(())
+    }
+
+    fn item(&mut self, turn: Uuid, item: Item) -> Result<(), String> {
+        self.write(Body::Item { turn, agent: None, item })
+    }
+
+    fn writing(&mut self, turn: Uuid, thinking: bool, text: &str, done: bool) {
+        let writing = Writing { turn, thinking, text: text.to_string(), done };
+        (self.on_event)(Event::Writing(writing));
+    }
+
+    fn turn(&mut self, next: Queued, commands: &mut Commands) -> Result<(), String> {
+        self.write(Body::Delivered { turn: next.turn })?;
+        self.made.clear();
+        self.live = true;
+        let ended = self.rounds(&next, commands);
+        (self.live, self.cut) = (false, None);
+        let (outcome, detail) = match &ended {
+            Ok(ended) => ended.clone(),
+            Err(err) => failed(err),
+        };
+        let wrote = self.write(Body::End { turn: next.turn, outcome, detail });
+        ended.and(wrote)
+    }
+
+    fn rounds(&mut self, next: &Queued, commands: &mut Commands) -> Result<Ended, String> {
+        let turn = next.turn;
+        let provider = match (self.config.provider)(next.model.as_deref(), next.effort.as_deref()) {
+            Ok(provider) => provider,
+            Err(err) => return Ok(failed(err)),
+        };
+        let attached = self.attached(&next.prompt);
+        if let Some(ended) = self.run_tools(turn, attached, commands)? {
+            return Ok(ended);
+        }
+        let mut squeezed = false;
+        loop {
+            let request = self.prepare(&provider)?;
+            let (mut heard, round) = self.complete(turn, &provider, &request, commands)?;
+            // Too long for the window by the provider's own count: the
+            // round goes again, cut to fit.
+            if let (Err((_, Some(err))), false) = (&round, squeezed) {
+                if let Some(fits) = overflow(err) {
+                    self.squeeze *= fits * 0.9;
+                    squeezed = true;
+                    continue;
+                }
+            }
+            self.think(turn, &mut heard)?;
+            let completion = match round {
+                Ok(completion) => completion,
+                Err(ended) => {
+                    self.say(turn, &heard, &provider)?;
+                    return Ok(ended);
+                }
+            };
+            squeezed = false;
+            // What the provider ran itself came before what it said.
+            for served in completion.served {
+                let call = Uuid::new_v4().to_string();
+                let result = if served.result.is_empty() { "done" } else { &served.result };
+                let item = Item::Call {
+                    call: call.clone(),
+                    title: title(&served.name, &served.args),
+                    name: served.name,
+                    args: served.args,
+                    served: true,
+                    echo: json!(served.echo),
+                };
+                self.item(turn, item)?;
+                self.item(turn, Item::Result { call, ok: true, detail: kept(result) })?;
+            }
+            self.say(turn, &heard, &provider)?;
+            // Its last call may be cut off mid-argument, so none run.
+            if let Some(why) = completion.cut {
+                return Ok(failed(why));
+            }
+            if completion.calls.is_empty() {
+                return Ok((Outcome::Done, None));
+            }
+            if let Some(ended) = self.run_tools(turn, completion.calls, commands)? {
+                return Ok(ended);
+            }
+        }
+    }
+
+    /// What `prompt` embeds that a model is shown, as a call to read each:
+    /// the model keeps what it was shown then.
+    fn attached(&self, prompt: &str) -> Vec<Call> {
+        let shown = lb_thread::embeds(prompt)
+            .into_iter()
+            .filter(|link| !link.contains("://") && shown(link));
+        shown
+            .map(|link| {
+                let link = urlencoding::decode(link).unwrap_or(link.into());
+                let from = if link.starts_with('/') { "" } else { &self.config.working_dir };
+                Call {
+                    id: Uuid::new_v4().to_string(),
+                    name: "read".into(),
+                    args: json!({ "path": normalize(&format!("{from}{link}")) }),
+                    echo: None,
+                }
+            })
+            .collect()
+    }
+
+    /// Writes the calls, then runs them in order. Says how the turn ended,
+    /// where one of them or a command ended it.
+    fn run_tools(
+        &mut self, turn: Uuid, calls: Vec<Call>, commands: &mut Commands,
+    ) -> Result<Option<Ended>, String> {
+        for call in &calls {
+            let item = Item::Call {
+                call: call.id.clone(),
+                name: call.name.clone(),
+                title: title(&call.name, &call.args),
+                args: call.args.clone(),
+                served: false,
+                echo: json!(call.echo),
+            };
+            self.item(turn, item)?;
+        }
+        for call in calls {
+            let Worker { made, tools, .. } = self;
+            let (text, ok) = match made.call(&call, |call| tools.call(call)) {
+                ToolOutcome::Done { text, ok } => (text, ok),
+                ToolOutcome::Abort { text } => return Ok(Some(failed(format!("stopped: {text}")))),
+            };
+            self.item(turn, Item::Result { call: call.id, ok, detail: kept(&text) })?;
+            // Told to stop, or nothing holds the host any more.
+            loop {
+                match commands.try_recv() {
+                    Ok(command) => self.heed(command)?,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.close()?;
+                        break;
+                    }
+                }
+            }
+            if let Some(outcome) = self.cut {
+                return Ok(Some((outcome, None)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The request for the next completion.
+    fn prepare(&mut self, provider: &Provider) -> Result<Request, String> {
+        let entries = context::entries(&self.store.load()?);
+        let given = entries.iter().filter_map(|entry| match &entry.what {
+            What::Asked(text) | What::Did { result: text, .. } => Some(text.clone()),
+            What::Said(_) => None,
+        });
+        let dir = &self.config.working_dir;
+        self.tools.prepare(dir, given.collect());
+        let instructions = self.tools.instructions(dir);
+        let system = context::system_prompt(dir, &instructions);
+        let tools = self.tools.schemas();
+        // The conversation gets three quarters of the window, at four bytes
+        // a token, less the prompt and the schemas; the rest is the reply's.
+        let fixed = tools.iter().fold(system.len(), |sum, tool| {
+            sum + tool.name.len() + tool.description.len() + tool.parameters.to_string().len()
+        });
+        let room = (provider.window() as usize * 3).saturating_sub(fixed);
+        let budget = (room as f64 * self.squeeze) as usize;
+        let eyes = &mut self.tools;
+        let mut see = |path: &str| eyes.media(path).filter(|_| provider.sees());
+        let turns = context::turns(&entries, &self.config.user, budget, &mut see);
+        Ok(Request { system, turns, tools, effort: provider.effort.clone() })
+    }
+
+    fn complete(
+        &mut self, turn: Uuid, provider: &Provider, request: &Request, commands: &mut Commands,
+    ) -> Result<(Heard, Result<Completion, Ended>), String> {
+        enum Got {
+            Piece(Piece),
+            Done(Result<Completion, String>),
+            Command(Option<Command>),
+        }
+        let (rt, client) = (self.rt, self.client.clone());
+        let (said, mut pieces) = unbounded_channel();
+        let mut completion = std::pin::pin!(wire::complete(&client, provider, request, &said));
+        let mut heard = Heard::default();
+        loop {
+            let got = rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    Some(piece) = pieces.recv() => Got::Piece(piece),
+                    done = &mut completion => Got::Done(done),
+                    command = commands.recv() => Got::Command(command),
+                }
+            });
+            match got {
+                Got::Piece(piece) => self.hear(turn, &mut heard, piece)?,
+                Got::Done(done) => {
+                    while let Ok(piece) = pieces.try_recv() {
+                        self.hear(turn, &mut heard, piece)?;
+                    }
+                    return Ok((heard, done.map_err(failed)));
+                }
+                Got::Command(Some(command)) => self.heed(command)?,
+                Got::Command(None) => self.close()?,
+            }
+            if let Some(outcome) = self.cut {
+                return Ok((heard, Err((outcome, None))));
+            }
+        }
+    }
+
+    fn hear(&mut self, turn: Uuid, heard: &mut Heard, piece: Piece) -> Result<(), String> {
+        match piece {
+            Piece::Thinking(more) => {
+                heard.thinking.push_str(&more);
+                self.writing(turn, true, &heard.thinking[heard.thought..], false);
+            }
+            Piece::Text(more) => {
+                self.think(turn, heard)?;
+                heard.text.push_str(&more);
+                self.writing(turn, false, &heard.text, false);
+            }
+        }
+        Ok(())
+    }
+
+    fn think(&mut self, turn: Uuid, heard: &mut Heard) -> Result<(), String> {
+        let thought = heard.thinking[heard.thought..].trim().to_string();
+        heard.thought = heard.thinking.len();
+        if thought.is_empty() {
+            return Ok(());
+        }
+        self.writing(turn, true, &thought, true);
+        self.item(turn, Item::Thought { text: thought })
+    }
+
+    /// Settles what was said, whole or cut short.
+    fn say(&mut self, turn: Uuid, heard: &Heard, provider: &Provider) -> Result<(), String> {
+        let text = heard.text.trim().to_string();
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.writing(turn, false, &text, true);
+        self.item(turn, Item::Said { text, model: provider.model.clone() })
+    }
+}
+
+fn failed(why: impl Into<String>) -> Ended {
+    (Outcome::Failed, Some(why.into()))
+}
+
+fn kept(result: &str) -> Detail {
+    let clipped = result.len() > TOOL_RESULT_CAP;
+    Detail::Text { text: truncate(result, TOOL_RESULT_CAP), clipped }
+}
+
+fn title(name: &str, args: &Value) -> String {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+    let about = ["query", "path", "url", "code"].map(arg);
+    let about = about.iter().find(|about| !about.is_empty());
+    let about = about
+        .and_then(|about| about.lines().next())
+        .unwrap_or_default();
+    match name {
+        "move" => format!("{about} → {}", arg("to")),
+        _ => about.to_string(),
+    }
+}
+
+/// The share of a prompt that would have fit, from Anthropic's refusal of
+/// it as too long: "prompt is too long: N tokens > M maximum".
+fn overflow(err: &str) -> Option<f64> {
+    let said = &err[err.find("prompt is too long")?..];
+    let mut numbers = said
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse::<f64>().ok());
+    let (sent, most) = (numbers.next()?, numbers.next()?);
+    (sent > most && most > 0.0).then(|| most / sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use lb_rs::model::thread::Buffer;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    use super::*;
+    use crate::mock::{self, sse, sse_call, sse_calls, sse_text};
+    use crate::wire::ToolSchema;
+    use crate::wire::anthropic::OUT_OF_ROOM;
+
+    #[test]
+    fn a_prompt_too_long_says_how_much_fits() {
+        let refused = "400 Bad Request: prompt is too long: 1018035 tokens > 1000000 maximum";
+        assert!((overflow(refused).unwrap() - 1_000_000.0 / 1_018_035.0).abs() < 1e-9);
+        assert_eq!(overflow("429 Too Many Requests"), None);
+    }
+
+    #[derive(Clone, Default)]
+    struct MemStore(Arc<Mutex<Buffer>>);
+
+    impl MemStore {
+        fn buffer(&self) -> Buffer {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl Store for MemStore {
+        fn load(&self) -> Result<Buffer, String> {
+            Ok(self.buffer())
+        }
+
+        fn append(&self, line: &Line) -> Result<(), String> {
+            self.0.lock().unwrap().push(line.clone());
+            Ok(())
+        }
+    }
+
+    struct Hosted {
+        commands: UnboundedSender<Command>,
+        events: Receiver<Event>,
+        store: MemStore,
+        host: JoinHandle<Result<(), String>>,
+    }
+
+    fn hosted(tools: impl Tools + Send + 'static, provider: Provider) -> Hosted {
+        hosted_on(MemStore::default(), tools, provider)
+    }
+
+    fn hosted_on(
+        store: MemStore, tools: impl Tools + Send + 'static, provider: Provider,
+    ) -> Hosted {
+        let (commands, asked) = unbounded_channel();
+        let (said, events) = channel();
+        let kept = store.clone();
+        let host = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let config = Config {
+                user: "u".into(),
+                device: "d".into(),
+                working_dir: "/".into(),
+                provider: Box::new(move |_, _| Ok(provider.clone())),
+            };
+            let mut on_event = |event| {
+                let _ = said.send(event);
+            };
+            let mut worker =
+                Worker::new(&rt, Box::new(kept), Box::new(tools), config, &mut on_event);
+            worker.run(asked)
+        });
+        Hosted { commands, events, store, host }
+    }
+
+    impl Hosted {
+        fn send(&self, prompt: &str) {
+            let prompt = prompt.to_string();
+            self.tell(Command::Send { prompt, model: None, effort: None, permission_mode: None });
+        }
+
+        fn tell(&self, command: Command) {
+            self.commands.send(command).unwrap();
+        }
+
+        fn until(&self, found: impl Fn(&Event) -> bool) -> Event {
+            loop {
+                let event = self
+                    .events
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("timed out");
+                if found(&event) {
+                    return event;
+                }
+            }
+        }
+
+        fn ended(&self) -> Uuid {
+            let ended =
+                |event: &Event| matches!(event, Event::Line(Line { body: Body::End { .. }, .. }));
+            match self.until(ended) {
+                Event::Line(Line { body: Body::End { turn, .. }, .. }) => turn,
+                _ => unreachable!(),
+            }
+        }
+
+        fn settle(self) -> (Buffer, Vec<Event>) {
+            self.tell(Command::Settle);
+            self.host.join().unwrap().unwrap();
+            (self.store.buffer(), self.events.try_iter().collect())
+        }
+    }
+
+    fn run(tools: impl Tools + Send + 'static, replies: Vec<String>) -> (Buffer, Receiver<String>) {
+        let (url, bodies) = mock::serve(replies);
+        let hosted = hosted(tools, Provider::at(&url, "m"));
+        hosted.send("go");
+        (hosted.settle().0, bodies)
+    }
+
+    fn kinds(thread: &Buffer) -> Vec<&'static str> {
+        let kind = |line: &Line| match &line.body {
+            Body::Session { .. } => "session",
+            Body::Start { .. } => "start",
+            Body::Delivered { .. } => "delivered",
+            Body::Rewind { .. } => "rewind",
+            Body::Item { item: Item::Thought { .. }, .. } => "thought",
+            Body::Item { item: Item::Said { .. }, .. } => "said",
+            Body::Item { item: Item::Call { .. }, .. } => "call",
+            Body::Item { item: Item::Result { .. }, .. } => "result",
+            Body::End { outcome: Outcome::Done, .. } => "done",
+            Body::End { outcome: Outcome::Failed, .. } => "failed",
+            Body::End { outcome: Outcome::Stopped, .. } => "stopped",
+            Body::End { outcome: Outcome::Steered, .. } => "steered",
+            _ => "other",
+        };
+        thread.lines().map(kind).collect()
+    }
+
+    fn said(thread: &Buffer) -> Vec<&str> {
+        let said = |line| match line {
+            &Line { body: Body::Item { item: Item::Said { ref text, .. }, .. }, .. } => {
+                Some(text.as_str())
+            }
+            _ => None,
+        };
+        thread.lines().filter_map(said).collect()
+    }
+
+    fn results(thread: &Buffer) -> Vec<(&str, bool)> {
+        let result = |line| match line {
+            &Line {
+                body:
+                    Body::Item {
+                        item: Item::Result { ok, detail: Detail::Text { ref text, .. }, .. },
+                        ..
+                    },
+                ..
+            } => Some((text.as_str(), ok)),
+            _ => None,
+        };
+        thread.lines().filter_map(result).collect()
+    }
+
+    fn why(thread: &Buffer) -> &str {
+        let why = |line| match line {
+            &Line { body: Body::End { ref detail, .. }, .. } => detail.as_deref(),
+            _ => None,
+        };
+        thread.lines().find_map(why).unwrap_or_default()
+    }
+
+    fn sent(bodies: &Receiver<String>) -> Vec<Value> {
+        bodies
+            .try_iter()
+            .map(|body| serde_json::from_str(&body).unwrap())
+            .collect()
+    }
+
+    /// `echo` answers; `wall` aborts.
+    struct Mock;
+
+    impl Tools for Mock {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            ["echo", "wall"]
+                .iter()
+                .map(|name| ToolSchema {
+                    name: name.to_string(),
+                    description: name.to_string(),
+                    parameters: json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+                })
+                .collect()
+        }
+
+        fn call(&mut self, call: &Call) -> ToolOutcome {
+            match call.name.as_str() {
+                "echo" => {
+                    ToolOutcome::ok(format!("echo:{}", call.args["text"].as_str().unwrap_or("")))
+                }
+                "wall" => ToolOutcome::Abort { text: "blocked".into() },
+                _ => ToolOutcome::err("unknown"),
+            }
+        }
+    }
+
+    /// Reads say how many reads there have been.
+    struct Shelf(usize);
+
+    impl Tools for Shelf {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            Vec::new()
+        }
+
+        fn call(&mut self, call: &Call) -> ToolOutcome {
+            self.0 += 1;
+            ToolOutcome::ok(format!("{} v{}", call.args["path"].as_str().unwrap_or(""), self.0))
+        }
+    }
+
+    #[test]
+    fn a_turn_settles_the_question_and_the_reply() {
+        let hosted = hosted(Shelf(0), Provider::at(&mock::serve_once(&sse_text("hi there")), "m"));
+        hosted.send("hello");
+        let (thread, events) = hosted.settle();
+        assert_eq!(kinds(&thread), ["session", "start", "delivered", "said", "done"]);
+        assert_eq!(said(&thread), ["hi there"]);
+        let session = thread.session().unwrap();
+        assert_eq!((session.harness, session.by, session.cwd), (HARNESS, "u", "/"));
+        let turn = thread.turns()[0].id;
+        let writing =
+            |done| Event::Writing(Writing { turn, thinking: false, text: "hi there".into(), done });
+        assert!(events.contains(&writing(false)) && events.contains(&writing(true)));
+    }
+
+    #[test]
+    fn tool_calls_loop_until_the_model_stops_calling() {
+        let replies = vec![sse_call("echo", "{\"text\":\"x\"}"), sse_text("done")];
+        let (thread, bodies) = run(Mock, replies);
+        assert_eq!(
+            kinds(&thread),
+            ["session", "start", "delivered", "call", "result", "said", "done"]
+        );
+        assert_eq!(results(&thread), [("echo:x", true)]);
+
+        let second = &sent(&bodies)[1]["messages"];
+        let roles: Vec<_> = second
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert_eq!(second[2]["content"][0]["content"][0]["text"], "echo:x");
+    }
+
+    /// Calls a reply made together go back together, and the reply after
+    /// them is a message of its own, whether or not it said anything.
+    #[test]
+    fn each_reply_keeps_its_own_calls() {
+        let echo = |text: &str| format!("{{\"text\":\"{text}\"}}");
+        let together = sse_calls("looking", &[("echo", &echo("a")), ("echo", &echo("b"))]);
+        let replies = vec![together, sse_call("echo", &echo("c")), sse_text("done")];
+        let (thread, bodies) = run(Mock, replies);
+        let turn = ["call", "call", "result", "result", "call", "result", "said", "done"];
+        assert_eq!(kinds(&thread)[3..], ["said"].into_iter().chain(turn).collect::<Vec<_>>());
+
+        let third = &sent(&bodies)[2]["messages"];
+        let blocks = |at: usize| third[at]["content"].as_array().unwrap().len();
+        assert_eq!(third.as_array().unwrap().len(), 5);
+        assert_eq!((blocks(1), blocks(2), blocks(3), blocks(4)), (3, 2, 1, 1));
+        assert_eq!(third[1]["content"][0]["text"], "looking");
+        assert_eq!(third[3]["content"][0]["input"]["text"], "c");
+    }
+
+    #[test]
+    fn an_abort_fails_the_turn_and_asks_nothing_more() {
+        let (thread, bodies) = run(Mock, vec![sse_call("wall", "{}")]);
+        assert_eq!(kinds(&thread), ["session", "start", "delivered", "call", "failed"]);
+        assert!(why(&thread).contains("blocked"));
+        assert_eq!(bodies.try_iter().count(), 1);
+    }
+
+    /// A call that answered the same twice is not run a third time; made a
+    /// fourth time, it ends the turn.
+    #[test]
+    fn a_call_repeated_to_the_same_answer_is_refused_and_then_ends_the_turn() {
+        let call = || sse_call("echo", "{\"text\":\"x\"}");
+        let replies = vec![call(), call(), call(), call(), sse_text("never")];
+        let (thread, bodies) = run(Mock, replies);
+        let round = ["call", "result"];
+        assert_eq!(kinds(&thread)[3..], [&round[..], &round, &round, &["call", "failed"]].concat());
+        assert_eq!(results(&thread), [("echo:x", true), ("echo:x", true), (REPEATED, false)]);
+        assert!(why(&thread).starts_with("stopped: echo"));
+        assert_eq!(bodies.try_iter().count(), 4);
+    }
+
+    #[test]
+    fn a_call_made_again_that_answers_differently_is_not_a_repeat() {
+        let read = || sse_call("read", "{\"path\":\"/a.md\"}");
+        let replies = vec![read(), read(), read(), read(), sse_text("done")];
+        let (thread, _) = run(Shelf(0), replies);
+        assert_eq!(said(&thread), ["done"]);
+        assert_eq!(results(&thread)[3], ("/a.md v4", true));
+    }
+
+    /// Nothing holds the host any more: an app closing. The call in flight
+    /// finishes and the turn ends there, before the next call and before
+    /// another request.
+    #[test]
+    fn a_closed_channel_ends_the_turn() {
+        struct Gated {
+            gate: Receiver<()>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Tools for Gated {
+            fn schemas(&self) -> Vec<ToolSchema> {
+                Mock.schemas()
+            }
+            fn call(&mut self, _: &Call) -> ToolOutcome {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = self.gate.recv_timeout(Duration::from_secs(10));
+                }
+                ToolOutcome::ok("did it")
+            }
+        }
+        let two_calls = sse_calls("", &[("echo", "{}"), ("echo", "{}")]);
+        let (url, bodies) = mock::serve(vec![two_calls, sse_text("never asked for")]);
+        let (release, gate) = channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hosted = hosted(Gated { gate, calls: calls.clone() }, Provider::at(&url, "m"));
+        hosted.send("go");
+        hosted.until(|event| {
+            matches!(
+                event,
+                Event::Line(Line { body: Body::Item { item: Item::Call { .. }, .. }, .. })
+            )
+        });
+        let Hosted { commands, store, host, .. } = hosted;
+        drop(commands);
+        release.send(()).unwrap();
+        host.join().unwrap().unwrap();
+
+        let thread = store.buffer();
+        assert_eq!(kinds(&thread)[3..], ["call", "call", "result", "stopped"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the second call never ran");
+        assert_eq!(bodies.try_iter().count(), 1, "and nothing more was asked of the provider");
+    }
+
+    /// A provider resolved with an effort asks Claude to think, keeps what
+    /// it thought with the call, and hands it back in front of the call when
+    /// the result goes. What it showed of its thinking is a line of its own.
+    #[test]
+    fn a_thinking_turn_hands_its_thinking_back() {
+        let thought = sse(&[
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "hm" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "SIG" } }),
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t1", "name": "echo" } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{\"text\":\"x\"}" } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let (url, bodies) = mock::serve(vec![thought, sse_text("ok")]);
+        let provider = Provider { effort: Some("on".into()), ..Provider::at(&url, "m") };
+        let hosted = hosted(Mock, provider);
+        hosted.send("go");
+        let (thread, events) = hosted.settle();
+
+        assert_eq!(kinds(&thread)[3..], ["thought", "call", "result", "said", "done"]);
+        let turn = thread.turns()[0].id;
+        let thinking = Writing { turn, thinking: true, text: "hm".into(), done: true };
+        assert!(events.contains(&Event::Writing(thinking)));
+        let sent = sent(&bodies);
+        assert_eq!(sent[0]["thinking"]["type"], "enabled");
+        assert_eq!(
+            sent[1]["messages"][1]["content"][0],
+            json!({ "type": "thinking", "thinking": "hm", "signature": "SIG" })
+        );
+        assert_eq!(sent[1]["messages"][1]["content"][1]["type"], "tool_use");
+    }
+
+    /// A reply that runs out of room says so, and its call, cut off
+    /// mid-argument, does not run. Unlisted, Claude gets the room thinking needs.
+    #[test]
+    fn a_reply_out_of_room_says_so() {
+        let cut = sse(&[
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "t1", "name": "echo" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"text\":\"x" } }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "max_tokens" } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let (thread, bodies) = run(Mock, vec![cut]);
+        assert_eq!(kinds(&thread)[3..], ["failed"]);
+        assert_eq!(why(&thread), OUT_OF_ROOM);
+        assert_eq!(sent(&bodies)[0]["max_tokens"], 64_000);
+    }
+
+    /// Replies settle without the whitespace models pad them with; a reply
+    /// that was only padding around a tool call settles nothing.
+    #[test]
+    fn replies_settle_trimmed() {
+        let padded_call = sse_calls("  ", &[("echo", "{}")]);
+        let (thread, _) = run(Mock, vec![padded_call, sse_text("  42\n")]);
+        assert_eq!(kinds(&thread)[3..], ["call", "result", "said", "done"]);
+        assert_eq!(said(&thread), ["42"]);
+    }
+
+    #[test]
+    fn a_provider_error_fails_the_turn() {
+        let refused =
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\nConnection: close\r\n\r\nno key";
+        let (thread, _) = run(Shelf(0), vec![refused.to_string()]);
+        assert_eq!(kinds(&thread)[3..], ["failed"]);
+        assert!(why(&thread).contains("401"));
+    }
+
+    /// A picture a message embeds is read once, when the message is taken
+    /// up, and that reading is what the model keeps: the next request starts
+    /// as this one.
+    #[test]
+    fn an_embedded_picture_is_read_when_its_message_is_taken_up() {
+        let (url, bodies) = mock::serve(vec![sse_text("seen"), sse_text("still")]);
+        let hosted = hosted(Shelf(0), Provider::at(&url, "m"));
+        hosted.send("look ![](imports/a%20b.png) and ![](https://x.test/c.png)");
+        hosted.send("more");
+        let (thread, _) = hosted.settle();
+
+        assert_eq!(results(&thread), [("/imports/a b.png v1", true)]);
+        let sent = sent(&bodies);
+        let first = sent[0]["messages"].as_array().unwrap();
+        assert_eq!(first.len(), 3);
+        assert_eq!(sent[1]["messages"].as_array().unwrap()[..3], first[..]);
+    }
+
+    /// A message sent in an earlier one's place sets that one and all after
+    /// it aside: the model is asked as if they had never been.
+    #[test]
+    fn a_message_sent_again_takes_the_place_of_the_first() {
+        let (url, bodies) = mock::serve(vec![sse_text("one"), sse_text("two")]);
+        let hosted = hosted(Shelf(0), Provider::at(&url, "m"));
+        hosted.send("first");
+        let first = hosted.ended();
+        hosted.tell(Command::Rewind(first));
+        hosted.send("edited");
+        let (thread, _) = hosted.settle();
+
+        let prompts: Vec<&str> = thread.turns().iter().map(|turn| turn.prompt).collect();
+        assert_eq!(prompts, ["edited"]);
+        assert!(kinds(&thread).contains(&"rewind"));
+        let again = &sent(&bodies)[1]["messages"];
+        assert_eq!(again.as_array().unwrap().len(), 1);
+        assert_eq!(again[0]["content"], "edited");
+    }
+
+    fn part() -> String {
+        let said = json!({ "type": "text_delta", "text": "part" });
+        sse(&[json!({ "type": "content_block_delta", "index": 0, "delta": said })])
+    }
+
+    fn writing(event: &Event) -> bool {
+        matches!(event, Event::Writing(_))
+    }
+
+    #[test]
+    fn stop_mid_stream_settles_what_was_said() {
+        let (url, _bodies, _release) = mock::serve_held(part(), vec![]);
+        let hosted = hosted(Shelf(0), Provider::at(&url, "m"));
+        hosted.send("hello");
+        hosted.until(writing);
+        hosted.tell(Command::Stop);
+        let (thread, _) = hosted.settle();
+        assert_eq!(kinds(&thread)[3..], ["said", "stopped"]);
+        assert_eq!(said(&thread), ["part"]);
+    }
+
+    /// A message sent while a turn runs waits for it. Sent now, it ends the
+    /// turn to take its place; unsent, it never runs.
+    #[test]
+    fn a_queued_message_waits_or_is_sent_now_or_is_unsent() {
+        let started =
+            |event: &Event| matches!(event, Event::Line(Line { body: Body::Start { .. }, .. }));
+        let (url, bodies, release) = mock::serve_held(part(), vec![sse_text("second")]);
+        let hosted = hosted(Shelf(0), Provider::at(&url, "m"));
+        hosted.send("first");
+        hosted.until(writing);
+        hosted.send("dropped");
+        let Event::Line(Line { body: Body::Start { turn: dropped, .. }, .. }) =
+            hosted.until(started)
+        else {
+            unreachable!()
+        };
+        hosted.tell(Command::Unsend(dropped));
+        hosted.send("second");
+        hosted.until(started);
+        hosted.tell(Command::SendNow);
+        hosted.ended();
+        release.send(()).unwrap();
+        let (thread, _) = hosted.settle();
+
+        let turns = thread.turns();
+        let ends: Vec<_> = turns
+            .iter()
+            .map(|turn| {
+                (turn.prompt, turn.end.map(|(_, outcome)| outcome), turn.delivered.is_some())
+            })
+            .collect();
+        let expected = [
+            ("first", Some(Outcome::Steered), true),
+            ("dropped", Some(Outcome::Stopped), false),
+            ("second", Some(Outcome::Done), true),
+        ];
+        assert_eq!(ends, expected);
+        assert_eq!(said(&thread), ["part", "second"]);
+        let asked = &sent(&bodies)[1]["messages"];
+        assert_eq!(asked.as_array().unwrap().len(), 3);
+        assert_eq!(asked[2]["content"], "second");
+    }
+
+    #[test]
+    fn another_agents_thread_is_refused() {
+        let store = MemStore::default();
+        let (harness, native, cwd) = ("claude_code".to_string(), "s".to_string(), "/".to_string());
+        let line = Line {
+            id: Uuid::new_v4(),
+            ts: 0,
+            by: "u".into(),
+            device: "d".into(),
+            body: Body::Session { harness, native, cwd },
+        };
+        store.append(&line).unwrap();
+        let hosted = hosted_on(store, Shelf(0), Provider::at("http://unused", "m"));
+        hosted.send("hello");
+        assert!(hosted.host.join().unwrap().is_err());
+        assert_eq!(kinds(&hosted.store.buffer()), ["session"]);
+    }
+}

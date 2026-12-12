@@ -1232,8 +1232,8 @@ pub unsafe extern "C" fn ios_text_traits(obj: *mut c_void) -> CTextTraits {
     let send_on_return = obj
         .workspace
         .current_tab()
-        .and_then(|tab| tab.chat())
-        .is_some_and(|chat| chat.composing());
+        .and_then(|tab| tab.thread())
+        .is_some_and(|thread| thread.composing());
     match obj.workspace.focused_mdedit_mut() {
         Some(md) => CTextTraits {
             valid: true,

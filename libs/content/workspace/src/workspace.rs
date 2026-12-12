@@ -32,6 +32,8 @@ use crate::tab::image_viewer::ImageViewer;
 use crate::tab::markdown_editor::Syntax;
 use crate::tab::markdown_editor::{Editor as Markdown, MdEdit, MdPersistence};
 use crate::tab::svg_editor::{CanvasSettings, SVGEditor};
+#[cfg(not(target_family = "wasm"))]
+use crate::tab::thread::supervisor::Supervisor;
 use crate::tab::{
     ContentState, Destination, ExtendedInput as _, Fragment, Place, Reveal, Session, SessionId,
     Tab, TabAction, TabContent, TabFailure, TabSaveContent, index_of_dest_to_activate,
@@ -471,8 +473,8 @@ impl Workspace {
     #[cfg(not(target_family = "wasm"))]
     fn reload_chat_configs(&mut self) {
         for tab in self.tabs.values_mut() {
-            if let Some(chat) = tab.chat_mut() {
-                chat.kick_config_load();
+            if let Some(thread) = tab.thread_mut() {
+                thread.kick_config_load();
             }
         }
     }
@@ -492,6 +494,50 @@ impl Workspace {
     pub fn current_tab_markdown_mut(&mut self) -> Option<&mut Markdown> {
         self.current_tab_mut()?.markdown_mut()
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread_badge(&self, id: Uuid) -> ThreadBadge {
+        let working = |tab: &Tab| tab.thread().is_some_and(|t| t.id == id && t.working());
+        if self.tabs.values().any(working) || Supervisor::of(&self.ctx).lock().unwrap().running(id)
+        {
+            ThreadBadge::Running
+        } else if self.cfg.thread_unseen(id) {
+            ThreadBadge::Unseen
+        } else {
+            ThreadBadge::None
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn pump_threads(&mut self) {
+        let finished = Supervisor::of(&self.ctx).lock().unwrap().pump();
+        for id in finished {
+            self.cfg.set_thread_unseen(id, true);
+        }
+        let current = self
+            .current_tab()
+            .and_then(|tab| tab.thread())
+            .map(|t| t.id);
+        for tab in self.tabs.values_mut() {
+            if let Some(thread) = tab.thread_mut() {
+                if Some(thread.id) != current {
+                    thread.background();
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn shut_down_threads(&mut self, within: std::time::Duration) {
+        let mut hosting: Vec<_> = self
+            .tabs
+            .values_mut()
+            .filter_map(|tab| tab.thread_mut()?.shut_down())
+            .collect();
+        hosting.extend(Supervisor::of(&self.ctx).lock().unwrap().shut_down());
+        crate::tab::thread::settle(hosting, within);
+    }
+
     pub fn current_tab_svg_mut(&mut self) -> Option<&mut SVGEditor> {
         self.current_tab_mut()?.svg_mut()
     }
@@ -511,10 +557,7 @@ impl Workspace {
         } else {
             #[cfg(not(target_family = "wasm"))]
             {
-                // While the connect step is open, the key field is the focused
-                // editor so the native keyboard/caret target it, not the
-                // composer.
-                tab.chat_mut().map(|chat| chat.focused_field())
+                tab.thread_mut().and_then(|thread| thread.focused_field())
             }
             #[cfg(target_family = "wasm")]
             {
@@ -1335,6 +1378,10 @@ impl Workspace {
     /// themselves. Non-clip events are left in the queue.
     pub fn process_clip_events(&mut self) {
         let Some(file_id) = self.current_tab().and_then(|tab| {
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(thread) = tab.thread() {
+                return thread.composing().then_some(thread.id);
+            }
             let md = tab.markdown()?;
             // image paste inserts `![](…)` markdown
             if md.edit.renderer.readonly || md.edit.renderer.kind != Syntax::Markdown {
@@ -1481,11 +1528,11 @@ impl Workspace {
                             md.initialized = true;
                             md.in_preview = true;
                         }
-                        // A chat's first frame would focus its composer,
+                        // A thread's first frame would focus its composer,
                         // stealing focus from the search query.
                         #[cfg(not(target_family = "wasm"))]
-                        if let Some(chat) = tab.chat_mut() {
-                            chat.initialized = true;
+                        if let Some(thread) = tab.thread_mut() {
+                            thread.initialized = true;
                         }
                     } else {
                         self.out.tabs_changed = true;
@@ -1539,13 +1586,6 @@ impl Workspace {
                                         // The merge base must match the representation written
                                         // to disk (including baked element stroke scaling).
                                         svg.opened_content = Buffer::new(&content.serialize());
-                                    }
-                                } else {
-                                    #[cfg(not(target_family = "wasm"))]
-                                    if let Some(chat) = tab.chat_mut() {
-                                        if let TabSaveContent::Bytes(content) = content {
-                                            chat.saved(hmac, content);
-                                        }
                                     }
                                 }
                             }
@@ -2157,7 +2197,7 @@ fn content_reloads(
         }
         ContentState::Open(TabContent::Svg(_)) => doc_type == DocType::SVG,
         #[cfg(not(target_family = "wasm"))]
-        ContentState::Open(TabContent::Chat(_)) => doc_type == DocType::Chat,
+        ContentState::Open(TabContent::Thread(_)) => doc_type == DocType::Thread,
         _ => false,
     }
 }
@@ -2175,7 +2215,7 @@ fn content_fits_name(content: &ContentState, name: &str) -> bool {
         ContentState::Open(TabContent::Image(_)) => doc_type == DocType::Image,
         ContentState::Open(TabContent::Pdf(_)) => doc_type == DocType::PDF,
         #[cfg(not(target_family = "wasm"))]
-        ContentState::Open(TabContent::Chat(_)) => doc_type == DocType::Chat,
+        ContentState::Open(TabContent::Thread(_)) => doc_type == DocType::Thread,
         ContentState::Failed(_) => false,
         _ => true,
     }
@@ -2251,6 +2291,36 @@ pub struct WsPresistentData {
     /// Pending share roots as of the last time Shared with me was shown.
     #[serde(default)]
     seen_pending_shares: Vec<Uuid>,
+    /// How each thread's turns run on this device; the nil id holds the last chosen, which a
+    /// thread without its own starts from.
+    #[serde(default)]
+    threads: HashMap<Uuid, ThreadPrefs>,
+    #[serde(default)]
+    unseen_threads: Vec<Uuid>,
+    #[serde(default)]
+    thread_bookmarks: HashMap<Uuid, Vec<Uuid>>,
+    #[serde(default)]
+    device: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum ThreadBadge {
+    #[default]
+    None,
+    Running,
+    Unseen,
+}
+
+/// How a thread's turns run on this device.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadPrefs {
+    /// The folder turns work in: this device's checkout of the project.
+    pub dir: Option<PathBuf>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Claude Code's permission mode.
+    pub permission: Option<String>,
 }
 
 fn default_column_width() -> f32 {
@@ -2299,6 +2369,10 @@ impl Default for WsPresistentData {
             spell_check: true,
             column_width: default_column_width(),
             seen_pending_shares: Vec::default(),
+            threads: HashMap::default(),
+            unseen_threads: Vec::new(),
+            thread_bookmarks: HashMap::new(),
+            device: None,
         }
     }
 }
@@ -2518,6 +2592,69 @@ impl WsPersistentStore {
         }
         data_lock.seen_pending_shares = seen;
         drop(data_lock);
+        self.write_to_file();
+    }
+
+    pub fn thread_unseen(&self, thread: Uuid) -> bool {
+        self.data.read().unwrap().unseen_threads.contains(&thread)
+    }
+
+    pub fn set_thread_unseen(&mut self, thread: Uuid, unseen: bool) {
+        if self.thread_unseen(thread) == unseen {
+            return;
+        }
+        let mut data = self.data.write().unwrap();
+        data.unseen_threads.retain(|id| *id != thread);
+        data.unseen_threads.extend(unseen.then_some(thread));
+        drop(data);
+        self.write_to_file();
+    }
+
+    pub fn get_thread_bookmarks(&self, thread: Uuid) -> Vec<Uuid> {
+        let data = self.data.read().unwrap();
+        data.thread_bookmarks
+            .get(&thread)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_thread_bookmarks(&mut self, thread: Uuid, turns: Vec<Uuid>) {
+        let mut data = self.data.write().unwrap();
+        match turns.is_empty() {
+            true => data.thread_bookmarks.remove(&thread),
+            false => data.thread_bookmarks.insert(thread, turns),
+        };
+        drop(data);
+        self.write_to_file();
+    }
+
+    pub fn get_device(&mut self) -> String {
+        let mut data = self.data.write().unwrap();
+        if let Some(device) = &data.device {
+            return device.clone();
+        }
+        let id = Uuid::new_v4().simple().to_string();
+        let device = format!("{} {}", std::env::consts::OS, &id[..4]);
+        data.device = Some(device.clone());
+        drop(data);
+        self.write_to_file();
+        device
+    }
+
+    pub fn get_thread_prefs(&self, thread: Uuid) -> ThreadPrefs {
+        let data = self.data.read().unwrap();
+        let prefs = data.threads.get(&thread).or(data.threads.get(&Uuid::nil()));
+        prefs.cloned().unwrap_or_default()
+    }
+
+    pub fn set_thread_prefs(&mut self, thread: Uuid, prefs: &ThreadPrefs) {
+        let mut data = self.data.write().unwrap();
+        if data.threads.get(&thread) == Some(prefs) {
+            return;
+        }
+        data.threads.insert(thread, prefs.clone());
+        data.threads.insert(Uuid::nil(), prefs.clone());
+        drop(data);
         self.write_to_file();
     }
 
