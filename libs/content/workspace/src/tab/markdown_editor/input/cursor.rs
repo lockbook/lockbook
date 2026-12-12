@@ -338,16 +338,26 @@ impl MdEdit {
             None => x,
         };
         let row_h = self.renderer.layout.row_height;
-        // A caret bordering a collapsed embed (image or link card) spans the
-        // embed's height — it reads as one big glyph.
+        // A caret bordering a standalone block embed (image or link card alone on
+        // its row) spans the embed's height — it reads as one big glyph. When text
+        // shares the same visual row as an inline image, cap/align the caret to
+        // that row's text line height so it doesn't shoot across the picture.
         let border_image = self.renderer.fragments.iter().find(|f| {
             matches!(f.content, FragmentContent::Embed { .. })
                 && (f.source_range.start() == offset || f.source_range.end() == offset)
         });
+        let row_text_y = |embed: Rect| {
+            self.renderer.fragments.iter().find_map(|f| {
+                matches!(f.content, FragmentContent::Glyphs { .. })
+                    .then_some(f.rect)
+                    .filter(|r| r.top() < embed.bottom() && r.bottom() > embed.top())
+                    .map(|r| r.y_range())
+            })
+        };
         let y_range = match (border_image, &frag.content) {
-            (Some(image), _) => {
+            (Some(image), _) => row_text_y(image.rect).unwrap_or_else(|| {
                 egui::Rangef::new(image.rect.top(), image.rect.bottom() + row_h * 0.2)
-            }
+            }),
             // interior of an image
             (None, FragmentContent::Embed { .. }) => {
                 let baseline = frag.rect.bottom();

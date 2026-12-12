@@ -784,6 +784,10 @@ pub struct Editor {
     /// ticks so a host-owned multi-mode sidecar (`Outline | Comments`) can own
     /// the right margin cleanly without duplicating chrome.
     pub suppress_builtin_outline: bool,
+    /// Suppresses the floating `SM4` selection formatting toolbar (e.g. while a
+    /// narrow-window foreground overlay drawer such as Comments is open over
+    /// the editor canvas).
+    pub suppress_selection_toolbar: bool,
     /// Optional preferred horizontal center (in screen points, typically the full
     /// window's center X) for anchoring the centered prose column so toggling
     /// side panels does not shift text until a panel actually encroaches.
@@ -1583,6 +1587,7 @@ impl Editor {
             toolbar: Default::default(),
             show_desktop_toolbar: true,
             suppress_builtin_outline: false,
+            suppress_selection_toolbar: false,
             anchor_center_x: None,
             comment_requested_range: None,
             outline: Default::default(),
@@ -2563,7 +2568,8 @@ impl Editor {
                 let side = SIDECAR_GAP + SIDECAR_W + edge;
                 let col_width = (canvas_width - 2.0 * layout_margin).min(max_width).max(0.0);
                 let anchor_cx = self.effective_anchor_center_x(ui.ctx());
-                let centered = anchored_column_x(canvas_rect, col_width, layout_margin, anchor_cx)
+                let anchor_pad = layout_margin.min(ANCHOR_MIN_PAD);
+                let centered = anchored_column_x(canvas_rect, col_width, anchor_pad, anchor_cx)
                     - canvas_rect.min.x;
                 let beside = canvas_width - side - col_width;
                 let docks = beside >= layout_margin;
@@ -3020,7 +3026,7 @@ impl Editor {
         let content_left = anchored_column_x(
             avail_rect,
             content_width,
-            self.edit.renderer.layout.margin,
+            self.edit.renderer.layout.margin.min(ANCHOR_MIN_PAD),
             anchor_cx,
         );
         let find_rect =
@@ -4440,8 +4446,11 @@ pub(crate) fn test_egui_ctx() -> Context {
     ctx
 }
 
-/// Headless editor harness matching the Android FFI surface so tests read
-/// like the Kotlin call sites (`replace`, `setSelection`, `enterFrame`, …).
+/// Shared minimum side padding (matching Desktop Folder View `Space::S24`)
+/// for [`anchored_column_x`] so default `900pt` notes align cleanly with Folder
+/// View when the sidebar is open at `1440×900` (`N6`).
+pub(crate) const ANCHOR_MIN_PAD: f32 = 24.0;
+
 /// Compute the horizontal origin for a centered prose column of width `col_width`
 /// inside `canvas_rect` with at least `min_pad` breathing room on each side.
 /// When `anchor_center_x` is `Some(cx)`, locks the column around `cx` and only
@@ -4552,7 +4561,7 @@ mod test {
     fn anchored_column_x_stays_stable_across_side_panel_toggles_and_clamps_narrow() {
         let r = |l, r| Rect::from_min_max(Pos2::new(l, 0.0), Pos2::new(r, 900.0));
         let col_w = 700.0;
-        let pad = 45.0;
+        let pad = ANCHOR_MIN_PAD;
         let anchor_cx = 720.0; // 1440pt window center
 
         let full = anchored_column_x(r(0.0, 1440.0), col_w, pad, Some(anchor_cx));
@@ -4564,9 +4573,15 @@ mod test {
         assert_eq!(right_open, full);
         assert_eq!(both_open, full);
 
-        // Encroaching left sidebar on 1080pt window (center 540): clamps cleanly to 240 + 45.
+        // 1440pt window with default 900pt column + 252pt sidebar aligns with Folder View (276pt).
+        let note_900_rail = anchored_column_x(r(44.0, 1440.0), 900.0, pad, Some(anchor_cx));
+        let note_900_sidebar = anchored_column_x(r(252.0, 1440.0), 900.0, pad, Some(anchor_cx));
+        assert_eq!(note_900_rail, 270.0);
+        assert_eq!(note_900_sidebar, 252.0 + 24.0);
+
+        // Encroaching left sidebar on 1080pt window (center 540): clamps cleanly to 240 + 24.
         let left_encroach = anchored_column_x(r(240.0, 1080.0), col_w, pad, Some(540.0));
-        assert_eq!(left_encroach, 285.0);
+        assert_eq!(left_encroach, 264.0);
 
         // Unanchored fallback still centers within canvas_rect.
         assert_eq!(anchored_column_x(r(240.0, 1440.0), col_w, pad, None), 240.0 + 250.0);
@@ -4579,7 +4594,7 @@ mod test {
         editor.anchor_center_x = Some(720.0);
         let ctx = editor.edit.renderer.ctx.clone();
 
-        let mut run_in_rect = |avail: Rect| -> f32 {
+        let run_in_rect = |editor: &mut Editor, avail: Rect| -> f32 {
             let mut input = RawInput::default();
             input.screen_rect = Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(1440.0, 900.0)));
             ctx.run_pass(input, |ctx| {
@@ -4596,11 +4611,86 @@ mod test {
             editor.edit.content_left_x.expect("content_left_x recorded")
         };
 
-        let x_closed = run_in_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(1440.0, 900.0)));
-        let x_sidebar = run_in_rect(Rect::from_min_max(Pos2::new(240.0, 0.0), Pos2::new(1440.0, 900.0)));
-        let x_sidecar = run_in_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(1120.0, 900.0)));
+        let x_closed = run_in_rect(&mut editor, Rect::from_min_max(Pos2::ZERO, Pos2::new(1440.0, 900.0)));
+        let x_sidebar = run_in_rect(
+            &mut editor,
+            Rect::from_min_max(Pos2::new(240.0, 0.0), Pos2::new(1440.0, 900.0)),
+        );
+        let x_sidecar = run_in_rect(
+            &mut editor,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1120.0, 900.0)),
+        );
         assert_eq!(x_closed, 370.0);
         assert_eq!(x_sidebar, x_closed);
         assert_eq!(x_sidecar, x_closed);
+
+        // Default 900pt width aligns with Folder View's 24pt min pad beside a 252pt sidebar (`N6`).
+        editor.persistence.set_column_width(900.0);
+        let x_900_rail = run_in_rect(
+            &mut editor,
+            Rect::from_min_max(Pos2::new(44.0, 0.0), Pos2::new(1440.0, 900.0)),
+        );
+        let x_900_sidebar = run_in_rect(
+            &mut editor,
+            Rect::from_min_max(Pos2::new(252.0, 0.0), Pos2::new(1440.0, 900.0)),
+        );
+        assert_eq!(x_900_rail, 270.0);
+        assert_eq!(x_900_sidebar, 276.0);
+    }
+
+    #[test]
+    fn selection_toolbar_stays_hidden_when_suppressed_by_overlay_drawer() {
+        let mut editor = Editor::test("Hello world from lockbook\n");
+        editor.edit.renderer.kind = Syntax::Markdown;
+        let ctx = editor.edit.renderer.ctx.clone();
+        let id = editor.id();
+
+        let run_frame = |editor: &mut Editor, suppressed: bool| -> bool {
+            editor.suppress_selection_toolbar = suppressed;
+            let mut input = RawInput::default();
+            input.screen_rect = Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(780.0, 720.0)));
+            ctx.run_pass(input, |ctx| {
+                ctx.set_lb_theme(Theme::default(Mode::Dark));
+                crate::register_font_system(ctx);
+                ctx.memory_mut(|m| m.request_focus(id));
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        editor.show(ui);
+                    });
+                });
+            })
+            .textures_delta
+            .clear();
+            !editor.toolbar.sel_menu_rects.is_empty()
+        };
+
+        // First frame initializes layout and applies focus; then select "Hello".
+        run_frame(&mut editor, false);
+        editor.edit.renderer.buffer.current.selection = (Grapheme(0), Grapheme(5));
+
+        assert!(run_frame(&mut editor, false), "selection toolbar should paint when not suppressed");
+        assert!(
+            !run_frame(&mut editor, true),
+            "selection toolbar must stay hidden while overlay drawer is open"
+        );
+    }
+
+    #[test]
+    fn inline_image_beside_text_caps_caret_to_text_line_height() {
+        let md = "Compare `push_meta` ordering with the chart: ![alt](https://example.com/i.png)";
+        let (mut ws, _embeds) = super::tests::harness::TestEditor::with_test_embeds(
+            super::tests::harness::in_memory_core(),
+            md,
+        );
+        ws.enter_frame();
+        let end = ws.editor.edit.renderer.buffer.current.segs.last_cursor_position();
+        let [text_top, text_bot] = ws.editor.edit.cursor_line(Grapheme(0)).expect("text caret");
+        let [img_top, img_bot] = ws.editor.edit.cursor_line(end).expect("caret after inline image");
+        let text_h = text_bot.y - text_top.y;
+        let img_caret_h = img_bot.y - img_top.y;
+        assert!(
+            (img_caret_h - text_h).abs() <= 2.0,
+            "caret beside inline image should match text line height ({text_h:.1}), got {img_caret_h:.1}"
+        );
     }
 }

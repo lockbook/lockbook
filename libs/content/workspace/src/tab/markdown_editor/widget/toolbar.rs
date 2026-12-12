@@ -235,7 +235,7 @@ pub struct Toolbar {
         lb_rs::model::text::offset_types::Grapheme,
     )>,
     /// Last painted pill + dropdown rects for pointer-drag gating.
-    sel_menu_rects: Vec<Rect>,
+    pub(crate) sel_menu_rects: Vec<Rect>,
     /// True while a mouse drag started outside the selection menu (suppresses flicker while sweeping).
     sel_menu_dragging: bool,
 }
@@ -1930,6 +1930,7 @@ impl Editor {
             && !r.readonly
             && !self.embedded
             && !self.in_preview
+            && !self.suppress_selection_toolbar
             && r.interactive
             && r.kind == markdown_editor::Syntax::Markdown
             && editor_focused
@@ -2100,8 +2101,8 @@ impl Editor {
                         let italic_tip = format!("Italic · {cmd_sym}I");
                         let under_tip = format!("Underline · {cmd_sym}U");
                         let code_tip = format!("Inline code · {cmd_sym}E");
-                        let shift_sym = if cfg!(target_os = "macos") { "⇧" } else { "Shift+" };
-                        let link_tip = format!("Link · {cmd_sym}{shift_sym}K");
+                        let cmd_shift_sym = if cfg!(target_os = "macos") { "⇧⌘" } else { "Ctrl+Shift+" };
+                        let link_tip = format!("Link · {cmd_shift_sym}K");
 
                         let core_styles: [(&str, MarkdownToolbarAction, NodeValue, &str); 5] = [
                             (phosphor::TEXT_B, MarkdownToolbarAction::Bold, NodeValue::Strong, &bold_tip),
@@ -2145,7 +2146,7 @@ impl Editor {
 
                         sel_menu_divider(ui, &t);
 
-                        let comment_tip = format!("Comment · {cmd_sym}{shift_sym}M");
+                        let comment_tip = format!("Comment · {cmd_shift_sym}M");
                         if sel_menu_comment_btn(ui, &t, &comment_tip) {
                             let (lo, hi) = if selection.0 <= selection.1 {
                                 (selection.0, selection.1)
