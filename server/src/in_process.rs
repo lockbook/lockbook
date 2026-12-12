@@ -15,7 +15,7 @@ use lb_rs::io::server::{ApiResult, MaybeSend, Server};
 use lb_rs::model::account::Account;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
-use lb_rs::model::doc_entry::{DocEntry, append, check};
+use lb_rs::model::doc_entry::{DocEntry, check};
 use lb_rs::model::file_metadata::{DocumentHmac, Owner};
 use uuid::Uuid;
 
@@ -144,6 +144,7 @@ fn in_process_config() -> Config {
             bandwidth_controls: true,
             meta_v2: true,
             doc_logs_admins_only: false,
+            meta_v3: true,
         },
     }
 }
@@ -211,8 +212,8 @@ impl DocumentService for InMemDocuments {
         let (chunks, mut logs) = (self.chunks.lock().unwrap(), self.logs.lock().unwrap());
         let log = logs.entry(id).or_default();
         let has_chunk = |hmac: &DocumentHmac| chunks.contains_key(&(id, *hmac));
-        check(log, id, &entries, false, has_chunk).map_err(ServerError::ClientError)?;
-        entries.into_iter().for_each(|entry| append(log, entry));
+        check(log, id, &entries, has_chunk).map_err(ServerError::ClientError)?;
+        log.extend(entries);
         Ok(())
     }
 
@@ -228,7 +229,12 @@ impl DocumentService for InMemDocuments {
 }
 
 fn context<T>(account: &Account, request: T) -> RequestContext<T> {
-    RequestContext { request, public_key: account.public_key(), ip: None }
+    RequestContext {
+        request,
+        public_key: account.public_key(),
+        ip: None,
+        client_version: lb_rs::get_code_version().parse().expect("crate version"),
+    }
 }
 
 fn api_error<E: Debug>(err: ServerError<E>) -> ApiError<E> {
@@ -238,6 +244,7 @@ fn api_error<E: Debug>(err: ServerError<E>) -> ApiError<E> {
             tracing::error!("internal: {e}");
             ApiError::InternalError
         }
+        ServerError::ClientUpdateRequired => ApiError::ClientUpdateRequired,
     }
 }
 

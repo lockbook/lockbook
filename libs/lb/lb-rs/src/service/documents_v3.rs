@@ -10,13 +10,14 @@ use uuid::Uuid;
 
 use crate::Lb;
 use crate::io::docs::LocalDocuments;
+use crate::io::documents::doc_journal::DocJournal;
 use crate::io::documents::doc_log::DocLog;
 use crate::io::documents::history::{self, DocHistory};
 use crate::io::documents::store::{chunk_path, read_chunk, write_chunk};
 use crate::io::server::Server;
 use crate::model::api::*;
 use crate::model::crypto::{AESKey, DecryptedDocument};
-use crate::model::doc_entry::{DocEntry, after, head};
+use crate::model::doc_entry::{DocEntry, after, from_last_snapshot, head};
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_like::FileLike;
 use crate::model::file_metadata::{DocumentHmac, FileType, Owner};
@@ -61,7 +62,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         self.read_v3(id, &key)
     }
 
-    pub async fn safe_write_diff(
+    pub async fn safe_write_diff_v3(
         &self, id: Uuid, old_hmac: Option<DocumentHmac>, content: &[u8], origin: Option<Uuid>,
     ) -> LbResult<DocumentHmac> {
         let (id, key, _) = self.v3_doc(id).await?;
@@ -100,18 +101,22 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         if entries.is_empty() {
             return Ok(());
         }
-        let dir = &self.doc_dir(id);
-        for_chunks(&entries, |hmac| async move {
+        self.fetch_chunks(id, from_last_snapshot(&entries)).await?;
+        self.apply_to_base(id, &key, entries, Some(document_type))?;
+        self.events.doc_written(id, Actor::Sync);
+        Ok(())
+    }
+
+    pub(crate) async fn fetch_chunks(&self, id: Uuid, entries: &[DocEntry]) -> LbResult<()> {
+        let (account, dir) = (self.get_account()?, &self.doc_dir(id));
+        for_chunks(entries, |hmac| async move {
             if !fs::exists(chunk_path(dir, &hmac))? {
                 let request = GetChunkRequest { id, hmac };
                 write_chunk(dir, &hmac, &self.client.get_doc_chunk(account, request).await?)?;
             }
             Ok(())
         })
-        .await?;
-        self.apply_to_base(id, &key, entries, Some(document_type))?;
-        self.events.doc_written(id, Actor::Sync);
-        Ok(())
+        .await
     }
 
     pub async fn sync_doc_v3(&self, id: Uuid) -> LbResult<()> {
@@ -130,7 +135,12 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     pub async fn doc_history(&self, id: Uuid) -> LbResult<DocHistory> {
         let account = self.get_account()?;
         let (id, key, _) = self.v3_doc(id).await?;
-        let mut history = history::replay(&self.doc_dir(id), &key)?;
+        let dir = self.doc_dir(id);
+        let journal = DocJournal::open(&dir)?;
+        if let Err(err) = self.fetch_chunks(id, &journal.pushed()).await {
+            debug!("v3 history of {id} is missing chunks: {err:?}");
+        }
+        let mut history = history::replay(&dir, &key, journal)?;
         let tx = self.ro_tx().await;
         for replayed in &mut history.entries {
             let author = Owner(replayed.entry.version.public_key);

@@ -53,12 +53,14 @@ pub struct RequestContext<TRequest> {
     pub request: TRequest,
     pub public_key: PublicKey,
     pub ip: Option<SocketAddr>,
+    pub client_version: Version,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ServerError<U: Debug> {
     ClientError(U),
     InternalError(String),
+    ClientUpdateRequired,
 }
 
 #[macro_export]

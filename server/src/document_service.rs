@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::doc_log_service::DocResult;
 use db_rs::View;
 use lb_rs::io::docs::DocumentStore;
+use lb_rs::io::documents::doc_journal::DocJournal;
 use lb_rs::io::documents::doc_log::{DocLog, LogOp};
 use lb_rs::io::documents::store::{chunk_path, read_chunk, write_chunk};
 use lb_rs::model::crypto::EncryptedDocument;
@@ -124,13 +125,13 @@ impl DocumentService for OnDiskDocuments {
         let mut log = DocLog::init(self.v3_dir(id), Default::default(), true)?;
         let tx = log.write_tx()?;
         let has_chunk = |hmac: &DocumentHmac| chunk_path(&log.dir, hmac).exists();
-        check(&log.base, id, &entries, false, has_chunk).map_err(ClientError)?;
+        check(&log.base, id, &entries, has_chunk).map_err(ClientError)?;
         log.push(entries.into_iter().map(LogOp::Base));
         tx.end_tx(&mut log)?;
         Ok(())
     }
 
     fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>> {
-        Ok(DocLog::init(self.v3_dir(id), Default::default(), false)?.base)
+        Ok(DocJournal::open(&self.v3_dir(id))?.pushed())
     }
 }

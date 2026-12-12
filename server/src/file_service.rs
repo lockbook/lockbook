@@ -3,6 +3,7 @@ use crate::ServerError::ClientError;
 use crate::billing::app_store_client::AppStoreClient;
 use crate::billing::google_play_client::GooglePlayClient;
 use crate::billing::stripe_client::StripeClient;
+use crate::config::required_version;
 use crate::defense::SERVER_BANDWIDTH_CAP;
 use crate::document_service::{DocumentService, stored};
 use crate::guard::ServerTx;
@@ -513,14 +514,21 @@ where
         }
         result_ids.extend(tree.tree.reachable(reached));
 
+        let mut file_metadata = Vec::with_capacity(result_ids.len());
+        for meta in tree.all_files()? {
+            if !result_ids.contains(meta.id()) {
+                continue;
+            }
+            let required = required_version(&meta.file);
+            if required.is_some_and(|required| context.client_version < required) {
+                return Err(ServerError::ClientUpdateRequired);
+            }
+            file_metadata.push(meta.file.clone());
+        }
+
         Ok(GetUpdatesResponseV2 {
             as_of_metadata_version: self.clock.now().0 as u64,
-            file_metadata: tree
-                .all_files()?
-                .into_iter()
-                .filter(|meta| result_ids.contains(meta.id()))
-                .map(|meta| meta.file.clone())
-                .collect(),
+            file_metadata,
         })
     }
 

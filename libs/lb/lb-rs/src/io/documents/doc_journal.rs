@@ -1,6 +1,13 @@
+use std::fs;
+use std::path::Path;
+
 use db_rs::View;
+use db_rs::config::Config;
 use db_rs::errors::{Error, Result as DbResult};
 use db_rs::log::Log;
+
+use crate::model::doc_entry::DocEntry;
+use crate::model::errors::LbResult;
 
 use super::doc_log::{LogOp, invalid};
 
@@ -39,5 +46,51 @@ impl View for DocJournal {
 
     fn generate_snapshot(&mut self) -> DbResult<Vec<u8>> {
         Err(Error::ReadOnly)
+    }
+}
+
+impl DocJournal {
+    pub fn open(dir: &Path) -> LbResult<Self> {
+        let config = Config::default().read_only().from_start();
+        let config = config.log_location(dir.join("log"));
+        if !fs::exists(&config.log_location)? || Log::find_latest(&config)?.is_none() {
+            return Ok(Self::default());
+        }
+        Ok(Self::init(&config)?)
+    }
+
+    pub fn pushed(&self) -> Vec<DocEntry> {
+        let ops = self.transactions.iter().flat_map(|(_, ops)| ops);
+        let pushed = ops.filter_map(|op| match op {
+            LogOp::Base(entry) => Some(entry.clone()),
+            _ => None,
+        });
+        pushed.collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::documents::doc_log::DocLog;
+
+    #[test]
+    fn a_compaction_hides_nothing_from_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = DocLog::init(dir.path().into(), Config::default(), true).unwrap();
+        for version in [(1, 0, 0), (2, 0, 0)] {
+            let tx = log.write_tx().unwrap();
+            log.push([LogOp::Requires(version)]);
+            tx.end_tx(&mut log).unwrap();
+            log.snapshot().unwrap();
+        }
+
+        let journal = DocJournal::open(dir.path()).unwrap();
+        let ops = journal.transactions.iter().flat_map(|(_, ops)| ops);
+        let versions = ops.map(|op| match op {
+            LogOp::Requires(version) => *version,
+            op => panic!("unexpected {op:?}"),
+        });
+        assert_eq!(versions.collect::<Vec<_>>(), [(1, 0, 0), (2, 0, 0)]);
     }
 }
