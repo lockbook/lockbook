@@ -133,7 +133,7 @@ pub async fn recover<S: Server, D: LocalDocuments>(
     Ok(lines)
 }
 
-fn lost(buffer: &Buffer, me: &Me) -> Vec<Line> {
+pub fn lost(buffer: &Buffer, me: &Me) -> Vec<Line> {
     let mine = |by: &str, device: &str| by == me.by && device == me.device;
     let turns = buffer.turns();
     let ends = turns
@@ -161,10 +161,10 @@ fn lost(buffer: &Buffer, me: &Me) -> Vec<Line> {
     ends.chain(tasks).map(|body| me.line(body)).collect()
 }
 
-struct Lease(#[allow(dead_code)] File);
+pub struct Lease(#[allow(dead_code)] File);
 
 impl Lease {
-    async fn take<S: Server, D: LocalDocuments>(
+    pub async fn take<S: Server, D: LocalDocuments>(
         lb: &Lb<S, D>, thread: Uuid,
     ) -> Result<Self, Error> {
         let dir = match lb.config.writeable_path.as_str() {

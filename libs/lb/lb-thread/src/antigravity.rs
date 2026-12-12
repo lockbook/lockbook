@@ -211,7 +211,7 @@ impl Import {
             // an edit that is already over when first heard of has no before to read
             let before =
                 (state == "ACTIVE" && edits(&name)).then(|| path(&parameters).and_then(read));
-            items.push((None, Item::Call { call: call.clone(), name, title }));
+            items.push((None, Item::call(call.clone(), name, title)));
             self.calls.insert(index, Called { parameters, before });
         }
         if matches!(state, "DONE" | "ERROR")
@@ -491,8 +491,7 @@ mod tests {
             "parameters": {"CommandLine": "ls /w"}})
         };
         let began = step(&mut import, tool(2, "ACTIVE", "run_command", ran("")));
-        let call =
-            Item::Call { call: "2".into(), name: "run_command".into(), title: "ls /w".into() };
+        let call = Item::call("2", "run_command", "ls /w");
         assert_eq!(began, [Frame::Items(vec![(None, call)])]);
 
         let account = "Created At: 2026-12-10T23:16:07-05:00\nCommand exited with code 0.\n\n\
@@ -520,8 +519,7 @@ mod tests {
             "error": {"type": "TOOL_ERROR", "message": "user denied permission"}});
         // heard of only as it ended
         let denied = step(&mut import, tool(9, "ERROR", "run_command", info));
-        let call =
-            Item::Call { call: "9".into(), name: "run_command".into(), title: "rm -rf /".into() };
+        let call = Item::call("9", "run_command", "rm -rf /");
         let detail = Detail::Text { text: "user denied permission".into(), clipped: false };
         let result = Item::Result { call: "9".into(), ok: false, detail };
         assert_eq!(denied, [Frame::Items(vec![(None, call), (None, result)])]);
@@ -540,8 +538,7 @@ mod tests {
         std::fs::write(&notes, "one\ntwo\nthree\n").unwrap();
         let info = json!({"name": "edit_file", "parameters": {"Path": notes.to_str().unwrap()}});
         let began = step(&mut import, tool(4, "ACTIVE", "edit_file", info.clone()));
-        let call =
-            Item::Call { call: "4".into(), name: "edit_file".into(), title: "notes.txt".into() };
+        let call = Item::call("4", "edit_file", "notes.txt");
         assert_eq!(began, [Frame::Items(vec![(None, call)])]);
         std::fs::write(&notes, "one\n2\n2.5\nthree\n").unwrap();
         let done = step(&mut import, tool(4, "DONE", "edit_file", info));

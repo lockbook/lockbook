@@ -224,7 +224,7 @@ mod tests {
         let result = |call: &str, ok, detail| Item::Result { call: call.into(), ok, detail };
         let items = vec![
             Item::Thought { text: "private musing".into() },
-            Item::Call { call: "1".into(), name: "Read".into(), title: "src/lib.rs".into() },
+            Item::call("1", "Read", "src/lib.rs"),
             result("1", true, Detail::None),
             result(
                 "2",

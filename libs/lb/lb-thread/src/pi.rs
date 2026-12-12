@@ -143,7 +143,7 @@ impl Import {
         let asked = block.get("arguments").cloned().unwrap_or(Value::Null);
         let title = self.inside(&claude::title(&asked));
         self.calls.insert(id.clone(), asked);
-        Some(Item::Call { call: id, name, title })
+        Some(Item::call(id, name, title))
     }
 
     /// What came of a call, and what's worth keeping of it.
@@ -321,9 +321,8 @@ mod tests {
             ])),
         );
         let said = Item::Said { text: "I'll look.".into(), model: "gpt-oss-120b".into() };
-        let listed = Item::Call { call: "c0".into(), name: "bash".into(), title: "ls".into() };
-        let opened =
-            Item::Call { call: "c1".into(), name: "read".into(), title: "notes.txt".into() };
+        let listed = Item::call("c0", "bash", "ls");
+        let opened = Item::call("c1", "read", "notes.txt");
         assert_eq!(read, [Item::Thought { text: "hm".into() }, said, listed, opened]);
 
         let result = json!({"content": [{"type": "text", "text": "notes.txt\n"}],

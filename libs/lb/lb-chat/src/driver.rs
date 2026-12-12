@@ -1,206 +1,121 @@
-//! The turn loop. One driver per chat, on its own thread. A command starts a
-//! run: completions with tool calls until the model stops calling tools,
-//! each finished piece settled into the store as it lands. Stop cancels the
-//! stream and settles what was streamed. The thread is synchronous; only the
-//! streaming completion runs on the runtime, so the store and the tools may
-//! block freely.
+//! The turn loop. One host per thread on a device, on the caller's thread. A
+//! message opens a turn: completions with tool calls until the model stops
+//! calling tools, each finished piece settled into the thread as it lands.
+//! Stop cancels the stream and settles what was streamed. The thread is
+//! synchronous; only the streaming completion runs on the runtime, so the
+//! store and the tools may block freely.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::collections::VecDeque;
 
 use lb_rs::Uuid;
-use lb_rs::model::chat::{Body, Chat, Entry, Mention, Settings};
-use serde_json::json;
+use lb_rs::blocking::Lb;
+use lb_rs::model::thread::{Body, Detail, EndReason, Item, Line, Outcome};
+use lb_rs::tools::normalize;
+use lb_thread::{Command, Event, Lease, Writing};
+use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tracing::warn;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use crate::context::{self, truncate};
+use crate::context::{self, What, truncate};
 use crate::provider::Provider;
-use crate::store::Store;
-use crate::territory::Territory;
-use crate::tools::{ToolOutcome, Tools};
-use crate::web;
-use crate::wire::{self, Call, Piece, Request, images};
+use crate::store::{LbStore, Store};
+use crate::tools::{ToolOutcome, Tools, shown};
+use crate::vault::VaultTools;
+use crate::wire::{self, Call, Completion, Piece, Request};
 
-/// Bytes of a tool result written to the chat.
+pub const HARNESS: &str = "lockbook";
+/// Bytes of a tool result written to the thread.
 pub const TOOL_RESULT_CAP: usize = 16 * 1024;
-/// Added to the prompt while the device is offline.
-const OFFLINE: &str = " The device is offline right now: web search and fetch will not work \
-    until it is back, so say so when asked for something they would be needed for.";
 
 /// What a call is answered with once it has answered the same twice.
 const REPEATED: &str = "you have made this call twice already and it answered the same; \
     do something else or answer the user";
 
-pub enum Cmd {
-    Say {
-        text: String,
-        mentions: Vec<Mention>,
-    },
-    /// Replace the message `id` and everything after it, then run.
-    Edit {
-        id: Uuid,
-        text: String,
-        mentions: Vec<Mention>,
-    },
-    /// Drop everything after the last message and run again.
-    Regenerate,
-    /// Run on from where the last turn stopped, keeping what it had done.
-    Resume,
-    /// Persist this user's settings without running.
-    SetSettings(Settings),
-    Stop,
+type Commands = UnboundedReceiver<Command>;
+type Ended = (Outcome, Option<String>, Option<EndReason>);
+
+pub fn host(
+    lb: &Lb, thread: Uuid, device: &str, commands: Commands, mut on_event: impl FnMut(Event),
+) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let core = lb.async_lb();
+    let lost = rt.block_on(lb_thread::recover(core, thread, device));
+    for line in lost.map_err(|e| e.to_string())? {
+        on_event(Event::Line(line));
+    }
+    let _lease = rt
+        .block_on(Lease::take(core, thread))
+        .map_err(|e| e.to_string())?;
+    let folder = lb
+        .get_file_by_id(thread)
+        .and_then(|file| lb.get_path_by_id(file.parent))
+        .map_err(|e| e.to_string())?;
+    let config = Config {
+        user: lb
+            .get_account()
+            .map_err(|e| e.to_string())?
+            .username
+            .clone(),
+        device: device.to_string(),
+        working_dir: normalize(&format!("{folder}/")),
+        provider: Box::new(|model, effort| Provider::resolve(lb, model, effort)),
+    };
+    let store = LbStore::new(lb.clone(), thread, &rt);
+    let tools = VaultTools::new(lb.clone(), thread);
+    let mut worker = Worker::new(&rt, Box::new(store), Box::new(tools), config, &mut on_event);
+    let hosted = worker.run(commands);
+    if worker.wrote {
+        let _ = rt.block_on(lb_thread::push(core, thread));
+    }
+    hosted
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Event {
-    RunStarted,
-    Delta(String),
-    /// More of what the model shows of its thinking.
-    Thinking(String),
-    ToolStarted(Call),
-    /// A line settled into the chat.
-    Written(Entry),
-    /// A line could not be written to the chat; the run stops.
-    Lost {
-        entry: Entry,
-        error: String,
-    },
-    RunEnded,
-}
+type Resolve<'a> = dyn Fn(Option<&str>, Option<&str>) -> Result<Provider, String> + 'a;
 
-pub struct Config {
+pub struct Config<'a> {
     pub user: String,
+    pub device: String,
     pub working_dir: String,
-    pub provider: Box<dyn Fn() -> Result<Provider, String> + Send>,
-    /// The model's context window in tokens, when known. Asked before every
-    /// completion, so it remembers what it learned.
-    pub window: fn(&Provider) -> Option<u64>,
+    pub provider: Box<Resolve<'a>>,
 }
 
-pub struct Driver {
-    cmds: UnboundedSender<Cmd>,
-    events: Receiver<Event>,
-    busy: Arc<AtomicBool>,
-}
-
-/// A way to send the driver commands from any thread.
-#[derive(Clone)]
-pub struct Handle(UnboundedSender<Cmd>);
-
-impl Handle {
-    pub fn send(&self, cmd: Cmd) {
-        let _ = self.0.send(cmd);
-    }
-
-    /// Whether `other` leads to the same driver.
-    pub fn is(&self, other: &Handle) -> bool {
-        self.0.same_channel(&other.0)
-    }
-
-    /// A handle onto a channel of one's own, for a host's tests.
-    pub fn from_sender(sender: UnboundedSender<Cmd>) -> Handle {
-        Handle(sender)
-    }
-}
-
-impl Driver {
-    /// `wake` is called after every event, from the driver thread.
-    pub fn spawn(
-        store: impl Store + 'static, tools: impl Tools + 'static, config: Config,
-        wake: impl Fn() + Send + Sync + 'static,
-    ) -> Driver {
-        let (cmds, cmd_rx) = unbounded_channel();
-        let (event_tx, events) = channel();
-        let busy = Arc::new(AtomicBool::new(false));
-        let worker_busy = busy.clone();
-        std::thread::Builder::new()
-            .name("lb-chat".into())
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .enable_all()
-                    .build()
-                    .expect("runtime");
-                let client = rt.block_on(async { reqwest::Client::new() });
-                Worker {
-                    lines: Lines { store: Box::new(store), events: event_tx, wake: Box::new(wake) },
-                    tools: Box::new(tools),
-                    config,
-                    busy: worker_busy,
-                    client,
-                    rt,
-                    made: Made::default(),
-                    artist: None,
-                    squeeze: 1.0,
-                }
-                .run(cmd_rx);
-            })
-            .expect("spawn chat driver");
-        Driver { cmds, events, busy }
-    }
-
-    pub fn send(&self, cmd: Cmd) {
-        let _ = self.cmds.send(cmd);
-    }
-
-    pub fn handle(&self) -> Handle {
-        Handle(self.cmds.clone())
-    }
-
-    pub fn poll(&self) -> Vec<Event> {
-        self.events.try_iter().collect()
-    }
-
-    pub fn busy(&self) -> bool {
-        self.busy.load(Ordering::Relaxed)
-    }
-}
-
-struct Worker {
-    lines: Lines,
-    tools: Box<dyn Tools>,
-    config: Config,
-    busy: Arc<AtomicBool>,
+struct Worker<'a> {
+    store: Box<dyn Store + 'a>,
+    tools: Box<dyn Tools + 'a>,
+    config: Config<'a>,
+    on_event: &'a mut dyn FnMut(Event),
     client: reqwest::Client,
-    rt: Runtime,
+    rt: &'a Runtime,
     made: Made,
-    /// The provider and model that make pictures for this round's model.
-    artist: Option<(Provider, &'static str)>,
     /// The share of the estimated budget used, lowered when a provider
     /// refuses a prompt as too long for its window.
     squeeze: f64,
+    queue: VecDeque<Queued>,
+    rewind: Option<Uuid>,
+    live: bool,
+    cut: Option<(Outcome, Option<EndReason>)>,
+    settling: bool,
+    closing: bool,
+    wrote: bool,
 }
 
-/// Where settled lines go, and who is told of them.
-pub(crate) struct Lines {
-    pub(crate) store: Box<dyn Store>,
-    events: Sender<Event>,
-    wake: Box<dyn Fn() + Send + Sync>,
+struct Queued {
+    turn: Uuid,
+    prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
 }
 
-impl Lines {
-    /// Appends `entry`; false means it was lost and the run should stop.
-    pub(crate) fn settle(&self, entry: Entry) -> bool {
-        match self.store.append(entry.clone()) {
-            Ok(stored) => {
-                self.emit(Event::Written(stored));
-                true
-            }
-            Err(error) => {
-                self.emit(Event::Lost { entry, error });
-                false
-            }
-        }
-    }
-
-    pub(crate) fn emit(&self, event: Event) {
-        let _ = self.events.send(event);
-        (self.wake)();
-    }
+#[derive(Default)]
+struct Heard {
+    thinking: String,
+    text: String,
+    thought: usize,
 }
 
 /// The calls made in a run and what each answered: one made again to the
@@ -210,7 +125,7 @@ pub(crate) struct Made(Vec<MadeCall>);
 
 struct MadeCall {
     name: String,
-    args: serde_json::Value,
+    args: Value,
     answer: Option<(String, bool)>,
     repeats: usize,
 }
@@ -254,485 +169,610 @@ impl Made {
     }
 }
 
-enum Outcome {
-    Finished(wire::Completion),
-    Stopped,
-    Failed(String),
-}
+impl<'a> Worker<'a> {
+    fn new(
+        rt: &'a Runtime, store: Box<dyn Store + 'a>, tools: Box<dyn Tools + 'a>,
+        config: Config<'a>, on_event: &'a mut dyn FnMut(Event),
+    ) -> Self {
+        let client = rt.block_on(async {
+            lb_rs::io::network::client_builder()
+                .build()
+                .unwrap_or_default()
+        });
+        Self {
+            store,
+            tools,
+            config,
+            on_event,
+            client,
+            rt,
+            made: Made::default(),
+            squeeze: 1.0,
+            queue: VecDeque::new(),
+            rewind: None,
+            live: false,
+            cut: None,
+            settling: false,
+            closing: false,
+            wrote: false,
+        }
+    }
 
-impl Worker {
-    fn run(mut self, mut cmds: UnboundedReceiver<Cmd>) {
-        while let Some(cmd) = cmds.blocking_recv() {
-            let user = self.config.user.clone();
-            let staged = match cmd {
-                Cmd::Say { text, mentions } => self
-                    .lines
-                    .store
-                    .append(said(&user, text, mentions))
-                    .map(Some),
-                Cmd::Edit { id, text, mentions } => {
-                    let entry = said(&user, text, mentions);
-                    self.lines
-                        .store
-                        .update(&mut |chat| {
-                            chat.truncate_from(id, &user);
-                            chat.push(entry.clone());
-                        })
-                        .map(|chat| chat.entries.last().cloned())
-                }
-                Cmd::Regenerate => self
-                    .lines
-                    .store
-                    .update(&mut |chat| {
-                        chat.truncate_after_last_user(&user);
-                    })
-                    .map(|_| None),
-                Cmd::Resume => {
-                    self.turn(&mut cmds, false);
-                    continue;
-                }
-                Cmd::SetSettings(settings) => {
-                    let saved = self
-                        .lines
-                        .store
-                        .update(&mut |chat| chat.set_settings(&user, settings.clone()));
-                    if let Err(err) = saved {
-                        self.lines.settle(Entry::error(&user, err));
-                    }
-                    continue;
-                }
-                Cmd::Stop => continue,
-            };
-            match staged {
-                Ok(entry) => {
-                    if let Some(entry) = entry {
-                        self.lines.emit(Event::Written(entry));
-                    }
-                    self.turn(&mut cmds, true);
-                }
-                Err(err) => {
-                    self.lines.settle(Entry::error(&user, err));
-                }
+    fn run(&mut self, mut commands: Commands) -> Result<(), String> {
+        loop {
+            match self.queue.pop_front() {
+                Some(next) => self.turn(next, &mut commands)?,
+                None if self.closing || self.settling => return Ok(()),
+                None => match commands.blocking_recv() {
+                    Some(command) => self.heed(command)?,
+                    None => self.closing = true,
+                },
             }
         }
     }
 
-    /// A run: what the newest message attached is read first, unless the
-    /// run goes on from a stop, when that was done.
-    fn turn(&mut self, cmds: &mut UnboundedReceiver<Cmd>, attached: bool) {
-        self.busy.store(true, Ordering::Relaxed);
-        self.lines.emit(Event::RunStarted);
-        self.made.clear();
-        if !attached || self.read_attached(cmds) {
-            self.rounds(cmds);
+    fn heed(&mut self, command: Command) -> Result<(), String> {
+        match command {
+            Command::Send { .. } if self.closing => {}
+            Command::Send { prompt, model, effort, .. } => self.send(prompt, model, effort)?,
+            Command::Stop => self.stop()?,
+            Command::SendNow if self.live && !self.queue.is_empty() => {
+                self.cut
+                    .get_or_insert((Outcome::Stopped, Some(EndReason::Steered)));
+            }
+            Command::Unsend(turn) => {
+                if let Some(at) = self.queue.iter().position(|queued| queued.turn == turn) {
+                    self.queue.remove(at);
+                    self.write(Body::End {
+                        turn,
+                        outcome: Outcome::Stopped,
+                        detail: None,
+                        reason: None,
+                    })?;
+                }
+            }
+            Command::Rewind(turn) => self.rewind = Some(turn),
+            Command::Settle => self.settling = true,
+            Command::Close => self.close()?,
+            Command::SendNow | Command::StopTask(_) => {}
         }
-        self.busy.store(false, Ordering::Relaxed);
-        self.lines.emit(Event::RunEnded);
+        Ok(())
     }
 
-    /// Reads what the newest message attached, as tool lines: the model
-    /// keeps each note as it was then. Returns whether the run continues.
-    fn read_attached(&mut self, cmds: &mut UnboundedReceiver<Cmd>) -> bool {
-        let user = self.config.user.clone();
-        let Ok((_, bytes)) = self.lines.store.load() else { return true };
-        let chat = Chat::parse(&bytes);
-        let newest = chat.entries.iter().rfind(|e| e.from == user);
-        let Some(Body::User { mentions, .. }) = newest.map(|e| &e.body) else { return true };
-        self.tools.prepare(&chat, &user, &self.config.working_dir);
-        let calls = mentions
-            .iter()
-            .map(|mention| Call {
-                id: Uuid::new_v4().to_string(),
-                name: "read".into(),
-                args: json!({ "path": self.tools.locate(mention) }),
-                echo: None,
-            })
-            .collect();
-        self.run_tools(calls, cmds)
+    fn send(
+        &mut self, prompt: String, model: Option<String>, effort: Option<String>,
+    ) -> Result<(), String> {
+        let thread = self.store.load()?;
+        match thread.session() {
+            Some(session) if session.harness != HARNESS => {
+                return Err("This thread is run by another agent.".into());
+            }
+            Some(_) => {}
+            None => {
+                let (harness, cwd) = (HARNESS.to_string(), self.config.working_dir.clone());
+                self.write(Body::Session { harness, native: String::new(), cwd })?;
+            }
+        }
+        if let Some(turn) = self
+            .rewind
+            .take()
+            .filter(|turn| thread.turn(*turn).is_some())
+        {
+            self.stop()?;
+            self.write(Body::Rewind { turn })?;
+        }
+        let turn = Uuid::new_v4();
+        self.write(Body::Start {
+            turn,
+            prompt: prompt.clone(),
+            checkout: None,
+            model: model.clone(),
+            effort: effort.clone(),
+            permission: None,
+            from: None,
+        })?;
+        self.queue.push_back(Queued { turn, prompt, model, effort });
+        Ok(())
     }
 
-    fn rounds(&mut self, cmds: &mut UnboundedReceiver<Cmd>) {
-        let user = self.config.user.clone();
+    fn stop(&mut self) -> Result<(), String> {
+        if self.live {
+            self.cut = Some((Outcome::Stopped, None));
+        }
+        for queued in std::mem::take(&mut self.queue) {
+            let turn = queued.turn;
+            self.write(Body::End {
+                turn,
+                outcome: Outcome::Stopped,
+                detail: None,
+                reason: None,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.closing = true;
+        self.stop()
+    }
+
+    fn write(&mut self, body: Body) -> Result<(), String> {
+        let line = Line {
+            id: Uuid::new_v4(),
+            ts: chrono::Utc::now().timestamp_millis(),
+            by: self.config.user.clone(),
+            device: self.config.device.clone(),
+            body,
+        };
+        self.store.append(&line)?;
+        self.wrote = true;
+        (self.on_event)(Event::Line(line));
+        Ok(())
+    }
+
+    fn item(&mut self, turn: Uuid, item: Item) -> Result<(), String> {
+        self.write(Body::Item { turn, agent: None, item, whole: None })
+    }
+
+    fn writing(&mut self, turn: Uuid, thinking: bool, text: &str, done: bool) {
+        let writing = Writing { turn, thinking, text: text.to_string(), done };
+        (self.on_event)(Event::Writing(writing));
+    }
+
+    fn turn(&mut self, next: Queued, commands: &mut Commands) -> Result<(), String> {
+        self.write(Body::Delivered { turn: next.turn })?;
+        self.made.clear();
+        self.live = true;
+        let ended = self.rounds(&next, commands);
+        (self.live, self.cut) = (false, None);
+        let (outcome, detail, reason) = match &ended {
+            Ok(ended) => ended.clone(),
+            Err(err) => failed(err),
+        };
+        let wrote = self.write(Body::End { turn: next.turn, outcome, detail, reason });
+        ended.and(wrote)
+    }
+
+    fn rounds(&mut self, next: &Queued, commands: &mut Commands) -> Result<Ended, String> {
+        let turn = next.turn;
+        let provider = match (self.config.provider)(next.model.as_deref(), next.effort.as_deref()) {
+            Ok(provider) => provider,
+            Err(err) => return Ok(failed(err)),
+        };
+        let attached = self.attached(&next.prompt);
+        if let Some(ended) = self.run_tools(turn, attached, commands)? {
+            return Ok(ended);
+        }
         let mut squeezed = false;
         loop {
-            let (provider, request) = match self.prepare() {
-                Ok(ready) => ready,
-                Err(err) => {
-                    self.lines.settle(Entry::error(&user, err));
-                    break;
-                }
-            };
-            let (heard, outcome) = self.complete(&provider, &request, cmds);
-            match outcome {
-                Outcome::Stopped => {
-                    if !heard.text.trim().is_empty() {
-                        self.lines.settle(reply(&user, &provider, &heard, true));
-                    }
-                    break;
-                }
-                // Too long for the window by the provider's own count: the
-                // round goes again, cut to fit.
-                Outcome::Failed(err) if !squeezed && overflow(&err).is_some() => {
-                    self.squeeze *= overflow(&err).unwrap_or(1.0) * 0.9;
+            let request = self.prepare(&provider)?;
+            let (mut heard, round) = self.complete(turn, &provider, &request, commands)?;
+            // Too long for the window by the provider's own count: the
+            // round goes again, cut to fit.
+            if let (Err((_, Some(err), _)), false) = (&round, squeezed) {
+                if let Some(fits) = overflow(err) {
+                    self.squeeze *= fits * 0.9;
                     squeezed = true;
-                }
-                Outcome::Failed(err) => {
-                    self.lines.settle(Entry::error(&user, err));
-                    break;
-                }
-                Outcome::Finished(mut completion) => {
-                    squeezed = false;
-                    keep_made(&mut *self.tools, &mut completion);
-                    // What the provider ran itself came before what it said.
-                    let served = completion.served.iter().map(|s| {
-                        let result = if s.result.is_empty() { "done" } else { &s.result };
-                        let mut entry = Entry::tool(&user, &s.name, s.args.clone(), result, true);
-                        if let Body::Tool { server, .. } = &mut entry.body {
-                            *server = true;
-                        }
-                        if let Some(echo) = &s.echo {
-                            entry.extra.insert("echo".into(), json!(echo));
-                        }
-                        entry
-                    });
-                    if !served
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .all(|e| self.lines.settle(e))
-                    {
-                        break;
-                    }
-                    let said = reply(&user, &provider, &completion, false);
-                    if !self.lines.settle(said) {
-                        break;
-                    }
-                    // Its last call may be cut off mid-argument, so none run.
-                    if completion.cut {
-                        let why = "the reply ran out of room before it finished";
-                        self.lines.settle(Entry::error(&user, why));
-                        break;
-                    }
-                    if completion.calls.is_empty() {
-                        break;
-                    }
-                    if !self.run_tools(completion.calls, cmds) {
-                        break;
-                    }
+                    continue;
                 }
             }
-        }
-    }
-
-    /// Runs the calls in order. Returns whether the run continues.
-    fn run_tools(&mut self, calls: Vec<Call>, cmds: &mut UnboundedReceiver<Cmd>) -> bool {
-        let user = self.config.user.clone();
-        for call in calls {
-            self.lines.emit(Event::ToolStarted(call.clone()));
-            let (text, ok) = match self.call(&call) {
-                ToolOutcome::Done { text, ok } => (text, ok),
-                ToolOutcome::Abort { text } => {
-                    self.lines
-                        .settle(Entry::error(&user, format!("stopped: {text}")));
-                    return false;
+            self.think(turn, &mut heard)?;
+            let completion = match round {
+                Ok(completion) => completion,
+                Err(ended) => {
+                    self.say(turn, &heard, &provider)?;
+                    return Ok(ended);
                 }
             };
-            let result = truncate(&text, TOOL_RESULT_CAP);
-            // A read keeps the file it read, so what it saw follows a move.
-            let file = (ok && call.name == "read")
-                .then(|| call.args.get("path").and_then(|p| p.as_str()))
-                .flatten()
-                .and_then(|path| self.tools.file_of(path));
-            let mut entry = Entry::tool(&user, call.name, call.args, result, ok);
-            if let Some(file) = file {
-                entry.extra.insert("file".into(), json!(file));
+            squeezed = false;
+            // What the provider ran itself came before what it said.
+            for served in completion.served {
+                let call = Uuid::new_v4().to_string();
+                let result = if served.result.is_empty() { "done" } else { &served.result };
+                let item = Item::Call {
+                    call: call.clone(),
+                    title: title(&served.name, &served.args),
+                    name: served.name,
+                    args: served.args,
+                    served: true,
+                    echo: json!(served.echo),
+                };
+                self.item(turn, item)?;
+                self.item(turn, Item::Result { call, ok: true, detail: kept(result) })?;
             }
-            if let Some(echo) = call.echo.and_then(|e| serde_json::to_value(e).ok()) {
-                entry.extra.insert("echo".into(), echo);
+            self.say(turn, &heard, &provider)?;
+            // Its last call may be cut off mid-argument, so none run.
+            if let Some(why) = completion.cut {
+                return Ok(failed(why));
             }
-            if !self.lines.settle(entry) {
-                return false;
+            if completion.calls.is_empty() {
+                return Ok((Outcome::Done, None, None));
             }
-            // Told to stop, or nothing holds the driver any more.
-            if matches!(cmds.try_recv(), Ok(Cmd::Stop) | Err(TryRecvError::Disconnected)) {
-                return false;
+            if let Some(ended) = self.run_tools(turn, completion.calls, commands)? {
+                return Ok(ended);
             }
         }
-        true
     }
 
-    /// Runs `call`, the artist drawing when it asks for a picture.
-    fn call(&mut self, call: &Call) -> ToolOutcome {
-        let Worker { made, tools, artist, client, rt, .. } = self;
-        let artist = artist.as_ref().filter(|_| call.name == images::NAME);
-        made.call(call, |call| match artist {
-            Some((provider, model)) => draw(client, rt, &mut **tools, provider, model, call),
-            None => tools.call(call),
-        })
+    /// What `prompt` embeds that a model is shown, as a call to read each:
+    /// the model keeps what it was shown then.
+    fn attached(&self, prompt: &str) -> Vec<Call> {
+        let shown = lb_thread::embeds(prompt)
+            .into_iter()
+            .filter(|link| !link.contains("://") && shown(link));
+        shown
+            .map(|link| {
+                let link = urlencoding::decode(link).unwrap_or(link.into());
+                let from = if link.starts_with('/') { "" } else { &self.config.working_dir };
+                Call {
+                    id: Uuid::new_v4().to_string(),
+                    name: "read".into(),
+                    args: json!({ "path": normalize(&format!("{from}{link}")) }),
+                    echo: None,
+                }
+            })
+            .collect()
     }
 
-    /// The provider and request for the next completion.
-    fn prepare(&mut self) -> Result<(Provider, Request), String> {
-        let (_, bytes) = self.lines.store.load()?;
-        let chat = Chat::parse(&bytes);
-        let provider = (self.config.provider)()?;
-        if provider.needs_key {
-            return Err(format!("{} needs an API key", provider.label()));
+    /// Writes the calls, then runs them in order. Says how the turn ended,
+    /// where one of them or a command ended it.
+    fn run_tools(
+        &mut self, turn: Uuid, calls: Vec<Call>, commands: &mut Commands,
+    ) -> Result<Option<Ended>, String> {
+        for call in &calls {
+            let item = Item::Call {
+                call: call.id.clone(),
+                name: call.name.clone(),
+                title: title(&call.name, &call.args),
+                args: call.args.clone(),
+                served: false,
+                echo: json!(call.echo),
+            };
+            self.item(turn, item)?;
         }
-        let settings = chat.settings_for(&self.config.user);
-        let territory = Territory::new(&self.config.working_dir, &settings);
-        self.tools
-            .prepare(&chat, &self.config.user, &self.config.working_dir);
-        let instructions = self.tools.instructions(&self.config.working_dir);
-        let mut system = context::system_prompt(&territory, &instructions);
-        if self.tools.offline() {
-            system.push_str(OFFLINE);
+        for call in calls {
+            let Worker { made, tools, .. } = self;
+            let (text, ok) = match made.call(&call, |call| tools.call(call)) {
+                ToolOutcome::Done { text, ok } => (text, ok),
+                ToolOutcome::Abort { text } => return Ok(Some(failed(format!("stopped: {text}")))),
+            };
+            self.item(turn, Item::Result { call: call.id, ok, detail: kept(&text) })?;
+            // Told to stop, or nothing holds the host any more.
+            loop {
+                match commands.try_recv() {
+                    Ok(command) => self.heed(command)?,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.close()?;
+                        break;
+                    }
+                }
+            }
+            if let Some((outcome, reason)) = self.cut {
+                return Ok(Some((outcome, None, reason)));
+            }
         }
-        let mut tools = self.tools.schemas();
-        if provider.reaches_the_web() {
-            tools.retain(|tool| tool.name != web::SEARCH && tool.name != web::FETCH);
-        }
-        self.artist = provider.draws().map(|model| (provider.clone(), model));
-        if self.artist.is_some() {
-            tools.push(images::schema());
-        }
+        Ok(None)
+    }
+
+    /// The request for the next completion.
+    fn prepare(&mut self, provider: &Provider) -> Result<Request, String> {
+        let entries = context::entries(&self.store.load()?);
+        let given = entries.iter().filter_map(|entry| match &entry.what {
+            What::Asked(text) | What::Did { result: text, .. } => Some(text.clone()),
+            What::Said(_) => None,
+        });
+        let dir = &self.config.working_dir;
+        self.tools.prepare(dir, given.collect());
+        let instructions = self.tools.instructions(dir);
+        let system = context::system_prompt(dir, &instructions);
+        let tools = self.tools.schemas();
         // The conversation gets three quarters of the window, at four bytes
         // a token, less the prompt and the schemas; the rest is the reply's.
-        let budget = (self.config.window)(&provider).map(|window| {
-            let fixed = tools.iter().fold(system.len(), |sum, tool| {
-                sum + tool.name.len() + tool.description.len() + tool.parameters.to_string().len()
-            });
-            ((window as usize * 3).saturating_sub(fixed) as f64 * self.squeeze) as usize
+        let fixed = tools.iter().fold(system.len(), |sum, tool| {
+            sum + tool.name.len() + tool.description.len() + tool.parameters.to_string().len()
         });
-        let (sees, reads) = (provider.sees(), provider.reads_pdfs());
+        let room = (provider.window() as usize * 3).saturating_sub(fixed);
+        let budget = (room as f64 * self.squeeze) as usize;
         let eyes = &mut self.tools;
-        let mut see = |path: &str, file: Option<Uuid>| {
-            let now = file.and_then(|id| eyes.path_of(id));
-            eyes.media(now.as_deref().unwrap_or(path))
-                .filter(|m| if m.is_pdf() { reads } else { sees })
-        };
-        let turns = context::turns(&chat, &self.config.user, budget, &mut see);
-        let request = Request { system, turns, tools, effort: provider.effort.clone() };
-        Ok((provider, request))
+        let mut see = |path: &str| eyes.media(path).filter(|_| provider.sees());
+        let turns = context::turns(&entries, &self.config.user, budget, &mut see);
+        Ok(Request { system, turns, tools, effort: provider.effort.clone() })
     }
 
     fn complete(
-        &self, provider: &Provider, request: &Request, cmds: &mut UnboundedReceiver<Cmd>,
-    ) -> (wire::Completion, Outcome) {
-        let (delta_tx, mut deltas) = unbounded_channel::<Piece>();
-        let mut heard = wire::Completion::default();
-        let outcome = self.rt.block_on(async {
-            let future = wire::complete(&self.client, provider, request, &delta_tx);
-            tokio::pin!(future);
-            loop {
+        &mut self, turn: Uuid, provider: &Provider, request: &Request, commands: &mut Commands,
+    ) -> Result<(Heard, Result<Completion, Ended>), String> {
+        enum Got {
+            Piece(Piece),
+            Done(Result<Completion, String>),
+            Command(Option<Command>),
+        }
+        let (rt, client) = (self.rt, self.client.clone());
+        let (said, mut pieces) = unbounded_channel();
+        let mut completion = std::pin::pin!(wire::complete(&client, provider, request, &said));
+        let mut heard = Heard::default();
+        loop {
+            let got = rt.block_on(async {
                 tokio::select! {
-                    result = &mut future => break match result {
-                        Ok(completion) => Outcome::Finished(completion),
-                        Err(err) => Outcome::Failed(err),
-                    },
-                    Some(piece) = deltas.recv() => self.hear(&mut heard, piece),
-                    cmd = cmds.recv() => match cmd {
-                        Some(Cmd::Stop) | None => break Outcome::Stopped,
-                        Some(_) => warn!("chat command ignored while a run is live"),
-                    },
+                    biased;
+                    Some(piece) = pieces.recv() => Got::Piece(piece),
+                    done = &mut completion => Got::Done(done),
+                    command = commands.recv() => Got::Command(command),
                 }
+            });
+            match got {
+                Got::Piece(piece) => self.hear(turn, &mut heard, piece)?,
+                Got::Done(done) => {
+                    while let Ok(piece) = pieces.try_recv() {
+                        self.hear(turn, &mut heard, piece)?;
+                    }
+                    return Ok((heard, done.map_err(failed)));
+                }
+                Got::Command(Some(command)) => self.heed(command)?,
+                Got::Command(None) => self.close()?,
             }
-        });
-        while let Ok(piece) = deltas.try_recv() {
-            self.hear(&mut heard, piece);
+            if let Some((outcome, reason)) = self.cut {
+                return Ok((heard, Err((outcome, None, reason))));
+            }
         }
-        (heard, outcome)
     }
 
-    fn hear(&self, heard: &mut wire::Completion, piece: Piece) {
+    fn hear(&mut self, turn: Uuid, heard: &mut Heard, piece: Piece) -> Result<(), String> {
         match piece {
-            Piece::Text(text) => {
-                heard.text.push_str(&text);
-                self.lines.emit(Event::Delta(text));
+            Piece::Thinking(more) => {
+                heard.thinking.push_str(&more);
+                self.writing(turn, true, &heard.thinking[heard.thought..], false);
             }
-            Piece::Thinking(text) => {
-                heard.thinking.push_str(&text);
-                self.lines.emit(Event::Thinking(text));
+            Piece::Text(more) => {
+                self.think(turn, heard)?;
+                heard.text.push_str(&more);
+                self.writing(turn, false, &heard.text, false);
             }
         }
+        Ok(())
+    }
+
+    fn think(&mut self, turn: Uuid, heard: &mut Heard) -> Result<(), String> {
+        let thought = heard.thinking[heard.thought..].trim().to_string();
+        heard.thought = heard.thinking.len();
+        if thought.is_empty() {
+            return Ok(());
+        }
+        self.writing(turn, true, &thought, true);
+        self.item(turn, Item::Thought { text: thought })
+    }
+
+    /// Settles what was said, whole or cut short.
+    fn say(&mut self, turn: Uuid, heard: &Heard, provider: &Provider) -> Result<(), String> {
+        let text = heard.text.trim().to_string();
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.writing(turn, false, &text, true);
+        self.item(turn, Item::Said { text, model: provider.model.clone() })
     }
 }
 
-/// The share of a prompt that would have fit, from a provider's refusal of
-/// it as too long: Anthropic's "N tokens > M maximum", OpenAI's "maximum
-/// context length is M tokens ... resulted in N tokens".
+fn failed(why: impl Into<String>) -> Ended {
+    (Outcome::Failed, Some(why.into()), None)
+}
+
+fn kept(result: &str) -> Detail {
+    let clipped = result.len() > TOOL_RESULT_CAP;
+    Detail::Text { text: truncate(result, TOOL_RESULT_CAP), clipped }
+}
+
+fn title(name: &str, args: &Value) -> String {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+    let about = ["query", "path", "url", "code"].map(arg);
+    let about = about.iter().find(|about| !about.is_empty());
+    let about = about
+        .and_then(|about| about.lines().next())
+        .unwrap_or_default();
+    match name {
+        "move" => format!("{about} → {}", arg("to")),
+        _ => about.to_string(),
+    }
+}
+
+/// The share of a prompt that would have fit, from Anthropic's refusal of
+/// it as too long: "prompt is too long: N tokens > M maximum".
 fn overflow(err: &str) -> Option<f64> {
-    let numbers = |s: &str| -> Vec<f64> {
-        s.split(|c: char| !c.is_ascii_digit())
-            .filter_map(|n| n.parse().ok())
-            .collect()
-    };
-    let (sent, most) = if let Some(at) = err.find("prompt is too long") {
-        let n = numbers(&err[at..]);
-        (*n.first()?, *n.get(1)?)
-    } else {
-        let n = numbers(&err[err.find("maximum context length is")?..]);
-        (*n.get(1)?, *n.first()?)
-    };
+    let said = &err[err.find("prompt is too long")?..];
+    let mut numbers = said
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse::<f64>().ok());
+    let (sent, most) = (numbers.next()?, numbers.next()?);
     (sent > most && most > 0.0).then(|| most / sent)
-}
-
-/// Has the provider make the picture `call` asks for, and keeps it.
-fn draw(
-    client: &reqwest::Client, rt: &Runtime, tools: &mut dyn Tools, provider: &Provider,
-    model: &str, call: &Call,
-) -> ToolOutcome {
-    let prompt = call.args["prompt"].as_str().unwrap_or_default();
-    let kept = rt
-        .block_on(images::generate(client, provider, model, prompt))
-        .and_then(|(ext, bytes)| tools.keep(&picture_name(&ext), &bytes));
-    match kept {
-        Ok(path) => ToolOutcome::ok(path),
-        Err(e) => ToolOutcome::err(e),
-    }
-}
-
-/// The line for a message of the user's and what it attached.
-fn said(user: &str, text: String, mentions: Vec<Mention>) -> Entry {
-    let mut entry = Entry::user(user, text);
-    if let Body::User { mentions: attached, .. } = &mut entry.body {
-        *attached = mentions;
-    }
-    entry
-}
-
-/// Keeps each file the provider made beside the chat: its path becomes
-/// the result of the call that made it, and it is shown under the reply.
-fn keep_made(tools: &mut dyn Tools, completion: &mut wire::Completion) {
-    for made in &mut completion.served {
-        let Some((ext, bytes)) = made.file.take() else { continue };
-        match tools.keep(&picture_name(&ext), &bytes) {
-            Ok(path) => {
-                completion.text.push_str(&format!("\n\n![]({path})"));
-                made.result = path;
-            }
-            Err(e) => made.result = format!("the picture could not be kept: {e}"),
-        }
-    }
-}
-
-/// A name for a picture made now.
-fn picture_name(ext: &str) -> String {
-    format!("picture_{}.{ext}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"))
-}
-
-/// The reply line for what a completion said, whole or cut short.
-fn reply(user: &str, provider: &Provider, said: &wire::Completion, cut_short: bool) -> Entry {
-    let mut entry = Entry::assistant(user, said.text.trim(), provider.selection(), said.usage);
-    if let Body::Assistant { thinking, interrupted, .. } = &mut entry.body {
-        *thinking = said.thinking.trim().to_string();
-        *interrupted = cut_short;
-    }
-    entry
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use lb_rs::model::thread::Buffer;
+    use tokio::sync::mpsc::UnboundedSender;
 
     use super::*;
+    use crate::mock::{self, sse, sse_call, sse_calls, sse_text};
+    use crate::wire::ToolSchema;
+    use crate::wire::anthropic::OUT_OF_ROOM;
 
     #[test]
     fn a_prompt_too_long_says_how_much_fits() {
-        let anthropic = "400 Bad Request: prompt is too long: 1018035 tokens > 1000000 maximum";
-        assert!((overflow(anthropic).unwrap() - 1_000_000.0 / 1_018_035.0).abs() < 1e-9);
-        let openai = "This model's maximum context length is 128000 tokens. However, your messages resulted in 160000 tokens.";
-        assert!((overflow(openai).unwrap() - 0.8).abs() < 1e-9);
+        let refused = "400 Bad Request: prompt is too long: 1018035 tokens > 1000000 maximum";
+        assert!((overflow(refused).unwrap() - 1_000_000.0 / 1_018_035.0).abs() < 1e-9);
         assert_eq!(overflow("429 Too Many Requests"), None);
     }
-    use crate::mock::{self, sse_call, sse_text};
-    use crate::provider::Kind;
-    use crate::store::MemStore;
-    use crate::tools::NoTools;
-    use crate::wire::ToolSchema;
 
-    fn driver(store: MemStore, tools: impl Tools + 'static, base_url: String) -> Driver {
-        let config = Config {
-            user: "u".into(),
-            working_dir: "/".into(),
-            provider: Box::new(move || {
-                Ok(Provider {
-                    name: "mock".into(),
-                    display_name: None,
-                    needs_key: false,
-                    kind: Kind::OpenAi,
-                    base_url: base_url.clone(),
-                    api_key: None,
-                    model: "m".into(),
-                    effort: None,
-                })
-            }),
-            window: |_| None,
-        };
-        Driver::spawn(store, tools, config, || {})
+    #[derive(Clone, Default)]
+    struct MemStore(Arc<Mutex<Buffer>>);
+
+    impl MemStore {
+        fn buffer(&self) -> Buffer {
+            self.0.lock().unwrap().clone()
+        }
     }
 
-    fn wait_for(driver: &Driver, done: impl Fn(&[Event]) -> bool) -> Vec<Event> {
-        let start = Instant::now();
-        let mut events = Vec::new();
-        while start.elapsed() < Duration::from_secs(10) {
-            events.extend(driver.poll());
-            if done(&events) {
-                return events;
+    impl Store for MemStore {
+        fn load(&self) -> Result<Buffer, String> {
+            Ok(self.buffer())
+        }
+
+        fn append(&self, line: &Line) -> Result<(), String> {
+            self.0.lock().unwrap().push(line.clone());
+            Ok(())
+        }
+    }
+
+    struct Hosted {
+        commands: UnboundedSender<Command>,
+        events: Receiver<Event>,
+        store: MemStore,
+        host: JoinHandle<Result<(), String>>,
+    }
+
+    fn hosted(tools: impl Tools + Send + 'static, provider: Provider) -> Hosted {
+        hosted_on(MemStore::default(), tools, provider)
+    }
+
+    fn hosted_on(
+        store: MemStore, tools: impl Tools + Send + 'static, provider: Provider,
+    ) -> Hosted {
+        let (commands, asked) = unbounded_channel();
+        let (said, events) = channel();
+        let kept = store.clone();
+        let host = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let config = Config {
+                user: "u".into(),
+                device: "d".into(),
+                working_dir: "/".into(),
+                provider: Box::new(move |_, _| Ok(provider.clone())),
+            };
+            let mut on_event = |event| {
+                let _ = said.send(event);
+            };
+            let mut worker =
+                Worker::new(&rt, Box::new(kept), Box::new(tools), config, &mut on_event);
+            worker.run(asked)
+        });
+        Hosted { commands, events, store, host }
+    }
+
+    impl Hosted {
+        fn send(&self, prompt: &str) {
+            let prompt = prompt.to_string();
+            self.tell(Command::Send { prompt, model: None, effort: None, permission_mode: None });
+        }
+
+        fn tell(&self, command: Command) {
+            self.commands.send(command).unwrap();
+        }
+
+        fn until(&self, found: impl Fn(&Event) -> bool) -> Event {
+            loop {
+                let event = self
+                    .events
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("timed out");
+                if found(&event) {
+                    return event;
+                }
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
-        panic!("timed out: {events:?}");
+
+        fn ended(&self) -> Uuid {
+            let ended =
+                |event: &Event| matches!(event, Event::Line(Line { body: Body::End { .. }, .. }));
+            match self.until(ended) {
+                Event::Line(Line { body: Body::End { turn, .. }, .. }) => turn,
+                _ => unreachable!(),
+            }
+        }
+
+        fn settle(self) -> (Buffer, Vec<Event>) {
+            self.tell(Command::Settle);
+            self.host.join().unwrap().unwrap();
+            (self.store.buffer(), self.events.try_iter().collect())
+        }
     }
 
-    fn wait_for_run(driver: &Driver) -> Vec<Event> {
-        wait_for(driver, |events| events.contains(&Event::RunEnded))
+    fn run(tools: impl Tools + Send + 'static, replies: Vec<String>) -> (Buffer, Receiver<String>) {
+        let (url, bodies) = mock::serve(replies);
+        let hosted = hosted(tools, Provider::at(&url, "m"));
+        hosted.send("go");
+        (hosted.settle().0, bodies)
     }
 
-    fn kinds(chat: &Chat) -> Vec<&str> {
-        chat.entries
-            .iter()
-            .map(|e| match &e.body {
-                Body::User { .. } => "user",
-                Body::Assistant { .. } => "assistant",
-                Body::Tool { .. } => "tool",
-                Body::Error { .. } => "error",
-                _ => "other",
-            })
+    fn kinds(thread: &Buffer) -> Vec<&'static str> {
+        let kind = |line: &Line| match &line.body {
+            Body::Session { .. } => "session",
+            Body::Start { .. } => "start",
+            Body::Delivered { .. } => "delivered",
+            Body::Rewind { .. } => "rewind",
+            Body::Item { item: Item::Thought { .. }, .. } => "thought",
+            Body::Item { item: Item::Said { .. }, .. } => "said",
+            Body::Item { item: Item::Call { .. }, .. } => "call",
+            Body::Item { item: Item::Result { .. }, .. } => "result",
+            Body::End { outcome: Outcome::Done, .. } => "done",
+            Body::End { outcome: Outcome::Failed, .. } => "failed",
+            Body::End { outcome: Outcome::Stopped, reason: Some(EndReason::Steered), .. } => {
+                "steered"
+            }
+            Body::End { outcome: Outcome::Stopped, .. } => "stopped",
+            _ => "other",
+        };
+        thread.lines().map(kind).collect()
+    }
+
+    fn said(thread: &Buffer) -> Vec<&str> {
+        let said = |line| match line {
+            &Line { body: Body::Item { item: Item::Said { ref text, .. }, .. }, .. } => {
+                Some(text.as_str())
+            }
+            _ => None,
+        };
+        thread.lines().filter_map(said).collect()
+    }
+
+    fn results(thread: &Buffer) -> Vec<(&str, bool)> {
+        let result = |line| match line {
+            &Line {
+                body:
+                    Body::Item {
+                        item: Item::Result { ok, detail: Detail::Text { ref text, .. }, .. },
+                        ..
+                    },
+                ..
+            } => Some((text.as_str(), ok)),
+            _ => None,
+        };
+        thread.lines().filter_map(result).collect()
+    }
+
+    fn why(thread: &Buffer) -> &str {
+        let why = |line| match line {
+            &Line { body: Body::End { ref detail, .. }, .. } => detail.as_deref(),
+            _ => None,
+        };
+        thread.lines().find_map(why).unwrap_or_default()
+    }
+
+    fn sent(bodies: &Receiver<String>) -> Vec<Value> {
+        bodies
+            .try_iter()
+            .map(|body| serde_json::from_str(&body).unwrap())
             .collect()
-    }
-
-    /// Says it is offline.
-    struct Cut;
-
-    impl Tools for Cut {
-        fn schemas(&self) -> Vec<ToolSchema> {
-            Vec::new()
-        }
-
-        fn call(&mut self, _call: &Call) -> ToolOutcome {
-            ToolOutcome::err("unknown")
-        }
-
-        fn offline(&self) -> bool {
-            true
-        }
-    }
-
-    /// The model is told when the device is offline, so a model on the
-    /// device does not reach for the web.
-    #[test]
-    fn an_offline_device_is_said_in_the_prompt() {
-        let store = MemStore::default();
-        let (url, bodies) = mock::serve(vec![sse_text("ok")]);
-        let d = driver(store.clone(), Cut, url);
-        d.send(Cmd::Say { text: "hi".into(), mentions: vec![] });
-        wait_for_run(&d);
-        let sent: serde_json::Value = serde_json::from_str(&bodies.recv().unwrap()).unwrap();
-        let system = sent["messages"][0]["content"].as_str().unwrap();
-        assert!(
-            system.ends_with(OFFLINE.trim_start()) || system.contains("offline right now"),
-            "{system}"
-        );
     }
 
     /// `echo` answers; `wall` aborts.
@@ -761,52 +801,6 @@ mod tests {
         }
     }
 
-    /// Keeps what it is handed and says where.
-    struct Shelves(Kept);
-    /// Names and bytes, in the order they were kept.
-    type Kept = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
-
-    impl Tools for Shelves {
-        fn schemas(&self) -> Vec<ToolSchema> {
-            Vec::new()
-        }
-
-        fn call(&mut self, _call: &Call) -> ToolOutcome {
-            ToolOutcome::err("unknown")
-        }
-
-        fn keep(&mut self, name: &str, bytes: &[u8]) -> Result<String, String> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((name.to_string(), bytes.to_vec()));
-            Ok(format!("/imports/{name}"))
-        }
-    }
-
-    /// A picture the provider made is kept as a file, named on its tool
-    /// line, and shown under the reply.
-    #[test]
-    fn a_picture_the_provider_made_is_kept_and_shown() {
-        let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let made = wire::Served {
-            name: images::NAME.into(),
-            args: json!({ "prompt": "a red circle" }),
-            result: String::new(),
-            echo: None,
-            file: Some(("png".into(), vec![0, 1, 2])),
-        };
-        let mut said =
-            wire::Completion { text: "Here.".into(), served: vec![made], ..Default::default() };
-        keep_made(&mut Shelves(kept.clone()), &mut said);
-
-        let kept = kept.lock().unwrap();
-        let (name, bytes) = &kept[0];
-        assert!(name.starts_with("picture_") && name.ends_with(".png") && bytes == &[0, 1, 2]);
-        assert_eq!(said.served[0].result, format!("/imports/{name}"));
-        assert_eq!(said.text, format!("Here.\n\n![](/imports/{name})"));
-    }
-
     /// Reads say how many reads there have been.
     struct Shelf(usize);
 
@@ -821,148 +815,100 @@ mod tests {
         }
     }
 
-    fn attached() -> Vec<Mention> {
-        vec![Mention { path: "/a.md".into(), id: None }]
-    }
-
-    /// An attached note is read once, when its message is sent, and that
-    /// reading is what the model keeps: the next request starts as this one.
-    #[test]
-    fn an_attached_note_is_read_when_its_message_is_sent() {
-        let store = MemStore::default();
-        let (url, bodies) = mock::serve(vec![sse_text("seen"), sse_text("still")]);
-        let d = driver(store.clone(), Shelf(0), url);
-        d.send(Cmd::Say { text: "look".into(), mentions: attached() });
-        wait_for_run(&d);
-        d.send(Cmd::Say { text: "more".into(), mentions: vec![] });
-        wait_for_run(&d);
-
-        assert_eq!(kinds(&store.chat()), ["user", "tool", "assistant", "user", "assistant"]);
-        let sent: Vec<serde_json::Value> = bodies
-            .try_iter()
-            .map(|body| serde_json::from_str(&body).unwrap())
-            .collect();
-        let first = sent[0]["messages"].as_array().unwrap();
-        assert_eq!(first.last().unwrap()["content"], "/a.md v1");
-        assert_eq!(sent[1]["messages"].as_array().unwrap()[..first.len()], first[..]);
-    }
-
-    #[test]
-    fn a_message_run_again_reads_its_note_again() {
-        let store = MemStore::default();
-        let d = driver(store.clone(), Shelf(0), mock::serve(vec![sse_text("a"), sse_text("b")]).0);
-        d.send(Cmd::Say { text: "look".into(), mentions: attached() });
-        wait_for_run(&d);
-        d.send(Cmd::Regenerate);
-        wait_for_run(&d);
-
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "tool", "assistant"]);
-        assert!(matches!(&chat.entries[1].body, Body::Tool { result, .. } if result == "/a.md v2"));
-    }
-
     #[test]
     fn a_turn_settles_the_question_and_the_reply() {
-        let store = MemStore::default();
-        let d = driver(store.clone(), NoTools, mock::serve_once(&sse_text("hi there")));
-        d.send(Cmd::Say { text: "hello".into(), mentions: vec![] });
-        let events = wait_for_run(&d);
-        assert!(events.contains(&Event::Delta("hi there".into())));
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "assistant"]);
-        assert_eq!(chat.entries[1].text(), "hi there");
-        assert!(!d.busy());
+        let hosted = hosted(Shelf(0), Provider::at(&mock::serve_once(&sse_text("hi there")), "m"));
+        hosted.send("hello");
+        let (thread, events) = hosted.settle();
+        assert_eq!(kinds(&thread), ["session", "start", "delivered", "said", "done"]);
+        assert_eq!(said(&thread), ["hi there"]);
+        let session = thread.session().unwrap();
+        assert_eq!((session.harness, session.by, session.cwd), (HARNESS, "u", "/"));
+        let turn = thread.turns()[0].id;
+        let writing =
+            |done| Event::Writing(Writing { turn, thinking: false, text: "hi there".into(), done });
+        assert!(events.contains(&writing(false)) && events.contains(&writing(true)));
     }
 
     #[test]
     fn tool_calls_loop_until_the_model_stops_calling() {
-        let store = MemStore::default();
-        let (url, bodies) =
-            mock::serve(vec![sse_call("echo", "{\"text\":\"x\"}"), sse_text("done")]);
-        let d = driver(store.clone(), Mock, url);
-        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
-        let events = wait_for_run(&d);
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, Event::ToolStarted(c) if c.name == "echo"))
+        let replies = vec![sse_call("echo", "{\"text\":\"x\"}"), sse_text("done")];
+        let (thread, bodies) = run(Mock, replies);
+        assert_eq!(
+            kinds(&thread),
+            ["session", "start", "delivered", "call", "result", "said", "done"]
         );
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "assistant", "tool", "assistant"]);
-        assert_eq!(chat.entries[2].text(), "echo:x");
+        assert_eq!(results(&thread), [("echo:x", true)]);
 
-        let second: serde_json::Value =
-            serde_json::from_str(&bodies.iter().nth(1).unwrap()).unwrap();
-        let roles: Vec<_> = second["messages"]
+        let second = &sent(&bodies)[1]["messages"];
+        let roles: Vec<_> = second
             .as_array()
             .unwrap()
             .iter()
             .map(|m| m["role"].as_str().unwrap())
             .collect();
-        assert_eq!(roles, ["system", "user", "assistant", "tool"]);
-        assert_eq!(second["messages"][3]["content"], "echo:x");
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert_eq!(second[2]["content"][0]["content"][0]["text"], "echo:x");
+    }
+
+    /// Calls a reply made together go back together, and the reply after
+    /// them is a message of its own, whether or not it said anything.
+    #[test]
+    fn each_reply_keeps_its_own_calls() {
+        let echo = |text: &str| format!("{{\"text\":\"{text}\"}}");
+        let together = sse_calls("looking", &[("echo", &echo("a")), ("echo", &echo("b"))]);
+        let replies = vec![together, sse_call("echo", &echo("c")), sse_text("done")];
+        let (thread, bodies) = run(Mock, replies);
+        let turn = ["call", "call", "result", "result", "call", "result", "said", "done"];
+        assert_eq!(kinds(&thread)[3..], ["said"].into_iter().chain(turn).collect::<Vec<_>>());
+
+        let third = &sent(&bodies)[2]["messages"];
+        let blocks = |at: usize| third[at]["content"].as_array().unwrap().len();
+        assert_eq!(third.as_array().unwrap().len(), 5);
+        assert_eq!((blocks(1), blocks(2), blocks(3), blocks(4)), (3, 2, 1, 1));
+        assert_eq!(third[1]["content"][0]["text"], "looking");
+        assert_eq!(third[3]["content"][0]["input"]["text"], "c");
     }
 
     #[test]
-    fn an_abort_ends_the_run_with_an_error_and_no_further_completion() {
-        let store = MemStore::default();
-        let (url, bodies) = mock::serve(vec![sse_call("wall", "{}")]);
-        let d = driver(store.clone(), Mock, url);
-        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
-        wait_for_run(&d);
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "assistant", "error"]);
-        assert!(chat.entries[2].text().contains("blocked"));
+    fn an_abort_fails_the_turn_and_asks_nothing_more() {
+        let (thread, bodies) = run(Mock, vec![sse_call("wall", "{}")]);
+        assert_eq!(kinds(&thread), ["session", "start", "delivered", "call", "failed"]);
+        assert!(why(&thread).contains("blocked"));
         assert_eq!(bodies.try_iter().count(), 1);
     }
 
     /// A call that answered the same twice is not run a third time; made a
-    /// fourth time, it ends the run.
+    /// fourth time, it ends the turn.
     #[test]
-    fn a_call_repeated_to_the_same_answer_is_refused_and_then_ends_the_run() {
-        let store = MemStore::default();
+    fn a_call_repeated_to_the_same_answer_is_refused_and_then_ends_the_turn() {
         let call = || sse_call("echo", "{\"text\":\"x\"}");
-        let (url, bodies) = mock::serve(vec![call(), call(), call(), call(), sse_text("never")]);
-        let d = driver(store.clone(), Mock, url);
-        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
-        wait_for_run(&d);
-
-        let chat = store.chat();
-        let turns = ["assistant", "tool", "assistant", "tool", "assistant", "tool"];
-        assert_eq!(kinds(&chat)[1..7], turns);
-        assert_eq!(kinds(&chat)[7..], ["assistant", "error"]);
-        assert_eq!((chat.entries[2].text(), chat.entries[4].text()), ("echo:x", "echo:x"));
-        assert!(
-            matches!(&chat.entries[6].body, Body::Tool { result, ok: false, .. } if result == REPEATED)
-        );
-        assert!(chat.entries[8].text().starts_with("stopped: echo"));
+        let replies = vec![call(), call(), call(), call(), sse_text("never")];
+        let (thread, bodies) = run(Mock, replies);
+        let round = ["call", "result"];
+        assert_eq!(kinds(&thread)[3..], [&round[..], &round, &round, &["call", "failed"]].concat());
+        assert_eq!(results(&thread), [("echo:x", true), ("echo:x", true), (REPEATED, false)]);
+        assert!(why(&thread).starts_with("stopped: echo"));
         assert_eq!(bodies.try_iter().count(), 4);
     }
 
     #[test]
     fn a_call_made_again_that_answers_differently_is_not_a_repeat() {
-        let store = MemStore::default();
         let read = || sse_call("read", "{\"path\":\"/a.md\"}");
-        let (url, _) = mock::serve(vec![read(), read(), read(), read(), sse_text("done")]);
-        let d = driver(store.clone(), Shelf(0), url);
-        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
-        wait_for_run(&d);
-
-        let chat = store.chat();
-        assert_eq!(chat.entries.last().unwrap().text(), "done");
-        assert!(
-            matches!(&chat.entries[8].body, Body::Tool { result, ok: true, .. } if result == "/a.md v4")
-        );
+        let replies = vec![read(), read(), read(), read(), sse_text("done")];
+        let (thread, _) = run(Shelf(0), replies);
+        assert_eq!(said(&thread), ["done"]);
+        assert_eq!(results(&thread)[3], ("/a.md v4", true));
     }
 
-    /// Nothing holds the driver any more: a tab navigated away, an app
-    /// closing. The call in flight finishes and the run ends there, before
-    /// the next call and before another request.
+    /// Nothing holds the host any more: an app closing. The call in flight
+    /// finishes and the turn ends there, before the next call and before
+    /// another request.
     #[test]
-    fn a_dropped_driver_ends_its_run() {
+    fn a_closed_channel_ends_the_turn() {
         struct Gated {
-            gate: std::sync::mpsc::Receiver<()>,
-            calls: Arc<std::sync::atomic::AtomicUsize>,
+            gate: Receiver<()>,
+            calls: Arc<AtomicUsize>,
         }
         impl Tools for Gated {
             fn schemas(&self) -> Vec<ToolSchema> {
@@ -975,135 +921,53 @@ mod tests {
                 ToolOutcome::ok("did it")
             }
         }
-        let two_calls = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-            data: {\"choices\":[{\"delta\":{\"tool_calls\":[\
-            {\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}},\
-            {\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]}}]}\n\n\
-            data: [DONE]\n\n"
-            .to_string();
-        let store = MemStore::default();
+        let two_calls = sse_calls("", &[("echo", "{}"), ("echo", "{}")]);
         let (url, bodies) = mock::serve(vec![two_calls, sse_text("never asked for")]);
-        let (release, gate) = std::sync::mpsc::channel();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let d = driver(store.clone(), Gated { gate, calls: calls.clone() }, url);
-        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
-        wait_for(&d, |e| e.iter().any(|e| matches!(e, Event::ToolStarted(_))));
-        drop(d);
+        let (release, gate) = channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hosted = hosted(Gated { gate, calls: calls.clone() }, Provider::at(&url, "m"));
+        hosted.send("go");
+        hosted.until(|event| {
+            matches!(
+                event,
+                Event::Line(Line { body: Body::Item { item: Item::Call { .. }, .. }, .. })
+            )
+        });
+        let Hosted { commands, store, host, .. } = hosted;
+        drop(commands);
         release.send(()).unwrap();
+        host.join().unwrap().unwrap();
 
-        let start = Instant::now();
-        while kinds(&store.chat()).len() < 3 {
-            assert!(start.elapsed() < Duration::from_secs(10), "the call in flight never settled");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(kinds(&store.chat()), ["user", "assistant", "tool"]);
+        let thread = store.buffer();
+        assert_eq!(kinds(&thread)[3..], ["call", "call", "result", "stopped"]);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the second call never ran");
         assert_eq!(bodies.try_iter().count(), 1, "and nothing more was asked of the provider");
     }
 
-    /// What a provider attaches to a tool call (Gemini's thought signature)
-    /// stays on the tool line and goes back with the call on the next
-    /// request; another provider never sees it.
+    /// A provider resolved with an effort asks Claude to think, keeps what
+    /// it thought with the call, and hands it back in front of the call when
+    /// the result goes. What it showed of its thinking is a line of its own.
     #[test]
-    fn what_a_provider_attaches_to_a_call_returns_with_it() {
-        let signed =
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-            data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\
-            \"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}},\
-            \"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\\\"x\\\"}\"}}]}}]}\n\n\
-            data: [DONE]\n\n"
-                .to_string();
-        let store = MemStore::default();
-        let (url, bodies) = mock::serve(vec![signed, sse_text("ok")]);
-        let d = driver(store.clone(), Mock, url);
-        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
-        wait_for_run(&d);
+    fn a_thinking_turn_hands_its_thinking_back() {
+        let thought = sse(&[
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "", "signature": "" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "hm" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "SIG" } }),
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "tool_use", "id": "t1", "name": "echo" } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "input_json_delta", "partial_json": "{\"text\":\"x\"}" } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let (url, bodies) = mock::serve(vec![thought, sse_text("ok")]);
+        let provider = Provider { effort: Some("on".into()), ..Provider::at(&url, "m") };
+        let hosted = hosted(Mock, provider);
+        hosted.send("go");
+        let (thread, events) = hosted.settle();
 
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "assistant", "tool", "assistant"]);
-        let line = chat.entries[2].to_json_line();
-        assert!(line.contains("\"thought_signature\":\"SIG\""), "{line}");
-        let sent: Vec<String> = bodies.try_iter().collect();
-        assert!(!sent[0].contains("SIG"));
-        assert!(
-            sent[1].contains("\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}}"),
-            "{}",
-            sent[1]
-        );
-
-        // The same transcript, folded for a different provider.
-        let turns = context::turns(&chat, "u", None, &mut |_, _| None);
-        let req = Request { turns, ..Default::default() };
-        let other = Provider {
-            name: "other".into(),
-            display_name: None,
-            needs_key: false,
-            kind: Kind::OpenAi,
-            base_url: String::new(),
-            api_key: None,
-            model: "m".into(),
-            effort: None,
-        };
-        assert!(!wire::openai::body(&other, &req).to_string().contains("SIG"));
-    }
-
-    /// A provider resolved with an effort asks Claude to think, keeps what it
-    /// thought on the tool line, and hands it back in front of the call when
-    /// the result goes.
-    #[test]
-    fn a_thinking_run_hands_its_thinking_back() {
-        let thought = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-            data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
-            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}\n\n\
-            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG\"}}\n\n\
-            data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"echo\"}}\n\n\
-            data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\":\\\"x\\\"}\"}}\n\n\
-            data: {\"type\":\"message_stop\"}\n\n"
-            .to_string();
-        let done = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-            data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n\
-            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n\
-            data: {\"type\":\"message_stop\"}\n\n"
-            .to_string();
-        let store = MemStore::default();
-        let (url, bodies) = mock::serve(vec![thought, done]);
-        let config = Config {
-            user: "u".into(),
-            working_dir: "/".into(),
-            provider: Box::new(move || {
-                Ok(Provider {
-                    name: "claude".into(),
-                    display_name: None,
-                    needs_key: false,
-                    kind: Kind::Anthropic,
-                    base_url: url.clone(),
-                    api_key: Some("k".into()),
-                    model: "m".into(),
-                    effort: Some("on".into()),
-                })
-            }),
-            window: |_| None,
-        };
-        let d = Driver::spawn(store.clone(), Mock, config, || {});
-        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
-        assert!(wait_for_run(&d).contains(&Event::Thinking("hm".into())));
-
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "assistant", "tool", "assistant"]);
-        assert!(
-            chat.entries[2]
-                .to_json_line()
-                .contains("\"signature\":\"SIG\"")
-        );
-        // What it showed of its thinking is on the reply it led to.
-        assert!(
-            matches!(&chat.entries[1].body, Body::Assistant { thinking, .. } if thinking == "hm")
-        );
-        let sent: Vec<serde_json::Value> = bodies
-            .try_iter()
-            .map(|body| serde_json::from_str(&body).unwrap())
-            .collect();
+        assert_eq!(kinds(&thread)[3..], ["thought", "call", "result", "said", "done"]);
+        let turn = thread.turns()[0].id;
+        let thinking = Writing { turn, thinking: true, text: "hm".into(), done: true };
+        assert!(events.contains(&Event::Writing(thinking)));
+        let sent = sent(&bodies);
         assert_eq!(sent[0]["thinking"]["type"], "enabled");
         assert_eq!(
             sent[1]["messages"][1]["content"][0],
@@ -1116,141 +980,161 @@ mod tests {
     /// mid-argument, does not run. Unlisted, Claude gets the room thinking needs.
     #[test]
     fn a_reply_out_of_room_says_so() {
-        let cut = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-            data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"echo\"}}\n\n\
-            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\":\\\"x\"}}\n\n\
-            data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":64000}}\n\n\
-            data: {\"type\":\"message_stop\"}\n\n"
-            .to_string();
-        let store = MemStore::default();
-        let (url, bodies) = mock::serve(vec![cut]);
-        let config = Config {
-            user: "u".into(),
-            working_dir: "/".into(),
-            provider: Box::new(move || {
-                Ok(Provider {
-                    name: "claude".into(),
-                    display_name: None,
-                    needs_key: false,
-                    kind: Kind::Anthropic,
-                    base_url: url.clone(),
-                    api_key: Some("k".into()),
-                    model: "m".into(),
-                    effort: None,
-                })
-            }),
-            window: |_| None,
-        };
-        let d = Driver::spawn(store.clone(), Mock, config, || {});
-        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
-        wait_for_run(&d);
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "assistant", "error"]);
-        assert!(chat.entries[2].text().contains("ran out of room"));
-        let sent: serde_json::Value = serde_json::from_str(&bodies.recv().unwrap()).unwrap();
-        assert_eq!(sent["max_tokens"], 64_000);
+        let cut = sse(&[
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "t1", "name": "echo" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"text\":\"x" } }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "max_tokens" } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let (thread, bodies) = run(Mock, vec![cut]);
+        assert_eq!(kinds(&thread)[3..], ["failed"]);
+        assert_eq!(why(&thread), OUT_OF_ROOM);
+        assert_eq!(sent(&bodies)[0]["max_tokens"], 64_000);
     }
 
     /// Replies settle without the whitespace models pad them with; a reply
-    /// that was only padding around a tool call settles empty.
+    /// that was only padding around a tool call settles nothing.
     #[test]
     fn replies_settle_trimmed() {
-        let store = MemStore::default();
-        let padded_call = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-            data: {\"choices\":[{\"delta\":{\"content\":\"  \"}}]}\n\n\
-            data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]}}]}\n\n\
-            data: [DONE]\n\n"
-            .to_string();
-        let (url, _) = mock::serve(vec![padded_call, sse_text("  42\n")]);
-        let d = driver(store.clone(), Mock, url);
-        d.send(Cmd::Say { text: "go".into(), mentions: vec![] });
-        wait_for_run(&d);
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "assistant", "tool", "assistant"]);
-        assert_eq!((chat.entries[1].text(), chat.entries[3].text()), ("", "42"));
+        let padded_call = sse_calls("  ", &[("echo", "{}")]);
+        let (thread, _) = run(Mock, vec![padded_call, sse_text("  42\n")]);
+        assert_eq!(kinds(&thread)[3..], ["call", "result", "said", "done"]);
+        assert_eq!(said(&thread), ["42"]);
     }
 
     #[test]
-    fn a_provider_error_settles_as_an_error_line() {
-        let store = MemStore::default();
-        let d = driver(
-            store.clone(),
-            NoTools,
-            mock::serve_once(
-                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\nConnection: close\r\n\r\nno key",
-            ),
-        );
-        d.send(Cmd::Say { text: "hello".into(), mentions: vec![] });
-        wait_for_run(&d);
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "error"]);
-        assert!(chat.entries[1].text().contains("401"));
+    fn a_provider_error_fails_the_turn() {
+        let refused =
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\nConnection: close\r\n\r\nno key";
+        let (thread, _) = run(Shelf(0), vec![refused.to_string()]);
+        assert_eq!(kinds(&thread)[3..], ["failed"]);
+        assert!(why(&thread).contains("401"));
+    }
+
+    /// A picture a message embeds is read once, when the message is taken
+    /// up, and that reading is what the model keeps: the next request starts
+    /// as this one.
+    #[test]
+    fn an_embedded_picture_is_read_when_its_message_is_taken_up() {
+        let (url, bodies) = mock::serve(vec![sse_text("seen"), sse_text("still")]);
+        let hosted = hosted(Shelf(0), Provider::at(&url, "m"));
+        hosted.send("look ![](imports/a%20b.png) and ![](https://x.test/c.png)");
+        hosted.send("more");
+        let (thread, _) = hosted.settle();
+
+        assert_eq!(results(&thread), [("/imports/a b.png v1", true)]);
+        let sent = sent(&bodies);
+        let first = sent[0]["messages"].as_array().unwrap();
+        assert_eq!(first.len(), 3);
+        assert_eq!(sent[1]["messages"].as_array().unwrap()[..3], first[..]);
+    }
+
+    /// A message sent in an earlier one's place sets that one and all after
+    /// it aside: the model is asked as if they had never been.
+    #[test]
+    fn a_message_sent_again_takes_the_place_of_the_first() {
+        let (url, bodies) = mock::serve(vec![sse_text("one"), sse_text("two")]);
+        let hosted = hosted(Shelf(0), Provider::at(&url, "m"));
+        hosted.send("first");
+        let first = hosted.ended();
+        hosted.tell(Command::Rewind(first));
+        hosted.send("edited");
+        let (thread, _) = hosted.settle();
+
+        let prompts: Vec<&str> = thread.turns().iter().map(|turn| turn.prompt).collect();
+        assert_eq!(prompts, ["edited"]);
+        assert!(kinds(&thread).contains(&"rewind"));
+        let again = &sent(&bodies)[1]["messages"];
+        assert_eq!(again.as_array().unwrap().len(), 1);
+        assert_eq!(again[0]["content"], "edited");
+    }
+
+    fn part() -> String {
+        let said = json!({ "type": "text_delta", "text": "part" });
+        sse(&[json!({ "type": "content_block_delta", "index": 0, "delta": said })])
+    }
+
+    fn writing(event: &Event) -> bool {
+        matches!(event, Event::Writing(_))
     }
 
     #[test]
-    fn edit_truncates_and_reruns_from_that_point() {
-        let store = MemStore::default();
-        let (url, _) = mock::serve(vec![sse_text("one"), sse_text("two")]);
-        let d = driver(store.clone(), NoTools, url);
-        d.send(Cmd::Say { text: "first".into(), mentions: vec![] });
-        wait_for_run(&d);
-        let first_id = store.chat().entries[0].id;
-        d.send(Cmd::Edit { id: first_id, text: "edited".into(), mentions: vec![] });
-        wait_for_run(&d);
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "assistant"]);
-        assert_eq!(chat.entries[0].text(), "edited");
-        assert_eq!(chat.entries[1].text(), "two");
+    fn stop_mid_stream_settles_what_was_said() {
+        let (url, _bodies, _release) = mock::serve_held(part(), vec![]);
+        let hosted = hosted(Shelf(0), Provider::at(&url, "m"));
+        hosted.send("hello");
+        hosted.until(writing);
+        hosted.tell(Command::Stop);
+        let (thread, _) = hosted.settle();
+        assert_eq!(kinds(&thread)[3..], ["said", "stopped"]);
+        assert_eq!(said(&thread), ["part"]);
     }
 
-    /// A turn stopped mid-reply goes on from there when resumed: the note
-    /// it attached is not read again, and the model is asked with the
-    /// partial reply in place.
+    /// A message sent while a turn runs waits for it. Sent now, it ends the
+    /// turn to take its place; unsent, it never runs.
     #[test]
-    fn a_resumed_turn_goes_on_from_where_it_stopped() {
-        let store = MemStore::default();
-        const PART: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-            data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n";
-        let (url, bodies, release) = mock::serve_held(PART, vec![sse_text("rest")]);
-        let d = driver(store.clone(), Shelf(0), url);
-        d.send(Cmd::Say { text: "look".into(), mentions: attached() });
-        wait_for(&d, |e| e.contains(&Event::Delta("part".into())));
-        d.send(Cmd::Stop);
-        wait_for_run(&d);
+    fn a_queued_message_waits_or_is_sent_now_or_is_unsent() {
+        let started =
+            |event: &Event| matches!(event, Event::Line(Line { body: Body::Start { .. }, .. }));
+        let (url, bodies, release) = mock::serve_held(part(), vec![sse_text("second")]);
+        let hosted = hosted(Shelf(0), Provider::at(&url, "m"));
+        hosted.send("first");
+        hosted.until(writing);
+        hosted.send("dropped");
+        let Event::Line(Line { body: Body::Start { turn: dropped, .. }, .. }) =
+            hosted.until(started)
+        else {
+            unreachable!()
+        };
+        hosted.tell(Command::Unsend(dropped));
+        hosted.send("second");
+        hosted.until(started);
+        hosted.tell(Command::SendNow);
+        hosted.ended();
         release.send(()).unwrap();
-        assert_eq!(kinds(&store.chat()), ["user", "tool", "assistant"]);
+        let (thread, _) = hosted.settle();
 
-        d.send(Cmd::Resume);
-        wait_for_run(&d);
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "tool", "assistant", "assistant"]);
-        assert!(
-            matches!(&chat.entries[2].body, Body::Assistant { text, interrupted: true, .. } if text == "part")
-        );
-        assert_eq!(chat.entries[3].text(), "rest");
-        let sent: Vec<serde_json::Value> = bodies
-            .try_iter()
-            .map(|body| serde_json::from_str(&body).unwrap())
+        let turns = thread.turns();
+        let ends: Vec<_> = turns
+            .iter()
+            .map(|turn| {
+                let end = turn.end.map(|(line, outcome)| {
+                    let reason = match &line.body {
+                        Body::End { reason, .. } => *reason,
+                        _ => None,
+                    };
+                    (outcome, reason)
+                });
+                (turn.prompt, end, turn.delivered.is_some())
+            })
             .collect();
-        let last = sent[1]["messages"].as_array().unwrap().last().unwrap();
-        assert_eq!((&last["role"], &last["content"]), (&json!("assistant"), &json!("part")));
+        let expected = [
+            ("first", Some((Outcome::Stopped, Some(EndReason::Steered))), true),
+            ("dropped", Some((Outcome::Stopped, None)), false),
+            ("second", Some((Outcome::Done, None)), true),
+        ];
+        assert_eq!(ends, expected);
+        assert_eq!(said(&thread), ["part", "second"]);
+        let asked = &sent(&bodies)[1]["messages"];
+        assert_eq!(asked.as_array().unwrap().len(), 3);
+        assert_eq!(asked[2]["content"], "second");
     }
 
     #[test]
-    fn stop_mid_stream_settles_the_partial_as_interrupted() {
+    fn another_agents_thread_is_refused() {
         let store = MemStore::default();
-        const SLOW: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-            data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n";
-        let url = mock::serve_split(SLOW, SLOW.len());
-        let d = driver(store.clone(), NoTools, url);
-        d.send(Cmd::Say { text: "hello".into(), mentions: vec![] });
-        wait_for(&d, |e| e.contains(&Event::Delta("part".into())));
-        d.send(Cmd::Stop);
-        wait_for_run(&d);
-        let chat = store.chat();
-        assert_eq!(kinds(&chat), ["user", "assistant"]);
-        assert!(
-            matches!(&chat.entries[1].body, Body::Assistant { text, interrupted: true, .. } if text == "part")
-        );
+        let (harness, native, cwd) = ("claude_code".to_string(), "s".to_string(), "/".to_string());
+        let line = Line {
+            id: Uuid::new_v4(),
+            ts: 0,
+            by: "u".into(),
+            device: "d".into(),
+            body: Body::Session { harness, native, cwd },
+        };
+        store.append(&line).unwrap();
+        let hosted = hosted_on(store, Shelf(0), Provider::at("http://unused", "m"));
+        hosted.send("hello");
+        assert!(hosted.host.join().unwrap().is_err());
+        assert_eq!(kinds(&hosted.store.buffer()), ["session"]);
     }
 }

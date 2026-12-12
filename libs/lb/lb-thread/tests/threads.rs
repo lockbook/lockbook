@@ -101,7 +101,7 @@ async fn a_first_message_begins_a_session_and_the_next_resumes_it() {
         items(&buffer),
         [
             &Item::Thought { text: "hm".into() },
-            &Item::Call { call: "toolu_1".into(), name: "Bash".into(), title: "ls".into() },
+            &Item::call("toolu_1", "Bash", "ls"),
             &Item::Result { call: "toolu_1".into(), ok: true, detail: command },
             &Item::Said { text: "heard 0 earlier: hello".into(), model: "claude-fake-1".into() },
         ]
@@ -365,7 +365,7 @@ async fn antigravity_begins_a_session_names_it_and_resumes_it() {
     assert_eq!(
         items(&buffer),
         [
-            &Item::Call { call: "2".into(), name: "run_command".into(), title: "ls".into() },
+            &Item::call("2", "run_command", "ls"),
             &Item::Result { call: "2".into(), ok: true, detail: command },
             &Item::Said { text: "heard 0 earlier: hello".into(), model: String::new() },
         ]
@@ -506,7 +506,7 @@ async fn grok_build_begins_a_session_under_the_name_given_and_resumes_it() {
         items(&buffer),
         [
             &Item::Thought { text: "hm".into() },
-            &Item::Call { call: "call-0".into(), name: ran.into(), title: "ls".into() },
+            &Item::call("call-0", ran, "ls"),
             &Item::Result { call: "call-0".into(), ok: true, detail: command },
             &Item::Said { text: "heard 0 earlier: hello".into(), model: "grok-fake-1".into() },
         ]
@@ -661,7 +661,7 @@ async fn pi_begins_a_session_under_the_name_given_and_opens_it_again() {
         items(&buffer),
         [
             &Item::Thought { text: "hm".into() },
-            &Item::Call { call: "call-0".into(), name: "bash".into(), title: "ls".into() },
+            &Item::call("call-0", "bash", "ls"),
             &Item::Result { call: "call-0".into(), ok: true, detail: command },
             // the model is named as the provider knows it
             &Item::Said { text: answer.into(), model: "gpt-oss-120b".into() },

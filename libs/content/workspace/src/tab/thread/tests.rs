@@ -34,7 +34,7 @@ fn said(text: &str) -> Item {
 }
 
 fn call(id: &str, name: &str, title: &str) -> Item {
-    Item::Call { call: id.into(), name: name.into(), title: title.into() }
+    Item::call(id, name, title)
 }
 
 fn result(id: &str, detail: Detail) -> Item {
@@ -807,12 +807,14 @@ fn provider(text: &'static str) -> String {
                     Ok(n) => asked.extend_from_slice(&chunk[..n]),
                 }
             }
-            let completion = String::from_utf8_lossy(&asked).contains("/chat/completions");
+            let completion = String::from_utf8_lossy(&asked).contains("/messages");
             let answer = match completion {
                 true => format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
-                     data: {}\n\ndata: [DONE]\n\n",
-                    serde_json::json!({ "choices": [{ "delta": { "content": text } }] })
+                     data: {}\n\ndata: {}\n\ndata: {}\n\n",
+                    serde_json::json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }),
+                    serde_json::json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": text } }),
+                    serde_json::json!({ "type": "message_stop" }),
                 ),
                 false => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
             };
@@ -826,17 +828,19 @@ fn provider(text: &'static str) -> String {
 fn a_thread_of_lockbooks_own_agent_needs_no_folder_and_has_no_host() {
     let mut t = TestWs::offline();
     let house = serde_json::json!({
-        "kind": "openai",
+        "kind": "anthropic",
         "base_url": provider("There are no notes here yet."),
+        "api_key": "sk-test",
         "model": "small",
     });
-    for (path, text) in [
-        ("/.agent/providers/house.json", house.to_string()),
-        ("/.agent/default.json", r#"{"provider":"house","model":"small"}"#.to_string()),
-    ] {
-        let file = t.ws.core.create_at_path(path).unwrap();
-        t.ws.core.write_document(file.id, text.as_bytes()).unwrap();
-    }
+    let file = t
+        .ws
+        .core
+        .create_at_path("/.agent/providers/anthropic.json")
+        .unwrap();
+    t.ws.core
+        .write_document(file.id, house.to_string().as_bytes())
+        .unwrap();
     let id = t.doc("planning.thread", "");
     t.ws.open_file(id, true, true);
     t.idle(id);

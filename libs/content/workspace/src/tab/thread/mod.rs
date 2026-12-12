@@ -55,9 +55,9 @@ fn pi_models(pi: &std::path::Path) -> &'static [(&'static str, Option<&'static s
     });
     MODELS.get().map_or(&[("Default", None)], Vec::as_slice)
 }
-/// The models the vault is set up to ask, for Lockbook's own agent, each asked for as
-/// `provider/model`. They're read apart from the frames being drawn, again whenever a thread
-/// opens; until the first reading there is only the vault's default.
+/// The models the vault is set up to ask, for Lockbook's own agent. They're read apart from the
+/// frames being drawn, again whenever a thread opens; until the first reading there is only the
+/// vault's default.
 fn lockbook_models(
     read: Option<&lb_rs::blocking::Lb>,
 ) -> &'static [(&'static str, Option<&'static str>)] {
@@ -65,7 +65,11 @@ fn lockbook_models(
     static MODELS: Mutex<Models> = Mutex::new(&[("Default", None)]);
     if let Some(lb) = read.cloned() {
         std::thread::spawn(move || {
-            let offered = lb_chat::Provider::offered(&lb);
+            let offered: Vec<(String, String)> = lb_chat::Provider::offered(&lb)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| (model_name(&m.id), m.id))
+                .collect();
             let mut models = MODELS.lock().unwrap();
             let same = models.len() == offered.len() + 1
                 && models[1..]
@@ -405,7 +409,10 @@ impl Thread {
     }
 
     fn recover_if_needed(&mut self) {
-        if self.harness() != Harness::ClaudeCode || self.has_live_host || self.is_running {
+        if !matches!(self.harness(), Harness::ClaudeCode | Harness::Lockbook)
+            || self.has_live_host
+            || self.is_running
+        {
             return;
         }
         let mine = |by: &str, device: &str| by == self.me && device == self.device;
@@ -583,7 +590,7 @@ impl Thread {
     /// True when `turn_id` can be edited & rewound from this device (Claude Code host,
     /// session settled, human-authored turn from this device).
     pub fn can_edit_turn(&self, turn_id: Uuid, now_ms: i64) -> bool {
-        if self.harness() != Harness::ClaudeCode
+        if !matches!(self.harness(), Harness::ClaudeCode | Harness::Lockbook)
             || self.is_running
             || !self.queue.is_empty()
             || matches!(self.host(), Host::Elsewhere { .. })
@@ -1154,8 +1161,13 @@ impl Thread {
             Harness::Antigravity => ANTIGRAVITY_MODELS.iter().any(|(_, v)| *v == Some(model)),
             Harness::GrokBuild => GROK_MODELS.iter().any(|(_, v)| *v == Some(model)),
             Harness::Pi => model.contains('/'),
-            // one of the vault's, named with the provider it's set up under
-            Harness::Lockbook => model.contains('/'),
+            // one of Anthropic's models for Lockbook's own agent
+            Harness::Lockbook => {
+                !model.contains('/')
+                    && !MODELS.iter().any(|(_, v)| *v == Some(model))
+                    && !ANTIGRAVITY_MODELS.iter().any(|(_, v)| *v == Some(model))
+                    && !GROK_MODELS.iter().any(|(_, v)| *v == Some(model))
+            }
         }
     }
 

@@ -4624,17 +4624,17 @@ version = "26.12.4"
 dependencies = [
  "base64 0.13.1",
  "chrono",
- "futures",
  "image 0.25.10",
  "lb-rs",
+ "lb-thread",
  "reqwest 0.13.5",
  "resvg",
- "scraper",
  "serde",
  "serde_json",
  "test_utils",
  "tokio",
  "tracing",
+ "urlencoding",
 ]
 
 [[package]]
@@ -4748,7 +4748,6 @@ dependencies = [
 name = "lb-thread"
 version = "26.12.4"
 dependencies = [
- "lb-chat",
  "lb-rs",
  "libc",
  "serde",
@@ -7634,7 +7633,6 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
- "mime_guess",
  "percent-encoding 2.3.2",
  "pin-project-lite",
  "quinn",

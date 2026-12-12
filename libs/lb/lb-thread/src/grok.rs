@@ -147,11 +147,7 @@ impl Import {
                 prompt: text("prompt").to_string(),
             }
         } else {
-            Item::Call {
-                call: id.clone(),
-                name: name.clone(),
-                title: self.inside(&claude::title(&input)),
-            }
+            Item::call(id.clone(), name.clone(), self.inside(&claude::title(&input)))
         };
         self.calls
             .insert(id, Called { name, input, by: by.clone() });
@@ -373,13 +369,8 @@ mod tests {
             ])),
         );
         let said = Item::Said { text: "I'll look.".into(), model: "grok-4.7".into() };
-        let listed = Item::Call {
-            call: "c0".into(),
-            name: "run_terminal_command".into(),
-            title: "ls /w".into(),
-        };
-        let opened =
-            Item::Call { call: "c1".into(), name: "read_file".into(), title: "notes.txt".into() };
+        let listed = Item::call("c0", "run_terminal_command", "ls /w");
+        let opened = Item::call("c1", "read_file", "notes.txt");
         assert_eq!(
             read,
             vec![

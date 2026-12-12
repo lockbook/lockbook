@@ -55,7 +55,7 @@ pub fn items(line: &Line) -> Vec<Item> {
 }
 
 /// A turn as a reader follows it: the message, what the agent did, and what it answered.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct TurnView {
     pub id: Uuid,
     pub by: String,
@@ -107,7 +107,7 @@ pub enum Step {
     Note(String),
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct Tool {
     pub id: String,
     pub name: String,
@@ -224,20 +224,24 @@ impl Tool {
 
     fn word(&self, done: bool) -> String {
         let (done_word, doing, to) = match self.name.as_str() {
-            "Read" => ("Read", "Reading", "read"),
-            "Edit" | "MultiEdit" | "NotebookEdit" => ("Edited", "Editing", "edit"),
+            "Read" | "read" => ("Read", "Reading", "read"),
+            "Edit" | "MultiEdit" | "NotebookEdit" | "edit" => ("Edited", "Editing", "edit"),
             "Write" => ("Wrote", "Writing", "write"),
-            "Bash" => ("Ran", "Running", "run"),
-            "Grep" | "WebSearch" => ("Searched", "Searching", "search"),
-            "Glob" => ("Listed", "Listing", "list"),
-            "WebFetch" => ("Fetched", "Fetching", "fetch"),
+            "Bash" | "code" => ("Ran", "Running", "run"),
+            "Grep" | "WebSearch" | "search" | "web_search" => ("Searched", "Searching", "search"),
+            "Glob" | "list" => ("Listed", "Listing", "list"),
+            "WebFetch" | "fetch" => ("Fetched", "Fetching", "fetch"),
             "Agent" | "Task" => ("Delegated", "Delegating", "delegate"),
+            "create" => ("Created", "Creating", "create"),
+            "move" => ("Moved", "Moving", "move"),
+            "delete" => ("Deleted", "Deleting", "delete"),
+            "download" => ("Downloaded", "Downloading", "download"),
             "Skill" => ("Used", "Using", "use"),
             "TodoWrite" => return "Updated todos".into(),
             "ToolSearch" => return "Looked up tools".into(),
             name => return plain(name),
         };
-        let ran = matches!(self.name.as_str(), "Bash" | "Agent" | "Task");
+        let ran = matches!(self.name.as_str(), "Bash" | "Agent" | "Task" | "code");
         match (done && !self.behind(), self.failed) {
             (false, _) => doing.into(),
             (true, true) if self.refused() => format!("Not allowed to {to}"),
@@ -472,7 +476,7 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
             return named;
         }
         thread::Item::Thought { text } => view.steps.push(Step::Thought(text.clone())),
-        thread::Item::Call { call, name, title } => view.steps.push(tool(call, name, title)),
+        thread::Item::Call { call, name, title, .. } => view.steps.push(tool(call, name, title)),
         thread::Item::Subagent { agent, title, prompt } => {
             let mut step = tool(agent, "Task", title);
             if let Step::Tool(tool) = &mut step {
@@ -574,7 +578,7 @@ mod tests {
     }
 
     fn call(id: &str, name: &str, title: &str) -> thread::Item {
-        thread::Item::Call { call: id.into(), name: name.into(), title: title.into() }
+        thread::Item::call(id, name, title)
     }
 
     fn said(text: &str) -> thread::Item {
@@ -730,6 +734,10 @@ mod tests {
             Body::Item { turn, agent: None, item: result("t2", false, Detail::None), whole: None },
             Body::Item { turn, agent: None, item: call("t3", "mcp__notes__add_page", ""), whole: None },
             Body::Item { turn, agent: None, item: call("t4", "ExitPlanMode", ""), whole: None },
+            Body::Item { turn, agent: None, item: call("t5", "web_search", "rust"), whole: None },
+            Body::Item { turn, agent: None, item: result("t5", true, Detail::None), whole: None },
+            Body::Item { turn, agent: None, item: call("t6", "create", "/a.md"), whole: None },
+            Body::Item { turn, agent: None, item: result("t6", false, Detail::None), whole: None },
             Body::Item {
                 turn,
                 agent: None,
@@ -751,7 +759,15 @@ mod tests {
         let verbs: Vec<String> = tools.iter().map(|tool| tool.verb()).collect();
         assert_eq!(
             verbs,
-            ["Delegated", "Not allowed to write", "Couldn't read", "Add page", "Exit plan mode"]
+            [
+                "Delegated",
+                "Not allowed to write",
+                "Couldn't read",
+                "Add page",
+                "Exit plan mode",
+                "Searched",
+                "Couldn't create"
+            ]
         );
         let part = |label, text: &str, prose| Part { label, text: text.into(), prose };
         assert_eq!(

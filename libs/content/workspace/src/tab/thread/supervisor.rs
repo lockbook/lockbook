@@ -204,14 +204,13 @@ impl ThreadSupervisor {
             if let Some(cfg) = config {
                 session.run_config = Some(cfg);
             }
-            session
-                .run_config
-                .as_ref()
-                .is_some_and(|c| c.harness == Harness::ClaudeCode)
+            session.run_config.as_ref().is_some_and(|c| {
+                matches!(c.harness, Harness::ClaudeCode | Harness::Lockbook)
+            })
         };
 
         if use_live_host {
-            self.send_live_claude(id, rewind_turn, text);
+            self.send_live(id, rewind_turn, text);
             return;
         }
 
@@ -226,7 +225,7 @@ impl ThreadSupervisor {
         }
     }
 
-    fn send_live_claude(&mut self, id: Uuid, rewind_turn: Option<Uuid>, prompt: String) {
+    fn send_live(&mut self, id: Uuid, rewind_turn: Option<Uuid>, prompt: String) {
         let cfg = {
             let session = self.sessions.entry(id).or_default();
             match session.run_config.clone() {
@@ -269,6 +268,25 @@ impl ThreadSupervisor {
     }
 
     fn spawn_live_host(&self, id: Uuid, cfg: &RunConfig) -> LiveHost {
+        let (tx, rx) = channel();
+        let (commands, taken) = unbounded_channel();
+        let ctx = self.ctx.clone();
+        if cfg.harness == Harness::Lockbook {
+            let core = self.core.clone();
+            let device = cfg.device.clone();
+            std::thread::spawn(move || {
+                let said = |ran: HostRan| {
+                    let _ = tx.send(ran);
+                    ctx.request_repaint();
+                };
+                let result = lb_chat::host(&core, id, &device, taken, |event| {
+                    said(HostRan::Event(Box::new(event)))
+                });
+                said(HostRan::Done(result));
+            });
+            return LiveHost { commands, rx, open: HashSet::new(), pending_sends: 0 };
+        }
+
         let mut opts = Options::with(Harness::ClaudeCode, cfg.dir.clone());
         opts.program = cfg.program.clone();
         if let Some(sessions) = &cfg.sessions {
@@ -276,9 +294,7 @@ impl ThreadSupervisor {
         }
         opts.device = cfg.device.clone();
 
-        let (tx, rx) = channel();
-        let (commands, taken) = unbounded_channel();
-        let (lb, ctx) = (self.core.async_lb().clone(), self.ctx.clone());
+        let lb = self.core.async_lb().clone();
         std::thread::spawn(move || {
             let said = |ran: HostRan| {
                 let _ = tx.send(ran);
@@ -322,7 +338,6 @@ impl ThreadSupervisor {
         let (tx, rx) = channel();
         let stop = Arc::new(Notify::new());
         let (core, ctx, stopped) = (self.core.clone(), self.ctx.clone(), Arc::clone(&stop));
-        let harness = opts.harness;
         std::thread::spawn(move || {
             let said = |ran: Ran| {
                 let _ = tx.send(ran);
@@ -333,21 +348,9 @@ impl ThreadSupervisor {
                 .build();
             let heard = |event| said(Ran::Event(event));
             let result = match runtime {
-                // a program's session is this device's to resume, and Lockbook's own agent
-                // goes on from the thread
-                Ok(runtime) if harness.hosted() => runtime
+                Ok(runtime) => runtime
                     .block_on(lb_thread::send(
                         core.async_lb(),
-                        id,
-                        &prompt,
-                        &opts,
-                        heard,
-                        stopped.notified(),
-                    ))
-                    .map_err(|err| err.to_string()),
-                Ok(runtime) => runtime
-                    .block_on(lb_thread::lockbook::send(
-                        &core,
                         id,
                         &prompt,
                         &opts,

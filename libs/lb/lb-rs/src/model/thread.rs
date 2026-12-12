@@ -221,6 +221,12 @@ pub enum Item {
         name: String,
         /// What the call was about, on one line: a path, a command, a pattern.
         title: String,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        args: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        served: bool,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        echo: Value,
     },
     /// How a call or a subagent came out.
     Result { call: String, ok: bool, detail: Detail },
@@ -238,11 +244,12 @@ pub enum Item {
     Unknown,
 }
 
-/// What a result is worth keeping of. Text is cut to size when written, since nothing resumes
-/// from it: `clipped` says some was left out.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+/// What a result is worth keeping of. A harness's is cut to size when written, since nothing
+/// resumes from it: `clipped` says some was left out.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Detail {
+    #[default]
     None,
     Text {
         text: String,
@@ -284,6 +291,21 @@ pub struct Checkout {
     pub commit: String,
     /// There were uncommitted changes.
     pub dirty: bool,
+}
+
+impl Item {
+    pub fn call(
+        call: impl Into<String>, name: impl Into<String>, title: impl Into<String>,
+    ) -> Self {
+        Item::Call {
+            call: call.into(),
+            name: name.into(),
+            title: title.into(),
+            args: Value::Null,
+            served: false,
+            echo: Value::Null,
+        }
+    }
 }
 
 impl Body {
@@ -715,7 +737,7 @@ mod tests {
             start("a", turn),
             said("a", turn, "hello"),
             item(Item::Thought { text: "hm".into() }),
-            item(Item::Call { call: "c".into(), name: "Bash".into(), title: "ls".into() }),
+            item(Item::call("c", "Bash", "ls")),
             item(Item::Result { call: "c".into(), ok: true, detail: Detail::None }),
             item(Item::Result {
                 call: "c".into(),

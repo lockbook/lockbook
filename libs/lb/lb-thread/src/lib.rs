@@ -16,7 +16,6 @@ mod fork;
 mod grok;
 mod harness;
 mod host;
-pub mod lockbook;
 mod pi;
 pub mod render;
 
@@ -29,7 +28,7 @@ use lb_rs::model::thread::{Body, Buffer, Checkout, Item, Line, Outcome};
 
 pub use fork::{fork, seed};
 pub use harness::Harness;
-pub use host::{Command, host, recover};
+pub use host::{Command, Lease, host, lost, recover};
 pub use pi::models as pi_models;
 use std::fmt;
 use std::future::Future;
@@ -410,7 +409,7 @@ async fn append<S: Server, D: LocalDocuments>(
 }
 
 /// Syncs until the server has this device's version of the thread.
-async fn push<S: Server, D: LocalDocuments>(lb: &Lb<S, D>, thread: Uuid) -> Result<(), Error> {
+pub async fn push<S: Server, D: LocalDocuments>(lb: &Lb<S, D>, thread: Uuid) -> Result<(), Error> {
     for _ in 0..5 {
         sync(lb).await?;
         if !lb.local_changes().await.contains(&thread) {
@@ -445,13 +444,26 @@ enum Ended {
     Gone(String),
 }
 
-pub(crate) struct Me {
-    pub(crate) by: String,
-    pub(crate) device: String,
+pub fn embeds(prompt: &str) -> Vec<&str> {
+    let mut links = Vec::new();
+    let mut rest = prompt;
+    while let Some(at) = rest.find("![") {
+        rest = &rest[at + 2..];
+        let Some(open) = rest.find("](") else { break };
+        let Some(close) = rest[open + 2..].find(')') else { break };
+        links.push(&rest[open + 2..open + 2 + close]);
+        rest = &rest[open + 2 + close..];
+    }
+    links
+}
+
+pub struct Me {
+    pub by: String,
+    pub device: String,
 }
 
 impl Me {
-    pub(crate) fn line(&self, body: Body) -> Line {
+    pub fn line(&self, body: Body) -> Line {
         Line {
             id: Uuid::new_v4(),
             ts: now(),

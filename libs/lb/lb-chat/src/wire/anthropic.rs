@@ -3,15 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use futures::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{
     Call, Completion, Echo, Piece, Request, STREAM_IDLE, Served, Sse, Turn, link, parse_args, send,
 };
-use crate::provider::{Provider, host};
+use crate::provider::Provider;
 
 /// The room a reply gets, thinking included, when the listing has not said
 /// what the model allows: every model that thinks allows this much.
@@ -19,8 +18,6 @@ const MAX_TOKENS: u32 = 64_000;
 const SMALL_MAX_TOKENS: u32 = 4096;
 /// What a model that thinks against a budget is given to think with.
 const THINKING_BUDGET: u32 = 4096;
-/// Sent with a thinking request: thinking between tool calls where a budget
-/// model can, and leave to drop a block instead of refusing the request.
 const ANTHROPIC: &str = "api.anthropic.com";
 /// Tools Anthropic runs itself, tried with a real request: type and name.
 const SERVER_TOOLS: &[(&str, &str)] = &[
@@ -29,45 +26,32 @@ const SERVER_TOOLS: &[(&str, &str)] = &[
     ("code_execution_20250825", "code_execution"),
 ];
 const SERVER_BETAS: &str = "web-fetch-2025-09-10,code-execution-2025-08-25";
+/// Sent with a thinking request: thinking between tool calls where a budget
+/// model can, and leave to drop a block instead of refusing the request.
 const THINKING_BETAS: &str = "interleaved-thinking-2025-05-14,thinking-binding-controls-2026-08-01";
+pub const OUT_OF_ROOM: &str = "the reply ran out of room before it finished";
+const PAUSED: &str = "the search ran long and paused here; send a message to have it go on";
+const REFUSED: &str = "the model declined to answer";
 
 #[derive(Deserialize)]
 struct Event {
     #[serde(rename = "type")]
     kind: String,
-    #[serde(default)]
     index: Option<usize>,
-    #[serde(default)]
-    message: Option<Message>,
-    #[serde(default)]
     content_block: Option<Block>,
-    #[serde(default)]
     delta: Option<Delta>,
-    #[serde(default)]
-    usage: Option<WireUsage>,
-    #[serde(default)]
     error: Option<WireError>,
-}
-
-#[derive(Deserialize)]
-struct Message {
-    #[serde(default)]
-    usage: Option<WireUsage>,
 }
 
 #[derive(Deserialize)]
 struct Block {
     #[serde(rename = "type")]
     kind: String,
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
     /// A `redacted_thinking` block's sealed contents.
-    #[serde(default)]
     data: Option<String>,
     /// The call a result block answers, and what it answers with.
-    #[serde(default)]
     tool_use_id: Option<String>,
     #[serde(default)]
     content: Value,
@@ -75,21 +59,17 @@ struct Block {
 
 #[derive(Deserialize)]
 struct Delta {
-    #[serde(default)]
     text: Option<String>,
-    #[serde(default)]
     partial_json: Option<String>,
-    #[serde(default)]
     thinking: Option<String>,
-    #[serde(default)]
     signature: Option<String>,
-    #[serde(default)]
     stop_reason: Option<String>,
 }
 
 /// A thinking block as it arrived and where it sat among the message's text
 /// and calls. The API wants each back unmodified and in place with the tool
 /// results, so the first call carries them as its echo.
+#[derive(Serialize, Deserialize)]
 struct Thought {
     after_text: bool,
     calls_before: usize,
@@ -103,41 +83,14 @@ impl Thought {
             .iter()
             .filter_map(|call| call.echo.as_ref())
             .filter(|echo| echo.provider == provider.name)
-            .filter_map(|echo| echo.content["thinking"].as_array())
-            .flatten()
-            .map(|thought| Thought {
-                after_text: thought["after_text"] == true,
-                calls_before: thought["calls_before"].as_u64().unwrap_or(0) as usize,
-                block: thought["block"].clone(),
-            })
+            .filter_map(|echo| serde_json::from_value(echo.content["thinking"].clone()).ok())
+            .flat_map(|thoughts: Vec<Thought>| thoughts)
             .collect()
     }
 
     fn echo(thoughts: &[Thought], provider: &Provider) -> Echo {
-        let thinking: Vec<Value> = thoughts
-            .iter()
-            .map(|t| {
-                json!({
-                    "after_text": t.after_text,
-                    "calls_before": t.calls_before,
-                    "block": t.block,
-                })
-            })
-            .collect();
-        Echo { provider: provider.name.clone(), content: json!({ "thinking": thinking }) }
+        Echo { provider: provider.name.clone(), content: json!({ "thinking": thoughts }) }
     }
-}
-
-#[derive(Deserialize)]
-struct WireUsage {
-    #[serde(default)]
-    input_tokens: Option<u64>,
-    #[serde(default)]
-    output_tokens: Option<u64>,
-    #[serde(default)]
-    cache_read_input_tokens: Option<u64>,
-    #[serde(default)]
-    cache_creation_input_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -165,7 +118,7 @@ fn served(name: &str, input: &Value, content: &Value) -> Served {
             ("code", json!({ "code": code }), result.trim().to_string())
         }
     };
-    Served { name: name.into(), args, result, echo: None, file: None }
+    Served { name: name.into(), args, result, echo: None }
 }
 
 /// The blocks of a call Anthropic ran itself, when `call` is one and they
@@ -173,6 +126,14 @@ fn served(name: &str, input: &Value, content: &Value) -> Served {
 fn kept<'a>(provider: &Provider, call: &'a Call) -> Option<&'a Vec<Value>> {
     let echo = call.echo.as_ref().filter(|e| e.provider == provider.name)?;
     echo.content["served"].as_array()
+}
+
+fn own(provider: &Provider) -> bool {
+    reqwest::Url::parse(&provider.base_url).is_ok_and(|url| url.host_str() == Some(ANTHROPIC))
+}
+
+fn thinks(provider: &Provider, req: &Request) -> bool {
+    req.effort.is_some() || provider.efforts().iter().any(|effort| effort != "on")
 }
 
 pub(super) fn body(provider: &Provider, req: &Request, max_tokens: u32) -> Value {
@@ -192,9 +153,9 @@ pub(super) fn body(provider: &Provider, req: &Request, max_tokens: u32) -> Value
             Turn::Assistant { text, calls } if !calls.is_empty() => {
                 // Every turn's thinking goes back: one left out would end
                 // the cached prefix there.
-                let thoughts = match req.effort {
-                    Some(_) => Thought::of(provider, calls),
-                    None => Vec::new(),
+                let thoughts = match thinks(provider, req) {
+                    true => Thought::of(provider, calls),
+                    false => Vec::new(),
                 };
                 let at = |after_text: Option<bool>, calls_before: usize| {
                     thoughts
@@ -230,8 +191,9 @@ pub(super) fn body(provider: &Provider, req: &Request, max_tokens: u32) -> Value
                             let kind = if i.is_pdf() { "document" } else { "image" };
                             json!({ "type": kind, "source": source })
                         });
+                        let text = if r.text.is_empty() { "(empty)" } else { &r.text };
                         let content: Vec<Value> =
-                            [json!({ "type": "text", "text": r.text })].into_iter().chain(seen).collect();
+                            [json!({ "type": "text", "text": text })].into_iter().chain(seen).collect();
                         let mut b = json!({ "type": "tool_result", "tool_use_id": r.id, "content": content });
                         if !r.ok {
                             b["is_error"] = json!(true);
@@ -267,7 +229,7 @@ pub(super) fn body(provider: &Provider, req: &Request, max_tokens: u32) -> Value
             .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters }))
             .collect();
     }
-    if host(&provider.base_url) == ANTHROPIC {
+    if own(provider) {
         let tools = body["tools"].as_array().cloned().unwrap_or_default();
         let own = SERVER_TOOLS
             .iter()
@@ -276,7 +238,8 @@ pub(super) fn body(provider: &Provider, req: &Request, max_tokens: u32) -> Value
     }
     // "on" is a model that thinks against a budget, which must fit under
     // the output cap; any other value is an effort for one that paces
-    // itself. A block the API can no longer place is dropped, not refused.
+    // itself, which thinks whether or not an effort is set. A block the API
+    // can no longer place is dropped, not refused.
     let binding = json!({ "prefix_mismatch_behavior": "drop_block" });
     match req.effort.as_deref() {
         Some("on") if THINKING_BUDGET < max_tokens => {
@@ -286,12 +249,15 @@ pub(super) fn body(provider: &Provider, req: &Request, max_tokens: u32) -> Value
                 "block_binding": binding,
             });
         }
-        Some("on") | None => {}
-        Some(effort) => {
+        Some("on") => {}
+        effort if thinks(provider, req) => {
             body["thinking"] =
                 json!({ "type": "adaptive", "display": "summarized", "block_binding": binding });
-            body["output_config"] = json!({ "effort": effort });
+            if let Some(effort) = effort {
+                body["output_config"] = json!({ "effort": effort });
+            }
         }
+        _ => {}
     }
     body
 }
@@ -305,10 +271,10 @@ pub async fn complete(
         .ok_or("this provider needs an API key")?;
     let mut headers = vec![("x-api-key", key), ("anthropic-version", "2023-06-01".into())];
     let mut betas = Vec::new();
-    if host(&provider.base_url) == ANTHROPIC {
+    if own(provider) {
         betas.push(SERVER_BETAS);
     }
-    if req.effort.is_some() {
+    if thinks(provider, req) {
         betas.push(THINKING_BETAS);
     }
     if !betas.is_empty() {
@@ -316,8 +282,8 @@ pub async fn complete(
     }
     let url = format!("{}/messages", provider.base_url);
 
-    let room = crate::models::output(provider).map_or(MAX_TOKENS, |n| n as u32);
-    let resp = match send(client, &url, &headers, &body(provider, req, room)).await {
+    let room = provider.output().map_or(MAX_TOKENS, |n| n as u32);
+    let mut resp = match send(client, &url, &headers, &body(provider, req, room)).await {
         Err(e) if e.starts_with("400") && e.contains("max_tokens") => {
             send(client, &url, &headers, &body(provider, req, SMALL_MAX_TOKENS)).await?
         }
@@ -334,23 +300,14 @@ pub async fn complete(
     // The block the last thinking text came in.
     let mut thinking_in: Option<usize> = None;
     let mut sse = Sse::default();
-    let mut stream = resp.bytes_stream();
     loop {
-        let item = tokio::time::timeout(STREAM_IDLE, stream.next())
+        let item = tokio::time::timeout(STREAM_IDLE, resp.chunk())
             .await
             .map_err(|_| "provider stopped responding mid-stream".to_string())?;
-        let Some(bytes) = item else { break };
-        let bytes = bytes.map_err(|e| format!("stream failed: {e}"))?;
+        let Some(bytes) = item.map_err(|e| format!("stream failed: {e}"))? else { break };
         for payload in sse.push(&bytes) {
             let Ok(event) = serde_json::from_str::<Event>(&payload) else { continue };
             match event.kind.as_str() {
-                "message_start" => {
-                    if let Some(u) = event.message.and_then(|m| m.usage) {
-                        out.usage.input = u.input_tokens.unwrap_or(0);
-                        out.usage.cache_read = u.cache_read_input_tokens.unwrap_or(0);
-                        out.usage.cache_write = u.cache_creation_input_tokens.unwrap_or(0);
-                    }
-                }
                 "content_block_start" => {
                     let Some(block) = event.content_block else { continue };
                     let index = event.index.unwrap_or(0);
@@ -358,13 +315,14 @@ pub async fn complete(
                     let thought = |block: Value| Thought { after_text, calls_before, block };
                     match block.kind.as_str() {
                         "text" => after_text = true,
-                        "tool_use" => {
-                            let call = (
+                        "tool_use" | "server_tool_use" => {
+                            let own = block.kind == "server_tool_use";
+                            let asked = (
                                 block.id.unwrap_or_default(),
                                 block.name.unwrap_or_default(),
                                 String::new(),
                             );
-                            blocks.insert(index, call);
+                            if own { &mut asks } else { &mut blocks }.insert(index, asked);
                         }
                         "thinking" => {
                             let empty =
@@ -374,14 +332,6 @@ pub async fn complete(
                         "redacted_thinking" => {
                             let sealed = json!({ "type": "redacted_thinking", "data": block.data });
                             thoughts.insert(index, thought(sealed));
-                        }
-                        "server_tool_use" => {
-                            let asked = (
-                                block.id.unwrap_or_default(),
-                                block.name.unwrap_or_default(),
-                                String::new(),
-                            );
-                            asks.insert(index, asked);
                         }
                         // A result names the call of the provider's own
                         // that it answers.
@@ -438,14 +388,15 @@ pub async fn complete(
                     }
                 }
                 "message_delta" => {
-                    let stop = event.delta.and_then(|d| d.stop_reason);
-                    out.cut |= stop.as_deref() == Some("max_tokens");
-                    if let Some(u) = event.usage {
-                        out.usage.output = u.output_tokens.unwrap_or(out.usage.output);
-                    }
+                    out.cut = match event.delta.and_then(|d| d.stop_reason).as_deref() {
+                        Some("max_tokens") => Some(OUT_OF_ROOM),
+                        Some("pause_turn") => Some(PAUSED),
+                        Some("refusal") => Some(REFUSED),
+                        _ => out.cut,
+                    };
                 }
                 "message_stop" => {
-                    out.calls = finish(blocks, thoughts, req.effort.as_ref().map(|_| provider));
+                    out.calls = finish(blocks, thoughts, thinks(provider, req).then_some(provider));
                     return Ok(out);
                 }
                 "error" => {
@@ -456,7 +407,7 @@ pub async fn complete(
             }
         }
     }
-    out.calls = finish(blocks, thoughts, req.effort.as_ref().map(|_| provider));
+    out.calls = finish(blocks, thoughts, thinks(provider, req).then_some(provider));
     Ok(out)
 }
 
@@ -481,8 +432,6 @@ fn finish(
 mod tests {
     use super::*;
     use crate::mock;
-    use crate::provider::Kind;
-    use lb_rs::model::chat::Usage;
 
     const SSE: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
         data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":2}}}\n\n\
@@ -496,16 +445,7 @@ mod tests {
         data: {\"type\":\"message_stop\"}\n\n";
 
     fn provider(base_url: &str) -> Provider {
-        Provider {
-            name: "mock".into(),
-            display_name: None,
-            needs_key: false,
-            kind: Kind::Anthropic,
-            base_url: base_url.into(),
-            api_key: Some("k".into()),
-            model: "m".into(),
-            effort: None,
-        }
+        Provider::at(base_url, "m")
     }
 
     fn run(base_url: &str, req: Request) -> (Result<Completion, String>, Vec<Piece>) {
@@ -514,7 +454,9 @@ mod tests {
             .build()
             .unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = reqwest::Client::new();
+        let client = lb_rs::io::network::client_builder()
+            .build()
+            .unwrap_or_default();
         let result = rt.block_on(complete(&client, &provider(base_url), &req, &tx));
         let mut deltas = Vec::new();
         while let Ok(d) = rx.try_recv() {
@@ -524,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn streams_text_usage_and_tool_use() {
+    fn streams_text_and_tool_use() {
         let req = Request {
             system: "s".into(),
             turns: vec![Turn::User("hi".into())],
@@ -534,7 +476,6 @@ mod tests {
         let c = result.unwrap();
         assert_eq!(deltas, [Piece::Text("Hel".into()), Piece::Text("lo".into())]);
         assert_eq!(c.text, "Hello");
-        assert_eq!(c.usage, Usage { input: 5, output: 9, cache_read: 2, cache_write: 0 });
         assert_eq!(
             c.calls,
             [Call {
@@ -548,7 +489,7 @@ mod tests {
 
     #[test]
     fn the_request_is_cached_to_its_end_and_results_are_user_blocks() {
-        let (url, rx) = mock::serve_capturing(SSE);
+        let (url, rx) = mock::serve(vec![SSE.to_string()]);
         let req = Request {
             system: "sys".into(),
             turns: vec![
@@ -564,7 +505,7 @@ mod tests {
                 },
                 Turn::ToolResults(vec![super::super::ToolResult {
                     id: "t1".into(),
-                    text: "r".into(),
+                    text: String::new(),
                     ok: false,
                     media: vec![],
                 }]),
@@ -578,7 +519,9 @@ mod tests {
         assert_eq!(sent["messages"][1]["content"][1]["type"], "tool_use");
         assert_eq!(sent["messages"][2]["role"], "user");
         assert_eq!(sent["messages"][2]["content"][0]["is_error"], true);
+        assert_eq!(sent["messages"][2]["content"][0]["content"][0]["text"], "(empty)");
     }
+
     /// A reply that thinks, says something, notes its progress, and calls a
     /// tool, as the API streams it.
     const SSE_THINKING: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
@@ -685,7 +628,15 @@ mod tests {
         assert_eq!(sent(None, MAX_TOKENS)["thinking"], Value::Null);
         // A budget that would not fit under the output cap is not asked for.
         assert_eq!(sent(Some("on"), SMALL_MAX_TOKENS)["thinking"], Value::Null);
+
+        let mut paced = provider("http://unused");
+        let efforts = vec!["low".to_string(), "high".to_string()];
+        paced.listed = Some(crate::ModelInfo { efforts, ..Default::default() });
+        let unset = body(&paced, &asked(None), MAX_TOKENS);
+        assert_eq!(unset["thinking"]["type"], "adaptive");
+        assert_eq!(unset["output_config"], Value::Null);
     }
+
     /// A search Anthropic ran itself comes back as a served call with its
     /// sources, keeps the blocks it came as, and they go back in the call's
     /// place with no result of ours after them.
@@ -697,9 +648,11 @@ mod tests {
             data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"s1\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Rust\",\"url\":\"https://r.test\",\"encrypted_content\":\"E\"}]}}\n\n\
             data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\"}}\n\n\
             data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"1.99\"}}\n\n\
+            data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"}}\n\n\
             data: {\"type\":\"message_stop\"}\n\n";
         let url = mock::serve_once(SSE);
         let reply = run(&url, asked(None)).0.unwrap();
+        assert_eq!(reply.cut, Some(PAUSED));
         let ran = &reply.served[0];
         assert_eq!(
             (ran.name.as_str(), ran.result.as_str()),

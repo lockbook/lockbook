@@ -3902,23 +3902,11 @@ mod tests {
             Item::Thought {
                 text: "Both devices write a claim line and compare client timestamps, so two clocks a few seconds apart both see themselves as first.".into(),
             },
-            Item::Call {
-                call: "a".into(),
-                name: "Read".into(),
-                title: "libs/lb/lb-thread/src/lib.rs".into(),
-            },
+            Item::call("a", "Read", "libs/lb/lb-thread/src/lib.rs"),
             Item::Result { call: "a".into(), ok: true, detail: Detail::None },
-            Item::Call {
-                call: "b".into(),
-                name: "Edit".into(),
-                title: "libs/lb/lb-thread/src/lib.rs".into(),
-            },
+            Item::call("b", "Edit", "libs/lb/lb-thread/src/lib.rs"),
             Item::Result { call: "b".into(), ok: true, detail: diff },
-            Item::Call {
-                call: "c".into(),
-                name: "Bash".into(),
-                title: "cargo test -p lb-thread".into(),
-            },
+            Item::call("c", "Bash", "cargo test -p lb-thread"),
             Item::Result { call: "c".into(), ok: true, detail: ran },
             Item::Said {
                 text: "The claim compared client clocks from two machines, so a slightly slow clock could win late. It now uses the order the server received the lines.\n\n- `lib.rs` picks the winner by position, not timestamp\n- The two-device race test now passes 50 runs in a row".into(),
@@ -3949,13 +3937,13 @@ mod tests {
             Item::Thought {
                 text: "The Android client syncs on a timer and on app foreground. Checking whether either path claims anything before pulling.".into(),
             },
-            Item::Call { call: "d".into(), name: "Grep".into(), title: "fn sync".into() },
+            Item::call("d", "Grep", "fn sync"),
             Item::Result { call: "d".into(), ok: true, detail: Detail::None },
-            Item::Call {
-                call: "e".into(),
-                name: "Read".into(),
-                title: "clients/android/app/src/main/java/app/lockbook/model/SyncModel.kt".into(),
-            },
+            Item::call(
+                "e",
+                "Read",
+                "clients/android/app/src/main/java/app/lockbook/model/SyncModel.kt",
+            ),
         ] {
             buf.push(mk_line(now - 4_000, "travis", Body::Item { turn: second, agent: None, item, whole: None }));
         }

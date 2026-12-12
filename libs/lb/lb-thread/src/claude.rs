@@ -549,11 +549,7 @@ impl Import {
                 title: one_line(text("description")),
                 prompt: text("prompt").to_string(),
             },
-            _ => Item::Call {
-                call: id.clone(),
-                name: name.clone(),
-                title: self.inside(&title(&input)),
-            },
+            _ => Item::call(id.clone(), name.clone(), self.inside(&title(&input))),
         };
         self.calls.insert(id, Called { name, input });
         Some(item)
@@ -887,8 +883,7 @@ mod tests {
             ),
         );
         let said = Item::Said { text: "I'll look.".into(), model: "claude-haiku-5-5".into() };
-        let call =
-            Item::Call { call: "t1".into(), name: "Read".into(), title: "src/lib.rs".into() };
+        let call = Item::call("t1", "Read", "src/lib.rs");
         assert_eq!(
             read,
             vec![(None, Item::Thought { text: "hm".into() }), (None, said), (None, call)]
@@ -905,8 +900,7 @@ mod tests {
         let call = json!([{"type": "tool_use", "id": "t1", "name": "Bash",
             "input": {"command": "cargo test\necho done"}}]);
         let called = items(&mut import, assistant(None, call));
-        let title =
-            Item::Call { call: "t1".into(), name: "Bash".into(), title: "cargo test…".into() };
+        let title = Item::call("t1", "Bash", "cargo test…");
         assert_eq!(called, vec![(None, title)]);
 
         let long = format!("{}the verdict", "x".repeat(OUTPUT_MAX));

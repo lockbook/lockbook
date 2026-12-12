@@ -6,10 +6,10 @@ use crate::input::find_file;
 use crate::{core, ensure_account_and_root};
 use cli_rs::cli_error::{CliError, CliResult};
 use colored::Colorize;
-use lb_rs::model::thread::{Line, Outcome};
+use lb_rs::model::thread::{Body, Line, Outcome};
 use lb_rs::{Lb, Uuid};
 use lb_thread::render::{self, Item};
-use lb_thread::{Event, Harness, Options};
+use lb_thread::{Command, Event, Harness, Options};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -73,7 +73,38 @@ fn run(
         let outcome = match harness.hosted() {
             true => lb_thread::send(lb, thread, &message, &opts, on_event, stop).await?,
             false => {
-                lb_thread::lockbook::send(&core, thread, &message, &opts, on_event, stop).await?
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                let _ = tx.send(Command::Send {
+                    prompt: message,
+                    model: opts.model,
+                    effort: opts.effort,
+                    permission_mode: None,
+                });
+                let _ = tx.send(Command::Settle);
+                let stop_tx = tx.clone();
+                let ctrl_c = tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        let _ = stop_tx.send(Command::Stop);
+                    }
+                });
+                let core = core.clone();
+                let device = opts.device.clone();
+                let hosted = tokio::task::spawn_blocking(move || {
+                    let mut outcome = Outcome::Done;
+                    lb_chat::host(&core, thread, &device, rx, |event| {
+                        if let Event::Line(line) = &event {
+                            if let Body::End { outcome: ended, .. } = line.body {
+                                outcome = ended;
+                            }
+                            print_line(line);
+                        }
+                    })
+                    .map(|()| outcome)
+                })
+                .await
+                .map_err(|err| CliError::from(err.to_string()))?;
+                ctrl_c.abort();
+                hosted.map_err(CliError::from)?
             }
         };
         match outcome {
