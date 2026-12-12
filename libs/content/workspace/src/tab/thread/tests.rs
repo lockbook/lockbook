@@ -656,21 +656,26 @@ fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
     t.idle(id);
     thread(&mut t).claude = "nowhere".into();
 
-    until(&mut t, "a key is asked for", |thread| thread.keyless);
+    until(&mut t, "models are looked for", |thread| thread.keyless || !thread.models.is_empty());
+    assert!(!thread(&mut t).keyed);
+    if !thread(&mut t).keyless {
+        thread(&mut t).keying = true;
+    }
     t.frame_with(vec![egui::Event::Text("sk-wrong".into())]);
     t.frame_with(vec![key(egui::Key::Enter)]);
     until(&mut t, "the key is refused", |thread| thread.error.is_some());
-    assert!(thread(&mut t).keyless);
+    assert!(thread(&mut t).keyless || thread(&mut t).keying);
     let typed = t.frame_with(vec![egui::Event::Text("sk-test".into())]);
     assert!(typed.text_interaction_rect.is_some() && typed.markdown_editor_text_updated);
     t.frame_with(vec![key(egui::Key::Enter)]);
     assert_eq!(thread(&mut t).draft(), "");
-    until(&mut t, "the key is taken", |thread| !thread.models.is_empty());
+    until(&mut t, "the key is taken", |thread| thread.keyed);
     let keyed = thread(&mut t);
     assert_eq!(keyed.error, None);
+    assert!(!keyed.keying);
     assert!(keyed.rows.is_empty() && keyed.sending.is_empty());
     let offered: Vec<&str> = keyed.models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(offered, ["claude-test-2", "claude-other-1"]);
+    assert_eq!(offered[..2], ["claude-test-2", "claude-other-1"]);
     let kept = String::from_utf8(t.ws.core.read_document(provider).unwrap()).unwrap();
     assert!(kept.contains("sk-test") && kept.contains(&base_url));
 

@@ -358,6 +358,11 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
 
 /// A model as people call it: `claude-sonnet-5-5` is "Sonnet 5.5".
 pub fn model_name(id: &str) -> String {
+    match id {
+        "apple-on-device" => return "Apple on device".into(),
+        "apple-private-cloud" => return "Apple Private Cloud".into(),
+        _ => {}
+    }
     let parts: Vec<&str> = id
         .trim_start_matches("claude-")
         .split('-')

@@ -62,6 +62,8 @@ pub struct Thread {
     sessions: Option<PathBuf>,
     models: Vec<ModelInfo>,
     keyless: bool,
+    keyed: bool,
+    keying: bool,
     asked: bool,
     offering: Option<Receiver<Offered>>,
 
@@ -220,7 +222,7 @@ fn wire(
     renderer.image_cap = Some(cap);
 }
 
-type Offered = (Option<Vec<ModelInfo>>, Option<String>);
+type Offered = (Option<Vec<ModelInfo>>, bool, Option<String>);
 
 impl Thread {
     pub fn new(bytes: &[u8], id: Uuid, res: &TabResources, embedded: bool) -> Self {
@@ -252,6 +254,8 @@ impl Thread {
             sessions: None,
             models: Vec::new(),
             keyless: false,
+            keyed: false,
+            keying: false,
             asked: false,
             offering: None,
             buffer: Buffer::new(bytes),
@@ -556,13 +560,13 @@ impl Thread {
         let lb = self.core.clone();
         let offer = move || {
             let kept = key.map(|key| Provider::keep_key(&lb, &key));
-            let offered = Provider::offered(&lb);
-            let error = match (kept, &offered) {
+            let keyed = Provider::keyed(&lb).is_some();
+            let error = match (kept, keyed) {
                 (Some(Err(err)), _) => Some(err),
-                (Some(Ok(())), None) => Some("Anthropic didn't accept that key.".to_string()),
+                (Some(Ok(())), false) => Some("Anthropic didn't accept that key.".to_string()),
                 _ => None,
             };
-            (offered, error)
+            (Provider::offered(&lb), keyed, error)
         };
         self.offering = Some(spawn(&self.ctx, offer));
     }
@@ -572,8 +576,10 @@ impl Thread {
         if free && !std::mem::replace(&mut self.asked, true) {
             self.offer(None);
         }
-        if let Some((offered, error)) = arrived(&mut self.offering) {
+        if let Some((offered, keyed, error)) = arrived(&mut self.offering) {
             self.keyless = offered.is_none();
+            self.keyed = keyed;
+            self.keying &= !keyed && !self.keyless;
             self.models = offered.unwrap_or_default();
             self.error = error.or(self.error.take());
         }

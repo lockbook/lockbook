@@ -19,4 +19,5 @@ pub use driver::{HARNESS, host};
 pub use models::ModelInfo;
 pub use provider::Provider;
 pub use tools::{ToolOutcome, Tools, shown};
+pub use wire::apple;
 pub use wire::{Call, Media, PDF, ToolSchema};
