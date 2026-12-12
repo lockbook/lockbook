@@ -335,6 +335,7 @@ impl AppState {
         // window closes once they're written.
         if self.close_requested {
             if self.lb.app.saves_settled() {
+                self.lb.app.shut_down_threads();
                 std::process::exit(0);
             }
             self.window.request_redraw();

@@ -79,7 +79,11 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                         workspace_rs::show::DocType::from_name(&f.name)
                             == workspace_rs::show::DocType::Markdown
                     });
+                    let thread_badge = file_id
+                        .map(|id| ready.workspace.thread_badge(id))
+                        .unwrap_or_default();
                     TabInfo {
+                        thread_badge,
                         idx: i,
                         title,
                         active,
@@ -255,6 +259,7 @@ fn tab_scroll_w(bar_w: f32, left: f32, right: f32, content_w: f32) -> f32 {
 }
 
 struct TabInfo {
+    thread_badge: workspace_rs::workspace::ThreadBadge,
     idx: usize,
     title: String,
     active: bool,
@@ -396,6 +401,8 @@ fn tab_button(ui: &mut Ui, t: &Theme, tab: &TabInfo, tab_count: usize, can_reope
     let mut cx = body.left() + TAB_PAD_X;
     ui.painter()
         .galley(pos2(cx, cy - icon_g.size().y / 2.0), icon_g.clone(), ink);
+    let icon_rect = egui::Rect::from_min_size(pos2(cx, cy - icon_g.size().y / 2.0), icon_g.size());
+    workspace_rs::style::file_row::paint_thread_badge(ui.painter(), icon_rect, tab.thread_badge, t);
     cx += icon_g.size().x + Space::Xs.pts();
     let name_lh = TypeRole::Body.line_height();
     crate::components::paint_file_name(

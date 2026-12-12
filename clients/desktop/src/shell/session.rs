@@ -242,8 +242,7 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let cfg =
-                Config { lock_budget: lb::service::budget::ENFORCED, ..Config::ui_config("egui") };
+            let cfg = Config { lock_budget: false, ..Config::ui_config("egui") };
             let core = match Lb::init(cfg) {
                 Ok(c) => c,
                 Err(e) => {

@@ -32,6 +32,8 @@ use crate::tab::image_viewer::ImageViewer;
 use crate::tab::markdown_editor::Syntax;
 use crate::tab::markdown_editor::{Editor as Markdown, MdEdit, MdPersistence};
 use crate::tab::svg_editor::{CanvasSettings, SVGEditor};
+#[cfg(not(target_family = "wasm"))]
+use crate::tab::thread::supervisor::Supervisor;
 use crate::tab::{
     ContentState, Destination, ExtendedInput as _, Fragment, Place, Reveal, Session, SessionId,
     Tab, TabAction, TabContent, TabFailure, TabSaveContent, index_of_dest_to_activate,
@@ -465,6 +467,18 @@ impl Workspace {
         self.mark_current_tab_changed();
     }
 
+    /// Reload every open chat's provider config off-thread. Called when an
+    /// `/.agent` file changes (edited, deleted from the tree, or synced) so a
+    /// chat reflects the change without needing a tab switch.
+    #[cfg(not(target_family = "wasm"))]
+    fn reload_chat_configs(&mut self) {
+        for tab in self.tabs.values_mut() {
+            if let Some(thread) = tab.thread_mut() {
+                thread.kick_config_load();
+            }
+        }
+    }
+
     pub fn current_tab_title(&self) -> Option<String> {
         self.current_tab().map(|tab| self.tab_title(tab))
     }
@@ -480,6 +494,50 @@ impl Workspace {
     pub fn current_tab_markdown_mut(&mut self) -> Option<&mut Markdown> {
         self.current_tab_mut()?.markdown_mut()
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread_badge(&self, id: Uuid) -> ThreadBadge {
+        let working = |tab: &Tab| tab.thread().is_some_and(|t| t.id == id && t.working());
+        if self.tabs.values().any(working) || Supervisor::of(&self.ctx).lock().unwrap().running(id)
+        {
+            ThreadBadge::Running
+        } else if self.cfg.thread_unseen(id) {
+            ThreadBadge::Unseen
+        } else {
+            ThreadBadge::None
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn pump_threads(&mut self) {
+        let finished = Supervisor::of(&self.ctx).lock().unwrap().pump();
+        for id in finished {
+            self.cfg.set_thread_unseen(id, true);
+        }
+        let current = self
+            .current_tab()
+            .and_then(|tab| tab.thread())
+            .map(|t| t.id);
+        for tab in self.tabs.values_mut() {
+            if let Some(thread) = tab.thread_mut() {
+                if Some(thread.id) != current {
+                    thread.background();
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn shut_down_threads(&mut self, within: std::time::Duration) {
+        let mut hosting: Vec<_> = self
+            .tabs
+            .values_mut()
+            .filter_map(|tab| tab.thread_mut()?.shut_down())
+            .collect();
+        hosting.extend(Supervisor::of(&self.ctx).lock().unwrap().shut_down());
+        crate::tab::thread::settle(hosting, within);
+    }
+
     pub fn current_tab_svg_mut(&mut self) -> Option<&mut SVGEditor> {
         self.current_tab_mut()?.svg_mut()
     }
@@ -488,13 +546,24 @@ impl Workspace {
         self.current_tab()?.image_viewer()
     }
 
-    /// The active editable text widget for native (iOS) text input: the
-    /// markdown document's editor. Lets the `UITextInput` FFI bridge target
-    /// whichever editor is current without caring which kind of tab owns it.
+    /// The active editable text widget for native (iOS) text input — the
+    /// markdown document's editor or the chat tab's composer. Lets the
+    /// `UITextInput` FFI bridge target whichever editor is current without
+    /// caring which kind of tab owns it.
     pub fn focused_mdedit_mut(&mut self) -> Option<&mut MdEdit> {
-        self.current_tab_mut()?
-            .markdown_mut()
-            .map(|md| &mut md.edit)
+        let tab = self.current_tab_mut()?;
+        if tab.markdown().is_some() {
+            tab.markdown_mut().map(|md| &mut md.edit)
+        } else {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                tab.thread_mut().and_then(|thread| thread.focused_field())
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                None
+            }
+        }
     }
 
     /// A text field of the editor's chrome (find, replace) has focus, so a
@@ -1227,36 +1296,24 @@ impl Workspace {
     pub fn process_lb_updates(&mut self) {
         loop {
             match self.lb_rx.try_recv() {
-                Ok(evt) => match evt {
-                    Event::DocumentWritten(id, actor) => {
-                        self.images.reload(id);
-                        let event_origin = match actor {
-                            Actor::Sync => {
-                                self.core.app_foregrounded();
-                                None
-                            }
-                            Actor::User(origin) => origin,
-                        };
-                        for session in &self.tab_strip {
-                            if session.place.dest.backing_file() != Some(id) {
-                                continue;
-                            }
-                            if event_origin == Some(session.id.as_uuid()) {
-                                continue;
-                            }
-                            self.tasks.queue_load(LoadRequest {
-                                id,
-                                tab_created: false,
-                                make_current: false,
-                                is_preview: false,
-                                target: Some(session.id),
-                            });
-                        }
-                    }
-                    Event::IpcChangesApplied => {
-                        self.images.reload_files();
-                        for session in &self.tab_strip {
-                            if let Some(id) = session.place.dest.backing_file() {
+                Ok(evt) => {
+                    match evt {
+                        Event::DocumentWritten(id, actor) => {
+                            self.images.reload(id);
+                            let event_origin = match actor {
+                                Actor::Sync => {
+                                    self.core.app_foregrounded();
+                                    None
+                                }
+                                Actor::User(origin) => origin,
+                            };
+                            for session in &self.tab_strip {
+                                if session.place.dest.backing_file() != Some(id) {
+                                    continue;
+                                }
+                                if event_origin == Some(session.id.as_uuid()) {
+                                    continue;
+                                }
                                 self.tasks.queue_load(LoadRequest {
                                     id,
                                     tab_created: false,
@@ -1265,10 +1322,41 @@ impl Workspace {
                                     target: Some(session.id),
                                 });
                             }
+                            // A provider/prompt file's contents changed (edited
+                            // here or synced) — refresh the chats that read it.
+                            #[cfg(not(target_family = "wasm"))]
+                            {
+                                let is_agent_config =
+                                    self.files.read().unwrap().path(id).starts_with("/.agent/");
+                                if is_agent_config {
+                                    self.reload_chat_configs();
+                                }
+                            }
                         }
+                        // Create/delete/move/rename carries no id, so a deleted
+                        // provider file (e.g. from the file-tree menu) can't be
+                        // matched — refresh every chat's config unconditionally.
+                        #[cfg(not(target_family = "wasm"))]
+                        Event::MetadataChanged(_) => self.reload_chat_configs(),
+                        Event::IpcChangesApplied => {
+                            self.images.reload_files();
+                            for session in &self.tab_strip {
+                                if let Some(id) = session.place.dest.backing_file() {
+                                    self.tasks.queue_load(LoadRequest {
+                                        id,
+                                        tab_created: false,
+                                        make_current: false,
+                                        is_preview: false,
+                                        target: Some(session.id),
+                                    });
+                                }
+                            }
+                            #[cfg(not(target_family = "wasm"))]
+                            self.reload_chat_configs();
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 #[cfg(not(target_family = "wasm"))]
                 Err(TryRecvError::Empty) => {
                     break;
@@ -1290,6 +1378,10 @@ impl Workspace {
     /// themselves. Non-clip events are left in the queue.
     pub fn process_clip_events(&mut self) {
         let Some(file_id) = self.current_tab().and_then(|tab| {
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(thread) = tab.thread() {
+                return thread.composing().then_some(thread.id);
+            }
             let md = tab.markdown()?;
             // image paste inserts `![](…)` markdown
             if md.edit.renderer.readonly || md.edit.renderer.kind != Syntax::Markdown {
@@ -1435,6 +1527,12 @@ impl Workspace {
                         if let Some(md) = tab.markdown_mut() {
                             md.initialized = true;
                             md.in_preview = true;
+                        }
+                        // A thread's first frame would focus its composer,
+                        // stealing focus from the search query.
+                        #[cfg(not(target_family = "wasm"))]
+                        if let Some(thread) = tab.thread_mut() {
+                            thread.initialized = true;
                         }
                     } else {
                         self.out.tabs_changed = true;
@@ -2098,6 +2196,8 @@ fn content_reloads(
                     .is_none()
         }
         ContentState::Open(TabContent::Svg(_)) => doc_type == DocType::SVG,
+        #[cfg(not(target_family = "wasm"))]
+        ContentState::Open(TabContent::Thread(_)) => doc_type == DocType::Thread,
         _ => false,
     }
 }
@@ -2114,6 +2214,8 @@ fn content_fits_name(content: &ContentState, name: &str) -> bool {
         ContentState::Open(TabContent::Svg(_)) => doc_type == DocType::SVG,
         ContentState::Open(TabContent::Image(_)) => doc_type == DocType::Image,
         ContentState::Open(TabContent::Pdf(_)) => doc_type == DocType::PDF,
+        #[cfg(not(target_family = "wasm"))]
+        ContentState::Open(TabContent::Thread(_)) => doc_type == DocType::Thread,
         ContentState::Failed(_) => false,
         _ => true,
     }
@@ -2189,6 +2291,31 @@ pub struct WsPresistentData {
     /// Pending share roots as of the last time Shared with me was shown.
     #[serde(default)]
     seen_pending_shares: Vec<Uuid>,
+    /// How each thread's turns run on this device; the nil id holds the last chosen, which a
+    /// thread without its own starts from.
+    #[serde(default)]
+    threads: HashMap<Uuid, ThreadPrefs>,
+    #[serde(default)]
+    unseen_threads: Vec<Uuid>,
+    #[serde(default)]
+    thread_bookmarks: HashMap<Uuid, Vec<Uuid>>,
+    #[serde(default)]
+    device: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum ThreadBadge {
+    #[default]
+    None,
+    Running,
+    Unseen,
+}
+
+/// How a thread's turns run on this device.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThreadPrefs {
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 fn default_column_width() -> f32 {
@@ -2237,6 +2364,10 @@ impl Default for WsPresistentData {
             spell_check: true,
             column_width: default_column_width(),
             seen_pending_shares: Vec::default(),
+            threads: HashMap::default(),
+            unseen_threads: Vec::new(),
+            thread_bookmarks: HashMap::new(),
+            device: None,
         }
     }
 }
@@ -2456,6 +2587,69 @@ impl WsPersistentStore {
         }
         data_lock.seen_pending_shares = seen;
         drop(data_lock);
+        self.write_to_file();
+    }
+
+    pub fn thread_unseen(&self, thread: Uuid) -> bool {
+        self.data.read().unwrap().unseen_threads.contains(&thread)
+    }
+
+    pub fn set_thread_unseen(&mut self, thread: Uuid, unseen: bool) {
+        if self.thread_unseen(thread) == unseen {
+            return;
+        }
+        let mut data = self.data.write().unwrap();
+        data.unseen_threads.retain(|id| *id != thread);
+        data.unseen_threads.extend(unseen.then_some(thread));
+        drop(data);
+        self.write_to_file();
+    }
+
+    pub fn get_thread_bookmarks(&self, thread: Uuid) -> Vec<Uuid> {
+        let data = self.data.read().unwrap();
+        data.thread_bookmarks
+            .get(&thread)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_thread_bookmarks(&mut self, thread: Uuid, turns: Vec<Uuid>) {
+        let mut data = self.data.write().unwrap();
+        match turns.is_empty() {
+            true => data.thread_bookmarks.remove(&thread),
+            false => data.thread_bookmarks.insert(thread, turns),
+        };
+        drop(data);
+        self.write_to_file();
+    }
+
+    pub fn get_device(&mut self) -> String {
+        let mut data = self.data.write().unwrap();
+        if let Some(device) = &data.device {
+            return device.clone();
+        }
+        let id = Uuid::new_v4().simple().to_string();
+        let device = format!("{} {}", std::env::consts::OS, &id[..4]);
+        data.device = Some(device.clone());
+        drop(data);
+        self.write_to_file();
+        device
+    }
+
+    pub fn get_thread_prefs(&self, thread: Uuid) -> ThreadPrefs {
+        let data = self.data.read().unwrap();
+        let prefs = data.threads.get(&thread).or(data.threads.get(&Uuid::nil()));
+        prefs.cloned().unwrap_or_default()
+    }
+
+    pub fn set_thread_prefs(&mut self, thread: Uuid, prefs: &ThreadPrefs) {
+        let mut data = self.data.write().unwrap();
+        if data.threads.get(&thread) == Some(prefs) {
+            return;
+        }
+        data.threads.insert(thread, prefs.clone());
+        data.threads.insert(Uuid::nil(), prefs.clone());
+        drop(data);
         self.write_to_file();
     }
 

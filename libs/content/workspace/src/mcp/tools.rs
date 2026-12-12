@@ -7,10 +7,11 @@ use web_time::Instant;
 use lb_rs::blocking::Lb;
 use lb_rs::model::errors::{LbErr, LbErrKind};
 use lb_rs::model::file::File;
+use lb_rs::model::thread::Buffer;
 use lb_rs::search::ContentSearcher;
 
 use super::scope::{Scope, folder, normalize};
-use super::text::{headings, outline, page, section_of, snippet, truncate};
+use super::text::{headings, outline, page, section_of, snippet, thread_text, truncate};
 use crate::file_cache::link_id;
 
 const SEARCH_HITS: usize = 20;
@@ -21,6 +22,7 @@ const SHORT_ID: usize = 8;
 const INSTRUCTIONS_CAP: usize = 16 * 1024;
 
 pub const INSTRUCTIONS: &str = "AGENTS.md";
+const THREAD: &str = ".thread";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolSchema {
@@ -110,6 +112,12 @@ impl Tools {
         found
     }
 
+    pub fn bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        let path = self.target(path)?;
+        let file = self.visible_file(&path)?;
+        self.lb.read_document(file.id).map_err(|e| e.to_string())
+    }
+
     fn put(&mut self, path: &str, bytes: &[u8]) -> Result<(String, Uuid), Outcome> {
         let path = self.free(path)?;
         let file = self.lb.create_at_path(&path)?;
@@ -168,6 +176,9 @@ impl Tools {
 
     fn writable_file(&self, path: &str) -> Result<File, String> {
         let file = self.visible_file(path)?;
+        if path.ends_with(THREAD) {
+            return Err(format!("{path} is a thread, which you can only read"));
+        }
         match self.scope.writable(path) {
             true => Ok(file),
             false => {
@@ -192,7 +203,7 @@ impl Tools {
 
     fn text_of(&self, file: &File, path: &str) -> Result<String, String> {
         let bytes = self.lb.read_document(file.id).map_err(|e| e.to_string())?;
-        String::from_utf8(bytes).map_err(|_| format!("{path} is not text"))
+        readable(path, bytes).ok_or(format!("{path} is not text"))
     }
 
     fn free(&self, path: &str) -> Result<String, Outcome> {
@@ -207,6 +218,9 @@ impl Tools {
         }
         if !self.scope.allowed(&path) {
             return Err(format!("{path} {}", self.scope.refusal(&path)).into());
+        }
+        if path.ends_with(THREAD) {
+            return Err(Outcome::err("a thread is not yours to make; choose another name"));
         }
         if !self.scope.writable(&path) {
             let ask = "request_access asks the user to let you write";
@@ -235,7 +249,7 @@ impl Tools {
                     continue;
                 }
                 let Ok(bytes) = self.lb.read_document(*id) else { continue };
-                if let Ok(text) = String::from_utf8(bytes) {
+                if let Some(text) = readable(path, bytes) {
                     contents.push((*id, text));
                 }
             }
@@ -286,8 +300,8 @@ impl Tools {
                 Some(_) => self.lb.read_document(id).ok(),
                 None => None,
             };
-            match (at, text.map(String::from_utf8)) {
-                (Some(at), Some(Ok(text))) => out.push(format!("{path}\n  {}", snippet(&text, at))),
+            match (at, text.and_then(|bytes| readable(&path, bytes))) {
+                (Some(at), Some(text)) => out.push(format!("{path}\n  {}", snippet(&text, at))),
                 _ => out.push(path),
             }
         }
@@ -473,7 +487,14 @@ fn shown(path: &str) -> bool {
 }
 
 fn searched(path: &str) -> bool {
-    path.ends_with(".md") || path.ends_with(".txt")
+    path.ends_with(".md") || path.ends_with(".txt") || path.ends_with(THREAD)
+}
+
+fn readable(path: &str, bytes: Vec<u8>) -> Option<String> {
+    match path.ends_with(THREAD) {
+        true => Some(thread_text(&Buffer::new(&bytes))),
+        false => String::from_utf8(bytes).ok(),
+    }
 }
 
 fn fragment(raw: &str) -> Option<String> {
@@ -516,7 +537,7 @@ pub fn schemas() -> Vec<ToolSchema> {
         ),
         schema(
             "read",
-            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A picture or a PDF answers with its size.",
+            "Read a note, or any file of text such as a CSV. A long note answers with its headings and their sizes; pass section to read under one. A thread reads as a note with a heading per message. A picture or a PDF answers with its size.",
             json!({
                 "path": { "type": "string", "description": file },
                 "section": { "type": "string", "description": "optional heading to read under; a distinct part of it is enough" },

@@ -8,6 +8,8 @@ use crate::tab::markdown_editor::Editor as Markdown;
 use crate::tab::pdf_viewer::PdfViewer;
 
 use crate::tab::svg_editor::SVGEditor;
+#[cfg(not(target_family = "wasm"))]
+use crate::tab::thread::Thread;
 use crate::task_manager::TaskManager;
 use crate::workspace::Workspace;
 
@@ -30,6 +32,8 @@ pub mod markdown_editor;
 pub mod open;
 pub mod pdf_viewer;
 pub mod svg_editor;
+#[cfg(not(target_family = "wasm"))]
+pub mod thread;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Destination {
@@ -542,6 +546,22 @@ impl Tab {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread(&self) -> Option<&Thread> {
+        match &self.content {
+            ContentState::Open(TabContent::Thread(thread)) => Some(thread),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn thread_mut(&mut self) -> Option<&mut Thread> {
+        match &mut self.content {
+            ContentState::Open(TabContent::Thread(thread)) => Some(thread),
+            _ => None,
+        }
+    }
+
     pub fn markdown(&self) -> Option<&Markdown> {
         match &self.content {
             ContentState::Open(TabContent::Markdown(md)) => Some(md),
@@ -636,6 +656,8 @@ impl Tab {
             ContentState::Open(TabContent::Svg(_)) => "svg",
             ContentState::Open(TabContent::Image(_)) => "image",
             ContentState::Open(TabContent::Pdf(_)) => "pdf",
+            #[cfg(not(target_family = "wasm"))]
+            ContentState::Open(TabContent::Thread(_)) => "thread",
             #[cfg(not(target_family = "wasm"))]
             ContentState::Open(TabContent::MindMap(_)) => "mind_map",
             ContentState::Open(TabContent::SpaceInspector(_)) => "space_inspector",
@@ -759,6 +781,23 @@ impl Tab {
             ContentState::Open(content) => {
                 let mut resp = Response::default();
                 match content {
+                    #[cfg(not(target_family = "wasm"))]
+                    TabContent::Thread(thread) => {
+                        let (interaction_rect, composer_updated, composer_text_updated) =
+                            thread.show(ui);
+                        resp.left_fragment = thread.user_scrolled;
+                        // App-driven composer edits (send-clear, prefill) must
+                        // re-sync the native text view. `text_updated` is the
+                        // document replacement; selection-only is the caret.
+                        resp.selection_updated = composer_updated;
+                        resp.text_updated = composer_text_updated;
+                        // `Rect::NOTHING` means "no text field this frame" —
+                        // report None like the markdown editor does. Forwarded
+                        // as Some it sets the native iOS text view's frame to
+                        // ±∞, where becomeFirstResponder is refused.
+                        resp.text_interaction_rect =
+                            interaction_rect.is_finite().then_some(interaction_rect);
+                    }
                     TabContent::Markdown(md) => {
                         let initialized = md.initialized;
                         let md_resp = md.show(ui);
@@ -820,6 +859,8 @@ pub enum ContentState {
 
 #[allow(clippy::large_enum_variant)]
 pub enum TabContent {
+    #[cfg(not(target_family = "wasm"))]
+    Thread(Thread),
     Image(ImageViewer),
     Markdown(Markdown),
     Pdf(PdfViewer),
@@ -833,6 +874,8 @@ pub enum TabContent {
 impl std::fmt::Debug for TabContent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(not(target_family = "wasm"))]
+            TabContent::Thread(_) => write!(f, "TabContent::Thread"),
             TabContent::Image(_) => write!(f, "TabContent::Image"),
             TabContent::Markdown(_) => write!(f, "TabContent::Markdown"),
             TabContent::Pdf(_) => write!(f, "TabContent::Pdf"),
@@ -848,6 +891,8 @@ impl std::fmt::Debug for TabContent {
 impl TabContent {
     pub fn id(&self) -> Option<Uuid> {
         match self {
+            #[cfg(not(target_family = "wasm"))]
+            TabContent::Thread(thread) => Some(thread.id),
             TabContent::Markdown(md) => Some(md.edit.file_id),
             TabContent::Svg(svg) => Some(svg.open_file),
             TabContent::Image(image_viewer) => image_viewer.file(),
@@ -884,6 +929,8 @@ impl TabContent {
             TabContent::Image(img) => img.embedded = embedded,
             TabContent::Pdf(pdf) => pdf.embedded = embedded,
             TabContent::Svg(svg) => svg.embedded = embedded,
+            #[cfg(not(target_family = "wasm"))]
+            TabContent::Thread(thread) => thread.embedded |= embedded,
             _ => {}
         }
     }
