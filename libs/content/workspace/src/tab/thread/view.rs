@@ -62,6 +62,13 @@ const MARK_PITCH: f32 = 10.0;
 const MARK_CARD: f32 = 280.0;
 const DETENT: f32 = 60.0;
 
+const MODELS: [(&str, Option<&str>); 5] = [
+    ("Default", None),
+    ("Fable", Some("fable")),
+    ("Opus", Some("opus")),
+    ("Sonnet", Some("sonnet")),
+    ("Haiku", Some("haiku")),
+];
 const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
     ("Low", Some("low")),
@@ -70,11 +77,22 @@ const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Extra high", Some("xhigh")),
     ("Max", Some("max")),
 ];
+const HARNESSES: [(&str, Option<&str>); 2] =
+    [("Claude Code", None), ("Lockbook", Some(lb_chat::HARNESS))];
 const PERMISSIONS: [(&str, Option<&str>); 3] = [
     ("Default permissions", None),
     ("Accept edits", Some("acceptEdits")),
     ("Bypass permissions", Some("bypassPermissions")),
 ];
+const PERMISSION_TIPS: [(Option<&str>, &str); 3] = [
+    (None, "Claude Code is refused whatever it would have to ask for, such as edits and commands"),
+    (
+        Some("acceptEdits"),
+        "Edits go ahead. Commands Claude Code would have to ask about are refused",
+    ),
+    (Some("bypassPermissions"), "Everything goes ahead without asking"),
+];
+
 /// Where the column of messages sits.
 struct Lay {
     left: f32,
@@ -84,6 +102,9 @@ struct Lay {
 
 #[derive(Clone)]
 enum Pick {
+    Harness(Option<String>),
+    Folder,
+    Permission(Option<String>),
     Model(Option<String>),
     Effort(Option<String>),
 }
@@ -105,6 +126,12 @@ impl Thread {
         }
         if let Some(lines) = arrived(&mut self.recovering) {
             self.take(lines);
+        }
+        if let Some(dir) = arrived(&mut self.picking).flatten() {
+            self.set_prefs(ThreadPrefs { dir: Some(dir), ..self.prefs.clone() });
+        }
+        if let Some(forked) = self.pump_fork() {
+            ui.ctx().open_file(forked, true);
         }
         let host = self.host();
         let elsewhere = matches!(host, Host::Elsewhere { .. });
@@ -211,9 +238,7 @@ impl Thread {
                 Rect::from_min_size(pos2(lay.left, turns.bottom()), vec2(lay.width, notes_height));
             self.show_notes(ui, &t, notes);
             match host {
-                Host::Elsewhere { by, device } => {
-                    self.show_elsewhere(ui, &t, box_rect, &by, &device)
-                }
+                Host::Elsewhere { by, device } => self.show_fork(ui, &t, box_rect, &by, &device),
                 _ => {
                     self.show_box(ui, &t, box_rect, text_height, composer_id, send);
                     self.composer.show_completions(ui);
@@ -264,13 +289,18 @@ impl Thread {
                             note.paint(ui.painter(), rect.min);
                             y = rect.bottom() + TURN_GAP;
                         } else if self.rows.is_empty() {
-                            let hint = match self.keyless {
-                                false => {
+                            let hint = match (self.lockbook(), self.keyless) {
+                                (false, _) => {
+                                    "Send a message to start a session on this device. Anyone \
+                                     with the thread can follow it, and fork it to continue on \
+                                     theirs."
+                                }
+                                (true, false) => {
                                     "Ask Lockbook's agent about the notes in this folder. It \
                                      reads, searches and edits them, and looks things up on the \
                                      web."
                                 }
-                                true => {
+                                (true, true) => {
                                     "Lockbook's agent answers with Claude, through an Anthropic \
                                      API key of yours. Paste one below: it's kept in your notes \
                                      under /.agent/providers, and reaches your other devices with \
@@ -504,7 +534,7 @@ impl Thread {
         let dim = t.neutral_fg_secondary();
         let said: String = view.prompt.chars().take(240).collect();
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-        let agent = if self.lockbook() { "Lockbook" } else { "Another agent" };
+        let agent = if self.lockbook() { "Lockbook" } else { "Claude Code" };
         let agent = match view.model.as_deref() {
             Some(model) => format!("{agent} · {}", model_name(model)),
             None => agent.to_string(),
@@ -717,7 +747,8 @@ impl Thread {
         );
         self.composer.show(ui, text_rect, composer_id);
         self.text_rect = text_rect;
-        let keying = self.keyless;
+        let lockbook = self.lockbook();
+        let keying = lockbook && self.keyless;
         let typed = !self.draft().trim().is_empty();
         if self.draft().is_empty() {
             let row = self.composer.row_height();
@@ -745,7 +776,9 @@ impl Thread {
         let send_rect = Rect::from_min_size(pos2(bar.right() - TOOLBAR, bar.top()), side);
         let stop_rect = send_rect.translate(vec2(-TOOLBAR - Space::Xs.pts(), 0.0));
         let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
-        let can_send = typed;
+        let dir = self.dir();
+        let begun = self.buffer.session().is_some();
+        let can_send = typed && (lockbook || dir.is_some());
 
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
@@ -759,9 +792,11 @@ impl Thread {
                 .layout_no_wrap(phosphor::ARROW_UP.into(), phosphor_font_id(15.0), ink);
         ui.painter()
             .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
-        let tip = match running {
-            true => "Queue this: it's taken up when this turn ends",
-            false => "Send",
+        let tip = match (lockbook || dir.is_some(), running) {
+            (false, _) => "Choose a folder for turns to run in first",
+            (true, true) if lockbook => "Queue this: it's taken up when this turn ends",
+            (true, true) => "Queue this: Claude Code reads it after its current step",
+            (true, false) => "Send",
         };
         tip_text(ui.ctx(), &send_resp, tip);
 
@@ -781,22 +816,56 @@ impl Thread {
             }
         }
 
-        // what turns run with, at the left
+        // where turns run and with what, at the left
         let pickers =
             Rect::from_min_max(bar.min, pos2(stop_rect.left() - Space::Sm.pts(), bar.max.y));
-        let prefs = self.prefs.clone();
+        let prefs = self.settings();
+        let waits = self.working();
+        let folder = dir.as_ref().map(|dir| {
+            let name = dir.file_name().unwrap_or(dir.as_os_str());
+            name.to_string_lossy().to_string()
+        });
+        let choosing = !begun && self.claude.is_file();
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
-        let models: Options = self.models.iter().map(offered).collect();
-        let own = self.models.first();
+        let models = match lockbook {
+            true => self.models.iter().map(offered).collect(),
+            false => options(&MODELS),
+        };
+        let own = self.models.first().filter(|_| lockbook);
         let model = prefs.model.clone().or(own.map(|own| own.id.clone()));
         let takes = |(_, effort): &&(&str, Option<&str>)| {
             let running = self.models.iter().find(|m| Some(&m.id) == model.as_ref());
             let taken = |m: &ModelInfo| m.efforts.iter().any(|e| Some(e.as_str()) == *effort);
-            effort.is_none() || running.is_some_and(taken)
+            !lockbook || effort.is_none() || running.is_some_and(taken)
         };
         let efforts = options(&EFFORTS.iter().filter(takes).copied().collect::<Vec<_>>());
         let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
             let mut picked = None;
+
+            if choosing {
+                let now = prefs.harness.as_deref();
+                let (resp, choice) = choose(ui, t, "Claude Code", &options(&HARNESSES), now);
+                tip_text(ui.ctx(), &resp, "The agent that answers in this thread");
+                picked = picked.or(choice.map(Pick::Harness));
+            }
+
+            if !lockbook {
+                let ink = if folder.is_some() { t.neutral_fg_secondary() } else { t.accent() };
+                let label = folder.as_deref().unwrap_or("Choose folder");
+                let resp = chip(ui, t, Some(phosphor::FOLDER), label, ink);
+                let tip = match &dir {
+                    Some(dir) if begun => {
+                        format!("This thread's session works in {}", dir.display())
+                    }
+                    Some(dir) => format!("The session will work in {}", dir.display()),
+                    None => "The folder on this device that the session works in".to_string(),
+                };
+                tip_text(ui.ctx(), &resp, tip);
+                // a session stays in the folder it began in
+                if !begun && resp.clicked() {
+                    picked = Some(Pick::Folder);
+                }
+            }
 
             if models.len() > 1 {
                 let (_, choice) = choose(ui, t, "Model", &models, model.as_deref());
@@ -806,16 +875,37 @@ impl Thread {
                 let (_, choice) = choose(ui, t, "Thinking", &efforts, prefs.effort.as_deref());
                 picked = picked.or(choice.map(Pick::Effort));
             }
+            if !lockbook {
+                let now = prefs.permission.as_deref();
+                let (resp, choice) = choose(ui, t, "Permissions", &options(&PERMISSIONS), now);
+                let tip = PERMISSION_TIPS
+                    .iter()
+                    .find(|(value, _)| *value == now)
+                    .map_or("", |(_, tip)| *tip);
+                let tip = match waits {
+                    true => format!("{tip}. A change takes hold once nothing is running"),
+                    false => tip.to_string(),
+                };
+                tip_text(ui.ctx(), &resp, tip);
+                picked = picked.or(choice.map(Pick::Permission));
+            }
             picked
         });
         match picked {
+            Some(Pick::Harness(harness)) => {
+                self.set_prefs(ThreadPrefs { harness, model: None, effort: None, ..prefs });
+            }
+            Some(Pick::Folder) => self.pick_folder(),
+            Some(Pick::Permission(permission)) => {
+                self.set_prefs(ThreadPrefs { permission, ..prefs })
+            }
             Some(Pick::Model(model)) => self.set_prefs(ThreadPrefs { model, ..prefs }),
             Some(Pick::Effort(effort)) => self.set_prefs(ThreadPrefs { effort, ..prefs }),
             None => {}
         }
 
-        if (send_key || send_resp.clicked()) && can_send {
-            {
+        if send_key || send_resp.clicked() {
+            if can_send {
                 self.error = None;
                 let text = message(self.draft());
                 if keying || self.editing.is_none() {
@@ -828,21 +918,46 @@ impl Thread {
                     }
                     false => self.send(text),
                 }
+            } else if typed {
+                self.error = Some("Choose a folder for turns to run in.".into());
             }
         }
     }
 }
 
 impl Thread {
-    /// What stands in for the message box where the session is another agent's, on the device
-    /// that began it.
-    fn show_elsewhere(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
+    /// What stands in for the message box where the session is another device's: whose it is,
+    /// and the way to continue from here.
+    fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
         paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
         let inner = rect.shrink2(vec2(BOX_PAD, Space::Sm.pts()));
+
+        let label = if self.forking.is_some() { "Forking…" } else { "Fork to continue here" };
+        let ink = t.neutral_bg();
+        let text = ui
+            .painter()
+            .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
+        let width = text.size().x + 2.0 * Space::Sm.pts();
+        let button =
+            Rect::from_min_size(pos2(inner.right() - width, inner.top()), vec2(width, TOOLBAR));
+        let resp = ui.interact(button, self.salt.with("thread_fork"), sense_click());
+        ui.painter()
+            .rect_filled(button, Radius::Control.corner(), t.neutral_fg());
+        ui.painter()
+            .galley(button.center() - text.size() / 2.0, text, ink);
+        tip_text(
+            ui.ctx(),
+            &resp,
+            "Begins a new thread on this device, whose agent starts from a record of this one",
+        );
+        if resp.clicked() {
+            self.fork();
+        }
+
         let whose = format!("This session is on {by}'s {device}.");
         let whose = GlyphonLabel::new(&whose, t.neutral_fg_secondary())
             .font_size(TRACE_SIZE)
-            .max_width(inner.width())
+            .max_width(button.left() - Space::Sm.pts() - inner.left())
             .text_overflow(TextOverflow::EndEllipsis)
             .build(ui.ctx());
         let top = inner.center().y - whose.size.y / 2.0;
@@ -1519,7 +1634,7 @@ impl Turn<'_> {
             .as_deref()
             .map_or("Default".to_string(), model_name);
         let delivered = view.delivered.map(|at| ("Delivered", clock(at)));
-        let agent = if self.lockbook { "Lockbook" } else { "Another agent" };
+        let agent = if self.lockbook { "Lockbook" } else { "Claude Code" };
         let permission = permission_label(view.permission.as_deref());
         let rows = [("Sent", clock(view.started))]
             .into_iter()

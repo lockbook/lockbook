@@ -4763,8 +4763,13 @@ dependencies = [
 name = "lb-thread"
 version = "26.12.4"
 dependencies = [
+ "base64 0.13.1",
  "lb-rs",
+ "libc",
+ "serde_json",
+ "test_utils",
  "tokio",
+ "urlencoding",
  "uuid",
 ]
 
@@ -11851,6 +11856,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "resvg",
+ "rfd",
  "roxmltree 0.21.1",
  "saphyr-parser",
  "scraper",

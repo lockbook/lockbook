@@ -2314,8 +2314,13 @@ pub enum ThreadBadge {
 /// How a thread's turns run on this device.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThreadPrefs {
+    /// The folder turns work in: this device's checkout of the project.
+    pub dir: Option<PathBuf>,
+    pub harness: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Claude Code's permission mode.
+    pub permission: Option<String>,
 }
 
 fn default_column_width() -> f32 {
