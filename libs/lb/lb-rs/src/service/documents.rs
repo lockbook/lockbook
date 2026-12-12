@@ -191,17 +191,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     pub async fn safe_write_diff(
         &self, id: Uuid, old_hmac: Option<DocumentHmac>, content: &[u8], origin: Option<Uuid>,
     ) -> LbResult<DocumentHmac> {
-        let v3 = {
-            let tx = self.ro_tx().await;
-            let db = tx.db();
-            let tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
-            let target = match tree.find(&id)?.file_type() {
-                FileType::Document | FileType::Folder => id,
-                FileType::Link { target } => target,
-            };
-            matches!(tree.find(&target)?.timestamped_value.value, Meta::V3 { .. })
-        };
-        if v3 {
+        if self.is_v3(id).await? {
             self.safe_write_diff_v3(id, old_hmac, content, origin).await
         } else {
             self.safe_write(id, old_hmac, content, origin).await

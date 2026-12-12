@@ -2,6 +2,7 @@ use crate::ServerError::ClientError;
 use crate::billing::app_store_client::AppStoreClient;
 use crate::billing::google_play_client::GooglePlayClient;
 use crate::billing::stripe_client::StripeClient;
+use crate::doc_live::LiveStream;
 use crate::document_service::DocumentService;
 use crate::guard::ServerTx;
 use crate::{RequestContext, ServerError, ServerState};
@@ -20,6 +21,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 const MAX_CHUNK_BYTES: usize = CHUNK_SIZE + 64 * 1024;
+const MAX_SIGNAL_BYTES: usize = 4 * 1024;
 
 pub type DocResult<T> = Result<T, ServerError<DocLogError>>;
 
@@ -116,6 +118,25 @@ where
         self.document_service.push_entries(id, entries)?;
         self.doc_events
             .publish(&self.users_with_access(id).await, event);
+        self.doc_live.head(id, event.head);
+        Ok(())
+    }
+
+    pub async fn doc_live(&self, context: RequestContext<DocLiveRequest>) -> DocResult<LiveStream> {
+        let DocLiveRequest { id, device } = context.request;
+        let owner = Owner(context.public_key);
+        self.can_access(owner, id, false).await?;
+        Ok(self.doc_live.join(id, owner, device))
+    }
+
+    pub async fn doc_signal(&self, context: RequestContext<DocSignalRequest>) -> DocResult<()> {
+        let DocSignalRequest { id, device, signal } = context.request;
+        if signal.value.len() > MAX_SIGNAL_BYTES {
+            return Err(ClientError(DocLogError::ChunkTooLarge));
+        }
+        let owner = Owner(context.public_key);
+        self.can_access(owner, id, false).await?;
+        self.doc_live.signal(id, owner, device, signal);
         Ok(())
     }
 
