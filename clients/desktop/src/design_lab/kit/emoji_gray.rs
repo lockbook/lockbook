@@ -489,6 +489,14 @@ pub fn paint_inactive_file_name(
                         treat_as_text = true;
                     }
                     None => {
+                        if let Some((s, e, sx)) = cur_text_span.take() {
+                            if e > s {
+                                text_runs.push(TextRunSpan {
+                                    slice: run.text[s..e].to_owned(),
+                                    start_x_px: sx,
+                                });
+                            }
+                        }
                         missing.push(RasterRequest { key, glyph_index, is_dark, muted_ink });
                     }
                 }
@@ -530,8 +538,10 @@ pub fn paint_inactive_file_name(
     }
 
     // First frame an unseen emoji appears: enqueue a one-shot swash rasterize
-    // callback and fall back gracefully to the normal shaped buffer so headless
-    // runs (without GPU resources) never panic and the title is never blank.
+    // callback and hold back only the unseen emoji glyph(s) for this single frame
+    // instead of painting the raw full-color buffer (`N9` — zero 1-frame color flash).
+    // Non-emoji text runs and any already-cached grayscale emojis still paint at
+    // their exact shaped coordinates with zero layout shift.
     if !missing.is_empty() {
         let cb = GrayEmojiRasterCallback {
             area: area.clone(),
@@ -540,13 +550,10 @@ pub fn paint_inactive_file_name(
             ctx: ctx.clone(),
         };
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(clip, cb));
-        workspace_rs::paint_text(ui.painter(), clip, vec![area]);
-        return drawn_w;
     }
 
-    // Steady state (all emoji textures cached): batch all non-emoji text runs
-    // into one `paint_text` call and stamp each cached grayscale emoji quad at
-    // its exact physical pixel coordinates.
+    // Batch all non-emoji text runs into one `paint_text` call and stamp each
+    // cached grayscale emoji quad at its exact physical pixel coordinates.
     if !text_runs.is_empty() {
         let mut areas = Vec::with_capacity(text_runs.len());
         for run in &text_runs {
@@ -718,5 +725,62 @@ mod tests {
         .textures_delta
         .clear();
         assert!(drawn_w > 0.0, "expected positive drawn width, got {drawn_w}");
+    }
+
+    #[test]
+    fn unseen_emoji_frame_0_never_paints_color_emoji_text_run() {
+        let ctx = Context::default();
+        let _ = workspace_rs::register_font_system(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, workspace_rs::Printing));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let slot = Rect::from_min_size(pos2(10.0, 10.0), vec2(200.0, 20.0));
+                    let w = paint_inactive_file_name(
+                        ui,
+                        "🔥 Roadmap 🚀",
+                        Color32::from_rgb(160, 160, 168),
+                        Color32::from_rgb(120, 120, 128),
+                        true,
+                        slot,
+                    );
+                    assert!(w > 0.0);
+                });
+            });
+        });
+        out.textures_delta.clear();
+
+        let mut painted_texts = Vec::new();
+        let mut stack: Vec<&egui::Shape> = out.shapes.iter().map(|s| &s.shape).collect();
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::Shape::Vec(v) => stack.extend(v.iter()),
+                egui::Shape::Callback(cb) => {
+                    if let Some(pt) =
+                        cb.callback.downcast_ref::<workspace_rs::widgets::glyphon_render::PrintText>()
+                    {
+                        for area in &pt.0 {
+                            let buf = area.buffer.read().unwrap();
+                            for run in buf.layout_runs() {
+                                painted_texts.push(run.text.to_owned());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            painted_texts.iter().any(|t| t.contains("Roadmap")),
+            "expected non-emoji text run to still paint on frame 0: {painted_texts:?}"
+        );
+        assert!(
+            painted_texts.iter().all(|t| !contains_emoji(t)),
+            "frame 0 must not paint unseen color emoji glyphs: {painted_texts:?}"
+        );
     }
 }

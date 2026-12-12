@@ -7,7 +7,7 @@
 
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, DragAndDrop, Id, Layout, Mesh, Rect, Sense, Shape,
-    Stroke, Ui, epaint::Vertex, pos2, scroll_area::ScrollBarVisibility, vec2,
+    Stroke, Ui, UiBuilder, epaint::Vertex, pos2, vec2,
 };
 use lb::Uuid;
 use lb::model::file::FileColor;
@@ -37,7 +37,7 @@ const TAB_PAD_X: f32 = 11.0;
 const TAB_MAX_W: f32 = 194.0;
 const TAB_MIN_W: f32 = 92.0;
 /// Minimum shrunk tab width before horizontal overflow scrolling begins (`M18`).
-const TAB_SHRINK_MIN_W: f32 = 80.0;
+const TAB_SHRINK_MIN_W: f32 = 92.0;
 const TAB_ICON_W: f32 = 16.0;
 const TAB_ICON_GAP: f32 = 6.0;
 const CLOSE_SLOT: f32 = 18.0;
@@ -234,42 +234,58 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
     });
 
     let mut any_tab_clicked = false;
-    let mut current_scroll_off = prev_scroll_off.clamp(0.0, (content_w - scroll_w).max(0.0));
+    let max_off = (content_w - scroll_w).max(0.0);
+    let explicit_scroll_x = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<f32>(tab_edge_scroll_id()));
+    let mut current_scroll_off = if let Some(x) = explicit_scroll_x {
+        x.clamp(0.0, max_off)
+    } else if scroll_active_into_view {
+        if let Some(idx) = active_idx {
+            compute_active_tab_scroll_offset(
+                &tab_widths,
+                TAB_GAP,
+                idx,
+                prev_scroll_off,
+                scroll_w,
+                content_w,
+            )
+        } else {
+            prev_scroll_off.clamp(0.0, max_off)
+        }
+    } else {
+        prev_scroll_off.clamp(0.0, max_off)
+    };
+
     if tab_count > 0 && scroll_w > 0.5 {
         let scroll_rect = Rect::from_min_size(pos2(mid_left, top_left.y), vec2(scroll_w, HEADER_H));
         block_window_drag(ui.ctx(), scroll_rect);
-        let _ = place_at(ui, scroll_rect, Layout::top_down(Align::Min), |ui| {
-            ui.set_width(scroll_w);
-            ui.set_height(HEADER_H);
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            let mut hscroll = egui::ScrollArea::horizontal()
-                .id_salt("shell_tab_scroll")
-                .max_width(scroll_w)
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
-            let explicit_scroll_x = ui
-                .ctx()
-                .data_mut(|d| d.remove_temp::<f32>(tab_edge_scroll_id()));
-            if let Some(x) = explicit_scroll_x {
-                hscroll = hscroll.horizontal_scroll_offset(x);
-            } else if scroll_active_into_view {
-                if let Some(idx) = active_idx {
-                    let target_off = compute_active_tab_scroll_offset(
-                        &tab_widths,
-                        TAB_GAP,
-                        idx,
-                        prev_scroll_off,
-                        scroll_w,
-                        content_w,
-                    );
-                    hscroll = hscroll.horizontal_scroll_offset(target_off);
-                }
+
+        // Apply horizontal/vertical mouse-wheel scrolling on the same frame before layout.
+        if max_off > 0.5 && ui.rect_contains_pointer(scroll_rect) {
+            let wheel = ui.input(|i| i.smooth_scroll_delta);
+            let delta = if wheel.x.abs() > 0.25 {
+                wheel.x
+            } else if wheel.y.abs() > 0.25 {
+                wheel.y
+            } else {
+                0.0
+            };
+            if delta != 0.0 {
+                current_scroll_off = (current_scroll_off - delta).clamp(0.0, max_off);
             }
-            let out = hscroll.show(ui, |ui| {
+        }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(tab_last_scroll_off_id(), current_scroll_off));
+
+        let _ = ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(scroll_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(scroll_rect.intersect(ui.clip_rect()));
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                ui.set_height(HEADER_H);
-                let strip_tl = pos2(ui.max_rect().left(), ui.max_rect().top());
-                let mut x = strip_tl.x;
+                let mut x = scroll_rect.left() - current_scroll_off;
                 let reordering = DragAndDrop::has_payload_of_type::<TabReorder>(ui.ctx());
                 if reordering {
                     ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -278,7 +294,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                     if i > 0 {
                         x += TAB_GAP;
                     }
-                    let tab_r = Rect::from_min_size(pos2(x, strip_tl.y), vec2(w, HEADER_H));
+                    let tab_r = Rect::from_min_size(pos2(x, scroll_rect.top()), vec2(w, HEADER_H));
                     let (out, _) = place_at(ui, tab_r, Layout::top_down(Align::Min), |ui| {
                         tab_button(ui, ds, &keymap, tab, w, tab_count, can_reopen)
                     });
@@ -288,34 +304,13 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                     apply_tab_out(queue, tab, out);
                     x += w;
                 }
-                claim(ui, Rect::from_min_size(strip_tl, vec2(content_w.max(1.0), HEADER_H)));
-            });
 
-            current_scroll_off = out.state.clamped_offset().x;
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(tab_last_scroll_off_id(), current_scroll_off));
-
-            // Translate vertical mouse-wheel over the tab strip into horizontal scroll.
-            let max_off = (out.content_size.x - scroll_w).max(0.0);
-            if max_off > 0.5 && ui.rect_contains_pointer(scroll_rect) {
-                let wheel = ui.input(|i| i.smooth_scroll_delta);
-                if wheel.y.abs() > 0.5 && wheel.x.abs() < 0.5 {
-                    let next_off = (out.state.clamped_offset().x - wheel.y).clamp(0.0, max_off);
-                    if (next_off - out.state.clamped_offset().x).abs() > 0.25 {
-                        ui.ctx().data_mut(|d| d.insert_temp(tab_edge_scroll_id(), next_off));
-                        ui.ctx().request_repaint();
-                    }
-                }
-            }
-
-            if DragAndDrop::has_payload_of_type::<TabReorder>(ui.ctx()) {
-                if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
-                    let clip = scroll_rect;
-                    if clip.width() >= TAB_EDGE_BAND * 2.0 {
-                        let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
-                        let max_off = (out.content_size.x - scroll_w).max(0.0);
-                        if max_off > 0.5 {
-                            let mut off = out.state.clamped_offset().x;
+                if reordering {
+                    if let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) {
+                        let clip = scroll_rect;
+                        if clip.width() >= TAB_EDGE_BAND * 2.0 && max_off > 0.5 {
+                            let dt = ui.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
+                            let mut off = current_scroll_off;
                             let mut moved = false;
                             if pointer.x < clip.left() + TAB_EDGE_BAND {
                                 let depth = ((clip.left() + TAB_EDGE_BAND - pointer.x)
@@ -330,20 +325,19 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                                 off = (off + TAB_EDGE_SPEED * depth * dt).min(max_off);
                                 moved = true;
                             }
-                            if moved && (off - out.state.clamped_offset().x).abs() > 0.25 {
+                            if moved && (off - current_scroll_off).abs() > 0.25 {
                                 ui.ctx()
                                     .data_mut(|d| d.insert_temp(tab_edge_scroll_id(), off));
                                 ui.ctx().request_repaint();
                             }
                         }
                     }
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 }
-                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-            }
-        });
+            },
+        );
 
         // Subtle horizontal edge fades when scrolled or overflowing (`M18`).
-        let max_off = (content_w - scroll_w).max(0.0);
         if max_off > 0.5 {
             let fade_top = scroll_rect.top();
             let fade_bot = scroll_rect.bottom() - 1.0;
@@ -362,6 +356,8 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                 paint_h_edge_fade(ui.painter(), r, chrome_bg, false);
             }
         }
+    } else {
+        ui.ctx().data_mut(|d| d.insert_temp(tab_last_scroll_off_id(), 0.0_f32));
     }
     drop(keymap);
     if any_tab_clicked {
@@ -628,7 +624,9 @@ fn layout_tab_widths(preferred: &[f32], available_w: f32, gap: f32) -> Vec<f32> 
         .collect()
 }
 
-/// Compute the minimum scroll offset adjustment that brings `active_idx` fully into view.
+/// Compute the minimum scroll offset adjustment that brings `active_idx` fully
+/// into the unobstructed viewport (clear of both left/right edge fades and the
+/// trailing overflow button).
 fn compute_active_tab_scroll_offset(
     widths: &[f32], gap: f32, active_idx: usize, cur_off: f32, scroll_w: f32, content_w: f32,
 ) -> f32 {
@@ -638,12 +636,16 @@ fn compute_active_tab_scroll_offset(
     }
     let tab_left: f32 =
         widths[..active_idx].iter().sum::<f32>() + gap * active_idx as f32;
-    let tab_right = tab_left + widths[active_idx];
+    let tab_w = widths[active_idx];
+    let tab_right = tab_left + tab_w;
     let cur = cur_off.clamp(0.0, max_off);
-    let next = if tab_left < cur {
-        tab_left
-    } else if tab_right > cur + scroll_w {
-        tab_right - scroll_w + STRIP_END_PAD
+    let safe_fade = EDGE_FADE_W.min(((scroll_w - tab_w) * 0.5).max(0.0));
+    let left_inset = if active_idx > 0 { safe_fade } else { 0.0 };
+    let right_inset = if active_idx + 1 < widths.len() { safe_fade } else { STRIP_END_PAD };
+    let next = if tab_left < cur + left_inset {
+        (tab_left - left_inset).max(0.0)
+    } else if tab_right + right_inset > cur + scroll_w {
+        tab_right + right_inset - scroll_w
     } else {
         cur
     };
@@ -808,6 +810,21 @@ fn tab_chrome_rect(body: Rect, active: bool) -> Rect {
     Rect::from_min_max(pos2(body.left(), top), pos2(body.right(), bottom.max(top + 1.0)))
 }
 
+/// Shared vertical center for tab icons, labels, and close button regardless of
+/// active state so activating a tab causes 0.0pt vertical shift (`N10`).
+fn tab_content_center_y(body: Rect) -> f32 {
+    let top = body.top() + TAB_TOP_AIR;
+    let bottom = body.bottom() - 1.0;
+    (top + bottom) * 0.5
+}
+
+/// Consistent label width reserving the close slot at rest, hover, and active
+/// so hovering an inactive tab never re-truncates or reflows its title (`N10`).
+fn tab_label_max_width(body: Rect, text_start_x: f32) -> f32 {
+    let close_reserve = CLOSE_SLOT + 2.0;
+    (body.right() - TAB_PAD_X - close_reserve - text_start_x).max(8.0)
+}
+
 fn tab_button(
     ui: &mut Ui, ds: &DesktopDs, keymap: &Keymap<'_>, tab: &TabInfo, w: f32, tab_count: usize,
     can_reopen: bool,
@@ -825,7 +842,9 @@ fn tab_button(
 
     let dragging = DragAndDrop::has_any_payload(ui.ctx()) || ui.ctx().dragged_id().is_some();
     let over = !dragging
-        && (resp.hovered() || menu_open || ui.ctx().rect_contains_pointer(ui.layer_id(), rect));
+        && (resp.hovered()
+            || menu_open
+            || ui.ctx().rect_contains_pointer(ui.layer_id(), rect.intersect(ui.clip_rect())));
     let hover_t = ui.ctx().animate_bool(resp.id.with("hov"), over);
 
     resp.dnd_set_drag_payload(TabReorder(index));
@@ -860,7 +879,7 @@ fn tab_button(
         ds.cs.neutral.text_low().lerp_to_gamma(ds.cs.neutral.text_high(), hover_t * 0.75)
     };
 
-    let cy = chrome.center().y;
+    let cy = tab_content_center_y(body);
     let mut cx = body.left() + TAB_PAD_X;
     let icon_w = TAB_ICON_W;
 
@@ -944,8 +963,7 @@ fn tab_button(
         name.as_str()
     };
     let show_close = over || active;
-    let close_reserve = if show_close { CLOSE_SLOT + 2.0 } else { 0.0 };
-    let text_max = (body.right() - TAB_PAD_X - close_reserve - cx).max(8.0);
+    let text_max = tab_label_max_width(body, cx);
     let name_lh = TypeRole::Body.line_height();
     let name_slot = Rect::from_min_size(pos2(cx, cy - name_lh / 2.0), vec2(text_max, name_lh));
     if !active && !over && ds::kit::emoji_gray::contains_emoji(label) {
@@ -1337,5 +1355,77 @@ mod tests {
         // Activating the first tab scrolls back to 0.
         let off0 = compute_active_tab_scroll_offset(&overflowed, gap, 0, off, 400.0, cw);
         assert!(off0 <= 0.5);
+    }
+
+    #[test]
+    fn appending_tab_to_overflowing_strip_reveals_full_right_edge_on_frame_0() {
+        let gap = 2.0;
+        let scroll_w = 420.0;
+
+        // Frame 0: 8 overflowing tabs, active at tail (index 7), scrolled to tail.
+        let pref8 = vec![160.0; 8];
+        let w8 = layout_tab_widths(&pref8, scroll_w, gap);
+        let cw8 = strip_content_w(&w8, gap);
+        assert!(cw8 > scroll_w);
+        let off8 = compute_active_tab_scroll_offset(&w8, gap, 7, 0.0, scroll_w, cw8);
+        let max_off8 = (cw8 - scroll_w).max(0.0);
+        assert!((off8 - max_off8).abs() < 0.01);
+
+        // Frame 1 (immediate frame after appending tab 8 at tail): scroll uses the
+        // NEW strip width (`cw9`) directly, never clamped to `cw8`, so tab 8's full
+        // right edge is 100% unobstructed and right fade is off (`off9 == max_off9`).
+        let pref9 = vec![160.0; 9];
+        let w9 = layout_tab_widths(&pref9, scroll_w, gap);
+        let cw9 = strip_content_w(&w9, gap);
+        let max_off9 = (cw9 - scroll_w).max(0.0);
+        let off9 = compute_active_tab_scroll_offset(&w9, gap, 8, off8, scroll_w, cw9);
+        assert!(
+            (off9 - max_off9).abs() < 0.01,
+            "appended tail tab should snap to new max_off={max_off9:.1}, got {off9:.1}"
+        );
+        let tail_left: f32 = w9[..8].iter().sum::<f32>() + gap * 8.0;
+        let tail_right = tail_left + w9[8];
+        assert!(tail_left >= off9, "tail tab left edge should be inside viewport");
+        assert!(
+            tail_right + STRIP_END_PAD <= off9 + scroll_w + 0.01,
+            "tail tab right edge ({tail_right:.1}) must clear viewport end ({:.1})",
+            off9 + scroll_w
+        );
+
+        // Middle tab scrolled from left must clear the right edge fade too.
+        let off_mid = compute_active_tab_scroll_offset(&w9, gap, 5, 0.0, scroll_w, cw9);
+        let mid_right: f32 = w9[..=5].iter().sum::<f32>() + gap * 5.0;
+        assert!(
+            mid_right + EDGE_FADE_W <= off_mid + scroll_w + 0.01,
+            "middle active tab right edge ({mid_right:.1}) must clear right fade ({EDGE_FADE_W:.1})"
+        );
+    }
+
+    #[test]
+    fn tab_content_center_y_and_label_width_invariant_across_active_and_hover() {
+        let body = Rect::from_min_size(pos2(100.0, 0.0), vec2(128.0, HEADER_H));
+        let active_chrome = tab_chrome_rect(body, true);
+        let inactive_chrome = tab_chrome_rect(body, false);
+        assert!(
+            active_chrome.height() > inactive_chrome.height(),
+            "active plate intentionally breaks bottom hairline"
+        );
+
+        // Content vertical center depends only on `body`, never active chrome height.
+        let cy_active = tab_content_center_y(body);
+        let cy_inactive = tab_content_center_y(body);
+        assert_eq!(cy_active, cy_inactive);
+        assert_eq!(cy_active, inactive_chrome.center().y);
+
+        // Label max width is constant regardless of hover or active state.
+        let text_start_x = body.left() + TAB_PAD_X + TAB_ICON_W + TAB_ICON_GAP;
+        let w_rest = tab_label_max_width(body, text_start_x);
+        let w_hover = tab_label_max_width(body, text_start_x);
+        assert_eq!(w_rest, w_hover);
+        let close_left = body.right() - TAB_PAD_X - CLOSE_SLOT - 2.0;
+        assert!(
+            text_start_x + w_rest <= close_left + 0.01,
+            "label must stay clear of the reserved close button slot at rest and hover"
+        );
     }
 }
