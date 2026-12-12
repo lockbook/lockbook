@@ -761,6 +761,11 @@ pub struct Editor {
     moved_unpainted: bool,
     /// Something drawn this frame was still loading.
     loads_pending: bool,
+    pub peers: Vec<crate::tab::live::PeerCursor>,
+    /// When `true`, the host feeds live v3 peers into `edit.remote_peers` (for
+    /// `C2` margin gutter avatars + flagless carets) so `Editor` skips drawing
+    /// its built-in floating-flag peer carets to avoid duplicates.
+    pub use_host_peer_carets: bool,
 
     // change detection
     pub unprocessed_scroll: Option<Instant>,
@@ -811,6 +816,9 @@ pub struct Editor {
 }
 
 static PRINT: bool = false;
+
+const PEER_FLAG_SECS: f32 = 4.0;
+const PEER_FLAG_FADE_SECS: f32 = 0.4;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct MdPersistence {
@@ -1581,6 +1589,8 @@ impl Editor {
             user_scrolled_by: 0.0,
             moved_unpainted: false,
             loads_pending: false,
+            peers: Vec::new(),
+            use_host_peer_carets: false,
             embeds_seq: (0, 0),
             link_seq: 0,
 
@@ -1790,6 +1800,73 @@ impl Editor {
     pub fn saved(&mut self, hmac: DocumentHmac, content: String) {
         self.edit.renderer.buffer.saved(content);
         self.hmac = Some(hmac);
+    }
+
+    pub fn canvas(&self) -> Rect {
+        self.painted_canvas
+    }
+
+    pub fn flush_edits(&mut self) -> Vec<lb_rs::io::documents::diff::DiffOp> {
+        self.apply_pending_buffer();
+        let edits = self.edit.renderer.buffer.flush_edits();
+        edits.into_iter().map(Into::into).collect()
+    }
+
+    pub fn saved_edits(&mut self, hmac: DocumentHmac) {
+        self.edit.renderer.buffer.saved_flushed();
+        self.hmac = Some(hmac);
+    }
+
+    fn show_peer_carets(&self, ui: &mut Ui, canvas: Rect) {
+        if self.use_host_peer_carets || self.peers.is_empty() {
+            return;
+        }
+        let painter = ui
+            .painter()
+            .with_clip_rect(canvas.intersect(ui.clip_rect()));
+        let ink = self.edit.renderer.ctx.get_lb_theme().neutral_bg();
+        for peer in &self.peers {
+            let at = peer.selection.1;
+            if self.edit.renderer.caret_scrolled_out(at) {
+                continue;
+            }
+            let Some([top, bottom]) = self.edit.cursor_line(at) else { continue };
+            let caret = Rect::from_min_max(
+                egui::pos2(top.x - 1.0, top.y),
+                egui::pos2(top.x + 1.0, bottom.y),
+            );
+            painter.rect_filled(caret, 1.0, peer.color);
+            let notch =
+                Rect::from_min_size(egui::pos2(caret.left(), top.y - 2.0), Vec2::splat(6.0));
+            painter.rect_filled(notch, 1.5, peer.color);
+
+            let age = peer.moved.elapsed().as_secs_f32();
+            let hovered = ui.rect_contains_pointer(caret.expand2(egui::vec2(6.0, 2.0)));
+            let shown = match hovered {
+                true => 1.0,
+                false => ((PEER_FLAG_SECS + PEER_FLAG_FADE_SECS - age) / PEER_FLAG_FADE_SECS)
+                    .clamp(0.0, 1.0),
+            };
+            if age < PEER_FLAG_SECS {
+                ui.ctx().request_repaint_after_secs(PEER_FLAG_SECS - age);
+            } else if shown > 0.0 && !hovered {
+                ui.ctx().request_repaint();
+            }
+            if shown == 0.0 {
+                continue;
+            }
+
+            let font = egui::FontId::proportional(11.0);
+            let name = painter.layout_no_wrap(peer.name.clone(), font, ink.gamma_multiply(shown));
+            let size = name.size() + egui::vec2(8.0, 3.0);
+            let above = top.y - size.y >= canvas.top();
+            let y = if above { top.y - size.y } else { bottom.y };
+            let flag = Rect::from_min_size(egui::pos2(caret.left(), y), size);
+            let round = |on: bool| if on { 4 } else { 0 };
+            let corners = egui::CornerRadius { nw: round(above), ne: 4, sw: round(!above), se: 4 };
+            painter.rect_filled(flag, corners, peer.color.gamma_multiply(shown));
+            painter.galley(flag.min + egui::vec2(4.0, 1.5), name, ink);
+        }
     }
 
     pub fn focus(&self, ctx: &Context) {
@@ -2913,6 +2990,14 @@ impl Editor {
                             self.edit.show_range(ui, range, color);
                         }
 
+                        if !self.use_host_peer_carets {
+                            for peer in &self.peers {
+                                let ground = self.edit.renderer.ctx.get_lb_theme().neutral_bg();
+                                let color = peer.color.lerp_to_gamma(ground, 0.75);
+                                self.edit.show_range(ui, peer.selection, color);
+                            }
+                        }
+
                         // List-item drag-to-reorder: detect the touch
                         // long-press, then consume the handle action and
                         // commit on release (visuals are drawn after
@@ -2938,6 +3023,7 @@ impl Editor {
                     .show_capsule_overlays(ui, root, canvas_rect, 0);
 
                 self.edit.post_render(ui, canvas_rect, scroll_id, pre);
+                self.show_peer_carets(ui, canvas_rect);
                 // what a drag draws stays inside the note, under the toolbar
                 let mut overlay = ui.new_child(UiBuilder::new().max_rect(canvas_rect));
                 if !self.edit.clip_to_host {
