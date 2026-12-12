@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Id, Layout, Rect, Response, Sense, Shape, Stroke,
-    StrokeKind, Ui, UiBuilder, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Modifiers, Order, Pos2, Rect,
+    Response, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use lb::Uuid;
 use workspace_rs::tab::markdown_editor::CommentSpanHighlight;
@@ -40,10 +40,10 @@ use crate::components::ds::{
     kit::button::{Button, ButtonSize, SurfaceGround},
     kit::color::Hue,
     kit::controls::MenuEntry,
-    kit::elements::{paint_focus_halo, paint_icon_centered},
+    kit::elements::{IconStyle, paint_focus_halo, paint_icon_centered},
     kit::feedback::{Callout, StatusTone, paint_spinner},
     kit::file_icons::{FileIcon, FileIconVariant, paint_file_icon},
-    kit::scroll::{Edge, Extent, RevealPlacement, ScrollView},
+    kit::scroll::{Edge, Extent, RevealPlacement, ScrollView, Scrollbar},
     kit::space::Space,
     kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
 };
@@ -86,6 +86,19 @@ const TOOL_DETAIL_MAX_LINES: usize = 10;
 const TOOL_PICTURE_MAX_H: f32 = 280.0;
 const STAGED_CHIP_H: f32 = 30.0;
 const STAGED_CHIP_GAP: f32 = 8.0;
+/// Phosphor 2.1 `ph-bookmark-simple` (even PUA codepoint; `U+E0EB` is the Duotone stroke layer).
+const BOOKMARK_SIMPLE: &str = "\u{e0ea}";
+const MARKER_RAIL_W: f32 = 22.0;
+const MARKER_RAIL_MIN_GUTTER: f32 = 24.0;
+const MARKER_RAIL_PAD_Y: f32 = 24.0;
+const MARKER_TICK_REST_W: f32 = 8.0;
+const MARKER_TICK_BOOKMARK_W: f32 = 11.0;
+const MARKER_TICK_HOVER_W: f32 = 15.0;
+const MARKER_TICK_H: f32 = 2.0;
+const MARKER_TICK_PITCH: f32 = 10.0;
+const MARKER_TICK_REACH: usize = 3;
+const MARKER_CARD_W: f32 = 264.0;
+const MARKER_SEEK_TOP_PAD: f32 = 16.0;
 
 /// Pending comment persistence jobs emitted during a `.thread` frame (dispatched by `editor.rs`
 /// once the mutable borrow on `Session::Ready` is released), plus bottom dock clearance so
@@ -108,6 +121,9 @@ enum TurnHoverAction {
         text_fragment: Option<TextFragmentSpec>,
     },
     Edit {
+        turn_id: Uuid,
+    },
+    ToggleBookmark {
         turn_id: Uuid,
     },
     SendNow,
@@ -660,7 +676,8 @@ pub fn show(
 
     let turns_rect = Rect::from_min_max(rect.min, pos2(rect.right(), turns_bottom));
 
-    // 3. Scrollable turn timeline inside DS ScrollView (`Scrollbar::OnHover`).
+    // 3. Scrollable turn timeline inside DS ScrollView (marker rail replaces the scrollbar when
+    //    there are turns and room beside the reading column).
     let mut open_parent: Option<Uuid> = None;
     let mut pick_folder_from_empty = false;
     let mut any_running = !running_tasks.is_empty();
@@ -669,17 +686,25 @@ pub fn show(
 
     thread.user_scrolled = ui.rect_contains_pointer(turns_rect)
         && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
+    let marker_steps = thread.take_marker_steps(ui, turns_rect);
     // A message just sent is what its sender wants to see, wherever they had scrolled to.
     let to_newest = ui
         .ctx()
         .data_mut(|d| d.remove_temp::<bool>(thread.salt.with("ds_thread_to_newest")));
+    let seek_offset_key = thread.salt.with("ds_thread_seek_offset");
+    let pending_seek_offset = ui.ctx().data_mut(|d| d.remove_temp::<f32>(seek_offset_key));
 
     let mut hover_action: Option<TurnHoverAction> = None;
     let mut clicked_reply_strip: Option<(Uuid, Uuid)> = None;
     let mut revealed_now = false;
     let mut scroll_out_at_bottom = following;
+    let mut scroll_offset = 0.0_f32;
+    let mut scroll_view_h = turns_rect.height();
+    let mut marks: Vec<MarkerEntry> = Vec::new();
     let pictures = thread.tool_pictures();
     let editing_turn = thread.editing();
+    let non_task_count = thread.rows().iter().filter(|r| !r.view.from_task).count();
+    let rail_geom = thread_marker_rail_layout(turns_rect, col_left + col_w, non_task_count);
 
     let scroll_id = thread.salt.with("ds_thread_scroll");
     let scroll_measured_key = thread.salt.with("ds_thread_scroll_measured");
@@ -687,7 +712,7 @@ pub fn show(
         .ctx()
         .data(|d| d.get_temp::<bool>(scroll_measured_key))
         .unwrap_or(false);
-    let stick_end = reveal_target.is_none() && following;
+    let stick_end = reveal_target.is_none() && pending_seek_offset.is_none() && following;
     let initial_content_hint = if !scroll_already_measured && stick_end && thread.rows_len() > 0 {
         Some(measure_thread_content_height(
             ui.ctx(),
@@ -710,14 +735,16 @@ pub fn show(
             .cross(turns_rect.width())
             .ground(ds.cs.neutral.app_bg())
             .edges(Edge::Open, Edge::Open)
+            .bar(if rail_geom.is_some() { Scrollbar::Hidden } else { Scrollbar::OnHover })
             .tail(false)
             .keyboard_nav(false)
             .stick_end(stick_end)
-            .scroll_to(to_newest.map(|_| f32::INFINITY));
+            .scroll_to(to_newest.map(|_| f32::INFINITY).or(pending_seek_offset));
         if let Some(hint_h) = initial_content_hint {
             sv_builder = sv_builder.content_hint(hint_h);
         }
         let sv = sv_builder.show(ui, |ui, port| {
+                let content_origin_y = ui.cursor().min.y;
                 ui.add_space(20.0);
 
                 // Center inner column inside ScrollView.
@@ -764,6 +791,7 @@ pub fn show(
                                 any_running = true;
                             }
                             let row_id = thread.row_mut(idx).view.id;
+                            let is_bookmarked = thread.is_bookmarked(row_id);
                             let arrival_state = thread.arrival_highlight_state(row_id);
                             let reveal_spec = reveal_target
                                 .as_ref()
@@ -787,6 +815,14 @@ pub fn show(
                                 .filter(|a| a.turn_id() == Some(row_id));
 
                             let turn_top = ui.cursor().min.y;
+                            if !thread.rows()[idx].view.from_task {
+                                marks.push(MarkerEntry {
+                                    row_idx: idx,
+                                    turn_id: row_id,
+                                    turn_num,
+                                    content_y: (turn_top - content_origin_y).max(0.0),
+                                });
+                            }
                             let turn_out = {
                                 let row = thread.row_mut(idx);
                                 paint_turn(
@@ -800,6 +836,7 @@ pub fn show(
                                     elsewhere,
                                     can_edit,
                                     is_editing_this,
+                                    is_bookmarked,
                                     now_ms,
                                     now_s,
                                     col_w,
@@ -861,6 +898,10 @@ pub fn show(
                             }
 
                             let turn_bottom = ui.cursor().min.y;
+                            thread.row_mut(idx).area = Rect::from_min_max(
+                                pos2(col_left, turn_top),
+                                pos2(col_left + col_w, turn_bottom),
+                            );
                             if reveal_target.as_ref().is_some_and(|(tid, _)| *tid == row_id) {
                                 let target_rect = turn_out.exact_reveal_rect.unwrap_or_else(|| {
                                     Rect::from_min_max(
@@ -883,14 +924,37 @@ pub fn show(
             });
 
         scroll_out_at_bottom = sv.offset >= sv.limit - 4.0;
+        scroll_offset = sv.offset;
+        scroll_view_h = sv.view.height();
     });
     ui.ctx()
         .data_mut(|d| d.insert_temp(scroll_measured_key, true));
 
+    let mut sought_this_frame = false;
+    if let Some(geom) = rail_geom {
+        if let Some(target_offset) = paint_thread_marker_rail(
+            ui,
+            ds,
+            thread,
+            turns_rect,
+            &geom,
+            &marks,
+            scroll_offset,
+            scroll_view_h,
+            marker_steps,
+        ) {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(seek_offset_key, target_offset));
+            thread.set_following(false);
+            sought_this_frame = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
     if revealed_now {
         thread.take_reveal_target();
         thread.set_following(false);
-    } else if reveal_target.is_none() {
+    } else if !sought_this_frame && pending_seek_offset.is_none() && reveal_target.is_none() {
         thread.set_following(scroll_out_at_bottom);
     }
 
@@ -923,6 +987,10 @@ pub fn show(
             }
             TurnHoverAction::Edit { turn_id } => {
                 thread.begin_edit(turn_id, composer_id);
+                ui.ctx().request_repaint();
+            }
+            TurnHoverAction::ToggleBookmark { turn_id } => {
+                thread.bookmark(turn_id);
                 ui.ctx().request_repaint();
             }
             TurnHoverAction::SendNow => {
@@ -1156,9 +1224,9 @@ fn paint_empty_state(
 fn paint_turn(
     ui: &mut Ui, ds: &DesktopDs, row: &mut Row, pictures: &ToolPictures, state: State,
     writing: Option<&Writing>, following: bool, elsewhere: bool, can_edit: bool,
-    is_editing_this: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id, agent: &str,
-    is_comment_active: bool, turn_threads: &[CommentThread], turn_draft: Option<&CommentAnchor>,
-    focused_comment_thread: Option<Uuid>,
+    is_editing_this: bool, is_bookmarked: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id,
+    agent: &str, is_comment_active: bool, turn_threads: &[CommentThread],
+    turn_draft: Option<&CommentAnchor>, focused_comment_thread: Option<Uuid>,
     arrival_state: Option<&(f32, Option<TextFragmentSpec>)>,
     reveal_spec: Option<&TextFragmentSpec>,
 ) -> TurnPaintOutput {
@@ -1263,6 +1331,32 @@ fn paint_turn(
         let mut meta_x = (meta_r.right() - 2.0 - text_total_w).max(meta_r.left());
         let meta_hit_left = if running { (meta_x - 16.0).max(meta_r.left()) } else { meta_x };
 
+        if is_bookmarked {
+            let bm_center_x = (meta_hit_left - 9.0).max(meta_r.left() + 7.0);
+            let bm_rect = Rect::from_center_size(pos2(bm_center_x, meta_cy), vec2(16.0, 16.0));
+            let bm_resp = ui.interact(bm_rect, salt.with("ds_prompt_bookmarked"), Sense::click());
+            if bm_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    bm_rect,
+                    CornerRadius::same(4),
+                    ds.cs.neutral.ui_bg_hover(),
+                );
+            }
+            paint_icon_centered(
+                ui.painter(),
+                bm_rect.center(),
+                BOOKMARK_SIMPLE,
+                11.5,
+                IconStyle::Duotone,
+                ds.cs.accent().solid(),
+            );
+            ds::show_tooltip(ui.ctx(), ds, &bm_resp, "Bookmarked · click to remove", None);
+            if bm_resp.clicked() {
+                out.action = Some(TurnHoverAction::ToggleBookmark { turn_id });
+            }
+        }
+
         if running {
             paint_spinner(
                 ui.painter(),
@@ -1365,10 +1459,11 @@ fn paint_turn(
             ds::show_tooltip(ui.ctx(), ds, &meta_resp, &meta_tip, None);
         }
 
-        // Hover / selection pill (`✎ | 💬 | 🔗` when editable, else `💬 | 🔗`) to the left of the
-        // right-aligned prompt plate. Stays visible while text is selected inside this prompt.
+        // Hover / selection pill (`✎ | 🔖 | 💬 | 🔗` when editable, else `🔖 | 💬 | 🔗`) to the
+        // left of the right-aligned prompt plate. Stays visible while text is selected inside this
+        // prompt.
         let prompt_sel_range = row.prompt.selected_byte_range();
-        let prompt_pill_w = if can_edit { 82.0 } else { 56.0 };
+        let prompt_pill_w = if can_edit { 108.0 } else { 82.0 };
         let prompt_pill_h = 26.0;
         let show_pill_left = bubble_r.left() - row_r.left() >= prompt_pill_w + 8.0;
         let pill_r = if show_pill_left {
@@ -1405,6 +1500,7 @@ fn paint_turn(
                 sel_anchor,
                 sel_frag,
                 can_edit,
+                is_bookmarked,
             ) {
                 out.action = Some(clicked);
             }
@@ -1843,6 +1939,7 @@ fn paint_turn(
                     sel_anchor,
                     sel_frag,
                     false,
+                    is_bookmarked,
                 ) {
                     out.action = Some(clicked);
                 }
@@ -1942,7 +2039,7 @@ fn paint_turn(
     out
 }
 
-/// Position the answer's `💬 | 🔗` hover pill so it NEVER overlaps the right-aligned
+/// Position the answer's `🔖 | 💬 | 🔗` hover pill so it NEVER overlaps the right-aligned
 /// model badge on the trace header row (`M14`):
 /// - Collapsed trace: left of the model badge with a `10pt` gap on `header_r` (falling back
 ///   to the bottom-right edge of the answer if the column is too narrow).
@@ -1950,7 +2047,7 @@ fn paint_turn(
 fn answer_hover_pill_rect(
     header_r: Rect, fold_r: Rect, model_badge_w: f32, ans_r: Rect, trace_expanded: bool,
 ) -> Rect {
-    let pill_w = 56.0;
+    let pill_w = 82.0;
     let pill_h = 26.0;
     if trace_expanded {
         return Rect::from_min_size(
@@ -1974,12 +2071,13 @@ fn answer_hover_pill_rect(
     }
 }
 
-/// Quiet 2- or 3-icon hover pill (`[✎ Edit |] 💬 Comment | 🔗 Copy link`) using DS surface styling (`TC1`/`TC2`).
+/// Quiet 3- or 4-icon hover pill (`[✎ Edit |] 🔖 Bookmark | 💬 Comment | 🔗 Copy link`) using DS
+/// surface styling (`TC1`/`TC2`).
 #[allow(clippy::too_many_arguments)]
 fn paint_turn_hover_pill(
     ui: &mut Ui, ds: &DesktopDs, pill_r: Rect, id: Id, turn_id: Uuid, quote: &str,
     quote_offset: Option<usize>, range_anchor: Option<CommentAnchor>,
-    text_fragment: Option<TextFragmentSpec>, show_edit: bool,
+    text_fragment: Option<TextFragmentSpec>, show_edit: bool, is_bookmarked: bool,
 ) -> Option<TurnHoverAction> {
     let el = ds.el();
     let cr = CornerRadius::same(7);
@@ -1993,7 +2091,7 @@ fn paint_turn_hover_pill(
     );
 
     let has_selection = text_fragment.is_some();
-    let slots = if show_edit { 3.0 } else { 2.0 };
+    let slots = if show_edit { 4.0 } else { 3.0 };
     let slot_w = pill_r.width() / slots;
     let mut x = pill_r.left();
 
@@ -2024,6 +2122,44 @@ fn paint_turn_hover_pill(
     } else {
         None
     };
+
+    let bookmark_r = Rect::from_min_size(pos2(x, pill_r.top()), vec2(slot_w, pill_r.height()));
+    let bookmark_resp = ui.interact(bookmark_r, id.with("bookmark"), Sense::click());
+    if bookmark_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            bookmark_r.shrink(2.0),
+            CornerRadius::same(5),
+            ds.cs.neutral.ui_bg_hover(),
+        );
+    }
+    paint_icon_centered(
+        ui.painter(),
+        bookmark_r.center(),
+        BOOKMARK_SIMPLE,
+        13.0,
+        if is_bookmarked { IconStyle::Duotone } else { el.icon_style },
+        if is_bookmarked {
+            ds.cs.accent().solid()
+        } else if bookmark_resp.hovered() {
+            ds.cs.neutral.text_high()
+        } else {
+            ds.cs.neutral.text_low()
+        },
+    );
+    ds::show_tooltip(
+        ui.ctx(),
+        ds,
+        &bookmark_resp,
+        if is_bookmarked { "Remove bookmark" } else { "Bookmark turn" },
+        None,
+    );
+    x = bookmark_r.right();
+    ui.painter().vline(
+        x,
+        (pill_r.top() + 5.0)..=(pill_r.bottom() - 5.0),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+    );
 
     let left_r = Rect::from_min_size(pos2(x, pill_r.top()), vec2(slot_w, pill_r.height()));
     let mid_x = left_r.right();
@@ -2099,6 +2235,8 @@ fn paint_turn_hover_pill(
 
     if edit_resp.is_some_and(|r| r.clicked()) {
         Some(TurnHoverAction::Edit { turn_id })
+    } else if bookmark_resp.clicked() {
+        Some(TurnHoverAction::ToggleBookmark { turn_id })
     } else if comment_resp.clicked() {
         Some(TurnHoverAction::Comment {
             turn_id,
@@ -3683,6 +3821,371 @@ fn clock(ms: i64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MarkerEntry {
+    row_idx: usize,
+    turn_id: Uuid,
+    turn_num: usize,
+    /// Turn top offset inside the `ScrollView` content space.
+    content_y: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MarkerRailGeometry {
+    strip: Rect,
+    ticks_top: f32,
+    pitch: f32,
+    tick_right: f32,
+}
+
+/// Compute the right-edge marker rail geometry inside `turns_rect`. Returns `None` when there are
+/// no markers, insufficient height, or insufficient horizontal gutter beside the centered reading
+/// column (so the rail never overlaps prose or collides with the `U1` Comments sidecar).
+fn thread_marker_rail_layout(
+    turns_rect: Rect, col_right: f32, count: usize,
+) -> Option<MarkerRailGeometry> {
+    if count == 0 || turns_rect.height() < 80.0 {
+        return None;
+    }
+    let right_gutter = turns_rect.right() - col_right;
+    if right_gutter < MARKER_RAIL_MIN_GUTTER {
+        return None;
+    }
+    let room = (turns_rect.height() - 2.0 * MARKER_RAIL_PAD_Y).max(0.0);
+    if room <= 0.0 {
+        return None;
+    }
+    let pitch = MARKER_TICK_PITCH.min(room / count as f32);
+    let ticks_h = pitch * count as f32;
+    let ticks_top = turns_rect.center().y - ticks_h * 0.5;
+    let strip_h = ticks_h.max(20.0);
+    let strip_right = turns_rect.right() - 4.0;
+    let strip = Rect::from_center_size(
+        pos2(strip_right - MARKER_RAIL_W * 0.5, turns_rect.center().y),
+        vec2(MARKER_RAIL_W, strip_h),
+    );
+    let tick_right = strip_right - 6.0;
+    Some(MarkerRailGeometry { strip, ticks_top, pitch, tick_right })
+}
+
+/// Map a vertical pointer coordinate inside the tick stack to a clamped marker index in `0..count`.
+fn marker_index_at(ticks_top: f32, pitch: f32, count: usize, y: f32) -> usize {
+    if count <= 1 || pitch <= 0.0 {
+        return 0;
+    }
+    let rel = (y - ticks_top).max(0.0);
+    ((rel / pitch) as usize).min(count - 1)
+}
+
+/// Resolve the next marker index for Alt+scroll stepping (`+` forward, `-` backward).
+fn marker_step_target(
+    marks: &[MarkerEntry], scroll_offset: f32, heading: Option<usize>, steps: i32,
+) -> Option<usize> {
+    let n = marks.len();
+    if n == 0 || steps == 0 {
+        return None;
+    }
+    let more = steps.unsigned_abs() as usize;
+    let landed = scroll_offset + MARKER_SEEK_TOP_PAD;
+    let stepped = match (steps.signum(), heading) {
+        (0, _) => None,
+        (_, Some(at)) => Some(at.saturating_add_signed(steps as isize)),
+        (1, None) => marks
+            .iter()
+            .position(|m| m.content_y > landed + 2.0)
+            .map(|at| at + more - 1),
+        (_, None) => marks
+            .iter()
+            .rposition(|m| m.content_y < landed - 2.0)
+            .map(|at| at.saturating_sub(more - 1)),
+    };
+    stepped.map(|at| at.min(n - 1))
+}
+
+/// Paint Lockbook's calm right-edge turn marker rail (echoing `OL1` outline minimap ticks), with
+/// active viewport indicator, accent bookmarked ticks, hover preview card, click/drag scrubbing,
+/// Cmd+click bookmarking, and Alt+scroll marker stepping. Returns the target scroll offset when a
+/// seek is triggered.
+#[allow(clippy::too_many_arguments)]
+fn paint_thread_marker_rail(
+    ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, turns_rect: Rect, geom: &MarkerRailGeometry,
+    marks: &[MarkerEntry], scroll_offset: f32, view_h: f32, steps: i32,
+) -> Option<f32> {
+    let n = marks.len();
+    if n == 0 {
+        return None;
+    }
+
+    let frame = ui.ctx().cumulative_frame_nr();
+    let heading = thread
+        .seek()
+        .filter(|(_, at_frame)| frame < at_frame + 3)
+        .and_then(|(id, _)| marks.iter().position(|m| m.turn_id == id));
+    let stepped = marker_step_target(marks, scroll_offset, heading, steps);
+
+    let rail_id = thread.salt.with("ds_thread_marker_rail");
+    let resp = ui
+        .interact(geom.strip, rail_id, Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let center_y = |at: usize| geom.ticks_top + geom.pitch * (at as f32 + 0.5);
+    let over = resp
+        .interact_pointer_pos()
+        .or(resp.hover_pos())
+        .map(|pos| marker_index_at(geom.ticks_top, geom.pitch, n, pos.y));
+
+    let view_top = scroll_offset;
+    let view_bottom = scroll_offset + view_h;
+    let mut visible_span: Option<(usize, usize)> = None;
+    for (at, mark) in marks.iter().enumerate() {
+        let next_y = marks.get(at + 1).map_or(f32::INFINITY, |m| m.content_y);
+        if mark.content_y < view_bottom && next_y > view_top {
+            visible_span = Some(match visible_span {
+                Some((first, _)) => (first, at),
+                None => (at, at),
+            });
+        }
+    }
+
+    // Quiet active viewport pill tucked along the right edge behind the visible turns' ticks.
+    if let Some((first, last)) = visible_span {
+        let pill_top = center_y(first) - 4.0;
+        let pill_bottom = center_y(last) + 4.0;
+        let pill_r = Rect::from_min_max(
+            pos2(geom.tick_right + 3.0, pill_top),
+            pos2(geom.tick_right + 5.5, pill_bottom),
+        );
+        ui.painter().rect_filled(
+            pill_r,
+            CornerRadius::same(2),
+            ds.cs.neutral.border_subtle().gamma_multiply(0.70),
+        );
+    }
+
+    let idle_col = ds.cs.neutral.text_low().gamma_multiply(0.32);
+    let visible_col = ds.cs.neutral.text_low().gamma_multiply(0.80);
+    let hover_col = ds.cs.neutral.text_high();
+    let accent_col = ds.cs.accent().solid();
+
+    for (at, mark) in marks.iter().enumerate() {
+        let next_y = marks.get(at + 1).map_or(f32::INFINITY, |m| m.content_y);
+        let showing = mark.content_y < view_bottom && next_y > view_top;
+        let bookmarked = thread.is_bookmarked(mark.turn_id);
+        let near = over.map_or(0, |o| MARKER_TICK_REACH.saturating_sub(o.abs_diff(at)));
+        let near_t = ui
+            .ctx()
+            .animate_value_with_time(rail_id.with(at), near as f32, 0.10)
+            / MARKER_TICK_REACH as f32;
+
+        let base_w = if bookmarked { MARKER_TICK_BOOKMARK_W } else { MARKER_TICK_REST_W };
+        let max_w = if bookmarked { MARKER_TICK_HOVER_W + 1.0 } else { MARKER_TICK_HOVER_W };
+        let w = base_w + (max_w - base_w) * near_t;
+        let ink = if bookmarked {
+            accent_col
+        } else {
+            let rest = if showing { visible_col } else { idle_col };
+            rest.lerp_to_gamma(hover_col, near_t.powi(3))
+        };
+        let cy = center_y(at);
+        let tick = Rect::from_min_max(
+            pos2(geom.tick_right - w, cy - MARKER_TICK_H * 0.5),
+            pos2(geom.tick_right, cy + MARKER_TICK_H * 0.5),
+        );
+        ui.painter()
+            .rect_filled(tick, MARKER_TICK_H * 0.5, ink);
+    }
+
+    // Hover preview card anchored cleanly to the left of the hovered tick.
+    let beside_x = geom.strip.left() - 8.0;
+    let card_fits = beside_x - turns_rect.left() >= MARKER_CARD_W + 16.0;
+    if let Some(at) = over.filter(|_| card_fits && ui.input(|i| !i.any_touches())) {
+        let mark = marks[at];
+        if let Some(row) = thread.rows().get(mark.row_idx) {
+            paint_marker_preview_card(
+                ui,
+                ds,
+                thread.salt.with("ds_thread_marker_card"),
+                pos2(beside_x, center_y(at)),
+                turns_rect,
+                mark.turn_num,
+                &row.view,
+                thread.harness().label(),
+                thread.is_bookmarked(mark.turn_id),
+            );
+        }
+    }
+
+    let cmd_held = ui.input(|i| i.modifiers.command);
+    if let Some(at) = over {
+        let mark = marks[at];
+        if resp.clicked() && cmd_held {
+            thread.bookmark(mark.turn_id);
+            ui.ctx().request_repaint();
+            return None;
+        }
+        if resp.clicked() || (resp.dragged() && !cmd_held) {
+            thread.set_seek(Some((mark.turn_id, frame)));
+            return Some((mark.content_y - MARKER_SEEK_TOP_PAD).max(0.0));
+        }
+    }
+
+    if let Some(at) = stepped {
+        let mark = marks[at];
+        thread.set_seek(Some((mark.turn_id, frame)));
+        return Some((mark.content_y - MARKER_SEEK_TOP_PAD).max(0.0));
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_marker_preview_card(
+    ui: &Ui, ds: &DesktopDs, id: Id, beside: Pos2, within: Rect, turn_num: usize, view: &TurnView,
+    agent: &str, is_bookmarked: bool,
+) {
+    let el = ds.el();
+    let pad_x = 11.0;
+    let pad_y = 9.0;
+    let inner_w = MARKER_CARD_W - pad_x * 2.0;
+
+    let prompt_preview = clean_queued_preview(&view.prompt);
+    let excerpt = if prompt_preview.is_empty() {
+        "(empty message)".to_string()
+    } else {
+        prompt_preview.chars().take(180).collect()
+    };
+    let time_str = clock(view.started);
+    let header_text = if time_str.is_empty() {
+        format!("Turn {turn_num}")
+    } else {
+        format!("Turn {turn_num} · {time_str}")
+    };
+    let agent_meta = match view.model.as_deref() {
+        Some(m) => format!("@{} · {agent} · {}", view.by, model_name(m)),
+        None => format!("@{} · {agent}", view.by),
+    };
+    let cmd_key = ui.ctx().format_modifiers(Modifiers::COMMAND);
+    let alt_key = ui.ctx().format_modifiers(Modifiers::ALT);
+    let hint = format!(
+        "{cmd_key}+click to {} · {alt_key}+scroll",
+        if is_bookmarked { "unbookmark" } else { "bookmark" }
+    );
+
+    let (hdr_sh, hdr_m) = prepare_custom(
+        ui.ctx(),
+        &header_text,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
+        Weight::Strong,
+        if is_bookmarked { ds.cs.accent().text_low() } else { ds.cs.neutral.text_low() },
+        inner_w - if is_bookmarked { 16.0 } else { 0.0 },
+        1,
+        false,
+        false,
+    );
+    let (body_sh, body_m) = prepare_custom(
+        ui.ctx(),
+        &excerpt,
+        TextRole::Prose.size(),
+        18.0,
+        Weight::Regular,
+        ds.cs.neutral.text_high(),
+        inner_w,
+        2,
+        false,
+        false,
+    );
+    let (meta_sh, meta_m) = prepare_custom(
+        ui.ctx(),
+        &agent_meta,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
+        Weight::Regular,
+        ds.cs.neutral.text_low(),
+        inner_w,
+        1,
+        false,
+        false,
+    );
+    let (hint_sh, hint_m) = prepare_custom(
+        ui.ctx(),
+        &hint,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
+        Weight::Regular,
+        ds.cs.muted_text,
+        inner_w,
+        1,
+        false,
+        false,
+    );
+
+    let total_h = pad_y
+        + hdr_m.box_rect.height()
+        + 5.0
+        + body_m.box_rect.height()
+        + 6.0
+        + meta_m.box_rect.height()
+        + 7.0
+        + 1.0
+        + 6.0
+        + hint_m.box_rect.height()
+        + pad_y;
+
+    egui::Area::new(id)
+        .order(Order::Tooltip)
+        .fixed_pos(beside)
+        .pivot(Align2::RIGHT_CENTER)
+        .constrain_to(within.shrink(6.0))
+        .interactable(false)
+        .fade_in(false)
+        .show(ui.ctx(), |ui| {
+            let (card_r, _) =
+                ui.allocate_exact_size(vec2(MARKER_CARD_W, total_h), Sense::hover());
+            let radius = el.corner.surface_radius();
+            el.paint_overlay(ui.painter(), card_r, radius, &ds.cs);
+
+            let mut y = card_r.top() + pad_y;
+            let x = card_r.left() + pad_x;
+            let hdr_cy = y + hdr_m.box_rect.height() * 0.5;
+            let hdr_x = if is_bookmarked {
+                paint_icon_centered(
+                    ui.painter(),
+                    pos2(x + 5.5, hdr_cy),
+                    BOOKMARK_SIMPLE,
+                    11.5,
+                    IconStyle::Duotone,
+                    ds.cs.accent().solid(),
+                );
+                x + 15.0
+            } else {
+                x
+            };
+            paint_on_baseline(
+                ui.painter(),
+                hdr_sh,
+                hdr_m,
+                hdr_x,
+                y + hdr_m.ascender_h,
+            );
+            y += hdr_m.box_rect.height() + 5.0;
+
+            paint_on_baseline(ui.painter(), body_sh, body_m, x, y + body_m.ascender_h);
+            y += body_m.box_rect.height() + 6.0;
+
+            paint_on_baseline(ui.painter(), meta_sh, meta_m, x, y + meta_m.ascender_h);
+            y += meta_m.box_rect.height() + 7.0;
+
+            ui.painter().hline(
+                x..=(card_r.right() - pad_x),
+                y,
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+            );
+            y += 7.0;
+
+            paint_on_baseline(ui.painter(), hint_sh, hint_m, x, y + hint_m.ascender_h);
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4226,5 +4729,77 @@ mod tests {
             clean_queued_preview("  Keep `foo_bar` and *italic* ~~old~~  "),
             "Keep foo_bar and italic old"
         );
+    }
+
+    #[test]
+    fn marker_rail_layout_clears_column_and_hides_when_gutter_too_narrow() {
+        let turns_rect = Rect::from_min_size(pos2(0.0, 40.0), vec2(1040.0, 720.0));
+        let col_right = 880.0;
+        let geom = thread_marker_rail_layout(turns_rect, col_right, 6)
+            .expect("wide viewport should display marker rail");
+        assert!(geom.strip.left() > col_right, "rail must stay clear of reading column");
+        assert!(geom.strip.right() <= turns_rect.right());
+        assert_eq!(geom.pitch, MARKER_TICK_PITCH);
+        assert_eq!(marker_index_at(geom.ticks_top, geom.pitch, 6, geom.ticks_top - 10.0), 0);
+        assert_eq!(marker_index_at(geom.ticks_top, geom.pitch, 6, geom.strip.bottom() + 10.0), 5);
+        assert_eq!(
+            marker_index_at(geom.ticks_top, geom.pitch, 6, geom.ticks_top + geom.pitch * 2.5),
+            2
+        );
+
+        // Single-turn rail centers its single tick cleanly inside the hit strip.
+        let single = thread_marker_rail_layout(turns_rect, col_right, 1).unwrap();
+        assert!((single.ticks_top + single.pitch * 0.5 - single.strip.center().y).abs() < 0.01);
+
+        // When the U1 Comments sidecar shrinks turns_rect, the rail stays strictly inside
+        // turns_rect and hides gracefully if the right gutter drops below MARKER_RAIL_MIN_GUTTER.
+        let sidecar_turns = Rect::from_min_size(pos2(0.0, 40.0), vec2(740.0, 720.0));
+        assert!(thread_marker_rail_layout(sidecar_turns, 728.0, 6).is_none());
+        assert!(thread_marker_rail_layout(turns_rect, col_right, 0).is_none());
+    }
+
+    #[test]
+    fn marker_step_target_steps_forward_backward_and_clamps() {
+        let marks: Vec<MarkerEntry> = (0..4)
+            .map(|i| MarkerEntry {
+                row_idx: i,
+                turn_id: Uuid::from_u128(0x9000 + i as u128),
+                turn_num: i + 1,
+                content_y: 20.0 + i as f32 * 300.0,
+            })
+            .collect();
+
+        // At top (offset 0, landed 16): stepping +1 lands on turn 0 (content_y=20), +2 on turn 1.
+        assert_eq!(marker_step_target(&marks, 0.0, None, 1), Some(0));
+        assert_eq!(marker_step_target(&marks, 0.0, None, 2), Some(1));
+        // From near turn 2 (offset 610, landed 626): -1 goes to turn 2 (620) or turn 1 (320).
+        assert_eq!(marker_step_target(&marks, 610.0, None, -1), Some(2));
+        assert_eq!(marker_step_target(&marks, 610.0, None, -2), Some(1));
+        // Active seek heading steps cleanly and clamps to bounds.
+        assert_eq!(marker_step_target(&marks, 0.0, Some(1), 1), Some(2));
+        assert_eq!(marker_step_target(&marks, 0.0, Some(1), -5), Some(0));
+        assert_eq!(marker_step_target(&marks, 0.0, Some(2), 10), Some(3));
+        assert_eq!(marker_step_target(&marks, 0.0, Some(1), 0), None);
+    }
+
+    #[test]
+    fn thread_bookmark_toggle_persists_and_clears() {
+        use workspace_rs::workspace::WsPersistentStore;
+
+        let thread_id = Uuid::new_v4();
+        let t1 = Uuid::new_v4();
+        let t2 = Uuid::new_v4();
+
+        let mut store = WsPersistentStore::in_memory();
+        assert!(store.get_thread_bookmarks(thread_id).is_empty());
+
+        store.set_thread_bookmarks(thread_id, vec![t1, t2]);
+        assert_eq!(store.get_thread_bookmarks(thread_id), vec![t1, t2]);
+
+        store.set_thread_bookmarks(thread_id, vec![t2]);
+        assert_eq!(store.get_thread_bookmarks(thread_id), vec![t2]);
+
+        store.set_thread_bookmarks(thread_id, vec![]);
+        assert!(store.get_thread_bookmarks(thread_id).is_empty());
     }
 }
