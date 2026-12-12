@@ -16,13 +16,19 @@ pub const TARGET_HIGH_TEXT_LC: f32 = 90.0;
 /// Minimum APCA contrast for neutral Step 11 (`text_low`) on Step 2 (Dark).
 pub const TARGET_LOW_TEXT_LC: f32 = 60.0;
 /// Minimum APCA contrast for neutral Step 11 (`text_low`) on Step 2 (Light),
-/// keeping secondary text darker than WCAG-AA `muted_text`.
-pub const TARGET_LOW_TEXT_LIGHT_LC: f32 = 76.0;
+/// keeping secondary text clearly darker than WCAG-AA `muted_text`.
+pub const TARGET_LOW_TEXT_LIGHT_LC: f32 = 82.0;
 /// Target APCA contrast for quiet metadata / eyebrow captions (Dark).
 pub const TARGET_MUTED_TEXT_LC: f32 = 44.0;
-/// Target APCA contrast for quiet metadata / eyebrow captions (Light),
-/// ensuring `>= 4.5:1` WCAG AA contrast over `#FFFFFF` and tinted light canvases.
+/// Target APCA contrast for quiet metadata / eyebrow captions (Light).
 pub const TARGET_MUTED_TEXT_LIGHT_LC: f32 = 72.0;
+/// Minimum WCAG 2.1 AA contrast for Light `muted_text` over `app_bg`,
+/// `subtle_bg`, and `ui_bg` tinted surfaces.
+pub const TARGET_MUTED_TEXT_LIGHT_WCAG: f32 = 4.5;
+/// Minimum WCAG 2.1 AA contrast for Light chromatic Step 11 (`text_low`) on
+/// `app_bg` (`4.5:1`) and tinted `subtle_bg` / inline-code chips (`4.2:1`).
+pub const TARGET_HUE_TEXT_LIGHT_CANVAS_WCAG: f32 = 4.5;
+pub const TARGET_HUE_TEXT_LIGHT_SUBTLE_WCAG: f32 = 4.2;
 /// Minimum APCA contrast for chromatic Step 11 (`text_low`) on neutral Step 1.
 pub const TARGET_HUE_TEXT_CANVAS_LC: f32 = 60.0;
 /// Minimum APCA contrast for chromatic Step 11 on neutral/tinted Step 2.
@@ -317,22 +323,42 @@ impl ColorSystem {
         let ink_c = if ink_lch.c < 0.005 { 0.0 } else { ink_lch.c.min(0.03) };
         let ink_h = if ink_c > 0.0 { ink_lch.h } else { neutral_h };
 
-        let neutral =
+        let mut neutral =
             derive_neutral_scale(mode, pole, canvas_lch.l, neutral_c, neutral_h, ink_c, ink_h);
 
         let primary_l = srgb_to_oklch(neutral.text_high()).l;
-        let muted_target_lc = match mode {
-            Mode::Dark => TARGET_MUTED_TEXT_LC,
-            Mode::Light => TARGET_MUTED_TEXT_LIGHT_LC,
+        let muted_text = match mode {
+            Mode::Dark => solve_neutral_ink(
+                canvas_lch.l,
+                primary_l,
+                ink_c * 0.5,
+                ink_h,
+                neutral.app_bg(),
+                TARGET_MUTED_TEXT_LC,
+            ),
+            Mode::Light => solve_neutral_ink_where(
+                canvas_lch.l,
+                primary_l,
+                ink_c * 0.5,
+                ink_h,
+                |c| {
+                    apca(c, neutral.app_bg()) >= TARGET_MUTED_TEXT_LIGHT_LC
+                        && wcag_contrast(c, neutral.app_bg()) >= TARGET_MUTED_TEXT_LIGHT_WCAG
+                        && wcag_contrast(c, neutral.subtle_bg()) >= TARGET_MUTED_TEXT_LIGHT_WCAG
+                        && wcag_contrast(c, neutral.ui_bg()) >= TARGET_MUTED_TEXT_LIGHT_WCAG
+                },
+            ),
         };
-        let muted_text = solve_neutral_ink(
-            canvas_lch.l,
-            primary_l,
-            ink_c * 0.5,
-            ink_h,
-            neutral.app_bg(),
-            muted_target_lc,
-        );
+        if mode == Mode::Light {
+            // Keep secondary copy (`text_low`) clearly darker than `muted_text` even on
+            // tinted light canvases where `ui_bg` pulls `muted_text` deeper.
+            let muted_l = srgb_to_oklch(muted_text).l;
+            let low_l = srgb_to_oklch(neutral.text_low()).l;
+            if low_l > muted_l - 0.04 {
+                let target_l = (muted_l - 0.06).max(primary_l + 0.03).min(muted_l - 0.02);
+                neutral.steps[10] = oklch_to_srgb_gamut(target_l, ink_c * 0.7, ink_h);
+            }
+        }
 
         let ink_accent = derive_ink_accent_scale(neutral, mode, neutral_c, neutral_h);
 
@@ -568,10 +594,18 @@ fn solve_chromatic_text_low(
 ) -> Color32 {
     let passes = |l: f32| {
         let c = oklch_to_srgb_gamut(l, TARGET_TEXT_CHROMA, h_deg);
-        apca(c, neutral_1) >= TARGET_HUE_TEXT_CANVAS_LC
+        let apca_ok = apca(c, neutral_1) >= TARGET_HUE_TEXT_CANVAS_LC
             && apca(c, neutral_2) >= TARGET_HUE_TEXT_SUBTLE_LC
             && apca(c, subtle_2) >= TARGET_HUE_TEXT_SUBTLE_LC
-            && apca(c, ui_3) >= TARGET_HUE_TEXT_UI_LC
+            && apca(c, ui_3) >= TARGET_HUE_TEXT_UI_LC;
+        match mode {
+            Mode::Dark => apca_ok,
+            Mode::Light => {
+                apca_ok
+                    && wcag_contrast(c, neutral_1) >= TARGET_HUE_TEXT_LIGHT_CANVAS_WCAG
+                    && wcag_contrast(c, neutral_2) >= TARGET_HUE_TEXT_LIGHT_SUBTLE_WCAG
+            }
+        }
     };
 
     match mode {
@@ -735,12 +769,18 @@ fn ensure_neutral_contrast(
 fn solve_neutral_ink(
     from_l: f32, to_l: f32, c: f32, h: f32, ground: Color32, target_lc: f32,
 ) -> Color32 {
+    solve_neutral_ink_where(from_l, to_l, c, h, |candidate| apca(candidate, ground) >= target_lc)
+}
+
+fn solve_neutral_ink_where(
+    from_l: f32, to_l: f32, c: f32, h: f32, passes: impl Fn(Color32) -> bool,
+) -> Color32 {
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-    for _ in 0..16 {
+    for _ in 0..18 {
         let mid = (lo + hi) * 0.5;
         let l = from_l + (to_l - from_l) * mid;
         let candidate = oklch_to_srgb_gamut(l, c, h);
-        if apca(candidate, ground) >= target_lc {
+        if passes(candidate) {
             hi = mid;
         } else {
             lo = mid;
@@ -1032,15 +1072,21 @@ mod tests {
     fn light_muted_text_meets_wcag_aa_and_preserves_hierarchy() {
         for seed in all_seeds() {
             let light = ColorSystem::derive(seed, Mode::Light);
-            let ratio = wcag_contrast(light.muted_text, light.neutral.app_bg());
+            for (label, bg) in [
+                ("app_bg", light.neutral.app_bg()),
+                ("subtle_bg", light.neutral.subtle_bg()),
+                ("ui_bg", light.neutral.ui_bg()),
+            ] {
+                let ratio = wcag_contrast(light.muted_text, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{} Light muted_text {} on {label} {} has WCAG {ratio:.2}:1 (< 4.5:1)",
+                    seed.name,
+                    hex(light.muted_text),
+                    hex(bg)
+                );
+            }
             let lc = apca_lc(light.muted_text, light.neutral.app_bg());
-            assert!(
-                ratio >= 4.5,
-                "{} Light muted_text {} on {} has WCAG {ratio:.2}:1 (< 4.5:1)",
-                seed.name,
-                hex(light.muted_text),
-                hex(light.neutral.app_bg())
-            );
             assert!(
                 lc >= 60.0,
                 "{} Light muted_text {} on {} has APCA Lc={lc:.1} (< 60.0)",
@@ -1048,13 +1094,38 @@ mod tests {
                 hex(light.muted_text),
                 hex(light.neutral.app_bg())
             );
+            let high_l = srgb_to_oklch(light.neutral.text_high()).l;
+            let low_l = srgb_to_oklch(light.neutral.text_low()).l;
+            let muted_l = srgb_to_oklch(light.muted_text).l;
             assert!(
-                srgb_to_oklch(light.neutral.text_low()).l < srgb_to_oklch(light.muted_text).l,
-                "{} Light text_low {} should stay darker than muted_text {}",
+                high_l < low_l && low_l < muted_l,
+                "{} Light ink hierarchy broken: text_high {} ({high_l:.3}) < text_low {} ({low_l:.3}) < muted_text {} ({muted_l:.3})",
                 seed.name,
+                hex(light.neutral.text_high()),
                 hex(light.neutral.text_low()),
                 hex(light.muted_text)
             );
+            for hue in Hue::ALL {
+                let ink = light.scale(hue).text_low();
+                let page_ratio = wcag_contrast(ink, light.neutral.app_bg());
+                let subtle_ratio = wcag_contrast(ink, light.neutral.subtle_bg());
+                assert!(
+                    page_ratio >= 4.5,
+                    "{} Light {} text_low {} on app_bg {} has WCAG {page_ratio:.2}:1 (< 4.5:1)",
+                    seed.name,
+                    hue.name(),
+                    hex(ink),
+                    hex(light.neutral.app_bg())
+                );
+                assert!(
+                    subtle_ratio >= 4.2,
+                    "{} Light {} text_low {} on subtle_bg {} has WCAG {subtle_ratio:.2}:1 (< 4.2:1)",
+                    seed.name,
+                    hue.name(),
+                    hex(ink),
+                    hex(light.neutral.subtle_bg())
+                );
+            }
         }
 
         let dark = ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark);

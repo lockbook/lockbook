@@ -204,6 +204,25 @@ pub fn translucent_over(target: Color32, background: Color32, alpha: f32) -> Col
 /// Accents must reach this APCA lightness contrast (|Lc|) against their
 /// mode's page to read as text.
 pub const MIN_TEXT_LC: f32 = 50.0;
+/// Minimum WCAG 2.1 AA contrast for light-mode chromatic accents on the page.
+pub const MIN_LIGHT_TEXT_WCAG: f32 = 4.5;
+/// Minimum WCAG 2.1 contrast for light-mode chromatic accents on the
+/// inline-code chip (`bright.grey`).
+pub const MIN_LIGHT_CHIP_WCAG: f32 = 4.2;
+
+/// WCAG 2.1 relative-luminance contrast ratio of `fg` over `bg` (`1.0..=21.0`).
+pub fn wcag_contrast(fg: Color32, bg: Color32) -> f32 {
+    fn channel(v: u8) -> f32 {
+        let c = v as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+    let rel_lum = |c: Color32| {
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    };
+    let (l1, l2) = (rel_lum(fg), rel_lum(bg));
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
 
 /// APCA (0.0.98G-4g) lightness contrast of `text` on `background`, as
 /// |Lc|, 0 to about 106. Unlike WCAG's ratio it weighs which is text and
@@ -256,6 +275,30 @@ pub fn readable_on(color: Color32, background: Color32) -> Color32 {
         }
     }
     color.lerp_to_gamma(target, hi)
+}
+
+/// Darken a light-mode chromatic accent just far enough to read crisply over
+/// both the light page (`bright.white`) and inline-code chips (`bright.grey`).
+fn readable_light_on(color: Color32, page: Color32, chip: Color32) -> Color32 {
+    let passes = |c: Color32| {
+        apca(c, page) >= MIN_TEXT_LC
+            && apca(c, chip) >= MIN_TEXT_LC
+            && wcag_contrast(c, page) >= MIN_LIGHT_TEXT_WCAG
+            && wcag_contrast(c, chip) >= MIN_LIGHT_CHIP_WCAG
+    };
+    if passes(color) {
+        return color;
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let mid = (lo + hi) / 2.0;
+        if passes(color.lerp_to_gamma(Color32::BLACK, mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    color.lerp_to_gamma(Color32::BLACK, hi)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -336,19 +379,32 @@ impl Theme {
     }
 
     /// The theme with each accent moved just far enough to read as text on
-    /// its mode's page ([`readable_on`]): `dim` is light mode's ink on
-    /// `bright.white`, `bright` dark mode's on `dim.black`.
+    /// its mode's page (and on light-mode inline-code chips): `dim` is light
+    /// mode's ink checked against `bright.white` and `bright.grey`; `bright`
+    /// is dark mode's ink checked against `dim.black`.
     pub fn readable(mut self) -> Self {
-        let read_on = |v: &mut ThemeVariant, ground: Color32| {
-            for c in
-                [&mut v.red, &mut v.green, &mut v.yellow, &mut v.blue, &mut v.magenta, &mut v.cyan]
-            {
-                *c = readable_on(capped_chroma(*c, MAX_TEXT_CHROMA), ground);
-            }
-        };
-        let (light_page, dark_page) = (self.bright.white, self.dim.black);
-        read_on(&mut self.dim, light_page);
-        read_on(&mut self.bright, dark_page);
+        let (light_page, light_chip, dark_page) =
+            (self.bright.white, self.bright.grey, self.dim.black);
+        for c in [
+            &mut self.dim.red,
+            &mut self.dim.green,
+            &mut self.dim.yellow,
+            &mut self.dim.blue,
+            &mut self.dim.magenta,
+            &mut self.dim.cyan,
+        ] {
+            *c = readable_light_on(capped_chroma(*c, MAX_TEXT_CHROMA), light_page, light_chip);
+        }
+        for c in [
+            &mut self.bright.red,
+            &mut self.bright.green,
+            &mut self.bright.yellow,
+            &mut self.bright.blue,
+            &mut self.bright.magenta,
+            &mut self.bright.cyan,
+        ] {
+            *c = readable_on(capped_chroma(*c, MAX_TEXT_CHROMA), dark_page);
+        }
         self
     }
 
@@ -803,6 +859,44 @@ mod tests {
                         mono
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn light_accents_meet_wcag_contrast_on_page_and_code_chip() {
+        let themes: [(&str, fn(Mode) -> Theme); 7] = [
+            ("mnemonic", Theme::default),
+            ("apple", Theme::apple),
+            ("apple_macos", Theme::apple_macos),
+            ("darcula", Theme::darcula),
+            ("intellij", Theme::intellij),
+            ("vscode", Theme::vscode),
+            ("catppuccin", Theme::catppuccin),
+        ];
+        for (name, make) in themes {
+            let theme = make(Mode::Light);
+            let page = theme.neutral_bg();
+            let chip = theme.neutral_bg_secondary();
+            for palette in [
+                Palette::Red,
+                Palette::Green,
+                Palette::Yellow,
+                Palette::Blue,
+                Palette::Magenta,
+                Palette::Cyan,
+            ] {
+                let ink = theme.fg().get_color(palette);
+                let page_ratio = wcag_contrast(ink, page);
+                let chip_ratio = wcag_contrast(ink, chip);
+                assert!(
+                    page_ratio >= MIN_LIGHT_TEXT_WCAG,
+                    "{name} Light {palette:?} ({ink:?}) on page ({page:?}): WCAG {page_ratio:.2}:1 (< {MIN_LIGHT_TEXT_WCAG}:1)"
+                );
+                assert!(
+                    chip_ratio >= MIN_LIGHT_CHIP_WCAG,
+                    "{name} Light {palette:?} ({ink:?}) on chip ({chip:?}): WCAG {chip_ratio:.2}:1 (< {MIN_LIGHT_CHIP_WCAG}:1)"
+                );
             }
         }
     }
