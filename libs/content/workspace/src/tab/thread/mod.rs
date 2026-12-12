@@ -197,6 +197,12 @@ pub struct Thread {
     forked_from: Option<(Uuid, Option<String>)>,
     /// The view sat at the newest line last frame.
     following: bool,
+    /// Pending marker-rail seek `(turn_id, frame_nr)`.
+    seek: Option<(Uuid, u64)>,
+    /// Accumulated Alt+scroll travel toward the next marker detent.
+    detent: Option<f32>,
+    /// Turns bookmarked in this thread on this device.
+    bookmarks: Vec<Uuid>,
     /// What's typed in the message box as this device last kept it, so that closing the tab or
     /// the app doesn't lose it.
     draft_kept: String,
@@ -225,6 +231,8 @@ pub struct Row {
     fold: Fold,
     /// Where the open trace drew last frame.
     pub trace: Rect,
+    /// Where the whole turn drew last frame.
+    pub area: Rect,
 }
 
 impl Row {
@@ -384,6 +392,9 @@ impl Thread {
             picking: None,
             forked_from: None,
             following: true,
+            seek: None,
+            detent: None,
+            bookmarks: res.persistence.get_thread_bookmarks(id),
             draft_kept: draft,
             draft_changed: None,
             reveal_turn: None,
@@ -497,6 +508,7 @@ impl Thread {
                     opened: HashSet::new(),
                     fold: Fold::default(),
                     trace: Rect::NOTHING,
+                    area: Rect::NOTHING,
                 },
             };
             self.rows.push(row);
@@ -1206,6 +1218,76 @@ impl Thread {
             .unwrap()
             .update_prefs(self.id, &prefs);
         self.prefs = prefs;
+    }
+
+    pub fn bookmarks(&self) -> &[Uuid] {
+        &self.bookmarks
+    }
+
+    pub fn is_bookmarked(&self, turn: Uuid) -> bool {
+        self.bookmarks.contains(&turn)
+    }
+
+    pub fn bookmark(&mut self, turn: Uuid) {
+        let had = self.bookmarks.contains(&turn);
+        self.bookmarks.push(turn);
+        let rows = &self.rows;
+        self.bookmarks
+            .retain(|id| (!had || *id != turn) && rows.iter().any(|row| row.view.id == *id));
+        self.persistence
+            .set_thread_bookmarks(self.id, self.bookmarks.clone());
+    }
+
+    pub fn seek(&self) -> Option<(Uuid, u64)> {
+        self.seek
+    }
+
+    pub fn set_seek(&mut self, seek: Option<(Uuid, u64)>) {
+        self.seek = seek;
+    }
+
+    /// Consumes Alt+scroll wheel/trackpad events over `rect`, returning the number of marker
+    /// detents stepped (`+` forward, `-` backward).
+    pub fn take_marker_steps(&mut self, ui: &egui::Ui, rect: Rect) -> i32 {
+        use egui::{MouseWheelSource, MouseWheelUnit, TouchPhase};
+        const DETENT: f32 = 60.0;
+
+        let over = ui.rect_contains_pointer(rect);
+        let mut steps = 0;
+        ui.input_mut(|i| {
+            for event in &i.events {
+                let egui::Event::MouseWheel { unit, delta, phase, source, modifiers } = *event
+                else {
+                    continue;
+                };
+                if source == MouseWheelSource::Momentum {
+                    continue;
+                }
+                if !(over && modifiers.alt) {
+                    self.detent = None;
+                    continue;
+                }
+                let moved = -delta.x - delta.y;
+                let moved = match (source, unit) {
+                    (MouseWheelSource::Wheel, _) | (_, MouseWheelUnit::Page) => {
+                        DETENT * f32::from(i8::from(moved > 0.0) - i8::from(moved < 0.0))
+                    }
+                    (_, MouseWheelUnit::Point) => moved,
+                    (_, MouseWheelUnit::Line) => moved * DETENT,
+                };
+                let carried = self
+                    .detent
+                    .filter(|at| phase != TouchPhase::Start && at * moved >= 0.0);
+                let travel = carried.unwrap_or(0.0) + moved;
+                let whole = (travel / DETENT).trunc();
+                steps += whole as i32;
+                self.detent = Some(travel - whole * DETENT);
+            }
+            if self.detent.is_some() {
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+            }
+        });
+        steps
     }
 
     /// Asks for the folder turns run in, on a thread of its own as native dialogs want.

@@ -2971,6 +2971,9 @@ pub struct WsPresistentData {
     /// `.thread` files whose turn finished or errored while not the active tab.
     #[serde(default)]
     unseen_threads: Vec<Uuid>,
+    /// Bookmarked turns per `.thread` file.
+    #[serde(default)]
+    thread_bookmarks: HashMap<Uuid, Vec<Uuid>>,
     /// What's typed and not yet sent in each thread's message box.
     #[serde(default)]
     thread_drafts: HashMap<Uuid, String>,
@@ -3038,6 +3041,7 @@ impl Default for WsPresistentData {
             seen_pending_shares: Vec::default(),
             threads: HashMap::default(),
             unseen_threads: Vec::default(),
+            thread_bookmarks: HashMap::new(),
             thread_drafts: HashMap::new(),
         }
     }
@@ -3333,6 +3337,30 @@ impl WsPersistentStore {
         data_lock.unseen_threads = sorted;
         drop(data_lock);
         self.write_to_file();
+    }
+
+    pub fn get_thread_bookmarks(&self, thread: Uuid) -> Vec<Uuid> {
+        let data = self.data.read().unwrap();
+        data.thread_bookmarks
+            .get(&thread)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_thread_bookmarks(&mut self, thread: Uuid, turns: Vec<Uuid>) {
+        let mut data = self.data.write().unwrap();
+        let changed = if turns.is_empty() {
+            data.thread_bookmarks.remove(&thread).is_some()
+        } else if data.thread_bookmarks.get(&thread) == Some(&turns) {
+            false
+        } else {
+            data.thread_bookmarks.insert(thread, turns);
+            true
+        };
+        drop(data);
+        if changed {
+            self.write_to_file();
+        }
     }
 
     pub fn get_thread_draft(&self, thread: Uuid) -> String {
