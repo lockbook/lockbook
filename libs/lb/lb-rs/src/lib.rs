@@ -27,6 +27,7 @@ pub mod model;
 pub mod search;
 pub mod service;
 pub mod subscribers;
+pub mod tools;
 #[cfg(target_family = "wasm")]
 pub mod wasm;
 
