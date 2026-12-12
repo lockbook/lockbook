@@ -6,9 +6,12 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
+use egui::scroll_area::ScrollBarVisibility;
+use egui::style::ScrollAnimation;
 use egui::{
-    Align, Color32, FontId, Key, Layout, Modifiers, Pos2, Response, ScrollArea, Sense, Shape,
-    Stroke, Ui, UiBuilder, pos2, vec2,
+    Align, Align2, Color32, FontId, Key, Layout, Modifiers, MouseWheelSource, MouseWheelUnit,
+    Order, Pos2, Response, RichText, ScrollArea, Sense, Shape, Stroke, TouchPhase, Ui, UiBuilder,
+    pos2, vec2,
 };
 use lb_chat::ModelInfo;
 use lb_rs::model::thread::TaskKind;
@@ -18,8 +21,9 @@ use super::*;
 use crate::TextBufferArea;
 use crate::show::InputStateExt as _;
 use crate::style::{
-    Radius, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole, context_menu, paint_plate, phosphor,
-    phosphor_font_id, place_at, sense_click, tip_card_placed, tip_text,
+    HOVER_ANIM_SECS, Radius, STROKE_HAIRLINE, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole,
+    canvas_overlay_frame, context_menu, paint_plate, phosphor, phosphor_font_id, place_at,
+    sense_click, tip_card_placed, tip_text,
 };
 use crate::tab::ExtendedOutput as _;
 use crate::theme::palette_v2::Palette;
@@ -49,6 +53,14 @@ const BOX_TEXT_MAX: f32 = 220.0;
 const TOOLBAR: f32 = 28.0;
 const WAITING_ROW: f32 = 24.0;
 const BARS: f32 = if cfg!(target_os = "android") { 60.0 } else { EDGE };
+
+const RAIL: f32 = 20.0;
+const MARK: egui::Vec2 = vec2(8.0, 2.0);
+const MARK_GROWN: f32 = 14.0;
+const MARK_REACH: usize = 3;
+const MARK_PITCH: f32 = 10.0;
+const MARK_CARD: f32 = 280.0;
+const DETENT: f32 = 60.0;
 
 const MODELS: [(&str, Option<&str>); 5] = [
     ("Default", None),
@@ -240,7 +252,13 @@ impl Thread {
     fn show_turns(&mut self, ui: &mut Ui, t: &Theme, lay: &Lay, rect: Rect, now: i64) {
         self.user_scrolled = ui.rect_contains_pointer(rect)
             && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
+        let steps = self.marker_steps(ui, rect);
         let following = self.following;
+        let frame = ui.ctx().cumulative_frame_nr();
+        let seek = self
+            .seek
+            .filter(|seek| frame == seek.1 + 1)
+            .map(|seek| seek.0);
         let out = ui
             .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -248,9 +266,11 @@ impl Thread {
                     .id_salt(self.salt.with("thread_turns"))
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
+                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         let origin = ui.cursor().min;
                         let mut areas = Vec::new();
+                        let mut marks = Vec::new();
                         let mut y = origin.y + TURN_GAP.max(BARS);
                         if let Some((from, name)) = &self.forked_from {
                             let name = name.as_deref().unwrap_or("another thread");
@@ -335,6 +355,18 @@ impl Thread {
                                 editing: self.editing == Some(id),
                                 asked: &asked,
                             };
+                            if !row.view.from_task {
+                                marks.push((at, y));
+                            }
+                            if seek == Some(id) {
+                                let top = pos2(lay.left, y - TURN_GAP / 2.0);
+                                let top = Rect::from_min_size(top, vec2(lay.width, 1.0));
+                                ui.scroll_to_rect_animation(
+                                    top,
+                                    Some(Align::TOP),
+                                    ScrollAnimation::none(),
+                                );
+                            }
                             y = cx.show(ui, row, y, &mut areas) + TURN_GAP;
                         }
                         match asked.get() {
@@ -359,11 +391,205 @@ impl Thread {
                             // the spinner turns and the clock counts
                             ui.ctx().request_repaint_after(Duration::from_millis(40));
                         }
+                        marks
                     })
             })
             .inner;
         let end = out.content_size.y - out.inner_rect.height();
         self.following = out.state.clamped_offset().y >= end - 2.0;
+        self.rail(ui, t, rect, out.inner_rect, &out.inner, steps);
+    }
+
+    fn marker_steps(&mut self, ui: &Ui, rect: Rect) -> i32 {
+        let over = ui.rect_contains_pointer(rect);
+        let mut steps = 0;
+        ui.input_mut(|i| {
+            for event in &i.events {
+                let egui::Event::MouseWheel { unit, delta, phase, source, modifiers } = *event
+                else {
+                    continue;
+                };
+                if source == MouseWheelSource::Momentum {
+                    continue;
+                }
+                if !(over && modifiers.alt) {
+                    self.detent = None;
+                    continue;
+                }
+                let moved = -delta.x - delta.y;
+                let moved = match (source, unit) {
+                    (MouseWheelSource::Wheel, _) | (_, MouseWheelUnit::Page) => {
+                        DETENT * f32::from(i8::from(moved > 0.0) - i8::from(moved < 0.0))
+                    }
+                    (_, MouseWheelUnit::Point) => moved,
+                    (_, MouseWheelUnit::Line) => moved * DETENT,
+                };
+                let carried = self
+                    .detent
+                    .filter(|at| phase != TouchPhase::Start && at * moved >= 0.0);
+                let travel = carried.unwrap_or(0.0) + moved;
+                let whole = (travel / DETENT).trunc();
+                steps += whole as i32;
+                self.detent = Some(travel - whole * DETENT);
+            }
+            if self.detent.is_some() {
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+            }
+        });
+        steps
+    }
+
+    fn rail(
+        &mut self, ui: &mut Ui, t: &Theme, rect: Rect, view: Rect, marks: &[(usize, f32)],
+        steps: i32,
+    ) {
+        let n = marks.len();
+        let room = rect.height() - 2.0 * EDGE;
+        if n == 0 || room <= 0.0 {
+            return;
+        }
+        let turn = |at: usize| match at.checked_sub(self.rows.len()) {
+            Some(at) => &self.sending[at].view,
+            None => &self.rows[at].view,
+        };
+        let frame = ui.ctx().cumulative_frame_nr();
+        let landed = view.top() + TURN_GAP / 2.0 + ui.spacing().item_spacing.y;
+        let heading = self
+            .seek
+            .filter(|seek| frame < seek.1 + 3)
+            .and_then(|seek| marks.iter().position(|mark| turn(mark.0).id == seek.0));
+        let more = steps.unsigned_abs() as usize;
+        let stepped = match (steps.signum(), heading) {
+            (0, _) => None,
+            (_, Some(at)) => Some(at.saturating_add_signed(steps as isize)),
+            (1, None) => marks
+                .iter()
+                .position(|mark| mark.1 > landed + 1.0)
+                .map(|at| at + more - 1),
+            (_, None) => marks
+                .iter()
+                .rposition(|mark| mark.1 < landed - 1.0)
+                .map(|at| at.saturating_sub(more - 1)),
+        };
+        let stepped = stepped.map(|at| at.min(n - 1));
+
+        let pitch = MARK_PITCH.min(room / n as f32);
+        let strip = Rect::from_center_size(
+            pos2(rect.right() - RAIL / 2.0, rect.center().y),
+            vec2(RAIL, pitch * n as f32),
+        );
+        let resp = hand(ui, strip, self.salt.with("thread_rail"));
+        let center = |at: usize| strip.top() + pitch * (at as f32 + 0.5);
+        let over = resp
+            .interact_pointer_pos()
+            .or(resp.hover_pos())
+            .map(|at| (((at.y - strip.top()) / pitch) as usize).min(n - 1));
+        for (at, mark) in marks.iter().enumerate() {
+            let next = marks.get(at + 1).map_or(f32::INFINITY, |next| next.1);
+            let showing = mark.1 < view.bottom() && next > view.top();
+            let near = over.map_or(0, |over| MARK_REACH.saturating_sub(over.abs_diff(at)));
+            let near =
+                ui.ctx()
+                    .animate_value_with_time(resp.id.with(at), near as f32, HOVER_ANIM_SECS)
+                    / MARK_REACH as f32;
+            let rest = match showing {
+                true => t.neutral_fg_secondary(),
+                false => t.neutral_bg_tertiary(),
+            };
+            let ink = match self.bookmarks.contains(&turn(mark.0).id) {
+                true => t.accent(),
+                false => rest.lerp_to_gamma(t.neutral_fg(), near.powi(3)),
+            };
+            let wide = MARK.x + (MARK_GROWN - MARK.x) * near;
+            let right = pos2(strip.right() - Space::Xs.pts(), center(at));
+            let tick = Rect::from_min_max(
+                right - vec2(wide, MARK.y / 2.0),
+                right + vec2(0.0, MARK.y / 2.0),
+            );
+            ui.painter().rect_filled(tick, MARK.y / 2.0, ink);
+        }
+
+        let chosen = over.map(|over| turn(marks[over].0).id);
+        let beside = strip.left() - Space::Xs.pts();
+        let fits = beside - rect.left() >= MARK_CARD + 2.0 * Space::Sm.pts();
+        if let Some(over) = over.filter(|_| fits && ui.input(|i| !i.any_touches())) {
+            self.mark_card(ui, t, pos2(beside, center(over)), rect, turn(marks[over].0));
+        }
+        let sought = match chosen.filter(|_| resp.clicked()) {
+            Some(id) if ui.input(|i| i.modifiers.command) => {
+                self.bookmark(id);
+                None
+            }
+            Some(id) => Some(id),
+            None => stepped.map(|at| turn(marks[at].0).id),
+        };
+        if let Some(id) = sought {
+            self.seek = Some((id, frame));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn mark_card(&self, ui: &Ui, t: &Theme, beside: Pos2, within: Rect, view: &TurnView) {
+        let dim = t.neutral_fg_secondary();
+        let said: String = view.prompt.chars().take(240).collect();
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let agent = if self.lockbook() { "Lockbook" } else { "Claude Code" };
+        let agent = match view.model.as_deref() {
+            Some(model) => format!("{agent} · {}", model_name(model)),
+            None => agent.to_string(),
+        };
+        let facts = [
+            (phosphor::USER, view.by.clone()),
+            (phosphor::CHATS, agent),
+            (phosphor::CLOCK, clock(view.started)),
+        ];
+        let key = |held: Modifiers| ui.ctx().format_modifiers(held);
+        let click = match self.bookmarks.contains(&view.id) {
+            true => "remove the bookmark",
+            false => "bookmark",
+        };
+        let wheel = !cfg!(any(target_os = "ios", target_os = "android"));
+        let hints = [
+            Some(format!("{} + click to {click}", key(Modifiers::COMMAND))),
+            wheel.then(|| format!("{} + scroll by marker", key(Modifiers::ALT))),
+        ];
+        let rule = |ui: &mut Ui| {
+            let (line, _) =
+                ui.allocate_exact_size(vec2(MARK_CARD, Space::Sm.pts()), Sense::hover());
+            let stroke = Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary());
+            ui.painter().hline(line.x_range(), line.center().y, stroke);
+        };
+        egui::Area::new(self.salt.with("thread_mark_card"))
+            .order(Order::Tooltip)
+            .fixed_pos(beside)
+            .pivot(Align2::RIGHT_CENTER)
+            .constrain_to(within)
+            .interactable(false)
+            .fade_in(false)
+            .show(ui.ctx(), |ui| {
+                canvas_overlay_frame(t, Space::Sm).show(ui, |ui| {
+                    ui.set_width(MARK_CARD);
+                    ui.add(
+                        GlyphonLabel::new(&said, t.neutral_fg())
+                            .role(TypeRole::Body)
+                            .max_width(MARK_CARD)
+                            .text_overflow(TextOverflow::EndEllipsis)
+                            .max_lines(2),
+                    );
+                    rule(ui);
+                    for (glyph, fact) in facts {
+                        ui.horizontal(|ui| {
+                            let glyph = RichText::new(glyph).font(phosphor_font_id(14.0));
+                            ui.label(glyph.color(dim));
+                            ui.label(TypeRole::Body.rich(fact).color(dim));
+                        });
+                    }
+                    rule(ui);
+                    for hint in hints.into_iter().flatten() {
+                        ui.label(TypeRole::Body.rich(hint).color(t.neutral()));
+                    }
+                });
+            });
     }
 
     fn show_notes(&mut self, ui: &mut Ui, t: &Theme, rect: Rect) {

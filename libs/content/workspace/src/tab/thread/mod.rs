@@ -75,6 +75,9 @@ pub struct Thread {
     recalled: Option<usize>,
     aside: Option<String>,
     jump: bool,
+    seek: Option<(Uuid, u64)>,
+    detent: Option<f32>,
+    bookmarks: Vec<Uuid>,
     prefs: ThreadPrefs,
     run: Option<Run>,
     threads: Threads,
@@ -253,6 +256,9 @@ impl Thread {
             recalled: None,
             aside: None,
             jump: false,
+            seek: None,
+            detent: None,
+            bookmarks: res.persistence.get_thread_bookmarks(id),
             prefs: res.persistence.get_thread_prefs(id),
             run,
             threads,
@@ -674,6 +680,16 @@ impl Thread {
     fn set_prefs(&mut self, prefs: ThreadPrefs) {
         self.persistence.set_thread_prefs(self.id, &prefs);
         self.prefs = prefs;
+    }
+
+    fn bookmark(&mut self, turn: Uuid) {
+        let had = self.bookmarks.contains(&turn);
+        self.bookmarks.push(turn);
+        let rows = &self.rows;
+        self.bookmarks
+            .retain(|id| (!had || *id != turn) && rows.iter().any(|row| row.view.id == *id));
+        self.persistence
+            .set_thread_bookmarks(self.id, self.bookmarks.clone());
     }
 
     /// Asks for the folder turns run in, on a thread of its own as native dialogs want.

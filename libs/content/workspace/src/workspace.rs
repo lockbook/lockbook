@@ -2298,6 +2298,8 @@ pub struct WsPresistentData {
     #[serde(default)]
     unseen_threads: Vec<Uuid>,
     #[serde(default)]
+    thread_bookmarks: HashMap<Uuid, Vec<Uuid>>,
+    #[serde(default)]
     device: Option<String>,
 }
 
@@ -2369,6 +2371,7 @@ impl Default for WsPresistentData {
             seen_pending_shares: Vec::default(),
             threads: HashMap::default(),
             unseen_threads: Vec::new(),
+            thread_bookmarks: HashMap::new(),
             device: None,
         }
     }
@@ -2603,6 +2606,24 @@ impl WsPersistentStore {
         let mut data = self.data.write().unwrap();
         data.unseen_threads.retain(|id| *id != thread);
         data.unseen_threads.extend(unseen.then_some(thread));
+        drop(data);
+        self.write_to_file();
+    }
+
+    pub fn get_thread_bookmarks(&self, thread: Uuid) -> Vec<Uuid> {
+        let data = self.data.read().unwrap();
+        data.thread_bookmarks
+            .get(&thread)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_thread_bookmarks(&mut self, thread: Uuid, turns: Vec<Uuid>) {
+        let mut data = self.data.write().unwrap();
+        match turns.is_empty() {
+            true => data.thread_bookmarks.remove(&thread),
+            false => data.thread_bookmarks.insert(thread, turns),
+        };
         drop(data);
         self.write_to_file();
     }

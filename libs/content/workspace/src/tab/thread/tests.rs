@@ -848,3 +848,144 @@ fn a_closed_thread_is_badged_while_it_works_and_until_its_seen() {
     });
     assert_eq!(t.ws.thread_badge(id), ThreadBadge::None);
 }
+
+fn exchange(turns: usize) -> (Buffer, Vec<Uuid>) {
+    let now = chrono::Local::now().timestamp_millis();
+    let ids: Vec<Uuid> = (0..turns).map(|_| Uuid::new_v4()).collect();
+    let mut lines = Buffer::default();
+    for (at, turn) in ids.iter().copied().enumerate() {
+        let began = now - (turns - at) as i64 * 60_000;
+        let item = said(&"A line of the answer.\n\n".repeat(30));
+        let end = Body::End { turn, outcome: Outcome::Done, detail: None };
+        lines.push(line(began, "travis", ask(turn, &format!("question {at}"))));
+        lines.push(line(began + 1000, "travis", Body::Item { turn, agent: None, item }));
+        lines.push(line(began + 2000, "travis", end));
+    }
+    (lines, ids)
+}
+
+fn mark(t: &mut TestWs, at: usize) -> egui::Pos2 {
+    let thread = thread(t);
+    let (rail, marks) = (thread.salt.with("thread_rail"), thread.rows.len() as f32);
+    let strip = t.ctx.read_response(rail).expect("the rail draws").rect;
+    pos2(strip.center().x, strip.top() + strip.height() * (at as f32 + 0.5) / marks)
+}
+
+fn act(t: &mut TestWs, events: Vec<egui::Event>) {
+    t.frame_with(events);
+    t.frame();
+    t.frame();
+    t.frame();
+}
+
+fn click(t: &mut TestWs, pos: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    t.frame_with(vec![egui::Event::PointerMoved(pos)]);
+    t.frame_with(vec![button(true)]);
+    act(t, vec![button(false)]);
+}
+
+fn top(t: &mut TestWs, at: usize) -> f32 {
+    thread(t).rows[at].area.top()
+}
+
+#[test]
+fn a_mark_on_the_rail_shows_its_message_goes_to_it_and_bookmarks_it() {
+    let (lines, turns) = exchange(4);
+    let Some((mut t, id)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+    assert!(thread(&mut t).following);
+    assert!(top(&mut t, 1) < 0.0);
+
+    let card = thread(&mut t).salt.with("thread_mark_card");
+    let card = egui::LayerId::new(egui::Order::Tooltip, card);
+    let shown = |t: &TestWs| t.ctx.memory(|m| m.areas().visible_last_frame(&card));
+    let over = mark(&mut t, 1);
+    act(&mut t, vec![egui::Event::PointerMoved(over)]);
+    assert!(shown(&t));
+
+    click(&mut t, over);
+    let landed = top(&mut t, 1);
+    assert!(landed > 0.0 && !thread(&mut t).following);
+    let over = mark(&mut t, 2);
+    click(&mut t, over);
+    assert!((top(&mut t, 2) - landed).abs() < 1.0);
+
+    let kept = |t: &mut TestWs| {
+        let thread = thread(t);
+        assert_eq!(thread.bookmarks, thread.persistence.get_thread_bookmarks(id));
+        thread.bookmarks.clone()
+    };
+    let over = mark(&mut t, 0);
+    t.frame_with(vec![egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)]);
+    click(&mut t, over);
+    assert_eq!(kept(&mut t), [turns[0]]);
+    assert!((top(&mut t, 2) - landed).abs() < 1.0);
+    click(&mut t, over);
+    assert!(kept(&mut t).is_empty());
+
+    act(&mut t, vec![egui::Event::PointerMoved(pos2(2.0, 2.0))]);
+    assert!(!shown(&t));
+}
+
+#[test]
+fn a_scroll_with_alt_held_goes_from_marker_to_marker() {
+    use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+
+    let (lines, _) = exchange(4);
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+    let over = mark(&mut t, 0) - egui::vec2(100.0, 0.0);
+    t.frame_with(vec![egui::Event::PointerMoved(over)]);
+    let wheel = |unit, source, phase, y: f32, modifiers| egui::Event::MouseWheel {
+        unit,
+        delta: egui::vec2(0.0, y),
+        phase,
+        source,
+        modifiers,
+    };
+    let turned =
+        |unit, y: f32| wheel(unit, MouseWheelSource::Wheel, TouchPhase::Move, y, Modifiers::ALT);
+    let notch = |y: f32| turned(MouseWheelUnit::Line, y);
+    let pad = |y: f32| {
+        wheel(MouseWheelUnit::Line, MouseWheelSource::Unknown, TouchPhase::Move, y, Modifiers::ALT)
+    };
+    let swipe = |source, phase, y: f32, held| wheel(MouseWheelUnit::Point, source, phase, y, held);
+    let (fingers, coast) = (MouseWheelSource::Trackpad, MouseWheelSource::Momentum);
+
+    act(&mut t, vec![notch(1.0)]);
+    let landed = top(&mut t, 3);
+    assert!(landed > 0.0 && !thread(&mut t).following);
+    let at = |t: &mut TestWs, turn: usize| (top(t, turn) - landed).abs() < 1.0;
+    t.frame_with(vec![notch(1.0)]);
+    act(&mut t, vec![notch(1.0)]);
+    assert!(at(&mut t, 1));
+    act(&mut t, vec![turned(MouseWheelUnit::Point, -10.0)]);
+    assert!(at(&mut t, 2));
+
+    act(&mut t, vec![pad(-0.5)]);
+    assert!(at(&mut t, 2));
+    act(&mut t, vec![pad(-0.5)]);
+    assert!(at(&mut t, 3));
+    act(&mut t, vec![pad(1.0)]);
+    assert!(at(&mut t, 2));
+
+    act(&mut t, vec![swipe(fingers, TouchPhase::Start, 0.0, Modifiers::ALT)]);
+    act(&mut t, vec![swipe(fingers, TouchPhase::Move, 30.0, Modifiers::ALT)]);
+    assert!(at(&mut t, 2));
+    act(&mut t, vec![swipe(fingers, TouchPhase::Move, 30.0, Modifiers::ALT)]);
+    assert!(at(&mut t, 1));
+    act(&mut t, vec![swipe(coast, TouchPhase::Move, 200.0, Modifiers::NONE)]);
+    assert!(at(&mut t, 1));
+
+    act(&mut t, vec![swipe(fingers, TouchPhase::Start, 0.0, Modifiers::NONE)]);
+    act(&mut t, vec![swipe(fingers, TouchPhase::Move, 30.0, Modifiers::NONE)]);
+    assert!((top(&mut t, 1) - landed - 30.0).abs() < 1.0);
+}
