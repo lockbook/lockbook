@@ -95,7 +95,7 @@ impl Scope {
     }
 }
 
-pub(super) fn normalize(path: &str) -> String {
+pub fn normalize(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for seg in path.split('/') {
         match seg {

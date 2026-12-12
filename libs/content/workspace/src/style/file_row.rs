@@ -26,6 +26,7 @@ use crate::style::space::Space;
 use crate::style::tree_metrics::{ICON_SLOT, INDENT_BASE, INDENT_STEP, ROW_H};
 use crate::style::typography::TypeRole;
 use crate::widgets::glyphon_label::{GlyphonLabel, ShapedLabel, TextOverflow};
+use crate::workspace::ThreadBadge;
 
 /// Secondary path line under the name (Recents crumbs).
 const SUB_SIZE: f32 = 12.0;
@@ -77,6 +78,20 @@ pub struct FileRow<'a> {
     centered: bool,
     /// The icon turns once a second in accent ink, as the tab's loading mark.
     spinning: bool,
+    thread_badge: ThreadBadge,
+}
+
+pub fn paint_thread_badge(painter: &egui::Painter, icon: Rect, badge: ThreadBadge, t: &Theme) {
+    let at = pos2(icon.right() - 1.0, icon.top() + 2.0);
+    match badge {
+        ThreadBadge::None => {}
+        ThreadBadge::Unseen => {
+            painter.circle_filled(at, 3.0, t.accent());
+        }
+        ThreadBadge::Running => {
+            painter.circle_stroke(at, 2.5, egui::Stroke::new(1.5, t.accent()));
+        }
+    }
 }
 
 impl<'a> FileRow<'a> {
@@ -103,6 +118,7 @@ impl<'a> FileRow<'a> {
             highlighted: false,
             centered: false,
             spinning: false,
+            thread_badge: ThreadBadge::None,
         }
     }
 
@@ -210,6 +226,11 @@ impl<'a> FileRow<'a> {
     /// Secondary ink for the label / continuation mark.
     pub fn muted(mut self, on: bool) -> Self {
         self.muted = on;
+        self
+    }
+
+    pub fn thread_badge(mut self, badge: ThreadBadge) -> Self {
+        self.thread_badge = badge;
         self
     }
 
@@ -338,7 +359,9 @@ impl<'a> FileRow<'a> {
         } else if !hanging && !self.icon.is_empty() {
             let ig = icon_glyph(ui.ctx(), self.icon, icon_ink);
             let pos = pos2(icon_x, icon_cy - ig.size.y / 2.0);
+            let icon = Rect::from_min_size(pos, ig.size);
             ig.paint(&painter, pos);
+            paint_thread_badge(&painter, icon, self.thread_badge, t);
         }
 
         // Trailing marks from the right: end pad · pin? · share?

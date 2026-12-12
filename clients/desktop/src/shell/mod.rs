@@ -314,6 +314,13 @@ impl ShellApp {
             .is_none_or(|r| r.workspace.saves_settled())
     }
 
+    pub fn shut_down_threads(&mut self) {
+        if let Some(r) = self.session.ready_mut() {
+            r.workspace
+                .shut_down_threads(std::time::Duration::from_secs(8));
+        }
+    }
+
     pub fn ui(&mut self, ctx: &egui::Context) {
         components::install(ctx);
         // Settle font choices and interface fallbacks even while signed out

@@ -326,6 +326,7 @@ pub struct MdRender {
     pub width_seq: u64,
 
     pub viewport_height: f32,
+    pub image_cap: Option<f32>,
 
     // debug
     pub debug: bool,
@@ -939,6 +940,7 @@ impl MdRender {
             width: Default::default(),
             width_seq: 0,
             viewport_height: Default::default(),
+            image_cap: None,
             debug: false,
             frame_times: [Instant::now(); 100],
             frame_times_idx: 0,
@@ -1065,6 +1067,7 @@ impl MdRender {
             width: Default::default(),
             width_seq: 0,
             viewport_height: Default::default(),
+            image_cap: None,
             reveal_seq: 0,
             text_seq: 0,
             tree: None,
@@ -1339,6 +1342,7 @@ impl Editor {
             width: Default::default(),
             width_seq: 0,
             viewport_height: Default::default(),
+            image_cap: None,
             reveal_seq: 0,
             text_seq: 0,
             tree: None,
