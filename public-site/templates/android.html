@@ -1,0 +1,331 @@
+{% extends "base.html" %}
+{% block html_attributes %} data-type="software"{% endblock %}
+{% block body_attributes %} class="android-page"{% endblock %}
+{% block structured_data %}{% include "android-seo.html" %}{% endblock %}
+{% block extra_head %}
+<meta name="page-type" content="software" />
+<meta name="site-kind" content="software" />
+<meta name="theme-color" content="#f5f7fc" media="(prefers-color-scheme: light)" />
+<meta name="theme-color" content="#111722" media="(prefers-color-scheme: dark)" />
+<meta name="color-scheme" content="light dark" />
+<meta name="application-name" content="Lockbook" />
+<meta property="og:image:type" content="image/jpeg" />
+<link rel="preload" href="/fonts/google-sans-latin.woff2" as="font" type="font/woff2" crossorigin />
+<link rel="stylesheet" href="/android/android.css?v=static-tones-50" />
+{% endblock %}
+{% block header %}
+<header class="a-nav">
+  <div class="a-wrap a-nav-inner">
+    <a class="a-skip" href="#android-main">Skip to content</a>
+    <a class="a-brand" href="/" aria-label="Lockbook for Android — home"><img src="/favicon/favicon.svg" width="30" height="30" alt="" decoding="async" />Lockbook<span class="a-brand-platform">for <img class="a-android-robot" src="/android/android-robot.svg" width="32" height="19" alt="" decoding="async" /></span></a>
+    <nav aria-label="Android page"><a href="#writing">Features</a><a href="#privacy">Privacy</a><a href="#android-pricing">Pricing</a></nav>
+    <a class="a-button a-nav-download" inert aria-hidden="true" href="https://play.google.com/store/apps/details?id=app.lockbook" aria-label="Get on Google Play"><span class="a-nav-download-full">Get on Google Play</span><span class="a-nav-download-compact" aria-hidden="true">Get app</span></a>
+  </div>
+</header>
+{% endblock %}
+{% block content %}
+<main id="android-main">
+  <section class="a-hero" aria-labelledby="android-title" data-enter>
+    <div class="a-wrap a-hero-grid">
+      <div class="a-hero-copy">
+        <h1 id="android-title">Notes that stay yours.</h1>
+        <p class="a-lead">Write freely. Sketch ideas. Keep your entire notebook with you, even offline. Everything syncs with end-to-end encryption.</p>
+        <div class="a-actions">
+          <a class="a-button" href="https://play.google.com/store/apps/details?id=app.lockbook" target="_blank" rel="noopener noreferrer nofollow">Get on Google Play</a>
+          <a class="a-text-link" href="https://github.com/lockbook/lockbook/releases" target="_blank" rel="noopener noreferrer nofollow">Download APK</a>
+        </div>
+        <p class="a-hero-note">Free to start. No email required.</p>
+      </div>
+      <div class="a-hero-visual" data-material-shape="flower">
+        <div class="a-phone">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" type="image/webp" srcset="/android/responsive/hero-dark-320.webp 320w, /android/responsive/hero-dark-640.webp 640w, /android/responsive/hero-dark-960.webp 960w" sizes="(max-width: 600px) 202px, (max-width: 800px) 204px, (max-width: 1100px) 218px, 244px" />
+            <source media="(prefers-color-scheme: dark)" srcset="/android/after-hours/hero-dark.png" />
+            <source type="image/webp" srcset="/android/responsive/hero-light-320.webp 320w, /android/responsive/hero-light-640.webp 640w, /android/responsive/hero-light-960.webp 960w" sizes="(max-width: 600px) 202px, (max-width: 800px) 204px, (max-width: 1100px) 218px, 244px" />
+            <img src="/android/after-hours/hero-light.png" width="1344" height="2992" fetchpriority="high" alt="Lockbook on Pixel 8 Pro showing a December dashboard linking magazine plans, a print budget, interviews, and personal notes" decoding="async" />
+          </picture>
+        </div>
+        <div class="a-hero-detail a-hero-privacy">
+          <span class="a-hero-privacy-icon" aria-hidden="true"><svg width="20" height="20" focusable="false"><use href="/android/icons.svg#lock" /></svg></span>
+          <p class="a-sr">Your notes, encrypted. Only you and the people you share with can read them.</p>
+          <p class="a-hero-private-copy" aria-hidden="true"><mark data-hero-cipher>Your notes, encrypted.</mark><span data-hero-cipher>Only you and the people</span><span data-hero-cipher>you share with can read them.</span></p>
+        </div>
+        <div class="a-hero-file a-hero-pdf" data-material-shape="cookie4" role="img" aria-label="Keep PDFs with your notes">
+          <svg width="34" height="34" aria-hidden="true" focusable="false"><use href="/android/icons.svg#pdf" /></svg><span>PDFs</span>
+        </div>
+        <div class="a-hero-file a-hero-drawing" data-material-shape="clover4" role="img" aria-label="Draw and sketch in Lockbook">
+          <svg width="38" height="38" aria-hidden="true" focusable="false"><use href="/android/icons.svg#drawing" /></svg><span>Drawings</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="a-trust" aria-label="Lockbook trust indicators">
+    <div class="a-wrap">
+      <ul class="a-trust-list" role="list">
+        <!-- Accounts use a username and account key; no email address is required. -->
+        <li><div class="a-trust-stat"><svg width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#account" /></svg><span><strong>No email required</strong><small>Just choose a username</small></span></div></li>
+        <!-- GitHub showed 448 stars on 2026-11-26; keep a conservative milestone. -->
+        <li><a href="https://github.com/lockbook/lockbook" target="_blank" rel="noopener noreferrer nofollow"><svg width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#star" /></svg><span><strong>400+ GitHub stars</strong><small>Built in the open</small></span><span class="a-sr"> (opens in a new tab)</span></a></li>
+        <li><a href="https://github.com/lockbook/lockbook/blob/master/UNLICENSE" target="_blank" rel="noopener noreferrer nofollow"><svg width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#code" /></svg><span><strong>Open source</strong><small>Inspect every line</small></span><span class="a-sr"> (opens in a new tab)</span></a></li>
+        <li><a href="/docs/values.html#security" target="_blank" rel="noopener noreferrer"><svg width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#lock" /></svg><span><strong>End-to-end encrypted</strong><small>Not even we can read your notes</small></span></a></li>
+      </ul>
+    </div>
+  </aside>
+
+  <section id="writing" class="a-section a-writing" aria-labelledby="writing-title">
+    <div class="a-wrap">
+      <div class="a-editor-tour" data-editor-tour>
+        <div class="a-writing-nav">
+          <div class="a-section-head">
+            <div>
+              <h2 id="writing-title">Notes with room for <strong>the details.</strong></h2>
+              <p class="a-writing-subheader">From a quick thought to a carefully structured document, make every note your own with Markdown.</p>
+
+            </div>
+          </div>
+          <ul class="a-tour-options" aria-label="Markdown features">
+            <li class="a-feature-row" id="feature-tasks" aria-controls="example-tasks" data-feature="tasks" aria-current="true" tabindex="0"><span class="a-feature-icon" aria-hidden="true"><svg width="24" height="24" focusable="false"><use href="/android/icons.svg#checklist" /></svg></span><span class="a-feature-copy"><span class="a-feature-label">Checklists</span><small>Make plans and check things off.</small></span></li>
+            <li class="a-feature-row" id="feature-tables" aria-controls="example-tables" data-feature="tables" tabindex="0"><span class="a-feature-icon" aria-hidden="true"><svg width="24" height="24" focusable="false"><use href="/android/icons.svg#table" /></svg></span><span class="a-feature-copy"><span class="a-feature-label">Tables &amp; math</span><small>Organize data and write equations.</small></span></li>
+            <li class="a-feature-row" id="feature-highlights" aria-controls="example-highlights" data-feature="highlights" tabindex="0"><span class="a-feature-icon" aria-hidden="true"><svg width="24" height="24" focusable="false"><use href="/android/icons.svg#format" /></svg></span><span class="a-feature-copy"><span class="a-feature-label">Text formatting</span><small>Highlight, emphasize, and format your thoughts.</small></span></li>
+            <li class="a-feature-row" id="feature-links" aria-controls="example-links" data-feature="links" tabindex="0"><span class="a-feature-icon" aria-hidden="true"><svg width="24" height="24" focusable="false"><use href="/android/icons.svg#link" /></svg></span><span class="a-feature-copy"><span class="a-feature-label">Connected notes</span><small>Link your notes. Preview websites.</small></span></li>
+            <li class="a-feature-row" id="feature-callouts" aria-controls="example-callouts" data-feature="callouts" tabindex="0"><span class="a-feature-icon" aria-hidden="true"><svg width="24" height="24" focusable="false"><use href="/android/icons.svg#warning" /></svg></span><span class="a-feature-copy"><span class="a-feature-label">Callouts</span><small>Make important details stand out.</small></span></li>
+          </ul>
+        </div>
+        <div class="a-note-preview">
+          <div id="example-tasks" class="a-example is-current" role="region" aria-labelledby="feature-tasks">
+            <div class="a-editor-capture">
+              <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="tasks" aria-label="Checking off collecting the first print run, followed by a delivery checklist in the Lockbook editor on Pixel 8 Pro.">
+                <source data-src="/android/after-hours/tasks-light.mp4?v=demo-split-notes-4" type="video/mp4" />
+                <a href="/android/after-hours/tasks-light.mp4?v=demo-split-notes-4" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
+              </video>
+            </div>
+          </div>
+          <div id="example-tables" class="a-example" role="region" aria-labelledby="feature-tables" hidden>
+            <div class="a-editor-capture">
+              <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="tables" aria-label="A print budget with a cost table and rendered LaTeX break-even equation in Lockbook on Pixel 8 Pro.">
+                <source data-src="/android/after-hours/tables-light.mp4?v=demo-camera-2" type="video/mp4" />
+                <a href="/android/after-hours/tables-light.mp4?v=demo-camera-2" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
+              </video>
+            </div>
+          </div>
+          <div id="example-highlights" class="a-example" role="region" aria-labelledby="feature-highlights" hidden>
+            <div class="a-editor-capture">
+              <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="highlights" aria-label="Production notes showing standalone highlights, bold, italic, strikethrough, inline and fenced code, subscript, superscript, and underline in Lockbook on Pixel 8 Pro.">
+                <source data-src="/android/after-hours/highlights-light.mp4?v=demo-formatting-5" type="video/mp4" />
+                <a href="/android/after-hours/highlights-light.mp4?v=demo-formatting-5" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
+              </video>
+            </div>
+          </div>
+          <div id="example-links" class="a-example" role="region" aria-labelledby="feature-links" hidden>
+            <div class="a-editor-capture">
+              <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="links" aria-label="The native Lockbook Android editor showing a rich preview of neofetch issue 922, then typing a bracket and p to suggest and insert a note link.">
+                <source data-src="/android/after-hours/links-light.mp4?v=hero-privacy-35" type="video/mp4" />
+                <a href="/android/after-hours/links-light.mp4?v=hero-privacy-35" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
+              </video>
+            </div>
+          </div>
+          <div id="example-callouts" class="a-example" role="region" aria-labelledby="feature-callouts" hidden>
+            <div class="a-editor-capture">
+              <video muted playsinline loop preload="none" disablepictureinpicture disableremoteplayback tabindex="-1" width="720" height="900" data-editor-video data-demo="callouts" aria-label="Bakery shoot notes with a portrait permission warning, photography tip, and interview reminder in Lockbook on Pixel 8 Pro.">
+                <source data-src="/android/after-hours/callouts-light.mp4?v=demo-split-notes-4" type="video/mp4" />
+                <a href="/android/after-hours/callouts-light.mp4?v=demo-split-notes-4" target="_blank" rel="noopener noreferrer">Watch the editor demo</a>
+              </video>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <section class="a-section a-drawing" aria-labelledby="drawing-title"><div class="a-wrap a-split">
+    <div><h2 id="drawing-title">Some ideas<br />need <strong>a sketch.</strong></h2><p>When words aren’t enough, draw. Map out an idea, sketch a design, or work through a thought by hand.</p><p class="a-detail">Keep your drawings alongside your notes, in a vector format that stays sharp at any scale.</p></div>
+    <div class="a-drawing-visual" data-material-shape="slanted"><picture><source media="(prefers-color-scheme: dark)" type="image/webp" srcset="/android/responsive/canvas-dark-400.webp 400w, /android/responsive/canvas-dark-800.webp 800w, /android/responsive/canvas-dark-1200.webp 1200w" sizes="(max-width: 504px) calc(100vw - 80px), (max-width: 600px) 400px, (max-width: 800px) min(400px, calc((100vw - 96px) / 2 - 64px)), (max-width: 1100px) min(400px, calc((100vw - 112px) / 2 - 64px)), 400px" /><source media="(prefers-color-scheme: dark)" srcset="/android/after-hours/canvas-dark.png" /><source type="image/webp" srcset="/android/responsive/canvas-light-400.webp 400w, /android/responsive/canvas-light-800.webp 800w, /android/responsive/canvas-light-1200.webp 1200w" sizes="(max-width: 504px) calc(100vw - 80px), (max-width: 600px) 400px, (max-width: 800px) min(400px, calc((100vw - 96px) / 2 - 64px)), (max-width: 1100px) min(400px, calc((100vw - 112px) / 2 - 64px)), 400px" /><img src="/android/after-hours/canvas-light.png" width="1600" height="2560" loading="lazy" alt="Lockbook on a portrait Pixel Tablet showing a handwritten diagram, drawing tools, and a freeform canvas" decoding="async" /></picture>
+      <div class="a-drawing-stylus" aria-hidden="true" data-drawing-stylus><img class="a-stylus-art" src="/android/stylus.svg" width="32" height="320" loading="lazy" decoding="async" alt="" /></div>
+    </div>
+  </div></section>
+
+  <section class="a-section" id="organization" aria-labelledby="organization-title">
+    <div class="a-wrap">
+      <div class="a-section-head">
+        <h2 id="organization-title">More than a place<br /><strong>for notes.</strong></h2>
+        <p>Keep the research, the sketches, the PDFs, and the ideas they inspire. Organized together, not scattered across apps.</p>
+      </div>
+      <div class="a-project">
+        <div class="a-folder-tree" role="group" aria-label="Example notebook folders and files">
+          <span class="a-file-label">Your Lockbook</span>
+          <ul class="a-folder-list">
+            <li>
+              <button type="button" class="a-file-row" data-file-preview><svg class="a-file-icon" width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#folder" /></svg><span>Projects</span></button>
+              <ul>
+                <li>
+                  <button type="button" class="a-file-row a-folder-current" data-file-preview><svg class="a-file-icon" width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#folder" /></svg><span>After Hours</span></button>
+                  <ul>
+                    <li><button type="button" class="a-file-row" data-file-preview><svg class="a-file-icon" width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#document" /></svg><span>issue-01.md</span></button></li>
+                    <li><button type="button" class="a-file-row" data-file-preview><svg class="a-file-icon" width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#drawing" /></svg><span>issue-01-cover.svg</span></button></li>
+                    <li><button type="button" class="a-file-row" data-file-preview><svg class="a-file-icon" width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#pdf" /></svg><span>printer-quote.pdf</span></button></li>
+                    <li><button type="button" class="a-file-row" data-file-preview><svg class="a-file-icon" width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#document" /></svg><span>print-checklist.md</span></button></li>
+                  </ul>
+                </li>
+              </ul>
+            </li>
+            <li><button type="button" class="a-file-row" data-file-preview><svg class="a-file-icon" width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#folder" /></svg><span>Work</span></button></li>
+            <li><button type="button" class="a-file-row" data-file-preview><svg class="a-file-icon" width="24" height="24" aria-hidden="true" focusable="false"><use href="/android/icons.svg#folder" /></svg><span>Personal</span></button></li>
+          </ul>
+        </div>
+        <div class="a-project-files" data-project-reveal>
+          <article><span class="a-file-extension" data-material-shape="circle">.md</span><h3>Write the plan</h3><p>Notes and checklists in Markdown.</p></article>
+          <article><span class="a-file-extension" data-material-shape="diamond">.svg</span><h3>Sketch an idea</h3><p>Drawings that stay sharp at any scale.</p></article>
+          <article><span class="a-file-extension" data-material-shape="fan">.pdf</span><h3>Keep the reference</h3><p>PDFs and images, right alongside your notes.</p></article>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="native-android" class="a-section a-android" aria-labelledby="native-title">
+    <div class="a-wrap a-native-grid">
+      <div class="a-native-copy">
+        <h2 id="native-title">Right at home<br /><strong>on Android.</strong></h2>
+        <p>A native Android experience that looks, feels, and works the way you’d expect.</p>
+      </div>
+      <ul class="a-native-features" role="list" data-scroll-reveal="list">
+        <li>
+          <span class="a-native-icon"><svg width="28" height="28" aria-hidden="true" focusable="false"><use href="/android/icons.svg#offline" /></svg></span>
+          <div><h3>No connection? No problem.</h3><p>Read and write anywhere. Your changes sync when you’re back online.</p></div>
+        </li>
+        <li>
+          <span class="a-native-icon"><svg width="28" height="28" aria-hidden="true" focusable="false"><use href="/android/icons.svg#fingerprint" /></svg></span>
+          <div><h3>Private at a touch.</h3><p>Lock your notebook with your device’s biometric authentication.</p></div>
+        </li>
+        <li>
+          <span class="a-native-icon"><svg width="28" height="28" aria-hidden="true" focusable="false"><use href="/android/icons.svg#palette" /></svg></span>
+          <div>
+            <h3>Your phone. Your colors.</h3>
+            <p>Automatically adapts to your system theme, with dynamic color on supported devices.</p>
+            <div class="a-theme-picker" aria-label="Page color preview">
+              <button type="button" data-palette="blue" data-material-shape="circle" aria-label="Preview blue theme" aria-pressed="true"></button>
+              <button type="button" data-palette="green" data-material-shape="clover4" aria-label="Preview green theme" aria-pressed="false"></button>
+              <button type="button" data-palette="clay" data-material-shape="flower" aria-label="Preview clay theme" aria-pressed="false"></button>
+              <span>Try a little color.</span>
+            </div>
+          </div>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="a-section a-sync" id="devices" aria-labelledby="sync-title">
+    <div class="a-wrap">
+      <div class="a-section-head">
+        <h2 id="sync-title">One notebook.<br /><strong>Every screen.</strong></h2>
+        <p>Capture a thought on your phone. Sketch it out on your tablet. Pick up where you left off on your computer. Your changes sync with end-to-end encryption when you’re online.</p>
+      </div>
+      <div class="a-device-container">
+        <div class="a-device-stage" data-scroll-reveal="stage" role="group" aria-label="Lockbook on a laptop">
+          <div class="a-device a-device-laptop">
+            <div class="a-device-screen"><picture><source type="image/webp" srcset="/android/responsive/desktop-640.webp 640w, /android/responsive/desktop-1280.webp 1280w, /android/responsive/desktop-1600.webp 1600w" sizes="(max-width: 600px) calc((100vw - 88px) * .96), (max-width: 900px) calc((100vw - 160px) * .9), (max-width: 1100px) calc((100vw - 224px) * .9), min(936px, calc((100vw - 256px) * .9))" /><img src="/shots/mac-editor.png" width="1600" height="1107" loading="lazy" decoding="async" alt="Lockbook on a laptop with a Markdown editor and file tree" /></picture></div>
+          </div>
+        </div>
+        <div class="a-device-footer">
+          <ul class="a-platforms" aria-label="Available platforms" role="list">
+            <li><span class="a-logo-well"><img src="/android/android-robot.svg" width="32" height="19" loading="lazy" alt="" /></span><span>Android</span></li>
+            <li><span class="a-logo-well"><img src="/android/brands/apple.svg" width="23" height="28" loading="lazy" alt="" /></span><span>Mac, iPhone &amp; iPad</span></li>
+            <li><span class="a-logo-well"><img src="/android/brands/windows.svg" width="28" height="28" loading="lazy" alt="" /></span><span>Windows</span></li>
+            <li><span class="a-logo-well"><img src="/android/brands/linux-tux.svg" width="25" height="30" loading="lazy" alt="" /></span><span>Linux</span></li>
+          </ul>
+          <a class="a-text-link" href="/download" target="_blank" rel="noopener noreferrer">Find your app <span aria-hidden="true">→</span></a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="a-section a-privacy" id="privacy" aria-labelledby="privacy-title" data-crypto-section>
+    <div class="a-wrap a-crypto-content">
+      <div class="a-crypto-heading">
+        <h2 id="privacy-title"><span data-crypto-text>A private notebook</span><strong data-crypto-text>we can’t read.</strong></h2>
+        <p class="a-privacy-lead">Your notes are encrypted on your device, before they ever reach our servers. Privacy isn’t a setting you have to turn on.</p>
+      </div>
+      <div class="a-privacy-points">
+        <article><h3>Private doesn’t mean alone.</h3><p>Share files and folders with the people you choose.</p></article>
+        <article><h3>Don’t take our word for it.</h3><p>Our apps and server are open source. See exactly how Lockbook works.</p><a href="https://github.com/lockbook/lockbook" target="_blank" rel="noopener noreferrer nofollow">Read the code <span aria-hidden="true">→</span></a></article>
+        <article><h3>No strings attached.</h3><p>Export your notes and drawings in open formats, whenever you want.</p></article>
+      </div>
+    </div>
+  </section>
+
+  <section class="a-section a-agents" id="agents" aria-labelledby="agents-title">
+    <div class="a-agent-intro">
+
+      <div class="a-agent-heading">
+        <h2 id="agents-title">Your notes.<br /><strong>Your AI.</strong></h2>
+        <p>Bring the tools you already use. Let AI agents search your research, organize your ideas, and save their work directly to your notebook.</p>
+        <a class="a-text-link" href="/docs/cli.html" target="_blank" rel="noopener noreferrer">Explore the CLI <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+    <div class="a-agent-workflow">
+    {% set cli_demos = load_data(path="static/android/cli-demo.json", format="json") %}
+    <div class="a-terminal-demo a-terminal-wide" data-cli-demo>
+      <div class="a-command-tabs" role="tablist" aria-label="Try the Lockbook CLI">
+        {% for demo in cli_demos %}<button type="button" role="tab" id="cli-tab-{{ demo.id }}" aria-controls="cli-panel-{{ demo.id }}" aria-selected="{{ loop.first }}" tabindex="{% if loop.first %}0{% else %}-1{% endif %}">{{ demo.label }}</button>{% endfor %}
+      </div>
+      <div class="a-terminal">
+        <div class="a-terminal-bar"><span>lockbook — terminal</span><span>CLI demo</span></div>
+        {% for demo in cli_demos %}
+        <div class="a-terminal-panel" role="tabpanel" id="cli-panel-{{ demo.id }}" aria-labelledby="cli-tab-{{ demo.id }}" tabindex="0" {% if not loop.first %}hidden{% endif %}>
+          <pre class="a-terminal-command"><code><span aria-hidden="true">$ </span>{{ demo.command }}</code></pre>
+          <pre class="a-terminal-output"><code>{{ demo.output }}</code></pre>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    <div class="a-agent-setup" aria-labelledby="agent-access-title">
+      <div class="a-agent-access-intro" data-agent-intro>
+      <ul class="a-agent-orbit" role="list" aria-label="Use the Lockbook CLI with your AI tools">
+        <li class="a-agent-float a-float-claude" data-agent-float><div class="a-agent-bubble"><span class="a-agent-float-art" data-material-shape="flower"><span class="a-agent-mark"><img src="/android/brands/claude-code.svg" width="52" height="33" loading="lazy" alt="" /></span></span><span>Claude Code</span></div></li>
+        <li class="a-agent-float a-float-codex" data-agent-float><div class="a-agent-bubble"><span class="a-agent-float-art" data-material-shape="cookie4"><span class="a-agent-mark"><img src="/android/brands/codex.svg" width="48" height="48" loading="lazy" alt="" /></span></span><span>Codex</span></div></li>
+        <li class="a-agent-float a-float-opencode" data-agent-float><div class="a-agent-bubble"><span class="a-agent-float-art" data-material-shape="clover4"><span class="a-agent-mark"><img src="/android/brands/opencode-icon.svg" width="32" height="40" loading="lazy" alt="" /></span></span><span>OpenCode</span></div></li>
+        <li class="a-agent-float a-float-antigravity" data-agent-float><div class="a-agent-bubble"><span class="a-agent-float-art" data-material-shape="diamond"><span class="a-agent-mark"><img src="/android/brands/antigravity.svg" width="42" height="40" loading="lazy" alt="" /></span></span><span>Antigravity</span></div></li>
+      </ul>
+      <div class="a-agent-setup-head"><h3 id="agent-access-title">Give your agent<br /><strong>just enough access.</strong></h3></div>
+      </div>
+      <div class="a-agent-access-copy"><p>Share a project, not your entire notebook. You decide which files your agent can read and edit.</p></div>
+      <div class="a-agent-timeline" data-agent-timeline>
+        <span class="a-agent-rail" aria-hidden="true"><span data-agent-progress></span></span>
+        <ol class="a-agent-steps" role="list">
+          <li data-agent-step><span class="a-agent-step-number" aria-hidden="true">1</span><div><h4>Give your agent its own account.</h4><p>It starts with no access to your files.</p><pre><code>lockbook subaccount new agent</code></pre></div></li>
+          <li data-agent-step><span class="a-agent-step-number" aria-hidden="true">2</span><div><h4>Choose what it can see.</h4><p>Share individual files or folders with read-only or write access.</p><pre><code>lockbook share new --read-only /work yourname+agent</code></pre></div></li>
+          <li data-agent-step><span class="a-agent-step-number" aria-hidden="true">3</span><div><h4>Connect your favorite AI tool.</h4><p>Use the Lockbook CLI without sharing your personal account key.</p><pre><code>LOCKBOOK_PATH=~/.lockbook-agent claude</code></pre></div></li>
+        </ol>
+      </div>
+      <p class="a-agent-data-note">An AI tool may send files it reads to its provider. Share only what you want that tool to access.</p>
+      <div class="a-agent-setup-links"><a class="a-text-link" href="https://lockbook.net/docs/scoped-access.html" target="_blank" rel="noopener noreferrer">Set up scoped access <span aria-hidden="true">→</span></a><a class="a-text-link" href="/docs/extending.html" target="_blank" rel="noopener noreferrer">Build with Lockbook <span aria-hidden="true">→</span></a></div>
+    </div>
+    </div>
+  </section>
+
+  <section class="a-section a-pricing" id="android-pricing" aria-labelledby="pricing-title"><div class="a-wrap"><div class="a-section-head"><h2 id="pricing-title">Every editor feature.<br /><strong>Even for free.</strong></h2><p>Start with a fully featured notebook. Upgrade when you need more space.</p></div><div class="a-plans" data-scroll-reveal="cards"><article><h3>Free</h3><p class="a-price">$0</p><p>25 MB of encrypted storage</p><ul><li>Every editor feature</li><li>Notes, drawings, and sharing</li><li>Offline access</li><li>Encrypted sync</li></ul><a class="a-button" href="https://play.google.com/store/apps/details?id=app.lockbook" target="_blank" rel="noopener noreferrer nofollow">Get on Google Play</a></article><article><h3>Premium</h3><p class="a-price">$2.99<span> / month</span></p><p>30 GB of encrypted storage</p><ul><li>Everything in Free</li><li>More space for PDFs and images</li><li><a href="https://lockbook.net/docs/scoped-access.html" target="_blank" rel="noopener noreferrer">Controlled access for AI tools</a></li></ul><a class="a-text-link" href="/#pricing" target="_blank" rel="noopener noreferrer">See storage plans</a></article></div></div></section>
+
+  <section class="a-section a-faq" id="faq" aria-labelledby="faq-title">
+    <div class="a-wrap a-faq-grid">
+      <h2 id="faq-title">A few<br />good questions.</h2>
+      <div>
+        {% for faq in page.extra.faq %}
+        <details class="a-faq-item">
+          <summary><h3><span>{{ faq.question }}</span><span class="a-faq-toggle" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" focusable="false"><path d="m7.41 8.59 4.59 4.58 4.59-4.58L18 10l-6 6-6-6z" /></svg></span></h3></summary>
+          <div class="a-faq-answer" id="faq-answer-{{ loop.index }}"><div class="a-faq-answer-inner"><p>{{ faq.answer }}</p></div></div>
+        </details>
+        {% endfor %}
+      </div>
+    </div>
+  </section>
+
+  <section class="a-close" aria-labelledby="close-title"><div class="a-wrap" data-material-shape="clamshell"><div class="a-close-mark" data-material-shape="very-sunny"><img src="/favicon/favicon.svg" width="44" height="44" alt="" loading="lazy" decoding="async" /></div><h2 id="close-title">Make room<br /><strong>for your thoughts.</strong></h2><p class="a-close-lead">A little more space to think. A little more privacy to do it in.</p><a class="a-button" href="https://play.google.com/store/apps/details?id=app.lockbook" target="_blank" rel="noopener noreferrer nofollow">Get on Google Play</a><p>Free to start. No email required.</p></div></section>
+  <div class="a-download-toast" data-download-toast hidden>
+    <p role="status" aria-live="polite" aria-atomic="true" data-toast-message></p>
+    <a href="https://play.google.com/store/apps/details?id=app.lockbook" target="_blank" rel="noopener noreferrer nofollow">Download the app</a>
+    <button type="button" aria-label="Dismiss download message" data-toast-dismiss><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg></button>
+  </div>
+</main>
+{% endblock %}
+{% block scripts %}<script src="/android/android.js?v=ownership-copy-48" defer></script>{% endblock %}

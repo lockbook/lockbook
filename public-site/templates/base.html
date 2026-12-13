@@ -2,16 +2,20 @@
 {% set seo_title = config.extra.seo_title %}
 {% set seo_description = config.description %}
 {% set seo_url = get_url(path="/") %}
+{% set seo_image = config.extra.social_image %}
+{% set seo_image_alt = config.extra.social_image_alt %}
 {% if page is defined %}
   {% set seo_title = page.title ~ " — Lockbook" %}
   {% set seo_url = page.permalink %}
   {% if page.description %}{% set seo_description = page.description %}{% endif %}
+  {% if page.extra.social_image %}{% set seo_image = page.extra.social_image %}{% endif %}
+  {% if page.extra.social_image_alt %}{% set seo_image_alt = page.extra.social_image_alt %}{% endif %}
 {% elif section is defined %}
   {% if section.title %}{% set seo_title = section.title ~ " — Lockbook" %}{% endif %}
   {% set seo_url = section.permalink %}
   {% if section.description %}{% set seo_description = section.description %}{% endif %}
 {% endif %}
-<html lang="en">
+<html lang="en"{% block html_attributes %}{% endblock %}>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -19,19 +23,21 @@
 <title>{{ seo_title }}</title>
 <meta name="description" content="{{ seo_description }}" />
 <link rel="canonical" href="{{ seo_url }}" />
-{% if page is defined and page.extra.noindex %}<meta name="robots" content="noindex" />{% endif %}
+{% if page is defined and page.extra.noindex %}<meta name="robots" content="noindex,follow" />{% else %}<meta name="robots" content="index,follow,max-image-preview:large" />{% endif %}
 <meta property="og:site_name" content="Lockbook" />
 <meta property="og:type" content="{% if page is defined and page.date %}article{% else %}website{% endif %}" />
 <meta property="og:title" content="{{ seo_title }}" />
 <meta property="og:description" content="{{ seo_description }}" />
 <meta property="og:url" content="{{ seo_url }}" />
-<meta property="og:image" content="{{ get_url(path=config.extra.social_image) }}" />
-<meta property="og:image:alt" content="{{ config.extra.social_image_alt }}" />
+<meta property="og:image" content="{{ get_url(path=seo_image) }}" />
+{% if page is defined and page.extra.social_image_width %}<meta property="og:image:width" content="{{ page.extra.social_image_width }}" /><meta property="og:image:height" content="{{ page.extra.social_image_height }}" />{% endif %}
+<meta property="og:locale" content="en_US" />
+<meta property="og:image:alt" content="{{ seo_image_alt }}" />
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:title" content="{{ seo_title }}" />
 <meta name="twitter:description" content="{{ seo_description }}" />
-<meta name="twitter:image" content="{{ get_url(path=config.extra.social_image) }}" />
-<meta name="twitter:image:alt" content="{{ config.extra.social_image_alt }}" />
+<meta name="twitter:image" content="{{ get_url(path=seo_image) }}" />
+<meta name="twitter:image:alt" content="{{ seo_image_alt }}" />
 
 <link rel="icon" type="image/svg+xml" href="/favicon/favicon.svg" />
 <link rel="icon" type="image/png" sizes="96x96" href="/favicon/favicon-96x96.png" />
@@ -288,6 +294,7 @@ code,kbd,samp{font-family:var(--mono);font-size:.85em}
 @media (prefers-reduced-motion:reduce){*{transition-duration:.01ms !important;animation-duration:.01ms !important}}
 {% endraw %}</style>
 
+{% block structured_data %}
 <script type="application/ld+json">
 {
   "@context":"https://schema.org",
@@ -311,10 +318,13 @@ code,kbd,samp{font-family:var(--mono);font-size:.85em}
   ]
 }
 </script>
+{% endblock structured_data %}
+{% block extra_head %}{% endblock %}
 </head>
 
-<body>
+<body{% block body_attributes %}{% endblock %}>
 
+{% block header %}
 <header class="site-header">
   <div class="wrap">
     <div class="bar">
@@ -351,6 +361,7 @@ code,kbd,samp{font-family:var(--mono);font-size:.85em}
     </div>
   </div>
 </header>
+{% endblock %}
 
 {% block content %}{% endblock %}
 
@@ -360,36 +371,38 @@ code,kbd,samp{font-family:var(--mono);font-size:.85em}
       <div>
         <h4>Product</h4>
         <ul>
-          <li><a href="/download">Download</a></li>
-          <li><a href="/#pricing">Pricing</a></li>
-          <li><a href="/docs/values.html#security">Security</a></li>
-          <li><a href="https://github.com/lockbook/lockbook/milestones">Roadmap</a></li>
+          <li><a href="/download"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Download</a></li>
+          <li><a href="/android/"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Android app</a></li>
+          <li><a href="/#pricing"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Pricing</a></li>
+          <li><a href="/docs/values.html#security"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Security</a></li>
+          <li><a href="https://github.com/lockbook/lockbook/milestones"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer nofollow"{% endif %}>Roadmap</a></li>
         </ul>
       </div>
       <div>
         <h4>Learn</h4>
         <ul>
-          <li><a href="/blog">Blog</a></li>
-          <li><a href="/docs">Docs</a></li>
-          <li><a href="/docs/cli.html">CLI</a></li>
-          <li><a href="/docs/extending.html#lb-rs">lb-rs</a></li>
+          <li><a href="/blog"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Blog</a></li>
+          <li><a href="/docs"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Docs</a></li>
+          <li><a href="/docs/cli.html"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>CLI</a></li>
+          <li><a href="/docs/extending.html#lb-rs"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>lb-rs</a></li>
         </ul>
       </div>
       <div>
         <h4>Open</h4>
         <ul>
-          <li><a href="https://github.com/lockbook/lockbook">Source</a></li>
-          <li><a href="https://github.com/lockbook/lockbook/blob/master/UNLICENSE">License</a></li>
-          <li><a href="https://github.com/lockbook/lockbook/graphs/contributors">Contributors</a></li>
-          <li><a href="https://discord.gg/lockbook">Discord</a></li>
+          <li><a href="https://github.com/lockbook/lockbook"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer nofollow"{% endif %}>Source</a></li>
+          <li><a href="https://github.com/lockbook/lockbook/blob/master/UNLICENSE"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer nofollow"{% endif %}>License</a></li>
+          <li><a href="https://github.com/lockbook/lockbook/graphs/contributors"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer nofollow"{% endif %}>Contributors</a></li>
+          <li><a href="https://discord.gg/lockbook"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer nofollow"{% endif %}>Discord</a></li>
         </ul>
       </div>
       <div>
         <h4>Legal</h4>
         <ul>
-          <li><a href="/privacy-policy">Privacy</a></li>
-          <li><a href="/tos">Terms</a></li>
-          <li><a href="/delete-account">Delete account</a></li>
+          <li><a href="/privacy-policy"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Privacy</a></li>
+          <li><a href="/tos"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Terms</a></li>
+          <li><a href="/delete-account"{% if current_path == "/android/" %} target="_blank" rel="noopener noreferrer"{% endif %}>Delete account</a></li>
+          {% if current_path == "/android/" %}<li><a href="/android/third-party-notices.txt" target="_blank" rel="noopener noreferrer">Third-party notices</a></li>{% endif %}
         </ul>
       </div>
     </div>
@@ -397,6 +410,7 @@ code,kbd,samp{font-family:var(--mono);font-size:.85em}
       <span>Lockbook — open source since 2020</span>
       <span>Public domain, under the Unlicense</span>
     </div>
+    {% block footer_note %}{% endblock %}
   </div>
 </footer>
 
@@ -404,6 +418,7 @@ code,kbd,samp{font-family:var(--mono);font-size:.85em}
   (function () {
     var b = document.getElementById('nav-burger');
     var m = document.getElementById('mobile-nav');
+    if (!b || !m) return;
     b.addEventListener('click', function () {
       var open = m.classList.toggle('open');
       b.setAttribute('aria-expanded', open ? 'true' : 'false');
