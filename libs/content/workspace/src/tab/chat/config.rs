@@ -261,11 +261,7 @@ impl Chat {
             },
         };
         // Fill the template only when there's nothing to clobber.
-        if self
-            .core
-            .read_document(file.id, false)
-            .is_ok_and(|b| b.is_empty())
-        {
+        if self.core.read_document(file.id).is_ok_and(|b| b.is_empty()) {
             let _ = self.core.write_document(file.id, template.as_bytes());
         }
         self.write_selection(name.to_string(), String::new());
@@ -308,7 +304,7 @@ impl Chat {
     /// list can lag a just-written key by a reload).
     fn file_has_real_key(&self, file_id: Uuid) -> bool {
         self.core
-            .read_document(file_id, false)
+            .read_document(file_id)
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .and_then(|j| j.get("api_key").and_then(|v| v.as_str().map(String::from)))
@@ -367,7 +363,7 @@ impl Chat {
             // key landing from outside closes it.
             entry.seen_key = Some(key.clone());
         }
-        let Ok(bytes) = self.core.read_document(file_id, false) else {
+        let Ok(bytes) = self.core.read_document(file_id) else {
             // The provider file is gone (deleted while the step was open) —
             // nowhere to put the key. Close; resolution falls to the chooser.
             self.key_entry = None;
@@ -464,15 +460,11 @@ impl Chat {
     /// the user can type/paste straight over it. Falls back to a plain open.
     pub(super) fn open_provider_file(&self, file_id: Uuid) {
         use crate::tab::ExtendedOutput as _;
-        let range = self
-            .core
-            .read_document(file_id, false)
-            .ok()
-            .and_then(|bytes| {
-                String::from_utf8_lossy(&bytes)
-                    .find(KEY_PLACEHOLDER)
-                    .map(|p| p..p + KEY_PLACEHOLDER.len())
-            });
+        let range = self.core.read_document(file_id).ok().and_then(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .find(KEY_PLACEHOLDER)
+                .map(|p| p..p + KEY_PLACEHOLDER.len())
+        });
         match range {
             Some(r) => self.ctx.open_file_at_range(file_id, r, false),
             None => self.ctx.open_file(file_id, false),

@@ -24,7 +24,7 @@ use lb_rs::model::api::{
 };
 use lb_rs::model::clock::get_time;
 use lb_rs::model::file_metadata::Owner;
-use libsecp256k1::PublicKey;
+use lb_rs::model::pubkey::PublicKey;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use tracing::*;

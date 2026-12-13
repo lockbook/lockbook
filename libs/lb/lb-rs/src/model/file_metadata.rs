@@ -2,7 +2,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
-use libsecp256k1::PublicKey;
+use crate::model::pubkey::PublicKey;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

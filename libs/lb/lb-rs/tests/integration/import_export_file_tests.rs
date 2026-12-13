@@ -141,7 +141,7 @@ fn trip() -> tempfile::TempDir {
 
 async fn read(core: &test_utils::Lb, path: &str) -> Vec<u8> {
     let id = core.get_by_path(path).await.unwrap().id;
-    core.read_document(id, false).await.unwrap()
+    core.read_document(id).await.unwrap()
 }
 
 /// Importing what was just imported writes nothing, and a changed file is the one write after.
@@ -234,7 +234,7 @@ async fn reimport_compares_without_downloading() {
     let mut remote = Vec::new();
     for path in ["/Trip/Packing.md", "/Trip/Plan.md", "/Trip/Photos/beach.jpg"] {
         let id = other.get_by_path(path).await.unwrap().id;
-        let (hmac, _) = other.read_document_with_hmac(id, false).await.unwrap();
+        let (hmac, _) = other.read_document_with_hmac(id).await.unwrap();
         other.docs.delete(id, hmac.unwrap()).await.unwrap();
         remote.push((id, hmac));
     }

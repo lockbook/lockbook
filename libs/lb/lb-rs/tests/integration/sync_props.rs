@@ -1351,7 +1351,7 @@ impl Gate for Local {
 async fn append(device: Lb, mark: Mark, marks: Marks) -> bool {
     let (id, line) = (mark.note, &mark.line);
     for _ in 0..3 {
-        let Ok((hmac, content)) = device.read_document_with_hmac(id, false).await else {
+        let Ok((hmac, content)) = device.read_document_with_hmac(id).await else {
             return false;
         };
         let text = format!("{}\n{line}", String::from_utf8_lossy(&content));
@@ -1441,7 +1441,7 @@ async fn documents(device: &Lb) -> BTreeMap<Uuid, String> {
 /// A listed document's content. One the server no longer serves this device reads as gone until
 /// the next sync.
 async fn read(device: &Lb, id: Uuid) -> String {
-    match device.read_document(id, false).await {
+    match device.read_document(id).await {
         Ok(content) => format!("{:?}", String::from_utf8_lossy(&content)),
         Err(err)
             if matches!(
@@ -1881,7 +1881,7 @@ fn edits_are_never_lost_check(case: Case, bytes: &[u8]) -> Result<(), String> {
             let listed = device.list_metadatas().await.unwrap();
             let mut lines = HashSet::new();
             for file in &listed {
-                if let Ok(content) = device.read_document(file.id, false).await {
+                if let Ok(content) = device.read_document(file.id).await {
                     lines.extend(String::from_utf8_lossy(&content).lines().map(String::from));
                 }
             }
@@ -2186,7 +2186,7 @@ fn whoever_reads_a_document_reads_its_attachments_check(
         // writes, last, since they change what the check reads
         for (on, x, writes) in probes {
             let device = &world.devices[on];
-            let mut content = device.read_document(x, false).await.unwrap();
+            let mut content = device.read_document(x).await.unwrap();
             content.extend_from_slice(b"!");
             let wrote = device.write_document(x, &content).await.is_ok();
             match (writes, wrote) {

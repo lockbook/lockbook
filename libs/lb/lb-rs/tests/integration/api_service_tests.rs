@@ -1,4 +1,4 @@
-use libsecp256k1::PublicKey;
+use lb_rs::model::pubkey::PublicKey;
 
 use lb_rs::get_code_version;
 use lb_rs::io::network::{ApiError, Network};
