@@ -30,7 +30,7 @@ use crate::search::{SearchState, SearchType};
 use crate::show::DocType;
 use crate::tab::image_viewer::ImageViewer;
 use crate::tab::markdown_editor::Syntax;
-use crate::tab::markdown_editor::{Editor as Markdown, HttpClient, MdEdit, MdPersistence};
+use crate::tab::markdown_editor::{Editor as Markdown, MdEdit, MdPersistence};
 use crate::tab::svg_editor::{CanvasSettings, SVGEditor};
 use crate::tab::{
     ContentState, Destination, ExtendedInput as _, Fragment, Place, Reveal, Session, SessionId,
@@ -116,6 +116,8 @@ pub struct Workspace {
     pub software_keyboard_in_use: bool,
     /// Activate-if-open / honor open-in-new-tab.
     pub desktop_tab_policy: bool,
+    /// Show the desktop empty-vault welcome landing (including Import) when root has 0 files.
+    pub empty_vault_welcome: bool,
     pub sidebar_open: bool,
     pub focused_parent: Option<Uuid>, // set to the folder where new files should be created
     pub trackpad_history_swipe: bool,
@@ -167,7 +169,7 @@ impl Workspace {
         };
         let cfg = WsPersistentStore::new(recent_crash, writeable_path, persist);
         let open_guard = Arc::new(OpenGuard::new(writeable_dir, persist, last_panic));
-        let http = HttpClient::default();
+        let http = crate::egress::http_client();
         let previews = LinkPreviews::new(ctx.clone(), http.clone(), cfg.clone());
         let images =
             ImageCache::new(ctx.clone(), http, core.clone(), Arc::clone(&files), cfg.clone());
@@ -201,6 +203,7 @@ impl Workspace {
 
             software_keyboard_in_use: true,
             desktop_tab_policy: false,
+            empty_vault_welcome: false,
             sidebar_open: false,
             focused_parent: Default::default(),
             trackpad_history_swipe: false,
@@ -2792,7 +2795,7 @@ mod media_tests {
         t.ws.save_all_tabs();
         t.idle(id);
 
-        assert!(t.ws.core.read_document(id, false).unwrap() == video, "video was overwritten");
+        assert!(t.ws.core.read_document(id).unwrap() == video, "video was overwritten");
         assert!(t.ws.current_tab().unwrap().markdown().is_none());
     }
 
@@ -2831,7 +2834,7 @@ mod image_embed_tests {
         let start = Instant::now();
         loop {
             t.frame();
-            if want(&t.ws.images.get_or_load(key, false).lock().unwrap()) {
+            if want(&t.ws.images.get_or_load(key).lock().unwrap()) {
                 return;
             }
             assert!(start.elapsed() < Duration::from_secs(10), "embed of {key:?} never changed");
@@ -2948,7 +2951,7 @@ mod close_tests {
         t.ws.save_all_tabs();
         t.idle(id);
 
-        let disk = String::from_utf8(t.ws.core.read_document(id, false).unwrap()).unwrap();
+        let disk = String::from_utf8(t.ws.core.read_document(id).unwrap()).unwrap();
         assert!(disk.contains("typed") && disk.contains("theirs"), "on disk: {disk:?}");
     }
 

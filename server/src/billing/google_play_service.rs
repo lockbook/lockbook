@@ -7,7 +7,7 @@ use crate::{ClientError, ServerError, ServerState};
 use google_androidpublisher3::api::SubscriptionPurchase;
 use google_androidpublisher3::hyper::body::Bytes;
 use lb_rs::model::api::UnixTimeMillis;
-use libsecp256k1::PublicKey;
+use lb_rs::model::pubkey::PublicKey;
 use std::collections::HashMap;
 use tracing::*;
 

@@ -283,7 +283,7 @@ fn write_note(lb: &Lb, note: Uuid, mends: &[&Mend]) -> LbResult<()> {
     let mends: Vec<&Mend> = written.iter().collect();
     // a write between our read and write sends us around again
     loop {
-        let (hmac, bytes) = lb.read_document_with_hmac(note, false)?;
+        let (hmac, bytes) = lb.read_document_with_hmac(note)?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let mended = mend_text(&text, &mends);
         if mended == text {

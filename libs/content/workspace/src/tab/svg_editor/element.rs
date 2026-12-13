@@ -57,7 +57,7 @@ pub trait CanvasImages: Send + Sync {
 
 impl CanvasImages for Lb {
     fn read(&self, id: Uuid) -> LbResult<Vec<u8>> {
-        self.read_document(id, false)
+        self.read_document(id)
     }
 
     fn import(&self, drawing: Uuid, name: Option<&str>, data: &[u8]) -> Result<Uuid, String> {
@@ -98,7 +98,9 @@ pub trait PromoteBufferWeakImages {
 
 impl PromoteBufferWeakImages for Buffer {
     fn promote_weak_images(&mut self, images: &dyn CanvasImages) {
-        self.weak_images.drain().for_each(|(id, weak_image)| {
+        let mut weak_images: Vec<_> = self.weak_images.drain().collect();
+        weak_images.sort_by_key(|(_, image)| image.z_index);
+        for (id, weak_image) in weak_images {
             let mut image = Image::from_weak(weak_image, images);
 
             image.diff_state.transformed = None;
@@ -113,6 +115,6 @@ impl PromoteBufferWeakImages for Buffer {
                     EditableElement::Image(Box::new(image)),
                 );
             };
-        });
+        }
     }
 }

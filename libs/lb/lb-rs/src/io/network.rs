@@ -58,10 +58,21 @@ pub struct Network {
     pub client_type: ClientType,
 }
 
+pub fn client_builder() -> reqwest::ClientBuilder {
+    let builder = Client::builder();
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|cert| reqwest::Certificate::from_der(cert).ok()),
+    );
+    builder
+}
+
 impl Default for Network {
     fn default() -> Self {
         Self {
-            client: Default::default(),
+            client: client_builder().build().unwrap_or_default(),
             get_code_version,
             get_time,
             client_type: ClientType::Unknown,
@@ -98,7 +109,10 @@ impl Network {
         let body = body_for(serialized_request);
         let sent = self
             .client
-            .request(T::METHOD, format!("{}{}", url, T::ROUTE).as_str())
+            .request(
+                reqwest::Method::from_bytes(T::METHOD.as_str().as_bytes()).unwrap_or_default(),
+                format!("{}{}", url, T::ROUTE).as_str(),
+            )
             .body(body)
             .header("Accept-Version", client_version)
             .header(WIRE_FORMAT_HEADER, wire_format.as_str())
@@ -168,6 +182,24 @@ impl Server for Network {
         self.request(account, request).await
     }
 
+    async fn new_sub_account(
+        &self, account: &Account, request: NewSubAccountRequest,
+    ) -> ApiResult<NewSubAccountRequest> {
+        self.request(account, request).await
+    }
+
+    async fn list_sub_accounts(
+        &self, account: &Account, request: ListSubAccountsRequest,
+    ) -> ApiResult<ListSubAccountsRequest> {
+        self.request(account, request).await
+    }
+
+    async fn delete_sub_account(
+        &self, account: &Account, request: DeleteSubAccountRequest,
+    ) -> ApiResult<DeleteSubAccountRequest> {
+        self.request(account, request).await
+    }
+
     async fn change_doc_v2(
         &self, account: &Account, request: ChangeDocRequestV2,
     ) -> ApiResult<ChangeDocRequestV2> {
@@ -228,9 +260,15 @@ impl Server for Network {
         self.request(account, request).await
     }
 
-    async fn upgrade_account_stripe(
-        &self, account: &Account, request: UpgradeAccountStripeRequest,
-    ) -> ApiResult<UpgradeAccountStripeRequest> {
+    async fn stripe_checkout(
+        &self, account: &Account, request: StripeCheckoutRequest,
+    ) -> ApiResult<StripeCheckoutRequest> {
+        self.request(account, request).await
+    }
+
+    async fn stripe_billing_portal(
+        &self, account: &Account, request: StripeBillingPortalRequest,
+    ) -> ApiResult<StripeBillingPortalRequest> {
         self.request(account, request).await
     }
 
@@ -315,6 +353,12 @@ impl Server for Network {
     async fn admin_set_user_tier(
         &self, account: &Account, request: AdminSetUserTierRequest,
     ) -> ApiResult<AdminSetUserTierRequest> {
+        self.request(account, request).await
+    }
+
+    async fn admin_sync_stripe(
+        &self, account: &Account, request: AdminSyncStripeRequest,
+    ) -> ApiResult<AdminSyncStripeRequest> {
         self.request(account, request).await
     }
 

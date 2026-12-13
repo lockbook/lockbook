@@ -2,10 +2,10 @@ use crate::model::ValidationFailure;
 use crate::model::account::{Account, Username};
 use crate::model::crypto::*;
 use crate::model::file_metadata::{DocumentHmac, FileDiff, Owner};
+use crate::model::pubkey::PublicKey;
 use crate::model::signed_file::SignedFile;
 use crate::service::debug::DebugInfo;
 use http::Method;
-use libsecp256k1::PublicKey;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -312,6 +312,81 @@ pub enum NewAccountError {
     RateLimited,
 }
 
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub struct NewSubAccountRequest {
+    pub username: Username,
+    pub public_key: PublicKey,
+    pub root_folder: SignedMeta,
+    pub counter: u32,
+}
+
+impl Request for NewSubAccountRequest {
+    type Response = ();
+    type Error = NewSubAccountError;
+    const METHOD: Method = Method::POST;
+    const ROUTE: &'static str = "/new-sub-account";
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub enum NewSubAccountError {
+    UsernameTaken,
+    PublicKeyTaken,
+    InvalidUsername,
+    FileIdTaken,
+    Disabled,
+    RateLimited,
+    NotPremium,
+    NotPermissioned,
+    CounterIncorrect,
+    RootInvalid,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct ListSubAccountsRequest {}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct ListSubAccountsResponse {
+    pub sub_accounts: Vec<SubAccountInfo>,
+    pub next_counter: u32,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct SubAccountInfo {
+    pub username: Username,
+    pub public_key: PublicKey,
+    pub counter: u32,
+    pub usage: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub enum ListSubAccountsError {
+    UserNotFound,
+}
+
+impl Request for ListSubAccountsRequest {
+    type Response = ListSubAccountsResponse;
+    type Error = ListSubAccountsError;
+    const METHOD: Method = Method::GET;
+    const ROUTE: &'static str = "/list-sub-accounts";
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct DeleteSubAccountRequest {
+    pub username: Username,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub enum DeleteSubAccountError {
+    UserNotFound,
+}
+
+impl Request for DeleteSubAccountRequest {
+    type Response = ();
+    type Error = DeleteSubAccountError;
+    const METHOD: Method = Method::DELETE;
+    const ROUTE: &'static str = "/delete-sub-account";
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct GetBuildInfoRequest {}
 
@@ -346,47 +421,51 @@ impl Request for DeleteAccountRequest {
     const ROUTE: &'static str = "/delete-account";
 }
 
+/// Asks for a Stripe Checkout page where this account pays for Premium.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
-pub enum PaymentMethod {
-    NewCard { number: String, exp_year: i32, exp_month: i32, cvc: String },
-    OldCard,
+pub struct StripeCheckoutRequest {}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct StripeCheckoutResponse {
+    pub url: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
-pub enum StripeAccountTier {
-    Premium(PaymentMethod),
-}
-
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
-pub struct UpgradeAccountStripeRequest {
-    pub account_tier: StripeAccountTier,
-}
-
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
-pub struct UpgradeAccountStripeResponse {}
-
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
-pub enum UpgradeAccountStripeError {
-    OldCardDoesNotExist,
+pub enum StripeCheckoutError {
     AlreadyPremium,
-    CardDecline,
-    InsufficientFunds,
-    TryAgain,
-    CardNotSupported,
-    ExpiredCard,
-    InvalidCardNumber,
-    InvalidCardExpYear,
-    InvalidCardExpMonth,
-    InvalidCardCvc,
     ExistingRequestPending,
     UserNotFound,
+    NotPermissioned,
 }
 
-impl Request for UpgradeAccountStripeRequest {
-    type Response = UpgradeAccountStripeResponse;
-    type Error = UpgradeAccountStripeError;
+impl Request for StripeCheckoutRequest {
+    type Response = StripeCheckoutResponse;
+    type Error = StripeCheckoutError;
     const METHOD: Method = Method::POST;
-    const ROUTE: &'static str = "/upgrade-account-stripe";
+    const ROUTE: &'static str = "/stripe-checkout";
+}
+
+/// Asks for a Stripe billing page where this account manages its subscription.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct StripeBillingPortalRequest {}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct StripeBillingPortalResponse {
+    pub url: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub enum StripeBillingPortalError {
+    NotStripeCustomer,
+    UserNotFound,
+    NotPermissioned,
+}
+
+impl Request for StripeBillingPortalRequest {
+    type Response = StripeBillingPortalResponse;
+    type Error = StripeBillingPortalError;
+    const METHOD: Method = Method::POST;
+    const ROUTE: &'static str = "/stripe-billing-portal";
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
@@ -404,6 +483,7 @@ pub enum UpgradeAccountGooglePlayError {
     InvalidPurchaseToken,
     ExistingRequestPending,
     UserNotFound,
+    NotPermissioned,
 }
 
 impl Request for UpgradeAccountGooglePlayRequest {
@@ -429,6 +509,7 @@ pub enum UpgradeAccountAppStoreError {
     InvalidAuthDetails,
     ExistingRequestPending,
     UserNotFound,
+    NotPermissioned,
 }
 
 impl Request for UpgradeAccountAppStoreRequest {
@@ -452,6 +533,7 @@ pub enum CancelSubscriptionError {
     UserNotFound,
     ExistingRequestPending,
     CannotCancelForAppStore,
+    NotPermissioned,
 }
 
 impl Request for CancelSubscriptionRequest {
@@ -486,6 +568,7 @@ pub struct GetSubscriptionInfoResponse {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub enum GetSubscriptionInfoError {
     UserNotFound,
+    NotPermissioned,
 }
 
 impl Request for GetSubscriptionInfoRequest {
@@ -659,6 +742,8 @@ pub struct AdminValidateServer {
     pub files_mapped_as_parent_to_self: HashSet<Uuid>,
     pub files_unmapped_as_parent_to_children: HashMap<Uuid, HashSet<Uuid>>,
     pub files_unmapped_as_parent: HashSet<Uuid>,
+    pub files_mapped_to_non_attachments: HashMap<Uuid, HashSet<Uuid>>,
+    pub files_unmapped_to_attachments: HashMap<Uuid, HashSet<Uuid>>,
     pub sizes_mapped_for_files_without_hmac: HashSet<Uuid>,
     pub sizes_mapped_for_nonexistent_files: HashSet<Uuid>,
     pub sizes_unmapped_for_files_with_hmac: HashSet<Uuid>,
@@ -824,6 +909,61 @@ impl Request for AdminSetUserTierRequest {
     const ROUTE: &'static str = "/admin-set-user-tier";
 }
 
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct AdminStripeSnapshot {
+    pub subscription_id: String,
+    pub last_4: String,
+    pub expiration_time: UnixTimeMillis,
+    pub account_state: StripeAccountState,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub enum AdminStripeAccountStatus {
+    /// Cached DB matches Stripe's live subscription state.
+    InSync,
+    /// Cached DB differs from Stripe; when `apply` is true, DB was updated to `stripe`.
+    Drifted { cached: Option<AdminStripeSnapshot>, stripe: Option<AdminStripeSnapshot> },
+    /// Account is currently Premium on App Store or Google Play; never overwritten.
+    OtherPlatformPremium { stripe: Option<AdminStripeSnapshot> },
+    /// Stripe lookup or billing lock failed for this customer.
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct AdminStripeAccountCheck {
+    pub username: String,
+    pub customer_id: String,
+    pub status: AdminStripeAccountStatus,
+}
+
+/// Checks cached Stripe billing against live Stripe, and when `apply` is true, updates the DB.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct AdminSyncStripeRequest {
+    /// One account to check/sync, or `None` for every account with a Stripe customer ID.
+    pub username: Option<String>,
+    /// `false` = read-only diff; `true` = write drifted accounts from Stripe.
+    pub apply: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct AdminSyncStripeResponse {
+    pub results: Vec<AdminStripeAccountCheck>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub enum AdminSyncStripeError {
+    NotPermissioned,
+    UserNotFound,
+    NotStripeCustomer,
+}
+
+impl Request for AdminSyncStripeRequest {
+    type Response = AdminSyncStripeResponse;
+    type Error = AdminSyncStripeError;
+    const METHOD: Method = Method::POST;
+    const ROUTE: &'static str = "/admin-sync-stripe";
+}
+
 // number of milliseconds that have elapsed since the unix epoch
 pub type UnixTimeMillis = u64;
 
@@ -832,6 +972,7 @@ pub enum ServerIndex {
     OwnedFiles,
     SharedFiles,
     FileChildren,
+    FileAttachments,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

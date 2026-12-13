@@ -2,13 +2,13 @@ use crate::ServerError::ClientError;
 use crate::guard::ServerTx;
 use std::fmt::Debug;
 
+use lb_rs::model::pubkey::PublicKey;
 use lb_rs::model::{
     account::BETA_USERS,
     api::{UpsertDebugInfoError, UpsertDebugInfoRequest},
     file_metadata::Owner,
 };
 use lb_rs::service::debug::DebugInfo;
-use libsecp256k1::PublicKey;
 use reqwest::multipart;
 use serde_json::json;
 use tracing::{info, warn};

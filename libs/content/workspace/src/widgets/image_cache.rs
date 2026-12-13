@@ -219,12 +219,11 @@ impl ImageCache {
         inner.began_this_frame = false;
     }
 
-    /// Look up or spawn a load for `key`. `user_activity` indicates whether
-    /// this read should count toward suggested docs.
+    /// Look up or spawn a load for `key`.
     ///
     /// Call between `begin_frame` and `end_frame`. Keys not looked up during
     /// a frame are evicted at `end_frame` time.
-    pub fn get_or_load(&self, key: &ImageKey, user_activity: bool) -> Arc<Mutex<ImageState>> {
+    pub fn get_or_load(&self, key: &ImageKey) -> Arc<Mutex<ImageState>> {
         let mut inner = self.inner.lock().unwrap();
         if let Some(state) = inner.current.get(key) {
             return state.clone();
@@ -236,7 +235,7 @@ impl ImageCache {
 
         let state: Arc<Mutex<ImageState>> = Default::default();
         let load = inner.begin_load(key);
-        self.spawn_load(key, user_activity, state.clone(), load);
+        self.spawn_load(key, state.clone(), load);
         inner.current.insert(key.clone(), state.clone());
         state
     }
@@ -260,7 +259,7 @@ impl ImageCache {
             .collect();
         for (key, state) in cached {
             let load = inner.begin_load(&key);
-            self.spawn_load(&key, false, state, load);
+            self.spawn_load(&key, state, load);
         }
     }
 
@@ -315,10 +314,7 @@ impl ImageCache {
 
     /// The file's pixels, an animation's first frame, and its bytes.
     pub fn copied_image(&self, id: Uuid) -> Result<(ColorImage, Vec<u8>), String> {
-        let bytes = self
-            .core
-            .read_document(id, false)
-            .map_err(|e| e.to_string())?;
+        let bytes = self.core.read_document(id).map_err(|e| e.to_string())?;
         let image = decode_with_orientation(&bytes)?;
         let size = [image.width() as usize, image.height() as usize];
         Ok((ColorImage::from_rgba_unmultiplied(size, &image.to_rgba8()), bytes))
@@ -334,7 +330,7 @@ impl ImageCache {
             let read = || -> Result<ColorImage, String> {
                 let (bytes, is_svg) = match &key {
                     ImageKey::File(id) => {
-                        let bytes = core.read_document(*id, false).map_err(|e| e.to_string())?;
+                        let bytes = core.read_document(*id).map_err(|e| e.to_string())?;
                         let file = core.get_file_by_id(*id).map_err(|e| e.to_string())?;
                         (bytes, file.name.ends_with(".svg"))
                     }
@@ -410,9 +406,7 @@ impl ImageCache {
             .store(self.ws_seq.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
     }
 
-    fn spawn_load(
-        &self, key: &ImageKey, user_activity: bool, state: Arc<Mutex<ImageState>>, load: u64,
-    ) {
+    fn spawn_load(&self, key: &ImageKey, state: Arc<Mutex<ImageState>>, load: u64) {
         let key = key.clone();
         let client = self.client.clone();
         let core = self.core.clone();
@@ -439,9 +433,7 @@ impl ImageCache {
             let decode_closure = async_on_wasm!({
                 let (image_bytes, is_svg) = match &key {
                     ImageKey::File(id) => {
-                        let bytes = core
-                            .read_document(*id, user_activity)
-                            .map_err(|e| e.to_string())?;
+                        let bytes = core.read_document(*id).map_err(|e| e.to_string())?;
                         let file = core.get_file_by_id(*id).map_err(|e| e.to_string())?;
                         (bytes, file.name.ends_with(".svg"))
                     }
@@ -923,7 +915,7 @@ mod tests {
                 let mut out =
                     ctx.run_pass(RawInput { time: Some(time), ..Default::default() }, |_| {
                         images.begin_frame();
-                        images.get_or_load(&key, false);
+                        images.get_or_load(&key);
                         images.end_frame();
                     });
                 let shown = out

@@ -181,7 +181,7 @@ async fn duplicate() {
 
     assert_eq!(dupe.name, "doc copy.md");
     assert_ne!(dupe.id, id);
-    assert_eq!(core.read_document(dupe.id, false).await.unwrap(), b"content");
+    assert_eq!(core.read_document(dupe.id).await.unwrap(), b"content");
 
     let original = core.get_file_by_id(id).await.unwrap();
     assert_eq!(dupe.parent, original.parent);

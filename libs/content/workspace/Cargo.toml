@@ -1,6 +1,6 @@
 [package]
 name = "workspace"
-version = "26.11.13"
+version = "26.12.11"
 edition = "2021"
 
 [lib]
@@ -81,8 +81,8 @@ merman = { version = "0.9.1", default-features = false, features = [
     "svg",
 ] }
 resvg = "0.47.0"
-mitex = { git = "https://github.com/lockbook/mitex", rev = "75ffdae1d2b545082b794e0891da6c9375e02844" }
-mitex-spec-gen = { git = "https://github.com/lockbook/mitex", rev = "75ffdae1d2b545082b794e0891da6c9375e02844", features = ["prebuilt"] }
+mitex = { git = "https://github.com/lockbook/mitex", rev = "e01600e861cf695ec66092a97ba8761d22d67b5a" }
+mitex-spec-gen = { git = "https://github.com/lockbook/mitex", rev = "e01600e861cf695ec66092a97ba8761d22d67b5a", features = ["prebuilt"] }
 typst = "0.15.1"
 typst-layout = "0.15.1"
 typst-svg = "0.15.1"
@@ -104,9 +104,11 @@ web-time = "1.1.0"
 saphyr-parser = "0.3.4"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-reqwest = { version = "0.11.1", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
+    "charset",
+    "http2",
     "json",
-    "rustls-tls",
+    "rustls",
     "blocking",
     "socks",
     "stream",
@@ -159,9 +161,9 @@ tree-sitter-zig = { version = "1.1.2", optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen-futures = "0.4.50"
-reqwest = { version = "0.11.1", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
     "json",
-    "rustls-tls",
+    "rustls",
 ] }
 
 [target.'cfg(target_os = "android")'.dependencies]

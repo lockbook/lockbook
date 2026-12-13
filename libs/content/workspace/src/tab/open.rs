@@ -107,7 +107,7 @@ impl TabResources {
         let name = self.name(id).ok_or_else(|| {
             TabFailure::SimpleMisc(format!("failed to load file: {id} not found"))
         })?;
-        let (hmac, bytes) = self.core.read_document_with_hmac(id, false)?;
+        let (hmac, bytes) = self.core.read_document_with_hmac(id)?;
         Ok(Doc { name, hmac, bytes })
     }
 

@@ -172,7 +172,7 @@ impl ImageViewer {
     /// Height over width, once the image has loaded.
     pub fn aspect(&self) -> Option<f32> {
         let Picture::File(id) = &self.picture else { return None };
-        let state = self.images.get_or_load(&ImageKey::File(*id), true);
+        let state = self.images.get_or_load(&ImageKey::File(*id));
         let ImageState::Loaded(texture) = *state.lock().unwrap() else { return None };
         let [w, h] = self.images.texture_size(texture)?;
         Some(h as f32 / (w as f32).max(1.0))
@@ -181,7 +181,7 @@ impl ImageViewer {
     /// The image has loaded or failed to.
     pub fn settled(&self) -> bool {
         let Picture::File(id) = &self.picture else { return true };
-        let state = self.images.get_or_load(&ImageKey::File(*id), true);
+        let state = self.images.get_or_load(&ImageKey::File(*id));
         let loading = matches!(*state.lock().unwrap(), ImageState::Loading);
         !loading
     }
@@ -192,7 +192,7 @@ impl ImageViewer {
     fn state(&self, ui: &egui::Ui) -> ImageState {
         match &self.picture {
             Picture::File(id) => {
-                let state = self.images.get_or_load(&ImageKey::File(*id), true);
+                let state = self.images.get_or_load(&ImageKey::File(*id));
                 let state = state.lock().unwrap().deref().clone();
                 state
             }
@@ -482,15 +482,13 @@ fn transform_rect(rect: Rect, transform: Transform) -> Rect {
     Rect { min: transform_point(rect.min, transform), max: transform_point(rect.max, transform) }
 }
 
+// Derived from the enabled image-rs formats; also exposed to native clients through FFI.
+pub const SUPPORTED_IMAGE_EXTENSIONS: [&str; 16] = [
+    "avif", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "jpg", "png", "pnm", "qoi",
+    "tga", "tiff", "webp",
+];
+
 // a copy of this fn exists in Swift as isSupportedImageFormat()
 pub fn is_supported_image_fmt(ext: &str) -> bool {
-    let ext: &str = &ext.to_lowercase();
-
-    // complete list derived from which features are enabled on image crate according to image-rs default features:
-    // https://github.com/image-rs/image/blob/main/Cargo.toml#L70
-    const IMG_FORMATS: [&str; 16] = [
-        "avif", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "jpg", "png", "pnm", "qoi",
-        "tga", "tiff", "webp",
-    ];
-    IMG_FORMATS.contains(&ext)
+    SUPPORTED_IMAGE_EXTENSIONS.contains(&ext.to_lowercase().as_str())
 }

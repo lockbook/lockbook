@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 
 use lb_rs::model::api::{ErrorWrapper, Request, RequestWrapper};
 use lb_rs::model::pubkey;
-use libsecp256k1::PublicKey;
+use lb_rs::model::pubkey::PublicKey;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +23,6 @@ use crate::ServerError::ClientError;
 use crate::account_service::GetUsageHelperError;
 use crate::billing::billing_service::StripeWebhookError;
 use crate::billing::stripe_error::SimplifiedStripeError;
-pub use stripe;
 use tracing::log::warn;
 
 static CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -119,4 +118,5 @@ pub mod loggers;
 pub mod metrics;
 pub mod router_service;
 pub mod schema;
+pub mod sub_account_service;
 pub mod utils;

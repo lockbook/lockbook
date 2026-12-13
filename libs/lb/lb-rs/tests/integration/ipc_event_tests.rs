@@ -21,7 +21,7 @@ async fn catch_up_emits_an_ipc_event_for_document_changes() {
         catch_ups += matches!(event, Event::IpcChangesApplied) as usize;
     }
     assert_eq!(catch_ups, 1);
-    assert_eq!(reader.read_document(id, false).await.unwrap(), b"new");
+    assert_eq!(reader.read_document(id).await.unwrap(), b"new");
 
     reader.begin_tx().await.end();
     while let Ok(event) = events.try_recv() {
@@ -63,7 +63,7 @@ async fn reading_in_another_instance_does_not_trigger_reload_notifications() {
     let reader = Lb::init(writer.config.clone()).await.unwrap();
     let mut events = reader.subscribe();
 
-    writer.read_document(id, true).await.unwrap();
+    writer.read_document(id).await.unwrap();
     reader.begin_tx().await.end();
 
     while let Ok(event) = events.try_recv() {
