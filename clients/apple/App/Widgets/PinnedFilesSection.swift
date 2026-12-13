@@ -13,22 +13,8 @@ struct PinnedFilesSection: View {
     private static let spacing: CGFloat = 8
     private static let maxRows = 3
 
-    private var pinnedFiles: [File] {
-        filesModel.pinnedIds
-            .compactMap { filesModel.idsToFiles[$0] }
-            .sorted {
-                let (a, b) = ($0.name.lowercased(), $1.name.lowercased())
-
-                if a != b {
-                    return a < b
-                }
-
-                return $0.id < $1.id
-            }
-    }
-
     var body: some View {
-        let files = pinnedFiles
+        let files = filesModel.pinnedFiles
 
         if !files.isEmpty {
             VStack(alignment: .leading, spacing: Self.spacing) {

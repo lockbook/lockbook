@@ -70,6 +70,9 @@ import SwiftWorkspace
     private func deleteAccount() {
         switch AppState.lb.deleteAccount() {
         case .success:
+            #if os(iOS)
+                QuickAction.setPinned([])
+            #endif
             exit(0)
         case let .failure(err):
             AppState.shared.error = .lb(error: err)

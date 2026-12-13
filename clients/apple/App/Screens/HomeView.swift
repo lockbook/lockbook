@@ -5,6 +5,7 @@ struct HomeView: View {
     @Environment(\.isPreview) private var isPreview
     #if os(iOS)
         @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+        @Environment(SceneDelegate.self) private var sceneDelegate: SceneDelegate?
     #else
         @Environment(\.controlActiveState) private var controlActiveState
     #endif
@@ -275,6 +276,20 @@ struct HomeView: View {
                 guard openSearch else { return }
                 workspaceOutput.openSearch = false
                 searchEverywhere()
+            }
+            .onChange(of: sceneDelegate?.quickAction, initial: true) { _, action in
+                guard let action else { return }
+                sceneDelegate?.quickAction = nil
+
+                switch action {
+                case .create:
+                    showCreateFile = true
+                case .search:
+                    searchEverywhere()
+                case let .open(id):
+                    workspaceInput.openFile(id: id)
+                    homeState.compactColumn = .detail
+                }
             }
         #endif
         .onChange(of: AppState.lb.events.status, initial: true) { _, status in

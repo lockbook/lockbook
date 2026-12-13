@@ -8,6 +8,9 @@ struct LockbookApp: App {
         URL(fileURLWithPath: ProcessInfo.processInfo.environment["LOCKBOOK_PATH"] ?? AppState.LB_LOC)
     }
     @State private var billingState = BillingState()
+    #if os(iOS)
+        @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    #endif
 
     @Environment(\.openWindow) private var openWindow
 
