@@ -114,7 +114,7 @@ async fn drawing_write_from_base_preserves_document_coordinates() {
         .await
         .unwrap();
     assert!(merged);
-    assert_drawing(&svg(&[1, 2, 3]), &core.read_document(id, false).await.unwrap());
+    assert_drawing(&svg(&[1, 2, 3]), &core.read_document(id).await.unwrap());
 }
 
 #[tokio::test]
@@ -137,6 +137,6 @@ async fn drawing_sync_preserves_document_coordinates() {
     a.sync().await.unwrap();
     b.sync().await.unwrap();
     for core in [&a, &b] {
-        assert_drawing(&svg(&[1, 2, 3]), &core.read_document(id, false).await.unwrap());
+        assert_drawing(&svg(&[1, 2, 3]), &core.read_document(id).await.unwrap());
     }
 }

@@ -5,8 +5,8 @@ use crate::Lb;
 use crate::model::account::Account;
 use crate::model::crypto::AESKey;
 use crate::model::errors::{LbErrKind, LbResult};
+use crate::model::pubkey::PublicKey;
 use db_rs_old::hasher::UuidIdentityHasherBuilder;
-use libsecp256k1::PublicKey;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 

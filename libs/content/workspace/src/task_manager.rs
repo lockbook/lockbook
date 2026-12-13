@@ -563,7 +563,7 @@ impl TaskManager {
     #[instrument(level = "trace", skip_all)]
     pub fn run(&self, work: Work) -> Ran {
         match work {
-            Work::Load(id) => Ran::Load(id, self.core.read_document_with_hmac(id, true)),
+            Work::Load(id) => Ran::Load(id, self.core.read_document_with_hmac(id)),
             Work::Save { request, old_hmac, content } => {
                 let new_hmac_result = self.core.safe_write(
                     request.id,

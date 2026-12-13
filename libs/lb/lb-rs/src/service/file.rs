@@ -192,7 +192,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             return Err(LbErrKind::FileNotDocument.into());
         }
 
-        let content = self.read_document(source.id, false).await?;
+        let content = self.read_document(source.id).await?;
 
         let name = NameComponents::from(&source.name)
             .free_copy_in(&self.all_children(&source.parent).await?);

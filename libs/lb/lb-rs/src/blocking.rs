@@ -196,14 +196,14 @@ impl Lb {
         self.block_on(self.lb.duplicate_file(id))
     }
 
-    pub fn read_document(&self, id: Uuid, user_activity: bool) -> LbResult<DecryptedDocument> {
-        self.block_on(self.lb.read_document(id, user_activity))
+    pub fn read_document(&self, id: Uuid) -> LbResult<DecryptedDocument> {
+        self.block_on(self.lb.read_document(id))
     }
 
     pub fn read_document_with_hmac(
-        &self, id: Uuid, user_activity: bool,
+        &self, id: Uuid,
     ) -> LbResult<(Option<DocumentHmac>, DecryptedDocument)> {
-        self.block_on(self.lb.read_document_with_hmac(id, user_activity))
+        self.block_on(self.lb.read_document_with_hmac(id))
     }
 
     pub fn list_metadatas(&self) -> LbResult<Vec<File>> {

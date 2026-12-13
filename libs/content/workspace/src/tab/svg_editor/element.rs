@@ -57,7 +57,7 @@ pub trait CanvasImages: Send + Sync {
 
 impl CanvasImages for Lb {
     fn read(&self, id: Uuid) -> LbResult<Vec<u8>> {
-        self.read_document(id, false)
+        self.read_document(id)
     }
 
     fn import(&self, drawing: Uuid, name: Option<&str>, data: &[u8]) -> Result<Uuid, String> {

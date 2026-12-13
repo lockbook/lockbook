@@ -36,7 +36,7 @@ const DEFAULT_PATH: &str = "/.agent/default.json";
 /// Read the sticky default selection, if one has been recorded.
 pub fn load_default(core: &Lb) -> Option<lb_rs::model::chat::ModelSelection> {
     let file = core.get_by_path(DEFAULT_PATH).ok()?;
-    let bytes = core.read_document(file.id, false).ok()?;
+    let bytes = core.read_document(file.id).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -60,7 +60,7 @@ pub fn write_default(core: &Lb, selection: &lb_rs::model::chat::ModelSelection) 
 /// everything else here — edit, then just send.
 pub fn system_prompt(core: &Lb) -> Option<String> {
     let file = core.get_by_path(PROMPT_PATH).ok()?;
-    let bytes = core.read_document(file.id, false).ok()?;
+    let bytes = core.read_document(file.id).ok()?;
     Some(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
@@ -139,7 +139,7 @@ pub fn load(core: &Lb) -> Vec<Provider> {
         .filter(|f| f.is_document())
         .filter_map(|f| {
             let name = f.name.trim_end_matches(".json").to_string();
-            let bytes = core.read_document(f.id, false).ok()?;
+            let bytes = core.read_document(f.id).ok()?;
             match parse(&name, &bytes) {
                 Some(p) if p.api_key.as_deref() == Some(super::KEY_PLACEHOLDER) => None,
                 Some(p) => Some(p),

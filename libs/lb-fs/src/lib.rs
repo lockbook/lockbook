@@ -132,7 +132,7 @@ impl Drive {
                         let size = if file.is_document() {
                             event_handler
                                 .lb
-                                .read_document(dirty_id, false)
+                                .read_document(dirty_id)
                                 .await
                                 .unwrap()
                                 .len()

@@ -77,7 +77,10 @@ impl Lb {
         let ipc = if config.read_only {
             None
         } else {
-            Some(Arc::new(Ipc::new(&db, config.background_work)?))
+            Ipc::new(&db, config.background_work)
+                .inspect_err(|error| warn!(?error, "could not set up database notifications"))
+                .ok()
+                .map(Arc::new)
         };
         #[cfg(not(any(target_family = "wasm", target_os = "ios")))]
         let sync_lock = Some(Path::new(&config.writeable_path).join("sync.lock"));

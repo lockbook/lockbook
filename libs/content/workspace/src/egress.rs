@@ -165,6 +165,19 @@ fn throttled(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub fn blocking_client_builder() -> reqwest::blocking::ClientBuilder {
+    lb_rs::io::network::client_builder().into()
+}
+
+pub fn http_client() -> crate::tab::markdown_editor::HttpClient {
+    #[cfg(target_arch = "wasm32")]
+    let builder = lb_rs::io::network::client_builder();
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = blocking_client_builder();
+    builder.build().unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use std::io::Read as _;
     use std::net::{IpAddr, ToSocketAddrs as _};
@@ -257,7 +270,7 @@ mod imp {
                     attempt.stop()
                 }
             });
-            reqwest::blocking::Client::builder()
+            super::blocking_client_builder()
                 .timeout(TIMEOUT)
                 .https_only(true)
                 .redirect(redirect)

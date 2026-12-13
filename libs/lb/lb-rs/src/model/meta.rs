@@ -1,4 +1,4 @@
-use libsecp256k1::PublicKey;
+use crate::model::pubkey::PublicKey;
 use serde::{Deserialize, Serialize};
 use std::mem;
 use uuid::Uuid;

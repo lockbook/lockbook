@@ -103,7 +103,7 @@ async fn a_repeated_write_lands_once() {
             .await
             .unwrap();
     }
-    assert_eq!(lb.read_document(id, false).await.unwrap(), ours);
+    assert_eq!(lb.read_document(id).await.unwrap(), ours);
 }
 
 #[tokio::test]
@@ -114,7 +114,7 @@ async fn writing_back_what_was_read_keeps_their_version() {
     lb.write_from_base(id, b"base", b"base".to_vec(), None)
         .await
         .unwrap();
-    assert_eq!(lb.read_document(id, false).await.unwrap(), b"theirs");
+    assert_eq!(lb.read_document(id).await.unwrap(), b"theirs");
 }
 
 #[tokio::test]
@@ -138,7 +138,7 @@ async fn refuses(name: &str, base: &[u8], theirs: &[u8], ours: &[u8]) {
         .await
         .unwrap_err();
     assert_eq!(err.kind, LbErrKind::ReReadRequired);
-    assert_eq!(lb.read_document(id, false).await.unwrap(), theirs);
+    assert_eq!(lb.read_document(id).await.unwrap(), theirs);
 }
 
 fn lines(lines: &[String]) -> Vec<u8> {
@@ -150,7 +150,7 @@ fn lines(lines: &[String]) -> Vec<u8> {
 }
 
 async fn read(lb: &Lb, id: Uuid) -> String {
-    String::from_utf8(lb.read_document(id, false).await.unwrap()).unwrap()
+    String::from_utf8(lb.read_document(id).await.unwrap()).unwrap()
 }
 
 fn runtime() -> tokio::runtime::Runtime {

@@ -7,7 +7,7 @@ use crate::document_service::DocumentService;
 use crate::{ClientError, ServerError, ServerState};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use lb_rs::model::api::{AppStoreAccountState, UnixTimeMillis, UpgradeAccountAppStoreError};
-use libsecp256k1::PublicKey;
+use lb_rs::model::pubkey::PublicKey;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::debug;

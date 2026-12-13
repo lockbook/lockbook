@@ -23,7 +23,7 @@ pub async fn edit(editor: Editor, target: String) -> CliResult<()> {
 
     let f = find_file(lb, &target).await?;
 
-    let file_content = lb.read_document(f.id, true).await?;
+    let file_content = lb.read_document(f.id).await?;
 
     let mut temp_file_path = create_tmp_dir()?;
     temp_file_path.push(f.name);

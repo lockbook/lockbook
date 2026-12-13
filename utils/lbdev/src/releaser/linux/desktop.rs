@@ -1,18 +1,37 @@
 use crate::releaser::secrets::Github;
-use crate::releaser::utils::{lb_repo, lb_version};
+use crate::releaser::utils::{lb_repo, lb_version, sha_file};
 use crate::utils::CommandRunner;
-use cli_rs::cli_error::CliResult;
+use cli_rs::cli_error::{CliError, CliResult};
 use gh_release::ReleaseClient;
 use std::env;
+use std::env::consts::ARCH;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const APPIMAGE_ID: &str = "net.lockbook.Lockbook";
+const APPIMAGE_PACKAGE: &str = "utils/dev/appimage-package";
+const APPIMAGE_OUT: &str = "target/appimage";
+const APPIMAGETOOL: &str = "https://github.com/AppImage/appimagetool/releases/download/1.9.1";
+const APPIMAGE_RUNTIME: &str =
+    "https://github.com/AppImage/type2-runtime/releases/download/20251108";
+const APPIMAGE_LIBS: [&str; 8] = [
+    "libxkbcommon.so.0",
+    "libxkbcommon-x11.so.0",
+    "libxcb-xkb.so.1",
+    "libXcursor.so.1",
+    "libXfixes.so.3",
+    "libXrender.so.1",
+    "libXi.so.6",
+    "libXext.so.6",
+];
 
 pub fn release() -> CliResult<()> {
     update_aur()?;
     update_snap()?;
     upload_gh()?;
+    upload_appimage_gh()?;
     update_flatpak()?;
     Ok(())
 }
@@ -208,6 +227,162 @@ pub fn upload_gh() -> CliResult<()> {
         )
         .unwrap();
     Ok(())
+}
+
+pub fn build_appimage() -> CliResult<()> {
+    package_appimage(false)
+}
+
+pub fn upload_appimage_gh() -> CliResult<()> {
+    package_appimage(true)?;
+
+    let client = ReleaseClient::new(Github::env().0).unwrap();
+    let release = client
+        .get_release_by_tag_name(&lb_repo(), &lb_version())
+        .unwrap();
+    upload_appimage(&client, release.id);
+    Ok(())
+}
+
+fn package_appimage(validate_metadata: bool) -> CliResult<()> {
+    let (appimagetool_sha, runtime_sha) = match ARCH {
+        "x86_64" => (
+            "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0",
+            "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d",
+        ),
+        "aarch64" => (
+            "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158",
+            "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444",
+        ),
+        _ => return Err(appimage_error(format!("no AppImage tooling is pinned for {ARCH}"))),
+    };
+
+    let target = format!("{ARCH}-unknown-linux-gnu");
+    Command::new("cargo")
+        .args(["rustc", "-p", "lockbook-linux", "--release", "--target", &target])
+        .args(["--", "-C", "link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/../lib"])
+        .assert_success()?;
+
+    let out_dir = Path::new(APPIMAGE_OUT);
+    let app_dir = out_dir.join("AppDir");
+    if app_dir.exists() {
+        fs::remove_dir_all(&app_dir).unwrap();
+    }
+
+    let id = APPIMAGE_ID;
+    appimage_install(
+        format!("target/{target}/release/lockbook-linux"),
+        app_dir.join("usr/bin/lockbook-desktop"),
+    );
+    appimage_install(format!("{APPIMAGE_PACKAGE}/AppRun"), app_dir.join("AppRun"));
+    for lib in APPIMAGE_LIBS {
+        appimage_install(appimage_system_lib(lib)?, app_dir.join("usr/lib").join(lib));
+    }
+    for dest in [format!("{id}.desktop"), format!("usr/share/applications/{id}.desktop")] {
+        appimage_install(
+            format!("{APPIMAGE_PACKAGE}/lockbook-desktop.desktop"),
+            app_dir.join(dest),
+        );
+    }
+    for dest in [format!("{id}.png"), format!("usr/share/icons/hicolor/256x256/apps/{id}.png")] {
+        appimage_install(format!("{APPIMAGE_PACKAGE}/{id}.png"), app_dir.join(dest));
+    }
+    appimage_install(
+        format!("utils/dev/flatpak-package/{id}.metainfo.xml"),
+        app_dir.join(format!("usr/share/metainfo/{id}.appdata.xml")),
+    );
+
+    let appimagetool =
+        appimage_fetch(&format!("{APPIMAGETOOL}/appimagetool-{ARCH}.AppImage"), appimagetool_sha)?;
+    let runtime = appimage_fetch(&format!("{APPIMAGE_RUNTIME}/runtime-{ARCH}"), runtime_sha)?;
+    Command::new("chmod")
+        .arg("+x")
+        .arg(&appimagetool)
+        .assert_success()?;
+
+    let updates = format!("gh-releases-zsync|lockbook|lockbook|latest|{}.zsync", appimage_name());
+    let mut appimagetool = Command::new(&appimagetool);
+    appimagetool
+        .arg("--appimage-extract-and-run")
+        .arg("--runtime-file")
+        .arg(&runtime);
+    if !validate_metadata {
+        appimagetool.arg("--no-appstream");
+    }
+    appimagetool
+        .args(["--updateinformation", &updates, "AppDir", &appimage_name()])
+        .env("ARCH", ARCH)
+        .env("VERSION", lb_version())
+        .current_dir(out_dir)
+        .assert_success()
+}
+
+fn upload_appimage(client: &ReleaseClient, release_id: u64) {
+    let appimage = appimage_name();
+    let assets = [appimage.clone(), format!("{appimage}.zsync")];
+
+    let uploaded = client
+        .list_release_assets(&lb_repo(), release_id, Some(100), None)
+        .unwrap();
+    for asset in uploaded.iter().filter(|asset| assets.contains(&asset.name)) {
+        client.delete_release_asset(&lb_repo(), asset.id).unwrap();
+    }
+
+    for asset in assets {
+        let file = File::open(Path::new(APPIMAGE_OUT).join(&asset)).unwrap();
+        client
+            .upload_release_asset(
+                &lb_repo(),
+                release_id,
+                &asset,
+                "application/octet-stream",
+                file,
+                None,
+            )
+            .unwrap();
+    }
+}
+
+fn appimage_name() -> String {
+    format!("lockbook-linux-{ARCH}.AppImage")
+}
+
+fn appimage_install(from: impl AsRef<Path>, to: impl AsRef<Path>) {
+    fs::create_dir_all(to.as_ref().parent().unwrap()).unwrap();
+    fs::copy(from, to).unwrap();
+}
+
+fn appimage_system_lib(soname: &str) -> CliResult<PathBuf> {
+    let output = Command::new("cc")
+        .arg(format!("-print-file-name={soname}"))
+        .success_output()?;
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(appimage_error(format!("{soname} is not installed")))
+    }
+}
+
+fn appimage_fetch(url: &str, sha256: &str) -> CliResult<PathBuf> {
+    let out_dir = fs::canonicalize(APPIMAGE_OUT).unwrap();
+    let path = out_dir.join(url.rsplit('/').next().unwrap());
+    let verified = |path: &Path| path.exists() && sha_file(path.to_str().unwrap()) == sha256;
+
+    if !verified(&path) {
+        Command::new("curl")
+            .args(["-fL", url, "-o"])
+            .arg(&path)
+            .assert_success()?;
+    }
+    if !verified(&path) {
+        return Err(appimage_error(format!("{url} does not match its pinned sha256")));
+    }
+    Ok(path)
+}
+
+fn appimage_error(msg: String) -> CliError {
+    CliError { msg, status: 1 }
 }
 
 pub fn update_aur() -> CliResult<()> {

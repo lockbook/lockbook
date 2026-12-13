@@ -98,7 +98,7 @@ impl Note {
 
     /// The version on disk, which another device's edit starts from.
     pub fn disk(&self) -> String {
-        let bytes = self.t.ws.core.read_document(self.id, false).unwrap();
+        let bytes = self.t.ws.core.read_document(self.id).unwrap();
         String::from_utf8(bytes).unwrap()
     }
 
