@@ -11,7 +11,7 @@
 //! leaves out. That flag isn't in `--help`; the rest are. `claude 2.1.341` is the version this
 //! was last checked against.
 
-use crate::Error;
+use crate::{Error, TOOLS};
 use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -97,6 +97,7 @@ pub(crate) struct Spawn<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub permission_mode: Option<&'a str>,
+    pub serve: bool,
 }
 
 pub(crate) struct Running {
@@ -153,6 +154,11 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
     if let Some(mode) = spawn.permission_mode {
         command.args(["--permission-mode", mode]);
     }
+    if spawn.serve {
+        let served = json!({ "mcpServers": { TOOLS: { "type": "sdk", "name": TOOLS } } });
+        command.args(["--mcp-config", &served.to_string()]);
+        command.args(["--allowedTools", &format!("mcp__{TOOLS}")]);
+    }
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command
@@ -174,7 +180,13 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
         text
     });
     let watchdog = watch(&child);
-    Ok(Running { child, stdin, stdout, stderr, watchdog })
+    let mut running = Running { child, stdin, stdout, stderr, watchdog };
+    if spawn.serve {
+        running
+            .control(json!({"subtype": "initialize", "sdkMcpServers": [TOOLS]}))
+            .await?;
+    }
+    Ok(running)
 }
 
 #[cfg(unix)]
@@ -255,6 +267,21 @@ impl Running {
     pub(crate) async fn stop_task(&mut self, task: &str) -> Result<(), Error> {
         self.control(json!({"subtype": "stop_task", "task_id": task}))
             .await
+    }
+
+    pub(crate) async fn answer(
+        &mut self, request: &str, reply: Option<Value>,
+    ) -> Result<(), Error> {
+        let reply = reply.unwrap_or_else(|| json!({"jsonrpc": "2.0", "id": 0, "result": {}}));
+        self.write(json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request,
+                "response": {"mcp_response": reply},
+            },
+        }))
+        .await
     }
 
     async fn control(&mut self, request: Value) -> Result<(), Error> {
@@ -340,6 +367,10 @@ pub(crate) enum Frame {
     TaskBegan(TaskBegan),
     TaskEnded(TaskEnded),
     Tasks(Vec<TaskBegan>),
+    Asks {
+        request: String,
+        message: Value,
+    },
     Other,
 }
 
@@ -498,6 +529,16 @@ impl Import {
                 })
             }
             (Some("stream_event"), _) => stream(&frame).map_or(Frame::Other, Frame::Stream),
+            (Some("control_request"), _) => {
+                let ours = text("/request/subtype") == Some("mcp_message")
+                    && text("/request/server_name") == Some(TOOLS);
+                match (text("/request_id"), frame.pointer("/request/message")) {
+                    (Some(request), Some(message)) if ours => {
+                        Frame::Asks { request: request.to_string(), message: message.clone() }
+                    }
+                    _ => Frame::Other,
+                }
+            }
             _ => Frame::Other,
         }
     }

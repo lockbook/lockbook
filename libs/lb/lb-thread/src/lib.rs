@@ -21,12 +21,14 @@ use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 pub use claude::find as find_claude;
 pub use fork::{fork, seed};
 pub use host::host;
+use serde_json::Value;
 pub use session::{Command, Lease, lost, recover};
 use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::unbounded_channel;
 use uuid::Uuid;
@@ -74,11 +76,39 @@ pub struct Options {
     /// What this device is called in the thread.
     pub device: String,
     pub sessions: PathBuf,
+    pub serve: Option<Serve>,
+}
+
+pub const TOOLS: &str = "lockbook";
+
+#[derive(Clone)]
+pub struct Serve(Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>);
+
+impl Serve {
+    pub fn new(handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handle))
+    }
+
+    pub(crate) fn handle(&self, message: Value) -> Option<Value> {
+        (self.0)(message)
+    }
+}
+
+impl fmt::Debug for Serve {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Serve")
+    }
 }
 
 impl Options {
     pub fn new(dir: PathBuf) -> Self {
-        Self { claude: claude::find(), dir, device: device_name(), sessions: claude::sessions() }
+        Self {
+            claude: claude::find(),
+            dir,
+            device: device_name(),
+            sessions: claude::sessions(),
+            serve: None,
+        }
     }
 }
 

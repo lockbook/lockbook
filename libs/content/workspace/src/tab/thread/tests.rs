@@ -1046,3 +1046,15 @@ fn a_scroll_with_alt_held_goes_from_marker_to_marker() {
     act(&mut t, vec![swipe(fingers, TouchPhase::Move, 30.0, Modifiers::NONE)]);
     assert!((top(&mut t, 1) - landed - 30.0).abs() < 1.0);
 }
+
+#[test]
+fn claude_code_reads_a_note_through_lockbooks_tools() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.doc("todo.md", "buy milk");
+    thread(&mut t).send("lockbook:read:/todo.md".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert_eq!(thread.error, None);
+    let answer = &thread.rows[0].view.answer;
+    assert!(answer.starts_with("lockbook said: ") && answer.contains("buy milk"), "{answer}");
+}

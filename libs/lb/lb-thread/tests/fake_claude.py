@@ -134,6 +134,22 @@ def control(frame):
                        "response": answer}})
 
 
+replies = {}
+
+
+def lockbook(name, arguments):
+    request = f"mcp-{time.time()}"
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}
+    emit({"type": "control_request", "request_id": request,
+          "request": {"subtype": "mcp_message", "server_name": "lockbook", "message": call}})
+    with changed:
+        changed.wait_for(lambda: request in replies or state["eof"], timeout=10)
+        reply = replies.pop(request, None) or {}
+    content = ((reply.get("mcp_response") or {}).get("result") or {}).get("content") or []
+    return "".join(block.get("text", "") for block in content) or "no answer"
+
+
 def read():
     for line in sys.stdin:
         try:
@@ -153,6 +169,11 @@ def read():
             lifecycle(message["uuid"], "queued")
         elif frame.get("type") == "control_request":
             control(frame)
+        elif frame.get("type") == "control_response":
+            response = frame.get("response", {})
+            with changed:
+                replies[response.get("request_id")] = response.get("response")
+                changed.notify_all()
     with changed:
         state["eof"] = True
         changed.notify_all()
@@ -304,6 +325,9 @@ def turn(message):
     told = " with a record" if "<thread-history>" in prompt else ""
     answer = f"heard {earlier} earlier{told}: {prompt.strip().splitlines()[-1]}"
     answer += "".join(f" + {steer}" for steer in steers)
+    asked = re.search(r"lockbook:(\w+):(\S+)", prompt)
+    if asked and "--mcp-config" in sys.argv:
+        answer = "lockbook said: " + lockbook(asked.group(1), {"path": asked.group(2)})
     part({"type": "text", "text": answer}, {"type": "text_delta", "text": answer})
     result(messages, subtype="success", is_error=False, result=answer,
            terminal_reason="completed")

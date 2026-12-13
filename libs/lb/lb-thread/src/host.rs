@@ -8,6 +8,7 @@ use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::thread::{Body, Item, Origin, Outcome, TaskKind, TaskStatus};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
 use std::io::ErrorKind;
@@ -356,6 +357,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 model: settings.model.as_deref(),
                 effort: settings.effort.as_deref(),
                 permission_mode: settings.permission_mode.as_deref(),
+                serve: self.opts.serve.is_some(),
             })
             .await;
             match spawned {
@@ -572,7 +574,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Ok(None) | Err(_) => return self.exited().await,
         };
         let frame = self.import.frame(&line);
-        if !matches!(frame, Frame::TaskBegan(_) | Frame::Stream(_) | Frame::Other) {
+        let passing = matches!(frame, Frame::TaskBegan(_) | Frame::Stream(_) | Frame::Asks { .. });
+        if !passing && frame != Frame::Other {
             for task in std::mem::take(&mut self.listed) {
                 self.track(task).await?;
             }
@@ -589,10 +592,25 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Frame::TaskBegan(task) => self.task_began(task).await,
             Frame::Tasks(listed) => self.tasks_listed(listed).await,
             Frame::TaskEnded(ended) => self.task_reported(ended).await,
+            Frame::Asks { request, message } => self.asks(request, message).await,
             Frame::Other => Ok(()),
         }?;
         for shot in self.import.shots() {
             self.keep(shot).await?;
+        }
+        Ok(())
+    }
+
+    async fn asks(&mut self, request: String, message: Value) -> Result<(), Error> {
+        let reply = match self.opts.serve.clone() {
+            Some(serve) => tokio::task::spawn_blocking(move || serve.handle(message))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if let Some(running) = &mut self.running {
+            let _ = running.answer(&request, reply).await;
         }
         Ok(())
     }

@@ -15,7 +15,7 @@ use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
-use lb_thread::{Command, Event, Me, Options, Writing};
+use lb_thread::{Command, Event, Me, Options, Serve, Writing};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
@@ -327,7 +327,7 @@ impl Thread {
         for line in self.buffer.lines() {
             match &line.body {
                 Body::Item { turn, agent: None, item } if *turn == last.id => match item {
-                    Item::Call { call, name, args, .. } if name == "request_access" => {
+                    Item::Call { call, name, args, .. } if name.ends_with("request_access") => {
                         asked = Some((call, args));
                     }
                     Item::Result { call, ok: false, .. } => {
@@ -617,6 +617,8 @@ impl Thread {
                 opts.sessions = sessions.clone();
             }
             opts.device = self.device.clone();
+            let tools = tools::ThreadTools::new(self.core.clone(), self.id);
+            opts.serve = Some(Serve::new(move |message| tools.serve(&message)));
             opts
         });
 

@@ -1,7 +1,7 @@
 //! Turns run end to end against a vault, with `fake_claude.py` standing in for Claude Code.
 
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Line, Origin, Outcome, TaskStatus};
-use lb_thread::{Command, Error, Event, Options, Writing, fork, host, read, recover, send};
+use lb_thread::{Command, Error, Event, Options, Serve, Writing, fork, host, read, recover, send};
 use std::future::pending;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -839,4 +839,23 @@ fn interrupted(buffer: &Buffer) -> bool {
         .join("fake-claude-sessions")
         .join(format!("{session}.interrupted"))
         .exists()
+}
+
+#[tokio::test]
+async fn lockbooks_tools_are_served_to_claude_code() {
+    let Some(mut opts) = device("mac") else { return };
+    opts.serve = Some(Serve::new(|message| {
+        let id = message.get("id")?.clone();
+        let path = message.pointer("/params/arguments/path")?.as_str()?;
+        let text = format!("read {path}");
+        let result = serde_json::json!({"content": [{"type": "text", "text": text}]});
+        Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    }));
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let outcome = say(&lb, id, "lockbook:read:/todo.md", &opts).await.unwrap();
+    assert_eq!(outcome, Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["lockbook said: read /todo.md"]);
 }
