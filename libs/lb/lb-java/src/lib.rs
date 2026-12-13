@@ -1237,6 +1237,19 @@ pub extern "system" fn Java_net_lockbook_Lb_unshareFile<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_net_lockbook_Lb_getShareSources<'local>(
+    mut env: JNIEnv<'local>, class: JClass<'local>, jid: JString<'local>,
+) -> jobjectArray {
+    let lb = rlb(&mut env, &class);
+    let id = Uuid::from_str(&rstring(&mut env, jid)).unwrap();
+
+    match lb.get_share_sources(id) {
+        Ok(files) => jfiles(&mut env, files).into_raw(),
+        Err(err) => throw_err(&mut env, err).into_raw(),
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_net_lockbook_Lb_getPendingShares<'local>(
     mut env: JNIEnv<'local>, class: JClass<'local>,
 ) -> jobjectArray {

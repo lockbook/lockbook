@@ -226,6 +226,10 @@ impl Lb {
         self.block_on(self.lb.unshare_file(id, username))
     }
 
+    pub fn get_share_sources(&self, id: Uuid) -> LbResult<Vec<File>> {
+        self.block_on(self.lb.get_share_sources(id))
+    }
+
     pub fn get_pending_shares(&self) -> LbResult<Vec<File>> {
         self.block_on(self.lb.get_pending_shares())
     }

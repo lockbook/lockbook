@@ -40,6 +40,45 @@ async fn new_file() {
 }
 
 #[tokio::test]
+async fn share_sources_include_folder_access_after_removing_direct_share() {
+    let owner = test_core_with_account().await;
+    let direct_recipient = test_core_with_account().await;
+    let folder_recipient = test_core_with_account().await;
+    let direct_username = direct_recipient.get_account().unwrap().username.clone();
+    let folder_username = folder_recipient.get_account().unwrap().username.clone();
+
+    let folder = owner.create_at_path("projects/").await.unwrap();
+    let note = owner.create_at_path("projects/note.md").await.unwrap();
+    owner
+        .share_file(folder.id, &folder_username, ShareMode::Read)
+        .await
+        .unwrap();
+    owner
+        .share_file(note.id, &direct_username, ShareMode::Read)
+        .await
+        .unwrap();
+
+    let mut sources: Vec<_> = owner
+        .get_share_sources(note.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|file| (file.id, file.shares[0].shared_with.clone()))
+        .collect();
+    let mut expected =
+        vec![(folder.id, folder_username.clone()), (note.id, direct_username.clone())];
+    sources.sort();
+    expected.sort();
+    assert_eq!(sources, expected);
+
+    owner.unshare_file(note.id, &direct_username).await.unwrap();
+    let sources = owner.get_share_sources(note.id).await.unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].id, folder.id);
+    assert_eq!(sources[0].shares[0].shared_with, folder_username);
+}
+
+#[tokio::test]
 async fn new_files() {
     let cores = [test_core_with_account().await, test_core_with_account().await];
     let accounts = cores
