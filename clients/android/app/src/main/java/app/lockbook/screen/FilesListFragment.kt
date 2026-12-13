@@ -15,7 +15,6 @@ import androidx.annotation.StringRes
 import androidx.appcompat.widget.PopupMenu
 import androidx.core.content.ContextCompat
 import androidx.core.view.MenuCompat
-import androidx.core.view.doOnLayout
 import androidx.core.view.updatePadding
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
@@ -38,6 +37,7 @@ import com.afollestad.recyclical.withItem
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import net.lockbook.File
 import net.lockbook.File.FileType
@@ -181,7 +181,10 @@ class FilesListFragment :
         setUpFileActions()
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                selectionModel.uiState.collect(::renderSelection)
+                val barHeight = (requireActivity() as MainScreenActivity).fileSelectionBarHeight
+                combine(selectionModel.uiState, barHeight, ::Pair).collect { (state, height) ->
+                    renderSelection(state, height)
+                }
             }
         }
         (requireActivity().application as App).billingClientLifecycle.showInAppMessaging(requireActivity())
@@ -242,7 +245,7 @@ class FilesListFragment :
         recyclerView.layoutManager = LinearLayoutManager(requireContext())
         recyclerView.adapter = ConcatAdapter(fileSortAdapter, fileTreeAdapter)
         recyclerView.itemAnimator = null
-        (requireActivity() as MainScreenActivity).configureBottomNavigationFor(recyclerView) { height ->
+        (requireActivity() as MainScreenActivity).configureBottomNavigationFor(recyclerView, FileSelectionSource.Files) { height ->
             if (_binding == null) return@configureBottomNavigationFor
             bottomNavigationInset = height
             updateListBottomPadding()
@@ -364,24 +367,14 @@ class FilesListFragment :
         selectionModel.toggle(FileSelectionSource.Files, item.fileMetadata)
     }
 
-    private fun renderSelection(state: FileSelectionUiState) {
+    private fun renderSelection(
+        state: FileSelectionUiState,
+        barHeight: Int,
+    ) {
         val selectedIds = state.selectedIdsFor(FileSelectionSource.Files)
         fileTreeAdapter.setSelectedFileIds(selectedIds)
-        if (selectedIds.isEmpty()) {
-            selectionBottomBarInset = 0
-            updateListBottomPadding()
-        } else {
-            (requireActivity() as MainScreenActivity).fileSelectionBottomBarView.doOnLayout { sheet ->
-                if (
-                    selectionModel.uiState.value
-                        .selectedIdsFor(FileSelectionSource.Files)
-                        .isNotEmpty()
-                ) {
-                    selectionBottomBarInset = sheet.height
-                    updateListBottomPadding()
-                }
-            }
-        }
+        selectionBottomBarInset = if (selectedIds.isEmpty()) 0 else barHeight
+        updateListBottomPadding()
     }
 
     private fun updateListBottomPadding() {

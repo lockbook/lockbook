@@ -40,6 +40,8 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textview.MaterialTextView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.lockbook.Lb
@@ -53,11 +55,13 @@ class MainScreenActivity : AppCompatActivity() {
     val binding get() = _binding!!
     private lateinit var workspaceShell: AdaptiveWorkspaceShell
     private lateinit var fileSelectionBottomBarController: FileSelectionBottomBarController
+    private val selectionBarHeight = MutableStateFlow(0)
+    internal val fileSelectionBarHeight = selectionBarHeight.asStateFlow()
 
     private var isFileSelectionActive = false
     private var isBottomNavigationHidden = false
 
-    internal val fileSelectionBottomBarView: View
+    private val fileSelectionBottomBarView: View
         get() = binding.fileSelectionBottomBar.root
 
     internal val fileActionSnackbarAnchorView: View
@@ -162,6 +166,9 @@ class MainScreenActivity : AppCompatActivity() {
                 bottom = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom,
             )
             windowInsets
+        }
+        fileSelectionBottomBarView.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            selectionBarHeight.value = view.height
         }
         fileSelectionBottomBarController =
             FileSelectionBottomBarController(
@@ -524,6 +531,7 @@ class MainScreenActivity : AppCompatActivity() {
 
     internal fun configureBottomNavigationFor(
         recyclerView: RecyclerView,
+        selectionSource: FileSelectionSource? = null,
         onNavigationHeight: (Int) -> Unit,
     ) {
         recyclerView.addOnScrollListener(
@@ -533,7 +541,10 @@ class MainScreenActivity : AppCompatActivity() {
                     dx: Int,
                     dy: Int,
                 ) {
-                    if (!isFileSelectionActive && dy != 0) {
+                    val selection = fileSelectionModel.uiState.value
+                    if (selection.isActive && selection.source == selectionSource) {
+                        fileSelectionBottomBarController.onListScrolled(dy)
+                    } else if (!isFileSelectionActive && dy != 0) {
                         setBottomNavigationHidden(hidden = dy > 0)
                     }
                 }

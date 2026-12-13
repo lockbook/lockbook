@@ -18,11 +18,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.core.graphics.ColorUtils
 import androidx.core.view.doOnLayout
 import androidx.core.view.isVisible
@@ -31,18 +30,25 @@ import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.asLiveData
 import androidx.lifecycle.lifecycleScope
 import app.lockbook.R
+import app.lockbook.databinding.ShareRecipientChipBinding
 import app.lockbook.databinding.SheetShareFileBinding
+import app.lockbook.model.AccountStore
 import app.lockbook.model.FileMetadataStore
+import app.lockbook.model.FileShareRecipient
 import app.lockbook.model.FileTreeViewModel
+import app.lockbook.model.MetadataLoadState
+import app.lockbook.model.fileShareAccess
+import app.lockbook.model.isOtherKnownUsername
 import app.lockbook.screen.UpdateFilesUI
 import app.lockbook.util.harmonizedIdentityColors
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.color.MaterialColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.lockbook.File
@@ -58,14 +64,9 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
     private val fileTreeViewModel: FileTreeViewModel by activityViewModels()
     private val fileId by lazy { requireArguments().getString(FILE_ID_KEY)!! }
     private var contactUsernames: List<String> = emptyList()
-    private var recipients: List<Recipient> = emptyList()
-    private var accessLoad: Job? = null
+    private var recipients: List<FileShareRecipient> = emptyList()
     private var removingUsername: String? = null
-
-    private data class Recipient(
-        val username: String,
-        val inheritedFrom: String?,
-    )
+    private var unshareConfirmation: AlertDialog? = null
 
     companion object {
         const val TAG = "ShareFileBottomSheetFragment"
@@ -104,20 +105,32 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
     private fun configureShareView(savedInstanceState: Bundle?) {
         binding.shareFileName.text = requireArguments().getString(FILE_NAME_KEY)
         binding.shareFileInviteName.text = binding.shareFileName.text
-        FileMetadataStore.snapshots.asLiveData().observe(viewLifecycleOwner) { snapshot ->
-            if (snapshot != null) {
-                val current = snapshot.idsAndFiles[fileId]
-                if (current == null) {
-                    dismissAllowingStateLoss()
-                } else {
-                    binding.shareFileName.text = current.name
-                    binding.shareFileInviteName.text = current.name
-                    loadRecipients()
+        FileMetadataStore.snapshots
+            .combine(FileMetadataStore.loadState, ::Pair)
+            .asLiveData()
+            .observe(viewLifecycleOwner) { (snapshot, loadState) ->
+                val failed = loadState is MetadataLoadState.Failed
+                binding.shareFileAccessStatus.isVisible = failed
+                when {
+                    failed -> {
+                        binding.shareFileSharedSection.isVisible = false
+                        binding.shareFileLinkActions.isVisible = false
+                    }
+
+                    snapshot != null -> {
+                        val current = snapshot.idsAndFiles[fileId]
+                        if (current == null) {
+                            dismissAllowingStateLoss()
+                        } else {
+                            binding.shareFileName.text = current.name
+                            binding.shareFileInviteName.text = current.name
+                            renderFileAccess(current, snapshot.idsAndFiles)
+                        }
+                    }
                 }
             }
-        }
         fileTreeViewModel.sharingContacts.observe(viewLifecycleOwner) { contacts ->
-            contactUsernames = contacts.map { it.username }
+            contactUsernames = contacts.map { it.username }.filter { isOtherKnownUsername(it, AccountStore.username) }
             updateAccessRow()
         }
         binding.shareFileAccessPeople.doOnLayout { updateAccessRow() }
@@ -128,8 +141,9 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
             viewLifecycleOwner,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (!binding.shareFileBack.isEnabled) return
                     if (binding.shareFileInviteForm.isVisible) {
-                        if (binding.shareFileBack.isEnabled) showMainSheet()
+                        showMainSheet()
                     } else {
                         dismiss()
                     }
@@ -156,7 +170,7 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         binding.shareFileCopyLink.setOnClickListener { copyLockbookLink() }
         val restoredUsername = savedInstanceState?.getString(REMOVING_USERNAME_KEY)
         if (restoredUsername != null) {
-            showRemoveForm(restoredUsername)
+            if (isOtherKnownUsername(restoredUsername, AccountStore.username)) showRemoveForm(restoredUsername)
         } else if (savedInstanceState?.getBoolean(INVITE_FORM_VISIBLE_KEY) == true) {
             showInviteForm(clearUsername = false)
         }
@@ -171,6 +185,8 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
     }
 
     override fun onDestroyView() {
+        unshareConfirmation?.dismiss()
+        unshareConfirmation = null
         _binding = null
         super.onDestroyView()
     }
@@ -185,6 +201,7 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         username: String = "",
         clearUsername: Boolean = true,
     ) {
+        if (!binding.shareFileAddUser.isEnabled) return
         removingUsername = null
         binding.shareFileInviteTitle.setText(R.string.add_user)
         binding.shareFileAddUser.setText(R.string.grant_access)
@@ -201,6 +218,7 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
     }
 
     private fun showRemoveForm(username: String) {
+        if (!binding.shareFileAddUser.isEnabled) return
         removingUsername = username
         binding.shareFileInviteTitle.setText(R.string.remove_access)
         binding.shareFileAddUser.setText(R.string.remove_access)
@@ -230,38 +248,21 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         binding.shareFileName.requestFocus()
     }
 
-    private fun loadRecipients() {
-        accessLoad?.cancel()
-        accessLoad =
-            viewLifecycleOwner.lifecycleScope.launch {
-                try {
-                    recipients =
-                        withContext(Dispatchers.IO) {
-                            Lb
-                                .getShareSources(fileId)
-                                .sortedWith(compareBy({ it.id != fileId }, { it.name }, { it.id }))
-                                .flatMap { source ->
-                                    val inheritedFrom = source.name.takeUnless { source.id == fileId }
-                                    source.shares.map { Recipient(it.sharedWith, inheritedFrom) }
-                                }.distinctBy { it.username.lowercase() }
-                                .sortedBy { it.username.lowercase() }
-                        }
-                    binding.shareFileAccessStatus.isVisible = recipients.isEmpty()
-                    binding.shareFileAccessStatus.setText(R.string.no_shared_access)
-                    updateSharedChips()
-                    updateAccessRow()
-                    val selected = removingUsername
-                    if (selected != null && binding.shareFileBack.isEnabled &&
-                        recipients.none { it.username == selected && it.inheritedFrom == null }
-                    ) {
-                        showMainSheet()
-                    }
-                } catch (error: LbError) {
-                    Timber.e(error, "Unable to load file access")
-                    binding.shareFileAccessStatus.isVisible = true
-                    binding.shareFileAccessStatus.setText(R.string.could_not_load_file_access)
-                }
-            }
+    private fun renderFileAccess(
+        file: File,
+        files: Map<String, File>,
+    ) {
+        val access = fileShareAccess(file, files, AccountStore.username)
+        recipients = access.recipients
+        binding.shareFileLinkActions.isVisible = recipients.isNotEmpty() || access.sharedWithMe
+        updateSharedChips()
+        updateAccessRow()
+        val selected = removingUsername
+        if (selected != null && binding.shareFileBack.isEnabled &&
+            recipients.none { it.username == selected && it.removable }
+        ) {
+            showMainSheet()
+        }
     }
 
     private fun updateAccessRow() {
@@ -340,64 +341,22 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
     }
 
     private fun updateSharedChips() {
-        binding.shareFileSharedList.isVisible = recipients.isNotEmpty()
-        binding.shareFileSharedList.removeAllViews()
-        val density = resources.displayMetrics.density
+        binding.shareFileSharedSection.isVisible = recipients.isNotEmpty()
+        val list = binding.shareFileSharedList
+        list.removeAllViews()
 
-        fun dp(value: Int) = (value * density).toInt()
-
-        recipients.forEach { (username, inheritedFrom) ->
-            val canRemove = inheritedFrom == null && username != "<unknown>"
-            val label = inheritedFrom?.let { getString(R.string.access_via_folder, username, it) } ?: username
-            val colors = harmonizedIdentityColors(requireContext(), username)
-            val chip =
-                FrameLayout(requireContext()).apply {
-                    minimumHeight = dp(48)
-                    background =
-                        GradientDrawable().apply {
-                            cornerRadius = dp(24).toFloat()
-                            setColor(colors.accentContainer)
-                        }
-                    if (canRemove) {
-                        contentDescription = getString(R.string.remove_access_for_user, username)
-                        isFocusable = true
-                        val ripple = android.util.TypedValue()
-                        requireContext().theme.resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)
-                        foreground =
-                            androidx.appcompat.content.res.AppCompatResources
-                                .getDrawable(requireContext(), ripple.resourceId)
-                        setOnClickListener { showRemoveForm(username) }
-                    }
-                    addView(
-                        TextView(requireContext()).apply {
-                            text = label
-                            textSize = 14f
-                            setTextColor(colors.onAccentContainer)
-                            setPadding(dp(16), dp(12), dp(if (canRemove) 28 else 16), dp(12))
-                            if (canRemove) importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                        },
-                        FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
-                    )
-                    if (canRemove) {
-                        addView(
-                            ImageView(requireContext()).apply {
-                                setImageResource(R.drawable.ic_outline_clear_24)
-                                setColorFilter(colors.onAccentContainer)
-                                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                            },
-                            FrameLayout.LayoutParams(dp(16), dp(16), Gravity.TOP or Gravity.END).apply {
-                                topMargin = dp(4)
-                                marginEnd = dp(4)
-                            },
-                        )
-                    }
-                }
-            binding.shareFileSharedList.addView(
-                chip,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = dp(8)
-                },
-            )
+        recipients.forEach { recipient ->
+            val username = recipient.username
+            val inheritedFrom = recipient.inheritedFrom
+            val chip = ShareRecipientChipBinding.inflate(layoutInflater, list, false).root
+            chip.text = inheritedFrom?.let { getString(R.string.access_via_folder, username, it) } ?: username
+            if (recipient.removable) {
+                chip.isCloseIconVisible = true
+                chip.closeIconContentDescription = getString(R.string.remove_access_for_user, username)
+                chip.setOnCloseIconClickListener { confirmUnshare(username) }
+                chip.setOnClickListener { showRemoveForm(username) }
+            }
+            list.addView(chip)
         }
     }
 
@@ -426,12 +385,23 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         return readable
     }
 
-    private fun submitAccessChange() {
+    private fun confirmUnshare(username: String) {
+        if (!binding.shareFileAddUser.isEnabled || unshareConfirmation?.isShowing == true) return
+
+        unshareConfirmation =
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle(getString(R.string.confirm_unshare_with, username))
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.unshare) { _, _ -> submitAccessChange(username) }
+                .show()
+    }
+
+    private fun submitAccessChange(recipientToRemove: String? = removingUsername) {
         if (!binding.shareFileAddUser.isEnabled) return
 
-        val removing = removingUsername != null
+        val removing = recipientToRemove != null
         val username =
-            removingUsername ?: binding.shareFileUsername.text
+            recipientToRemove ?: binding.shareFileUsername.text
                 ?.toString()
                 ?.trim()
                 .orEmpty()
@@ -464,7 +434,6 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
                     FileMetadataStore.requestRefresh()
                     fileTreeViewModel._notifyUpdateFilesUI.postValue(UpdateFilesUI.RequestSync)
                 }
-                loadRecipients()
                 binding.shareFileUsername.text?.clear()
                 showMainSheet()
                 showSuccessSnackbar(
@@ -486,14 +455,19 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
     }
 
     private fun showError(error: LbError) {
-        binding.shareFileErrorMessage.text =
+        val message =
             if (error.kind == LbEC.Unexpected) {
                 Timber.e("Unexpected error changing file access: %s\n%s", error.msg, error.trace)
                 getString(R.string.unexpected_error)
             } else {
                 error.msg
             }
-        binding.shareFileErrorContainer.isVisible = true
+        if (binding.shareFileInviteForm.isVisible) {
+            binding.shareFileErrorMessage.text = message
+            binding.shareFileErrorContainer.isVisible = true
+        } else {
+            Snackbar.make(binding.root, message, Snackbar.LENGTH_LONG).show()
+        }
     }
 
     private fun showSuccessSnackbar(

@@ -6,7 +6,6 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import androidx.core.view.doOnLayout
 import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.fragment.app.Fragment
@@ -24,6 +23,7 @@ import app.lockbook.model.MainNavigationAction
 import app.lockbook.model.MainScreenViewModel
 import app.lockbook.model.RecentsFilterViewModel
 import app.lockbook.util.FilesFragment
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import net.lockbook.File
 
@@ -63,7 +63,8 @@ class RecentFilesFragment :
         binding.recentFilesList.adapter = ConcatAdapter(filters, adapter)
         binding.recentFilesList.itemAnimator = RecentsItemAnimator(requireContext())
         originalListPaddingBottom = binding.recentFilesList.paddingBottom
-        (requireActivity() as MainScreenActivity).configureBottomNavigationFor(binding.recentFilesList) { height ->
+        val activity = requireActivity() as MainScreenActivity
+        activity.configureBottomNavigationFor(binding.recentFilesList, FileSelectionSource.Recents) { height ->
             if (_binding == null) return@configureBottomNavigationFor
             bottomNavigationInset = height
             updateListBottomPadding()
@@ -112,7 +113,10 @@ class RecentFilesFragment :
             )
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                selectionModel.uiState.collect(::renderSelection)
+                val barHeight = (requireActivity() as MainScreenActivity).fileSelectionBarHeight
+                combine(selectionModel.uiState, barHeight, ::Pair).collect { (state, height) ->
+                    renderSelection(state, height)
+                }
             }
         }
     }
@@ -137,24 +141,14 @@ class RecentFilesFragment :
         selectionModel.toggle(FileSelectionSource.Recents, file)
     }
 
-    private fun renderSelection(state: FileSelectionUiState) {
+    private fun renderSelection(
+        state: FileSelectionUiState,
+        barHeight: Int,
+    ) {
         val selectedIds = state.selectedIdsFor(FileSelectionSource.Recents)
         adapter.setSelectedFileIds(selectedIds)
-        if (selectedIds.isEmpty()) {
-            selectionBottomBarInset = 0
-            updateListBottomPadding()
-        } else {
-            (requireActivity() as MainScreenActivity).fileSelectionBottomBarView.doOnLayout { sheet ->
-                if (
-                    selectionModel.uiState.value
-                        .selectedIdsFor(FileSelectionSource.Recents)
-                        .isNotEmpty()
-                ) {
-                    selectionBottomBarInset = sheet.height
-                    updateListBottomPadding()
-                }
-            }
-        }
+        selectionBottomBarInset = if (selectedIds.isEmpty()) 0 else barHeight
+        updateListBottomPadding()
     }
 
     private fun updateListBottomPadding() {

@@ -8,6 +8,9 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.core.view.doOnLayout
 import androidx.core.view.isVisible
+import androidx.core.view.updatePadding
+import androidx.dynamicanimation.animation.FloatPropertyCompat
+import androidx.dynamicanimation.animation.SpringAnimation
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
 import androidx.interpolator.view.animation.FastOutSlowInInterpolator
@@ -21,6 +24,7 @@ import app.lockbook.model.MainNavigationAction
 import app.lockbook.model.MainScreenViewModel
 import app.lockbook.model.TransientScreen
 import com.google.android.material.color.MaterialColors
+import com.google.android.material.motion.MotionUtils
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -29,6 +33,8 @@ import net.lockbook.File
 import net.lockbook.Lb
 import net.lockbook.LbError
 import java.lang.ref.WeakReference
+import kotlin.math.roundToInt
+import com.google.android.material.R as MaterialR
 
 internal enum class FileSelectionAction(
     @param:StringRes val titleRes: Int,
@@ -70,7 +76,35 @@ internal class FileSelectionBottomBarController(
     private val onVisibilityChanged: (Boolean) -> Unit = {},
 ) {
     private val count = root.findViewById<android.widget.TextView>(R.id.file_selection_count)
+    private val content = root.findViewById<View>(R.id.file_selection_content)
     private val actions = root.findViewById<ViewGroup>(R.id.file_selection_actions)
+    private val expandedPadding = root.resources.getDimensionPixelSize(R.dimen.file_selection_padding_expanded)
+    private val collapsedPadding = root.resources.getDimensionPixelSize(R.dimen.file_selection_padding_collapsed)
+    private var targetPadding = expandedPadding
+    private val paddingSpring =
+        SpringAnimation(
+            content,
+            object : FloatPropertyCompat<View>("bottomPadding") {
+                override fun getValue(view: View): Float = view.paddingBottom.toFloat()
+
+                override fun setValue(
+                    view: View,
+                    value: Float,
+                ) {
+                    val padding = value.roundToInt()
+                    if (padding != view.paddingBottom) view.updatePadding(bottom = padding)
+                }
+            },
+        ).apply {
+            spring =
+                MotionUtils.resolveThemeSpringForce(
+                    root.context,
+                    MaterialR.attr.motionSpringFastSpatial,
+                    MaterialR.style.Motion_Material3_Spring_Standard_Fast_Spatial,
+                )
+            setMinValue(collapsedPadding.toFloat())
+            setMaxValue(expandedPadding.toFloat())
+        }
     private val actionButtons = FileSelectionAction.entries.associateWith(::addAction)
     private var renderedState = FileSelectionUiState()
 
@@ -95,6 +129,16 @@ internal class FileSelectionBottomBarController(
         if (visibilityChanged) setSheetVisible(state.isActive)
     }
 
+    fun onListScrolled(dy: Int) {
+        if (!renderedState.isActive || dy == 0) return
+
+        val padding = (targetPadding - dy).coerceIn(collapsedPadding, expandedPadding)
+        if (padding == targetPadding) return
+
+        targetPadding = padding
+        paddingSpring.animateToFinalPosition(padding.toFloat())
+    }
+
     private fun setSheetVisible(isVisible: Boolean) {
         root.animate().cancel()
         if (isVisible) showSheet() else hideSheet()
@@ -103,6 +147,8 @@ internal class FileSelectionBottomBarController(
 
     private fun showSheet() {
         val startOffscreen = !root.isVisible
+        targetPadding = expandedPadding
+        content.updatePadding(bottom = expandedPadding)
         root.isVisible = true
         root.doOnLayout {
             if (!renderedState.isActive) return@doOnLayout
@@ -117,6 +163,7 @@ internal class FileSelectionBottomBarController(
     }
 
     private fun hideSheet() {
+        paddingSpring.cancel()
         root
             .animate()
             .translationY(root.height.toFloat())
@@ -207,7 +254,6 @@ internal class FileSelectionActionDispatcher(
 
             FileSelectionAction.Share -> {
                 files.singleOrNull()?.let { mainScreenModel.launchTransientScreen(TransientScreen.Share(it)) }
-                onClearSelection()
             }
 
             FileSelectionAction.Export -> {

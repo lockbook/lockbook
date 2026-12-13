@@ -371,12 +371,13 @@
     <string name="metadata_retry">Try again</string>
     <string name="create_file_choose_another_location">%1$s Choose another location.</string>
     <string name="people_with_access">People with access</string>
-    <string name="no_shared_access">No shared access</string>
     <string name="could_not_load_file_access">Couldn’t load file access</string>
     <string name="access_via_folder">%1$s · via %2$s</string>
     <string name="remove_access">Remove access</string>
     <string name="remove_access_for_user">Remove access for %1$s</string>
     <string name="access_removed_for_user">Removed access for %1$s</string>
+    <string name="confirm_unshare_with">Are you sure you want to unshare with %1$s?</string>
+    <string name="unshare">Unshare</string>
     <string name="recent_filter_notes">Notes</string>
     <string name="recent_filter_drawings">Drawings</string>
     <string name="recent_filter_images">Images</string>
