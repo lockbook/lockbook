@@ -173,7 +173,7 @@ object FileMetadataStore {
 /** Core's Java metadata objects have reference equality; reuse unchanged entries across snapshots. */
 private fun File.sameMetadataAs(other: File): Boolean =
     id == other.id && parent == other.parent && name == other.name && type == other.type &&
-        lastModified == other.lastModified && lastModifiedBy == other.lastModifiedBy &&
+        lastModified == other.lastModified && lastModifiedBy == other.lastModifiedBy && owner == other.owner &&
         shares.size == other.shares.size &&
         shares.indices.all { index ->
             val left = shares[index]
