@@ -1,7 +1,6 @@
 use crate::Lb;
 use crate::io::docs::LocalDocuments;
 use crate::io::server::Server;
-use crate::model::access_info::UserAccessMode;
 use crate::model::api::GetPublicKeyRequest;
 use crate::model::errors::{LbErr, LbErrKind, LbResult};
 use crate::model::file::{File, ShareMode};
@@ -26,37 +25,6 @@ pub struct SharingContact {
 }
 
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
-    /// Metadata with share grants that apply to this file, including inherited grants.
-    /// Use the underlying access sources because a link can change a file's displayed parent.
-    #[instrument(level = "debug", skip(self))]
-    pub async fn get_share_sources(&self, id: Uuid) -> LbResult<Vec<File>> {
-        let me = Owner(self.keychain.get_pk()?);
-        let tx = self.ro_tx().await;
-        let db = tx.db();
-        let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
-
-        if tree.calculate_deleted(&id)? || tree.access_mode(me, &id)? < Some(UserAccessMode::Read) {
-            return Err(LbErrKind::FileNonexistent.into());
-        }
-
-        let mut sources = Vec::new();
-        for source in tree.access_sources(&id)? {
-            if !tree.find(&source)?.user_access_keys().iter().any(|key| {
-                !key.deleted
-                    && key.encrypted_by != key.encrypted_for
-                    && key.mode != UserAccessMode::Owner
-            }) || tree.access_mode(me, &source)? < Some(UserAccessMode::Read)
-            {
-                continue;
-            }
-            let file = tree.decrypt(&self.keychain, &source, &db.pub_key_lookup)?;
-            if !file.shares.is_empty() {
-                sources.push(file);
-            }
-        }
-        Ok(sources)
-    }
-
     /// Ranked contacts for the signed-in account. This is a local, read-only query;
     /// callers should run it off their UI thread.
     /// Inheritance follows real metadata parents, never the local placement of a link.

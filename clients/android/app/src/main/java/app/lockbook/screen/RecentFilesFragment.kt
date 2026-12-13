@@ -23,7 +23,6 @@ import app.lockbook.model.MainNavigationAction
 import app.lockbook.model.MainScreenViewModel
 import app.lockbook.model.RecentsFilterViewModel
 import app.lockbook.util.FilesFragment
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import net.lockbook.File
 
@@ -41,7 +40,7 @@ class RecentFilesFragment :
     private var filterChips: RecentEditorFilterAdapter? = null
     private var originalListPaddingBottom = 0
     private var bottomNavigationInset = 0
-    private var selectionBottomBarInset = 0
+    private var hasSelection = false
     private val adapter by lazy {
         RecentFilesAdapter(
             onFileClick = ::onFileClicked,
@@ -113,10 +112,7 @@ class RecentFilesFragment :
             )
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                val barHeight = (requireActivity() as MainScreenActivity).fileSelectionBarHeight
-                combine(selectionModel.uiState, barHeight, ::Pair).collect { (state, height) ->
-                    renderSelection(state, height)
-                }
+                selectionModel.uiState.collect(::renderSelection)
             }
         }
     }
@@ -141,19 +137,17 @@ class RecentFilesFragment :
         selectionModel.toggle(FileSelectionSource.Recents, file)
     }
 
-    private fun renderSelection(
-        state: FileSelectionUiState,
-        barHeight: Int,
-    ) {
+    private fun renderSelection(state: FileSelectionUiState) {
         val selectedIds = state.selectedIdsFor(FileSelectionSource.Recents)
         adapter.setSelectedFileIds(selectedIds)
-        selectionBottomBarInset = if (selectedIds.isEmpty()) 0 else barHeight
+        hasSelection = selectedIds.isNotEmpty()
         updateListBottomPadding()
     }
 
     private fun updateListBottomPadding() {
+        val selectionInset = if (hasSelection) binding.root.expandedSelectionBarHeight() else 0
         binding.recentFilesList.updatePadding(
-            bottom = originalListPaddingBottom + maxOf(bottomNavigationInset, selectionBottomBarInset),
+            bottom = originalListPaddingBottom + maxOf(bottomNavigationInset, selectionInset),
         )
     }
 

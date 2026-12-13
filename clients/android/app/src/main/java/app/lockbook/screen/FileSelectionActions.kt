@@ -1,11 +1,17 @@
 package app.lockbook.screen
 
+import android.annotation.SuppressLint
 import android.content.res.ColorStateList
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat
 import androidx.core.view.doOnLayout
 import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
@@ -33,6 +39,7 @@ import net.lockbook.File
 import net.lockbook.Lb
 import net.lockbook.LbError
 import java.lang.ref.WeakReference
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import com.google.android.material.R as MaterialR
 
@@ -69,13 +76,23 @@ internal enum class FileSelectionAction(
             (!documentOnly || files.any { it.type == File.FileType.Document })
 }
 
+// Keep list padding fixed while the selection bar animates.
+internal fun View.expandedSelectionBarHeight(): Int {
+    val navigationInset = ViewCompat.getRootWindowInsets(this)?.getInsets(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
+    return navigationInset +
+        resources.getDimensionPixelSize(R.dimen.file_selection_handle_height) +
+        resources.getDimensionPixelSize(R.dimen.file_selection_handle_spacing) +
+        resources.getDimensionPixelSize(R.dimen.file_selection_action_height) +
+        resources.getDimensionPixelSize(R.dimen.file_selection_padding_expanded)
+}
+
 internal class FileSelectionBottomBarController(
     private val root: View,
     private val onAction: (FileSelectionAction, List<File>) -> Unit,
     private val onClearSelection: () -> Unit,
     private val onVisibilityChanged: (Boolean) -> Unit = {},
 ) {
-    private val count = root.findViewById<android.widget.TextView>(R.id.file_selection_count)
+    private val handle = root.findViewById<View>(R.id.file_selection_handle)
     private val content = root.findViewById<View>(R.id.file_selection_content)
     private val actions = root.findViewById<ViewGroup>(R.id.file_selection_actions)
     private val expandedPadding = root.resources.getDimensionPixelSize(R.dimen.file_selection_padding_expanded)
@@ -110,7 +127,60 @@ internal class FileSelectionBottomBarController(
 
     init {
         root.isVisible = false
-        root.findViewById<View>(R.id.clear_file_selection).setOnClickListener { onClearSelection() }
+        enableDragToDismiss()
+        ViewCompat.replaceAccessibilityAction(handle, AccessibilityActionCompat.ACTION_DISMISS, null) { _, _ ->
+            onClearSelection()
+            true
+        }
+    }
+
+    // The handle’s dismiss action provides the accessible equivalent of the drag gesture.
+    @SuppressLint("ClickableViewAccessibility")
+    private fun enableDragToDismiss() {
+        val slop = ViewConfiguration.get(root.context).scaledTouchSlop
+        var startX = 0f
+        var startY: Float? = null
+        var dragging = false
+        // Buttons and the horizontal action list handle their own touches first.
+        root.setOnTouchListener { _, event ->
+            if (!renderedState.isActive) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.rawX
+                    startY = event.rawY
+                    dragging = false
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val distance = event.rawY - (startY ?: return@setOnTouchListener true)
+                    if (!dragging && distance > slop && distance > abs(event.rawX - startX)) {
+                        root.animate().cancel()
+                        root.alpha = 1f
+                        paddingSpring.cancel()
+                        targetPadding = content.paddingBottom
+                        dragging = true
+                    }
+                    if (dragging) root.translationY = (distance - slop).coerceAtLeast(0f)
+                }
+
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_DOWN -> {
+                    startY = null
+                    if (dragging) {
+                        dragging = false
+                        if (event.actionMasked == MotionEvent.ACTION_UP && root.translationY >= root.height / 4f) {
+                            onClearSelection()
+                        } else {
+                            root
+                                .animate()
+                                .translationY(0f)
+                                .setDuration(SHEET_ENTER_DURATION_MS)
+                                .start()
+                        }
+                    }
+                }
+            }
+            true
+        }
     }
 
     fun render(
@@ -118,7 +188,7 @@ internal class FileSelectionBottomBarController(
         title: String? = null,
     ) {
         if (state.isActive) {
-            count.text = title ?: root.context.getString(R.string.files_list_items_selected, state.selectedCount)
+            handle.contentDescription = title ?: root.context.getString(R.string.files_list_items_selected, state.selectedCount)
             actionButtons.forEach { (action, button) ->
                 button.isVisible = action in state.visibleActions
             }
@@ -156,6 +226,7 @@ internal class FileSelectionBottomBarController(
             root
                 .animate()
                 .translationY(0f)
+                .alpha(1f)
                 .setDuration(SHEET_ENTER_DURATION_MS)
                 .setInterpolator(FastOutSlowInInterpolator())
                 .start()
@@ -167,11 +238,13 @@ internal class FileSelectionBottomBarController(
         root
             .animate()
             .translationY(root.height.toFloat())
+            .alpha(0f)
             .setDuration(SHEET_EXIT_DURATION_MS)
             .setInterpolator(FastOutSlowInInterpolator())
             .withEndAction {
                 if (!renderedState.isActive) {
                     root.isVisible = false
+                    root.alpha = 1f
                     root.translationY = 0f
                 }
             }.start()
@@ -200,7 +273,7 @@ internal class FileSelectionBottomBarController(
 }
 
 private const val SHEET_ENTER_DURATION_MS = 220L
-private const val SHEET_EXIT_DURATION_MS = 180L
+private const val SHEET_EXIT_DURATION_MS = 240L
 
 internal class FileSelectionActionDispatcher(
     private val fragment: Fragment,

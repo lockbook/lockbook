@@ -4,8 +4,11 @@ package app.lockbook.screen
 
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Rect
 import android.os.Bundle
+import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -19,6 +22,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.GravityCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.children
 import androidx.core.view.doOnLayout
 import androidx.core.view.forEach
 import androidx.core.view.isVisible
@@ -40,8 +44,6 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textview.MaterialTextView
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.lockbook.Lb
@@ -55,8 +57,6 @@ class MainScreenActivity : AppCompatActivity() {
     val binding get() = _binding!!
     private lateinit var workspaceShell: AdaptiveWorkspaceShell
     private lateinit var fileSelectionBottomBarController: FileSelectionBottomBarController
-    private val selectionBarHeight = MutableStateFlow(0)
-    internal val fileSelectionBarHeight = selectionBarHeight.asStateFlow()
 
     private var isFileSelectionActive = false
     private var isBottomNavigationHidden = false
@@ -166,9 +166,6 @@ class MainScreenActivity : AppCompatActivity() {
                 bottom = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom,
             )
             windowInsets
-        }
-        fileSelectionBottomBarView.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
-            selectionBarHeight.value = view.height
         }
         fileSelectionBottomBarController =
             FileSelectionBottomBarController(
@@ -512,6 +509,55 @@ class MainScreenActivity : AppCompatActivity() {
                 alertModel.notify(message)
             }
         }
+    }
+
+    private val outsideSelectionTap by lazy {
+        GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapUp(e: MotionEvent): Boolean = isOutsideSelection(e)
+            },
+        )
+    }
+    private var trackingOutsideTap = false
+
+    private fun isOutsideSelection(event: MotionEvent): Boolean {
+        val bounds = Rect()
+
+        fun View.containsTap() = getGlobalVisibleRect(bounds) && bounds.contains(event.x.toInt(), event.y.toInt())
+
+        if (fileSelectionBottomBarView.containsTap()) return false
+        val listId =
+            when (fileSelectionModel.uiState.value.source) {
+                FileSelectionSource.Files -> R.id.files_list
+                FileSelectionSource.Recents -> R.id.recent_files_list
+                null -> return false
+            }
+        val list = binding.filesContainer.findViewById<RecyclerView>(listId) ?: return false
+        // With clipToPadding=false a row can still be visible inside the padded area.
+        return !list.containsTap() || list.children.none { it.containsTap() }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            trackingOutsideTap = isFileSelectionActive && isOutsideSelection(event)
+        }
+        if (trackingOutsideTap) {
+            val tapped = outsideSelectionTap.onTouchEvent(event)
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                trackingOutsideTap = false
+            }
+            if (tapped && event.actionMasked == MotionEvent.ACTION_UP) {
+                // Cancel the underlying click so the first tap only exits selection mode.
+                val cancel = MotionEvent.obtain(event)
+                cancel.action = MotionEvent.ACTION_CANCEL
+                super.dispatchTouchEvent(cancel)
+                cancel.recycle()
+                fileSelectionModel.clear()
+                return true
+            }
+        }
+        return super.dispatchTouchEvent(event)
     }
 
     internal fun setFileSelectionActive(isActive: Boolean) {

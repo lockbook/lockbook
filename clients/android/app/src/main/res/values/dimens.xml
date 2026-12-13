@@ -5,4 +5,7 @@
     <dimen name="username_avatar_size">24dp</dimen>
     <dimen name="file_selection_padding_expanded">96dp</dimen>
     <dimen name="file_selection_padding_collapsed">8dp</dimen>
+    <dimen name="file_selection_handle_height">28dp</dimen>
+    <dimen name="file_selection_handle_spacing">8dp</dimen>
+    <dimen name="file_selection_action_height">80dp</dimen>
 </resources>

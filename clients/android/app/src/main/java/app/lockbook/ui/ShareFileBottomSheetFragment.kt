@@ -28,18 +28,16 @@ import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.asLiveData
-import androidx.lifecycle.lifecycleScope
 import app.lockbook.R
 import app.lockbook.databinding.ShareRecipientChipBinding
 import app.lockbook.databinding.SheetShareFileBinding
 import app.lockbook.model.AccountStore
+import app.lockbook.model.FileAccessChange
 import app.lockbook.model.FileMetadataStore
 import app.lockbook.model.FileShareRecipient
 import app.lockbook.model.FileTreeViewModel
-import app.lockbook.model.MetadataLoadState
 import app.lockbook.model.fileShareAccess
 import app.lockbook.model.isOtherKnownUsername
-import app.lockbook.screen.UpdateFilesUI
 import app.lockbook.util.harmonizedIdentityColors
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
@@ -47,10 +45,7 @@ import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.filterNotNull
 import net.lockbook.File
 import net.lockbook.File.ShareMode
 import net.lockbook.Lb
@@ -65,15 +60,13 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
     private val fileId by lazy { requireArguments().getString(FILE_ID_KEY)!! }
     private var contactUsernames: List<String> = emptyList()
     private var recipients: List<FileShareRecipient> = emptyList()
-    private var removingUsername: String? = null
-    private var unshareConfirmation: AlertDialog? = null
+    private var recipientDialog: AlertDialog? = null
 
     companion object {
         const val TAG = "ShareFileBottomSheetFragment"
         private const val FILE_ID_KEY = "file_id"
         private const val FILE_NAME_KEY = "file_name"
         private const val INVITE_FORM_VISIBLE_KEY = "invite_form_visible"
-        private const val REMOVING_USERNAME_KEY = "removing_username"
 
         fun newInstance(file: File): ShareFileBottomSheetFragment =
             ShareFileBottomSheetFragment().apply {
@@ -106,29 +99,21 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         binding.shareFileName.text = requireArguments().getString(FILE_NAME_KEY)
         binding.shareFileInviteName.text = binding.shareFileName.text
         FileMetadataStore.snapshots
-            .combine(FileMetadataStore.loadState, ::Pair)
+            .filterNotNull()
             .asLiveData()
-            .observe(viewLifecycleOwner) { (snapshot, loadState) ->
-                val failed = loadState is MetadataLoadState.Failed
-                binding.shareFileAccessStatus.isVisible = failed
-                when {
-                    failed -> {
-                        binding.shareFileSharedSection.isVisible = false
-                        binding.shareFileLinkActions.isVisible = false
-                    }
-
-                    snapshot != null -> {
-                        val current = snapshot.idsAndFiles[fileId]
-                        if (current == null) {
-                            dismissAllowingStateLoss()
-                        } else {
-                            binding.shareFileName.text = current.name
-                            binding.shareFileInviteName.text = current.name
-                            renderFileAccess(current, snapshot.idsAndFiles)
-                        }
-                    }
+            .observe(viewLifecycleOwner) { snapshot ->
+                val current = snapshot.idsAndFiles[fileId]
+                if (current == null) {
+                    dismissAllowingStateLoss()
+                } else {
+                    binding.shareFileName.text = current.name
+                    binding.shareFileInviteName.text = current.name
+                    renderFileAccess(current, snapshot.idsAndFiles)
                 }
             }
+        fileTreeViewModel.accessChange(fileId).observe(viewLifecycleOwner) { change ->
+            if (change != null) renderAccessChange(change)
+        }
         fileTreeViewModel.sharingContacts.observe(viewLifecycleOwner) { contacts ->
             contactUsernames = contacts.map { it.username }.filter { isOtherKnownUsername(it, AccountStore.username) }
             updateAccessRow()
@@ -136,17 +121,12 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         binding.shareFileAccessPeople.doOnLayout { updateAccessRow() }
         binding.shareFileAddPerson.setOnClickListener { showInviteForm() }
         binding.shareFileAddFirstPerson.setOnClickListener { showInviteForm() }
-        binding.shareFileBack.setOnClickListener { showMainSheet() }
+        binding.shareFileBack.setOnClickListener { navigateBack() }
         (requireDialog() as BottomSheetDialog).onBackPressedDispatcher.addCallback(
             viewLifecycleOwner,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    if (!binding.shareFileBack.isEnabled) return
-                    if (binding.shareFileInviteForm.isVisible) {
-                        showMainSheet()
-                    } else {
-                        dismiss()
-                    }
+                    navigateBack()
                 }
             },
         )
@@ -168,10 +148,7 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
             }
         }
         binding.shareFileCopyLink.setOnClickListener { copyLockbookLink() }
-        val restoredUsername = savedInstanceState?.getString(REMOVING_USERNAME_KEY)
-        if (restoredUsername != null) {
-            if (isOtherKnownUsername(restoredUsername, AccountStore.username)) showRemoveForm(restoredUsername)
-        } else if (savedInstanceState?.getBoolean(INVITE_FORM_VISIBLE_KEY) == true) {
+        if (savedInstanceState?.getBoolean(INVITE_FORM_VISIBLE_KEY) == true) {
             showInviteForm(clearUsername = false)
         }
     }
@@ -184,15 +161,19 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         }
     }
 
+    override fun onDestroy() {
+        if (isRemoving) fileTreeViewModel.dismissAccessSheet(fileId)
+        super.onDestroy()
+    }
+
     override fun onDestroyView() {
-        unshareConfirmation?.dismiss()
-        unshareConfirmation = null
+        recipientDialog?.dismiss()
+        recipientDialog = null
         _binding = null
         super.onDestroyView()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString(REMOVING_USERNAME_KEY, removingUsername)
         outState.putBoolean(INVITE_FORM_VISIBLE_KEY, _binding?.shareFileInviteForm?.isVisible == true)
         super.onSaveInstanceState(outState)
     }
@@ -202,11 +183,6 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         clearUsername: Boolean = true,
     ) {
         if (!binding.shareFileAddUser.isEnabled) return
-        removingUsername = null
-        binding.shareFileInviteTitle.setText(R.string.add_user)
-        binding.shareFileAddUser.setText(R.string.grant_access)
-        binding.shareFileUsername.isEnabled = true
-        binding.shareFileAccessModeLayout.isVisible = true
         binding.shareFileErrorContainer.isVisible = false
         if (clearUsername) {
             binding.shareFileUsername.setText(username)
@@ -217,29 +193,20 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         binding.shareFileUsername.requestFocus()
     }
 
-    private fun showRemoveForm(username: String) {
-        if (!binding.shareFileAddUser.isEnabled) return
-        removingUsername = username
-        binding.shareFileInviteTitle.setText(R.string.remove_access)
-        binding.shareFileAddUser.setText(R.string.remove_access)
-        binding.shareFileUsername.setText(username)
-        binding.shareFileUsername.isEnabled = false
-        binding.shareFileUsernameLayout.error = null
-        binding.shareFileAccessModeLayout.isVisible = false
-        binding.shareFileErrorContainer.isVisible = false
-        binding.shareFileMainContent.visibility = View.INVISIBLE
-        binding.shareFileInviteForm.isVisible = true
-        hideKeyboard()
-        binding.shareFileAddUser.requestFocus()
-    }
-
     private fun hideKeyboard() {
         (requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(binding.shareFileUsername.windowToken, 0)
     }
 
+    private fun navigateBack() {
+        if (binding.shareFileInviteForm.isVisible && binding.shareFileAddUser.isEnabled) {
+            showMainSheet()
+        } else {
+            dismiss()
+        }
+    }
+
     private fun showMainSheet() {
-        removingUsername = null
         binding.shareFileInviteForm.visibility = View.INVISIBLE
         binding.shareFileMainContent.isVisible = true
         binding.shareFileErrorContainer.isVisible = false
@@ -257,12 +224,6 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         binding.shareFileLinkActions.isVisible = recipients.isNotEmpty() || access.sharedWithMe
         updateSharedChips()
         updateAccessRow()
-        val selected = removingUsername
-        if (selected != null && binding.shareFileBack.isEnabled &&
-            recipients.none { it.username == selected && it.removable }
-        ) {
-            showMainSheet()
-        }
     }
 
     private fun updateAccessRow() {
@@ -349,12 +310,21 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
             val username = recipient.username
             val inheritedFrom = recipient.inheritedFrom
             val chip = ShareRecipientChipBinding.inflate(layoutInflater, list, false).root
-            chip.text = inheritedFrom?.let { getString(R.string.access_via_folder, username, it) } ?: username
+            chip.text = username
             if (recipient.removable) {
                 chip.isCloseIconVisible = true
-                chip.closeIconContentDescription = getString(R.string.remove_access_for_user, username)
-                chip.setOnCloseIconClickListener { confirmUnshare(username) }
-                chip.setOnClickListener { showRemoveForm(username) }
+                chip.closeIconContentDescription = getString(R.string.unshare_with_user, username)
+                chip.setOnCloseIconClickListener { confirmUnshare(recipient) }
+                chip.setOnClickListener { confirmUnshare(recipient) }
+            } else if (inheritedFrom != null) {
+                chip.setOnClickListener {
+                    if (recipientDialog?.isShowing == true) return@setOnClickListener
+                    recipientDialog =
+                        MaterialAlertDialogBuilder(requireContext())
+                            .setMessage(getString(R.string.access_via_folder, username, inheritedFrom))
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
+                }
             }
             list.addView(chip)
         }
@@ -385,23 +355,26 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         return readable
     }
 
-    private fun confirmUnshare(username: String) {
-        if (!binding.shareFileAddUser.isEnabled || unshareConfirmation?.isShowing == true) return
+    private fun confirmUnshare(recipient: FileShareRecipient) {
+        if (!binding.shareFileAddUser.isEnabled || recipientDialog?.isShowing == true) return
 
-        unshareConfirmation =
+        val username = recipient.username
+        val via = recipient.inheritedFrom
+        recipientDialog =
             MaterialAlertDialogBuilder(requireContext())
                 .setTitle(getString(R.string.confirm_unshare_with, username))
-                .setNegativeButton(R.string.cancel, null)
-                .setPositiveButton(R.string.unshare) { _, _ -> submitAccessChange(username) }
+                .apply {
+                    if (via != null) setMessage(getString(R.string.unshare_folder_warning, username, via))
+                }.setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.unshare) { _, _ -> submitAccessChange(recipient) }
                 .show()
     }
 
-    private fun submitAccessChange(recipientToRemove: String? = removingUsername) {
+    private fun submitAccessChange(recipientToRemove: FileShareRecipient? = null) {
         if (!binding.shareFileAddUser.isEnabled) return
 
-        val removing = recipientToRemove != null
         val username =
-            recipientToRemove ?: binding.shareFileUsername.text
+            recipientToRemove?.username ?: binding.shareFileUsername.text
                 ?.toString()
                 ?.trim()
                 .orEmpty()
@@ -412,46 +385,38 @@ class ShareFileBottomSheetFragment : BottomSheetDialogFragment() {
         binding.shareFileUsernameLayout.error = null
         binding.shareFileErrorContainer.isVisible = false
 
+        if (recipientToRemove != null && recipientToRemove !in recipients) return
         val mode =
-            when (binding.shareFileAccessMode.text.toString()) {
-                getString(R.string.share_mode_write) -> ShareMode.Write
+            when {
+                recipientToRemove != null -> null
+                binding.shareFileAccessMode.text.toString() == getString(R.string.share_mode_write) -> ShareMode.Write
                 else -> ShareMode.Read
             }
+        fileTreeViewModel.changeFileAccess(fileId, username, mode, recipientToRemove?.inheritedFrom)
+    }
 
-        binding.shareFileAddUser.isEnabled = false
-        binding.shareFileBack.isEnabled = false
-        binding.shareFileUsername.isEnabled = false
-        binding.shareFileAccessMode.isEnabled = false
-        isCancelable = false
-        viewLifecycleOwner.lifecycleScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    if (removing) {
-                        Lb.unshareFile(fileId, username)
-                    } else {
-                        Lb.shareFile(fileId, username, mode == ShareMode.Write)
-                    }
-                    FileMetadataStore.requestRefresh()
-                    fileTreeViewModel._notifyUpdateFilesUI.postValue(UpdateFilesUI.RequestSync)
-                }
-                binding.shareFileUsername.text?.clear()
-                showMainSheet()
-                showSuccessSnackbar(
-                    getString(if (removing) R.string.access_removed_for_user else R.string.shared_with, username),
-                    offerLink = !removing,
-                )
-            } catch (err: LbError) {
-                showError(err)
-            } finally {
-                _binding?.let {
-                    it.shareFileAddUser.isEnabled = true
-                    it.shareFileBack.isEnabled = true
-                    it.shareFileUsername.isEnabled = removingUsername == null
-                    it.shareFileAccessMode.isEnabled = true
-                }
-                isCancelable = true
-            }
+    private fun renderAccessChange(change: FileAccessChange) {
+        binding.shareFileAddUser.isEnabled = !change.pending
+        binding.shareFileUsername.isEnabled = !change.pending
+        binding.shareFileAccessMode.isEnabled = !change.pending
+        if (change.pending) return
+
+        fileTreeViewModel.consumeAccessResult(fileId)
+        if (change.error != null) {
+            showError(change.error)
+            return
         }
+
+        binding.shareFileUsername.text?.clear()
+        showMainSheet()
+        showSuccessSnackbar(
+            when {
+                change.inheritedFrom != null -> getString(R.string.unshared_with_folder_access, change.username, change.inheritedFrom)
+                change.mode == null -> getString(R.string.unshared_with_user, change.username)
+                else -> getString(R.string.shared_with, change.username)
+            },
+            offerLink = change.mode != null,
+        )
     }
 
     private fun showError(error: LbError) {

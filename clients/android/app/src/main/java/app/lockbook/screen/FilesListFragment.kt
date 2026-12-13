@@ -37,7 +37,6 @@ import com.afollestad.recyclical.withItem
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import net.lockbook.File
 import net.lockbook.File.FileType
@@ -63,7 +62,7 @@ class FilesListFragment :
     private var fileActionDispatcher: FileSelectionActionDispatcher? = null
     private var originalListPaddingBottom = 0
     private var bottomNavigationInset = 0
-    private var selectionBottomBarInset = 0
+    private var hasSelection = false
     private var folderTransition: Animator? = null
     private var folderTransitionId = 0
     private var latestFiles: List<FileViewHolderInfo> = emptyList()
@@ -181,10 +180,7 @@ class FilesListFragment :
         setUpFileActions()
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                val barHeight = (requireActivity() as MainScreenActivity).fileSelectionBarHeight
-                combine(selectionModel.uiState, barHeight, ::Pair).collect { (state, height) ->
-                    renderSelection(state, height)
-                }
+                selectionModel.uiState.collect(::renderSelection)
             }
         }
         (requireActivity().application as App).billingClientLifecycle.showInAppMessaging(requireActivity())
@@ -367,19 +363,17 @@ class FilesListFragment :
         selectionModel.toggle(FileSelectionSource.Files, item.fileMetadata)
     }
 
-    private fun renderSelection(
-        state: FileSelectionUiState,
-        barHeight: Int,
-    ) {
+    private fun renderSelection(state: FileSelectionUiState) {
         val selectedIds = state.selectedIdsFor(FileSelectionSource.Files)
         fileTreeAdapter.setSelectedFileIds(selectedIds)
-        selectionBottomBarInset = if (selectedIds.isEmpty()) 0 else barHeight
+        hasSelection = selectedIds.isNotEmpty()
         updateListBottomPadding()
     }
 
     private fun updateListBottomPadding() {
+        val selectionInset = if (hasSelection) binding.root.expandedSelectionBarHeight() else 0
         binding.filesList.updatePadding(
-            bottom = originalListPaddingBottom + maxOf(bottomNavigationInset, selectionBottomBarInset),
+            bottom = originalListPaddingBottom + maxOf(bottomNavigationInset, selectionInset),
         )
     }
 
