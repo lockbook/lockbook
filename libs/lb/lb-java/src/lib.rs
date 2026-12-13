@@ -238,6 +238,10 @@ fn jfile<'local>(env: &mut JNIEnv<'local>, file: File) -> JObject<'local> {
     env.set_field(&obj, "lastModifiedBy", "Ljava/lang/String;", JValue::Object(&last_modified_by))
         .unwrap();
 
+    let owner = jni_string(env, file.owner);
+    env.set_field(&obj, "owner", "Ljava/lang/String;", JValue::Object(&owner))
+        .unwrap();
+
     let share_class = env.find_class("net/lockbook/File$Share").unwrap();
     let share_mode_class = env.find_class("net/lockbook/File$ShareMode").unwrap();
 
