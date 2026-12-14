@@ -4,45 +4,27 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:layout_gravity="bottom"
-    android:minHeight="160dp"
     android:visibility="gone"
-    app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
+    app:cardBackgroundColor="?attr/colorSurfaceContainerLow"
     app:cardElevation="8dp"
     app:shapeAppearanceOverlay="@style/FileSelectionBottomSheetShape"
     app:strokeWidth="0dp">
 
     <LinearLayout
+        android:id="@+id/file_selection_content"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:paddingTop="8dp"
-        android:paddingBottom="6dp">
+        android:paddingBottom="@dimen/file_selection_padding_expanded">
 
-        <LinearLayout
+        <androidx.appcompat.widget.AppCompatImageView
+            android:id="@+id/file_selection_handle"
+            style="@style/Widget.Material3.BottomSheet.DragHandle"
             android:layout_width="match_parent"
-            android:layout_height="40dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingStart="20dp"
-            android:paddingEnd="4dp">
-
-            <com.google.android.material.textview.MaterialTextView
-                android:id="@+id/file_selection_count"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:textAppearance="?attr/textAppearanceTitleMedium" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/clear_file_selection"
-                style="@style/Widget.Material3.Button.IconButton"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
-                android:contentDescription="@string/cancel"
-                app:icon="@drawable/ic_outline_clear_24"
-                app:iconSize="24dp" />
-
-        </LinearLayout>
+            android:layout_height="@dimen/file_selection_handle_height"
+            android:layout_marginBottom="@dimen/file_selection_handle_spacing"
+            android:paddingBottom="0dp"
+            android:importantForAccessibility="yes" />
 
         <HorizontalScrollView
             android:layout_width="match_parent"

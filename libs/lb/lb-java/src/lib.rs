@@ -238,6 +238,10 @@ fn jfile<'local>(env: &mut JNIEnv<'local>, file: File) -> JObject<'local> {
     env.set_field(&obj, "lastModifiedBy", "Ljava/lang/String;", JValue::Object(&last_modified_by))
         .unwrap();
 
+    let owner = jni_string(env, file.owner);
+    env.set_field(&obj, "owner", "Ljava/lang/String;", JValue::Object(&owner))
+        .unwrap();
+
     let share_class = env.find_class("net/lockbook/File$Share").unwrap();
     let share_mode_class = env.find_class("net/lockbook/File$ShareMode").unwrap();
 
@@ -1218,6 +1222,20 @@ pub extern "system" fn Java_net_lockbook_Lb_shareFile<'local>(
     let mode = if jis_write_mode == 1 { ShareMode::Write } else { ShareMode::Read };
 
     if let Err(err) = lb.share_file(id, &username, mode) {
+        throw_err(&mut env, err);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_net_lockbook_Lb_unshareFile<'local>(
+    mut env: JNIEnv<'local>, class: JClass<'local>, jid: JString<'local>,
+    jusername: JString<'local>,
+) {
+    let lb = rlb(&mut env, &class);
+    let id = Uuid::from_str(&rstring(&mut env, jid)).unwrap();
+    let username = rstring(&mut env, jusername);
+
+    if let Err(err) = lb.unshare_file(id, &username) {
         throw_err(&mut env, err);
     }
 }

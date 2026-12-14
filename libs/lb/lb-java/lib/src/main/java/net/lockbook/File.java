@@ -16,6 +16,8 @@ public class File {
     @Nonnull
     public String lastModifiedBy;
     @Nonnull
+    public String owner;
+    @Nonnull
     public Share[] shares;
 
     public boolean isRoot() {

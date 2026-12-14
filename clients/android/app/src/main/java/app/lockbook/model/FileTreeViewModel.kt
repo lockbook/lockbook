@@ -80,6 +80,14 @@ private fun deserializePinnedFiles(serializedPins: String): MutableList<PinnedFi
         Timber.e(exception, "Unable to parse pinned files.")
     }.getOrDefault(mutableListOf())
 
+internal data class FileAccessChange(
+    val username: String,
+    val mode: File.ShareMode?,
+    val inheritedFrom: String? = null,
+    val pending: Boolean = true,
+    val error: LbError? = null,
+)
+
 class FileTreeViewModel(
     application: Application,
 ) : AndroidViewModel(application) {
@@ -159,6 +167,59 @@ class FileTreeViewModel(
             }
         }
         loadPinnedFiles()
+    }
+
+    // Keep pending changes across sheet recreation, independently for each file.
+    private class AccessState : MutableLiveData<FileAccessChange?>() {
+        var dismissed = false
+    }
+
+    private val accessChanges = mutableMapOf<String, AccessState>()
+
+    internal fun accessChange(fileId: String): LiveData<FileAccessChange?> =
+        accessChanges.getOrPut(fileId, ::AccessState).apply { dismissed = false }
+
+    internal fun changeFileAccess(
+        fileId: String,
+        username: String,
+        mode: File.ShareMode?,
+        inheritedFrom: String? = null,
+    ) {
+        val state = accessChanges.getOrPut(fileId, ::AccessState)
+        if (state.value?.pending == true) return
+        val change = FileAccessChange(username, mode, inheritedFrom)
+        state.value = change
+        viewModelScope.launch {
+            val error =
+                try {
+                    withContext(Dispatchers.IO) {
+                        if (mode == null) {
+                            Lb.unshareFile(fileId, username)
+                        } else {
+                            Lb.shareFile(fileId, username, mode == File.ShareMode.Write)
+                        }
+                        FileMetadataStore.requestRefresh()
+                    }
+                    _notifyUpdateFilesUI.value = UpdateFilesUI.RequestSync
+                    null
+                } catch (err: LbError) {
+                    err
+                }
+            if (state.dismissed) {
+                accessChanges.remove(fileId)
+            } else {
+                state.value = change.copy(pending = false, error = error)
+            }
+        }
+    }
+
+    internal fun consumeAccessResult(fileId: String) {
+        accessChanges[fileId]?.value = null
+    }
+
+    internal fun dismissAccessSheet(fileId: String) {
+        val state = accessChanges[fileId] ?: return
+        if (state.value?.pending == true) state.dismissed = true else accessChanges.remove(fileId)
     }
 
     private suspend fun refreshSharingContacts() {

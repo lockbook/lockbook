@@ -15,7 +15,6 @@ import androidx.annotation.StringRes
 import androidx.appcompat.widget.PopupMenu
 import androidx.core.content.ContextCompat
 import androidx.core.view.MenuCompat
-import androidx.core.view.doOnLayout
 import androidx.core.view.updatePadding
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
@@ -63,7 +62,7 @@ class FilesListFragment :
     private var fileActionDispatcher: FileSelectionActionDispatcher? = null
     private var originalListPaddingBottom = 0
     private var bottomNavigationInset = 0
-    private var selectionBottomBarInset = 0
+    private var hasSelection = false
     private var folderTransition: Animator? = null
     private var folderTransitionId = 0
     private var latestFiles: List<FileViewHolderInfo> = emptyList()
@@ -242,7 +241,7 @@ class FilesListFragment :
         recyclerView.layoutManager = LinearLayoutManager(requireContext())
         recyclerView.adapter = ConcatAdapter(fileSortAdapter, fileTreeAdapter)
         recyclerView.itemAnimator = null
-        (requireActivity() as MainScreenActivity).configureBottomNavigationFor(recyclerView) { height ->
+        (requireActivity() as MainScreenActivity).configureBottomNavigationFor(recyclerView, FileSelectionSource.Files) { height ->
             if (_binding == null) return@configureBottomNavigationFor
             bottomNavigationInset = height
             updateListBottomPadding()
@@ -367,26 +366,14 @@ class FilesListFragment :
     private fun renderSelection(state: FileSelectionUiState) {
         val selectedIds = state.selectedIdsFor(FileSelectionSource.Files)
         fileTreeAdapter.setSelectedFileIds(selectedIds)
-        if (selectedIds.isEmpty()) {
-            selectionBottomBarInset = 0
-            updateListBottomPadding()
-        } else {
-            (requireActivity() as MainScreenActivity).fileSelectionBottomBarView.doOnLayout { sheet ->
-                if (
-                    selectionModel.uiState.value
-                        .selectedIdsFor(FileSelectionSource.Files)
-                        .isNotEmpty()
-                ) {
-                    selectionBottomBarInset = sheet.height
-                    updateListBottomPadding()
-                }
-            }
-        }
+        hasSelection = selectedIds.isNotEmpty()
+        updateListBottomPadding()
     }
 
     private fun updateListBottomPadding() {
+        val selectionInset = if (hasSelection) binding.root.expandedSelectionBarHeight() else 0
         binding.filesList.updatePadding(
-            bottom = originalListPaddingBottom + maxOf(bottomNavigationInset, selectionBottomBarInset),
+            bottom = originalListPaddingBottom + maxOf(bottomNavigationInset, selectionInset),
         )
     }
 

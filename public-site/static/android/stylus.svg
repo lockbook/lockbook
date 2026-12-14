@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="320" viewBox="0 0 32 320" fill="none">
+  <defs>
+    <linearGradient id="barrel" x1="4" y1="0" x2="28" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#b5bdc9"/><stop offset=".28" stop-color="#f7f9fc"/><stop offset=".56" stop-color="#e6ebf2"/><stop offset="1" stop-color="#a8b3c3"/>
+    </linearGradient>
+    <linearGradient id="grip" x1="5" y1="0" x2="27" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#a1acbc"/><stop offset=".35" stop-color="#e1e7f0"/><stop offset="1" stop-color="#939fb1"/>
+    </linearGradient>
+  </defs>
+  <path d="M4 18C4 10.3 9.4 4 16 4s12 6.3 12 14v240H4V18Z" fill="url(#barrel)" stroke="#8c98aa" stroke-width=".7"/>
+  <path d="M8 20C8 14 10.5 10 13 9" stroke="white" stroke-opacity=".8" stroke-width="2" stroke-linecap="round"/>
+  <path d="M4 50h24" stroke="#b5bfce"/>
+  <rect x="22" y="113" width="3" height="42" rx="1.5" fill="#8b97a9"/>
+  <path d="M4 254h24v19c0 5-2 11-4 16l-6 18h-4l-6-18c-2-5-4-11-4-16v-19Z" fill="url(#grip)" stroke="#8c98aa" stroke-width=".7"/>
+  <path d="m12 299 2 13c.3 2 1 4 2 4s1.7-2 2-4l2-13h-8Z" fill="#283244"/>
+  <path d="M9 264v11c0 4 1 8 2 11" stroke="#f4f7fb" stroke-opacity=".7" stroke-linecap="round"/>
+</svg>

@@ -27,10 +27,12 @@ jobs:
         KEY_FILE=$(mktemp)
         echo "$GCP_PUB_SITE_SA_KEY" > "$KEY_FILE"
         
-        nix-shell -p zola openssl google-cloud-sdk --command "
+        nix-shell -p zola openssl google-cloud-sdk stdenv.cc --command "
+          set -e
+          export PATH=\$CARGO_HOME/bin:\$PATH
+          cargo test --locked --manifest-path ../Cargo.toml -p lb-site-assets
           gcloud auth activate-service-account --key-file=$KEY_FILE
           
-          export PATH=\$CARGO_HOME/bin:\$PATH
           rustup target add wasm32-unknown-unknown 
           cargo install trunk mdbook wasm-bindgen-cli 
           ./build.sh --deploy

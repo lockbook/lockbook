@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#f5f7fc"/>
+  <g font-family="Nunito">
+    <text x="64" y="82" font-size="28" font-weight="700" fill="#294f9c">Lockbook for Android</text>
+    <text x="64" y="212" font-size="66" font-weight="700" fill="#1a2030">Notes that<tspan x="64" dy="78">stay yours.</tspan></text>
+    <text x="68" y="366" font-size="26" fill="#354156">Markdown notes. Sketches.<tspan x="68" dy="38">Offline access. Encrypted sync.</tspan></text>
+    <rect x="64" y="482" width="284" height="62" rx="31" fill="#294f9c"/>
+    <text x="96" y="522" font-size="23" font-weight="700" fill="white">Get on Google Play</text>
+  </g>
+  <ellipse cx="967" cy="329" rx="253" ry="291" fill="#d9e4ff"/>
+  <rect x="831" y="41" width="262" height="548" rx="32" fill="#20252d"/>
+  <defs><clipPath id="screen"><rect x="843" y="50" width="238" height="530" rx="23"/></clipPath></defs>
+  <image x="843" y="50" width="238" height="530" preserveAspectRatio="none" clip-path="url(#screen)" href="data:image/png;base64,{{HERO_DATA}}"/>
+</svg>
