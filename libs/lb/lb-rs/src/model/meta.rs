@@ -74,17 +74,17 @@ pub struct AttachmentAccessInfo {
     pub key: EncryptedKey,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+/// A file's color. A file with none takes its parent's.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileColor {
-    Black,
-    Grey,
+    /// The theme's text color, which keeps a file from taking its parent's color.
+    Foreground,
     Red,
     Green,
     Yellow,
     Blue,
     Magenta,
     Cyan,
-    White,
 }
 
 impl Meta {
