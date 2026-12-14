@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{
     Area, Color32, CornerRadius, CursorIcon, Id, Key, Modifiers, Order, Pos2, Rect, Sense, Shape,
-    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
+    Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use lb::Uuid;
 use lb::blocking::Lb;
@@ -28,9 +28,9 @@ use lb::model::file::File;
 use lb::model::file_metadata::FileType;
 use lb::model::thread::{Body as ThreadBody, Buffer as ThreadBuffer, CommentTarget, Line as ThreadLine};
 use serde::{Deserialize, Serialize};
-use workspace_rs::tab::markdown_editor::{CommentSpanHighlight, OutlineHeading};
+use workspace_rs::tab::markdown_editor::{CommentSpanHighlight, MdEdit, OutlineHeading};
 use workspace_rs::tab::{Fragment, TextFragmentSpec, build_text_fragment, resolve_text_fragment};
-use workspace_rs::theme::palette_v2::username_color;
+use workspace_rs::theme::palette_v2::{Mode, Palette, ThemeExt as _, username_color};
 
 use crate::components::domain::attachments;
 use crate::components::ds::{
@@ -1161,6 +1161,9 @@ pub struct CommentsState {
     pub drafting_new: Option<Option<CommentAnchor>>,
     /// Draft text in the bottom hairline-top composer (shared across new-thread & reply).
     pub composer_text: String,
+    /// Glyphon-backed multi-line editor for comment composers so color emojis,
+    /// `:shortcode:` completions, wrapping, and macOS IME / dictation work cleanly.
+    pub(crate) composer_edit: Option<MdEdit>,
     /// Focus the bottom composer on the next draw pass.
     pub composer_focus_requested: bool,
     /// Scroll the thread conversation to the newest message on the next draw pass.
@@ -1313,6 +1316,121 @@ impl CommentsState {
         let inline_focused = self.inline_expanded_turn.is_some()
             && ctx.memory(|m| m.has_focus(Self::inline_composer_id()));
         sidecar_focused || inline_focused
+    }
+
+    fn ensure_composer_edit(&mut self, ctx: &egui::Context) -> &mut MdEdit {
+        let edit = self.composer_edit.get_or_insert_with(|| {
+            let mut e = MdEdit::empty(ctx.clone());
+            e.renderer.layout.row_height = TextRole::Ui.size();
+            e.renderer.layout.row_spacing = 5.0;
+            e
+        });
+        if edit.renderer.buffer.current.text != self.composer_text {
+            edit.set_text(&self.composer_text);
+            let end = edit.renderer.buffer.current.segs.last_cursor_position();
+            edit.renderer.buffer.current.selection = (end, end);
+        }
+        edit
+    }
+
+    /// Run keyboard/IME input for the comment composer BEFORE height measurement so
+    /// wrapped text, emojis, and `:shortcode:` completions settle in the same frame.
+    /// Returns `true` when `Enter` (without Shift) or `Cmd+Enter` submits.
+    pub(crate) fn process_composer_input(&mut self, ctx: &egui::Context, composer_id: Id) -> bool {
+        use workspace_rs::show::InputStateExt as _;
+
+        if std::mem::take(&mut self.composer_focus_requested) {
+            ctx.memory_mut(|m| m.request_focus(composer_id));
+        }
+
+        let edit = self.ensure_composer_edit(ctx);
+        let focused = ctx.memory(|m| m.has_focus(composer_id));
+        let completing = edit.emoji_completions.active
+            || edit.link_completions.active
+            || edit.language_completions.active;
+        let has_ime_event =
+            ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+        let composing = edit.renderer.ime_marked.is_some() || has_ime_event;
+
+        let submit = focused
+            && !composing
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND, Key::Enter)
+                    || (!completing && i.consume_key_exact(Modifiers::NONE, Key::Enter))
+            });
+
+        // Plain Enter submits, so Shift+Enter acts as this editor's newline.
+        if focused {
+            ctx.input_mut(|i| {
+                for event in &mut i.events {
+                    if let egui::Event::Key { key: Key::Enter, modifiers, .. } = event {
+                        modifiers.shift = false;
+                    }
+                }
+            });
+        }
+
+        let _ = edit.handle_input(ctx, composer_id);
+
+        if let Some(edit) = self.composer_edit.as_ref() {
+            if self.composer_text != edit.renderer.buffer.current.text {
+                self.composer_text = edit.renderer.buffer.current.text.clone();
+            }
+        }
+
+        submit
+    }
+
+    fn measure_composer_text_height(&mut self, ctx: &egui::Context, text_w: f32, max_h: f32) -> f32 {
+        let edit = self.ensure_composer_edit(ctx);
+        edit.measure_height(text_w.max(60.0))
+            .clamp(edit.row_height(), max_h)
+    }
+
+    fn paint_composer_editor(
+        &mut self, ui: &mut Ui, ds: &DesktopDs, text_rect: Rect, composer_id: Id, hint: &str,
+    ) {
+        let saved_theme = ui.ctx().get_lb_theme();
+        let mut themed = saved_theme.clone();
+        if ds.cs.seed.accent != ds::kit::color::Accent::Ink
+            && !matches!(themed.accent_hue, Palette::Black | Palette::White)
+        {
+            let unified = ds.cs.accent().text_low();
+            match themed.current {
+                Mode::Light => *themed.dim.get_color_mut(themed.accent_hue) = unified,
+                Mode::Dark => *themed.bright.get_color_mut(themed.accent_hue) = unified,
+            }
+        }
+        ui.ctx().set_lb_theme(themed);
+
+        let edit = self.ensure_composer_edit(ui.ctx());
+        edit.show(ui, text_rect, composer_id);
+        let is_empty = edit.renderer.buffer.current.text.is_empty();
+        let row_h = edit.row_height();
+        if is_empty {
+            let (ph_sh, ph_m) = prepare_custom(
+                ui.ctx(),
+                hint,
+                TextRole::Ui.size(),
+                TextRole::Ui.line_height(),
+                Weight::Regular,
+                ds.cs.muted_text,
+                text_rect.width().max(40.0),
+                1,
+                false,
+                false,
+            );
+            paint_on_baseline(
+                ui.painter(),
+                ph_sh,
+                ph_m,
+                text_rect.left(),
+                text_rect.top() + row_h * 0.5 + ph_m.ascender_h * 0.5,
+            );
+        }
+        edit.show_completions(ui);
+
+        ui.ctx().set_lb_theme(saved_theme);
     }
 }
 
@@ -2990,9 +3108,17 @@ fn paint_focused_thread_or_draft(
         Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
     );
 
-    // ── 3. Reserve Bottom Borderless Hairline-Top Composer & Scrollable Conversation Above ──
-    let composer_lines = app.comments.composer_text.lines().count().clamp(1, 5);
-    let composer_h = (28.0 + composer_lines as f32 * 20.0).clamp(52.0, 136.0);
+    // ── 3. Process Composer Input First, Then Measure & Reserve Bottom Composer ──
+    let has_anchor = anchor_opt.is_some();
+    let send_d = 28.0;
+    let composer_text_w = (rect.width() - send_d - 10.0).max(80.0);
+    let submitted_by_key = app
+        .comments
+        .process_composer_input(ui.ctx(), CommentsState::composer_id());
+    let text_h = app
+        .comments
+        .measure_composer_text_height(ui.ctx(), composer_text_w, 108.0);
+    let composer_h = (text_h + 24.0).clamp(52.0, 140.0);
     let composer_top = (rect.bottom() - composer_h - 10.0).max(qhr.bottom() + 60.0);
     let conv_rect =
         Rect::from_min_max(pos2(rect.left(), qhr.bottom() + 1.0), pos2(rect.right(), composer_top));
@@ -3031,7 +3157,7 @@ fn paint_focused_thread_or_draft(
                         paint_comment_bubble(ui, ds, conv_rect.width(), msg, current_user, now_ms);
                     }
                 } else {
-                    let prompt = if anchor_opt.is_some() {
+                    let prompt = if has_anchor {
                         "Start a thread on this selection."
                     } else {
                         "Add a comment to this note."
@@ -3059,7 +3185,7 @@ fn paint_focused_thread_or_draft(
 
     // ── 4. Single Borderless Hairline-Top Composer Pinned at Bottom ──
     let hint = if is_draft { "Add a comment…" } else { "Reply…" };
-    let submitted = paint_bottom_composer(app, ui, ds, composer_rect, hint);
+    let submitted = paint_bottom_composer(app, ui, ds, composer_rect, hint, submitted_by_key);
     if submitted {
         let body = app.comments.composer_text.trim().to_string();
         if !body.is_empty() {
@@ -3232,6 +3358,7 @@ pub(crate) fn paint_comment_bubble(
 /// Borderless hairline-top bottom composer: `Enter` submits, `Shift+Enter` inserts newline.
 fn paint_bottom_composer(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, hint: &str,
+    submitted_by_key: bool,
 ) -> bool {
     // Top hairline separator.
     ui.painter().hline(
@@ -3241,23 +3368,7 @@ fn paint_bottom_composer(
     );
 
     let composer_id = CommentsState::composer_id();
-    let has_focus = ui.memory(|m| m.has_focus(composer_id));
-    let mut submit = false;
-
-    // Intercept plain `Enter` (without Shift) before TextEdit consumes it so `Shift+Enter`
-    // naturally inserts a newline while `Enter` submits cleanly.
-    if has_focus {
-        let enter_without_shift = ui.ctx().input_mut(|i| {
-            if !i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt {
-                i.consume_key(Modifiers::NONE, Key::Enter)
-            } else {
-                false
-            }
-        });
-        if enter_without_shift {
-            submit = true;
-        }
-    }
+    let mut submit = submitted_by_key;
 
     let send_d = 28.0;
     let content_top = rect.top() + 10.0;
@@ -3266,26 +3377,8 @@ fn paint_bottom_composer(
         pos2((rect.right() - send_d - 10.0).max(rect.left() + 80.0), rect.bottom()),
     );
 
-    ui.scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
-        let accent = ds.cs.accent();
-        ui.visuals_mut().selection.bg_fill = accent.ui_bg();
-        ui.visuals_mut().selection.stroke.color = ds.cs.neutral.text_high();
-        ui.visuals_mut().text_cursor.stroke.color = accent.text_low();
-        let resp = ui.add_sized(
-            text_rect.size(),
-            TextEdit::multiline(&mut app.comments.composer_text)
-                .id(composer_id)
-                .frame(egui::Frame::NONE)
-                .desired_width(text_rect.width())
-                .desired_rows(1)
-                .hint_text(hint)
-                .font(egui::FontId::proportional(13.5))
-                .text_color(ds.cs.neutral.text_high()),
-        );
-        if std::mem::take(&mut app.comments.composer_focus_requested) {
-            resp.request_focus();
-        }
-    });
+    app.comments
+        .paint_composer_editor(ui, ds, text_rect, composer_id, hint);
 
     // Right-aligned circular send icon button (`↑`).
     let can_send = !app.comments.composer_text.trim().is_empty();
@@ -4176,10 +4269,15 @@ fn paint_thread_sidecar_focused(
         Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
     );
 
-    // 3. Reserve Bottom `TC2` Split-Footer Composer & Scrollable Conversation Above.
-    let composer_lines = app.comments.composer_text.lines().count().clamp(1, 5);
+    // 3. Process Composer Input First, Then Measure & Reserve Bottom `TC2` Split-Footer Composer.
+    let submitted_by_key = app
+        .comments
+        .process_composer_input(ui.ctx(), CommentsState::composer_id());
+    let text_h = app
+        .comments
+        .measure_composer_text_height(ui.ctx(), rect.width(), 108.0);
     let footer_h = 34.0;
-    let composer_h = (22.0 + composer_lines as f32 * 20.0 + footer_h).clamp(84.0, 174.0);
+    let composer_h = (text_h + 22.0 + footer_h).clamp(84.0, 180.0);
     let composer_top = (rect.bottom() - composer_h - 10.0).max(qhr.bottom() + 60.0);
     let conv_rect =
         Rect::from_min_max(pos2(rect.left(), qhr.bottom() + 1.0), pos2(rect.right(), composer_top));
@@ -4260,6 +4358,7 @@ fn paint_thread_sidecar_focused(
         is_draft,
         can_stage,
         is_already_staged,
+        submitted_by_key,
     );
 
     if send_to_agent_clicked && can_stage {
@@ -4371,7 +4470,7 @@ fn build_staged_quote_for_context(
 #[allow(clippy::too_many_arguments)]
 fn paint_thread_bottom_composer(
     app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, rect: Rect, hint: &str, is_draft: bool,
-    can_stage: bool, is_already_staged: bool,
+    can_stage: bool, is_already_staged: bool, submitted_by_key: bool,
 ) -> (bool, bool) {
     ui.painter().hline(
         rect.left()..=rect.right(),
@@ -4380,22 +4479,8 @@ fn paint_thread_bottom_composer(
     );
 
     let composer_id = CommentsState::composer_id();
-    let has_focus = ui.memory(|m| m.has_focus(composer_id));
-    let mut submit = false;
+    let mut submit = submitted_by_key;
     let mut stage_clicked = false;
-
-    if has_focus {
-        let enter_without_shift = ui.ctx().input_mut(|i| {
-            if !i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt {
-                i.consume_key(Modifiers::NONE, Key::Enter)
-            } else {
-                false
-            }
-        });
-        if enter_without_shift {
-            submit = true;
-        }
-    }
 
     let footer_h = 30.0;
     let footer_rect = Rect::from_min_max(
@@ -4407,26 +4492,8 @@ fn paint_thread_bottom_composer(
         pos2(rect.right(), (footer_rect.top() - 6.0).max(rect.top() + 28.0)),
     );
 
-    ui.scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
-        let accent = ds.cs.accent();
-        ui.visuals_mut().selection.bg_fill = accent.ui_bg();
-        ui.visuals_mut().selection.stroke.color = ds.cs.neutral.text_high();
-        ui.visuals_mut().text_cursor.stroke.color = accent.text_low();
-        let resp = ui.add_sized(
-            text_rect.size(),
-            TextEdit::multiline(&mut app.comments.composer_text)
-                .id(composer_id)
-                .frame(egui::Frame::NONE)
-                .desired_width(text_rect.width())
-                .desired_rows(1)
-                .hint_text(hint)
-                .font(egui::FontId::proportional(13.5))
-                .text_color(ds.cs.neutral.text_high()),
-        );
-        if std::mem::take(&mut app.comments.composer_focus_requested) {
-            resp.request_focus();
-        }
-    });
+    app.comments
+        .paint_composer_editor(ui, ds, text_rect, composer_id, hint);
 
     // Footer row: left `👥 Human-only` cue, right `Send to agent ↗` + `Reply ↑`.
     let fcy = footer_rect.center().y;
@@ -4683,27 +4750,15 @@ pub fn paint_inline_turn_comments(
                 }
             }
 
-            // 3. Inline reply input (`Reply to team… (won't wake agent)` + circular `↑` send).
+            // 3. Inline reply input + circular `↑` send (Glyphon-backed `MdEdit`).
             ui.add_space(12.0);
-            let lines = comments.composer_text.lines().count().clamp(1, 4);
-            let input_h = (16.0 + lines as f32 * 20.0).clamp(36.0, 96.0);
-            let (comp_r, _) = ui.allocate_exact_size(vec2(inner_w, input_h), Sense::hover());
-
+            let send_d = 26.0;
             let inline_id = CommentsState::inline_composer_id();
-            let has_focus = ui.memory(|m| m.has_focus(inline_id));
-            let mut submit = false;
-            if has_focus {
-                let enter = ui.ctx().input_mut(|i| {
-                    if !i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt {
-                        i.consume_key(Modifiers::NONE, Key::Enter)
-                    } else {
-                        false
-                    }
-                });
-                if enter {
-                    submit = true;
-                }
-            }
+            let mut submit = comments.process_composer_input(ui.ctx(), inline_id);
+            let text_w = (inner_w - send_d - 8.0).max(80.0);
+            let text_h = comments.measure_composer_text_height(ui.ctx(), text_w, 84.0);
+            let input_h = (text_h + 16.0).clamp(36.0, 104.0);
+            let (comp_r, _) = ui.allocate_exact_size(vec2(inner_w, input_h), Sense::hover());
 
             ui.painter().hline(
                 comp_r.left()..=comp_r.right(),
@@ -4711,31 +4766,11 @@ pub fn paint_inline_turn_comments(
                 Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
             );
 
-            let send_d = 26.0;
             let text_r = Rect::from_min_max(
                 pos2(comp_r.left(), comp_r.top() + 8.0),
                 pos2((comp_r.right() - send_d - 8.0).max(comp_r.left() + 80.0), comp_r.bottom()),
             );
-            ui.scope_builder(UiBuilder::new().max_rect(text_r), |ui| {
-                let accent = ds.cs.accent();
-                ui.visuals_mut().selection.bg_fill = accent.ui_bg();
-                ui.visuals_mut().selection.stroke.color = ds.cs.neutral.text_high();
-                ui.visuals_mut().text_cursor.stroke.color = accent.text_low();
-                let resp = ui.add_sized(
-                    text_r.size(),
-                    TextEdit::multiline(&mut comments.composer_text)
-                        .id(inline_id)
-                        .frame(egui::Frame::NONE)
-                        .desired_width(text_r.width())
-                        .desired_rows(1)
-                        .hint_text("Reply to team… (won't wake agent)")
-                        .font(egui::FontId::proportional(13.0))
-                        .text_color(ds.cs.neutral.text_high()),
-                );
-                if std::mem::take(&mut comments.composer_focus_requested) {
-                    resp.request_focus();
-                }
-            });
+            comments.paint_composer_editor(ui, ds, text_r, inline_id, "Reply to team…");
 
             let can_send = !comments.composer_text.trim().is_empty();
             let send_center = pos2(comp_r.right() - send_d * 0.5, comp_r.top() + 8.0 + send_d * 0.5);
@@ -5360,5 +5395,76 @@ mod tests {
         let legacy_anchor = CommentAnchor::for_thread_turn(turn_id, "First pass", Some(0));
         assert_eq!(legacy_anchor.text_fragment_spec(), None);
         assert_eq!(legacy_anchor.resolve_in_thread_text(text), None);
+    }
+
+    #[test]
+    fn comment_composer_md_edit_accepts_emojis_ime_newlines_and_enter_submit() {
+        let ctx = egui::Context::default();
+        ctx.set_lb_theme(workspace_rs::theme::palette_v2::Theme::default(Mode::Dark));
+        let _ = workspace_rs::register_font_system(&ctx);
+        let ds = DesktopDs::resolve(&ctx);
+        let mut state = CommentsState::default();
+        state.composer_focus_requested = true;
+        let id = CommentsState::composer_id();
+        let rect = Rect::from_min_size(pos2(16.0, 16.0), vec2(260.0, 80.0));
+
+        let step = |state: &mut CommentsState, events: Vec<egui::Event>| -> (bool, bool) {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0)));
+            raw.events = events;
+            let mut submitted = false;
+            let mut out = ctx.run_ui(raw, |ui| {
+                submitted = state.process_composer_input(ui.ctx(), id);
+                state.paint_composer_editor(ui, &ds, rect, id, "Reply…");
+            });
+            out.textures_delta.clear();
+            (submitted, out.platform_output.ime.is_some())
+        };
+
+        // Frame 1: emoji IME commit (macOS Emoji Picker); Frame 2: typed text.
+        let (sub, ime_on) =
+            step(&mut state, vec![egui::Event::Ime(egui::ImeEvent::Commit("🚀".into()))]);
+        assert!(!sub);
+        assert!(ime_on, "focused comment composer must advertise IMEOutput");
+        assert!(!step(&mut state, vec![egui::Event::Text(" ship".into())]).0);
+        assert_eq!(state.composer_text, "🚀 ship");
+
+        // Frame 3: Shift+Enter inserts a newline without submitting.
+        assert!(!step(&mut state, vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        }])
+        .0);
+        assert_eq!(state.composer_text, "🚀 ship\n");
+
+        // Frame 4: IME commit + Enter on the same frame must not submit prematurely.
+        assert!(!step(&mut state, vec![
+            egui::Event::Ime(egui::ImeEvent::Commit("🎉".into())),
+            egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ])
+        .0);
+        assert_eq!(state.composer_text, "🚀 ship\n🎉");
+
+        // Drain deferred key from Frame 4 before sending clean Enter.
+        let _ = step(&mut state, vec![]);
+
+        // Frame 6: plain Enter submits cleanly.
+        assert!(step(&mut state, vec![egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }])
+        .0);
     }
 }
