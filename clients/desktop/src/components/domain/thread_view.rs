@@ -1089,7 +1089,7 @@ fn paint_standalone_comment_thread(
                         let status = if buf.is_resolved() {
                             "Comment thread · Resolved"
                         } else {
-                            "Comment thread · Human-only"
+                            "Comment thread"
                         };
                         paint_role(
                             ui,
@@ -2222,7 +2222,7 @@ fn paint_turn_hover_pill(
         ui.ctx(),
         ds,
         &comment_resp,
-        if has_selection { "Comment on selection" } else { "Comment (human-only)" },
+        if has_selection { "Comment on selection" } else { "Comment" },
         None,
     );
     ds::show_tooltip(

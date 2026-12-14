@@ -66,8 +66,6 @@ struct CrumbSeg {
     leading_icon: Option<&'static str>,
     /// Clicking navigates back to top-level Archive view.
     nav_archive: bool,
-    /// Set on the single crumb (ancestor or leaf) that originates the active item's color.
-    origin_color: Option<FileColor>,
 }
 
 #[derive(Clone)]
@@ -608,7 +606,6 @@ fn paint_breadcrumbs(
                 BAR_BTN_H
             } else {
                 let icon_reserve = if seg.is_root || seg.leading_icon.is_some() { 22.0 } else { 0.0 };
-                let dot_reserve = if seg.origin_color.is_some() { 9.0 } else { 0.0 };
                 let (_, m) = prepare_custom(
                     ui.ctx(),
                     &seg.label,
@@ -621,7 +618,7 @@ fn paint_breadcrumbs(
                     false,
                     false,
                 );
-                icon_reserve + dot_reserve + m.box_rect.width() + 12.0
+                icon_reserve + m.box_rect.width() + 12.0
             }
         };
         let total_w = |list: &[CrumbSeg]| -> f32 {
@@ -644,7 +641,6 @@ fn paint_breadcrumbs(
                         is_leaf: false,
                         leading_icon: None,
                         nav_archive: false,
-                        origin_color: None,
                     },
                 );
             } else if visible_crumbs.len() == 3 && total_w(&visible_crumbs) > bounds.width() {
@@ -655,7 +651,6 @@ fn paint_breadcrumbs(
                     is_leaf: false,
                     leading_icon: None,
                     nav_archive: false,
-                    origin_color: None,
                 };
             }
         }
@@ -772,9 +767,8 @@ fn paint_breadcrumbs(
         }
 
         let icon_reserve = if seg.is_root || seg.leading_icon.is_some() { 22.0 } else { 0.0 };
-        let dot_reserve = if seg.origin_color.is_some() { 9.0 } else { 0.0 };
         let pad_x = 6.0;
-        let max_text_w = (rem - pad_x * 2.0 - icon_reserve - dot_reserve).max(12.0);
+        let max_text_w = (rem - pad_x * 2.0 - icon_reserve).max(12.0);
         let weight = if seg.is_leaf { Weight::Strong } else { Weight::Regular };
         let ink = if seg.is_leaf { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() };
         let (sh, m) = prepare_custom(
@@ -789,7 +783,7 @@ fn paint_breadcrumbs(
             false,
             false,
         );
-        let pill_w = (icon_reserve + dot_reserve + m.box_rect.width() + pad_x * 2.0).min(rem);
+        let pill_w = (icon_reserve + m.box_rect.width() + pad_x * 2.0).min(rem);
         let pill_r = Rect::from_center_size(pos2(x + pill_w * 0.5, cy), vec2(pill_w, BAR_BTN_H));
         let resp = if clickable {
             ui.interact(pill_r, ui.scope_id().with(("obj_crumb", i, seg.id)), Sense::click())
@@ -817,11 +811,6 @@ fn paint_breadcrumbs(
                 ds.cs.neutral.text_low(),
             );
             tx += icon_reserve;
-        }
-        if let Some(col) = seg.origin_color {
-            let dot_col = ds.cs.accent_scale(ds::accent_from_file_color(col)).solid();
-            ui.painter().circle_filled(pos2(tx + 2.0, cy), 2.0, dot_col);
-            tx += dot_reserve;
         }
         paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
 
@@ -1620,7 +1609,6 @@ fn paint_wrapped_breadcrumbs(
 ) {
     let line_h = 18.0;
     let sep_w = 14.0;
-    let dot_w = 10.0;
 
     struct PlacedSeg {
         index: usize,
@@ -1635,7 +1623,6 @@ fn paint_wrapped_breadcrumbs(
     let mut x = 0.0f32;
 
     for (i, seg) in ancestors.iter().enumerate() {
-        let dot_reserve = if seg.origin_color.is_some() { dot_w } else { 0.0 };
         let (_, m) = prepare_custom(
             ui.ctx(),
             &seg.label,
@@ -1643,12 +1630,12 @@ fn paint_wrapped_breadcrumbs(
             line_h,
             Weight::Regular,
             ds.cs.neutral.text_low(),
-            (max_w - dot_reserve).max(24.0),
+            max_w.max(24.0),
             1,
             false,
             false,
         );
-        let seg_w = (dot_reserve + m.box_rect.width().ceil()).min(max_w);
+        let seg_w = m.box_rect.width().ceil().min(max_w);
         let need_sep = i > 0;
         let prefix = if need_sep { sep_w } else { 0.0 };
 
@@ -1704,13 +1691,7 @@ fn paint_wrapped_breadcrumbs(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let mut tx = seg_rect.left();
-        if let Some(col) = seg.origin_color {
-            let dot_col = ds.cs.accent_scale(ds::accent_from_file_color(col)).solid();
-            ui.painter()
-                .circle_filled(pos2(tx + 3.0, row_cy), 2.75, dot_col);
-            tx += dot_w;
-        }
+        let tx = seg_rect.left();
         let ink = if hovered { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() };
         let label_max_w = if p.w < max_w {
             (seg_rect.right() - tx + 2.0).max(16.0)
@@ -2355,7 +2336,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     is_leaf: false,
                     leading_icon: None,
                     nav_archive: false,
-                    origin_color: None,
                 },
                 CrumbSeg {
                     id: None,
@@ -2364,7 +2344,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     is_leaf: true,
                     leading_icon: None,
                     nav_archive: false,
-                    origin_color: None,
                 },
             ],
             explicit_color: None,
@@ -2395,7 +2374,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     is_leaf: false,
                     leading_icon: None,
                     nav_archive: false,
-                    origin_color: None,
                 },
                 CrumbSeg {
                     id: None,
@@ -2404,7 +2382,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     is_leaf: true,
                     leading_icon: None,
                     nav_archive: false,
-                    origin_color: None,
                 },
             ],
             explicit_color: None,
@@ -2434,7 +2411,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 is_leaf: true,
                 leading_icon: Some(phosphor::ARCHIVE),
                 nav_archive: true,
-                origin_color: None,
             }],
             explicit_color: None,
             resolved_color: None,
@@ -2452,7 +2428,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 is_leaf: false,
                 leading_icon: Some(phosphor::ARCHIVE),
                 nav_archive: true,
-                origin_color: None,
             }];
             crumbs.push(CrumbSeg {
                 id: Some(f.id),
@@ -2461,7 +2436,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 is_leaf: true,
                 leading_icon: None,
                 nav_archive: false,
-                origin_color: None,
             });
             let now_ms = chrono::Utc::now().timestamp_millis();
             let updated_relative = if f.last_modified > 0 {
@@ -2508,11 +2482,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             let explicit_color = ds::own_file_color(f, local);
             let resolved_color = ds::resolve_file_color(&*files, local, id);
             let color_source_name = ds::inherited_color_source_name(&*files, local, id);
-            let origin_for = |seg_id: Uuid| {
-                resolved_color
-                    .filter(|r| r.source_id == seg_id)
-                    .map(|r| r.color)
-            };
 
             // Collect direct & inherited collaborators (excluding self) so files inside
             // shared folders reflect everyone with access.
@@ -2558,7 +2527,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     is_leaf: false,
                     leading_icon: Some(phosphor::ARCHIVE),
                     nav_archive: true,
-                    origin_color: None,
                 });
                 if let Some((anc_id, anc_name)) = &archived_ancestor {
                     crumbs.push(CrumbSeg {
@@ -2568,7 +2536,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                         is_leaf: false,
                         leading_icon: None,
                         nav_archive: false,
-                        origin_color: None,
                     });
                 }
                 crumbs.push(CrumbSeg {
@@ -2582,7 +2549,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     is_leaf: true,
                     leading_icon: None,
                     nav_archive: false,
-                    origin_color: origin_for(f.id),
                 });
             } else if is_root {
                 crumbs.push(CrumbSeg {
@@ -2592,7 +2558,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     is_leaf: true,
                     leading_icon: None,
                     nav_archive: false,
-                    origin_color: None,
                 });
             } else {
                 if !in_files {
@@ -2603,7 +2568,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                         is_leaf: false,
                         leading_icon: None,
                         nav_archive: false,
-                        origin_color: None,
                     });
                 }
                 for anc_id in ancestors.drain(..) {
@@ -2619,7 +2583,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                             is_leaf: false,
                             leading_icon: None,
                             nav_archive: false,
-                            origin_color: if anc.is_root() { None } else { origin_for(anc.id) },
                         });
                     }
                 }
@@ -2634,7 +2597,6 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                     is_leaf: true,
                     leading_icon: None,
                     nav_archive: false,
-                    origin_color: origin_for(f.id),
                 });
             }
 

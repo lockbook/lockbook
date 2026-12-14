@@ -3614,7 +3614,7 @@ fn paint_thread_sidecar_list(
                 if filtered.is_empty() {
                     let msg = match app.comments.filter {
                         CommentsFilter::Open => {
-                            "No open team comments yet. Hover any message and click 💬 to start a human-only note."
+                            "No open comments yet. Hover any message and click 💬 to start a note."
                         }
                         CommentsFilter::Resolved => "No resolved comments yet.",
                     };
@@ -4218,11 +4218,8 @@ fn paint_thread_sidecar_focused(
                     }
                 } else {
                     let prompt = match turn_info {
-                        Some((_, n)) => {
-                            format!("Start a human-only comment on message #{n}. Not sent to the agent.")
-                        }
-                        None => "Add a human-only comment on this thread. Not sent to the agent."
-                            .to_string(),
+                        Some((_, n)) => format!("Start a comment on message #{n}."),
+                        None => "Add a comment on this thread.".to_string(),
                     };
                     let (er, _) =
                         ui.allocate_exact_size(vec2(conv_rect.width(), 36.0), Sense::hover());
@@ -4245,8 +4242,8 @@ fn paint_thread_sidecar_focused(
             });
     });
 
-    // 4. `TC2` Split-Footer Composer (`👥 Human-only` | `Send to agent ↗` | `Reply ↑`).
-    let hint = if is_draft { "Add a human-only comment…" } else { "Reply to team…" };
+    // 4. `TC2` Split-Footer Composer (`Send to agent ↗` | `Reply ↑`).
+    let hint = if is_draft { "Add a comment…" } else { "Reply…" };
     let can_stage = active_item.is_some_and(|(t, _)| !t.messages.is_empty())
         || !app.comments.composer_text.trim().is_empty();
     let is_already_staged = active_item.is_some_and(|(t, _)| {
@@ -4458,7 +4455,7 @@ fn paint_thread_bottom_composer(
             ds.overlays,
             tip_host,
             rresp.id.with("ds_tip"),
-            "Post human-only reply · Enter",
+            "Post reply · Enter",
             None,
         );
     }
@@ -4488,45 +4485,12 @@ fn paint_thread_bottom_composer(
             ds.overlays,
             tip_host,
             sresp.id.with("ds_tip"),
-            "Quote this comment in the thread composer (does not auto-send)",
+            "Quote this comment in the thread composer",
             None,
         );
     }
     if can_stage && activated(&sresp) {
         stage_clicked = true;
-    }
-    rx = sslot.left() - 8.0;
-
-    // Quiet `👥 Human-only` indicator on the left of the footer (if room).
-    let left_avail = rx - footer_rect.left();
-    if left_avail >= 48.0 {
-        paint_icon_centered(
-            ui.painter(),
-            pos2(footer_rect.left() + 7.0, fcy),
-            phosphor::USERS,
-            13.0,
-            ds.el().icon_style,
-            ds.cs.neutral.text_low(),
-        );
-        let (h_sh, h_m) = prepare_custom(
-            ui.ctx(),
-            "Human-only",
-            11.5,
-            15.0,
-            Weight::Regular,
-            ds.cs.neutral.text_low(),
-            (left_avail - 18.0).max(24.0),
-            1,
-            false,
-            false,
-        );
-        paint_on_baseline(
-            ui.painter(),
-            h_sh,
-            h_m,
-            footer_rect.left() + 18.0,
-            fcy + h_m.ascender_h * 0.5,
-        );
     }
 
     (submit, stage_clicked)
@@ -4645,7 +4609,7 @@ pub fn paint_inline_turn_comments(
                 ui.ctx(),
                 ds,
                 &sresp,
-                "Quote this comment in the thread composer (does not auto-send)",
+                "Quote this comment in the thread composer",
                 None,
             );
             if can_stage && activated(&sresp) {
