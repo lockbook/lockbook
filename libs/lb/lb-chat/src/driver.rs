@@ -22,6 +22,7 @@ use crate::provider::Provider;
 use crate::store::{LbStore, Store};
 use crate::tools::{ToolOutcome, Tools, shown};
 use crate::vault::VaultTools;
+use crate::wire::apple::Asked;
 use crate::wire::{self, Call, Completion, Piece, Request};
 
 pub const HARNESS: &str = "lockbook";
@@ -493,17 +494,21 @@ impl<'a> Worker<'a> {
         enum Got {
             Piece(Piece),
             Done(Result<Completion, String>),
+            Asked(Asked),
             Command(Option<Command>),
         }
         let (rt, client) = (self.rt, self.client.clone());
         let (said, mut pieces) = unbounded_channel();
-        let mut completion = std::pin::pin!(wire::complete(&client, provider, request, &said));
+        let (asking, mut asked) = unbounded_channel();
+        let mut completion =
+            std::pin::pin!(wire::complete(&client, provider, request, &said, &asking));
         let mut heard = Heard::default();
         loop {
             let got = rt.block_on(async {
                 tokio::select! {
                     biased;
                     Some(piece) = pieces.recv() => Got::Piece(piece),
+                    Some(asked) = asked.recv() => Got::Asked(asked),
                     done = &mut completion => Got::Done(done),
                     command = commands.recv() => Got::Command(command),
                 }
@@ -515,6 +520,29 @@ impl<'a> Worker<'a> {
                         self.hear(turn, &mut heard, piece)?;
                     }
                     return Ok((heard, done.map_err(failed)));
+                }
+                Got::Asked(Asked { call, answer }) => {
+                    self.think(turn, &mut heard)?;
+                    self.say(turn, &heard, provider)?;
+                    heard.text.clear();
+                    let item = Item::Call {
+                        call: call.id.clone(),
+                        name: call.name.clone(),
+                        title: title(&call.name, &call.args),
+                        args: call.args.clone(),
+                        served: false,
+                        echo: Value::Null,
+                    };
+                    self.item(turn, item)?;
+                    let Worker { made, tools, .. } = self;
+                    let (text, ok) = match made.call(&call, |call| tools.call(call)) {
+                        ToolOutcome::Done { text, ok } => (text, ok),
+                        ToolOutcome::Abort { text } => {
+                            return Ok((heard, Err(failed(format!("stopped: {text}")))));
+                        }
+                    };
+                    self.item(turn, Item::Result { call: call.id, ok, detail: kept(&text) })?;
+                    let _ = answer.send((text, ok));
                 }
                 Got::Command(Some(command)) => self.heed(command)?,
                 Got::Command(None) => self.close()?,
@@ -820,6 +848,64 @@ mod tests {
             self.0 += 1;
             ToolOutcome::ok(format!("{} v{}", call.args["path"].as_str().unwrap_or(""), self.0))
         }
+    }
+
+    struct Notes;
+
+    impl Tools for Notes {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            let parameters = json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "absolute path of the note" },
+                    "line": { "type": "integer", "description": "optional line to read from" },
+                    "all": { "type": "boolean", "description": "read every part" },
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+            });
+            let description = "Read a note by its path.".to_string();
+            vec![ToolSchema { name: "read".into(), description, parameters }]
+        }
+
+        fn call(&mut self, call: &Call) -> ToolOutcome {
+            match call.args["path"].as_str() {
+                Some("/todo.md") => ToolOutcome::ok("- buy zucchini\n- call Travis"),
+                _ => ToolOutcome::err("no such note"),
+            }
+        }
+    }
+
+    #[test]
+    fn apples_model_on_this_device_answers_and_reads_a_note() {
+        use crate::wire::apple;
+        let Some(listed) = apple::models()
+            .into_iter()
+            .find(|m| m.id == apple::ON_DEVICE)
+        else {
+            return;
+        };
+        let provider = Provider {
+            name: "apple".into(),
+            base_url: String::new(),
+            api_key: None,
+            model: listed.id.clone(),
+            effort: None,
+            listed: Some(listed),
+        };
+        let hosted = hosted(Notes, provider);
+        hosted.send("What is on my list in /todo.md?");
+        let (thread, _) = hosted.settle();
+        let kinds = kinds(&thread);
+        assert_eq!(kinds.last(), Some(&"done"), "{kinds:?} {:?}", thread.lines().last());
+        let said = said(&thread).join(" ").to_lowercase();
+        assert!(kinds.contains(&"call") && kinds.contains(&"result"), "{kinds:?} {said}");
+        assert!(said.contains("zucchini"), "{said}");
+        let model = |line: &Line| match &line.body {
+            Body::Item { item: Item::Said { model, .. }, .. } => Some(model.clone()),
+            _ => None,
+        };
+        assert_eq!(thread.lines().find_map(model).as_deref(), Some(apple::ON_DEVICE));
     }
 
     #[test]

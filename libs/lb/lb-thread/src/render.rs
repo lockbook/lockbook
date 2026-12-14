@@ -522,6 +522,11 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
 /// the same.
 pub fn model_name(id: &str) -> String {
     let id = id.rsplit('/').next().unwrap_or(id);
+    match id {
+        "apple-on-device" => return "Apple on device".into(),
+        "apple-private-cloud" => return "Apple Private Cloud".into(),
+        _ => {}
+    }
     // Gemini's names read in the order they're written
     if id.starts_with("gemini-") {
         let words = id.split('-').map(|word| {

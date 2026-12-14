@@ -11,5 +11,7 @@
 	<array>
 		<string>group.app.lockbook</string>
 	</array>
+	<key>com.apple.developer.private-cloud-compute</key>
+	<true/>
 </dict>
 </plist>
