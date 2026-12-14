@@ -1,49 +1,58 @@
 //! Runs turns on a thread: a coding agent's session kept as a `.thread` document others can
 //! follow and fork (see [`lb_rs::model::thread`]).
 //!
-//! [`send`] runs a turn. The session is its harness's own (Claude Code's, say, or Grok Build's), on
-//! the device that began it, and only that device sends: it resumes the session, and writes
-//! what the agent does into the thread as it goes, so anyone following sees the turn unfold.
-//! [`fork`] is how anyone else continues.
-//!
-//! [`lockbook::send`] runs a turn of Lockbook's own agent, whose session is the thread itself:
-//! anyone the thread is shared with sends, from any device.
+//! [`host`] runs a persistent live session (Claude Code or Codex) for as long as its messages
+//! keep coming, and [`send`] runs one turn of any hosted harness (Claude Code, Codex,
+//! Antigravity, Grok Build, Pi). [`fork`] is how anyone else continues.
 
 mod antigravity;
-mod b64;
 mod claude;
+mod codex;
 mod fork;
 mod grok;
 mod harness;
 mod host;
 mod pi;
+mod process;
 pub mod render;
+mod session;
 
-use harness::{Frame, Stream};
+use harness::Stream;
+use harness::oneshot::{self, Frame as OneshotFrame};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::errors::LbErr;
 use lb_rs::model::thread::{Body, Buffer, Checkout, Item, Line, Outcome};
+use serde_json::Value;
 
+pub use claude::find as find_claude;
+pub use codex::{Model, find as find_codex, models as codex_models};
 pub use fork::{fork, seed};
-pub use harness::Harness;
-pub use host::{Command, Lease, host, lost, recover};
+pub use harness::{Approval, Harness};
+pub use host::host;
 pub use pi::models as pi_models;
+pub use session::{Command, Lease, lost, recover};
+use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use tokio::sync::mpsc::unbounded_channel;
 use uuid::Uuid;
 
 #[derive(Debug)]
 pub enum Error {
     Lb(LbErr),
     Io(std::io::Error),
-    /// The harness couldn't be run.
+    /// Claude Code couldn't be run.
+    Claude(String),
+    /// Codex couldn't be run.
+    Codex(String),
+    /// Another harness couldn't be run.
     Harness(String),
     /// The thread can't be used as it is.
     Thread(String),
@@ -54,7 +63,9 @@ impl fmt::Display for Error {
         match self {
             Error::Lb(err) => write!(f, "{err}"),
             Error::Io(err) => write!(f, "{err}"),
-            Error::Harness(msg) | Error::Thread(msg) => write!(f, "{msg}"),
+            Error::Claude(msg) | Error::Codex(msg) | Error::Harness(msg) | Error::Thread(msg) => {
+                write!(f, "{msg}")
+            }
         }
     }
 }
@@ -73,12 +84,37 @@ impl From<std::io::Error> for Error {
     }
 }
 
+pub const TOOLS: &str = "lockbook";
+
+#[derive(Clone)]
+pub struct Serve(Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>);
+
+impl Serve {
+    pub fn new(handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handle))
+    }
+
+    pub(crate) fn handle(&self, message: Value) -> Option<Value> {
+        (self.0)(message)
+    }
+}
+
+impl fmt::Debug for Serve {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Serve")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// The harness a new session is begun with. A session already begun stays with its own.
     pub harness: Harness,
-    /// That harness's program.
+    /// That harness's program (for callers configuring a single harness).
     pub program: PathBuf,
+    /// The Claude Code binary to run.
+    pub claude: PathBuf,
+    /// The Codex binary to run.
+    pub codex: PathBuf,
     /// Where Claude Code stores its native session logs (used when rewinding to edit an earlier
     /// message).
     pub sessions: PathBuf,
@@ -89,10 +125,12 @@ pub struct Options {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
+    /// Lockbook MCP tool server served to Claude Code and Codex sessions.
+    pub serve: Option<Serve>,
 }
 
 impl Options {
-    /// For turns run by Claude Code.
+    /// For turns run by the default harness (Claude Code on desktop).
     pub fn new(dir: PathBuf) -> Self {
         Self::with(Harness::default(), dir)
     }
@@ -101,12 +139,42 @@ impl Options {
         Self {
             harness,
             program: harness.find(),
+            claude: claude::find(),
+            codex: codex::find(),
             sessions: claude::sessions(),
             dir,
             device: device_name(),
             model: None,
             effort: None,
             permission_mode: None,
+            serve: None,
+        }
+    }
+
+    pub(crate) fn program_for(&self, harness: Harness) -> &Path {
+        match harness {
+            Harness::ClaudeCode => {
+                if self.claude != claude::find() {
+                    &self.claude
+                } else if self.harness == Harness::ClaudeCode && self.program != claude::find() {
+                    &self.program
+                } else {
+                    &self.claude
+                }
+            }
+            Harness::Codex => {
+                if self.codex != codex::find() {
+                    &self.codex
+                } else if self.harness == Harness::Codex
+                    && self.program != codex::find()
+                    && self.program != claude::find()
+                {
+                    &self.program
+                } else {
+                    &self.codex
+                }
+            }
+            _ => &self.program,
         }
     }
 }
@@ -132,14 +200,17 @@ pub fn device_name() -> String {
         .clone()
 }
 
-/// What [`send`] reports as it goes.
+/// What [`host`] and [`send`] report as they go.
 #[derive(Clone, PartialEq, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     /// A line this device added to the thread.
     Line(Line),
     /// The part of the reply being written now, in full so far. The item that will hold it
     /// arrives as a [`Event::Line`] once it's `done`.
     Writing(Writing),
+    Process(Option<u32>),
+    Approvals(Vec<Approval>),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -158,26 +229,13 @@ pub async fn send<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, prompt: &str, opts: &Options, mut on_event: impl FnMut(Event),
     stop: impl Future<Output = ()>,
 ) -> Result<Outcome, Error> {
-    let me = Me { by: lb.get_account()?.username.clone(), device: opts.device.clone() };
-    let mut stop = pin!(stop);
-
     let _ = sync(lb).await;
     let buffer = read(lb, thread).await?;
     let session = buffer.session();
-    if let Some(s) = &session
-        && (s.by != me.by || s.device != me.device)
-    {
-        return Err(Error::Thread(format!(
-            "This thread's session is hosted by {} on another device. Fork it to continue here.",
-            s.by
-        )));
-    }
-    // a session stays with the harness that began it
-    let (harness, program) = match &session {
-        None => (opts.harness, opts.program.clone()),
+    let harness = match &session {
+        None => opts.harness,
         Some(s) => match Harness::named(s.harness) {
-            Some(harness) if harness == opts.harness => (harness, opts.program.clone()),
-            Some(harness) => (harness, harness.find()),
+            Some(harness) => harness,
             None => {
                 return Err(Error::Thread(format!(
                     "This thread's session is run by {}, which this version of Lockbook can't \
@@ -187,20 +245,38 @@ pub async fn send<S: Server, D: LocalDocuments>(
             }
         },
     };
+    if harness.live() {
+        return send_live(lb, thread, prompt, opts, on_event, stop).await;
+    }
+
+    let me = Me { by: lb.get_account()?.username.clone(), device: opts.device.clone() };
+    let mut stop = pin!(stop);
+
+    if let Some(s) = &session
+        && (s.by != me.by || s.device != me.device)
+    {
+        return Err(Error::Thread(format!(
+            "This thread's session is hosted by {} on another device. Fork it to continue here.",
+            s.by
+        )));
+    }
+    let program = if session.is_some() && harness != opts.harness {
+        harness.find()
+    } else {
+        opts.program.clone()
+    };
     if !harness.hosted() {
         return Err(Error::Thread(format!(
-            "This thread's session is {}'s own, kept in the thread: `lockbook::send` runs its \
+            "This thread's session is {}'s own, kept in the thread: `lb_chat::host` runs its \
              turns.",
             harness.label()
         )));
     }
-    // and in the folder it began in, which is where its harness keeps it
     let dir = session
         .as_ref()
         .map_or(opts.dir.clone(), |s| PathBuf::from(s.cwd));
     let mut native = session.as_ref().map(|s| s.native.to_string());
     let fresh = Uuid::new_v4().to_string();
-    // a fork's agent begins from the record of the thread it came from
     let told = match (&session, buffer.fork()) {
         (None, Some(fork)) => format!("{}\n\n{prompt}", fork.seed),
         _ => prompt.to_string(),
@@ -219,24 +295,22 @@ pub async fn send<S: Server, D: LocalDocuments>(
     append(lb, thread, &start).await?;
     on_event(Event::Line(start));
 
-    // run the turn. Lines are saved as they arrive; pushing them happens alongside, so a slow
-    // network holds up neither the harness nor the save
     let resumed = native.clone();
-    let spawn = harness::Spawn {
+    let spawn = oneshot::Spawn {
         harness,
         program: &program,
         dir: &dir,
         session: match &resumed {
-            Some(native) => harness::Session::Resume(native),
-            None => harness::Session::New(&fresh),
+            Some(native) => oneshot::Session::Resume(native),
+            None => oneshot::Session::New(&fresh),
         },
         model: opts.model.as_deref(),
         effort: opts.effort.as_deref(),
         permission_mode: opts.permission_mode.as_deref(),
         prompt: &told,
     };
-    let mut import = harness::Import::new(&spawn)?;
-    let started = harness::spawn(spawn).await;
+    let mut import = oneshot::Import::new(&spawn)?;
+    let started = oneshot::spawn(spawn).await;
     let mut running = match started {
         Ok(running) => running,
         Err(err) => {
@@ -253,10 +327,9 @@ pub async fn send<S: Server, D: LocalDocuments>(
         }
     };
 
-    let (dirty, finished) = (Notify::new(), AtomicBool::new(false));
+    let (dirty, finished) = (tokio::sync::Notify::new(), AtomicBool::new(false));
     let pushing = async {
         loop {
-            // a failed push is retried by the next one, and by the last one below
             let _ = lb.sync().await;
             dirty.notified().await;
             if finished.load(Ordering::SeqCst) {
@@ -275,16 +348,11 @@ pub async fn send<S: Server, D: LocalDocuments>(
             let Some(line) = line else { break Ended::Exited };
             for frame in import.frames(&line) {
                 let bodies = match frame {
-                    // the session is real once its harness says so, and the thread's from
-                    // then on
-                    Frame::Init { session, cwd } if native.as_ref() != Some(&session) => {
+                    OneshotFrame::Init { session, cwd } if native.as_ref() != Some(&session) => {
                         native = Some(session.clone());
                         vec![Body::Session { harness: harness.name().into(), native: session, cwd }]
                     }
-                    Frame::Items(items) => {
-                        // a harness sends a part's item ahead of saying the part has ended,
-                        // so the item is what ends the writing: left to the end, the reader
-                        // would see the part twice till then
+                    OneshotFrame::Items(items) => {
                         let written = |(agent, item): &(Option<String>, Item)| {
                             agent.is_none()
                                 && matches!(item, Item::Thought { .. } | Item::Said { .. })
@@ -299,7 +367,7 @@ pub async fn send<S: Server, D: LocalDocuments>(
                             .map(|(agent, item)| Body::Item { turn, agent, item, whole: None })
                             .collect()
                     }
-                    Frame::Stream(part) => {
+                    OneshotFrame::Stream(part) => {
                         match part {
                             Stream::Begin { thinking } => {
                                 writing = Some(Writing {
@@ -320,20 +388,18 @@ pub async fn send<S: Server, D: LocalDocuments>(
                                 }
                             }
                         }
-                        // with nothing being written there's nothing to report: a tool
-                        // call's part ends too, as does one whose item has already come
                         if let Some(writing) = &writing {
                             on_event(Event::Writing(writing.clone()));
                         }
                         writing = writing.filter(|writing| !writing.done);
                         vec![]
                     }
-                    Frame::Result { is_error, text } => {
+                    OneshotFrame::Result { is_error, text } => {
                         result = Some((is_error, text));
                         vec![]
                     }
-                    Frame::Gone(why) => break 'reading Ended::Gone(why),
-                    Frame::Init { .. } | Frame::Other => vec![],
+                    OneshotFrame::Gone(why) => break 'reading Ended::Gone(why),
+                    OneshotFrame::Init { .. } | OneshotFrame::Other => vec![],
                 };
                 for body in bodies {
                     let line = me.line(body);
@@ -348,7 +414,6 @@ pub async fn send<S: Server, D: LocalDocuments>(
                 running.stop().await;
                 (Outcome::Stopped, None)
             }
-            // what it has begun in the session's place isn't the thread's to go on in
             Ended::Gone(why) => {
                 running.stop().await;
                 (Outcome::Failed, Some(why))
@@ -357,11 +422,9 @@ pub async fn send<S: Server, D: LocalDocuments>(
                 let (succeeded, stderr) = running.finish().await?;
                 match result {
                     Some((false, _)) if succeeded => (Outcome::Done, None),
-                    // why, as the harness put it where it did, and else what it left on
-                    // stderr
                     failed => {
                         let said = failed.and_then(|(is_error, text)| text.filter(|_| is_error));
-                        let stderr = harness::tail(&stderr, 2000).0;
+                        let stderr = claude::tail(&stderr, 2000).0;
                         (Outcome::Failed, said.or(Some(stderr).filter(|left| !left.is_empty())))
                     }
                 }
@@ -384,9 +447,42 @@ pub async fn send<S: Server, D: LocalDocuments>(
     let line = me.line(Body::End { turn, outcome, detail, reason: None });
     append(lb, thread, &line).await?;
     on_event(Event::Line(line));
-    // the ending is saved; it reaches the others with the next sync if this one can't
     let _ = push(lb, thread).await;
     Ok(outcome)
+}
+
+async fn send_live<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, thread: Uuid, prompt: &str, opts: &Options, mut on_event: impl FnMut(Event),
+    stop: impl Future<Output = ()>,
+) -> Result<Outcome, Error> {
+    let (commands, taken) = unbounded_channel();
+    let _ = commands.send(Command::Send {
+        prompt: prompt.to_string(),
+        model: opts.model.clone(),
+        effort: opts.effort.clone(),
+        permission_mode: opts.permission_mode.clone(),
+    });
+    let _ = commands.send(Command::Settle);
+    let outcome = Cell::new(None);
+    let mut stop = pin!(stop);
+    let mut stopped = false;
+    let mut hosting = pin!(host(lb, thread, opts, taken, |event| {
+        if let Event::Line(Line { body: Body::End { outcome: ended, .. }, .. }) = &event {
+            outcome.set(Some(*ended));
+        }
+        on_event(event);
+    }));
+    let hosted = loop {
+        tokio::select! {
+            result = &mut hosting => break result,
+            _ = &mut stop, if !stopped => {
+                stopped = true;
+                let _ = commands.send(Command::Stop);
+            }
+        }
+    };
+    hosted?;
+    Ok(outcome.get().unwrap_or(Outcome::Failed))
 }
 
 /// The thread as this device has it. Sync first for what others have added.
@@ -397,12 +493,21 @@ pub async fn read<S: Server, D: LocalDocuments>(
 }
 
 /// Adds a line. A sync landing between the read and the write is merged with, not overwritten.
-async fn append<S: Server, D: LocalDocuments>(
+pub(crate) async fn append<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, line: &Line,
+) -> Result<(), Error> {
+    append_lines(lb, thread, std::slice::from_ref(line)).await
+}
+
+/// Commit related lines in one document update so a reader cannot see half a rewind.
+pub(crate) async fn append_lines<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, thread: Uuid, lines: &[Line],
 ) -> Result<(), Error> {
     let base = lb.read_document(thread).await?;
     let mut buffer = Buffer::new(&base);
-    buffer.push(line.clone());
+    for line in lines {
+        buffer.push(line.clone());
+    }
     lb.write_from_base(thread, &base, buffer.serialize(), None)
         .await?;
     Ok(())
@@ -434,13 +539,10 @@ pub(crate) async fn sync<S: Server, D: LocalDocuments>(lb: &Lb<S, D>) -> Result<
     }
 }
 
-/// How the reading of a turn's output came to an end.
+/// How the reading of a oneshot turn's output came to an end.
 enum Ended {
-    /// The harness exited.
     Exited,
-    /// The person running the turn stopped it.
     Stopped,
-    /// The session to resume wasn't there.
     Gone(String),
 }
 
@@ -449,14 +551,20 @@ pub fn embeds(prompt: &str) -> Vec<&str> {
     let mut rest = prompt;
     while let Some(at) = rest.find("![") {
         rest = &rest[at + 2..];
-        let Some(open) = rest.find("](") else { break };
-        let Some(close) = rest[open + 2..].find(')') else { break };
-        links.push(&rest[open + 2..open + 2 + close]);
-        rest = &rest[open + 2 + close..];
+        let Some(mid) = rest.find("](") else { break };
+        rest = &rest[mid + 2..];
+        let Some(end) = rest.find(')') else { break };
+        let link = &rest[..end];
+        if !link.is_empty() {
+            links.push(link);
+        }
+        rest = &rest[end + 1..];
     }
     links
 }
 
+/// Who is writing lines on this device.
+#[derive(Clone, Debug)]
 pub struct Me {
     pub by: String,
     pub device: String,
@@ -466,7 +574,7 @@ impl Me {
     pub fn line(&self, body: Body) -> Line {
         Line {
             id: Uuid::new_v4(),
-            ts: now(),
+            ts: now_ms(),
             by: self.by.clone(),
             device: self.device.clone(),
             body,
@@ -474,19 +582,18 @@ impl Me {
     }
 }
 
-fn now() -> i64 {
+fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_millis() as i64)
-        .unwrap_or_default()
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// The git checkout at `dir`, if it is one.
-fn checkout(dir: &Path) -> Option<Checkout> {
+/// The git checkout at `dir`, if it's in one.
+pub(crate) fn checkout(dir: &Path) -> Option<Checkout> {
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
-            .current_dir(dir)
             .args(args)
+            .current_dir(dir)
             .output()
             .ok()?;
         output

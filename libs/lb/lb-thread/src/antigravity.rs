@@ -21,10 +21,9 @@
 //!   about. A turn that came to nothing for that reason is reported as failed.
 //! - Interrupted, it exits but leaves a command it was running to finish on its own.
 
-use crate::harness::{
-    Frame, OUTPUT_MAX, PATCH_MAX, Session, Spawn, Stream, TEXT_MAX, head, on_this_device, one_line,
-    tail,
-};
+use crate::claude::{OUTPUT_MAX, PATCH_MAX, TEXT_MAX, head, one_line, tail};
+use crate::harness::Stream;
+use crate::harness::oneshot::{Frame, Session, Spawn, on_this_device};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};

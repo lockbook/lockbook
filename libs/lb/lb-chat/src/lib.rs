@@ -17,9 +17,10 @@ mod wire;
 #[cfg(test)]
 mod mock;
 
-pub use driver::{HARNESS, host};
+pub use driver::{HARNESS, host, host_with_tools};
 pub use models::ModelInfo;
 pub use provider::Provider;
-pub use tools::{ToolOutcome, Tools};
+pub use tools::{ToolOutcome, Tools, shown};
 pub use vault::VaultTools;
-pub use wire::Call;
+pub use wire::apple;
+pub use wire::{Call, Media, PDF, ToolSchema};

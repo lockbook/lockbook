@@ -6,5 +6,7 @@
 	<array>
 		<string>applinks:app.lockbook.net</string>
 	</array>
+	<key>com.apple.developer.private-cloud-compute</key>
+	<true/>
 </dict>
 </plist>

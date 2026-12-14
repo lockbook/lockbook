@@ -2,7 +2,7 @@
 //! `fake_agy.py` for Antigravity, `fake_grok.py` for Grok Build and `fake_pi.py` for Pi.
 
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Outcome};
-use lb_thread::{Error, Event, Harness, Options, Writing, fork, read, send};
+use lb_thread::{Error, Event, Harness, Options, Serve, Writing, fork, read, send};
 use std::future::pending;
 use std::path::PathBuf;
 use test_utils::{Lb, test_core_with_account};
@@ -131,10 +131,7 @@ async fn only_the_host_sends() {
 
     let refused = say(&lb, id, "me too", &other).await;
     let Err(Error::Thread(why)) = refused else { panic!("another device sent: {refused:?}") };
-    assert!(
-        why.contains("another device") && why.contains("Fork") && !why.contains("mac"),
-        "{why}"
-    );
+    assert!(why.contains("device mac") && why.contains("Fork"), "{why}");
     assert_eq!(read(&lb, id).await.unwrap(), before, "a refused message leaves no trace");
 }
 
@@ -279,6 +276,7 @@ async fn a_part_being_written_ends_once_and_its_item_follows() {
                 Body::Item { item: Item::Result { .. }, .. } => Some("result".to_string()),
                 _ => None,
             },
+            Event::Process(_) | Event::Approvals(_) => None,
         };
         seen.extend(what);
     };
@@ -751,4 +749,23 @@ fn interrupted(buffer: &Buffer) -> bool {
         .join(kept)
         .join(format!("{}.interrupted", session.native))
         .exists()
+}
+
+#[tokio::test]
+async fn lockbooks_tools_are_served_to_claude_code() {
+    let Some(mut opts) = device("mac") else { return };
+    opts.serve = Some(Serve::new(|message| {
+        let id = message.get("id")?.clone();
+        let path = message.pointer("/params/arguments/path")?.as_str()?;
+        let text = format!("read {path}");
+        let result = serde_json::json!({"content": [{"type": "text", "text": text}]});
+        Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    }));
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let outcome = say(&lb, id, "lockbook:read:/todo.md", &opts).await.unwrap();
+    assert_eq!(outcome, Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["lockbook said: read /todo.md"]);
 }

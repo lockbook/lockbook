@@ -18,10 +18,9 @@
 //! - Interrupted as Ctrl-C would, it dies and leaves the command it was running; asked to
 //!   terminate, it ends the command first. So that is how it's stopped.
 
-use crate::claude;
-use crate::harness::{
-    Frame, OUTPUT_MAX, PATCH_MAX, Session, Spawn, Stream, TEXT_MAX, head, on_this_device, tail,
-};
+use crate::claude::{self, OUTPUT_MAX, PATCH_MAX, TEXT_MAX, head, tail};
+use crate::harness::Stream;
+use crate::harness::oneshot::{Frame, Session, Spawn, on_this_device};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::Value;
 use std::collections::HashMap;

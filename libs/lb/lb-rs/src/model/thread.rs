@@ -107,6 +107,12 @@ pub enum Body {
     Rewind {
         turn: Uuid,
     },
+    /// Whoever wrote the line lets their agent work in `path` for the rest of the thread.
+    Grant {
+        path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        write: bool,
+    },
     /// The standing of work the agent left running behind its turns.
     Task {
         task: String,
@@ -320,6 +326,7 @@ impl Body {
             Body::Task { turn, .. } => *turn,
             Body::Fork { .. }
             | Body::Session { .. }
+            | Body::Grant { .. }
             | Body::Anchor { .. }
             | Body::Message { .. }
             | Body::Resolved { .. } => None,
@@ -550,6 +557,7 @@ impl Buffer {
                 }
                 Body::Fork { .. }
                 | Body::Session { .. }
+                | Body::Grant { .. }
                 | Body::Task { .. }
                 | Body::Anchor { .. }
                 | Body::Message { .. }
