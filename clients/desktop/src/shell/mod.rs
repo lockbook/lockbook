@@ -2031,24 +2031,22 @@ impl ShellApp {
         if plain_down || plain_up || shift_down || shift_up {
             let extend = shift_down || shift_up;
             let down = plain_down || shift_down;
+            let min_extend_idx = usize::from(r.nav_order.first() == Some(&root_id));
             let next: Option<Uuid> = if r.nav_order.is_empty() {
                 (!extend).then_some(root_id)
-            } else if r.cursor == Some(root_id) {
-                if down {
-                    r.nav_order.first().copied()
-                } else {
-                    Some(root_id)
-                }
             } else if let Some(cur) = r.cursor {
                 if let Some(idx) = r.nav_order.iter().position(|&id| id == cur) {
                     if down {
                         r.nav_order.get(idx + 1).copied().or(Some(cur))
                     } else if idx > 0 {
-                        r.nav_order.get(idx - 1).copied()
-                    } else if extend {
-                        Some(cur)
+                        let prev = idx - 1;
+                        if extend && prev < min_extend_idx {
+                            Some(cur)
+                        } else {
+                            r.nav_order.get(prev).copied()
+                        }
                     } else {
-                        Some(root_id)
+                        Some(cur)
                     }
                 } else if down {
                     r.nav_order.first().copied()
@@ -2070,9 +2068,7 @@ impl ShellApp {
                 } else {
                     r.select_only(target);
                 }
-                if target != root_id {
-                    reveal_and_scroll(r, target);
-                }
+                reveal_and_scroll(r, target);
             }
             return;
         }
@@ -2081,13 +2077,10 @@ impl ShellApp {
             let Some(cur) = r.cursor else {
                 return;
             };
-            if cur == root_id {
-                return;
-            }
             let (is_folder, parent_id) = {
                 let files = r.workspace.files.read().unwrap();
                 match files.get_by_id(cur) {
-                    Some(f) => (f.is_folder(), Some(f.parent)),
+                    Some(f) => (f.is_folder(), (f.parent != f.id).then_some(f.parent)),
                     None => return,
                 }
             };
@@ -2095,9 +2088,7 @@ impl ShellApp {
                 r.expanded.remove(&cur);
             } else if let Some(parent) = parent_id {
                 r.select_only(parent);
-                if parent != root_id {
-                    reveal_and_scroll(r, parent);
-                }
+                reveal_and_scroll(r, parent);
             }
             return;
         }
@@ -2106,13 +2097,6 @@ impl ShellApp {
             let Some(cur) = r.cursor else {
                 return;
             };
-            if cur == root_id {
-                if let Some(&first) = r.nav_order.first() {
-                    r.select_only(first);
-                    reveal_and_scroll(r, first);
-                }
-                return;
-            }
             let is_folder = {
                 let files = r.workspace.files.read().unwrap();
                 files.get_by_id(cur).is_some_and(|f| f.is_folder())
@@ -2126,7 +2110,9 @@ impl ShellApp {
                 if let Some(&child_id) = r.nav_order.get(idx + 1) {
                     let is_child = {
                         let files = r.workspace.files.read().unwrap();
-                        files.get_by_id(child_id).is_some_and(|f| f.parent == cur)
+                        files
+                            .get_by_id(child_id)
+                            .is_some_and(|f| f.parent == cur && f.id != cur)
                     };
                     if is_child {
                         r.select_only(child_id);
@@ -2185,77 +2171,40 @@ impl ShellApp {
 
     fn resolve_hovered_sidebar_folder(
         &self, ctx: &egui::Context, files: &workspace_rs::file_cache::FileCache, ready: &ReadyState,
-        root_id: Uuid, sb_rect: egui::Rect, pos: egui::Pos2,
+        root_id: Uuid, _sb_rect: egui::Rect, pos: egui::Pos2,
     ) -> Option<(Uuid, String, egui::Rect)> {
         use crate::components::ds::{
             DesktopDs,
             kit::sticky::{RowGeom, StickyFlatRow, sticky_layout},
         };
 
-        let home_rect =
-            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("shell_tree_root_row_rect")))?;
-        if home_rect.contains(pos) {
-            return Some((root_id, "Home".to_string(), home_rect));
-        }
-
-        if ready.nav_order.is_empty() {
+        let (view_rect, offset, content_pad) = ctx.data(|d| {
+            d.get_temp::<(egui::Rect, f32, f32)>(egui::Id::unique("shell_tree_viewport_info"))
+        })?;
+        if !view_rect.contains(pos) || ready.nav_order.is_empty() {
             return None;
         }
 
         let ds = DesktopDs::resolve(ctx);
         let row_h = ds.file.density.single_height();
         let row_gap = ds.file.row_gap.pts();
-        let tree_top = home_rect.bottom() + row_gap;
-        if pos.y < tree_top {
-            return None;
-        }
-
-        // Locate the tree `ScrollView`'s full-width background rect (`sticky.rs`: allocated
-        // at `content_min = (sb_rect.left(), view_top - offset)` and clipped to `view_rect`)
-        // to read the exact scroll offset and viewport bounds without touching `tree/mod.rs`.
-        let find_tree_viewport = |widgets: &egui::WidgetRects| -> Option<(egui::Rect, f32)> {
-            for (_, rects) in widgets.layers() {
-                for w in rects {
-                    if w.sense.senses_click()
-                        && !w.sense.senses_drag()
-                        && (w.rect.left() - sb_rect.left()).abs() <= 2.0
-                        && (w.rect.width() - sb_rect.width()).abs() <= 2.0
-                        && (w.interact_rect.top() - tree_top).abs() <= 4.0
-                        && w.interact_rect.height() >= row_h
-                    {
-                        let offset = (w.interact_rect.top() - w.rect.top()).max(0.0);
-                        return Some((w.interact_rect, offset));
-                    }
-                }
-            }
-            None
-        };
-
-        let (view_rect, offset) = ctx
-            .viewport(|v| {
-                find_tree_viewport(&v.this_pass.widgets)
-                    .or_else(|| find_tree_viewport(&v.prev_pass.widgets))
-            })
-            .unwrap_or_else(|| {
-                let fallback_view = egui::Rect::from_min_max(
-                    egui::pos2(sb_rect.left(), tree_top),
-                    sb_rect.max,
-                );
-                (fallback_view, 0.0)
-            });
-
-        if !view_rect.contains(pos) {
-            return None;
-        }
+        let row_left = view_rect.left() + content_pad;
+        let row_w = (view_rect.width() - 2.0 * content_pad).max(1.0);
 
         let geom = RowGeom::uniform_with_gap(ready.nav_order.len(), row_h, row_gap);
         let depth_of = |mut id: Uuid| -> usize {
+            if id == root_id {
+                return 0;
+            }
             let mut depth = 0usize;
             while let Some(f) = files.get_by_id(id) {
-                if f.parent == root_id || f.parent == f.id {
+                if f.parent == f.id {
                     break;
                 }
                 depth += 1;
+                if f.parent == root_id {
+                    break;
+                }
                 id = f.parent;
                 if depth > 64 {
                     break;
@@ -2280,8 +2229,8 @@ impl ShellApp {
         let row_rect_for_index = |idx: usize| -> egui::Rect {
             let top = content_top + geom.top(idx);
             egui::Rect::from_min_size(
-                egui::pos2(home_rect.left(), top),
-                egui::vec2(home_rect.width(), geom.height(idx)),
+                egui::pos2(row_left, top),
+                egui::vec2(row_w, geom.height(idx)),
             )
             .intersect(view_rect)
         };
@@ -2290,8 +2239,8 @@ impl ShellApp {
         let mut hit: Option<(Uuid, egui::Rect)> = None;
         for s in sticky.iter().rev() {
             let sr = egui::Rect::from_min_size(
-                egui::pos2(home_rect.left(), view_rect.top() + s.vy),
-                egui::vec2(home_rect.width(), s.h),
+                egui::pos2(row_left, view_rect.top() + s.vy),
+                egui::vec2(row_w, s.h),
             )
             .intersect(view_rect);
             if sr.contains(pos) {
@@ -2330,28 +2279,24 @@ impl ShellApp {
                 .map(|f| f.name.clone())
                 .unwrap_or_else(|| "Home".to_string())
         };
-        let parent_rect = if parent_id == root_id {
-            home_rect
-        } else {
-            sticky
-                .iter()
-                .find_map(|s| {
-                    let id = *ready.nav_order.get(s.row.id as usize)?;
-                    (id == parent_id).then(|| {
-                        egui::Rect::from_min_size(
-                            egui::pos2(home_rect.left(), view_rect.top() + s.vy),
-                            egui::vec2(home_rect.width(), s.h),
-                        )
-                        .intersect(view_rect)
-                    })
+        let parent_rect = sticky
+            .iter()
+            .find_map(|s| {
+                let id = *ready.nav_order.get(s.row.id as usize)?;
+                (id == parent_id).then(|| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(row_left, view_rect.top() + s.vy),
+                        egui::vec2(row_w, s.h),
+                    )
+                    .intersect(view_rect)
                 })
-                .or_else(|| {
-                    let idx = ready.nav_order.iter().position(|&id| id == parent_id)?;
-                    let rr = row_rect_for_index(idx);
-                    (rr.height() > 2.0).then_some(rr)
-                })
-                .unwrap_or(hit_rect)
-        };
+            })
+            .or_else(|| {
+                let idx = ready.nav_order.iter().position(|&id| id == parent_id)?;
+                let rr = row_rect_for_index(idx);
+                (rr.height() > 2.0).then_some(rr)
+            })
+            .unwrap_or(hit_rect);
         Some((parent_id, parent_name, parent_rect))
     }
 
@@ -2730,16 +2675,22 @@ pub(crate) mod test_harness {
     #[test]
     fn os_drop_over_sidebar_resolves_actual_hovered_folder_and_skips_archive() {
         let mut h = HeadlessShell::new();
+        let root_id = h.vault.root_id;
         let projects_id = h.vault.projects_id;
         let journal_id = h.vault.journal_id;
         let spec_id = h.vault.spec_id;
+        let alpha_id = h.vault.alpha_id;
 
-        // Expand `Projects` and select it as cursor so default folder != Journal.
+        // Expand `Projects` and select it as cursor so default folder != Journal/Home.
         h.ready_mut().expanded.insert(projects_id);
         h.ready_mut().select_only(projects_id);
         h.step(vec![]);
         h.step(vec![]);
 
+        let home_rect = h
+            .ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::unique(("shell_tree_row_rect", root_id))))
+            .expect("Home row rect recorded inside tree");
         let journal_rect = h
             .ctx
             .data(|d| d.get_temp::<Rect>(egui::Id::unique(("shell_tree_row_rect", journal_id))))
@@ -2748,6 +2699,41 @@ pub(crate) mod test_harness {
             .ctx
             .data(|d| d.get_temp::<Rect>(egui::Id::unique(("shell_tree_row_rect", spec_id))))
             .expect("Spec.md row rect recorded");
+        let alpha_rect = h
+            .ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::unique(("shell_tree_row_rect", alpha_id))))
+            .expect("Alpha.md row rect recorded");
+
+        // Hover over `'Home'` row directly -> resolves to root (`"Home"`).
+        h.step(vec![Event::PointerMoved(home_rect.center())]);
+        let (target, visual) = h
+            .app
+            .resolve_os_drop_target(&h.ctx)
+            .expect("hovered Home row drop target");
+        assert_eq!(
+            target,
+            super::attachments::OsDropTarget::ImportToFolder {
+                folder_id: root_id,
+                folder_name: "Home".into(),
+            }
+        );
+        assert!(visual.is_row_highlight);
+        assert!(visual.highlight_rect.contains(home_rect.center()));
+
+        // Hover over top-level `Alpha.md` -> resolves to parent `'Home'`.
+        h.step(vec![Event::PointerMoved(alpha_rect.center())]);
+        let (target, visual) = h
+            .app
+            .resolve_os_drop_target(&h.ctx)
+            .expect("hovered Alpha.md parent drop target");
+        assert_eq!(
+            target,
+            super::attachments::OsDropTarget::ImportToFolder {
+                folder_id: root_id,
+                folder_name: "Home".into(),
+            }
+        );
+        assert!(visual.is_row_highlight);
 
         // Hover over `Journal` in sidebar -> must resolve to `Journal` (NOT cursor `Projects`),
         // with exact row highlight and bottom-anchored pill (`M11`).

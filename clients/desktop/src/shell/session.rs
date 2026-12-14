@@ -234,6 +234,12 @@ impl Ready {
     }
 
     pub fn toggle_select(&mut self, id: Uuid) {
+        let root_id = self.workspace.files.read().unwrap().root().id;
+        if id == root_id {
+            self.select_only(id);
+            return;
+        }
+        self.selected.remove(&root_id);
         if self.selected.contains(&id) {
             self.selected.remove(&id);
             if self.cursor == Some(id) {
@@ -250,10 +256,12 @@ impl Ready {
     }
 
     /// Select contiguous visible range from anchor to `id` (using `nav_order`).
+    /// Never includes the vault root inside a multi-item batch selection.
     pub fn select_range_to(&mut self, id: Uuid) {
+        let root_id = self.workspace.files.read().unwrap().root().id;
         let anchor = self.anchor.or(self.cursor).unwrap_or(id);
         self.cursor = Some(id);
-        if self.nav_order.is_empty() {
+        if self.nav_order.is_empty() || id == root_id {
             self.select_only(id);
             return;
         }
@@ -262,7 +270,11 @@ impl Ready {
         match (a, b) {
             (Some(i), Some(j)) => {
                 let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
-                self.selected = self.nav_order[lo..=hi].iter().copied().collect();
+                self.selected = self.nav_order[lo..=hi]
+                    .iter()
+                    .copied()
+                    .filter(|&x| lo == hi || x != root_id)
+                    .collect();
             }
             _ => self.select_only(id),
         }

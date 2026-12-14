@@ -192,7 +192,7 @@ struct DropHitRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ResolvedDrop {
-    MoveInto { parent: Uuid, name: String, on_home_row: bool },
+    MoveInto { parent: Uuid, name: String },
     NoOp,
     Forbidden(&'static str),
 }
@@ -208,7 +208,6 @@ fn resolve_tree_drop_target(
         None
     }?;
 
-    let on_home_row = hover.is_some_and(|h| h.id == root);
     let ok = move_into_ok(files, drag_ids, dest_parent);
     if !ok {
         return Some(ResolvedDrop::Forbidden("Can't move into itself"));
@@ -227,7 +226,7 @@ fn resolve_tree_drop_target(
             .map(|f| f.name.clone())
             .unwrap_or_else(|| "Folder".into())
     };
-    Some(ResolvedDrop::MoveInto { parent: dest_parent, name, on_home_row })
+    Some(ResolvedDrop::MoveInto { parent: dest_parent, name })
 }
 
 fn drop_dwell_id() -> Id {
@@ -400,15 +399,6 @@ fn pointer_below_tree(
     pointer.y >= last_bot
 }
 
-fn root_drop_outline(view_screen: Rect, content_pad: f32) -> Option<Rect> {
-    let left = view_screen.left() + content_pad;
-    let right = view_screen.right() - content_pad;
-    if right <= left + 1.0 || view_screen.height() < 4.0 {
-        return None;
-    }
-    Some(Rect::from_min_max(pos2(left, view_screen.top()), pos2(right, view_screen.bottom())))
-}
-
 /// Complete the active drag frame: render `kit::dnd` floating preview pill +
 /// grounded drop container outline, handle spring-load folder expand, and commit
 /// `Action::MoveInto` on release.
@@ -416,9 +406,8 @@ fn root_drop_outline(view_screen: Rect, content_pad: f32) -> Option<Rect> {
 fn finish_tree_drop(
     ui: &Ui, ds: &DesktopDs, queue: &mut Vec<Action>, files: &FileCache,
     local_colors: &BTreeMap<Uuid, FileColor>, flat: &[FlatRow], sticky_rows: &[StickyFlatRow],
-    geom: &RowGeom, hits: &[DropHitRow], home_row_rect: Option<Rect>, offset: f32,
-    view_screen: Rect, content_pad: f32, content_total: f32,
-    expanded: &std::collections::HashSet<Uuid>, root: Uuid,
+    geom: &RowGeom, hits: &[DropHitRow], offset: f32, view_screen: Rect, content_pad: f32,
+    content_total: f32, expanded: &std::collections::HashSet<Uuid>, root: Uuid,
 ) -> Option<Uuid> {
     let ctx = ui.ctx();
     let Some(payload) = DragAndDrop::payload::<DragIds>(ctx) else {
@@ -447,12 +436,10 @@ fn finish_tree_drop(
 
     // Sticky rows push last in paint order -> reverse search prefers topmost visible hit.
     let hover = hits.iter().rev().find(|r| r.hit_rect.contains(pointer)).copied();
-    if !hover.is_some_and(|h| h.id == root) {
-        tree_edge_scroll(ctx, view_screen, offset, content_total);
-    }
+    tree_edge_scroll(ctx, view_screen, offset, content_total);
 
     let expand_candidate = hover.and_then(|h| {
-        if !h.is_folder || h.id == root {
+        if !h.is_folder {
             return None;
         }
         let parent = drop_dest_parent(h);
@@ -468,44 +455,22 @@ fn finish_tree_drop(
     let mut commit_parent: Option<Uuid> = None;
 
     match resolved {
-        Some(ResolvedDrop::MoveInto { parent, name, on_home_row }) => {
+        Some(ResolvedDrop::MoveInto { parent, name }) => {
             drop_action = Some(DropAction::MoveInto(name));
             commit_parent = Some(parent);
 
             let radius = ds.el().corner.control_radius(ds.file.density.single_height());
-            if on_home_row {
-                if let Some(home_r) = home_row_rect {
-                    let p = ui.painter().with_clip_rect(ui.clip_rect());
-                    paint_drop_container(
-                        &p,
-                        home_r,
-                        radius,
-                        &ds.cs,
-                        ds.el(),
-                        ds.dnd,
-                        true,
-                        true,
-                        true,
-                    );
-                }
-            } else {
-                let group = if parent == root {
-                    root_drop_outline(view_screen, content_pad)
-                } else {
-                    drop_group_outline(
-                        flat,
-                        geom,
-                        &sticky,
-                        parent,
-                        content_top,
-                        view_screen,
-                        content_pad,
-                    )
-                };
-                if let Some(group) = group {
-                    let p = ui.painter().with_clip_rect(clip);
-                    paint_drop_container(&p, group, radius, &ds.cs, ds.el(), ds.dnd, true, true, true);
-                }
+            if let Some(group) = drop_group_outline(
+                flat,
+                geom,
+                &sticky,
+                parent,
+                content_top,
+                view_screen,
+                content_pad,
+            ) {
+                let p = ui.painter().with_clip_rect(clip);
+                paint_drop_container(&p, group, radius, &ds.cs, ds.el(), ds.dnd, true, true, true);
             }
         }
         Some(ResolvedDrop::Forbidden(msg)) => {
@@ -562,9 +527,7 @@ fn finish_tree_drop(
 }
 
 pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>) {
-    let mut root_id_opt: Option<Uuid> = None;
     let mut pins_focused_sidebar = false;
-    let mut home_selected = false;
     let accent_sel = app.sidebar_focused && app.workspace_view.is_none();
     if let Some(ready) = app.session.ready() {
         let mut pins = ready.pinned.clone();
@@ -574,9 +537,6 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             }
         }
         let files = ready.workspace.files.read().unwrap();
-        let root_id = files.root().id;
-        root_id_opt = Some(root_id);
-        home_selected = ready.selected.contains(&root_id) || ready.cursor == Some(root_id);
         let active_pins: Vec<Uuid> = pins
             .into_iter()
             .filter(|id| !app.is_effectively_archived(&*files, *id))
@@ -605,195 +565,11 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
 
     let dragging = DragAndDrop::has_payload_of_type::<DragIds>(ui.ctx());
     let mut drop_hits: Vec<DropHitRow> = Vec::new();
-    let mut home_row_rect: Option<Rect> = None;
-
-    // First-class `'Home'` root row built on `FileRow` — obeys DS focus/selection
-    // tokens, supports hover actions & context menu, and acts as a real drag target
-    // moving dragged items into `root_id`.
-    if let Some(root_id) = root_id_opt {
-        let row_h = ds.file.density.single_height();
-        let full_w = ui_width(ui);
-        let (outer, _) = ui.allocate_exact_size(vec2(full_w, row_h), egui::Sense::hover());
-        let r = Rect::from_min_size(
-            pos2(outer.left() + pad, outer.top()),
-            vec2((full_w - 2.0 * pad).max(1.0), row_h),
-        );
-        let home_menu_id = Id::unique("shell_tree_root_menu");
-        let home_plus_menu_id = Id::unique("shell_tree_root_plus_menu");
-        let home_dots_open = ds::is_popup_open(ui.ctx(), home_menu_id);
-        let home_plus_open = ds::is_popup_open(ui.ctx(), home_plus_menu_id);
-        let home_menu_open = home_dots_open || home_plus_open;
-        let any_menu = ds::is_any_popup_open(ui.ctx());
-        let home_state = if home_selected {
-            if accent_sel { FileRowState::SelectedFocused } else { FileRowState::SelectedUnfocused }
-        } else if home_menu_open {
-            FileRowState::ContextTarget
-        } else {
-            FileRowState::Rest
-        };
-
-        let mut fr = FileRow::new(&ds.cs, ds.btn, ds.file, FileIcon::Lockbook, "Home")
-            .ground(ds.sidebar_ground())
-            .overlays(ds.overlays)
-            .state(home_state)
-            .suppress_hover(dragging || (any_menu && !home_menu_open))
-            .id(ui.make_persistent_id("shell_tree_root_row"));
-        if !dragging {
-            fr = fr.hover_actions(&[phosphor::PLUS, phosphor::DOTS_THREE]);
-            if home_plus_open {
-                fr = fr.active_hover_action(Some(0));
-            } else if home_dots_open {
-                fr = fr.active_hover_action(Some(1));
-            }
-        }
-        let out = fr.paint_at(ui, r, r.intersect(ui.clip_rect()));
-
-        home_row_rect = Some(r);
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(Id::unique("shell_tree_root_row_rect"), r));
-        if dragging {
-            drop_hits.push(DropHitRow {
-                id: root_id,
-                is_folder: true,
-                parent_for_alongside: root_id,
-                hit_rect: r.intersect(ui.clip_rect()),
-            });
-        }
-
-        if let Some(act_idx) = out.hover_action_clicked {
-            app.focus_sidebar(ui.ctx());
-            match act_idx {
-                0 => {
-                    let trigger = out.hover_action_rect.unwrap_or(r);
-                    let anchor = pos2(trigger.left(), trigger.bottom() + 4.0);
-                    ds::toggle_popup(ui.ctx(), home_plus_menu_id, anchor, trigger);
-                }
-                1 => {
-                    if !home_selected {
-                        queue.push(Action::SelectFile(root_id));
-                    }
-                    let trigger = out.hover_action_rect.unwrap_or(r);
-                    let anchor = pos2(trigger.left(), trigger.bottom() + 4.0);
-                    ds::toggle_popup(ui.ctx(), home_menu_id, anchor, trigger);
-                }
-                _ => {}
-            }
-        } else if out.resp.clicked() && !out.resp.double_clicked() {
-            app.focus_sidebar(ui.ctx());
-            queue.push(Action::SelectFile(root_id));
-            queue.push(Action::OpenFolder(root_id));
-        } else if out.resp.double_clicked() {
-            app.blur_sidebar(ui.ctx());
-            queue.push(Action::OpenFolder(root_id));
-        }
-        if out.resp.middle_clicked() {
-            app.focus_sidebar(ui.ctx());
-            queue.push(Action::OpenFolderNewTab(root_id));
-        }
-        if out.resp.secondary_clicked() {
-            app.focus_sidebar(ui.ctx());
-            if !home_selected {
-                queue.push(Action::SelectFile(root_id));
-            }
-            let anchor = out
-                .resp
-                .interact_pointer_pos()
-                .unwrap_or_else(|| r.center());
-            ds::open_popup(ui.ctx(), home_menu_id, anchor);
-        }
-        show_folder_create_popup(ui.ctx(), ds, home_plus_menu_id, root_id, queue);
-        if ds::is_popup_open(ui.ctx(), home_menu_id) {
-            let entries = [
-                MenuEntry::item(
-                    "open_home",
-                    Some(phosphor::FOLDER_OPEN),
-                    true,
-                    "Open Home",
-                    None,
-                ),
-                MenuEntry::item(
-                    "open_home_tab",
-                    Some(phosphor::APP_WINDOW),
-                    false,
-                    "Open in New Tab",
-                    None,
-                ),
-                MenuEntry::Separator,
-                MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
-                MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
-                MenuEntry::item(
-                    "new_folder",
-                    Some(phosphor::FOLDER_PLUS),
-                    false,
-                    "New Folder",
-                    None,
-                ),
-                MenuEntry::item(
-                    "new_drawing",
-                    Some(phosphor::PAINT_BRUSH),
-                    false,
-                    "New Drawing",
-                    None,
-                ),
-                MenuEntry::Separator,
-                MenuEntry::item(
-                    "expand_all",
-                    Some(phosphor::CARET_DOWN),
-                    false,
-                    "Expand All",
-                    None,
-                ),
-                MenuEntry::item(
-                    "collapse_all",
-                    Some(phosphor::CARET_LEFT),
-                    false,
-                    "Collapse All",
-                    None,
-                ),
-            ];
-            if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, home_menu_id, 184.0, &entries) {
-                match cmd {
-                    "open_home" => queue.push(Action::OpenFolder(root_id)),
-                    "open_home_tab" => queue.push(Action::OpenFolderNewTab(root_id)),
-                    "new_note" => queue.push(Action::CreateAt {
-                        folder: Some(root_id),
-                        alongside: None,
-                        kind: crate::shell::action::CreateKind::Note,
-                    }),
-                    "new_thread" => queue.push(Action::CreateAt {
-                        folder: Some(root_id),
-                        alongside: None,
-                        kind: crate::shell::action::CreateKind::Thread,
-                    }),
-                    "new_folder" => queue.push(Action::CreateAt {
-                        folder: Some(root_id),
-                        alongside: None,
-                        kind: crate::shell::action::CreateKind::Folder,
-                    }),
-                    "new_drawing" => queue.push(Action::CreateAt {
-                        folder: Some(root_id),
-                        alongside: None,
-                        kind: crate::shell::action::CreateKind::Drawing,
-                    }),
-                    "expand_all" => queue.push(Action::ExpandSubtree(root_id)),
-                    "collapse_all" => queue.push(Action::CollapseSubtree(root_id)),
-                    _ => {}
-                }
-            }
-        }
-        if ds.file.row_gap.pts() > 0.0 {
-            ui.add_space(ds.file.row_gap.pts());
-        }
-    }
 
     let snap = {
         let Some(ready) = app.session.ready_mut() else {
             return;
         };
-        let root_id_known = root_id_opt;
-        if let Some(rid) = root_id_known {
-            ready.expanded.insert(rid);
-        }
         let exp_fp = uuid_set_fingerprint(ready.expanded.iter().copied());
         let arch_fp = uuid_set_fingerprint(app.settings.local_archived.iter().copied());
         let key = (ready.files_epoch, exp_fp, arch_fp);
@@ -803,13 +579,14 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         } else {
             let files = ready.workspace.files.read().unwrap();
             let root = files.root().id;
-            ready.expanded.insert(root);
-            let mut flat = Vec::new();
-            flatten(&*files, &ready.expanded, root, 0, &mut flat, true);
+            let mut raw_children = Vec::new();
+            if ready.expanded.contains(&root) {
+                flatten(&*files, &ready.expanded, root, 1, &mut raw_children, true);
+            }
             // Hide archived items (and any descendants of an archived folder) from the main tree.
-            let mut filtered = Vec::with_capacity(flat.len());
+            let mut filtered_children = Vec::with_capacity(raw_children.len());
             let mut skip_depth: Option<usize> = None;
-            for row in flat {
+            for row in raw_children {
                 if let Some(d) = skip_depth {
                     if row.depth > d {
                         continue;
@@ -822,20 +599,26 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                     skip_depth = Some(row.depth);
                     continue;
                 }
-                filtered.push(row);
+                filtered_children.push(row);
             }
-            let flat = filtered;
+            let root_has_children = files
+                .children(root)
+                .iter()
+                .any(|c| !app.settings.local_archived.contains(&c.id) && !c.is_archived);
+            let mut flat = Vec::with_capacity(1 + filtered_children.len());
+            flat.push(FlatRow {
+                id: root,
+                depth: 0,
+                is_folder: true,
+                kids_empty: !root_has_children,
+            });
+            flat.extend(filtered_children);
             ready.nav_order = flat.iter().map(|r| r.id).collect();
             let sticky_rows: Vec<StickyFlatRow> = flat
                 .iter()
                 .enumerate()
                 .map(|(i, r)| StickyFlatRow { id: i as u32, depth: r.depth, is_folder: r.is_folder })
                 .collect();
-            let key = (
-                ready.files_epoch,
-                uuid_set_fingerprint(ready.expanded.iter().copied()),
-                arch_fp,
-            );
             let built = Arc::new(TreeFlatSnapshot { key, root, flat, sticky_rows });
             app.tree_flat_cache.snap = Some(Arc::clone(&built));
             built
@@ -999,6 +782,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                 ds,
                 queue,
                 row,
+                root,
                 rctx,
                 guide_alpha,
                 row_gap,
@@ -1008,7 +792,13 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         },
     );
 
-    ui.ctx().data_mut(|d| d.insert_temp(last_y_id, vout.offset));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(last_y_id, vout.offset);
+        d.insert_temp(
+            Id::unique("shell_tree_viewport_info"),
+            (vout.viewport_rect, vout.offset, pad),
+        );
+    });
 
     let expand_id = if dragging {
         if let Some(ready) = app.session.ready() {
@@ -1024,7 +814,6 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                 sticky_rows,
                 &geom,
                 &drop_hits,
-                home_row_rect,
                 vout.offset,
                 vout.viewport_rect,
                 pad,
@@ -1142,16 +931,17 @@ fn show_folder_create_popup(
 #[allow(clippy::too_many_arguments)]
 fn paint_row(
     app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>,
-    row: FlatRow, rctx: StickyRowCtx, guide_alpha: f32, row_gap: f32, dragging: bool,
+    row: FlatRow, root: Uuid, rctx: StickyRowCtx, guide_alpha: f32, row_gap: f32, dragging: bool,
     drop_hits: &mut Vec<DropHitRow>,
 ) {
     let Some(ready) = app.session.ready() else {
         return;
     };
+    let is_root = row.id == root;
     let kids_empty = row.kids_empty;
     let selected = ready.selected.contains(&row.id) || ready.cursor == Some(row.id);
     let expanded = ready.expanded.contains(&row.id);
-    let pinned = crate::shell::ops::is_pinned_item(app, row.id);
+    let pinned = !is_root && crate::shell::ops::is_pinned_item(app, row.id);
     let multi = ready.selection_vec();
     let (
         name,
@@ -1170,12 +960,19 @@ fn paint_row(
         };
         let local_colors = &app.settings.local_file_colors;
         let parent = if row.is_folder { row.id } else { f.parent };
-        let shared = !f.shares.is_empty();
+        let shared = !is_root && !f.shares.is_empty();
         let targets =
             if multi.len() > 1 && multi.contains(&row.id) { &multi[..] } else { &[row.id][..] };
-        let links = ids_are_saved_shares(&*files, targets, &ready.workspace.account.username);
-        let eff = ds::effective_file_color(&*files, local_colors, row.id);
-        let (explicit, can_clear, inherited_from) = if targets.len() == 1 {
+        let links =
+            !is_root && ids_are_saved_shares(&*files, targets, &ready.workspace.account.username);
+        let eff = if is_root {
+            None
+        } else {
+            ds::effective_file_color(&*files, local_colors, row.id)
+        };
+        let (explicit, can_clear, inherited_from) = if is_root {
+            (None, false, None)
+        } else if targets.len() == 1 {
             let own = ds::own_file_color(f, local_colors);
             let inh = ds::inherited_color_source_name(&*files, local_colors, row.id);
             (own, own.is_some(), inh)
@@ -1205,8 +1002,9 @@ fn paint_row(
                 )
             })
             .collect();
+        let display_name = if is_root { "Home".to_string() } else { f.name.clone() };
         (
-            f.name.clone(),
+            display_name,
             parent,
             shared,
             links,
@@ -1217,8 +1015,12 @@ fn paint_row(
             row_presence,
         )
     };
-    let sync_dot = app.sync_dots.color_for(row.id, t);
-    let thread_badge = ready.workspace.thread_badge(row.id);
+    let sync_dot = if is_root { None } else { app.sync_dots.color_for(row.id, t) };
+    let thread_badge = if is_root {
+        workspace_rs::workspace::ThreadBadge::None
+    } else {
+        ready.workspace.thread_badge(row.id)
+    };
 
     let row_id = ui.make_persistent_id(("shell_tree_row", row.id, rctx.elevated));
     let menu_id = Id::unique(("shell_tree_menu", row.id));
@@ -1227,7 +1029,8 @@ fn paint_row(
     let plus_open = row.is_folder && ds::is_popup_open(ui.ctx(), plus_menu_id);
     let menu_open = dots_open || plus_open;
     let any_menu = ds::is_any_popup_open(ui.ctx());
-    let is_dragged = dragging
+    let is_dragged = !is_root
+        && dragging
         && DragAndDrop::payload::<DragIds>(ui.ctx()).is_some_and(|p| p.0.contains(&row.id));
 
     let accent_sel = app.sidebar_focused && app.workspace_view.is_none();
@@ -1240,7 +1043,11 @@ fn paint_row(
     };
 
     let indent_px = row.depth as f32 * ds.file.tree_indent.pts();
-    let icon = ds::file_icon_for(&name, row.is_folder, expanded);
+    let icon = if is_root {
+        FileIcon::Lockbook
+    } else {
+        ds::file_icon_for(&name, row.is_folder, expanded)
+    };
     let multi_sel = multi.len() > 1;
     let row_ds = ds.with_file_color(effective_color);
 
@@ -1259,7 +1066,7 @@ fn paint_row(
         .presence_peers(&avatars)
         .overlays(ds.overlays)
         .state(row_state)
-        .draggable(true)
+        .draggable(!is_root)
         .dimmed(is_dragged)
         .suppress_hover(dragging || (any_menu && !menu_open))
         .id(row_id);
@@ -1329,7 +1136,7 @@ fn paint_row(
     }
 
     // Interactions: drag start, hover action buttons, chevron, click, middle-click, right-click.
-    if out.resp.drag_started_by(PointerButton::Primary) && out.hover_action_clicked.is_none() {
+    if !is_root && out.resp.drag_started_by(PointerButton::Primary) && out.hover_action_clicked.is_none() {
         let ids =
             if multi.contains(&row.id) && multi.len() > 1 { multi.clone() } else { vec![row.id] };
         DragAndDrop::set_payload(ui.ctx(), DragIds(ids));
@@ -1371,7 +1178,11 @@ fn paint_row(
     } else if out.resp.clicked() && !out.resp.double_clicked() {
         app.focus_sidebar(ui.ctx());
         let modifiers = ui.input(|i| i.modifiers);
-        if modifiers.shift {
+        if is_root {
+            // Root is never added to a multi-selection; clicking selects & opens Home.
+            queue.push(Action::SelectFile(row.id));
+            queue.push(Action::OpenFolder(row.id));
+        } else if modifiers.shift {
             queue.push(Action::SelectRange(row.id));
         } else if modifiers.command {
             queue.push(Action::ToggleSelect(row.id));
@@ -1409,6 +1220,39 @@ fn paint_row(
     }
 
     if ds::is_popup_open(ui.ctx(), menu_id) {
+        if is_root {
+            let entries = build_home_row_menu(kids_empty);
+            if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 184.0, &entries) {
+                match cmd {
+                    "open_home" => queue.push(Action::OpenFolder(row.id)),
+                    "open_home_tab" => queue.push(Action::OpenFolderNewTab(row.id)),
+                    "new_note" => queue.push(Action::CreateAt {
+                        folder: Some(row.id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Note,
+                    }),
+                    "new_thread" => queue.push(Action::CreateAt {
+                        folder: Some(row.id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Thread,
+                    }),
+                    "new_folder" => queue.push(Action::CreateAt {
+                        folder: Some(row.id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Folder,
+                    }),
+                    "new_drawing" => queue.push(Action::CreateAt {
+                        folder: Some(row.id),
+                        alongside: None,
+                        kind: crate::shell::action::CreateKind::Drawing,
+                    }),
+                    "expand_all" => queue.push(Action::ExpandSubtree(row.id)),
+                    "collapse_all" => queue.push(Action::CollapseSubtree(row.id)),
+                    _ => {}
+                }
+            }
+            return;
+        }
         let targets =
             if multi.len() > 1 && multi.contains(&row.id) { multi.clone() } else { vec![row.id] };
         let multi_targets = targets.len() > 1;
@@ -1485,6 +1329,42 @@ fn paint_row(
             }
         }
     }
+}
+
+fn build_home_row_menu(kids_empty: bool) -> Vec<MenuEntry> {
+    let mut entries = vec![
+        MenuEntry::item("open_home", Some(phosphor::FOLDER_OPEN), true, "Open Home", None),
+        MenuEntry::item(
+            "open_home_tab",
+            Some(phosphor::APP_WINDOW),
+            false,
+            "Open in New Tab",
+            None,
+        ),
+        MenuEntry::Separator,
+        MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
+        MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+        MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), false, "New Folder", None),
+        MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), false, "New Drawing", None),
+    ];
+    if !kids_empty {
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::item(
+            "expand_all",
+            Some(phosphor::CARET_DOWN),
+            false,
+            "Expand All",
+            None,
+        ));
+        entries.push(MenuEntry::item(
+            "collapse_all",
+            Some(phosphor::CARET_LEFT),
+            false,
+            "Collapse All",
+            None,
+        ));
+    }
+    entries
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1651,7 +1531,6 @@ mod tests {
             Some(ResolvedDrop::MoveInto {
                 parent: root,
                 name: "Home".into(),
-                on_home_row: true,
             })
         );
 
@@ -1661,7 +1540,6 @@ mod tests {
             Some(ResolvedDrop::MoveInto {
                 parent: root,
                 name: "Home".into(),
-                on_home_row: true,
             })
         );
 
@@ -1695,7 +1573,6 @@ mod tests {
             Some(ResolvedDrop::MoveInto {
                 parent: root,
                 name: "Home".into(),
-                on_home_row: true,
             })
         );
 
@@ -1727,8 +1604,8 @@ mod tests {
 
         let home_rect = h
             .ctx
-            .data(|d| d.get_temp::<Rect>(Id::unique("shell_tree_root_row_rect")))
-            .expect("Home row rect recorded");
+            .data(|d| d.get_temp::<Rect>(Id::unique(("shell_tree_row_rect", root_id))))
+            .expect("Home row rect recorded inside tree");
         let spec_rect = h
             .ctx
             .data(|d| d.get_temp::<Rect>(Id::unique(("shell_tree_row_rect", spec_id))))
@@ -1859,8 +1736,8 @@ mod tests {
         // Clicking `'Home'` in sidebar focuses sidebar and selects `root_id` without clobbering focus.
         let home_rect = h
             .ctx
-            .data(|d| d.get_temp::<Rect>(Id::unique("shell_tree_root_row_rect")))
-            .expect("Home row rect");
+            .data(|d| d.get_temp::<Rect>(Id::unique(("shell_tree_row_rect", h.vault.root_id))))
+            .expect("Home row rect inside tree");
         let p = home_rect.center();
         h.step(vec![Event::PointerMoved(p)]);
         h.step(vec![Event::PointerButton {
@@ -1967,18 +1844,32 @@ mod tests {
         h.step(vec![]);
         h.step(vec![]);
 
-        // Focus sidebar on `'Home'`.
+        // Focus sidebar on `'Home'` (which is `nav_order[0]`).
+        assert_eq!(h.ready().nav_order.first().copied(), Some(root_id));
         h.ready_mut().select_only(root_id);
         h.app.focus_sidebar(&h.ctx);
         h.step(vec![]);
         assert!(h.app.sidebar_focused);
 
-        // Down from `'Home'` moves to first row in `nav_order` (`Journal` or `Projects`).
-        let first_row = h.ready().nav_order[0];
+        // Down from `'Home'` moves to first child in `nav_order` (`Journal` or `Projects`).
+        let first_row = h.ready().nav_order[1];
         h.press_key(Key::ArrowDown, Modifiers::NONE);
         assert_eq!(h.ready().cursor, Some(first_row));
 
-        // Up from first row returns to `'Home'`.
+        // Up from first child returns to `'Home'`.
+        h.press_key(Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(h.ready().cursor, Some(root_id));
+
+        // Left on expanded `'Home'` collapses it (hiding children); Right expands it again;
+        // next Right steps into its first child.
+        h.press_key(Key::ArrowLeft, Modifiers::NONE);
+        assert!(!h.ready().expanded.contains(&root_id), "Left must collapse expanded Home");
+        assert_eq!(h.ready().nav_order, vec![root_id]);
+        h.press_key(Key::ArrowRight, Modifiers::NONE);
+        assert!(h.ready().expanded.contains(&root_id), "Right must expand collapsed Home");
+        assert!(h.ready().nav_order.len() > 1);
+        h.press_key(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(h.ready().cursor, Some(first_row), "Right on expanded Home enters first child");
         h.press_key(Key::ArrowUp, Modifiers::NONE);
         assert_eq!(h.ready().cursor, Some(root_id));
 

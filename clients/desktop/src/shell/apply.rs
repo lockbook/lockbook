@@ -2819,10 +2819,13 @@ fn expand_or_collapse(app: &mut ShellApp, id: Uuid, expand: bool) {
     };
     let mut stack = vec![id];
     let files = r.workspace.files.read().unwrap();
+    let root_id = files.root().id;
     while let Some(cur) = stack.pop() {
         if expand {
             r.expanded.insert(cur);
-        } else {
+        } else if cur != root_id {
+            // Keep `Home` expanded on "Collapse All" so top-level items stay visible;
+            // collapsing `Home` itself is done directly via its chevron or `Left`.
             r.expanded.remove(&cur);
         }
         for kid in files.children(cur) {
