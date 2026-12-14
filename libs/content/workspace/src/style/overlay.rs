@@ -1,6 +1,6 @@
 //! Space debug overlay. F2 toggles; when on, [`super::Spacer`] paints token colors.
 
-use egui::{Context, Id, Key};
+use egui::{Context, Id};
 
 const ID: &str = "lb.design.space_overlay";
 
@@ -25,7 +25,7 @@ pub fn toggle(ctx: &Context) {
 /// Bound to `Cmd/Ctrl+Shift+F2` in debug builds so bare `F2` remains free for inline rename.
 pub fn handle_toggle_shortcut(ctx: &Context) {
     #[cfg(debug_assertions)]
-    if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::F2)) {
+    if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F2)) {
         toggle(ctx);
     }
     #[cfg(not(debug_assertions))]
