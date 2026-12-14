@@ -230,10 +230,16 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn write(&mut self, body: Body) -> Result<(), Error> {
-        let line = self.me.line(body);
-        append(self.lb, self.thread, &line).await?;
+        self.write_all([body]).await
+    }
+
+    async fn write_all<const N: usize>(&mut self, bodies: [Body; N]) -> Result<(), Error> {
+        let lines = bodies.map(|body| self.me.line(body));
+        crate::append_lines(self.lb, self.thread, &lines).await?;
         self.wrote = true;
-        (self.on_event)(Event::Line(line));
+        for line in lines {
+            (self.on_event)(Event::Line(line));
+        }
         self.dirty.notify_one();
         Ok(())
     }
@@ -363,25 +369,19 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 Err(err) => failed = Some(err.to_string()),
             }
         }
-        if let (Some((to, rewound)), None) = (&rewound, &failed) {
-            if matches!(rewound, Rewound::Fresh) {
-                self.native = None;
-            }
-            self.write(Body::Rewind { turn: *to }).await?;
-        }
 
         let turn = Uuid::new_v4();
-        self.write(Body::Start {
+        let start = Body::Start {
             turn,
             prompt: prompt.clone(),
             checkout: checkout(&self.dir),
             model: settings.model.clone(),
             effort: settings.effort.clone(),
-            permission: settings.permission_mode.clone(),
+            permission: settings.permission_mode,
             from: None,
-        })
-        .await?;
+        };
         if let Some(why) = failed {
+            self.write(start).await?;
             return self.end(turn, Outcome::Failed, Some(why)).await;
         }
 
@@ -390,6 +390,33 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             _ => prompt,
         };
         let pictures = self.pictures(&told).await;
+        if let Some((to, rewound)) = rewound {
+            let rewind = Body::Rewind { turn: to };
+            if let Some(Running::Codex(codex)) = &mut self.running {
+                // Until turn/start succeeds, both the transcript and the next
+                // resume must still point to the original session.
+                match codex.replace(turn, &told, &pictures).await {
+                    Ok((native, cwd)) => {
+                        self.native = Some(native.clone());
+                        let harness = self.harness.id().into();
+                        let session = Body::Session { harness, native, cwd };
+                        self.write_all([rewind, session, start]).await?;
+                        self.waiting.push(turn);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        self.rest().await;
+                        self.write(start).await?;
+                        return self.end(turn, Outcome::Failed, Some(err.to_string())).await;
+                    }
+                }
+            }
+            if matches!(rewound, Rewound::Fresh) {
+                self.native = None;
+            }
+            self.write(rewind).await?;
+        }
+        self.write(start).await?;
         let said = match &mut self.running {
             Some(running) => running.say(turn, &told, &pictures).await,
             None => Ok(()),

@@ -49,6 +49,7 @@ pub(crate) struct Running {
     thread: String,
     cwd: String,
     fresh: bool,
+    read_only: bool,
     model: Option<String>,
     effort: Option<String>,
     asked: u64,
@@ -127,6 +128,7 @@ fn start(codex: &Path, dir: &Path) -> Result<Running, Error> {
         thread: String::new(),
         cwd: dir.to_string_lossy().into_owned(),
         fresh: false,
+        read_only: false,
         model: None,
         effort: None,
         asked: 0,
@@ -213,6 +215,7 @@ impl Running {
         self.model = spawn.model.map(str::to_string);
         self.effort = spawn.effort.map(str::to_string);
         let (approval, sandbox) = permission(spawn.permission_mode);
+        self.read_only = sandbox == "read-only";
         let mut settings = json!({
             "cwd": spawn.dir,
             "approvalPolicy": approval,
@@ -221,7 +224,10 @@ impl Running {
         if let Some(model) = spawn.model {
             settings["model"] = json!(model);
         }
-        if let Some(instructions) = instructions {
+        if let Some(mut instructions) = instructions {
+            if self.read_only {
+                instructions.push_str("\n\nLockbook is read only. You can list, search, read and request read access.");
+            }
             settings["developerInstructions"] = json!(instructions);
         }
         let new = |settings: &Value| {
@@ -435,6 +441,29 @@ impl Running {
         }));
         self.deliver(Message { id: message, input: json!(input), tries: 0 });
         Ok(())
+    }
+
+    /// A fork is tentative until Codex accepts its first turn. Keep any early
+    /// notifications queued for the host, just as for an ordinary start.
+    pub(crate) async fn replace(
+        &mut self, message: Uuid, text: &str, pictures: &[Picture],
+    ) -> Result<(String, String), Error> {
+        self.say(message, text, pictures)?;
+        let accepted = async {
+            while self.starting {
+                let Some(line) = self.stdout.next_line().await? else {
+                    return Err(Error::Codex("Codex exited before accepting the edit.".into()));
+                };
+                self.read(&line);
+            }
+            if let Some(Frame::Refused { why, .. }) = self.ready.back() {
+                return Err(Error::Codex(why.clone()));
+            }
+            Ok((self.thread.clone(), self.cwd.clone()))
+        };
+        tokio::time::timeout(SHAKE, accepted)
+            .await
+            .map_err(|_| Error::Codex("Codex didn't answer turn/start".into()))?
     }
 
     fn deliver(&mut self, message: Message) {
@@ -665,6 +694,14 @@ impl Running {
                     return;
                 }
                 let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+                // Dynamic tools run in Lockbook, outside the app-server sandbox.
+                // A resumed session may still advertise tools from a writable turn.
+                if self.read_only && !allowed_read_only(tool, &arguments) {
+                    let failed = json!({"type": "inputText", "text":
+                        "Lockbook is read only. Ask the user to change permissions before writing."});
+                    self.reply(id, json!({"contentItems": [failed], "success": false}));
+                    return;
+                }
                 let message = json!({
                     "jsonrpc": "2.0",
                     "id": 1,
@@ -675,13 +712,22 @@ impl Running {
                 self.ready.push_back(Frame::Asks { request: key, message });
             }
             "item/commandExecution/requestApproval" if ours => {
-                let network = params.pointer("/networkApprovalContext/host");
-                let command = text("command").map(unwrapped);
-                let asks = match (network.and_then(Value::as_str), command) {
-                    (Some(host), _) => format!("connect to {host}"),
-                    (None, Some(command)) => format!("run `{}`", one_line(&command)),
-                    (None, None) => "run a command".to_string(),
+                // Keep the exact shell invocation for review, including every line.
+                let network = params
+                    .pointer("/networkApprovalContext/host")
+                    .and_then(Value::as_str);
+                let mut asks = match (network, text("command")) {
+                    (Some(host), Some(command)) => format!("connect to {host} and run `{command}`"),
+                    (Some(host), None) => format!("connect to {host}"),
+                    (None, Some(command)) => format!("run `{command}`"),
+                    (None, None) => {
+                        self.reply(id, json!({"decision": "decline"}));
+                        return;
+                    }
                 };
+                if let Some(extra) = params.get("additionalPermissions").filter(|p| !p.is_null()) {
+                    asks.push_str(&format!("\nAdditional permissions: {extra}"));
+                }
                 self.ask(key, Request::Command(id), item, asks, reason);
             }
             "item/fileChange/requestApproval" if ours => {
@@ -862,6 +908,14 @@ async fn served(serve: &Serve) -> (Option<Value>, Option<String>) {
         "tools": tools,
     }]);
     (Some(namespace), instructions)
+}
+
+fn allowed_read_only(tool: &str, args: &Value) -> bool {
+    match tool {
+        "read" | "list" | "search" => true,
+        "request_access" => args.get("write").is_none_or(|write| write == false),
+        _ => false,
+    }
 }
 
 fn granted(asked: &Value) -> Value {
@@ -1087,6 +1141,13 @@ impl Import {
         }
         if !read.is_empty() {
             asks.push(format!("read {}", read.join(", ")));
+        }
+        if let Some(entries) = asked
+            .pointer("/fileSystem/entries")
+            .and_then(Value::as_array)
+            && !entries.is_empty()
+        {
+            asks.push(format!("use these file permissions: {}", json!(entries)));
         }
         match asks.is_empty() {
             true => "work outside its sandbox".to_string(),
@@ -1800,6 +1861,18 @@ mod tests {
             ]
         );
         assert_eq!(import.plan(&json!({"plan": []}))[0].1, Item::call("plan-2", "update_plan", ""));
+    }
+
+    #[test]
+    fn read_only_allows_only_reads_and_requests_for_read_access() {
+        for tool in ["read", "search", "list", "request_access"] {
+            assert!(allowed_read_only(tool, &json!({})), "{tool}");
+        }
+        for tool in ["create", "move", "edit", "delete", "unknown"] {
+            assert!(!allowed_read_only(tool, &json!({})), "{tool}");
+        }
+        assert!(allowed_read_only("request_access", &json!({"write": false})));
+        assert!(!allowed_read_only("request_access", &json!({"write": true})));
     }
 
     #[test]

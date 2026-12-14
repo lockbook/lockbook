@@ -215,9 +215,18 @@ pub async fn read<S: Server, D: LocalDocuments>(
 pub(crate) async fn append<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, line: &Line,
 ) -> Result<(), Error> {
+    append_lines(lb, thread, std::slice::from_ref(line)).await
+}
+
+/// Commit related lines in one document update so a reader cannot see half a rewind.
+pub(crate) async fn append_lines<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, thread: Uuid, lines: &[Line],
+) -> Result<(), Error> {
     let base = lb.read_document(thread).await?;
     let mut buffer = Buffer::new(&base);
-    buffer.push(line.clone());
+    for line in lines {
+        buffer.push(line.clone());
+    }
     lb.write_from_base(thread, &base, buffer.serialize(), None)
         .await?;
     Ok(())

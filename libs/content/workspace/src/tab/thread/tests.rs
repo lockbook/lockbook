@@ -1124,15 +1124,15 @@ fn what_codex_asks_to_do_is_the_users_to_allow() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     codex(&mut t);
     thread(&mut t).send("approve".into());
-    until(&mut t, "codex asks", |thread| !thread.approvals.is_empty());
-    let approval = thread(&mut t).approvals[0].clone();
-    assert_eq!(approval.asks, "run `git status --short`");
+    until(&mut t, "codex asks", |thread| !thread.approvals().is_empty());
+    let approval = thread(&mut t).approvals()[0].clone();
+    assert_eq!(approval.asks, "run `/bin/zsh -lc 'git status --short'`");
     assert_eq!(approval.reason.as_deref(), Some("it needs the network"));
 
     thread(&mut t).approve(&approval.id, true);
     until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
     let thread = thread(&mut t);
-    assert!(thread.approvals.is_empty());
+    assert!(thread.approvals().is_empty());
     assert_eq!(thread.rows[0].view.answer, "accept: heard 0 earlier: approve");
 }
 
@@ -1152,4 +1152,112 @@ fn a_message_sent_while_codex_works_steers_its_turn() {
     let thread = thread(&mut t);
     assert_eq!(ended(thread), [Some(Outcome::Steered), Some(Outcome::Done)]);
     assert_eq!(thread.rows[1].view.answer, "heard 0 earlier: sleep:600 first + second");
+}
+
+fn open_codex() -> Option<(TestWs, Uuid)> {
+    let (mut t, id) = open(&Buffer::default())?;
+    codex(&mut t);
+    Some((t, id))
+}
+
+#[test]
+fn a_pending_codex_approval_survives_closing_and_reopening_the_tab() {
+    let Some((mut t, id)) = open_codex() else { return };
+    thread(&mut t).send("approve".into());
+    until(&mut t, "approval", |a| !a.approvals().is_empty());
+    let asked = thread(&mut t).approvals().to_vec();
+    t.ws.close_tab(0);
+    t.frame();
+    t.ws.open_file(id, true, true);
+    until(&mut t, "the tab reclaims the run", |a| a.working());
+    assert_eq!(thread(&mut t).approvals(), asked);
+    let deny = thread(&mut t)
+        .salt
+        .with(("thread_ask", &asked[0].id, "Deny"));
+    let pos = t
+        .ctx
+        .read_response(deny)
+        .expect("the prompt is visible")
+        .rect
+        .center();
+    click(&mut t, pos);
+    until(&mut t, "denied", |a| all_ended(a, 1));
+    assert!(thread(&mut t).approvals().is_empty());
+    assert!(thread(&mut t).rows[0].view.answer.starts_with("decline:"));
+}
+
+#[test]
+fn read_only_applies_to_lockbook_tools_even_on_resume() {
+    let Some((mut t, _)) = open_codex() else { return };
+    t.doc("existing.md", "readable");
+    thread(&mut t).send("hello".into());
+    until(&mut t, "a writable session begins", |a| all_ended(a, 1));
+    thread(&mut t).prefs.permission = Some("read-only".into());
+    thread(&mut t).send("lockbook:create:/readonly-test.md".into());
+    until(&mut t, "creation blocked", |a| all_ended(a, 2));
+    let row = &thread(&mut t).rows[1].view;
+    assert_eq!(row.permission.as_deref(), Some("read-only"));
+    assert!(row.answer.contains("read only"), "{}", row.answer);
+    assert!(t.ws.core.get_by_path("/readonly-test.md").is_err());
+    thread(&mut t).send("lockbook:read:/existing.md".into());
+    until(&mut t, "read allowed", |a| all_ended(a, 3));
+    assert!(thread(&mut t).rows[2].view.answer.contains("readable"));
+    thread(&mut t).prefs.permission = None;
+    thread(&mut t).send("lockbook:create:/readonly-test.md".into());
+    until(&mut t, "creation allowed", |a| all_ended(a, 4));
+    assert!(t.ws.core.get_by_path("/readonly-test.md").is_ok());
+}
+
+#[test]
+fn a_shortened_command_requires_review_before_approval() {
+    let Some((mut t, _)) = open_codex() else { return };
+    for (n, prompt, expected) in
+        [(1, "approve multiline", "echo first\necho second"), (2, "approve long", "end of command")]
+    {
+        thread(&mut t).send(prompt.into());
+        until(&mut t, "approval", |a| !a.approvals().is_empty());
+        let approval = thread(&mut t).approvals()[0].clone();
+        assert!(approval.asks.contains(expected), "{approval:?}");
+        let salt = thread(&mut t).salt;
+        let button = |label: &str| salt.with(("thread_ask", &approval.id, label));
+        assert!(t.ctx.read_response(button("Allow")).is_none());
+        let pos = t
+            .ctx
+            .read_response(button("Review…"))
+            .unwrap()
+            .rect
+            .center();
+        click(&mut t, pos);
+        assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
+        act(&mut t, vec![key(egui::Key::Escape)]);
+        assert!(thread(&mut t).reviewing.is_none());
+        assert_eq!(thread(&mut t).approvals(), std::slice::from_ref(&approval));
+        thread(&mut t).approve(&approval.id, false);
+        until(&mut t, "denied", |a| all_ended(a, n));
+    }
+}
+
+#[test]
+fn rejecting_an_edit_preserves_both_the_transcript_and_the_session() {
+    let Some((mut t, _)) = open_codex() else { return };
+    for (i, msg) in ["one", "two", "three"].into_iter().enumerate() {
+        thread(&mut t).send(msg.into());
+        until(&mut t, "finished", |a| all_ended(a, i + 1));
+    }
+    let original = thread(&mut t).buffer.session().unwrap().native.to_owned();
+    let two = thread(&mut t).rows[1].view.id;
+    thread(&mut t).edit(two);
+    thread(&mut t).send("refuse".into());
+    until(&mut t, "rejected", |a| ended(a).last() == Some(&Some(Outcome::Failed)));
+    let tab = thread(&mut t);
+    assert_eq!(tab.buffer.session().unwrap().native, original);
+    assert_eq!(tab.mine(), ["one", "two", "three", "refuse"]);
+    tab.send("again".into());
+    until(&mut t, "original session continues", |a| all_ended(a, 5));
+    assert_eq!(thread(&mut t).rows[4].view.answer, "heard 3 earlier: again");
+    // Changing effort forces another resume from the session in the document.
+    thread(&mut t).prefs.effort = Some("high".into());
+    thread(&mut t).send("more".into());
+    until(&mut t, "resumed", |a| all_ended(a, 6));
+    assert_eq!(thread(&mut t).rows[5].view.answer, "heard 4 earlier: more");
 }

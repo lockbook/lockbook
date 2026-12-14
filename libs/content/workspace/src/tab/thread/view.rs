@@ -98,7 +98,7 @@ const CODEX_PERMISSIONS: [(&str, Option<&str>); 3] = [
 ];
 const CODEX_PERMISSION_TIPS: [(Option<&str>, &str); 3] = [
     (None, "Codex edits and runs commands in the folder, and asks before going beyond it"),
-    (Some("read-only"), "Codex reads, and asks before it edits or runs anything that writes"),
+    (Some("read-only"), "Lockbook notes are read only. Codex asks before writing to local files"),
     (Some("full-access"), "Everything goes ahead without asking, outside the folder too"),
 ];
 
@@ -158,7 +158,14 @@ impl Thread {
         // the message box takes its keys before anything is laid out, so it grows this frame
         let composer_id = self.salt.with("thread_composer");
         let mut send = false;
-        if !self.embedded && !elsewhere {
+        if self
+            .reviewing
+            .as_ref()
+            .is_some_and(|id| !self.approvals().iter().any(|a| a.id == *id))
+        {
+            self.reviewing = None;
+        }
+        if !self.embedded && !elsewhere && self.reviewing.is_none() {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
@@ -233,7 +240,7 @@ impl Thread {
         let notes = usize::from(behind)
             + usize::from(self.error.is_some())
             + usize::from(self.asking.is_some())
-            + self.approvals.len()
+            + self.approvals().len()
             + usize::from(self.editing.is_some());
         let notes_height = notes as f32 * WAITING_ROW;
         let turns = match self.embedded {
@@ -625,7 +632,7 @@ impl Thread {
         }
 
         let agent = self.agent().title();
-        for approval in self.approvals.clone() {
+        for approval in self.approvals().to_vec() {
             let text = match &approval.reason {
                 Some(reason) => format!("{agent} asks to {}: {reason}", approval.asks),
                 None => format!("{agent} asks to {}", approval.asks),
@@ -724,10 +731,32 @@ impl Thread {
         resp.clicked()
     }
 
-    fn ask(&self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str) -> Option<bool> {
+    fn ask(&mut self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str) -> Option<bool> {
+        let button_text = |label: &str| {
+            ui.painter().layout_no_wrap(
+                label.into(),
+                FontId::proportional(TRACE_SIZE),
+                t.neutral_fg(),
+            )
+        };
+        let button_width = |label: &str| button_text(label).size().x + 2.0 * Space::Sm.pts();
+        let room = row.width()
+            - button_width("Deny")
+            - button_width("Review…").max(button_width("Allow"))
+            - 2.0 * Space::Xs.pts()
+            - Space::Sm.pts();
+        let label = GlyphonLabel::new(&text.replace(['\r', '\n'], " "), t.neutral_fg())
+            .font_size(TRACE_SIZE)
+            .max_width(room.max(1.0))
+            .text_overflow(TextOverflow::EndEllipsis)
+            .build(ui.ctx());
+        // Never allow a command directly from a shortened preview.
+        let review =
+            key != "access" && (label.elided || room <= 0.0 || text.contains(['\n', '\r']));
+        let positive = if review { "Review…" } else { "Allow" };
         let mut right = row.right();
         let mut answer = None;
-        for (label, allow) in [("Deny", false), ("Allow", true)] {
+        for (label, allow) in [("Deny", false), (positive, true)] {
             let (plate, ink) = match allow {
                 true => (t.neutral_fg(), t.neutral_bg()),
                 false => (t.neutral_bg_tertiary(), t.neutral_fg()),
@@ -737,26 +766,57 @@ impl Thread {
                     .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
             let size = vec2(said.size().x + 2.0 * Space::Sm.pts(), WAITING_ROW - Space::Xs.pts());
             let button = Rect::from_center_size(pos2(right - size.x / 2.0, row.center().y), size);
-            let resp = hand(ui, button, self.salt.with(("thread_ask", key, allow)));
+            let resp = hand(ui, button, self.salt.with(("thread_ask", key, label)));
             ui.painter()
                 .rect_filled(button, Radius::Control.corner(), plate);
             ui.painter()
                 .galley(button.center() - said.size() / 2.0, said, ink);
             if resp.clicked() {
-                answer = Some(allow);
+                if review && allow {
+                    self.reviewing = Some(key.to_owned());
+                } else {
+                    answer = Some(allow);
+                }
             }
             right = button.left() - Space::Xs.pts();
         }
-        let label = GlyphonLabel::new(&text.replace('\n', " "), t.neutral_fg())
-            .font_size(TRACE_SIZE)
-            .max_width(right - Space::Sm.pts() - row.left())
-            .text_overflow(TextOverflow::EndEllipsis)
-            .build(ui.ctx());
         let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
         let said = Rect::from_min_size(at, label.size);
         let whole = ui.interact(said, self.salt.with(("thread_ask_said", key)), Sense::hover());
-        tip_text(ui.ctx(), &whole, text);
+        if !review {
+            tip_text(ui.ctx(), &whole, text);
+        }
         label.paint(ui.painter(), at);
+        if self.reviewing.as_deref() == Some(key) {
+            let size = ui.ctx().content_rect().size();
+            let modal =
+                egui::Modal::new(self.salt.with(("thread_review", key))).show(ui.ctx(), |ui| {
+                    ui.set_width((size.x - 2.0 * EDGE).clamp(120.0, COLUMN));
+                    ui.heading("Review request");
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .max_height(size.y * 0.6)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(text).monospace())
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Deny").clicked() {
+                            answer = Some(false);
+                        }
+                        if ui.button("Allow").clicked() {
+                            answer = Some(true);
+                        }
+                    });
+                });
+            if answer.is_some() || modal.should_close() {
+                self.reviewing = None;
+            }
+        }
         answer
     }
 
