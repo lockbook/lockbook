@@ -4,10 +4,11 @@ use web_time::{Duration, Instant};
 use bytes::Bytes;
 #[cfg(not(target_family = "wasm"))]
 use futures::stream;
-use reqwest::{Body, Client};
+use futures::{Stream, StreamExt};
+use reqwest::{Body, Client, Response};
 
 use crate::get_code_version;
-use crate::io::server::{ApiResult, Server};
+use crate::io::server::{ApiResult, MaybeSend, Server};
 use crate::model::account::Account;
 use crate::model::api::*;
 use crate::model::clock::{Timestamp, get_time};
@@ -85,6 +86,17 @@ impl Network {
     pub async fn request<T: Request>(
         &self, account: &Account, request: T,
     ) -> Result<T::Response, ApiError<T::Error>> {
+        let received = self.send(account, request).await?.bytes().await;
+        let bytes = received.map_err(|err| ApiError::ReceiveFailed(err.to_string()))?;
+        let response: Result<T::Response, ErrorWrapper<T::Error>> = WireFormat::CLIENT_DEFAULT
+            .deserialize(&bytes)
+            .map_err(|err| ApiError::Deserialize(err.to_string()))?;
+        response.map_err(ApiError::from)
+    }
+
+    async fn send<T: Request>(
+        &self, account: &Account, request: T,
+    ) -> Result<Response, ApiError<T::Error>> {
         let signed_request =
             pubkey::sign(&account.private_key, &account.public_key(), request, self.get_time)
                 .map_err(ApiError::Sign)?;
@@ -127,15 +139,7 @@ impl Network {
         if start.elapsed() > Duration::from_millis(1000) {
             warn!("network request took {:?}", start.elapsed());
         }
-
-        let serialized_response = sent
-            .bytes()
-            .await
-            .map_err(|err| ApiError::ReceiveFailed(err.to_string()))?;
-        let response: Result<T::Response, ErrorWrapper<T::Error>> = wire_format
-            .deserialize(&serialized_response)
-            .map_err(|err| ApiError::Deserialize(err.to_string()))?;
-        response.map_err(ApiError::from)
+        Ok(sent)
     }
 }
 
@@ -216,6 +220,60 @@ impl Server for Network {
         &self, account: &Account, request: GetDocRequest,
     ) -> ApiResult<GetDocRequest> {
         self.request(account, request).await
+    }
+
+    async fn put_doc_chunk(
+        &self, account: &Account, request: PutChunkRequest,
+    ) -> ApiResult<PutChunkRequest> {
+        self.request(account, request).await
+    }
+
+    async fn get_doc_chunk(
+        &self, account: &Account, request: GetChunkRequest,
+    ) -> ApiResult<GetChunkRequest> {
+        self.request(account, request).await
+    }
+
+    async fn push_doc_entry(
+        &self, account: &Account, request: PushDocRequest,
+    ) -> ApiResult<PushDocRequest> {
+        self.request(account, request).await
+    }
+
+    async fn get_doc_log(
+        &self, account: &Account, request: GetDocLogRequest,
+    ) -> ApiResult<GetDocLogRequest> {
+        self.request(account, request).await
+    }
+
+    async fn doc_events(
+        &self, account: &Account,
+    ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>> {
+        let sent = self.send(account, DocEventsRequest {}).await?;
+        if !sent.status().is_success() {
+            return Err(ApiError::ReceiveFailed(sent.status().to_string()));
+        }
+        let state = (Box::pin(sent.bytes_stream()), Vec::new());
+        Ok(futures::stream::unfold(state, |(mut bytes, mut buffer)| async move {
+            loop {
+                let Some(end) = buffer.iter().position(|byte| *byte == b'\n') else {
+                    let next = bytes.next();
+                    #[cfg(not(target_family = "wasm"))]
+                    let next = tokio::time::timeout(Duration::from_secs(45), next)
+                        .await
+                        .ok()?;
+                    #[cfg(target_family = "wasm")]
+                    let next = next.await;
+                    buffer.extend_from_slice(&next?.ok()?);
+                    continue;
+                };
+                let line: Vec<u8> = buffer.drain(..=end).collect();
+                let data = line.strip_prefix(b"data:");
+                if let Some(event) = data.and_then(|data| serde_json::from_slice(data).ok()) {
+                    return Some((event, (bytes, buffer)));
+                }
+            }
+        }))
     }
 
     async fn get_public_key(

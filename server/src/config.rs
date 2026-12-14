@@ -85,6 +85,7 @@ pub struct FeatureFlags {
     /// while also forcing clients, with `MIN_CORE_VERSION`, to upgrade to the version that
     /// introduced this flag.
     pub meta_v2: bool,
+    pub v3_admins_only: bool,
 }
 
 impl FeatureFlags {
@@ -103,15 +104,20 @@ impl FeatureFlags {
                 .parse()
                 .unwrap(),
             meta_v2: lb_rs::ATTACHMENTS_FOLDERS,
+            v3_admins_only: env::var("FEATURE_V3_ADMINS_ONLY")
+                .unwrap_or_else(|_| "true".to_string())
+                .parse()
+                .unwrap(),
         }
     }
 
     /// Whether `file` is more recent than the max version supported by all the server's clients
     /// (via forced upgrades)
-    pub fn refuses(&self, file: &SignedMeta) -> bool {
+    pub fn refuses(&self, file: &SignedMeta, admin: bool) -> bool {
         match file.timestamped_value.value {
             Meta::V1 { .. } => false,
             Meta::V2 { .. } => !self.meta_v2,
+            Meta::V3 { .. } => self.v3_admins_only && !admin,
         }
     }
 }

@@ -54,6 +54,7 @@ pub struct Lb<S = Network, D = AsyncDocs> {
     /// Set in code, not configured: every instance starts at [ATTACHMENTS_FOLDERS], and tests turn
     /// it on for the devices they need before using them.
     pub attachments_folders: bool,
+    pub(crate) doc_events_started: Arc<AtomicBool>,
     #[cfg(all(unix, not(target_os = "ios")))]
     /// None for an instance that shares its database with no other process.
     pub(crate) ipc: Option<Arc<Ipc>>,
@@ -148,6 +149,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             client,
             syncer,
             attachments_folders: ATTACHMENTS_FOLDERS,
+            doc_events_started: Default::default(),
             events,
             status,
             user_last_seen,
@@ -199,6 +201,7 @@ use service::events::EventSubs;
 use service::keychain::Keychain;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use subscribers::status::StatusUpdater;
 use tokio::sync::{Notify, RwLock};
 pub use uuid::Uuid;

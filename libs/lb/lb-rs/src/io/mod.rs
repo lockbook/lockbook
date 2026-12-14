@@ -7,6 +7,7 @@
 
 pub mod copy;
 pub mod docs;
+pub mod documents;
 pub mod legacy;
 pub mod network;
 pub mod server;

@@ -134,6 +134,11 @@ pub fn verify<T: Serialize>(
         )))?;
     }
 
+    verify_signature(signed)
+}
+
+pub fn verify_signature<T: Serialize>(signed: &ECSigned<T>) -> LbResult<()> {
+    let pk = &signed.public_key;
     // todo: evaluate potential waste here: didn't we just have this in it's
     // serialized form?
     let serialized = bincode::serialize(&signed.timestamped_value)?;

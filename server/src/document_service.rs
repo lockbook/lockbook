@@ -1,10 +1,18 @@
 use crate::ServerError;
+use crate::ServerError::ClientError;
 use crate::config::Config;
+use crate::doc_log_service::DocResult;
+use db_rs::View;
 use lb_rs::io::docs::DocumentStore;
+use lb_rs::io::documents::doc_journal::DocJournal;
+use lb_rs::io::documents::doc_log::{DocLog, LogOp};
+use lb_rs::io::documents::store::{chunk_path, read_chunk, write_chunk};
 use lb_rs::model::crypto::EncryptedDocument;
+use lb_rs::model::doc_entry::{DocEntry, check};
 use lb_rs::model::errors::{LbErr, LbErrKind, LbResult};
 use lb_rs::model::file_metadata::DocumentHmac;
 use std::fmt::Debug;
+use std::fs;
 use std::path::PathBuf;
 use tokio::fs::{File, remove_file};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,6 +21,14 @@ use uuid::Uuid;
 /// The server's [DocumentStore], whose documents have paths the garbage worker reports.
 pub trait DocumentService: DocumentStore {
     fn get_path(&self, id: Uuid, hmac: DocumentHmac) -> PathBuf;
+
+    fn put_chunk(&self, id: Uuid, hmac: DocumentHmac, chunk: EncryptedDocument) -> DocResult<()>;
+
+    fn get_chunk(&self, id: Uuid, hmac: DocumentHmac) -> DocResult<Option<EncryptedDocument>>;
+
+    fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> DocResult<()>;
+
+    fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>>;
 }
 
 /// A store failure as an endpoint's internal error.
@@ -28,6 +44,12 @@ pub struct OnDiskDocuments {
 impl From<&Config> for OnDiskDocuments {
     fn from(value: &Config) -> Self {
         Self { config: value.clone() }
+    }
+}
+
+impl OnDiskDocuments {
+    fn v3_dir(&self, id: Uuid) -> PathBuf {
+        self.config.files.path.join("v3").join(id.to_string())
     }
 }
 
@@ -83,5 +105,33 @@ impl DocumentService for OnDiskDocuments {
         let hmac = base64::encode_config(hmac, base64::URL_SAFE);
         path.push(format!("{id}-{hmac}"));
         path
+    }
+
+    fn put_chunk(&self, id: Uuid, hmac: DocumentHmac, chunk: EncryptedDocument) -> DocResult<()> {
+        let dir = self.v3_dir(id);
+        if !fs::exists(chunk_path(&dir, &hmac))? {
+            write_chunk(&dir, &hmac, &chunk)?;
+        }
+        Ok(())
+    }
+
+    fn get_chunk(&self, id: Uuid, hmac: DocumentHmac) -> DocResult<Option<EncryptedDocument>> {
+        let dir = self.v3_dir(id);
+        let exists = fs::exists(chunk_path(&dir, &hmac))?;
+        Ok(exists.then(|| read_chunk(&dir, &hmac)).transpose()?)
+    }
+
+    fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> DocResult<()> {
+        let mut log = DocLog::init(self.v3_dir(id), Default::default(), true)?;
+        let tx = log.write_tx()?;
+        let has_chunk = |hmac: &DocumentHmac| chunk_path(&log.dir, hmac).exists();
+        check(&log.base, id, &entries, has_chunk).map_err(ClientError)?;
+        log.push(entries.into_iter().map(LogOp::Base));
+        tx.end_tx(&mut log)?;
+        Ok(())
+    }
+
+    fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>> {
+        Ok(DocJournal::open(&self.v3_dir(id))?.pushed())
     }
 }

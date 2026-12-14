@@ -1,5 +1,7 @@
 use std::future::Future;
 
+use futures::Stream;
+
 use crate::io::network::ApiError;
 use crate::model::account::Account;
 use crate::model::api::*;
@@ -59,6 +61,28 @@ pub trait Server: Clone + MaybeSend + MaybeSync + 'static {
     fn get_document(
         &self, account: &Account, request: GetDocRequest,
     ) -> impl Future<Output = ApiResult<GetDocRequest>> + MaybeSend;
+
+    fn put_doc_chunk(
+        &self, account: &Account, request: PutChunkRequest,
+    ) -> impl Future<Output = ApiResult<PutChunkRequest>> + MaybeSend;
+
+    fn get_doc_chunk(
+        &self, account: &Account, request: GetChunkRequest,
+    ) -> impl Future<Output = ApiResult<GetChunkRequest>> + MaybeSend;
+
+    fn push_doc_entry(
+        &self, account: &Account, request: PushDocRequest,
+    ) -> impl Future<Output = ApiResult<PushDocRequest>> + MaybeSend;
+
+    fn get_doc_log(
+        &self, account: &Account, request: GetDocLogRequest,
+    ) -> impl Future<Output = ApiResult<GetDocLogRequest>> + MaybeSend;
+
+    fn doc_events(
+        &self, account: &Account,
+    ) -> impl Future<
+        Output = Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>>,
+    > + MaybeSend;
 
     fn get_public_key(
         &self, account: &Account, request: GetPublicKeyRequest,

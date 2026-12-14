@@ -10,8 +10,10 @@ use crate::utils::get_build_info;
 use crate::{
     RequestContext, ServerError, ServerState, handle_version_header, router_service, verify_auth,
 };
+use futures::StreamExt;
 use lazy_static::lazy_static;
 use lb_rs::model::api::{ErrorWrapper, Request, RequestWrapper, *};
+use lb_rs::model::clock::{Timestamp, get_time};
 use lb_rs::model::errors::{LbErrKind, SignError};
 use lb_rs::model::file_metadata::Owner;
 use lb_rs::model::wire::{CLIENT_HEADER, OS_HEADER, WIRE_FORMAT_HEADER, WireFormat};
@@ -320,28 +322,103 @@ where
     G: GooglePlayClient,
     D: DocumentService,
 {
+    account_routes(server_state)
+        .or(file_routes(server_state))
+        .or(doc_routes(server_state))
+        .or(billing_routes(server_state))
+        .or(admin_routes(server_state))
+        .map(warp::Reply::into_response)
+        .boxed()
+}
+
+fn account_routes<S, A, G, D>(
+    server_state: &Arc<ServerState<S, A, G, D>>,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
     core_req(server_state, ServerState::new_account_v2)
         .or(core_req(server_state, ServerState::new_sub_account))
         .or(core_req(server_state, ServerState::list_sub_accounts))
         .or(core_req(server_state, ServerState::delete_sub_account))
-        .or(core_req(server_state, ServerState::change_doc_v2))
-        .or(core_req(server_state, ServerState::upsert_file_metadata_v2))
-        .or(core_req(server_state, ServerState::get_document))
+        .or(core_req(server_state, ServerState::delete_account))
         .or(core_req(server_state, ServerState::get_public_key))
         .or(core_req(server_state, ServerState::get_username))
         .or(core_req(server_state, ServerState::get_usage))
+        .or(core_req(server_state, ServerState::upsert_debug_info))
+        .map(warp::Reply::into_response)
+        .boxed()
+}
+
+fn file_routes<S, A, G, D>(
+    server_state: &Arc<ServerState<S, A, G, D>>,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
+    core_req(server_state, ServerState::upsert_file_metadata_v2)
+        .or(core_req(server_state, ServerState::change_doc_v2))
+        .or(core_req(server_state, ServerState::get_document))
         .or(core_req(server_state, ServerState::get_file_ids))
         .or(core_req(server_state, ServerState::get_updates_v2))
-        .or(core_req(server_state, ServerState::upgrade_account_google_play))
+        .map(warp::Reply::into_response)
+        .boxed()
+}
+
+fn doc_routes<S, A, G, D>(
+    server_state: &Arc<ServerState<S, A, G, D>>,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
+    core_req(server_state, ServerState::put_doc_chunk)
+        .or(core_req(server_state, ServerState::get_doc_chunk))
+        .or(core_req(server_state, ServerState::push_doc_entry))
+        .or(core_req(server_state, ServerState::get_doc_log))
+        .or(doc_events(server_state))
+        .map(warp::Reply::into_response)
+        .boxed()
+}
+
+fn billing_routes<S, A, G, D>(
+    server_state: &Arc<ServerState<S, A, G, D>>,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
+    core_req(server_state, ServerState::upgrade_account_google_play)
+        .or(core_req(server_state, ServerState::upgrade_account_app_store))
         .or(core_req(server_state, ServerState::stripe_checkout))
         .or(core_req(server_state, ServerState::stripe_billing_portal))
-        .or(core_req(server_state, ServerState::upgrade_account_app_store))
         .or(core_req(server_state, ServerState::cancel_subscription))
         .or(core_req(server_state, ServerState::get_subscription_info))
         .or(core_req(server_state, ServerState::get_subscription_info_v2))
-        .or(core_req(server_state, ServerState::delete_account))
-        .or(core_req(server_state, ServerState::upsert_debug_info))
-        .or(core_req(server_state, ServerState::admin_disappear_account))
+        .map(warp::Reply::into_response)
+        .boxed()
+}
+
+fn admin_routes<S, A, G, D>(
+    server_state: &Arc<ServerState<S, A, G, D>>,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
+    core_req(server_state, ServerState::admin_disappear_account)
         .or(core_req(server_state, ServerState::admin_disappear_file))
         .or(core_req(server_state, ServerState::admin_list_users))
         .or(core_req(server_state, ServerState::admin_get_account_info))
@@ -352,6 +429,65 @@ where
         .or(core_req(server_state, ServerState::admin_set_user_tier))
         .or(core_req(server_state, ServerState::admin_sync_stripe))
         .map(warp::Reply::into_response)
+        .boxed()
+}
+
+fn doc_events<S, A, G, D>(
+    server_state: &Arc<ServerState<S, A, G, D>>,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
+    let state = server_state.clone();
+    method(DocEventsRequest::METHOD)
+        .and(warp::path(&DocEventsRequest::ROUTE[1..]))
+        .and(warp::any().map(get_time))
+        .and(warp::body::bytes())
+        .and(warp::header::optional::<String>("Accept-Version"))
+        .and(warp::header::optional::<String>(WIRE_FORMAT_HEADER))
+        .then(move |time: Timestamp, body: Bytes, version: Option<String>, wire: Option<String>| {
+            let state = state.clone();
+            async move {
+                let wire = WireFormat::from_header(wire.as_deref());
+                let request = match deserialize_and_check::<DocEventsRequest>(
+                    &state.config,
+                    body,
+                    &version,
+                    wire,
+                    time,
+                ) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        warn!("doc events request rejected: {:?}", err);
+                        return respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST);
+                    }
+                };
+                let pk = request.signed_request.public_key;
+                match state.may_use_v3(&pk).await {
+                    Ok(()) => {}
+                    Err(ServerError::ClientError(e)) => {
+                        let err = ErrorWrapper::Endpoint(e);
+                        return respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST);
+                    }
+                    Err(ServerError::InternalError(e)) => {
+                        error!("internal: {e}");
+                        let err = ErrorWrapper::<DocLogError>::InternalError;
+                        return respond::<(), _>(
+                            wire,
+                            &Err(err),
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        );
+                    }
+                }
+                let events = state.doc_events.subscribe(Owner(pk));
+                let events = events.map(|event| warp::sse::Event::default().json_data(event));
+                let reply = warp::sse::reply(warp::sse::keep_alive().stream(events));
+                warp::Reply::into_response(reply)
+            }
+        })
         .boxed()
 }
 

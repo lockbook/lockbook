@@ -6,13 +6,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::Stream;
 use lb_rs::io::docs::{DocumentStore, LocalDocuments, PendingDocument};
-use lb_rs::io::server::{ApiResult, Server};
+use lb_rs::io::network::ApiError;
+use lb_rs::io::server::{ApiResult, MaybeSend, Server};
 use lb_rs::model::account::Account;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
+use lb_rs::model::doc_entry::DocEntry;
 use lb_rs::model::errors::LbResult;
 use lb_rs::model::file_metadata::DocumentHmac;
+use lockbook_server_lib::doc_log_service::DocResult;
 use lockbook_server_lib::document_service::DocumentService;
 use uuid::Uuid;
 
@@ -92,6 +96,22 @@ impl<D: DocumentService> DocumentService for GatedDocuments<D> {
     fn get_path(&self, id: Uuid, hmac: DocumentHmac) -> PathBuf {
         self.docs.get_path(id, hmac)
     }
+
+    fn put_chunk(&self, id: Uuid, hmac: DocumentHmac, chunk: EncryptedDocument) -> DocResult<()> {
+        self.docs.put_chunk(id, hmac, chunk)
+    }
+
+    fn get_chunk(&self, id: Uuid, hmac: DocumentHmac) -> DocResult<Option<EncryptedDocument>> {
+        self.docs.get_chunk(id, hmac)
+    }
+
+    fn push_entries(&self, id: Uuid, entries: Vec<DocEntry>) -> DocResult<()> {
+        self.docs.push_entries(id, entries)
+    }
+
+    fn entries(&self, id: Uuid) -> DocResult<Vec<DocEntry>> {
+        self.docs.entries(id)
+    }
 }
 
 impl<D: LocalDocuments> LocalDocuments for GatedDocuments<D> {
@@ -142,6 +162,10 @@ impl<S: Server> Server for GatedServer<S> {
         upsert_file_metadata_v2: UpsertRequestV2,
         get_document: GetDocRequest,
         get_public_key: GetPublicKeyRequest,
+        put_doc_chunk: PutChunkRequest,
+        get_doc_chunk: GetChunkRequest,
+        push_doc_entry: PushDocRequest,
+        get_doc_log: GetDocLogRequest,
         get_username: GetUsernameRequest,
         get_usage: GetUsageRequest,
         get_file_ids: GetFileIdsRequest,
@@ -169,5 +193,11 @@ impl<S: Server> Server for GatedServer<S> {
         new_sub_account: NewSubAccountRequest,
         list_sub_accounts: ListSubAccountsRequest,
         delete_sub_account: DeleteSubAccountRequest,
+    }
+
+    async fn doc_events(
+        &self, account: &Account,
+    ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>> {
+        self.server.doc_events(account).await
     }
 }

@@ -41,6 +41,12 @@ impl From<LbErr> for ServerError<AdminGetAccountInfoError> {
         internal!("{:?}", err)
     }
 }
+impl From<LbErr> for ServerError<DocLogError> {
+    fn from(err: LbErr) -> Self {
+        internal!("{:?}", err)
+    }
+}
+
 impl From<LbErr> for ServerError<GetUsageError> {
     fn from(err: LbErr) -> Self {
         internal!("{:?}", err)

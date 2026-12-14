@@ -529,6 +529,23 @@ impl From<ApiError<api::GetUpdatesError>> for LbErr {
     }
 }
 
+impl From<ApiError<api::DocLogError>> for LbErr {
+    fn from(e: ApiError<api::DocLogError>) -> Self {
+        use api::DocLogError::*;
+        match e {
+            ApiError::SendFailed(_) => LbErrKind::ServerUnreachable,
+            ApiError::ClientUpdateRequired => LbErrKind::ClientUpdateRequired,
+            ApiError::Endpoint(Behind { .. }) => LbErrKind::ReReadRequired,
+            ApiError::Endpoint(DocumentNotFound | DocumentDeleted | ChunkNotFound) => {
+                LbErrKind::FileNonexistent
+            }
+            ApiError::Endpoint(NotPermissioned) => LbErrKind::InsufficientPermission,
+            e => core_err_unexpected(e),
+        }
+        .into()
+    }
+}
+
 impl From<ApiError<api::GetDocumentError>> for LbErr {
     fn from(e: ApiError<api::GetDocumentError>) -> Self {
         match e {

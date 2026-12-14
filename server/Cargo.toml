@@ -22,6 +22,7 @@ base64 = "0.13.0"
 bincode = "1.2.1"
 time = "0.3.20"
 futures = "0.3.13"
+rayon = "1.10.0"
 lb-rs = { version = "26", path = "../libs/lb/lb-rs" }
 pagerduty-rs = { version = "0.1.5", default-features = false, features = [
     "async",
