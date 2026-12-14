@@ -11,17 +11,19 @@
 //! leaves out. That flag isn't in `--help`; the rest are. `claude 2.1.341` is the version this
 //! was last checked against.
 
+use crate::harness::{
+    Frame, Lifecycle, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded, Turned,
+};
+use crate::process::Process;
 use crate::{Error, TOOLS};
 use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::task::JoinHandle;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use uuid::Uuid;
 
 /// What the thread calls this harness.
@@ -29,37 +31,11 @@ pub(crate) const HARNESS: &str = "claude_code";
 
 /// The most kept of a command's output, a patch, and anything else a result said.
 const SHOTS_MAX: usize = 4;
-const OUTPUT_MAX: usize = 2_000;
-const PATCH_MAX: usize = 4_000;
-const TEXT_MAX: usize = 1_000;
+pub(crate) const OUTPUT_MAX: usize = 2_000;
+pub(crate) const PATCH_MAX: usize = 4_000;
+pub(crate) const TEXT_MAX: usize = 1_000;
 /// A subagent's report is its whole answer.
-const REPORT_MAX: usize = 4_000;
-
-const TERM_GRACE: Duration = Duration::from_secs(2);
-
-pub(crate) struct Picture {
-    pub media: &'static str,
-    pub data: String,
-}
-
-#[derive(PartialEq, Debug)]
-pub(crate) struct Shot {
-    pub call: String,
-    pub extension: &'static str,
-    pub data: String,
-}
-
-/// Which session a run is of.
-pub(crate) enum Session<'a> {
-    /// A new one, to be known by this id.
-    New(&'a str),
-    Resume(&'a str),
-    Fork {
-        from: &'a str,
-        at: &'a str,
-        id: &'a str,
-    },
-}
+pub(crate) const REPORT_MAX: usize = 4_000;
 
 pub(crate) fn sessions() -> PathBuf {
     let home = std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -90,27 +66,13 @@ pub(crate) fn before(sessions: &Path, session: &str, message: Uuid) -> Option<Op
         })
 }
 
-pub(crate) struct Spawn<'a> {
-    pub claude: &'a Path,
-    pub dir: &'a Path,
-    pub session: Session<'a>,
-    pub model: Option<&'a str>,
-    pub effort: Option<&'a str>,
-    pub permission_mode: Option<&'a str>,
-    pub serve: bool,
-}
-
 pub(crate) struct Running {
-    child: Child,
+    process: Process,
     stdin: Option<ChildStdin>,
-    pub stdout: Lines<BufReader<ChildStdout>>,
-    stderr: JoinHandle<String>,
-    watchdog: Option<Child>,
+    stdout: Lines<BufReader<ChildStdout>>,
+    import: Import,
+    fresh: bool,
 }
-
-#[cfg(unix)]
-const WATCHDOG: &str = "trap '' INT TERM HUP; read -r _; kill -TERM -\"$0\" 2>/dev/null; \
-                        sleep 5; kill -KILL -\"$0\" 2>/dev/null";
 
 pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
     // without this a missing folder reads as a missing Claude Code
@@ -120,7 +82,9 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
             spawn.dir.display()
         )));
     }
-    let mut command = Command::new(spawn.claude);
+    let claude = &spawn.opts.claude;
+    let serve = spawn.opts.serve.is_some();
+    let mut command = Command::new(claude);
     command.current_dir(spawn.dir).args([
         "-p",
         "--input-format",
@@ -132,6 +96,7 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
         "--thinking-display",
         "summarized",
     ]);
+    let fresh = matches!(spawn.session, Session::New(_));
     match spawn.session {
         Session::New(id) => command.args(["--session-id", id]),
         Session::Resume(id) => command.args(["--resume", id]),
@@ -154,34 +119,18 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
     if let Some(mode) = spawn.permission_mode {
         command.args(["--permission-mode", mode]);
     }
-    if spawn.serve {
+    if serve {
         let served = json!({ "mcpServers": { TOOLS: { "type": "sdk", "name": TOOLS } } });
         command.args(["--mcp-config", &served.to_string()]);
         command.args(["--allowedTools", &format!("mcp__{TOOLS}")]);
     }
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| {
-            Error::Claude(format!("couldn't start {}: {err}", spawn.claude.display()))
-        })?;
-
-    let stdin = child.stdin.take();
-    let stdout = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let stderr = tokio::spawn(async move {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text).await;
-        text
-    });
-    let watchdog = watch(&child);
-    let mut running = Running { child, stdin, stdout, stderr, watchdog };
-    if spawn.serve {
+    let (process, stdin, stdout) = Process::spawn(command)
+        .map_err(|err| Error::Claude(format!("couldn't start {}: {err}", claude.display())))?;
+    let stdin = Some(stdin);
+    let stdout = BufReader::new(stdout).lines();
+    let import = Import::default();
+    let mut running = Running { process, stdin, stdout, import, fresh };
+    if serve {
         running
             .control(json!({"subtype": "initialize", "sdkMcpServers": [TOOLS]}))
             .await?;
@@ -189,28 +138,30 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
     Ok(running)
 }
 
-#[cfg(unix)]
-fn watch(child: &Child) -> Option<Child> {
-    let pid = child.id()?;
-    Command::new("/bin/sh")
-        .args(["-c", WATCHDOG, &pid.to_string()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .ok()
-}
-
-#[cfg(not(unix))]
-fn watch(_: &Child) -> Option<Child> {
-    None
-}
-
 impl Running {
     pub(crate) fn pid(&self) -> Option<u32> {
-        self.child.id()
+        self.process.pid()
+    }
+
+    pub(crate) fn fresh(&self) -> bool {
+        self.fresh
+    }
+
+    pub(crate) async fn next(&mut self) -> std::io::Result<Option<Vec<Frame>>> {
+        match self.stdout.next_line().await {
+            Ok(Some(line)) => Ok(Some(vec![self.import.frame(&line)])),
+            Ok(None) => Ok(None),
+            Err(err) if err.kind() == ErrorKind::InvalidData => Ok(Some(Vec::new())),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn shots(&mut self) -> Vec<Shot> {
+        self.import.shots()
+    }
+
+    pub(crate) fn finished(&mut self, call: &str, output: &str) -> Option<Detail> {
+        self.import.finished(call, output)
     }
 
     async fn write(&mut self, frame: Value) -> Result<(), Error> {
@@ -295,127 +246,8 @@ impl Running {
 
     pub(crate) async fn finish(mut self, grace: Duration) -> String {
         self.stdin = None;
-        let mut status = match tokio::time::timeout(grace, self.child.wait()).await {
-            Ok(status) => status.ok(),
-            Err(_) => None,
-        };
-        if status.is_none() && !grace.is_zero() {
-            self.signal_group(Signal::Terminate);
-            status = match tokio::time::timeout(TERM_GRACE, self.child.wait()).await {
-                Ok(status) => status.ok(),
-                Err(_) => None,
-            };
-        }
-        if status.is_none() {
-            self.signal_group(Signal::Kill);
-            let _ = self.child.kill().await;
-        }
-        self.unwatch().await;
-        match tokio::time::timeout(Duration::from_secs(1), &mut self.stderr).await {
-            Ok(text) => text.unwrap_or_default(),
-            Err(_) => {
-                self.stderr.abort();
-                String::new()
-            }
-        }
+        self.process.finish(grace).await
     }
-
-    fn signal_group(&self, signal: Signal) {
-        #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            let signal = match signal {
-                Signal::Terminate => libc::SIGTERM,
-                Signal::Kill => libc::SIGKILL,
-            };
-            // SAFETY: signals the group of a child this process started and hasn't waited for,
-            // so the id is still that child's
-            unsafe { libc::kill(-(pid as libc::pid_t), signal) };
-        }
-        #[cfg(not(unix))]
-        let _ = signal;
-    }
-
-    async fn unwatch(&mut self) {
-        if let Some(mut watchdog) = self.watchdog.take() {
-            let _ = watchdog.kill().await;
-        }
-    }
-}
-
-enum Signal {
-    Terminate,
-    Kill,
-}
-
-/// A line of Claude Code's stdout that matters here.
-#[derive(PartialEq, Debug)]
-pub(crate) enum Frame {
-    /// The session a turn is running in, and the folder it works in.
-    Init {
-        session: String,
-        cwd: String,
-    },
-    /// What the agent did, each with the subagent that did it where one did.
-    Items(Vec<(Option<String>, Item)>),
-    /// The reply as it's being written, ahead of the item that will hold it.
-    Stream(Stream),
-    Result(Turned),
-    Message {
-        message: Uuid,
-        state: Lifecycle,
-    },
-    TaskBegan(TaskBegan),
-    TaskEnded(TaskEnded),
-    Tasks(Vec<TaskBegan>),
-    Asks {
-        request: String,
-        message: Value,
-    },
-    Other,
-}
-
-#[derive(PartialEq, Debug)]
-pub(crate) struct Turned {
-    pub is_error: bool,
-    pub text: Option<String>,
-    pub aborted: bool,
-    pub messages: Vec<Uuid>,
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Lifecycle {
-    Started,
-    Cancelled,
-}
-
-#[derive(Clone, PartialEq, Debug)]
-pub(crate) struct TaskBegan {
-    pub task: String,
-    pub call: Option<String>,
-    pub runs: TaskKind,
-    pub title: String,
-    pub background: bool,
-}
-
-#[derive(PartialEq, Debug)]
-pub(crate) struct TaskEnded {
-    pub task: String,
-    pub call: Option<String>,
-    pub status: TaskStatus,
-    pub summary: String,
-    pub report: bool,
-    pub output: Option<PathBuf>,
-}
-
-#[derive(PartialEq, Debug)]
-pub(crate) enum Stream {
-    /// A block of the reply began: thinking, or words for the reader.
-    Begin {
-        thinking: bool,
-    },
-    More(String),
-    /// The block is complete; its item follows.
-    End,
 }
 
 /// Reads frames into items, remembering each call until its result comes.
@@ -433,7 +265,7 @@ struct Called {
 }
 
 impl Import {
-    pub(crate) fn frame(&mut self, line: &str) -> Frame {
+    fn frame(&mut self, line: &str) -> Frame {
         let Ok(frame) = serde_json::from_str::<Value>(line) else {
             return Frame::Other;
         };
@@ -657,11 +489,11 @@ impl Import {
         }
     }
 
-    pub(crate) fn shots(&mut self) -> Vec<Shot> {
+    fn shots(&mut self) -> Vec<Shot> {
         std::mem::take(&mut self.shots)
     }
 
-    pub(crate) fn finished(&mut self, call: &str, output: &str) -> Option<Detail> {
+    fn finished(&mut self, call: &str, output: &str) -> Option<Detail> {
         let called = self.calls.remove(call)?;
         let command = called.input.get("command").and_then(Value::as_str);
         let (output, clipped) = tail(output, OUTPUT_MAX);
@@ -729,7 +561,7 @@ fn agent(frame: &Value) -> Option<String> {
 }
 
 /// The one argument that says what a tool call was about, on a line.
-fn title(input: &Value) -> String {
+pub(crate) fn title(input: &Value) -> String {
     const KEYS: [&str; 10] = [
         "file_path",
         "notebook_path",
@@ -815,7 +647,7 @@ fn patch(own: &Value) -> (String, u32, u32) {
 }
 
 /// The first `max` characters of `text`, and whether that left any out.
-fn head(text: &str, max: usize) -> (String, bool) {
+pub(crate) fn head(text: &str, max: usize) -> (String, bool) {
     let text = text.trim();
     let kept: String = text.chars().take(max).collect();
     let clipped = kept.len() < text.len();

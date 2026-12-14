@@ -7,8 +7,11 @@
 //! goes, so anyone following sees the turn unfold. [`fork`] is how anyone else continues.
 
 mod claude;
+mod codex;
 mod fork;
+mod harness;
 mod host;
+mod process;
 pub mod render;
 mod session;
 
@@ -19,7 +22,9 @@ use lb_rs::model::errors::LbErr;
 use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
 pub use claude::find as find_claude;
+pub use codex::{Model, find as find_codex, models as codex_models};
 pub use fork::{fork, seed};
+pub use harness::{Approval, Harness};
 pub use host::host;
 use serde_json::Value;
 pub use session::{Command, Lease, lost, recover};
@@ -39,6 +44,7 @@ pub enum Error {
     Io(std::io::Error),
     /// Claude Code couldn't be run.
     Claude(String),
+    Codex(String),
     /// The thread can't be used as it is.
     Thread(String),
 }
@@ -48,7 +54,7 @@ impl fmt::Display for Error {
         match self {
             Error::Lb(err) => write!(f, "{err}"),
             Error::Io(err) => write!(f, "{err}"),
-            Error::Claude(msg) | Error::Thread(msg) => write!(f, "{msg}"),
+            Error::Claude(msg) | Error::Codex(msg) | Error::Thread(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -69,8 +75,10 @@ impl From<std::io::Error> for Error {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub harness: Harness,
     /// The Claude Code to run.
     pub claude: PathBuf,
+    pub codex: PathBuf,
     /// The folder a new session works in. A session already begun stays in its own.
     pub dir: PathBuf,
     /// What this device is called in the thread.
@@ -103,7 +111,9 @@ impl fmt::Debug for Serve {
 impl Options {
     pub fn new(dir: PathBuf) -> Self {
         Self {
+            harness: Harness::default(),
             claude: claude::find(),
+            codex: codex::find(),
             dir,
             device: device_name(),
             sessions: claude::sessions(),
@@ -136,6 +146,7 @@ pub enum Event {
     /// arrives as a [`Event::Line`] once it's `done`.
     Writing(Writing),
     Process(Option<u32>),
+    Approvals(Vec<Approval>),
 }
 
 #[derive(Clone, PartialEq, Debug)]

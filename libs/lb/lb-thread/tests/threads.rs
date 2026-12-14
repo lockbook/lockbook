@@ -254,7 +254,7 @@ async fn a_part_being_written_ends_once_and_its_item_follows() {
                 Body::Item { item: Item::Result { .. }, .. } => Some("result".to_string()),
                 _ => None,
             },
-            Event::Process(_) => None,
+            Event::Process(_) | Event::Approvals(_) => None,
         };
         seen.extend(what);
     };

@@ -28,6 +28,10 @@ pub enum Command {
         write: bool,
     },
     StopTask(String),
+    Approve {
+        approval: String,
+        allow: bool,
+    },
     Settle,
     Close,
 }

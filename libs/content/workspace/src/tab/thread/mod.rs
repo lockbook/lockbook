@@ -15,7 +15,7 @@ use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
-use lb_thread::{Command, Event, Me, Options, Serve, Writing};
+use lb_thread::{Approval, Command, Event, Harness, Me, Model, Options, Serve, Writing};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
@@ -59,8 +59,12 @@ pub struct Thread {
     device: String,
     /// The Claude Code this device runs turns with.
     claude: PathBuf,
+    codex: PathBuf,
     sessions: Option<PathBuf>,
     models: Vec<ModelInfo>,
+    codex_models: Vec<Model>,
+    listing: Option<Receiver<Vec<Model>>>,
+    listed: bool,
     keyless: bool,
     keyed: bool,
     keying: bool,
@@ -71,6 +75,7 @@ pub struct Thread {
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
     asking: Option<Asking>,
+    approvals: Vec<Approval>,
     pub composer: MdEdit,
     text_rect: Rect,
     reported: (usize, u64),
@@ -251,8 +256,12 @@ impl Thread {
                 false => lb_thread::device_name(),
             },
             claude: lb_thread::find_claude(),
+            codex: lb_thread::find_codex(),
             sessions: None,
             models: Vec::new(),
+            codex_models: Vec::new(),
+            listing: None,
+            listed: false,
             keyless: false,
             keyed: false,
             keying: false,
@@ -262,6 +271,7 @@ impl Thread {
             rows: Vec::new(),
             tasks: Vec::new(),
             asking: None,
+            approvals: Vec::new(),
             composer,
             text_rect: Rect::NOTHING,
             reported: (0, 0),
@@ -535,20 +545,47 @@ impl Thread {
         }
     }
 
-    fn lockbook(&self) -> bool {
-        match self.buffer.session() {
-            Some(session) => session.harness == lb_chat::HARNESS,
-            None => {
-                !self.claude.is_file() || self.prefs.harness.as_deref() == Some(lb_chat::HARNESS)
-            }
+    fn agent(&self) -> Agent {
+        if let Some(session) = self.buffer.session() {
+            return Agent::named(session.harness).unwrap_or(Agent::Runs(Harness::ClaudeCode));
+        }
+        let chosen = match self.prefs.harness.as_deref() {
+            None => Some(Agent::Runs(Harness::ClaudeCode)),
+            Some(harness) => Agent::named(harness),
+        };
+        let here = |agent: &Agent| match agent {
+            Agent::Lockbook => true,
+            Agent::Runs(harness) => self.installed(*harness),
+        };
+        let first = || Harness::ALL.into_iter().map(Agent::Runs).find(here);
+        chosen
+            .filter(here)
+            .or_else(first)
+            .unwrap_or(Agent::Lockbook)
+    }
+
+    fn installed(&self, harness: Harness) -> bool {
+        match harness {
+            Harness::ClaudeCode => self.claude.is_file(),
+            Harness::Codex => self.codex.is_file(),
         }
     }
 
+    fn lockbook(&self) -> bool {
+        self.agent() == Agent::Lockbook
+    }
+
     fn settings(&self) -> ThreadPrefs {
-        let harness = self.lockbook().then(|| lb_chat::HARNESS.to_string());
+        let harness = self.agent().pref();
         match harness == self.prefs.harness {
             true => self.prefs.clone(),
-            false => ThreadPrefs { harness, model: None, effort: None, ..self.prefs.clone() },
+            false => ThreadPrefs {
+                harness,
+                model: None,
+                effort: None,
+                permission: None,
+                ..self.prefs.clone()
+            },
         }
     }
 
@@ -583,6 +620,14 @@ impl Thread {
             self.models = offered.unwrap_or_default();
             self.error = error.or(self.error.take());
         }
+        let codex = self.agent() == Agent::Runs(Harness::Codex);
+        if codex && !std::mem::replace(&mut self.listed, true) {
+            let codex = self.codex.clone();
+            self.listing = Some(spawn(&self.ctx, move || codex_models(codex)));
+        }
+        if let Some(listed) = arrived(&mut self.listing) {
+            self.codex_models = listed;
+        }
     }
 
     pub fn composing(&self) -> bool {
@@ -616,9 +661,15 @@ impl Thread {
     }
 
     fn begin(&self) -> Run {
-        let opts = self.dir().filter(|_| !self.lockbook()).map(|dir| {
+        let harness = match self.agent() {
+            Agent::Runs(harness) => Some(harness),
+            Agent::Lockbook => None,
+        };
+        let opts = harness.zip(self.dir()).map(|(harness, dir)| {
             let mut opts = Options::new(dir);
+            opts.harness = harness;
             opts.claude = self.claude.clone();
+            opts.codex = self.codex.clone();
             if let Some(sessions) = &self.sessions {
                 opts.sessions = sessions.clone();
             }
@@ -655,6 +706,11 @@ impl Thread {
         if let Some(run) = &self.run {
             let _ = run.commands.send(command);
         }
+    }
+
+    fn approve(&mut self, approval: &str, allow: bool) {
+        self.approvals.retain(|asked| asked.id != approval);
+        self.tell(Command::Approve { approval: approval.to_string(), allow });
     }
 
     pub fn working(&self) -> bool {
@@ -725,6 +781,7 @@ impl Thread {
                         lines.push(line);
                     }
                     Event::Writing(writing) => self.writing = Some(writing),
+                    Event::Approvals(approvals) => self.approvals = approvals,
                     Event::Process(_) => {}
                 },
                 Ran::Done(result) => done = Some(result),
@@ -734,6 +791,7 @@ impl Thread {
         if let Some(result) = done {
             self.run = None;
             self.writing = None;
+            self.approvals.clear();
             self.error = result.err().or(self.error.take());
             let unsent: Vec<String> = self.sending.drain(..).map(|row| row.view.prompt).collect();
             if !unsent.is_empty() && self.draft().is_empty() {
@@ -795,6 +853,52 @@ impl Thread {
             (false, false) => State::Sent,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Agent {
+    Lockbook,
+    Runs(Harness),
+}
+
+impl Agent {
+    fn named(id: &str) -> Option<Self> {
+        match id {
+            lb_chat::HARNESS => Some(Agent::Lockbook),
+            id => Harness::named(id).map(Agent::Runs),
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Agent::Lockbook => "Lockbook",
+            Agent::Runs(harness) => harness.title(),
+        }
+    }
+
+    fn pref(self) -> Option<String> {
+        match self {
+            Agent::Runs(Harness::ClaudeCode) => None,
+            Agent::Lockbook => Some(lb_chat::HARNESS.to_string()),
+            Agent::Runs(harness) => Some(harness.id().to_string()),
+        }
+    }
+}
+
+fn codex_models(codex: PathBuf) -> Vec<Model> {
+    static LISTED: std::sync::Mutex<Vec<Model>> = std::sync::Mutex::new(Vec::new());
+    let known = LISTED
+        .lock()
+        .map(|listed| listed.clone())
+        .unwrap_or_default();
+    if !known.is_empty() {
+        return known;
+    }
+    let listed = block_on(lb_thread::codex_models(&codex)).unwrap_or_default();
+    if let Ok(mut kept) = LISTED.lock() {
+        kept.clone_from(&listed);
+    }
+    listed
 }
 
 #[derive(Clone, PartialEq, Debug)]
