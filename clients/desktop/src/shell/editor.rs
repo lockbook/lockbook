@@ -68,17 +68,6 @@ pub fn show(
         }
     }
 
-    // When a modal sheet, command palette, inline rename, or the sidebar tree
-    // owns keyboard focus, hide keyboard / text / clipboard events from the
-    // underlying workspace surface (Folder View, Thread View, or Document Editor)
-    // and restore them immediately afterward so later overlays (`⌘K`, menus) still
-    // receive them.
-    let withhold_workspace_keys = app.modal.is_some()
-        || app.command_palette.open
-        || app.inline_rename.is_some()
-        || app.sidebar_focused
-        || app.comments.composer_has_focus(ui.ctx());
-
     // Inspect the current first-class tab destination and resolve its effective
     // hierarchical file/folder color (nearest colored ancestor wins; uncolored
     // and Recents/Shared smart views stay on the user's global theme accent).
@@ -86,27 +75,51 @@ pub fn show(
         .session
         .ready()
         .and_then(|r| r.workspace.current_dest().cloned());
-    let active_color = app.session.ready().and_then(|r| {
+    let active_target_id = app.session.ready().and_then(|r| {
         let files = r.workspace.files.read().unwrap();
-        let id = match active_dest.as_ref()? {
+        match active_dest.as_ref()? {
             Destination::File(id)
             | Destination::FileHistory { id, .. }
-            | Destination::MindMap(id) => *id,
+            | Destination::MindMap(id) => Some(*id),
             Destination::Search(st)
                 if matches!(st.browse, BrowseMode::Folder | BrowseMode::FolderActivity) =>
             {
                 if st.scope_path.is_empty() {
-                    files.root().id
+                    Some(files.root().id)
                 } else {
-                    files.by_path(&st.scope_path)?.id
+                    files.by_path(&st.scope_path).map(|f| f.id)
                 }
             }
-            _ => return None,
-        };
+            _ => None,
+        }
+    });
+    // If an inline Object Bar rename was open on a file/folder that is no longer
+    // the active tab destination (e.g. user switched/closed tabs mid-rename),
+    // commit and release focus immediately so it can never orphan and block input.
+    if let Some(ren) = app.inline_rename.as_mut().filter(|r| !r.closing) {
+        if active_target_id != Some(ren.id) {
+            ui.memory_mut(|m| m.surrender_focus(super::InlineRenameState::edit_id(ren.id)));
+            ren.closing = true;
+            queue.push(A::CommitInlineRename);
+        }
+    }
+    let active_color = app.session.ready().and_then(|r| {
+        let files = r.workspace.files.read().unwrap();
+        let id = active_target_id?;
         ds::effective_file_color(&*files, &app.settings.local_file_colors, id)
     });
     let content_ds = ds.with_file_color(active_color);
     app.command_palette.anchored_color = active_color;
+
+    // Helper evaluated AFTER `object_bar::show` so clicking away from an active
+    // inline rename directly into the workspace/composer unlocks keys on the same frame.
+    let should_withhold_workspace_keys = |app: &ShellApp, ctx: &egui::Context| {
+        app.modal.is_some()
+            || app.command_palette.open
+            || app.inline_rename_active()
+            || app.sidebar_focused
+            || app.comments.composer_has_focus(ctx)
+    };
 
     // ── Case 1: Unified First-Class Folder / Activity / Recents / Shared / Mixed Search Tab ──
     if let Some(Destination::Search(search_state)) = active_dest {
@@ -188,7 +201,8 @@ pub fn show(
             }
         }
 
-        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
+        let saved_events =
+            withhold_keyboard_events(ui.ctx(), should_withhold_workspace_keys(app, ui.ctx()));
         if search_state.browse == BrowseMode::FolderActivity
             && search_state.query.trim().is_empty()
         {
@@ -249,7 +263,8 @@ pub fn show(
         );
         app.command_scopes = scopes;
 
-        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
+        let saved_events =
+            withhold_keyboard_events(ui.ctx(), should_withhold_workspace_keys(app, ui.ctx()));
         let saved_theme = push_editor_accent_theme(ui.ctx(), active_color, &content_ds);
         file_history_view::show(
             app,
@@ -356,7 +371,7 @@ pub fn show(
         // inside `thread_view::show` and needs keyboard events directly!).
         let withhold_for_thread = app.modal.is_some()
             || app.command_palette.open
-            || app.inline_rename.is_some()
+            || app.inline_rename_active()
             || app.sidebar_focused
             || (wide_sidecar_capable && app.comments.composer_has_focus(ui.ctx()));
         let saved_events = withhold_keyboard_events(ui.ctx(), withhold_for_thread);
@@ -564,6 +579,7 @@ pub fn show(
         .map(|l| l.editor_rect)
         .unwrap_or(workspace_rect);
 
+    let withhold_doc_keys = should_withhold_workspace_keys(app, ui.ctx());
     let failures = {
         let Some(ready) = app.session.ready_mut() else {
             return;
@@ -588,7 +604,7 @@ pub fn show(
         ready.workspace.trackpad_history_swipe = trackpad_history_swipe();
         ready.workspace.focused_parent = ready.workspace.current_tab_id();
 
-        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_workspace_keys);
+        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_doc_keys);
 
         // Temporarily override workspace theme accent to match `content_ds`
         // (folder accent + DesktopDs readable `text_low()` ink), restoring the

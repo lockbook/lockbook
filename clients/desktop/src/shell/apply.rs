@@ -974,6 +974,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     ext,
                     need_focus: true,
                     from_create: false,
+                    closing: false,
                 });
             } else {
                 app.modal = Some(Modal::Rename { id, name: stem, ext });
@@ -982,11 +983,14 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::CommitInlineRename => {
             if let Some(ren) = app.inline_rename.take() {
+                ctx.memory_mut(|m| m.surrender_focus(super::InlineRenameState::edit_id(ren.id)));
                 commit_rename(app, ctx, ren.id, &ren.stem, ren.ext.as_deref(), ren.from_create);
             }
         }
         A::CancelInlineRename => {
-            app.inline_rename = None;
+            if let Some(ren) = app.inline_rename.take() {
+                ctx.memory_mut(|m| m.surrender_focus(super::InlineRenameState::edit_id(ren.id)));
+            }
         }
         A::ConfirmRename => {
             if let Some(Modal::Rename { id, name, ext }) = app.modal.take() {
@@ -2190,6 +2194,7 @@ fn instant_create(
                 ext,
                 need_focus: true,
                 from_create: true,
+                closing: false,
             });
             if !in_explicit_folder {
                 app.toasts.info_action(

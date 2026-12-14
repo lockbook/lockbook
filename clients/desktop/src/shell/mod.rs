@@ -94,6 +94,19 @@ pub struct InlineRenameState {
     pub need_focus: bool,
     /// True when started immediately after `C1` instant create (so Enter drops focus cleanly).
     pub from_create: bool,
+    /// Set as soon as this rename is being committed or cancelled on the current frame so
+    /// downstream editors/composers stop withholding keyboard input immediately.
+    pub closing: bool,
+}
+
+impl InlineRenameState {
+    pub fn host_id(id: Uuid) -> egui::Id {
+        egui::Id::unique(("obj_inline_rename", id))
+    }
+
+    pub fn edit_id(id: Uuid) -> egui::Id {
+        Self::host_id(id).with("edit")
+    }
 }
 
 /// Snapshot of a document rewritten during a rename's backlink update, used by `R1` Undo.
@@ -1451,6 +1464,10 @@ impl ShellApp {
     }
 
     /// Release sidebar keyboard focus back to the workspace canvas.
+    pub fn inline_rename_active(&self) -> bool {
+        self.inline_rename.as_ref().is_some_and(|r| !r.closing)
+    }
+
     pub fn blur_sidebar(&mut self, ctx: &egui::Context) {
         self.sidebar_focused = false;
         let sb_id = Self::sidebar_focus_id();

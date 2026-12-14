@@ -2095,24 +2095,41 @@ fn show_inline_rename_row_at(
     if let Some(ren) = st.rename.as_mut() {
         let req = ren.request_focus;
         ren.request_focus = false;
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(field_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        let out = TextInput::new(cs, el, input_style, &mut ren.draft)
-            .size(InputSize::Compact)
-            .ground(SurfaceGround::Chrome)
-            .select_all_on_focus(true)
-            .request_focus(req)
-            .id(Id::unique(("ft_inline_ren", node.id)))
-            .show(&mut child, field_w);
-        if out.submitted {
+        let host_id = Id::unique(("ft_inline_ren", node.id));
+        let edit_id = host_id.with("edit");
+        let clicked_outside = !req
+            && ui.ctx().input(|i| i.pointer.any_pressed())
+            && ui
+                .ctx()
+                .pointer_interact_pos()
+                .is_some_and(|p| !field_rect.contains(p));
+        let esc = ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        if esc {
+            ui.memory_mut(|m| m.surrender_focus(edit_id));
+            cancel = true;
+        } else if clicked_outside {
+            ui.memory_mut(|m| m.surrender_focus(edit_id));
             commit = true;
-        } else if !req && !out.focused {
-            if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-                cancel = true;
-            } else {
+        } else {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(field_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let out = TextInput::new(cs, el, input_style, &mut ren.draft)
+                .size(InputSize::Compact)
+                .ground(SurfaceGround::Chrome)
+                .select_all_on_focus(true)
+                .request_focus(req)
+                .id(host_id)
+                .show(&mut child, field_w);
+            if out.submitted {
+                ui.memory_mut(|m| m.surrender_focus(out.edit_id));
+                commit = true;
+            } else if !req && !out.focused {
+                ui.memory_mut(|m| m.surrender_focus(out.edit_id));
                 commit = true;
             }
         }

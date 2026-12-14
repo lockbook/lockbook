@@ -713,7 +713,9 @@ fn paint_breadcrumbs(
         if seg.is_leaf
             && !seg.is_root
             && seg.id.is_some()
-            && inline_rename.as_ref().is_some_and(|r| Some(r.id) == seg.id)
+            && inline_rename
+                .as_ref()
+                .is_some_and(|r| !r.closing && Some(r.id) == seg.id)
         {
             if let Some(ren) = inline_rename.as_mut() {
                 let edit_w = rem.clamp(120.0, 260.0);
@@ -721,45 +723,60 @@ fn paint_breadcrumbs(
                     pos2(x + edit_w * 0.5, cy),
                     vec2(edit_w, BAR_BTN_H),
                 );
-                let host_id = Id::unique(("obj_inline_rename", ren.id));
+                let host_id = crate::shell::InlineRenameState::host_id(ren.id);
+                let edit_id = crate::shell::InlineRenameState::edit_id(ren.id);
                 let req_focus = ren.need_focus;
-                let (out, _) = crate::components::place_at(
-                    ui,
-                    slot,
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        crate::components::ds::kit::input::TextInput::new(
-                            &ds.cs,
-                            el,
-                            ds.input,
-                            &mut ren.stem,
-                        )
-                        .id(host_id)
-                        .size(crate::components::ds::kit::input::InputSize::Compact)
-                        .ground(SurfaceGround::Canvas)
-                        .hint("Untitled")
-                        .request_focus(req_focus)
-                        .show(ui, edit_w)
-                    },
-                );
-                if req_focus && ui.memory(|m| m.has_focus(out.edit_id)) {
-                    ren.need_focus = false;
-                    // Select the entire editable stem on initial focus so typing replaces immediately.
-                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), out.edit_id) {
-                        let len = ren.stem.chars().count();
-                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(len),
-                        )));
-                        state.store(ui.ctx(), out.edit_id);
-                    }
-                }
-                if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+
+                // Check Escape and outside-click BEFORE `TextInput::show` so `GlyphonTextEdit`
+                // cannot swallow Escape and clicking away (e.g. straight into a thread composer)
+                // surrenders focus and unlocks keyboard input on this exact same frame.
+                let esc = ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                let clicked_outside = !req_focus
+                    && ui.ctx().input(|i| i.pointer.any_pressed())
+                    && ui
+                        .ctx()
+                        .pointer_interact_pos()
+                        .is_some_and(|p| !slot.contains(p));
+
+                if esc {
+                    ui.memory_mut(|m| m.surrender_focus(edit_id));
+                    ren.closing = true;
                     queue.push(A::CancelInlineRename);
-                } else if out.submitted
-                    || (!ren.need_focus && out.resp.lost_focus())
-                {
+                } else if clicked_outside {
+                    ui.memory_mut(|m| m.surrender_focus(edit_id));
+                    ren.closing = true;
                     queue.push(A::CommitInlineRename);
+                } else {
+                    let (out, _) = crate::components::place_at(
+                        ui,
+                        slot,
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            crate::components::ds::kit::input::TextInput::new(
+                                &ds.cs,
+                                el,
+                                ds.input,
+                                &mut ren.stem,
+                            )
+                            .id(host_id)
+                            .size(crate::components::ds::kit::input::InputSize::Compact)
+                            .ground(SurfaceGround::Canvas)
+                            .hint("Untitled")
+                            .select_all_on_focus(true)
+                            .request_focus(req_focus)
+                            .show(ui, edit_w)
+                        },
+                    );
+                    if req_focus && out.focused {
+                        ren.need_focus = false;
+                    }
+                    if out.submitted || (!ren.need_focus && !out.focused) {
+                        ui.memory_mut(|m| m.surrender_focus(out.edit_id));
+                        ren.closing = true;
+                        queue.push(A::CommitInlineRename);
+                    }
                 }
                 x += edit_w;
                 continue;
@@ -3074,5 +3091,126 @@ mod tests {
         // Live peers present → colored O1 Live Ring Stack (whether or not static list is larger).
         assert_eq!(resolve_share_trigger(1, 0), ShareTriggerKind::LivePresence);
         assert_eq!(resolve_share_trigger(2, 4), ShareTriggerKind::LivePresence);
+    }
+
+    #[test]
+    fn inline_rename_click_away_and_escape_surrender_focus_immediately() {
+        use crate::components::ds::kit::color::{ColorSystem, ThemeSeed};
+        use crate::shell::InlineRenameState;
+        use workspace_rs::theme::palette_v2::{Mode, Theme, ThemeExt};
+
+        let ctx = egui::Context::default();
+        let _ = workspace_rs::register_font_system(&ctx);
+        ctx.set_lb_theme(Theme::default(Mode::Dark));
+        let ds = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark));
+        let km = Keymap::default();
+
+        let file_id = Uuid::new_v4();
+        let edit_id = InlineRenameState::edit_id(file_id);
+        let crumbs = vec![CrumbSeg {
+            id: Some(file_id),
+            label: "sync-chat".into(),
+            is_root: false,
+            is_leaf: true,
+            leading_icon: None,
+            nav_archive: false,
+        }];
+        let bounds = Rect::from_min_size(pos2(12.0, 0.0), vec2(500.0, OBJECT_BAR_H));
+
+        // 1. Click away commits and immediately releases focus + marks `closing`.
+        let mut rename = Some(InlineRenameState {
+            id: file_id,
+            stem: "sync-chat".into(),
+            ext: Some("thread".into()),
+            need_focus: true,
+            from_create: false,
+            closing: false,
+        });
+        let mut queue = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    paint_breadcrumbs(&mut rename, ui, &ds, &ds, &km, bounds, &crumbs, false, &mut queue);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        assert!(ctx.memory(|m| m.has_focus(edit_id)), "rename field should claim focus on open");
+        assert!(queue.is_empty());
+
+        let click_away_pos = pos2(400.0, 420.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                events: vec![egui::Event::PointerButton {
+                    pos: click_away_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    paint_breadcrumbs(&mut rename, ui, &ds, &ds, &km, bounds, &crumbs, false, &mut queue);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            !ctx.memory(|m| m.has_focus(edit_id)),
+            "clicking away must immediately surrender rename focus"
+        );
+        assert!(rename.as_ref().is_some_and(|r| r.closing));
+        assert!(matches!(queue.as_slice(), [Action::CommitInlineRename]));
+
+        // 2. Escape cancels and immediately releases focus + marks `closing`.
+        let mut rename = Some(InlineRenameState {
+            id: file_id,
+            stem: "sync-chat".into(),
+            ext: Some("thread".into()),
+            need_focus: true,
+            from_create: false,
+            closing: false,
+        });
+        queue.clear();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    paint_breadcrumbs(&mut rename, ui, &ds, &ds, &km, bounds, &crumbs, false, &mut queue);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    paint_breadcrumbs(&mut rename, ui, &ds, &ds, &km, bounds, &crumbs, false, &mut queue);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!ctx.memory(|m| m.has_focus(edit_id)));
+        assert!(rename.as_ref().is_some_and(|r| r.closing));
+        assert!(matches!(queue.as_slice(), [Action::CancelInlineRename]));
     }
 }
