@@ -228,7 +228,7 @@ impl<'a> Worker<'a> {
             Command::Grant { path, write } => self.write(Body::Grant { path, write })?,
             Command::Settle => self.settling = true,
             Command::Close => self.close()?,
-            Command::SendNow | Command::StopTask(_) => {}
+            Command::SendNow | Command::StopTask(_) | Command::Approve { .. } => {}
         }
         Ok(())
     }

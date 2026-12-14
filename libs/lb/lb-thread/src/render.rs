@@ -4,6 +4,8 @@
 use lb_rs::model::thread::{self, Body, Buffer, Detail, Outcome, TaskKind, TaskStatus};
 use uuid::Uuid;
 
+pub const DECLINED: &str = "Declined when asked.";
+
 /// A turn as a reader follows it: the message, what the agent did, and what it answered.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct TurnView {
@@ -164,7 +166,7 @@ impl Tool {
             "Read" | "read" => ("Read", "Reading", "read"),
             "Edit" | "MultiEdit" | "NotebookEdit" | "edit" => ("Edited", "Editing", "edit"),
             "Write" => ("Wrote", "Writing", "write"),
-            "Bash" | "code" => ("Ran", "Running", "run"),
+            "Bash" | "code" | "shell" => ("Ran", "Running", "run"),
             "Grep" | "WebSearch" | "search" | "web_search" => ("Searched", "Searching", "search"),
             "Glob" | "list" => ("Listed", "Listing", "list"),
             "WebFetch" | "fetch" => ("Fetched", "Fetching", "fetch"),
@@ -174,11 +176,15 @@ impl Tool {
             "delete" => ("Deleted", "Deleting", "delete"),
             "download" => ("Downloaded", "Downloading", "download"),
             "Skill" => ("Used", "Using", "use"),
+            "view_image" => ("Viewed", "Viewing", "view"),
+            "generate_image" => ("Generated", "Generating", "generate"),
+            "open_page" => ("Opened", "Opening", "open"),
             "TodoWrite" => return "Updated todos".into(),
+            "update_plan" => return "Updated the plan".into(),
             "ToolSearch" => return "Looked up tools".into(),
             name => return plain(name),
         };
-        let ran = matches!(self.name.as_str(), "Bash" | "Agent" | "Task" | "code");
+        let ran = matches!(self.name.as_str(), "Bash" | "Agent" | "Task" | "code" | "shell");
         match (done && !self.behind(), self.failed) {
             (false, _) => doing.into(),
             (true, true) if self.refused() => format!("Not allowed to {to}"),
@@ -193,7 +199,7 @@ impl Tool {
             Detail::Command { output, .. } => output.as_str(),
             _ => "",
         };
-        self.failed && said.contains("haven't granted it yet")
+        self.failed && (said.contains("haven't granted it yet") || said == DECLINED)
     }
 
     pub fn behind(&self) -> bool {
@@ -362,6 +368,17 @@ pub fn model_name(id: &str) -> String {
         "apple-on-device" => return "Apple on device".into(),
         "apple-private-cloud" => return "Apple Private Cloud".into(),
         _ => {}
+    }
+    if let Some(named) = id.strip_prefix("gpt-") {
+        let capital = |part: &str| {
+            let mut letters = part.chars();
+            match letters.next() {
+                Some(first) => first.to_uppercase().chain(letters).collect(),
+                None => String::new(),
+            }
+        };
+        let parts: Vec<String> = named.split('-').map(capital).collect();
+        return format!("GPT-{}", parts.join("-"));
     }
     let parts: Vec<&str> = id
         .trim_start_matches("claude-")

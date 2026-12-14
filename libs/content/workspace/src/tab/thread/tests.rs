@@ -145,6 +145,8 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
     let thread = thread(&mut t);
     thread.claude =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    thread.codex =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_codex.py").into();
     thread.sessions = Some(std::env::temp_dir().join("fake-claude-sessions/projects"));
     thread.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     Some((t, id))
@@ -655,6 +657,7 @@ fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
     t.ws.open_file(id, true, true);
     t.idle(id);
     thread(&mut t).claude = "nowhere".into();
+    thread(&mut t).codex = "nowhere".into();
 
     until(&mut t, "models are looked for", |thread| thread.keyless || !thread.models.is_empty());
     assert!(!thread(&mut t).keyed);
@@ -1062,4 +1065,91 @@ fn claude_code_reads_a_note_through_lockbooks_tools() {
     assert_eq!(thread.error, None);
     let answer = &thread.rows[0].view.answer;
     assert!(answer.starts_with("lockbook said: ") && answer.contains("buy milk"), "{answer}");
+}
+
+fn codex(t: &mut TestWs) {
+    let thread = thread(t);
+    let prefs = ThreadPrefs { harness: Some("codex".into()), ..thread.prefs.clone() };
+    thread.prefs = prefs;
+}
+
+#[test]
+fn the_agent_is_the_one_chosen_or_else_the_first_on_this_device() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let thread = thread(&mut t);
+    assert_eq!(thread.agent(), Agent::Runs(Harness::ClaudeCode));
+    thread.prefs.harness = Some("codex".into());
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Codex));
+    assert_eq!(thread.settings().harness.as_deref(), Some("codex"));
+    thread.prefs.harness = Some("lockbook".into());
+    assert_eq!(thread.agent(), Agent::Lockbook);
+
+    thread.prefs.harness = None;
+    thread.claude = "/nowhere/claude".into();
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Codex), "Claude Code isn't here");
+    thread.codex = "/nowhere/codex".into();
+    assert_eq!(thread.agent(), Agent::Lockbook);
+
+    let session = Body::Session { harness: "codex".into(), native: "s".into(), cwd: DIR.into() };
+    thread.buffer.push(line(0, "travis", session));
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Codex), "a session keeps its agent");
+}
+
+#[test]
+fn a_thread_codex_runs_reads_as_codexs() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    codex(&mut t);
+    until(&mut t, "codex's models are listed", |thread| !thread.codex_models.is_empty());
+    let models: Vec<String> = thread(&mut t)
+        .codex_models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect();
+    assert_eq!(models, ["gpt-fake-1", "gpt-fake-2"]);
+
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    t.idle(id);
+    let thread = thread(&mut t);
+    assert_eq!(thread.error, None);
+    assert_eq!(thread.buffer.session().unwrap().harness, "codex");
+    assert_eq!(thread.rows[0].view.answer, "heard 0 earlier: hello");
+    assert_eq!(thread.rows[0].view.model.as_deref(), Some("gpt-fake-1"));
+    let render::Step::Tool(ran) = &thread.rows[0].view.steps[1] else { panic!("a step") };
+    assert_eq!((ran.verb().as_str(), ran.target.as_str()), ("Ran", "git status --short"));
+}
+
+#[test]
+fn what_codex_asks_to_do_is_the_users_to_allow() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    codex(&mut t);
+    thread(&mut t).send("approve".into());
+    until(&mut t, "codex asks", |thread| !thread.approvals.is_empty());
+    let approval = thread(&mut t).approvals[0].clone();
+    assert_eq!(approval.asks, "run `git status --short`");
+    assert_eq!(approval.reason.as_deref(), Some("it needs the network"));
+
+    thread(&mut t).approve(&approval.id, true);
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert!(thread.approvals.is_empty());
+    assert_eq!(thread.rows[0].view.answer, "accept: heard 0 earlier: approve");
+}
+
+#[test]
+fn a_message_sent_while_codex_works_steers_its_turn() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    codex(&mut t);
+    thread(&mut t).send("sleep:600 first".into());
+    until(&mut t, "the first is underway", |thread| {
+        thread
+            .rows
+            .first()
+            .is_some_and(|row| !row.view.steps.is_empty())
+    });
+    thread(&mut t).send("second".into());
+    until(&mut t, "both turns end", |thread| all_ended(thread, 2));
+    let thread = thread(&mut t);
+    assert_eq!(ended(thread), [Some(Outcome::Steered), Some(Outcome::Done)]);
+    assert_eq!(thread.rows[1].view.answer, "heard 0 earlier: sleep:600 first + second");
 }
