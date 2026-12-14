@@ -4646,7 +4646,9 @@ name = "lb-java"
 version = "26.12.14"
 dependencies = [
  "jni 0.21.1",
+ "jni 0.22.4",
  "lb-rs",
+ "rustls-platform-verifier",
  "serde_json",
 ]
 
@@ -4726,7 +4728,6 @@ dependencies = [
  "uuid",
  "wasm-bindgen-futures",
  "web-time",
- "webpki-root-certs",
  "windows-sys 0.59.0",
 ]
 

@@ -18,6 +18,7 @@ use glyphon::FontSystem;
 use web_time::{Duration, Instant};
 
 use crate::link_preview::LinkPreviews;
+use crate::tab::markdown_editor::HttpClient;
 use crate::tab::{
     ContentState, Destination, Doc, Place, Presentation, Reveal, Tab, TabContent, TabFailure,
     TabResources,
@@ -93,7 +94,7 @@ impl Headless {
         ctx.set_os(look.os);
         share_font_system(&ctx, crate::register_font_system(&live.ctx));
 
-        let http = crate::egress::http_client();
+        let http = HttpClient::default();
         let res = TabResources {
             ctx: ctx.clone(),
             images: ImageCache::new(

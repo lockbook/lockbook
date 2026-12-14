@@ -30,7 +30,7 @@ use crate::search::{SearchState, SearchType};
 use crate::show::DocType;
 use crate::tab::image_viewer::ImageViewer;
 use crate::tab::markdown_editor::Syntax;
-use crate::tab::markdown_editor::{Editor as Markdown, MdEdit, MdPersistence};
+use crate::tab::markdown_editor::{Editor as Markdown, HttpClient, MdEdit, MdPersistence};
 use crate::tab::svg_editor::{CanvasSettings, SVGEditor};
 use crate::tab::{
     ContentState, Destination, ExtendedInput as _, Fragment, Place, Reveal, Session, SessionId,
@@ -169,7 +169,7 @@ impl Workspace {
         };
         let cfg = WsPersistentStore::new(recent_crash, writeable_path, persist);
         let open_guard = Arc::new(OpenGuard::new(writeable_dir, persist, last_panic));
-        let http = crate::egress::http_client();
+        let http = HttpClient::default();
         let previews = LinkPreviews::new(ctx.clone(), http.clone(), cfg.clone());
         let images =
             ImageCache::new(ctx.clone(), http, core.clone(), Arc::clone(&files), cfg.clone());
