@@ -562,10 +562,28 @@ pub fn paint_sticky_viewport_kb(
             .map(|s| view_screen.top() + s.vy + s.h)
             .fold(None, |acc: Option<f32>, y| Some(acc.map_or(y, |a| a.max(y))));
 
-        // 1. Paint in-flow rows (scroll-under beneath elevated stickies; hits clipped below pin_hit_floor)
+        let elev_fill =
+            resolve_sticky_plate_fill(cs, file_style.sticky_surface, opts.ground, opts.ground_fill);
+        // When the sticky surface is opaque (`MatchGround` / `Elevated`), clip in-flow rows
+        // cleanly below `pin_hit_floor` so scrolled-under rows can never bleed through even
+        // if an ancestor reduces `ui.opacity()`. `Frosted` intentionally lets rows scroll under.
+        let opaque_inflow_floor = if elev_fill.a() == 255 { pin_hit_floor } else { None };
+
+        // 1. Paint in-flow rows (clipped below opaque sticky headers; scroll-under for Frosted)
+        let prev_inflow_clip = ui.clip_rect();
+        if let Some(floor) = opaque_inflow_floor {
+            let mut clipped = prev_inflow_clip;
+            clipped.min.y = clipped.min.y.max(floor);
+            ui.set_clip_rect(clipped);
+        }
         for i in painted_inflow(flat, geom, &sticky, offset, viewport.height()) {
             let top = content_min.y + geom.top(i);
             let h = geom.height(i);
+            if let Some(floor) = opaque_inflow_floor {
+                if top + h <= floor {
+                    continue;
+                }
+            }
             let paint_rect = Rect::from_min_size(pos2(inner_left, top), vec2(inner_w, h));
             let mut hit_rect = paint_rect.intersect(view_clip);
             if let Some(floor) = pin_hit_floor {
@@ -587,12 +605,11 @@ pub fn paint_sticky_viewport_kb(
                 },
             );
         }
+        ui.set_clip_rect(prev_inflow_clip);
 
         // 2. Paint sticky ancestor headers bottom-to-top (deepest first, root topmost)
         //    so shallower layers cast layered shadows cleanly onto deeper layers.
         let last_elevated = sticky.iter().rposition(|s| s.elevated());
-        let elev_fill =
-            resolve_sticky_plate_fill(cs, file_style.sticky_surface, opts.ground, opts.ground_fill);
         let inset_r = btn_style
             .elements
             .corner
@@ -885,5 +902,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn opaque_sticky_clips_inflow_below_header_floor_while_frosted_scrolls_under() {
+        use super::super::button::ButtonStyle;
+        use super::super::color::ThemeSeed;
+
+        let flat = vec![
+            folder(1, 0),
+            doc(2, 1),
+            doc(3, 1),
+            doc(4, 1),
+            doc(5, 1),
+            doc(6, 1),
+            doc(7, 1),
+            doc(8, 1),
+            doc(9, 1),
+        ];
+        let h = 28.0;
+        let geom = RowGeom::uniform_with_gap(flat.len(), h, 0.0);
+        let cs = ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark);
+        let btn = ButtonStyle::default();
+        let ground_fill = cs.neutral.subtle_bg();
+
+        let run_pass = |surface: StickySurface| -> (Vec<(usize, f32)>, f32) {
+            let ctx = egui::Context::default();
+            let mut file_style = FileStyle::default();
+            file_style.sticky_folders = StickyFolders::Max3;
+            file_style.sticky_surface = surface;
+            let mut inflow_clips = Vec::new();
+            let mut view_top = 0.0;
+            let mut full = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 240.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::Area::new(Id::unique(("sticky_clip_test", surface as u8)))
+                        .fixed_pos(pos2(0.0, 0.0))
+                        .show(ctx, |ui| {
+                            ui.set_width(240.0);
+                            let out = paint_sticky_viewport_kb(
+                                ui,
+                                &cs,
+                                btn,
+                                file_style,
+                                ("sticky_clip_scroll", surface as u8),
+                                240.0,
+                                &flat,
+                                &geom,
+                                StickyViewportOpts {
+                                    height: h * 6.0,
+                                    bottom_pad: 0.0,
+                                    tail_room: false,
+                                    content_h_pad: 8.0,
+                                    plate_top_radius: 0,
+                                    ground: SurfaceGround::Chrome,
+                                    ground_fill,
+                                    scroll_to_offset: Some(h * 1.5),
+                                },
+                                false,
+                                |ui, rctx| {
+                                    if !rctx.is_sticky {
+                                        inflow_clips.push((rctx.index, ui.clip_rect().min.y));
+                                    }
+                                },
+                            );
+                            view_top = out.viewport_rect.top();
+                        });
+                },
+            );
+            full.textures_delta.clear();
+            (inflow_clips, view_top)
+        };
+
+        // Opaque MatchGround: row 1 (fully under sticky folder 0 at off=1.5*h) is skipped,
+        // and all painted in-flow rows have their clip_rect clipped at >= view_top + h.
+        let (opaque_clips, opaque_top) = run_pass(StickySurface::MatchGround);
+        assert!(
+            !opaque_clips.iter().any(|(idx, _)| *idx == 1),
+            "fully covered in-flow row 1 should be skipped under opaque sticky header"
+        );
+        assert!(!opaque_clips.is_empty());
+        for (idx, clip_min_y) in opaque_clips {
+            assert!(
+                clip_min_y >= opaque_top + h - 0.5,
+                "in-flow row {idx} clip_min_y={clip_min_y} must be >= sticky floor {}",
+                opaque_top + h
+            );
+        }
+
+        // Frosted: intentionally translucent, so row 1 still paints behind the sticky header.
+        let (frosted_clips, frosted_top) = run_pass(StickySurface::Frosted);
+        assert!(
+            frosted_clips.iter().any(|(idx, _)| *idx == 1),
+            "Frosted sticky surface must keep scroll-under row 1 painted"
+        );
+        assert!(frosted_clips.iter().all(|(_, y)| *y <= frosted_top + 0.5));
     }
 }

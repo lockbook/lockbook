@@ -621,7 +621,15 @@ impl ShellApp {
         ds::set_sync_popover_open(ctx, self.sync_footer.popover_open);
 
         if self.modal.is_some() || self.command_palette.is_modal() {
-            ctx.root_ui(|root| root.disable());
+            ctx.root_ui(|root| {
+                // Disable pointer/keyboard interaction on the background window without
+                // multiplying every background panel and sticky header plate by egui's
+                // 0.5 `disabled_alpha` (which turns opaque sticky plates translucent).
+                // Each modal paints its own calibrated scrim (`sheet_dim` / `shell_cmdk_scrim`).
+                let opacity = root.opacity();
+                root.disable();
+                root.set_opacity(opacity);
+            });
         }
 
         // Suppress hover highlights across sidebar, editor, and chrome during active OS file drags (`L18`).
@@ -2777,6 +2785,38 @@ pub(crate) mod test_harness {
         assert!(
             h.app.resolve_os_drop_target(&h.ctx).is_none(),
             "Archive view must not advertise a full-window drop target"
+        );
+    }
+
+    #[test]
+    fn settings_modal_disables_background_without_turning_sticky_plates_transparent() {
+        let mut h = HeadlessShell::new();
+        h.app.push(super::action::Action::OpenSettings);
+        h.step(vec![]);
+        assert!(matches!(h.app.modal, Some(super::Modal::Settings { .. })));
+
+        // Background root UI must remain disabled (interaction blocked) while keeping
+        // opacity at 1.0 so opaque panels and sticky tree plates never go translucent.
+        let mut root_enabled = true;
+        let mut root_opacity = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+            time: Some(h.time + 1.0 / 60.0),
+            focused: true,
+            ..Default::default()
+        };
+        let mut full = h.ctx.run_pass(input, |ctx| {
+            h.app.ui(ctx);
+            ctx.root_ui(|root| {
+                root_enabled = root.is_enabled();
+                root_opacity = root.opacity();
+            });
+        });
+        full.textures_delta.clear();
+        assert!(!root_enabled, "modal must disable background root interaction");
+        assert!(
+            (root_opacity - 1.0).abs() < 1e-6,
+            "modal must preserve root opacity=1.0 so sticky headers stay opaque (got {root_opacity})"
         );
     }
 
