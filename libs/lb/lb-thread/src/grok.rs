@@ -17,10 +17,8 @@
 //! - What a turn may do without asking also follows Grok's own configuration: with `yolo` set
 //!   there, a thread left at default permissions is as good as bypassing them.
 
-use crate::claude;
-use crate::harness::{
-    Frame, OUTPUT_MAX, PATCH_MAX, Session, Spawn, TEXT_MAX, head, on_this_device, one_line, tail,
-};
+use crate::claude::{self, OUTPUT_MAX, PATCH_MAX, TEXT_MAX, head, one_line, tail};
+use crate::harness::oneshot::{Frame, Session, Spawn, on_this_device};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -99,7 +97,7 @@ impl Import {
             }
             (Some("assistant"), _) => self.assistant(&frame).map_or(Frame::Other, Frame::Items),
             (Some("user"), _) => self.user(&frame).map_or(Frame::Other, Frame::Items),
-            (Some("result"), _) => claude::result(&frame),
+            (Some("result"), _) => claude::oneshot_result(&frame),
             // a subagent's reply isn't the session's
             (Some("stream_event"), _) if self.subagents.is_empty() => {
                 claude::stream(&frame).map_or(Frame::Other, Frame::Stream)

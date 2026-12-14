@@ -1,26 +1,19 @@
-//! Persistent live Claude Code session host: keeps one `claude -p` process alive across
-//! turns, supports steering / queuing / Send Now / Unsend, rewinding to edit an earlier message,
-//! background task tracking, pasted image attachments, and saving tool-call pictures.
-
-use crate::b64;
-use crate::claude::{
-    self, Lifecycle, LiveFrame, LiveRunning, LiveSession, LiveSpawn, Picture, Shot, TaskBegan,
-    TaskEnded, Turned,
+use crate::claude;
+use crate::harness::{
+    self, Approval, Frame, Harness, Lifecycle, Picture, Rewound, Running, Session, Shot, Spawn,
+    Stream, TaskBegan, TaskEnded, Turned,
 };
-use crate::harness::{Stream, one_line, tail};
-use crate::{Error, Event, Me, Options, Writing, append, checkout, push, read, sync};
+use crate::session::{Command, Lease, lost};
+use crate::{Error, Event, Me, Options, Writing, append, checkout, embeds, push, read, sync};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::file_metadata::FileType;
-use lb_rs::model::thread::{
-    Body, Buffer, EndReason, Item, Line, Origin, Outcome, TaskKind, TaskStatus,
-};
+use lb_rs::model::thread::{Body, EndReason, Item, Origin, Outcome, TaskKind, TaskStatus};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions, TryLockError};
 use std::future::pending;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
@@ -32,28 +25,7 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const EXIT_GRACE: Duration = Duration::from_secs(3);
 const REST_AFTER: Duration = Duration::from_secs(5 * 60);
 const NEWS_GRACE: Duration = Duration::from_secs(3);
-const LEASE_TRIES: usize = 20;
-const LEASE_WAIT: Duration = Duration::from_millis(25);
 
-#[derive(Clone, PartialEq, Debug)]
-pub enum Command {
-    Send {
-        prompt: String,
-        model: Option<String>,
-        effort: Option<String>,
-        permission_mode: Option<String>,
-    },
-    Stop,
-    SendNow,
-    Unsend(Uuid),
-    Rewind(Uuid),
-    StopTask(String),
-    Settle,
-    Close,
-}
-
-/// Runs a persistent Claude Code session host for `thread`, reading [`Command`]s until `Close`,
-/// `Settle`, or channel drop.
 pub async fn host<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, opts: &Options, mut commands: UnboundedReceiver<Command>,
     on_event: impl FnMut(Event),
@@ -78,9 +50,9 @@ pub async fn host<S: Server, D: LocalDocuments>(
             opts,
             on_event,
             dirty: &dirty,
+            harness: opts.harness,
             running: None,
             spawned: Settings::default(),
-            import: claude::Import::default(),
             checked: false,
             native: None,
             dir: opts.dir.clone(),
@@ -94,6 +66,7 @@ pub async fn host<S: Server, D: LocalDocuments>(
             tasks: HashMap::new(),
             news: Vec::new(),
             news_due: None,
+            approvals: Vec::new(),
             stopping: None,
             passing: None,
             rewind: None,
@@ -114,82 +87,6 @@ pub async fn host<S: Server, D: LocalDocuments>(
         let _ = push(lb, thread).await;
     }
     hosted
-}
-
-/// Marks any turns or background tasks left open by this device when no live session owns the
-/// lease as lost.
-pub async fn recover<S: Server, D: LocalDocuments>(
-    lb: &Lb<S, D>, thread: Uuid, device: &str,
-) -> Result<Vec<Line>, Error> {
-    let me = Me { by: lb.get_account()?.username.clone(), device: device.to_string() };
-    let Ok(_lease) = Lease::take(lb, thread).await else { return Ok(Vec::new()) };
-    let lines = lost(&read(lb, thread).await?, &me);
-    for line in &lines {
-        append(lb, thread, line).await?;
-    }
-    if !lines.is_empty() {
-        let _ = push(lb, thread).await;
-    }
-    Ok(lines)
-}
-
-pub fn lost(buffer: &Buffer, me: &Me) -> Vec<Line> {
-    let mine = |by: &str, device: &str| by == me.by && device == me.device;
-    let turns = buffer.turns();
-    let ends = turns
-        .iter()
-        .filter(|turn| turn.is_open() && mine(&turn.start.by, &turn.start.device))
-        .map(|turn| Body::End {
-            turn: turn.id,
-            outcome: Outcome::Stopped,
-            detail: None,
-            reason: Some(EndReason::Lost),
-        });
-    let tasks = buffer.tasks();
-    let tasks = tasks
-        .iter()
-        .filter(|task| task.status == TaskStatus::Running && mine(task.by, task.device))
-        .map(|task| Body::Task {
-            task: task.id.to_string(),
-            turn: task.turn,
-            call: task.call.map(str::to_string),
-            runs: task.runs,
-            title: task.title.to_string(),
-            status: TaskStatus::Lost,
-            summary: None,
-        });
-    ends.chain(tasks).map(|body| me.line(body)).collect()
-}
-
-pub struct Lease(#[allow(dead_code)] File);
-
-impl Lease {
-    pub async fn take<S: Server, D: LocalDocuments>(
-        lb: &Lb<S, D>, thread: Uuid,
-    ) -> Result<Self, Error> {
-        let dir = match lb.config.writeable_path.as_str() {
-            "" => std::env::temp_dir().join("lockbook-threads"),
-            path => Path::new(path).join("threads"),
-        };
-        std::fs::create_dir_all(&dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(format!("{thread}.lock")))?;
-        for _ in 0..LEASE_TRIES {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self(file)),
-                Err(TryLockError::WouldBlock) => tokio::time::sleep(LEASE_WAIT).await,
-                Err(TryLockError::Error(err)) => return Err(err.into()),
-            }
-        }
-        Err(Error::Thread(
-            "This thread's session is already running on this device, in another window or a \
-             terminal."
-                .into(),
-        ))
-    }
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -219,9 +116,9 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     on_event: F,
     dirty: &'a Notify,
 
-    running: Option<LiveRunning>,
+    harness: Harness,
+    running: Option<Running>,
     spawned: Settings,
-    import: claude::Import,
     checked: bool,
     native: Option<String>,
     dir: PathBuf,
@@ -236,6 +133,7 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     tasks: HashMap<String, Tracked>,
     news: Vec<String>,
     news_due: Option<Instant>,
+    approvals: Vec<Approval>,
 
     stopping: Option<Stopping>,
     passing: Option<Uuid>,
@@ -247,9 +145,9 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     wrote: bool,
 }
 
-async fn next(running: &mut Option<LiveRunning>) -> std::io::Result<Option<String>> {
+async fn next(running: &mut Option<Running>) -> std::io::Result<Option<Vec<Frame>>> {
     match running {
-        Some(running) => running.stdout.next_line().await,
+        Some(running) => running.next().await,
         None => pending().await,
     }
 }
@@ -269,7 +167,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             if !quiet || self.news_due.is_some_and(|due| now >= due) {
                 self.news_due = None;
             }
-            if (self.closing && idle) || (self.settling && quiet && self.news_due.is_none()) {
+            let unbegun = self.checked && self.native.is_none();
+            let settled = self.settling && quiet && self.news_due.is_none();
+            if (idle && (self.closing || unbegun)) || settled {
                 return Ok(());
             }
             let deadline = match (&self.stopping, self.news_due, self.quiet_since) {
@@ -286,7 +186,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                         self.close().await?;
                     }
                 },
-                line = next(&mut self.running) => self.line(line).await?,
+                frames = next(&mut self.running) => self.frames(frames).await?,
                 _ = tokio::time::sleep_until(deadline) => {
                     if self.stopping.is_some() {
                         self.kill().await?;
@@ -312,7 +212,15 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 self.rewind = Some(turn);
                 Ok(())
             }
+            Command::Grant { path, write } => self.write(Body::Grant { path, write }).await,
             Command::StopTask(task) => self.stop_task(&task).await,
+            Command::Approve { approval, allow } => {
+                if let Some(running) = &mut self.running {
+                    running.approve(&approval, allow);
+                }
+                self.resolved(&approval);
+                Ok(())
+            }
             Command::Settle => {
                 self.settling = true;
                 Ok(())
@@ -322,17 +230,28 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn write(&mut self, body: Body) -> Result<(), Error> {
-        let line = self.me.line(body);
-        append(self.lb, self.thread, &line).await?;
+        self.write_all([body]).await
+    }
+
+    async fn write_all<const N: usize>(&mut self, bodies: [Body; N]) -> Result<(), Error> {
+        let lines = bodies.map(|body| self.me.line(body));
+        crate::append_lines(self.lb, self.thread, &lines).await?;
         self.wrote = true;
-        (self.on_event)(Event::Line(line));
+        for line in lines {
+            (self.on_event)(Event::Line(line));
+        }
         self.dirty.notify_one();
         Ok(())
     }
 
     async fn end(
         &mut self, turn: Uuid, outcome: Outcome, detail: Option<String>,
-        reason: Option<EndReason>,
+    ) -> Result<(), Error> {
+        self.end_with(turn, outcome, detail, None).await
+    }
+
+    async fn end_with(
+        &mut self, turn: Uuid, outcome: Outcome, detail: Option<String>, reason: Option<EndReason>,
     ) -> Result<(), Error> {
         if self
             .writing
@@ -359,20 +278,29 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let _ = sync(self.lb).await;
         let buffer = read(self.lb, self.thread).await?;
         let session = buffer.session();
+        if let Some(s) = &session {
+            let Some(harness) = Harness::named(s.harness) else {
+                let whose = match s.harness {
+                    "lockbook" => "Lockbook's own agent",
+                    other => other,
+                };
+                return Err(Error::Thread(format!("This thread is run by {whose}.")));
+            };
+            self.harness = harness;
+        }
         if let Some(s) = &session
             && (s.by != self.me.by || s.device != self.me.device)
         {
             return Err(Error::Thread(format!(
-                "This thread's session is hosted by {} on another device. Fork it to continue here.",
-                s.by
+                "This thread's session is on {}'s device {}. Fork it to continue here.",
+                s.by, s.device
             )));
         }
         if let Some(s) = &session {
             self.dir = PathBuf::from(s.cwd);
             self.native = Some(s.native.to_string());
-        } else {
-            self.seed = buffer.fork().map(|fork| fork.seed.to_string());
         }
+        self.seed = buffer.fork().map(|fork| fork.seed.to_string());
         for line in lost(&buffer, &self.me) {
             append(self.lb, self.thread, &line).await?;
             self.wrote = true;
@@ -386,8 +314,6 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         if !self.checked {
             self.check().await?;
         }
-        let mut fork = None;
-        let mut lost_msg = false;
         let rewind = self.rewind.take();
         if rewind.is_some() {
             match self.open().is_empty() {
@@ -408,54 +334,32 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Some(_) => self.spawned.clone(),
             None => asked,
         };
-        if let Some(to) = rewind {
-            let at = match &self.native {
-                Some(native) => claude::before(&self.opts.sessions, native, to),
-                None => Some(None),
+        let rewound = rewind.map(|to| {
+            let native = self.native.as_deref();
+            (to, harness::rewind(self.harness, self.opts, native, to))
+        });
+
+        let mut failed = None;
+        let mut fresh = false;
+        if let Some((_, Rewound::Lost)) = rewound {
+            let title = self.harness.title();
+            failed = Some(format!("{title}'s session no longer has that message to go back to."));
+        } else if self.running.is_none() {
+            let id = Uuid::new_v4().to_string();
+            let native = match rewound {
+                Some((_, Rewound::Fresh)) => None,
+                _ => self.native.as_deref(),
             };
-            match at {
-                Some(at) => {
-                    self.write(Body::Rewind { turn: to }).await?;
-                    if at.is_none() {
-                        self.native = None;
-                        let buffer = read(self.lb, self.thread).await?;
-                        self.seed = buffer.fork().map(|fork| fork.seed.to_string());
-                    }
-                    fork = at;
-                }
-                None => lost_msg = true,
-            }
-        }
-
-        let turn = Uuid::new_v4();
-        self.write(Body::Start {
-            turn,
-            prompt: prompt.clone(),
-            checkout: checkout(&self.dir),
-            model: settings.model.clone(),
-            effort: settings.effort.clone(),
-            permission: settings.permission_mode.clone(),
-            from: None,
-        })
-        .await?;
-
-        if lost_msg {
-            let why = "Claude Code's session no longer has that message to go back to.";
-            return self
-                .end(turn, Outcome::Failed, Some(why.into()), None)
-                .await;
-        }
-
-        if self.running.is_none() {
-            let fresh = Uuid::new_v4().to_string();
-            let spawned = claude::spawn_live(LiveSpawn {
-                claude: &self.opts.program,
+            let session = match (native, &rewound) {
+                (Some(from), Some((_, Rewound::At(at)))) => Session::Fork { from, at, id: &id },
+                (Some(native), _) => Session::Resume(native),
+                (None, _) => Session::New(&id),
+            };
+            let spawned = Running::spawn(Spawn {
+                harness: self.harness,
+                opts: self.opts,
                 dir: &self.dir,
-                session: match (&self.native, &fork) {
-                    (Some(from), Some(at)) => LiveSession::Fork { from, at, id: &fresh },
-                    (Some(native), None) => LiveSession::Resume(native),
-                    (None, _) => LiveSession::New(&fresh),
-                },
+                session,
                 model: settings.model.as_deref(),
                 effort: settings.effort.as_deref(),
                 permission_mode: settings.permission_mode.as_deref(),
@@ -463,37 +367,72 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             .await;
             match spawned {
                 Ok(running) => {
+                    (self.on_event)(Event::Process(running.pid()));
+                    fresh = running.fresh();
                     self.running = Some(running);
-                    self.spawned = settings;
-                    self.import = claude::Import::default();
+                    self.spawned = settings.clone();
                 }
-                Err(err) => {
-                    return self
-                        .end(turn, Outcome::Failed, Some(err.to_string()), None)
-                        .await;
-                }
+                Err(err) => failed = Some(err.to_string()),
             }
         }
 
+        let turn = Uuid::new_v4();
+        let start = Body::Start {
+            turn,
+            prompt: prompt.clone(),
+            checkout: checkout(&self.dir),
+            model: settings.model.clone(),
+            effort: settings.effort.clone(),
+            permission: settings.permission_mode,
+            from: None,
+        };
+        if let Some(why) = failed {
+            self.write(start).await?;
+            return self.end(turn, Outcome::Failed, Some(why)).await;
+        }
+
         let told = match &self.seed {
-            Some(seed) => format!("{seed}\n\n{prompt}"),
-            None => prompt,
+            Some(seed) if fresh => format!("{seed}\n\n{prompt}"),
+            _ => prompt,
         };
         let pictures = self.pictures(&told).await;
+        if let Some((to, rewound)) = rewound {
+            let rewind = Body::Rewind { turn: to };
+            if let Some(Running::Codex(codex)) = &mut self.running {
+                // Until turn/start succeeds, both the transcript and the next
+                // resume must still point to the original session.
+                match codex.replace(turn, &told, &pictures).await {
+                    Ok((native, cwd)) => {
+                        self.native = Some(native.clone());
+                        let harness = self.harness.id().into();
+                        let session = Body::Session { harness, native, cwd };
+                        self.write_all([rewind, session, start]).await?;
+                        self.waiting.push(turn);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        self.rest().await;
+                        self.write(start).await?;
+                        return self.end(turn, Outcome::Failed, Some(err.to_string())).await;
+                    }
+                }
+            }
+            if matches!(rewound, Rewound::Fresh) {
+                self.native = None;
+            }
+            self.write(rewind).await?;
+        }
+        self.write(start).await?;
         let said = match &mut self.running {
             Some(running) => running.say(turn, &told, &pictures).await,
             None => Ok(()),
         };
         match said {
             Ok(()) => {
-                self.seed = None;
                 self.waiting.push(turn);
                 Ok(())
             }
-            Err(err) => {
-                self.end(turn, Outcome::Failed, Some(err.to_string()), None)
-                    .await
-            }
+            Err(err) => self.end(turn, Outcome::Failed, Some(err.to_string())).await,
         }
     }
 
@@ -517,13 +456,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
 
     async fn pictures(&self, prompt: &str) -> Vec<Picture> {
         let mut found = Vec::new();
-        let mut rest = prompt;
-        while let Some(at) = rest.find("![") {
-            rest = &rest[at + 2..];
-            let Some(open) = rest.find("](") else { break };
-            let Some(close) = rest[open + 2..].find(')') else { break };
-            let link = &rest[open + 2..open + 2 + close];
-            rest = &rest[open + 2 + close..];
+        for link in embeds(prompt) {
             if let Some(picture) = self.picture(link).await {
                 found.push(picture);
             }
@@ -532,7 +465,6 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn picture(&self, link: &str) -> Option<Picture> {
-        let link = link.trim().trim_start_matches('<').trim_end_matches('>');
         if link.contains("://") {
             return None;
         }
@@ -543,11 +475,15 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             "webp" => "image/webp",
             _ => return None,
         };
-        let mut at = self.lb.get_file_by_id(self.thread).await.ok()?.parent;
-        let parts: Vec<String> = link.split('/').map(unescape).collect();
+        let link = urlencoding::decode(link).map_or(link.into(), |link| link.into_owned());
+        let mut at = match link.starts_with('/') {
+            true => self.lb.root().await.ok()?.id,
+            false => self.lb.get_file_by_id(self.thread).await.ok()?.parent,
+        };
+        let parts: Vec<&str> = link.split('/').collect();
         let (name, folders) = parts.split_last()?;
         for folder in folders {
-            at = match folder.as_str() {
+            at = match *folder {
                 "" | "." => at,
                 ".." => self.lb.get_file_by_id(at).await.ok()?.parent,
                 name => self.child(at, name).await?,
@@ -555,7 +491,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
         let file = self.child(at, name).await?;
         let bytes = self.lb.read_document(file).await.ok()?;
-        Some(Picture { media, data: b64::encode(&bytes) })
+        Some(Picture { media, data: base64::encode(bytes) })
     }
 
     async fn child(&self, folder: Uuid, name: &str) -> Option<Uuid> {
@@ -572,7 +508,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             return Ok(());
         };
         if let Some(running) = &mut self.running
-            && running.interrupt(false).await.is_ok()
+            && running.send_now().await
         {
             self.passing = Some(current);
         }
@@ -614,18 +550,22 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn rest(&mut self) {
         if let Some(running) = self.running.take() {
             running.finish(EXIT_GRACE).await;
+            (self.on_event)(Event::Process(None));
+            self.unasked();
         }
     }
 
     async fn kill(&mut self) -> Result<(), Error> {
         if let Some(running) = self.running.take() {
             running.finish(Duration::ZERO).await;
+            (self.on_event)(Event::Process(None));
+            self.unasked();
         }
         self.stopping = None;
         let open = self.open();
         (self.current, self.waiting) = (None, Vec::new());
         for turn in open {
-            self.end(turn, Outcome::Stopped, None, None).await?;
+            self.end(turn, Outcome::Stopped, None).await?;
         }
         self.tasks_gone(TaskStatus::Stopped).await
     }
@@ -640,25 +580,24 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
 
     async fn shut(&mut self, failed: bool) {
         let _ = self.tasks_gone(TaskStatus::Stopped).await;
-        if let Some(running) = self.running.take() {
-            running.finish(EXIT_GRACE).await;
-        }
+        self.rest().await;
         if failed {
-            let open = self.open();
-            for turn in open {
-                let _ = self.end(turn, Outcome::Failed, None, None).await;
+            for turn in self.open() {
+                let _ = self.end(turn, Outcome::Failed, None).await;
             }
         }
     }
 
     async fn exited(&mut self) -> Result<(), Error> {
         let stderr = match self.running.take() {
-            Some(running) => running.finish(EXIT_GRACE).await.1,
+            Some(running) => running.finish(EXIT_GRACE).await,
             None => String::new(),
         };
-        let left = tail(&stderr, 2000).0;
+        (self.on_event)(Event::Process(None));
+        self.unasked();
+        let left = claude::tail(&stderr, 2000).0;
         let why = match left.is_empty() {
-            true => "Claude Code exited before the turn ended.".to_string(),
+            true => format!("{} exited before the turn ended.", self.harness.title()),
             false => left,
         };
         let stopping = self.stopping.take();
@@ -669,41 +608,91 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 .as_ref()
                 .is_some_and(|stopping| stopping.turns.contains(&turn));
             match stopped {
-                true => self.end(turn, Outcome::Stopped, None, None).await?,
-                false => self.end(turn, Outcome::Failed, Some(why.clone()), None).await?,
+                true => self.end(turn, Outcome::Stopped, None).await?,
+                false => self.end(turn, Outcome::Failed, Some(why.clone())).await?,
             }
         }
         self.tasks_gone(TaskStatus::Lost).await
     }
 
-    async fn line(&mut self, line: std::io::Result<Option<String>>) -> Result<(), Error> {
-        let line = match line {
-            Ok(Some(line)) => line,
-            Err(err) if err.kind() == ErrorKind::InvalidData => return Ok(()),
+    async fn frames(&mut self, frames: std::io::Result<Option<Vec<Frame>>>) -> Result<(), Error> {
+        let frames = match frames {
+            Ok(Some(frames)) => frames,
             Ok(None) | Err(_) => return self.exited().await,
         };
-        let frame = self.import.live_frame(&line);
-        if !matches!(frame, LiveFrame::TaskBegan(_) | LiveFrame::Stream(_) | LiveFrame::Other) {
+        for frame in frames {
+            self.frame(frame).await?;
+        }
+        Ok(())
+    }
+
+    async fn frame(&mut self, frame: Frame) -> Result<(), Error> {
+        let passing = matches!(frame, Frame::TaskBegan(_) | Frame::Stream(_) | Frame::Asks { .. });
+        if !passing && frame != Frame::Other {
             for task in std::mem::take(&mut self.listed) {
                 self.track(task).await?;
             }
         }
         match frame {
-            LiveFrame::Init { session, cwd } => self.began(session, cwd).await,
-            LiveFrame::Message { message, state } => self.message(message, state).await,
-            LiveFrame::Items(items) => self.items(items).await,
-            LiveFrame::Stream(part) => {
+            Frame::Init { session, cwd } => self.began(session, cwd).await,
+            Frame::Message { message, state } => self.message(message, state).await,
+            Frame::Refused { message, why } => self.refused(message, why).await,
+            Frame::Items(items) => self.items(items).await,
+            Frame::Stream(part) => {
                 self.stream(part);
                 Ok(())
             }
-            LiveFrame::Result(turned) => self.turned(turned).await,
-            LiveFrame::TaskBegan(task) => self.task_began(task).await,
-            LiveFrame::Tasks(listed) => self.tasks_listed(listed).await,
-            LiveFrame::TaskEnded(ended) => self.task_reported(ended).await,
-            LiveFrame::Other => Ok(()),
+            Frame::Result(turned) => self.turned(turned).await,
+            Frame::TaskBegan(task) => self.task_began(task).await,
+            Frame::Tasks(listed) => self.tasks_listed(listed).await,
+            Frame::TaskEnded(ended) => self.task_reported(ended).await,
+            Frame::Asks { request, message } => self.asks(request, message).await,
+            Frame::Approval(approval) => {
+                self.approvals.push(approval);
+                (self.on_event)(Event::Approvals(self.approvals.clone()));
+                Ok(())
+            }
+            Frame::Resolved(approval) => {
+                self.resolved(&approval);
+                Ok(())
+            }
+            Frame::Other => Ok(()),
         }?;
-        for shot in self.import.shots() {
+        let shots = match &mut self.running {
+            Some(running) => running.shots(),
+            None => Vec::new(),
+        };
+        for shot in shots {
             self.keep(shot).await?;
+        }
+        Ok(())
+    }
+
+    fn resolved(&mut self, approval: &str) {
+        let asked = self.approvals.len();
+        self.approvals.retain(|asking| asking.id != approval);
+        if self.approvals.len() != asked {
+            (self.on_event)(Event::Approvals(self.approvals.clone()));
+        }
+    }
+
+    fn unasked(&mut self) {
+        if !self.approvals.is_empty() {
+            self.approvals.clear();
+            (self.on_event)(Event::Approvals(Vec::new()));
+        }
+    }
+
+    async fn asks(&mut self, request: String, message: Value) -> Result<(), Error> {
+        let reply = match self.opts.serve.clone() {
+            Some(serve) => tokio::task::spawn_blocking(move || serve.handle(message))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if let Some(running) = &mut self.running {
+            let _ = running.answer(&request, reply).await;
         }
         Ok(())
     }
@@ -712,7 +701,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let Some(turn) = self.owners.get(&shot.call).copied().or(self.current) else {
             return Ok(());
         };
-        let Ok(bytes) = b64::decode(&shot.data) else { return Ok(()) };
+        let Ok(bytes) = base64::decode(&shot.data) else { return Ok(()) };
         let Some(path) = self.kept(&bytes, shot.extension).await else { return Ok(()) };
         let item = Item::Picture { call: shot.call, path };
         self.write(Body::Item { turn, agent: None, item, whole: None })
@@ -748,7 +737,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn began(&mut self, session: String, cwd: String) -> Result<(), Error> {
         if self.native.as_ref() != Some(&session) {
             self.native = Some(session.clone());
-            self.write(Body::Session { harness: claude::HARNESS.into(), native: session, cwd })
+            let harness = self.harness.id().into();
+            self.write(Body::Session { harness, native: session, cwd })
                 .await?;
         }
         self.news_due = None;
@@ -787,17 +777,24 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                     {
                         stopping.turns.insert(message);
                     }
-                    self.end(before, Outcome::Stopped, None, Some(EndReason::Steered))
+                    self.end_with(before, Outcome::Stopped, None, Some(EndReason::Steered))
                         .await?;
                 }
                 self.write(Body::Delivered { turn: message }).await
             }
             Lifecycle::Cancelled => {
                 self.waiting.remove(at);
-                self.end(message, Outcome::Stopped, None, None).await
+                self.end(message, Outcome::Stopped, None).await
             }
-            Lifecycle::Queued | Lifecycle::Completed => Ok(()),
         }
+    }
+
+    async fn refused(&mut self, message: Uuid, why: String) -> Result<(), Error> {
+        let Some(at) = self.waiting.iter().position(|turn| *turn == message) else {
+            return Ok(());
+        };
+        self.waiting.remove(at);
+        self.end(message, Outcome::Failed, Some(why)).await
     }
 
     async fn items(&mut self, items: Vec<(Option<String>, Item)>) -> Result<(), Error> {
@@ -810,9 +807,13 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             (self.on_event)(Event::Writing(Writing { done: true, ..whole }));
         }
         for (agent, item) in items {
-            let owner = agent
-                .as_ref()
-                .and_then(|call| self.owners.get(call).copied());
+            let owner = match (&agent, &item) {
+                (Some(agent), _) => self.owners.get(agent).copied(),
+                (None, Item::Result { call, .. } | Item::Picture { call, .. }) => {
+                    self.owners.get(call).copied()
+                }
+                _ => None,
+            };
             let Some(turn) = owner.or(self.current) else { continue };
             if let Item::Call { call, .. } | Item::Subagent { agent: call, .. } = &item {
                 self.owners.insert(call.clone(), turn);
@@ -882,11 +883,12 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             self.write(Body::Item { turn, agent: None, item, whole: None })
                 .await?;
         }
-        self.end(turn, outcome, detail.clone(), reason).await?;
+        self.end_with(turn, outcome, detail.clone(), reason).await?;
         for message in turned.messages {
             if let Some(at) = self.waiting.iter().position(|turn| *turn == message) {
                 self.waiting.remove(at);
-                self.end(message, outcome, detail.clone(), reason).await?;
+                self.end_with(message, outcome, detail.clone(), reason)
+                    .await?;
             }
         }
         Ok(())
@@ -966,7 +968,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let news = match runs {
             TaskKind::Agent => format!("Agent \"{}\" {came_out}", tracked.title),
             _ if ended.summary.trim().is_empty() => format!("{} {came_out}", tracked.title),
-            _ => one_line(&ended.summary),
+            _ => claude::one_line(&ended.summary),
         };
         if ended.status != TaskStatus::Stopped {
             self.news.push(news);
@@ -977,7 +979,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             (true, _, _) => Some(claude::report(&ended.summary)),
             (false, TaskKind::Command, Some(call)) => {
                 let output = ended.output.as_deref().map(claude::ending);
-                self.import.finished(call, &output.unwrap_or_default())
+                let running = self.running.as_mut();
+                running.and_then(|running| running.finished(call, &output.unwrap_or_default()))
             }
             _ => None,
         };
@@ -1005,27 +1008,4 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         })
         .await
     }
-}
-
-fn unescape(part: &str) -> String {
-    let bytes = part.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let hex = (bytes[at] == b'%')
-            .then(|| part.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match hex {
-            Some(byte) => {
-                out.push(byte);
-                at += 3;
-            }
-            None => {
-                out.push(bytes[at]);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
