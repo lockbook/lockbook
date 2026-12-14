@@ -52,6 +52,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 .to_lazy();
             pending.promote().await?;
             tree.overwrite_document_hmac(&id, Some(hmac), Some(encrypted_size), &self.keychain)?;
+            tx.recheck(id);
             tx.end();
         }
 
@@ -160,6 +161,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 Some(encrypted_size),
                 &self.keychain,
             )?;
+            tx.recheck(target_id);
             tx.end();
         }
 

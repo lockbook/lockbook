@@ -8,6 +8,7 @@ pub mod activity;
 pub mod admin;
 pub mod billing;
 pub mod budget;
+pub mod cache;
 pub mod debug;
 pub mod documents;
 pub mod events;

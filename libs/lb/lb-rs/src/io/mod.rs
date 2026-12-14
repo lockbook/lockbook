@@ -17,6 +17,9 @@ use crate::model::file_metadata::Owner;
 use crate::model::signed_meta::SignedMeta;
 use crate::service::activity::DocEvent;
 use crate::service::budget::lock_budget;
+use crate::service::cache::{Cache, Recheck};
+use crate::service::events::EventSubs;
+use crate::service::keychain::Keychain;
 use crate::service::lb_id::LbID;
 use crate::service::lock_shame::lock_budget_destroyed;
 #[cfg(all(unix, not(target_os = "ios")))]
@@ -43,6 +46,7 @@ use uuid::Uuid;
 use web_time::{Duration, Instant};
 
 pub(crate) type LbDb = Arc<RwLock<CoreDb>>;
+pub type Seq = u64;
 // todo: limit visibility
 pub type CoreDb = Composite<CoreV5>;
 pub type MigrationResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -86,6 +90,21 @@ impl Schema for CoreV5 {
             &mut self.searched_files,
         ];
         views
+    }
+}
+
+impl CoreV5 {
+    pub(crate) fn files_seq(&self) -> Seq {
+        [
+            self.account.last_modified(),
+            self.root.last_modified(),
+            self.base_metadata.last_modified(),
+            self.local_metadata.last_modified(),
+            self.pub_key_lookup.last_modified(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or_default()
     }
 }
 
@@ -163,6 +182,10 @@ impl LbRO<'_> {
     pub fn db(&self) -> &CoreV5 {
         &self.guard.schema
     }
+
+    pub fn seq(&self) -> Seq {
+        self.guard.last_modified()
+    }
 }
 
 pub struct LbTx<'a> {
@@ -171,6 +194,11 @@ pub struct LbTx<'a> {
     #[cfg(all(unix, not(target_os = "ios")))]
     ipc: Option<&'a Ipc>,
     budget_start: Option<Instant>,
+    events: &'a EventSubs,
+    cache: &'a Cache,
+    keychain: &'a Keychain,
+    base_files_seq: Seq,
+    recheck: Recheck,
 }
 
 /// Called while the guard is still held, so the panic report is written before any waiter,
@@ -197,11 +225,23 @@ impl LbTx<'_> {
         &mut self.guard.schema
     }
 
-    pub fn end(mut self) {
-        self.flush().unwrap();
+    pub fn end(mut self) -> Seq {
+        self.flush().unwrap()
     }
 
-    fn flush(&mut self) -> DbResult<()> {
+    pub(crate) fn recheck(&mut self, id: Uuid) {
+        self.recheck.file(id);
+    }
+
+    pub(crate) fn recheck_tree(&mut self, id: Uuid) {
+        self.recheck.tree(id);
+    }
+
+    pub(crate) fn recheck_all(&mut self) {
+        self.recheck.all();
+    }
+
+    fn flush(&mut self) -> DbResult<Seq> {
         let tx = self.tx.take().unwrap();
         let seq_no = tx.seq_no;
         let committed_seq = tx.end_tx(&mut *self.guard)?;
@@ -212,7 +252,15 @@ impl LbTx<'_> {
                 ipc.notify_peers();
             }
         }
-        Ok(())
+        self.events.advance(committed_seq);
+        self.cache.after_commit(
+            &self.guard.schema,
+            self.keychain,
+            self.base_files_seq,
+            committed_seq,
+            std::mem::take(&mut self.recheck),
+        );
+        Ok(committed_seq)
     }
 }
 
@@ -275,7 +323,9 @@ impl<S, D> Lb<S, D> {
         if let Some(bytes) = guard.log_mut().take_incomplete_write() {
             error!(bytes, "discarded an incomplete database write");
         }
+        self.events.advance(guard.last_modified());
         self.notify_catch_up(&guard.schema, previous_seq).await;
+        let base_files_seq = guard.schema.files_seq();
 
         LbTx {
             guard,
@@ -283,6 +333,11 @@ impl<S, D> Lb<S, D> {
             #[cfg(all(unix, not(target_os = "ios")))]
             ipc: self.ipc.as_deref(),
             budget_start,
+            events: &self.events,
+            cache: &self.cache,
+            keychain: &self.keychain,
+            base_files_seq,
+            recheck: Recheck::default(),
         }
     }
 }
