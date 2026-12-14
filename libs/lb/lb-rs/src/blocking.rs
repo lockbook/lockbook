@@ -18,14 +18,16 @@ use crate::model::file::{File, FileColor, ShareMode};
 use crate::model::file_metadata::{DocumentHmac, FileType};
 use crate::model::path_ops::Filter;
 
+use crate::service::cache::Files;
 use crate::service::events::Event;
 use crate::service::import_export::{Existing, ExportFileInfo, ImportPlan, ImportStatus};
 use crate::service::live_doc::{LiveDoc, Wake};
 use crate::service::usage::{UsageEntry, UsageMetrics};
 use crate::subscribers::status::Status;
 
+use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
-use {std::sync::Arc, tokio::runtime::Runtime};
+use tokio::runtime::Runtime;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::service::debug::DebugInfo;
@@ -245,6 +247,14 @@ impl Lb {
 
     pub fn list_metadatas(&self) -> LbResult<Vec<File>> {
         self.block_on(self.lb.list_metadatas())
+    }
+
+    pub fn files(&self) -> LbResult<Arc<Files>> {
+        self.block_on(self.lb.files())
+    }
+
+    pub fn cached_files(&self) -> Option<Arc<Files>> {
+        self.lb.cached_files()
     }
 
     pub fn rename_file(&self, id: &Uuid, new_name: &str) -> LbResult<()> {

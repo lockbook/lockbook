@@ -1892,7 +1892,7 @@ impl Workspace {
         loop {
             match self.lb_rx.try_recv() {
                 Ok(evt) => match evt {
-                    Event::DocumentWritten(id, actor) => {
+                    Event::DocumentWritten(id, actor, _) => {
                         self.images.reload(id);
                         self.card_previews.remove(&id);
                         let event_origin = match actor {
@@ -1921,7 +1921,7 @@ impl Workspace {
                             });
                         }
                     }
-                    Event::IpcChangesApplied => {
+                    Event::IpcChangesApplied(_) => {
                         self.images.reload_files();
                         self.card_previews.clear();
                         for session in &self.tab_strip {

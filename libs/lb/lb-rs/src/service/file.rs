@@ -51,6 +51,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         let ui_file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
 
+        tx.recheck(id);
         tx.end();
 
         self.events.meta_changed(Actor::User(None));
@@ -81,6 +82,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         )?;
         let ui_file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
 
+        tx.recheck(id);
         tx.end();
 
         self.events.meta_changed(Actor::User(None));
@@ -152,10 +154,11 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             .to_staged(&mut db.local_metadata)
             .to_lazy();
 
-        let id = &tree.linked_by(id)?.unwrap_or(*id);
+        let target = tree.linked_by(id)?.unwrap_or(*id);
 
-        tree.rename(id, new_name, &self.keychain)?;
+        tree.rename(&target, new_name, &self.keychain)?;
 
+        tx.recheck(*id);
         tx.end();
 
         self.events.meta_changed(Actor::User(None));
@@ -172,9 +175,10 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             .to_staged(&mut db.local_metadata)
             .to_lazy();
 
-        let id = &tree.linked_by(id)?.unwrap_or(*id);
+        let target = tree.linked_by(id)?.unwrap_or(*id);
 
-        tree.move_file(id, new_parent, &self.keychain)?;
+        tree.move_file(&target, new_parent, &self.keychain)?;
+        tx.recheck_tree(*id);
         tx.end();
 
         self.events.meta_changed(Actor::User(None));
@@ -214,10 +218,11 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             .to_staged(&mut db.local_metadata)
             .to_lazy();
 
-        let id = &tree.linked_by(id)?.unwrap_or(*id);
+        let target = tree.linked_by(id)?.unwrap_or(*id);
 
-        tree.delete(id, &self.keychain)?;
+        tree.delete(&target, &self.keychain)?;
 
+        tx.recheck_tree(*id);
         tx.end();
 
         self.events.meta_changed(Actor::User(None));
@@ -234,10 +239,11 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             .to_staged(&mut db.local_metadata)
             .to_lazy();
 
-        let id = &tree.linked_by(id)?.unwrap_or(*id);
+        let target = tree.linked_by(id)?.unwrap_or(*id);
 
-        tree.set_color(id, color, &self.keychain)?;
+        tree.set_color(&target, color, &self.keychain)?;
 
+        tx.recheck(*id);
         tx.end();
 
         self.events.meta_changed(Actor::User(None));
@@ -254,10 +260,11 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             .to_staged(&mut db.local_metadata)
             .to_lazy();
 
-        let id = &tree.linked_by(id)?.unwrap_or(*id);
+        let target = tree.linked_by(id)?.unwrap_or(*id);
 
-        tree.set_archived(id, archived, &self.keychain)?;
+        tree.set_archived(&target, archived, &self.keychain)?;
 
+        tx.recheck(*id);
         tx.end();
 
         self.events.meta_changed(Actor::User(None));

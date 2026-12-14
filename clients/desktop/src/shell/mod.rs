@@ -1391,7 +1391,7 @@ impl ShellApp {
         loop {
             match rx.try_recv() {
                 Ok(Event::StatusUpdated) => status_updated = true,
-                Ok(Event::DocumentWritten(id, actor)) => docs_written.push((id, actor)),
+                Ok(Event::DocumentWritten(id, actor, _)) => docs_written.push((id, actor)),
                 Ok(_) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(_) => {

@@ -442,7 +442,7 @@ impl FileCache {
             let mut events = lb.subscribe();
             while let Some(event) = next_event(&mut events, &mut stopped) {
                 match event {
-                    Ok(Event::MetadataChanged(_) | Event::IpcChangesApplied)
+                    Ok(Event::MetadataChanged(..) | Event::IpcChangesApplied(_))
                     | Err(RecvError::Lagged(_)) => {
                         let cache = FileCache::new(&lb);
                         let Some(files) = weak.upgrade() else { return };

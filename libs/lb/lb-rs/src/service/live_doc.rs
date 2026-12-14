@@ -272,7 +272,7 @@ mod task {
                         None => return,
                     },
                     event = events.recv() => match event {
-                        Ok(Event::DocumentWritten(id, actor))
+                        Ok(Event::DocumentWritten(id, actor, _))
                             if id == self.id && actor != Actor::User(Some(self.device)) =>
                         {
                             self.refresh();
@@ -280,7 +280,7 @@ mod task {
                                 self.sync.notify_one();
                             }
                         }
-                        Ok(Event::IpcChangesApplied) | Err(RecvError::Lagged(_)) => self.refresh(),
+                        Ok(Event::IpcChangesApplied(_)) | Err(RecvError::Lagged(_)) => self.refresh(),
                         Err(RecvError::Closed) => return,
                         Ok(_) => {}
                     },
