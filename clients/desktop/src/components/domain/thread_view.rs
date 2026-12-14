@@ -50,7 +50,6 @@ use crate::components::ds::{
 use crate::components::{STROKE_HAIRLINE, phosphor};
 use crate::shell::action::Action;
 
-const MAX_COLUMN_W: f32 = 720.0;
 const EDGE_PAD: f32 = 20.0;
 const TURN_GAP: f32 = 42.0;
 const PROMPT_META_GAP: f32 = 5.0;
@@ -304,7 +303,9 @@ enum PickerAction {
 }
 
 fn thread_column_metrics(ctx: &egui::Context, rect: Rect, column_pref: f32) -> (f32, f32) {
-    let max_col = column_pref.clamp(560.0, MAX_COLUMN_W);
+    // Match Desktop's `Text width` setting (Narrow 600 / Medium 900 / Wide 1200)
+    // alongside Markdown, Folder, Activity, and File History views.
+    let max_col = column_pref.max(320.0);
     let col_w = (rect.width() - EDGE_PAD * 2.0).clamp(240.0, max_col);
     let col_left = ds::kit::space::stable_centered_column_x(
         ds::kit::space::stable_content_center_x(ctx),
@@ -5242,5 +5243,23 @@ mod tests {
             &format!("Codex asks to run `echo {}`", "word ".repeat(80)),
             420.0,
         ));
+    }
+
+    #[test]
+    fn thread_column_metrics_respects_narrow_medium_and_wide_settings() {
+        let ctx = egui::Context::default();
+        let wide_canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 900.0));
+
+        let (_, w_narrow) = thread_column_metrics(&ctx, wide_canvas, 600.0);
+        let (_, w_medium) = thread_column_metrics(&ctx, wide_canvas, 900.0);
+        let (_, w_wide) = thread_column_metrics(&ctx, wide_canvas, 1200.0);
+
+        assert_eq!(w_narrow, 600.0);
+        assert_eq!(w_medium, 900.0);
+        assert_eq!(w_wide, 1200.0);
+
+        let tight_canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 900.0));
+        let (_, w_clamped) = thread_column_metrics(&ctx, tight_canvas, 1200.0);
+        assert_eq!(w_clamped, 800.0 - EDGE_PAD * 2.0);
     }
 }

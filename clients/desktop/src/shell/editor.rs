@@ -353,7 +353,7 @@ pub fn show(
             .session
             .ready()
             .map(|r| r.workspace.cfg.get_column_width())
-            .unwrap_or(720.0);
+            .unwrap_or(900.0);
         let current_user = app
             .session
             .ready()
