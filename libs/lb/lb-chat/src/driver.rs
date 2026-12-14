@@ -36,7 +36,15 @@ type Commands = UnboundedReceiver<Command>;
 type Ended = (Outcome, Option<String>, Option<EndReason>);
 
 pub fn host(
-    lb: &Lb, thread: Uuid, device: &str, commands: Commands, mut on_event: impl FnMut(Event),
+    lb: &Lb, thread: Uuid, device: &str, commands: Commands, on_event: impl FnMut(Event),
+) -> Result<(), String> {
+    let tools = Box::new(VaultTools::new(lb.clone(), thread));
+    host_with_tools(lb, thread, device, tools, commands, on_event)
+}
+
+pub fn host_with_tools(
+    lb: &Lb, thread: Uuid, device: &str, tools: Box<dyn Tools>, commands: Commands,
+    mut on_event: impl FnMut(Event),
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -66,8 +74,7 @@ pub fn host(
         provider: Box::new(|model, effort| Provider::resolve(lb, model, effort)),
     };
     let store = LbStore::new(lb.clone(), thread, &rt);
-    let tools = VaultTools::new(lb.clone(), thread);
-    let mut worker = Worker::new(&rt, Box::new(store), Box::new(tools), config, &mut on_event);
+    let mut worker = Worker::new(&rt, Box::new(store), tools, config, &mut on_event);
     let hosted = worker.run(commands);
     if worker.wrote {
         let _ = rt.block_on(lb_thread::push(core, thread));

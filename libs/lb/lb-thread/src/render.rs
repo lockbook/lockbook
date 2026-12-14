@@ -47,6 +47,7 @@ pub fn items(line: &Line) -> Vec<Item> {
         | Body::Session { .. }
         | Body::Delivered { .. }
         | Body::Rewind { .. }
+        | Body::Grant { .. }
         | Body::Task { .. }
         | Body::Anchor { .. }
         | Body::Message { .. }

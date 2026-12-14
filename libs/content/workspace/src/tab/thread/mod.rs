@@ -117,6 +117,7 @@ use crate::workspace::{ThreadPrefs, WsPersistentStore};
 pub mod supervisor;
 use supervisor::RunConfig;
 pub use supervisor::ThreadSupervisor;
+pub(crate) mod tools;
 
 #[cfg(test)]
 mod tests;

@@ -274,14 +274,16 @@ impl ThreadSupervisor {
         if cfg.harness == Harness::Lockbook {
             let core = self.core.clone();
             let device = cfg.device.clone();
+            let tools = Box::new(super::tools::ThreadTools::new(core.clone(), id));
             std::thread::spawn(move || {
                 let said = |ran: HostRan| {
                     let _ = tx.send(ran);
                     ctx.request_repaint();
                 };
-                let result = lb_chat::host(&core, id, &device, taken, |event| {
-                    said(HostRan::Event(Box::new(event)))
-                });
+                let result =
+                    lb_chat::host_with_tools(&core, id, &device, tools, taken, |event| {
+                        said(HostRan::Event(Box::new(event)))
+                    });
                 said(HostRan::Done(result));
             });
             return LiveHost { commands, rx, open: HashSet::new(), pending_sends: 0 };
