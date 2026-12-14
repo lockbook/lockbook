@@ -123,7 +123,9 @@ def run(record, turn, client, text):
                      {"step": "answer", "status": "inProgress"}])
 
     command = "c-" + turn
-    script = "git status --short"
+    script = "echo first\necho second" if "multiline" in words else "git status --short"
+    if "long" in words:
+        script = "echo " + "word " * 100 + "end of command"
     actions = [{"type": "unknown", "command": script}]
     ran = {"type": "commandExecution", "id": command, "command": f"/bin/zsh -lc '{script}'",
            "cwd": record["cwd"], "processId": None, "source": "agent",
@@ -279,6 +281,8 @@ def handle(method, params):
         if params.get("model"):
             record["model"] = params["model"]
         return {"thread": described(record), "model": record["model"]}
+    if method == "turn/start" and told(params) == "refuse":
+        raise LookupError("turn rejected")
     if method == "turn/start":
         record = load(params["threadId"])
         with changed:

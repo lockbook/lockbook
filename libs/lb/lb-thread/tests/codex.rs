@@ -418,7 +418,7 @@ async fn approved(allow: bool) -> Option<(Buffer, Vec<Event>)> {
         commands.send(message("approve")).unwrap();
         let approvals = asked(&mut events).await;
         let [approval] = &approvals[..] else { panic!("one approval: {approvals:?}") };
-        assert_eq!(approval.asks, "run `git status --short`");
+        assert_eq!(approval.asks, "run `/bin/zsh -lc 'git status --short'`");
         assert_eq!(approval.reason.as_deref(), Some("it needs the network"));
         let approval = approval.id.clone();
         commands.send(Command::Approve { approval, allow }).unwrap();

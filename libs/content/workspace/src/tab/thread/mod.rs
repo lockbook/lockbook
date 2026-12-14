@@ -75,7 +75,7 @@ pub struct Thread {
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
     asking: Option<Asking>,
-    approvals: Vec<Approval>,
+    reviewing: Option<String>,
     pub composer: MdEdit,
     text_rect: Rect,
     reported: (usize, u64),
@@ -141,6 +141,8 @@ pub(crate) struct Run {
     open: HashSet<Uuid>,
     hosting: Option<JoinHandle<()>>,
     heard: Vec<Ran>,
+    // A parked run can still be waiting for an answer when its tab reopens.
+    approvals: Vec<Approval>,
     done: bool,
 }
 
@@ -271,7 +273,7 @@ impl Thread {
             rows: Vec::new(),
             tasks: Vec::new(),
             asking: None,
-            approvals: Vec::new(),
+            reviewing: None,
             composer,
             text_rect: Rect::NOTHING,
             reported: (0, 0),
@@ -699,7 +701,15 @@ impl Thread {
             said(Ran::Done(result));
         });
         let (open, heard) = (HashSet::new(), Vec::new());
-        Run { commands, rx, open, hosting: Some(hosting), heard, done: false }
+        Run {
+            commands,
+            rx,
+            open,
+            hosting: Some(hosting),
+            heard,
+            approvals: Vec::new(),
+            done: false,
+        }
     }
 
     fn tell(&self, command: Command) {
@@ -708,8 +718,13 @@ impl Thread {
         }
     }
 
+    fn approvals(&self) -> &[Approval] {
+        self.run.as_ref().map_or(&[], |run| &run.approvals)
+    }
+
     fn approve(&mut self, approval: &str, allow: bool) {
-        self.approvals.retain(|asked| asked.id != approval);
+        let Some(run) = &mut self.run else { return };
+        run.approvals.retain(|asked| asked.id != approval);
         self.tell(Command::Approve { approval: approval.to_string(), allow });
     }
 
@@ -781,7 +796,7 @@ impl Thread {
                         lines.push(line);
                     }
                     Event::Writing(writing) => self.writing = Some(writing),
-                    Event::Approvals(approvals) => self.approvals = approvals,
+                    Event::Approvals(approvals) => run.approvals = approvals,
                     Event::Process(_) => {}
                 },
                 Ran::Done(result) => done = Some(result),
@@ -791,7 +806,7 @@ impl Thread {
         if let Some(result) = done {
             self.run = None;
             self.writing = None;
-            self.approvals.clear();
+            self.reviewing = None;
             self.error = result.err().or(self.error.take());
             let unsent: Vec<String> = self.sending.drain(..).map(|row| row.view.prompt).collect();
             if !unsent.is_empty() && self.draft().is_empty() {
