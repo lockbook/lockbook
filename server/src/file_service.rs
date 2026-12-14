@@ -35,12 +35,6 @@ where
     ) -> Result<(), ServerError<UpsertError>> {
         let req_owner = Owner(context.public_key);
         let UpsertRequestV2 { updates } = context.request;
-        if updates
-            .iter()
-            .any(|update| self.config.features.refuses(&update.new))
-        {
-            return Err(ClientError(UpsertError::DiffMalformed));
-        }
 
         let mut prior_deleted = HashSet::new();
         let mut current_deleted = HashSet::new();
@@ -48,6 +42,14 @@ where
         let mut lock = self.index_db.lock().await;
         let mut tx = ServerTx::begin(&mut lock)?;
         let db = &mut *tx;
+
+        let admin = Self::is_admin(db, &req_owner.0, &self.config.admin.admins)?;
+        if updates
+            .iter()
+            .any(|update| self.config.features.refuses(&update.new, admin))
+        {
+            return Err(ClientError(UpsertError::DiffMalformed));
+        }
 
         // fail fast on things like access control
         let mut tree = ServerTree::new(
@@ -190,7 +192,7 @@ where
         let ChangeDocRequestV2 { diff, new_content } = context.request;
 
         // Validate Diff
-        if diff.diff() != vec![Diff::Hmac] || self.config.features.refuses(&diff.new) {
+        if diff.diff() != vec![Diff::Hmac] || self.config.features.refuses(&diff.new, false) {
             return Err(ClientError(DiffMalformed));
         }
 
@@ -486,6 +488,7 @@ where
         let mut guard = self.index_db.lock().await;
         let mut tx = ServerTx::begin(&mut guard)?;
         let db = &mut *tx;
+        let admin = Self::is_admin(db, &owner.0, &self.config.admin.admins)?;
 
         let tree = ServerTree::new(
             owner,
@@ -519,6 +522,7 @@ where
                 .all_files()?
                 .into_iter()
                 .filter(|meta| result_ids.contains(meta.id()))
+                .filter(|meta| !self.config.features.refuses(&meta.file, admin))
                 .map(|meta| meta.file.clone())
                 .collect(),
         })

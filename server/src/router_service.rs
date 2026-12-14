@@ -357,33 +357,65 @@ where
         .or(core_req(server_state, ServerState::admin_rebuild_index))
         .or(core_req(server_state, ServerState::admin_set_user_tier))
         .or(core_req(server_state, ServerState::admin_sync_stripe))
-        .or(doc_events(server_state.config.clone(), server_state.doc_events.clone()))
+        .or(doc_events(server_state))
         .map(warp::Reply::into_response)
         .boxed()
 }
 
-fn doc_events(
-    config: Config, hub: crate::doc_events::DocEvents,
-) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
+fn doc_events<S, A, G, D>(
+    server_state: &Arc<ServerState<S, A, G, D>>,
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
+where
+    S: StripeClient,
+    A: AppStoreClient,
+    G: GooglePlayClient,
+    D: DocumentService,
+{
+    let state = server_state.clone();
     method(DocEventsRequest::METHOD)
         .and(warp::path(&DocEventsRequest::ROUTE[1..]))
         .and(warp::any().map(get_time))
         .and(warp::body::bytes())
         .and(warp::header::optional::<String>("Accept-Version"))
         .and(warp::header::optional::<String>(WIRE_FORMAT_HEADER))
-        .map(move |time: Timestamp, body: Bytes, version: Option<String>, wire: Option<String>| {
-            let wire = WireFormat::from_header(wire.as_deref());
-            match deserialize_and_check::<DocEventsRequest>(&config, body, &version, wire, time) {
-                Ok(request) => {
-                    let events = hub.subscribe(Owner(request.signed_request.public_key));
-                    let events = events.map(|event| warp::sse::Event::default().json_data(event));
-                    let reply = warp::sse::reply(warp::sse::keep_alive().stream(events));
-                    warp::Reply::into_response(reply)
+        .then(move |time: Timestamp, body: Bytes, version: Option<String>, wire: Option<String>| {
+            let state = state.clone();
+            async move {
+                let wire = WireFormat::from_header(wire.as_deref());
+                let request = match deserialize_and_check::<DocEventsRequest>(
+                    &state.config,
+                    body,
+                    &version,
+                    wire,
+                    time,
+                ) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        warn!("doc events request rejected: {:?}", err);
+                        return respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST);
+                    }
+                };
+                let pk = request.signed_request.public_key;
+                match state.may_use_v3(&pk).await {
+                    Ok(()) => {}
+                    Err(ServerError::ClientError(e)) => {
+                        let err = ErrorWrapper::Endpoint(e);
+                        return respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST);
+                    }
+                    Err(ServerError::InternalError(e)) => {
+                        error!("internal: {e}");
+                        let err = ErrorWrapper::<DocLogError>::InternalError;
+                        return respond::<(), _>(
+                            wire,
+                            &Err(err),
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        );
+                    }
                 }
-                Err(err) => {
-                    warn!("doc events request rejected: {:?}", err);
-                    respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST)
-                }
+                let events = state.doc_events.subscribe(Owner(pk));
+                let events = events.map(|event| warp::sse::Event::default().json_data(event));
+                let reply = warp::sse::reply(warp::sse::keep_alive().stream(events));
+                warp::Reply::into_response(reply)
             }
         })
         .boxed()

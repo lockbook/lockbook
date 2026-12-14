@@ -30,12 +30,24 @@ where
     G: GooglePlayClient,
     D: DocumentService,
 {
+    pub async fn may_use_v3(&self, requester: &pubkey::PublicKey) -> DocResult<()> {
+        if !self.config.features.v3_admins_only {
+            return Ok(());
+        }
+        let mut lock = self.index_db.lock().await;
+        let tx = ServerTx::begin(&mut lock)?;
+        if !Self::is_admin(&tx, requester, &self.config.admin.admins)? {
+            return Err(ClientError(DocLogError::NotPermissioned));
+        }
+        Ok(())
+    }
+
     async fn can_access(&self, requester: Owner, id: Uuid, write: bool) -> DocResult<()> {
         let mut lock = self.index_db.lock().await;
         let mut tx = ServerTx::begin(&mut lock)?;
         let db = &mut *tx;
         let admins = &self.config.admin.admins;
-        if self.config.features.doc_logs_admins_only && !Self::is_admin(db, &requester.0, admins)? {
+        if self.config.features.v3_admins_only && !Self::is_admin(db, &requester.0, admins)? {
             return Err(ClientError(DocLogError::NotPermissioned));
         }
         let meta_exists = db.metas.get(&id).is_some();

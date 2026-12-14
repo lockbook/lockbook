@@ -77,7 +77,7 @@ where
         if !root.is_root()
             || root.owner() != owner
             || pubkey::verify(&request.public_key, root, 0, 0, signed_at).is_err()
-            || self.config.features.refuses(root)
+            || self.config.features.refuses(root, false)
         {
             return Err(ClientError(RootInvalid));
         }

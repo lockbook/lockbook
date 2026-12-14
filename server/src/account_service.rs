@@ -56,7 +56,7 @@ where
             return Err(ClientError(NewAccountError::Disabled));
         }
 
-        if self.config.features.refuses(&request.root_folder) {
+        if self.config.features.refuses(&request.root_folder, false) {
             return Err(internal!("new account root is V2 metadata"));
         }
 
