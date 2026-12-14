@@ -24,8 +24,8 @@ use egui::{
 use lb::Uuid;
 use workspace_rs::tab::markdown_editor::CommentSpanHighlight;
 use workspace_rs::tab::thread::{
-    EFFORTS, Harness, Host, Outcome, PERMISSIONS, Part, Row, State, Step, TaskView, Thread, Tool,
-    ToolPictures, TurnView, Writing, duration, model_name,
+    Approval, Asking, Harness, Host, Outcome, PERMISSIONS, Part, Row, State, Step, TaskView,
+    Thread, Tool, ToolPictures, TurnView, Writing, duration, model_name,
 };
 use workspace_rs::tab::{
     ClipContent, Event as TabEvent, ExtendedInput as _, ExtendedOutput as _, TextFragmentSpec,
@@ -82,6 +82,7 @@ const ERR_STRIP_H: f32 = 44.0;
 const QUEUE_STRIP_H: f32 = 30.0;
 const EDIT_STRIP_H: f32 = 30.0;
 const TASK_STRIP_H: f32 = 30.0;
+const APPROVAL_STRIP_H: f32 = 40.0;
 const TOOL_DETAIL_MAX_LINES: usize = 10;
 const TOOL_PICTURE_MAX_H: f32 = 280.0;
 const STAGED_CHIP_H: f32 = 30.0;
@@ -182,6 +183,41 @@ fn extra_strips_height(is_editing: bool, running_tasks: usize, has_base_strips: 
     h
 }
 
+/// Additional vertical strip height above the composer dock for pending MCP access
+/// requests and harness (Codex) approval cards.
+fn approval_strips_height(has_asking: bool, approval_count: usize, has_other_strips: bool) -> f32 {
+    let total = usize::from(has_asking) + approval_count;
+    if total == 0 {
+        return 0.0;
+    }
+    let mut h = total as f32 * APPROVAL_STRIP_H + (total - 1) as f32 * NOTE_GAP;
+    if has_other_strips {
+        h += NOTE_GAP;
+    }
+    h
+}
+
+/// True when an approval command/request must open the full review card instead of allowing
+/// directly from a single-line preview (multi-line or wider than the available strip width).
+fn approval_needs_review(ctx: &egui::Context, ds: &DesktopDs, text: &str, max_w: f32) -> bool {
+    if max_w <= 0.0 || text.contains(['\n', '\r']) {
+        return true;
+    }
+    let (_, m) = prepare_custom(
+        ctx,
+        text,
+        TextRole::Caption.size(),
+        TextRole::Caption.line_height(),
+        Weight::Regular,
+        ds.cs.neutral.text_high(),
+        f32::INFINITY,
+        1,
+        false,
+        false,
+    );
+    m.box_rect.width() > max_w
+}
+
 /// Resolve open range-anchored comments (plus any active draft) for one turn's prompt or answer.
 fn build_comment_spans(
     text: &str, turn_threads: &[CommentThread], draft: Option<&CommentAnchor>,
@@ -258,13 +294,13 @@ fn status_strips_layout(
 /// Room the folder chip leaves for the harness, model and thinking chips that follow it.
 const PICKER_CHIPS_AFTER_FOLDER: f32 = 300.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum PickerAction {
     Folder,
     Harness(Harness),
     Permission(Option<&'static str>),
-    Model(Option<&'static str>),
-    Effort(Option<&'static str>),
+    Model(Option<String>),
+    Effort(Option<String>),
 }
 
 fn thread_column_metrics(ctx: &egui::Context, rect: Rect, column_pref: f32) -> (f32, f32) {
@@ -570,8 +606,9 @@ pub fn show(
     let composer_id = thread.salt.with("ds_thread_composer");
     let comment_owns_focus = comments_state.composer_has_focus(ui.ctx())
         || comments_state.composer_focus_requested;
+    let reviewing_approval = thread.reviewing().is_some();
     let mut send_pressed = false;
-    if !thread.embedded && !elsewhere {
+    if !thread.embedded && !elsewhere && !reviewing_approval {
         if std::mem::take(&mut comments_state.thread_composer_focus_requested) {
             ui.memory_mut(|m| m.request_focus(composer_id));
         } else if !comment_owns_focus
@@ -658,6 +695,8 @@ pub fn show(
         .cloned()
         .collect();
     let is_editing = thread.editing().is_some();
+    let has_asking = thread.asking().is_some();
+    let approval_count = thread.approvals().len();
     let base_strips = status_strips_layout(
         rect.top(),
         dock_rect.top(),
@@ -665,7 +704,12 @@ pub fn show(
         thread.queue().len(),
     );
     let extra_h = extra_strips_height(is_editing, running_tasks.len(), base_strips.strips_h > 0.0);
-    let strips_h = base_strips.strips_h + extra_h;
+    let approval_h = approval_strips_height(
+        has_asking,
+        approval_count,
+        base_strips.strips_h > 0.0 || extra_h > 0.0,
+    );
+    let strips_h = base_strips.strips_h + extra_h + approval_h;
     let strips_top = if strips_h > 0.0 {
         dock_rect.top() - QUEUED_DOCK_GAP - strips_h
     } else {
@@ -803,6 +847,7 @@ pub fn show(
                                 .cloned();
                             let salt = thread.salt.with(row_id);
                             let agent = thread.harness().label();
+                            let supports_queue_controls = thread.supports_queue_controls();
                             let is_comment_active = active_comment_turn == Some(row_id);
                             let can_edit = !elsewhere && thread.can_edit_turn(row_id, now_ms);
                             let is_editing_this = editing_turn == Some(row_id);
@@ -834,6 +879,7 @@ pub fn show(
                                     writing.as_ref(),
                                     following,
                                     elsewhere,
+                                    supports_queue_controls,
                                     can_edit,
                                     is_editing_this,
                                     is_bookmarked,
@@ -1054,6 +1100,11 @@ pub fn show(
         }
     }
 
+    // 6. Full-command `S3` DS review modal when reviewing an elided or multi-line approval.
+    if thread.reviewing().is_some() {
+        paint_approval_review_modal(ui, ds, thread, rect);
+    }
+
     output
 }
 
@@ -1223,9 +1274,9 @@ fn paint_empty_state(
 #[allow(clippy::too_many_arguments)]
 fn paint_turn(
     ui: &mut Ui, ds: &DesktopDs, row: &mut Row, pictures: &ToolPictures, state: State,
-    writing: Option<&Writing>, following: bool, elsewhere: bool, can_edit: bool,
-    is_editing_this: bool, is_bookmarked: bool, now_ms: i64, now_s: f64, col_w: f32, salt: Id,
-    agent: &str, is_comment_active: bool, turn_threads: &[CommentThread],
+    writing: Option<&Writing>, following: bool, elsewhere: bool, supports_queue_controls: bool,
+    can_edit: bool, is_editing_this: bool, is_bookmarked: bool, now_ms: i64, now_s: f64, col_w: f32,
+    salt: Id, agent: &str, is_comment_active: bool, turn_threads: &[CommentThread],
     turn_draft: Option<&CommentAnchor>, focused_comment_thread: Option<Uuid>,
     arrival_state: Option<&(f32, Option<TextFragmentSpec>)>,
     reveal_spec: Option<&TextFragmentSpec>,
@@ -1507,7 +1558,7 @@ fn paint_turn(
         }
 
         // Queued turn controls directly under the prompt plate (`QUEUED · Send now · Remove`)
-        if queued {
+        if queued && supports_queue_controls {
             ui.add_space(6.0);
             let (qr, _) = ui.allocate_exact_size(vec2(col_w, 22.0), Sense::hover());
             let qcy = qr.center().y;
@@ -2800,6 +2851,52 @@ fn paint_status_strips(
         y += ERR_STRIP_H + NOTE_GAP;
     }
 
+    // 1b. MCP vault folder access request card (`request_access`)
+    if let Some(Asking { path, reason, write }) = thread.asking().cloned() {
+        let how = if write { "read and write in" } else { "read" };
+        let text = format!("Lockbook asks to {how} {path}: {reason}");
+        let card_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, APPROVAL_STRIP_H));
+        if let Some(decision) = paint_approval_card(
+            ui,
+            ds,
+            card_r,
+            thread.salt.with("ds_access_ask"),
+            "ACCESS",
+            &text,
+            false,
+        ) {
+            thread.answer_access(decision == ApprovalAction::Allow);
+        }
+        y += APPROVAL_STRIP_H + NOTE_GAP;
+    }
+
+    // 1c. Harness approval cards (Codex command/file-write approvals)
+    let agent_label = thread.harness().label();
+    let pending_approvals: Vec<Approval> = thread.approvals().to_vec();
+    for approval in pending_approvals {
+        let text = match &approval.reason {
+            Some(reason) => format!("{agent_label} asks to {}: {reason}", approval.asks),
+            None => format!("{agent_label} asks to {}", approval.asks),
+        };
+        let card_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, APPROVAL_STRIP_H));
+        if let Some(action) = paint_approval_card(
+            ui,
+            ds,
+            card_r,
+            thread.salt.with(("ds_approval", &approval.id)),
+            "APPROVAL",
+            &text,
+            true,
+        ) {
+            match action {
+                ApprovalAction::Allow => thread.approve(&approval.id, true),
+                ApprovalAction::Deny => thread.approve(&approval.id, false),
+                ApprovalAction::Review => thread.set_reviewing(Some(approval.id)),
+            }
+        }
+        y += APPROVAL_STRIP_H + NOTE_GAP;
+    }
+
     // 2. Active edit-rewind strip
     if thread.editing().is_some() {
         let row_r = Rect::from_min_size(pos2(rect.left(), y), vec2(w, EDIT_STRIP_H));
@@ -3090,6 +3187,299 @@ fn clean_queued_preview(msg: &str) -> String {
         .join(" ")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalAction {
+    Allow,
+    Deny,
+    Review,
+}
+
+/// Design-System `S3` approval / access request card above the thread composer dock.
+/// When `enforce_review` is true, multi-line or truncated commands present `Review…`
+/// instead of `Allow` so the user always inspects the full command before allowing it.
+fn paint_approval_card(
+    ui: &mut Ui, ds: &DesktopDs, rect: Rect, salt: Id, badge: &str, text: &str,
+    enforce_review: bool,
+) -> Option<ApprovalAction> {
+    let el = ds.el();
+    let rad = el.corner.control_radius(rect.height());
+    let cr = CornerRadius::same(rad.round() as u8);
+    el.surface.paint_shadow(ui.painter(), rect, rad, &ds.cs);
+    ui.painter()
+        .rect_filled(rect, cr, el.surface.card_fill(&ds.cs));
+    ui.painter().rect_stroke(
+        rect,
+        cr,
+        Stroke::new(STROKE_HAIRLINE, ds.cs.accent().border_subtle()),
+        StrokeKind::Inside,
+    );
+    // Crisp 2.5px accent left rail.
+    let rail = Rect::from_min_max(
+        pos2(rect.left() + 1.0, rect.top() + 5.0),
+        pos2(rect.left() + 3.5, rect.bottom() - 5.0),
+    );
+    ui.painter()
+        .rect_filled(rail, CornerRadius::same(2), ds.cs.accent().solid());
+
+    let cy = rect.center().y;
+    let (k_sh, k_m) = prepare_custom(
+        ui.ctx(),
+        badge,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
+        Weight::Strong,
+        ds.cs.accent().text_low(),
+        84.0,
+        1,
+        false,
+        false,
+    );
+    let kw = k_m.box_rect.width() + 10.0;
+    let kr = Rect::from_center_size(pos2(rect.left() + 12.0 + kw * 0.5, cy), vec2(kw, 18.0));
+    ui.painter()
+        .rect_filled(kr, CornerRadius::same(4), ds.cs.accent().ui_bg());
+    paint_on_baseline(ui.painter(), k_sh, k_m, kr.left() + 5.0, cy + k_m.ascender_h * 0.5);
+
+    // Reserve room for DS `Deny` + `Allow`/`Review…` compact buttons on the right.
+    let buttons_w = 156.0;
+    let msg_left = kr.right() + 10.0;
+    let msg_w = (rect.right() - buttons_w - 10.0 - msg_left).max(0.0);
+    let needs_review = enforce_review && approval_needs_review(ui.ctx(), ds, text, msg_w);
+    let positive_label = if needs_review { "Review…" } else { "Allow" };
+
+    let mut action = None;
+    let btn_r = Rect::from_min_max(
+        pos2((rect.right() - buttons_w).max(msg_left), rect.top() + 5.0),
+        pos2(rect.right() - 8.0, rect.bottom() - 5.0),
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(btn_r), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+            let allow_resp = Button::primary(&ds.cs, positive_label)
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(SurfaceGround::Chrome)
+                .id(salt.with(("allow", positive_label)))
+                .show(ui);
+            if allow_resp.clicked() {
+                action = Some(if needs_review {
+                    ApprovalAction::Review
+                } else {
+                    ApprovalAction::Allow
+                });
+            }
+            let deny_resp = Button::secondary(&ds.cs, "Deny")
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(SurfaceGround::Chrome)
+                .id(salt.with("deny"))
+                .show(ui);
+            if deny_resp.clicked() {
+                action = Some(ApprovalAction::Deny);
+            }
+        });
+    });
+
+    if msg_w > 12.0 {
+        let flat = text.replace(['\r', '\n'], " ");
+        let (m_sh, m_m) = prepare_custom(
+            ui.ctx(),
+            &flat,
+            TextRole::Caption.size(),
+            TextRole::Caption.line_height(),
+            Weight::Regular,
+            ds.cs.neutral.text_high(),
+            msg_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(ui.painter(), m_sh, m_m, msg_left, cy + m_m.ascender_h * 0.5);
+        if !needs_review {
+            let text_r = Rect::from_min_size(pos2(msg_left, rect.top() + 4.0), vec2(msg_w, rect.height() - 8.0));
+            let resp = ui.interact(text_r, salt.with("text_tip"), Sense::hover());
+            if resp.hovered() {
+                ds::show_tooltip(ui.ctx(), ds, &resp, text, None);
+            }
+        }
+    }
+
+    action
+}
+
+/// Design-System `S3` modal overlay showing the full command & reason before allowing a
+/// multi-line or truncated approval request.
+fn paint_approval_review_modal(ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, host_rect: Rect) {
+    let Some(review_id) = thread.reviewing().map(str::to_owned) else { return };
+    let Some(approval) = thread
+        .approvals()
+        .iter()
+        .find(|a| a.id == review_id)
+        .cloned()
+    else {
+        thread.set_reviewing(None);
+        return;
+    };
+
+    let agent = thread.harness().label();
+    let full_text = match &approval.reason {
+        Some(reason) => format!("{agent} asks to {}:\n\n{reason}", approval.asks),
+        None => format!("{agent} asks to {}", approval.asks),
+    };
+
+    let esc = ui.input_mut(|i| i.consume_key(Modifiers::NONE, egui::Key::Escape));
+    let mut decision: Option<bool> = None;
+    let mut dismissed = esc;
+
+    let screen = ui.ctx().content_rect();
+    let backdrop_rect = screen.union(host_rect);
+    let el = ds.el();
+
+    egui::Area::new(thread.salt.with(("ds_approval_review", &approval.id)))
+        .order(Order::Foreground)
+        .fixed_pos(backdrop_rect.min)
+        .show(ui.ctx(), |ui| {
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_rect.size(), Sense::click());
+            ui.painter()
+                .rect_filled(bg_r, CornerRadius::ZERO, Color32::from_black_alpha(110));
+
+            let modal_w = (host_rect.width() - 48.0).clamp(320.0, 620.0);
+            let modal_max_h = (host_rect.height() - 64.0).clamp(220.0, 520.0);
+            let header_h = 44.0;
+            let footer_h = 52.0;
+            let body_max_h = (modal_max_h - header_h - footer_h - 32.0).max(80.0);
+
+            let (body_sh, body_m) = prepare_custom(
+                ui.ctx(),
+                &full_text,
+                TextRole::Code.size(),
+                18.0,
+                Weight::Regular,
+                ds.cs.neutral.text_high(),
+                (modal_w - 48.0).max(120.0),
+                200,
+                true,
+                false,
+            );
+            let body_h = (body_m.box_rect.height() + 24.0).clamp(72.0, body_max_h);
+            let modal_h = header_h + body_h + footer_h + 24.0;
+            let modal_r = Rect::from_center_size(host_rect.center(), vec2(modal_w, modal_h));
+
+            let rad = el.corner.surface_radius();
+            let cr = CornerRadius::same(rad.round() as u8);
+            el.surface.paint_shadow(ui.painter(), modal_r, rad, &ds.cs);
+            ui.painter()
+                .rect_filled(modal_r, cr, el.surface.card_fill(&ds.cs));
+            ui.painter().rect_stroke(
+                modal_r,
+                cr,
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                StrokeKind::Inside,
+            );
+
+            // Swallow clicks inside the modal card; clicks on the backdrop dismiss.
+            let card_resp = ui.interact(
+                modal_r,
+                thread.salt.with("ds_approval_modal_card"),
+                Sense::click(),
+            );
+            if bg_resp.clicked() && !card_resp.hovered() {
+                dismissed = true;
+            }
+
+            // Header
+            let hdr_r = Rect::from_min_size(
+                pos2(modal_r.left() + 18.0, modal_r.top() + 14.0),
+                vec2(modal_w - 36.0, 24.0),
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(hdr_r), |ui| {
+                paint_role(
+                    ui,
+                    &ds.cs,
+                    TextRole::Heading,
+                    Ink::Primary,
+                    Some(Weight::Strong),
+                    &format!("Review {agent} request"),
+                    hdr_r.width(),
+                    1,
+                );
+            });
+
+            // Monospace scrollable code box
+            let code_r = Rect::from_min_size(
+                pos2(modal_r.left() + 18.0, modal_r.top() + header_h + 4.0),
+                vec2(modal_w - 36.0, body_h),
+            );
+            ui.painter()
+                .rect_filled(code_r, CornerRadius::same(8), ds.cs.neutral.subtle_bg());
+            ui.painter().rect_stroke(
+                code_r,
+                CornerRadius::same(8),
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                StrokeKind::Inside,
+            );
+            let inner_code = code_r.shrink2(vec2(12.0, 10.0));
+            ui.scope_builder(UiBuilder::new().max_rect(inner_code), |ui| {
+                ui.set_clip_rect(inner_code.intersect(ui.clip_rect()));
+                ScrollView::vertical(
+                    &ds.cs,
+                    ds.el(),
+                    thread.salt.with(("ds_approval_body", &approval.id)),
+                )
+                .extent(Extent::Fill)
+                .cross(inner_code.width())
+                .ground(ds.cs.neutral.subtle_bg())
+                .edges(Edge::Open, Edge::Open)
+                .tail(false)
+                .keyboard_nav(false)
+                .show(ui, |ui, _| {
+                    let (tr, _) = ui.allocate_exact_size(
+                        vec2(inner_code.width(), body_m.box_rect.height().max(20.0)),
+                        Sense::hover(),
+                    );
+                    paint_on_baseline(ui.painter(), body_sh, body_m, tr.left(), tr.top() + body_m.ascender_h);
+                });
+            });
+
+            // Footer with DS Deny / Allow buttons
+            let foot_r = Rect::from_min_max(
+                pos2(modal_r.left() + 18.0, modal_r.bottom() - footer_h + 6.0),
+                pos2(modal_r.right() - 18.0, modal_r.bottom() - 10.0),
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(foot_r), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    if Button::primary(&ds.cs, "Allow")
+                        .style(ds.btn)
+                        .size(ButtonSize::Default)
+                        .ground(SurfaceGround::Chrome)
+                        .id(thread.salt.with("ds_approval_modal_allow"))
+                        .show(ui)
+                        .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                    if Button::secondary(&ds.cs, "Deny")
+                        .style(ds.btn)
+                        .size(ButtonSize::Default)
+                        .ground(SurfaceGround::Chrome)
+                        .id(thread.salt.with("ds_approval_modal_deny"))
+                        .show(ui)
+                        .clicked()
+                    {
+                        decision = Some(false);
+                    }
+                });
+            });
+        });
+
+    if let Some(allow) = decision {
+        thread.approve(&approval.id, allow);
+    } else if dismissed {
+        thread.set_reviewing(None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_composer_dock(
     ui: &mut Ui, ds: &DesktopDs, thread: &mut Thread, comments_state: &mut CommentsState,
@@ -3159,9 +3549,14 @@ fn paint_composer_dock(
         .trim()
         .is_empty();
     let is_editing = thread.editing().is_some();
+    let keying = thread.is_keying();
     if is_empty {
         let row_h = thread.composer_mut().row_height();
-        let placeholder = if is_editing {
+        let placeholder = if keying && thread.is_keyless() {
+            "Paste your Anthropic API key"
+        } else if keying {
+            "Paste your Anthropic API key (Esc to go back)"
+        } else if is_editing {
             "Edit message… (Enter to resend, Esc to cancel)"
         } else {
             "Message this thread…"
@@ -3198,7 +3593,7 @@ fn paint_composer_dock(
     let dir = thread.dir();
     let begun = thread.has_session();
     let has_staged = comments_state.staged_quote(thread_id).is_some();
-    let can_send = (typed || has_staged) && dir.is_some();
+    let can_send = if keying { typed } else { (typed || has_staged) && dir.is_some() };
 
     // Right actions: Send button (28×28) + Stop button when running (28×28)
     let btn_sz = 28.0;
@@ -3315,6 +3710,7 @@ fn paint_composer_dock(
                 );
             }
             if ds::is_popup_open(ui.ctx(), f_menu_id) {
+                let (permissions, _) = thread.permission_options();
                 let mut entries = Vec::new();
                 if !begun {
                     entries.push(MenuEntry::item(
@@ -3328,7 +3724,8 @@ fn paint_composer_dock(
                 }
                 // Pi asks leave for nothing, whatever it's told
                 let pi = harness == Harness::Pi;
-                for (lbl, val) in PERMISSIONS.into_iter().skip(if pi { 2 } else { 0 }) {
+                let perm_iter: &[_] = if pi { &PERMISSIONS[2..] } else { permissions };
+                for (lbl, val) in perm_iter.iter().copied() {
                     let key = val.unwrap_or("default");
                     let checked = pi || prefs.permission.as_deref() == val;
                     entries.push(MenuEntry::toggle(
@@ -3343,7 +3740,7 @@ fn paint_composer_dock(
                     if cmd == "choose_folder" {
                         picked = Some(PickerAction::Folder);
                     } else {
-                        for (_, val) in PERMISSIONS {
+                        for (_, val) in perm_iter.iter().copied() {
                             if val.unwrap_or("default") == cmd {
                                 picked = Some(PickerAction::Permission(val));
                             }
@@ -3394,21 +3791,27 @@ fn paint_composer_dock(
                 }
             }
 
-            // 3) Model picker
-            let models = thread.models();
+            // 3) Model picker (supports Anthropic, Apple on-device/PCC, Codex, Claude, etc.)
+            let models = thread.model_options();
+            let active_model = prefs.model.as_deref().or_else(|| {
+                (harness == Harness::Lockbook)
+                    .then(|| thread.lockbook_models_info().first().map(|m| m.id.as_str()))
+                    .flatten()
+            });
             let m_menu_id = thread.salt.with("ds_thread_model_menu");
-            let m_label = models
+            let m_label_owned = models
                 .iter()
-                .find(|(_, v)| *v == prefs.model.as_deref())
+                .find(|(_, v)| v.as_deref() == active_model)
                 .filter(|(_, v)| v.is_some())
-                .map(|(l, _)| *l)
-                .unwrap_or("Model");
+                .map(|(l, _)| l.clone())
+                .or_else(|| active_model.map(model_name))
+                .unwrap_or_else(|| "Model".to_string());
             let m_resp = paint_picker_chip(
                 ui,
                 ds,
                 thread.salt.with("ds_chip_model"),
                 None,
-                m_label,
+                &m_label_owned,
                 false,
                 ds::is_popup_open(ui.ctx(), m_menu_id),
                 0.0,
@@ -3426,37 +3829,39 @@ fn paint_composer_dock(
                     .iter()
                     .map(|(lbl, val)| {
                         MenuEntry::toggle(
-                            val.unwrap_or("default"),
+                            val.as_deref().map(intern_str).unwrap_or("default"),
                             Some(phosphor::CHATS),
-                            *lbl,
+                            intern_str(lbl),
                             None,
-                            prefs.model.as_deref() == *val,
+                            active_model == val.as_deref(),
                         )
                     })
                     .collect();
-                if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, m_menu_id, 152.0, &entries) {
-                    for (_, val) in models.iter().copied() {
-                        if val.unwrap_or("default") == cmd {
-                            picked = Some(PickerAction::Model(val));
+                if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, m_menu_id, 196.0, &entries) {
+                    for (_, val) in &models {
+                        if val.as_deref().unwrap_or("default") == cmd {
+                            picked = Some(PickerAction::Model(val.clone()));
                         }
                     }
                 }
             }
 
-            // 4) Thinking effort picker
+            // 4) Thinking effort picker (scoped to the active Codex / Lockbook model)
+            let efforts = thread.effort_options();
             let e_menu_id = thread.salt.with("ds_thread_effort_menu");
-            let e_label = EFFORTS
+            let e_label_owned = efforts
                 .iter()
-                .find(|(_, v)| *v == prefs.effort.as_deref())
+                .find(|(_, v)| *v == prefs.effort)
                 .filter(|(_, v)| v.is_some())
-                .map(|(l, _)| *l)
-                .unwrap_or("Thinking");
+                .map(|(l, _)| l.clone())
+                .or_else(|| prefs.effort.as_deref().map(Thread::effort_label))
+                .unwrap_or_else(|| "Thinking".to_string());
             let e_resp = paint_picker_chip(
                 ui,
                 ds,
                 thread.salt.with("ds_chip_effort"),
                 None,
-                e_label,
+                &e_label_owned,
                 false,
                 ds::is_popup_open(ui.ctx(), e_menu_id),
                 0.0,
@@ -3470,22 +3875,22 @@ fn paint_composer_dock(
                 );
             }
             if ds::is_popup_open(ui.ctx(), e_menu_id) {
-                let entries: Vec<MenuEntry> = EFFORTS
+                let entries: Vec<MenuEntry> = efforts
                     .iter()
                     .map(|(lbl, val)| {
                         MenuEntry::toggle(
-                            val.unwrap_or("default"),
+                            val.as_deref().map(intern_str).unwrap_or("default"),
                             Some(phosphor::LIGHTBULB),
-                            *lbl,
+                            intern_str(lbl),
                             None,
-                            prefs.effort.as_deref() == *val,
+                            prefs.effort == *val,
                         )
                     })
                     .collect();
                 if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, e_menu_id, 152.0, &entries) {
-                    for (_, val) in EFFORTS {
-                        if val.unwrap_or("default") == cmd {
-                            picked = Some(PickerAction::Effort(val));
+                    for (_, val) in &efforts {
+                        if val.as_deref().unwrap_or("default") == cmd {
+                            picked = Some(PickerAction::Effort(val.clone()));
                         }
                     }
                 }
@@ -3495,11 +3900,13 @@ fn paint_composer_dock(
 
     match picked {
         Some(PickerAction::Folder) => thread.pick_folder(),
-        // each harness has models of its own
+        // each harness has models and permissions of its own
         Some(PickerAction::Harness(picked)) if picked != harness => {
             thread.set_prefs(workspace_rs::workspace::ThreadPrefs {
                 harness: Some(picked.name().to_string()),
                 model: None,
+                effort: None,
+                permission: None,
                 ..prefs
             });
         }
@@ -3511,16 +3918,10 @@ fn paint_composer_dock(
             });
         }
         Some(PickerAction::Model(v)) => {
-            thread.set_prefs(workspace_rs::workspace::ThreadPrefs {
-                model: v.map(str::to_string),
-                ..prefs
-            });
+            thread.select_model(v);
         }
         Some(PickerAction::Effort(v)) => {
-            thread.set_prefs(workspace_rs::workspace::ThreadPrefs {
-                effort: v.map(str::to_string),
-                ..prefs
-            });
+            thread.set_prefs(workspace_rs::workspace::ThreadPrefs { effort: v, ..prefs });
         }
         None => {}
     }
@@ -3528,18 +3929,22 @@ fn paint_composer_dock(
     if send_key || send_resp.clicked() {
         if can_send {
             let user_text = thread.take_message();
-            let final_text = if let Some(staged) = comments_state.take_staged_quote(thread_id) {
-                if user_text.is_empty() {
-                    staged.format_prompt_prefix().trim_end().to_string()
-                } else {
-                    format!("{}{}", staged.format_prompt_prefix(), user_text)
-                }
+            if keying {
+                thread.submit_api_key(user_text);
             } else {
-                user_text
-            };
-            thread.send(final_text);
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(thread.salt.with("ds_thread_to_newest"), true));
+                let final_text = if let Some(staged) = comments_state.take_staged_quote(thread_id) {
+                    if user_text.is_empty() {
+                        staged.format_prompt_prefix().trim_end().to_string()
+                    } else {
+                        format!("{}{}", staged.format_prompt_prefix(), user_text)
+                    }
+                } else {
+                    user_text
+                };
+                thread.send(final_text);
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(thread.salt.with("ds_thread_to_newest"), true));
+            }
         } else if typed || has_staged {
             thread.set_error("Choose a working folder before sending.".into());
         }
@@ -3794,19 +4199,33 @@ fn paint_picker_chip(
     resp
 }
 
+fn intern_str(s: &str) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut pool = POOL.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
+    if let Some(&existing) = pool.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    pool.insert(leaked);
+    leaked
+}
+
 fn turn_meta_tooltip(view: &TurnView, agent: &str) -> String {
-    let effort = match view.effort.as_deref() {
-        None => "Default",
-        Some(e) => EFFORTS
-            .iter()
-            .find(|(_, v)| *v == Some(e))
-            .map_or(e, |(l, _)| *l),
-    };
+    let effort = view
+        .effort
+        .as_deref()
+        .map_or_else(|| "Default".to_string(), Thread::effort_label);
     let model = view
         .model
         .as_deref()
         .map_or_else(|| "Default".to_string(), model_name);
-    format!("Sent {} · {agent} · {model} · Thinking: {effort}", clock(view.started))
+    let perm = view
+        .permission
+        .as_deref()
+        .map(|p| format!(" · {}", Thread::permission_label(Some(p))))
+        .unwrap_or_default();
+    format!("Sent {} · {agent} · {model} · Thinking: {effort}{perm}", clock(view.started))
 }
 
 fn clock(ms: i64) -> String {
@@ -4801,5 +5220,27 @@ mod tests {
 
         store.set_thread_bookmarks(thread_id, vec![]);
         assert!(store.get_thread_bookmarks(thread_id).is_empty());
+    }
+
+    #[test]
+    fn approval_strips_height_and_review_gating() {
+        assert_eq!(approval_strips_height(false, 0, false), 0.0);
+        assert_eq!(approval_strips_height(true, 0, false), APPROVAL_STRIP_H);
+        assert_eq!(
+            approval_strips_height(true, 2, true),
+            3.0 * APPROVAL_STRIP_H + 3.0 * NOTE_GAP
+        );
+
+        let ctx = egui::Context::default();
+        let _ = workspace_rs::register_font_system(&ctx);
+        let ds = DesktopDs::resolve(&ctx);
+        assert!(!approval_needs_review(&ctx, &ds, "Codex asks to run `git status`", 420.0));
+        assert!(approval_needs_review(&ctx, &ds, "Codex asks to run `echo a\necho b`", 420.0));
+        assert!(approval_needs_review(
+            &ctx,
+            &ds,
+            &format!("Codex asks to run `echo {}`", "word ".repeat(80)),
+            420.0,
+        ));
     }
 }
