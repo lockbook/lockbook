@@ -1169,3 +1169,101 @@ fn sanitize_prefs_handles_codex_permissions_and_apple_models() {
     Thread::sanitize_prefs_for_harness(Harness::Lockbook, false, &mut lb_prefs);
     assert_eq!(lb_prefs.model, None);
 }
+
+#[test]
+fn composer_ime_commits_emojis_and_dictation_without_premature_send() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let ctx = t.ctx.clone();
+    let composer_id = thread(&mut t).salt.with("ds_thread_composer");
+    let rect = egui::Rect::from_min_size(pos2(20.0, 20.0), Vec2::new(400.0, 80.0));
+
+    let run_frame = |t: &mut TestWs, focus: bool, events: Vec<egui::Event>| -> (bool, bool) {
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(600.0, 400.0)));
+        raw.events = events;
+        let mut send = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            if focus {
+                ui.memory_mut(|m| m.request_focus(composer_id));
+            }
+            let th = thread(t);
+            send = th.handle_composer_input(ui.ctx(), composer_id);
+            th.composer_mut().show(ui, rect, composer_id);
+        });
+        out.textures_delta.clear();
+        (send, out.platform_output.ime.is_some())
+    };
+
+    // Frame 1: focus the composer and commit an emoji via IME (macOS Emoji Picker flow).
+    let (send, ime_on) =
+        run_frame(&mut t, true, vec![egui::Event::Ime(egui::ImeEvent::Commit("🚀".into()))]);
+    assert!(!send);
+    assert!(ime_on, "focused thread composer must advertise IMEOutput");
+    assert_eq!(thread(&mut t).composer().renderer.buffer.current.text, "🚀");
+
+    // Frame 2: dictation preedit (" hello") + Enter on same frame must not send.
+    let (send, ime_on) = run_frame(
+        &mut t,
+        false,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: " hello".into(),
+                active_range_chars: None,
+            }),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(!send);
+    assert!(ime_on);
+    assert_eq!(thread(&mut t).composer().renderer.buffer.current.text, "🚀 hello");
+    assert!(thread(&mut t).composer().renderer.ime_marked.is_some());
+
+    // Frame 3: dictation commits with macOS unmarkText Preedit("") + Commit(" hello world") + Enter.
+    let (send, ime_on) = run_frame(
+        &mut t,
+        false,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            }),
+            egui::Event::Ime(egui::ImeEvent::Commit(" hello world".into())),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(!send, "Enter on an IME commit frame must not prematurely send");
+    assert!(ime_on);
+    assert_eq!(thread(&mut t).composer().renderer.buffer.current.text, "🚀 hello world");
+    assert!(thread(&mut t).composer().renderer.ime_marked.is_none());
+
+    // Frame 4: drain any deferred Enter from Frame 3 before testing plain Enter.
+    let _ = run_frame(&mut t, false, vec![]);
+
+    // Frame 5: plain Enter with no active IME commits send cleanly.
+    let (send, _) = run_frame(
+        &mut t,
+        false,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(send);
+    assert_eq!(thread(&mut t).take_message(), "🚀 hello world");
+    assert!(thread(&mut t).composer().renderer.ime_marked.is_none());
+}

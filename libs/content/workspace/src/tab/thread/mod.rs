@@ -1296,7 +1296,9 @@ impl Thread {
             || self.composer.link_completions.active
             || self.composer.language_completions.active;
         let focused = ctx.memory(|m| m.has_focus(composer_id));
-        let composing = self.composer.renderer.ime_marked.is_some();
+        let has_ime_event =
+            ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+        let composing = self.composer.renderer.ime_marked.is_some() || has_ime_event;
         let send = focused
             && !composing
             && ctx.input_mut(|i| {

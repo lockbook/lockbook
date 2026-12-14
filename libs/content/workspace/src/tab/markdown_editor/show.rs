@@ -1624,6 +1624,11 @@ impl MdEdit {
     pub fn set_text(&mut self, text: &str) {
         self.renderer.buffer = Buffer::from(text);
         self.renderer.bump_text_seq();
+        if self.renderer.ime_marked.take().is_some() {
+            self.ime_reset = true;
+        }
+        self.ime_abandoned = None;
+        self.deferred_input.clear();
         self.in_progress_selection = None;
         self.in_progress_handle = None;
         self.handle_drag_touch_offset = None;

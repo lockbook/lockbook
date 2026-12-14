@@ -85,6 +85,10 @@ impl ApplicationHandler<UserEvent> for App {
         {
             crate::shell::macos_window::disable_automatic_titlebar_drag(window.as_ref());
             crate::shell::macos_window::pin_traffic_lights(window.as_ref());
+            let ime_proxy = self.proxy.clone();
+            crate::shell::macos_window::install_macos_ime_bridge(window.as_ref(), move || {
+                let _ = ime_proxy.send_event(UserEvent::MacosImeReady);
+            });
         }
 
         let mut lb = init_app(Arc::clone(&window));
@@ -258,6 +262,10 @@ impl ApplicationHandler<UserEvent> for App {
                 state.window.focus_window();
                 state.window.request_redraw();
             }
+            #[cfg(target_os = "macos")]
+            UserEvent::MacosImeReady => {
+                state.window.request_redraw();
+            }
         }
     }
 
@@ -290,6 +298,28 @@ impl AppState {
         crate::shell::macos_window::pin_traffic_lights(self.window.as_ref());
 
         let mut raw_input = self.egui_winit.take_egui_input(&self.window);
+        // Drain external macOS `insertText:replacementRange:` commits (Emoji Picker,
+        // Dictation, Press-and-Hold) right after `take_egui_input` so any `Preedit("")`
+        // emitted by `unmarkText` lands immediately ahead of its `Commit` on this frame.
+        #[cfg(target_os = "macos")]
+        for insert in crate::shell::macos_window::take_pending_ime_inserts() {
+            for _ in 0..insert.backspaces {
+                raw_input.events.push(egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            if insert.text == "\n" || insert.text == "\r" {
+                raw_input.events.push(egui::Event::Text("\n".into()));
+            } else {
+                raw_input
+                    .events
+                    .push(egui::Event::Ime(egui::ImeEvent::Commit(insert.text)));
+            }
+        }
         // Frameless chrome reads `viewport.maximized` to toggle restore. Without
         // this, the flag stays unset and double-click / caption max always send
         // Maximized(true). Skipped on macOS inside the helper (AppKit deadlock).
@@ -374,6 +404,8 @@ impl AppState {
         }
 
         let ime_rect = platform.ime.as_ref().map(|ime| ime.cursor_rect);
+        #[cfg(target_os = "macos")]
+        crate::shell::macos_window::set_ime_allowed_hint(ime_rect.is_some());
         self.egui_winit
             .handle_platform_output(&self.window, platform);
         #[cfg(target_os = "linux")]
@@ -608,6 +640,9 @@ enum UserEvent {
     },
     /// A link another launch of the app handed over.
     OpenLink(String),
+    /// External macOS `insertText:replacementRange:` text (Emoji Picker / Dictation) is ready.
+    #[cfg(target_os = "macos")]
+    MacosImeReady,
 }
 
 struct IconData {
