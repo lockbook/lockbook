@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Line, Outcome};
-use lb_thread::{Command, Event, Harness, Options, Writing};
+use lb_thread::{Approval, Command, Event, Harness, Options, Serve, Writing};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -43,6 +43,7 @@ pub(crate) struct SessionSnapshot {
     pub writing: Option<Writing>,
     pub error: Option<String>,
     pub queue: VecDeque<String>,
+    pub approvals: Vec<Approval>,
 }
 
 /// Summary returned by pumping `ThreadSupervisor` for a frame.
@@ -71,13 +72,15 @@ enum Ran {
     Done(Result<Outcome, String>),
 }
 
-/// A persistent live Claude Code session hosted via `lb_thread::host`.
+/// A persistent live session (Claude Code, Codex, or Lockbook) hosted via `lb_thread::host` / `lb_chat::host_with_tools`.
 struct LiveHost {
     commands: UnboundedSender<Command>,
     rx: Receiver<HostRan>,
     open: HashSet<Uuid>,
     /// Sends dispatched to the host whose `Body::Start` has not yet been received.
     pending_sends: usize,
+    /// Pending harness approval prompts (kept with the host across tab switches/reopens).
+    approvals: Vec<Approval>,
 }
 
 enum HostRan {
@@ -205,7 +208,7 @@ impl ThreadSupervisor {
                 session.run_config = Some(cfg);
             }
             session.run_config.as_ref().is_some_and(|c| {
-                matches!(c.harness, Harness::ClaudeCode | Harness::Lockbook)
+                matches!(c.harness, Harness::ClaudeCode | Harness::Codex | Harness::Lockbook)
             })
         };
 
@@ -222,6 +225,62 @@ impl ThreadSupervisor {
             self.sessions.entry(id).or_default().queue.push_back(text);
         } else {
             self.start_turn(id, text);
+        }
+    }
+
+    /// Grant folder access to Lockbook's MCP tools and send a follow-up message in one step.
+    pub(crate) fn grant_and_send(
+        &mut self, id: Uuid, path: String, write: bool, text: String, config: Option<RunConfig>,
+    ) {
+        let cfg = {
+            let session = self.sessions.entry(id).or_default();
+            session.error = None;
+            if let Some(cfg) = config {
+                session.run_config = Some(cfg);
+            }
+            match session.run_config.clone() {
+                Some(cfg) => cfg,
+                None => {
+                    session.error = Some("Choose a folder for turns to run in.".into());
+                    return;
+                }
+            }
+        };
+        let cmds = [
+            Command::Grant { path, write },
+            Command::Send {
+                prompt: text,
+                model: cfg.prefs.model.clone(),
+                effort: cfg.prefs.effort.clone(),
+                permission_mode: cfg.prefs.permission.clone(),
+            },
+        ];
+        let session = self.sessions.entry(id).or_default();
+        session.user_stopped = false;
+        let sent = session.live_host.as_mut().is_some_and(|host| {
+            let ok = cmds.iter().all(|c| host.commands.send(c.clone()).is_ok());
+            if ok {
+                host.pending_sends += 1;
+            }
+            ok
+        });
+        if !sent {
+            let mut host = self.spawn_live_host(id, &cfg);
+            for c in cmds {
+                let _ = host.commands.send(c);
+            }
+            host.pending_sends += 1;
+            self.sessions.entry(id).or_default().live_host = Some(host);
+        }
+    }
+
+    /// Answer a pending harness approval request (e.g. Codex command or file write approval).
+    pub(crate) fn approve(&mut self, id: Uuid, approval: String, allow: bool) {
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some(host) = &mut session.live_host {
+                host.approvals.retain(|asked| asked.id != approval);
+                let _ = host.commands.send(Command::Approve { approval, allow });
+            }
         }
     }
 
@@ -286,15 +345,28 @@ impl ThreadSupervisor {
                     });
                 said(HostRan::Done(result));
             });
-            return LiveHost { commands, rx, open: HashSet::new(), pending_sends: 0 };
+            return LiveHost {
+                commands,
+                rx,
+                open: HashSet::new(),
+                pending_sends: 0,
+                approvals: Vec::new(),
+            };
         }
 
-        let mut opts = Options::with(Harness::ClaudeCode, cfg.dir.clone());
+        let mut opts = Options::with(cfg.harness, cfg.dir.clone());
         opts.program = cfg.program.clone();
+        match cfg.harness {
+            Harness::ClaudeCode => opts.claude = cfg.program.clone(),
+            Harness::Codex => opts.codex = cfg.program.clone(),
+            _ => {}
+        }
         if let Some(sessions) = &cfg.sessions {
             opts.sessions = sessions.clone();
         }
         opts.device = cfg.device.clone();
+        let tools = super::tools::ThreadTools::new(self.core.clone(), id);
+        opts.serve = Some(Serve::new(move |message| tools.serve(&message)));
 
         let lb = self.core.async_lb().clone();
         std::thread::spawn(move || {
@@ -315,7 +387,7 @@ impl ThreadSupervisor {
             };
             said(HostRan::Done(result));
         });
-        LiveHost { commands, rx, open: HashSet::new(), pending_sends: 0 }
+        LiveHost { commands, rx, open: HashSet::new(), pending_sends: 0, approvals: Vec::new() }
     }
 
     fn start_turn(&mut self, id: Uuid, prompt: String) {
@@ -603,6 +675,11 @@ impl ThreadSupervisor {
                     .filter(|t| open_turns.contains(t))
             })
             .or_else(|| open_turns.iter().next().copied());
+        let approvals = session
+            .live_host
+            .as_ref()
+            .map(|h| h.approvals.clone())
+            .unwrap_or_default();
         SessionSnapshot {
             is_running: session.is_actively_running(),
             running_turn,
@@ -613,6 +690,7 @@ impl ThreadSupervisor {
             writing: session.writing.clone(),
             error: session.error.clone(),
             queue: session.queue.clone(),
+            approvals,
         }
     }
 
@@ -700,6 +778,10 @@ impl ThreadSupervisor {
                             Event::Writing(writing) => {
                                 session.writing = Some(writing);
                             }
+                            Event::Approvals(approvals) => {
+                                host.approvals = approvals;
+                            }
+                            Event::Process(_) => {}
                         },
                         Ok(HostRan::Done(result)) => {
                             host_done = Some(result);
@@ -733,6 +815,7 @@ impl ThreadSupervisor {
                         Ok(Ran::Event(Event::Writing(writing))) => {
                             session.writing = Some(writing);
                         }
+                        Ok(Ran::Event(Event::Approvals(_) | Event::Process(_))) => {}
                         Ok(Ran::Done(result)) => {
                             done = Some(result);
                             break;

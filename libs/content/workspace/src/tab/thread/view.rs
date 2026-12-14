@@ -64,8 +64,8 @@ enum Pick {
     Folder,
     Harness(Harness),
     Permission(Option<&'static str>),
-    Model(Option<&'static str>),
-    Effort(Option<&'static str>),
+    Model(Option<String>),
+    Effort(Option<String>),
 }
 
 /// What a frame of the thread tells a platform's text system about the message box.
@@ -117,7 +117,7 @@ impl Thread {
         // the message box takes its keys before anything is laid out, so it grows this frame
         let composer_id = self.salt.with("thread_composer");
         let mut send = false;
-        if !self.embedded && !elsewhere {
+        if !self.embedded && !elsewhere && self.reviewing.is_none() {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
@@ -138,7 +138,10 @@ impl Thread {
             pos2(lay.left, full.bottom() - EDGE - box_height),
             vec2(lay.width, box_height),
         );
-        let notes = self.queue.len() + usize::from(self.error.is_some());
+        let notes = self.queue.len()
+            + usize::from(self.error.is_some())
+            + usize::from(self.asking.is_some())
+            + self.approvals.len();
         let notes_height = notes as f32 * WAITING_ROW;
         let turns = match self.embedded {
             true => full,
@@ -534,11 +537,11 @@ impl Thread {
             });
     }
 
-    /// What waits above the message box: what went wrong, and messages queued behind my turn.
+    /// What waits above the message box: what went wrong, access/approval prompts, and queued turns.
     fn show_notes(&mut self, ui: &mut Ui, t: &Theme, rect: Rect) {
         let salt = self.salt;
         let mut row = Rect::from_min_size(rect.min, vec2(rect.width(), WAITING_ROW));
-        let mut note = |ui: &mut Ui, at: usize, text: &str, ink: Color32| -> bool {
+        let draw_note = |ui: &mut Ui, row: &mut Rect, at: usize, text: &str, ink: Color32| -> bool {
             let close = Rect::from_min_size(
                 pos2(row.right() - WAITING_ROW, row.top()),
                 vec2(WAITING_ROW, WAITING_ROW),
@@ -556,25 +559,139 @@ impl Thread {
                 .painter()
                 .layout_no_wrap(phosphor::X.into(), phosphor_font_id(12.0), ink);
             ui.painter().galley(close.center() - x.size() / 2.0, x, ink);
-            row = row.translate(vec2(0.0, WAITING_ROW));
+            *row = row.translate(vec2(0.0, WAITING_ROW));
             resp.clicked()
         };
 
+        let mut idx = 0usize;
         if let Some(error) = self.error.clone() {
-            if note(ui, 0, &error.replace('\n', " "), t.danger()) {
+            if draw_note(ui, &mut row, idx, &error.replace('\n', " "), t.danger()) {
                 self.clear_error();
             }
+            idx += 1;
+        }
+        if let Some(asking) = self.asking.clone() {
+            let how = if asking.write { "read and write in" } else { "read" };
+            let text = format!("Lockbook asks to {how} {}: {}", asking.path, asking.reason);
+            if let Some(allow) = self.ask_row(ui, t, row, &text, "access") {
+                self.answer_access(allow);
+            }
+            row = row.translate(vec2(0.0, WAITING_ROW));
+            idx += 1;
+        }
+        let agent = self.harness().label();
+        for approval in self.approvals.clone() {
+            let text = match &approval.reason {
+                Some(reason) => format!("{agent} asks to {}: {reason}", approval.asks),
+                None => format!("{agent} asks to {}", approval.asks),
+            };
+            if let Some(allow) = self.ask_row(ui, t, row, &text, &approval.id) {
+                self.approve(&approval.id, allow);
+            }
+            row = row.translate(vec2(0.0, WAITING_ROW));
+            idx += 1;
         }
         let mut removed = None;
         for (at, message) in self.queue.iter().enumerate() {
             let text = format!("Queued: {}", message.replace('\n', " "));
-            if note(ui, at + 1, &text, t.neutral_fg_secondary()) {
+            if draw_note(ui, &mut row, idx + at, &text, t.neutral_fg_secondary()) {
                 removed = Some(at);
             }
         }
         if let Some(at) = removed {
             self.remove_queued(at);
         }
+    }
+
+    fn ask_row(&mut self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str) -> Option<bool> {
+        let button_text = |label: &str| {
+            ui.painter().layout_no_wrap(
+                label.into(),
+                FontId::proportional(TRACE_SIZE),
+                t.neutral_fg(),
+            )
+        };
+        let button_width = |label: &str| button_text(label).size().x + 2.0 * Space::Sm.pts();
+        let room = row.width()
+            - button_width("Deny")
+            - button_width("Review…").max(button_width("Allow"))
+            - 2.0 * Space::Xs.pts()
+            - Space::Sm.pts();
+        let label = GlyphonLabel::new(&text.replace(['\r', '\n'], " "), t.neutral_fg())
+            .font_size(TRACE_SIZE)
+            .max_width(room.max(1.0))
+            .text_overflow(TextOverflow::EndEllipsis)
+            .build(ui.ctx());
+        // Never allow a command directly from a shortened or multi-line preview.
+        let review =
+            key != "access" && (label.elided || room <= 0.0 || text.contains(['\n', '\r']));
+        let positive = if review { "Review…" } else { "Allow" };
+        let mut right = row.right();
+        let mut answer = None;
+        for (label_text, allow) in [("Deny", false), (positive, true)] {
+            let (plate, ink) = match allow {
+                true => (t.neutral_fg(), t.neutral_bg()),
+                false => (t.neutral_bg_tertiary(), t.neutral_fg()),
+            };
+            let said = ui.painter().layout_no_wrap(
+                label_text.into(),
+                FontId::proportional(TRACE_SIZE),
+                ink,
+            );
+            let size = vec2(said.size().x + 2.0 * Space::Sm.pts(), WAITING_ROW - Space::Xs.pts());
+            let button = Rect::from_center_size(pos2(right - size.x / 2.0, row.center().y), size);
+            let resp = ui.interact(button, self.salt.with(("thread_ask", key, label_text)), sense_click());
+            ui.painter()
+                .rect_filled(button, Radius::Control.corner(), plate);
+            ui.painter()
+                .galley(button.center() - said.size() / 2.0, said, ink);
+            if resp.clicked() {
+                if review && allow {
+                    self.reviewing = Some(key.to_owned());
+                } else {
+                    answer = Some(allow);
+                }
+            }
+            right = button.left() - Space::Xs.pts();
+        }
+        let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
+        let said = Rect::from_min_size(at, label.size);
+        let whole = ui.interact(said, self.salt.with(("thread_ask_said", key)), Sense::hover());
+        if !review {
+            tip_text(ui.ctx(), &whole, text);
+        }
+        label.paint(ui.painter(), at);
+        if self.reviewing.as_deref() == Some(key) {
+            let size = ui.ctx().content_rect().size();
+            let modal =
+                egui::Modal::new(self.salt.with(("thread_review", key))).show(ui.ctx(), |ui| {
+                    ui.set_width((size.x - 2.0 * EDGE).clamp(120.0, COLUMN));
+                    ui.heading("Review request");
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .max_height(size.y * 0.6)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(text).monospace())
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Deny").clicked() {
+                            answer = Some(false);
+                        }
+                        if ui.button("Allow").clicked() {
+                            answer = Some(true);
+                        }
+                    });
+                });
+            if answer.is_some() || modal.should_close() {
+                self.reviewing = None;
+            }
+        }
+        answer
     }
 
     fn show_box(
@@ -593,11 +710,17 @@ impl Thread {
         );
         self.composer.show(ui, text_rect, composer_id);
         self.text_rect = Some(text_rect);
+        let keying = self.is_keying();
         let typed = !self.composer.renderer.buffer.current.text.trim().is_empty();
         if self.composer.renderer.buffer.current.text.is_empty() {
             let row = self.composer.row_height();
+            let hint_text = match (keying, self.is_keyless()) {
+                (true, true) => "Paste your Anthropic API key",
+                (true, false) => "Paste your Anthropic API key (Esc to go back)",
+                (false, _) => "Message this thread",
+            };
             let hint = ui.painter().layout_no_wrap(
-                "Message this thread".into(),
+                hint_text.into(),
                 FontId::proportional(row * 0.85),
                 t.neutral(),
             );
@@ -669,13 +792,16 @@ impl Thread {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
-        let chosen = |options: &[(&'static str, Option<&'static str>)], now: &Option<String>| {
-            let found = options.iter().find(|(_, value)| *value == now.as_deref());
-            found
+        fn chosen<'a>(options: &'a [(String, Option<String>)], now: &Option<String>) -> Option<&'a str> {
+            options
+                .iter()
+                .find(|(_, value)| value == now)
                 .filter(|(_, value)| value.is_some())
-                .map(|(label, _)| *label)
-        };
-        let models = self.models();
+                .map(|(label, _)| label.as_str())
+        }
+        let models = self.model_options();
+        let efforts = self.effort_options();
+        let (permissions, _) = self.permission_options();
         // a narrow box has no room for long names beside send: they give way, longest first
         let [folder_label, harness_label, model_label, effort_label] = fit(
             ui,
@@ -683,8 +809,8 @@ impl Thread {
             [
                 (folder.as_deref().unwrap_or("Choose folder"), true),
                 (harness.label(), false),
-                (chosen(models, &prefs.model).unwrap_or("Model"), false),
-                (chosen(&EFFORTS, &prefs.effort).unwrap_or("Thinking"), false),
+                (chosen(&models, &prefs.model).unwrap_or("Model"), false),
+                (chosen(&efforts, &prefs.effort).unwrap_or("Thinking"), false),
             ],
         );
         let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
@@ -716,7 +842,7 @@ impl Thread {
                         entries.item(phosphor::CHECK, label, Pick::Permission(value));
                         return;
                     }
-                    for (label, value) in PERMISSIONS {
+                    for (label, value) in permissions.iter().copied() {
                         let pick = Pick::Permission(value);
                         match prefs.permission.as_deref() == value {
                             true => entries.item(phosphor::CHECK, label, pick),
@@ -752,10 +878,10 @@ impl Thread {
 
             let resp = chip(ui, t, None, &model_label, t.neutral_fg_secondary());
             let choice = context_menu::show_click(&resp, t, |entries| {
-                for (label, value) in models.iter().copied() {
-                    match prefs.model.as_deref() == value {
-                        true => entries.item(phosphor::CHECK, label, Pick::Model(value)),
-                        false => entries.item_plain(label, Pick::Model(value)),
+                for (label, value) in &models {
+                    match prefs.model == *value {
+                        true => entries.item(phosphor::CHECK, label.as_str(), Pick::Model(value.clone())),
+                        false => entries.item_plain(label.as_str(), Pick::Model(value.clone())),
                     }
                 }
             });
@@ -763,10 +889,10 @@ impl Thread {
 
             let resp = chip(ui, t, None, &effort_label, t.neutral_fg_secondary());
             let choice = context_menu::show_click(&resp, t, |entries| {
-                for (label, value) in EFFORTS {
-                    match prefs.effort.as_deref() == value {
-                        true => entries.item(phosphor::CHECK, label, Pick::Effort(value)),
-                        false => entries.item_plain(label, Pick::Effort(value)),
+                for (label, value) in &efforts {
+                    match prefs.effort == *value {
+                        true => entries.item(phosphor::CHECK, label.as_str(), Pick::Effort(value.clone())),
+                        false => entries.item_plain(label.as_str(), Pick::Effort(value.clone())),
                     }
                 }
             });
@@ -779,17 +905,16 @@ impl Thread {
             Some(Pick::Harness(picked)) if picked != harness => self.set_prefs(ThreadPrefs {
                 harness: Some(picked.name().to_string()),
                 model: None,
+                permission: None,
                 ..prefs
             }),
             Some(Pick::Harness(_)) => {}
             Some(Pick::Permission(value)) => {
                 self.set_prefs(ThreadPrefs { permission: owned(value), ..prefs })
             }
-            Some(Pick::Model(value)) => {
-                self.set_prefs(ThreadPrefs { model: owned(value), ..prefs })
-            }
+            Some(Pick::Model(value)) => self.select_model(value),
             Some(Pick::Effort(value)) => {
-                self.set_prefs(ThreadPrefs { effort: owned(value), ..prefs })
+                self.set_prefs(ThreadPrefs { effort: value, ..prefs })
             }
             None => {}
         }
@@ -797,7 +922,11 @@ impl Thread {
         if send_key || send_resp.clicked() {
             if can_send {
                 let text = self.take_message();
-                self.send(text);
+                if keying {
+                    self.submit_api_key(text);
+                } else {
+                    self.send(text);
+                }
             } else if typed {
                 self.set_error("Choose a folder for turns to run in.".into());
             }

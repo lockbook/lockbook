@@ -10,13 +10,17 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, RwLock};
 
 use egui::{CornerRadius, Id, Key, Modifiers, Rect, Vec2};
+pub use lb_chat::ModelInfo;
+use lb_chat::Provider;
 use lb_rs::Uuid;
 use lb_rs::model::text::offset_types::Byte;
-use lb_rs::model::thread::Buffer;
+use lb_rs::model::thread::{Body, Buffer, Item};
 pub use lb_rs::model::thread::{EndReason, Outcome, TaskKind, TaskStatus};
 use lb_thread::render;
 pub use lb_thread::render::{Part, Step, TaskView, Tool, TurnView, duration, model_name};
-pub use lb_thread::{Harness, Writing};
+pub use lb_thread::{Approval, Harness, Model as CodexModel, Writing};
+
+pub const ADD_KEY: &str = "anthropic-key";
 
 pub const MODELS: [(&str, Option<&str>); 5] = [
     ("Default", None),
@@ -104,6 +108,77 @@ pub const PERMISSIONS: [(&str, Option<&str>); 3] = [
     ("Accept edits", Some("acceptEdits")),
     ("Bypass permissions", Some("bypassPermissions")),
 ];
+pub const PERMISSION_TIPS: [(Option<&str>, &str); 3] = [
+    (None, "Asks before editing files or running commands"),
+    (Some("acceptEdits"), "Edits files in the folder without asking; still asks before commands"),
+    (Some("bypassPermissions"), "Everything goes ahead without asking"),
+];
+pub const CODEX_PERMISSIONS: [(&str, Option<&str>); 3] = [
+    ("Default permissions", None),
+    ("Read only", Some("read-only")),
+    ("Full access", Some("full-access")),
+];
+pub const CODEX_PERMISSION_TIPS: [(Option<&str>, &str); 3] = [
+    (None, "Codex edits and runs commands in the folder, and asks before going beyond it"),
+    (Some("read-only"), "Lockbook notes are read only. Codex asks before writing to local files"),
+    (Some("full-access"), "Everything goes ahead without asking, outside the folder too"),
+];
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Asking {
+    pub path: String,
+    pub reason: String,
+    pub write: bool,
+}
+
+type Offered = (Option<Vec<ModelInfo>>, bool, Option<String>);
+
+fn spawn_bg<T: Send + 'static>(
+    ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static,
+) -> Receiver<T> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        ctx.request_repaint();
+    });
+    rx
+}
+
+fn arrived<T>(pending: &mut Option<Receiver<T>>) -> Option<T> {
+    match pending.as_ref()?.try_recv() {
+        Ok(got) => {
+            *pending = None;
+            Some(got)
+        }
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => {
+            *pending = None;
+            None
+        }
+    }
+}
+
+fn codex_models_cached(codex: PathBuf) -> Vec<CodexModel> {
+    static LISTED: Mutex<Vec<CodexModel>> = Mutex::new(Vec::new());
+    let known = LISTED
+        .lock()
+        .map(|listed| listed.clone())
+        .unwrap_or_default();
+    if !known.is_empty() {
+        return known;
+    }
+    let listed = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()
+        .and_then(|rt| rt.block_on(lb_thread::codex_models(&codex)).ok())
+        .unwrap_or_default();
+    if let Ok(mut kept) = LISTED.lock() {
+        kept.clone_from(&listed);
+    }
+    listed
+}
 
 use crate::file_cache::FileCache;
 use crate::resolvers::EmbedResolver as _;
@@ -150,12 +225,23 @@ pub struct Thread {
     /// Who and where this is, as the thread's lines name them.
     me: String,
     device: String,
-    /// The Claude Code, Antigravity, Grok Build and Pi this device runs turns with.
+    /// The Claude Code, Codex, Antigravity, Grok Build and Pi this device runs turns with.
     claude: PathBuf,
+    codex: PathBuf,
     sessions: Option<PathBuf>,
     antigravity: PathBuf,
     grok: PathBuf,
     pi: PathBuf,
+    /// Dynamic model lists and Anthropic key status (loaded off the UI thread).
+    codex_models: Vec<CodexModel>,
+    listing_codex: Option<Receiver<Vec<CodexModel>>>,
+    listed_codex: bool,
+    lockbook_models_info: Vec<ModelInfo>,
+    keyless: bool,
+    keyed: bool,
+    keying: bool,
+    asked_offer: bool,
+    offering: Option<Receiver<Offered>>,
     /// The folder the thread is in, as the vault names it: where Lockbook's own agent works.
     beside: String,
     /// The vault, and when its models were last read from it: they're set up in notes, which
@@ -166,6 +252,9 @@ pub struct Thread {
     buffer: Buffer,
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
+    asking: Option<Asking>,
+    approvals: Vec<Approval>,
+    reviewing: Option<String>,
     composer: MdEdit,
     /// Turn being edited (sending rewinds the session to replace it and everything after).
     editing: Option<Uuid>,
@@ -359,10 +448,20 @@ impl Thread {
             me: res.account.username.clone(),
             device: lb_thread::device_name(),
             claude: Harness::ClaudeCode.find(),
+            codex: Harness::Codex.find(),
             sessions: None,
             antigravity: Harness::Antigravity.find(),
             grok: Harness::GrokBuild.find(),
             pi: Harness::Pi.find(),
+            codex_models: Vec::new(),
+            listing_codex: None,
+            listed_codex: false,
+            lockbook_models_info: Vec::new(),
+            keyless: false,
+            keyed: false,
+            keying: false,
+            asked_offer: false,
+            offering: None,
             beside: res
                 .core
                 .get_path_by_id(id)
@@ -371,6 +470,9 @@ impl Thread {
             buffer,
             rows: Vec::new(),
             tasks: Vec::new(),
+            asking: None,
+            approvals: Vec::new(),
+            reviewing: None,
             composer,
             editing: None,
             aside: None,
@@ -421,7 +523,7 @@ impl Thread {
     }
 
     fn recover_if_needed(&mut self) {
-        if !matches!(self.harness(), Harness::ClaudeCode | Harness::Lockbook)
+        if !matches!(self.harness(), Harness::ClaudeCode | Harness::Codex | Harness::Lockbook)
             || self.has_live_host
             || self.is_running
         {
@@ -465,6 +567,14 @@ impl Thread {
         self.writing = snap.writing;
         self.error = snap.error;
         self.queue = snap.queue;
+        self.approvals = snap.approvals;
+        if self
+            .reviewing
+            .as_ref()
+            .is_some_and(|id| !self.approvals.iter().any(|a| a.id == *id))
+        {
+            self.reviewing = None;
+        }
 
         if let Some((ver, lines)) = new_lines {
             let mut changed = false;
@@ -515,6 +625,7 @@ impl Thread {
             self.rows.push(row);
         }
         self.tasks = render::tasks(&self.buffer);
+        self.asking = self.asked();
         if let Some((ref id, ref frag, flash)) = self.pending_reveal.clone() {
             if let Some((turn_id, msg_num)) = self.resolve_message_id(id) {
                 self.reveal_turn = Some(turn_id);
@@ -536,28 +647,33 @@ impl Thread {
         }
     }
 
-    /// Sends `text`, or queues/steers it into the active session. If editing an earlier message,
-    /// rewinds the session to replace that turn and everything after it.
-    pub fn send(&mut self, text: String) {
-        self.reconcile_prefs();
-        self.persistence.set_thread_prefs(self.id, &self.prefs);
-        self.recalled = None;
+    fn run_config(&self) -> Option<RunConfig> {
         let harness = self.harness();
         let program = match harness {
             Harness::ClaudeCode => self.claude.clone(),
+            Harness::Codex => self.codex.clone(),
             Harness::Antigravity => self.antigravity.clone(),
             Harness::GrokBuild => self.grok.clone(),
             Harness::Pi => self.pi.clone(),
             Harness::Lockbook => PathBuf::new(),
         };
-        let config = self.dir().map(|dir| RunConfig {
+        self.dir().map(|dir| RunConfig {
             dir,
             harness,
             program,
             sessions: self.sessions.clone(),
             device: self.device.clone(),
             prefs: self.prefs.clone(),
-        });
+        })
+    }
+
+    /// Sends `text`, or queues/steers it into the active session. If editing an earlier message,
+    /// rewinds the session to replace that turn and everything after it.
+    pub fn send(&mut self, text: String) {
+        self.reconcile_prefs();
+        self.persistence.set_thread_prefs(self.id, &self.prefs);
+        self.recalled = None;
+        let config = self.run_config();
         if let Some(rewind_turn) = self.editing.take() {
             let draft = self.aside.take().unwrap_or_default();
             fill(&mut self.composer, &draft);
@@ -600,10 +716,10 @@ impl Thread {
         self.editing
     }
 
-    /// True when `turn_id` can be edited & rewound from this device (Claude Code host,
-    /// session settled, human-authored turn from this device).
+    /// True when `turn_id` can be edited & rewound from this device (Claude Code / Codex / Lockbook
+    /// host, session settled, human-authored turn from this device).
     pub fn can_edit_turn(&self, turn_id: Uuid, now_ms: i64) -> bool {
-        if !matches!(self.harness(), Harness::ClaudeCode | Harness::Lockbook)
+        if !matches!(self.harness(), Harness::ClaudeCode | Harness::Codex | Harness::Lockbook)
             || self.is_running
             || !self.queue.is_empty()
             || matches!(self.host(), Host::Elsewhere { .. })
@@ -728,7 +844,7 @@ impl Thread {
         }
     }
 
-    /// Pump background runner, folder picker, and fork task for this frame.
+    /// Pump background runner, folder picker, model discovery, and fork task for this frame.
     /// Returns a newly forked thread id if one just completed.
     pub fn pump_frame(&mut self) -> Option<Uuid> {
         let is_active = !self.embedded && !self.in_preview;
@@ -736,6 +852,9 @@ impl Thread {
         if is_active && stale && self.harness() == Harness::Lockbook {
             self.models_read = std::time::Instant::now();
             lockbook_models(Some(&self.core));
+        }
+        if is_active {
+            self.pump_offer();
         }
         let (forked, cleared_unseen) = {
             let mut sup = self.supervisor.lock().unwrap();
@@ -752,6 +871,318 @@ impl Thread {
         forked
     }
 
+    fn offer(&mut self, key: Option<String>) {
+        let lb = self.core.clone();
+        let offer = move || {
+            let kept = key.map(|key| Provider::keep_key(&lb, &key));
+            let keyed = Provider::keyed(&lb).is_some();
+            let error = match (kept, keyed) {
+                (Some(Err(err)), _) => Some(err),
+                (Some(Ok(())), false) => Some("Anthropic didn't accept that key.".to_string()),
+                _ => None,
+            };
+            (Provider::offered(&lb), keyed, error)
+        };
+        self.offering = Some(spawn_bg(&self.ctx, offer));
+    }
+
+    fn pump_offer(&mut self) {
+        let lockbook = self.harness() == Harness::Lockbook;
+        if lockbook && self.offering.is_none() && !std::mem::replace(&mut self.asked_offer, true) {
+            self.offer(None);
+        }
+        if let Some((offered, keyed, error)) = arrived(&mut self.offering) {
+            self.keyless = offered.is_none();
+            self.keyed = keyed;
+            self.keying &= !keyed && !self.keyless;
+            self.lockbook_models_info = offered.unwrap_or_default();
+            if let Some(err) = error {
+                self.set_error(err);
+            }
+            lockbook_models(Some(&self.core));
+        }
+        let codex = self.harness() == Harness::Codex;
+        if codex && !std::mem::replace(&mut self.listed_codex, true) {
+            let codex_bin = self.codex.clone();
+            self.listing_codex =
+                Some(spawn_bg(&self.ctx, move || codex_models_cached(codex_bin)));
+        }
+        if let Some(listed) = arrived(&mut self.listing_codex) {
+            self.codex_models = listed;
+        }
+    }
+
+    fn asked(&self) -> Option<Asking> {
+        let turns = self.buffer.turns();
+        let last = turns
+            .last()
+            .filter(|turn| !turn.is_open() && turn.start.by == self.me)?;
+        let mut asked = None;
+        for line in self.buffer.lines() {
+            match &line.body {
+                Body::Item { turn, agent: None, item, .. } if *turn == last.id => match item {
+                    Item::Call { call, name, args, .. } if name.ends_with("request_access") => {
+                        asked = Some((call, args));
+                    }
+                    Item::Result { call, ok: false, .. } => {
+                        asked = asked.filter(|(asked, _)| *asked != call);
+                    }
+                    _ => {}
+                },
+                Body::Grant { .. } => asked = None,
+                _ => {}
+            }
+        }
+        let (_, args) = asked?;
+        let text = |key: &str| args.get(key)?.as_str().map(str::to_string);
+        let write = args.get("write").and_then(|write| write.as_bool());
+        Some(Asking { path: text("path")?, reason: text("reason")?, write: write.unwrap_or(false) })
+    }
+
+    pub fn asking(&self) -> Option<&Asking> {
+        self.asking.as_ref()
+    }
+
+    pub fn answer_access(&mut self, allow: bool) {
+        let Some(Asking { path, write, .. }) = self.asking.take() else { return };
+        let how = if write { "read and write in" } else { "read" };
+        let reply = match allow {
+            true => format!("Go ahead: you can {how} {path}."),
+            false => format!("No: leave {path} alone."),
+        };
+        if allow {
+            self.reconcile_prefs();
+            self.persistence.set_thread_prefs(self.id, &self.prefs);
+            let config = self.run_config();
+            self.supervisor
+                .lock()
+                .unwrap()
+                .grant_and_send(self.id, path, write, reply, config);
+            self.sync_from_supervisor();
+        } else {
+            self.send(reply);
+        }
+    }
+
+    pub fn approvals(&self) -> &[Approval] {
+        &self.approvals
+    }
+
+    pub fn approve(&mut self, approval: &str, allow: bool) {
+        self.approvals.retain(|asked| asked.id != approval);
+        if self.reviewing.as_deref() == Some(approval) {
+            self.reviewing = None;
+        }
+        self.supervisor
+            .lock()
+            .unwrap()
+            .approve(self.id, approval.to_string(), allow);
+        self.sync_from_supervisor();
+    }
+
+    pub fn reviewing(&self) -> Option<&str> {
+        self.reviewing.as_deref()
+    }
+
+    pub fn set_reviewing(&mut self, approval: Option<String>) {
+        self.reviewing = approval;
+    }
+
+    pub fn is_keyless(&self) -> bool {
+        self.harness() == Harness::Lockbook && self.keyless
+    }
+
+    pub fn is_keyed(&self) -> bool {
+        self.keyed
+    }
+
+    pub fn is_keying(&self) -> bool {
+        self.harness() == Harness::Lockbook && (self.keyless || self.keying)
+    }
+
+    pub fn set_keying(&mut self, keying: bool) {
+        self.keying = keying;
+    }
+
+    pub fn submit_api_key(&mut self, key: String) {
+        self.keyless = false;
+        self.keying = true;
+        self.offer(Some(key));
+    }
+
+    pub fn codex_models(&self) -> &[CodexModel] {
+        &self.codex_models
+    }
+
+    pub fn lockbook_models_info(&self) -> &[ModelInfo] {
+        &self.lockbook_models_info
+    }
+
+    pub fn supports_queue_controls(&self) -> bool {
+        self.harness() != Harness::Codex
+    }
+
+    pub fn set_claude(&mut self, claude: PathBuf) {
+        self.claude = claude;
+    }
+
+    pub fn set_codex(&mut self, codex: PathBuf) {
+        self.codex = codex;
+        self.listed_codex = false;
+    }
+
+    /// Dynamic model options for the current harness, including Lockbook's Apple / Anthropic
+    /// models (plus "Add an Anthropic key…" when unkeyed) and Codex's discovered models.
+    pub fn model_options(&self) -> Vec<(String, Option<String>)> {
+        match self.harness() {
+            Harness::Lockbook => {
+                let mut opts: Vec<(String, Option<String>)> = if !self.lockbook_models_info.is_empty() {
+                    self.lockbook_models_info
+                        .iter()
+                        .map(|m| (model_name(&m.id), Some(m.id.clone())))
+                        .collect()
+                } else {
+                    lockbook_models(None)
+                        .iter()
+                        .filter(|(_, v)| v.is_some())
+                        .map(|(l, v)| ((*l).to_string(), v.map(str::to_string)))
+                        .collect()
+                };
+                if !self.keyed {
+                    opts.push(("Add an Anthropic key…".to_string(), Some(ADD_KEY.to_string())));
+                }
+                if opts.is_empty() {
+                    opts.push(("Default".to_string(), None));
+                }
+                opts
+            }
+            Harness::Codex => {
+                let mut opts = vec![("Default".to_string(), None)];
+                for model in &self.codex_models {
+                    opts.push((model.name.clone(), Some(model.id.clone())));
+                }
+                opts
+            }
+            _ => self
+                .models()
+                .iter()
+                .map(|(l, v)| ((*l).to_string(), v.map(str::to_string)))
+                .collect(),
+        }
+    }
+
+    /// Dynamic thinking-effort options for the current harness and selected model.
+    pub fn effort_options(&self) -> Vec<(String, Option<String>)> {
+        match self.harness() {
+            Harness::Codex => {
+                let chosen = self
+                    .codex_models
+                    .iter()
+                    .find(|m| self.prefs.model.as_deref() == Some(m.id.as_str()));
+                let running = chosen.or_else(|| self.codex_models.iter().find(|m| m.default));
+                let mut opts = vec![("Default".to_string(), None)];
+                if let Some(model) = running {
+                    for effort in &model.efforts {
+                        opts.push((Self::effort_label(effort), Some(effort.clone())));
+                    }
+                } else {
+                    for (l, v) in EFFORTS.iter().skip(1) {
+                        opts.push(((*l).to_string(), v.map(str::to_string)));
+                    }
+                }
+                opts
+            }
+            Harness::Lockbook => {
+                let active_model = self
+                    .prefs
+                    .model
+                    .as_deref()
+                    .or_else(|| self.lockbook_models_info.first().map(|m| m.id.as_str()));
+                let running = active_model.and_then(|id| {
+                    self.lockbook_models_info
+                        .iter()
+                        .find(|m| m.id == id)
+                });
+                let mut opts = vec![("Default".to_string(), None)];
+                if let Some(model) = running {
+                    for (l, v) in EFFORTS.iter().skip(1) {
+                        if let Some(val) = v {
+                            if model.efforts.iter().any(|e| e == val) {
+                                opts.push(((*l).to_string(), Some((*val).to_string())));
+                            }
+                        }
+                    }
+                } else {
+                    for (l, v) in EFFORTS.iter().skip(1) {
+                        opts.push(((*l).to_string(), v.map(str::to_string)));
+                    }
+                }
+                opts
+            }
+            _ => EFFORTS
+                .iter()
+                .map(|(l, v)| ((*l).to_string(), v.map(str::to_string)))
+                .collect(),
+        }
+    }
+
+    pub fn permission_options(
+        &self,
+    ) -> (&'static [(&'static str, Option<&'static str>)], &'static [(Option<&'static str>, &'static str)]) {
+        match self.harness() {
+            Harness::Codex => (&CODEX_PERMISSIONS, &CODEX_PERMISSION_TIPS),
+            _ => (&PERMISSIONS, &PERMISSION_TIPS),
+        }
+    }
+
+    pub fn effort_label(effort: &str) -> String {
+        if let Some((label, _)) = EFFORTS.iter().find(|(_, v)| *v == Some(effort)) {
+            return (*label).to_string();
+        }
+        let mut letters = effort.chars();
+        match letters.next() {
+            Some(first) => first.to_uppercase().chain(letters).collect(),
+            None => String::new(),
+        }
+    }
+
+    pub fn permission_label(mode: Option<&str>) -> String {
+        PERMISSIONS
+            .iter()
+            .chain(&CODEX_PERMISSIONS)
+            .find(|(_, value)| *value == mode)
+            .map(|(label, _)| label.trim_end_matches(" permissions").to_string())
+            .unwrap_or_else(|| mode.unwrap_or_default().to_string())
+    }
+
+    /// Select a model while clearing any effort unsupported by that Codex/Lockbook model.
+    pub fn select_model(&mut self, model: Option<String>) {
+        if model.as_deref() == Some(ADD_KEY) {
+            self.keying = true;
+            return;
+        }
+        let mut prefs = self.prefs.clone();
+        let effort_ok = match (self.harness(), model.as_deref(), prefs.effort.as_deref()) {
+            (_, _, None) => true,
+            (Harness::Codex, Some(id), Some(e)) => self
+                .codex_models
+                .iter()
+                .find(|m| m.id == id)
+                .is_none_or(|m| m.efforts.iter().any(|x| x == e)),
+            (Harness::Lockbook, Some(id), Some(e)) => self
+                .lockbook_models_info
+                .iter()
+                .find(|m| m.id == id)
+                .is_none_or(|m| m.efforts.iter().any(|x| x == e)),
+            _ => true,
+        };
+        if !effort_ok {
+            prefs.effort = None;
+        }
+        prefs.model = model;
+        self.set_prefs(prefs);
+    }
+
     /// The harness turns run with: the session's once it has begun, till then the one chosen.
     pub fn harness(&self) -> Harness {
         let named = match self.buffer.session() {
@@ -765,6 +1196,7 @@ impl Thread {
     pub fn models(&self) -> &'static [(&'static str, Option<&'static str>)] {
         match self.harness() {
             Harness::ClaudeCode => &MODELS,
+            Harness::Codex => &[("Default", None)],
             Harness::Antigravity => &ANTIGRAVITY_MODELS,
             Harness::GrokBuild => &GROK_MODELS,
             Harness::Pi => pi_models(&self.pi),
@@ -874,7 +1306,10 @@ impl Thread {
         if focused && !completing && !composing {
             let pressed = |key: Key| ctx.input(|i| i.key_pressed(key) && i.modifiers == Modifiers::NONE);
             let mut took = None;
-            if pressed(Key::Escape) && (self.editing.is_some() || self.is_running) {
+            if pressed(Key::Escape) && self.keying {
+                self.keying = false;
+                took = Some(Key::Escape);
+            } else if pressed(Key::Escape) && (self.editing.is_some() || self.is_running) {
                 if self.editing.is_some() {
                     self.cancel_edit();
                 } else {
@@ -1171,15 +1606,25 @@ impl Thread {
     fn model_belongs_to_harness(harness: Harness, model: &str) -> bool {
         match harness {
             Harness::ClaudeCode => MODELS.iter().any(|(_, v)| *v == Some(model)),
-            Harness::Antigravity => ANTIGRAVITY_MODELS.iter().any(|(_, v)| *v == Some(model)),
-            Harness::GrokBuild => GROK_MODELS.iter().any(|(_, v)| *v == Some(model)),
-            Harness::Pi => model.contains('/'),
-            // one of Anthropic's models for Lockbook's own agent
-            Harness::Lockbook => {
+            Harness::Codex => {
                 !model.contains('/')
+                    && !model.starts_with("claude-")
+                    && !lb_chat::apple::is(model)
                     && !MODELS.iter().any(|(_, v)| *v == Some(model))
                     && !ANTIGRAVITY_MODELS.iter().any(|(_, v)| *v == Some(model))
                     && !GROK_MODELS.iter().any(|(_, v)| *v == Some(model))
+            }
+            Harness::Antigravity => ANTIGRAVITY_MODELS.iter().any(|(_, v)| *v == Some(model)),
+            Harness::GrokBuild => GROK_MODELS.iter().any(|(_, v)| *v == Some(model)),
+            Harness::Pi => model.contains('/'),
+            // Anthropic or Apple Foundation Models for Lockbook's own agent
+            Harness::Lockbook => {
+                lb_chat::apple::is(model)
+                    || (!model.contains('/')
+                        && !model.starts_with("gpt-")
+                        && !MODELS.iter().any(|(_, v)| *v == Some(model))
+                        && !ANTIGRAVITY_MODELS.iter().any(|(_, v)| *v == Some(model))
+                        && !GROK_MODELS.iter().any(|(_, v)| *v == Some(model)))
             }
         }
     }
@@ -1191,6 +1636,15 @@ impl Thread {
         if let Some(model) = prefs.model.as_deref() {
             if !Self::model_belongs_to_harness(harness, model) {
                 prefs.model = None;
+            }
+        }
+        if let Some(permission) = prefs.permission.as_deref() {
+            let valid = match harness {
+                Harness::Codex => CODEX_PERMISSIONS.iter().any(|(_, v)| *v == Some(permission)),
+                _ => PERMISSIONS.iter().any(|(_, v)| *v == Some(permission)),
+            };
+            if !valid {
+                prefs.permission = None;
             }
         }
     }

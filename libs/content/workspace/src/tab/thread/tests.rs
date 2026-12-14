@@ -329,6 +329,8 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
     let thread = thread(&mut t);
     thread.claude =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    thread.codex =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_codex.py").into();
     thread.sessions = Some(std::env::temp_dir().join("fake-claude-sessions/projects"));
     thread.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     Some((t, id))
@@ -1068,4 +1070,102 @@ fn a_scroll_with_alt_held_goes_from_marker_to_marker() {
     act(&mut t, vec![swipe(fingers, TouchPhase::Start, 0.0, Modifiers::NONE)]);
     act(&mut t, vec![swipe(fingers, TouchPhase::Move, 30.0, Modifiers::NONE)]);
     assert!((top(&mut t, 1) - landed - 30.0).abs() < 1.0);
+}
+
+fn codex(t: &mut TestWs) {
+    let th = thread(t);
+    let prefs = ThreadPrefs { harness: Some(Harness::Codex.name().into()), ..th.prefs.clone() };
+    th.set_prefs(prefs);
+}
+
+fn all_ended(thread: &Thread, count: usize) -> bool {
+    thread.rows.len() == count
+        && thread.rows.iter().all(|row| row.view.ended.is_some())
+        && !thread.is_running
+}
+
+#[test]
+fn claude_code_reads_a_note_through_lockbooks_tools() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.doc("todo.md", "buy milk");
+    thread(&mut t).send("lockbook:read:/todo.md".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert_eq!(thread.error, None);
+    let answer = &thread.rows[0].view.answer;
+    assert!(answer.starts_with("lockbook said: ") && answer.contains("buy milk"), "{answer}");
+}
+
+#[test]
+fn what_codex_asks_to_do_is_the_users_to_allow() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    codex(&mut t);
+    thread(&mut t).send("approve".into());
+    until(&mut t, "codex asks", |thread| !thread.approvals().is_empty());
+    let approval = thread(&mut t).approvals()[0].clone();
+    assert_eq!(approval.asks, "run `/bin/zsh -lc 'git status --short'`");
+    assert_eq!(approval.reason.as_deref(), Some("it needs the network"));
+
+    thread(&mut t).approve(&approval.id, true);
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert!(thread.approvals().is_empty());
+    assert_eq!(thread.rows[0].view.answer, "accept: heard 0 earlier: approve");
+}
+
+#[test]
+fn codex_approvals_survive_closing_and_reopening_the_tab() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    codex(&mut t);
+    thread(&mut t).send("approve".into());
+    until(&mut t, "codex asks", |thread| !thread.approvals().is_empty());
+    let approval = thread(&mut t).approvals()[0].clone();
+
+    t.ws.close_tab(0);
+    t.frame();
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    until(&mut t, "pending approval reappears", |thread| !thread.approvals().is_empty());
+    assert_eq!(thread(&mut t).approvals()[0].id, approval.id);
+
+    thread(&mut t).approve(&approval.id, false);
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    assert!(thread(&mut t).approvals().is_empty());
+}
+
+#[test]
+fn sanitize_prefs_handles_codex_permissions_and_apple_models() {
+    let mut prefs = ThreadPrefs {
+        harness: Some(Harness::Codex.name().into()),
+        model: Some("sonnet".into()),
+        permission: Some("acceptEdits".into()),
+        ..Default::default()
+    };
+    Thread::sanitize_prefs_for_harness(Harness::Codex, false, &mut prefs);
+    assert_eq!(prefs.model, None);
+    assert_eq!(prefs.permission, None);
+
+    prefs.model = Some("gpt-5.4".into());
+    prefs.permission = Some("read-only".into());
+    Thread::sanitize_prefs_for_harness(Harness::Codex, false, &mut prefs);
+    assert_eq!(prefs.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(prefs.permission.as_deref(), Some("read-only"));
+
+    // Switching back to Claude Code drops Codex-only model & read-only permission.
+    Thread::sanitize_prefs_for_harness(Harness::ClaudeCode, false, &mut prefs);
+    assert_eq!(prefs.model, None);
+    assert_eq!(prefs.permission, None);
+
+    // Lockbook accepts Apple Foundation Models and rejects Codex gpt-* models.
+    let mut lb_prefs = ThreadPrefs {
+        harness: Some(Harness::Lockbook.name().into()),
+        model: Some("apple-on-device".into()),
+        ..Default::default()
+    };
+    Thread::sanitize_prefs_for_harness(Harness::Lockbook, false, &mut lb_prefs);
+    assert_eq!(lb_prefs.model.as_deref(), Some("apple-on-device"));
+
+    lb_prefs.model = Some("gpt-5.4".into());
+    Thread::sanitize_prefs_for_harness(Harness::Lockbook, false, &mut lb_prefs);
+    assert_eq!(lb_prefs.model, None);
 }
