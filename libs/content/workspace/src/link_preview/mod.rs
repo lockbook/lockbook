@@ -57,7 +57,7 @@ pub struct LinkPreviews {
     seq: Arc<AtomicU64>,
     ws_seq: Arc<AtomicU64>,
     ctx: Context,
-    client: HttpClient,
+    client: Option<HttpClient>,
     /// Where the reader's choice to contact linked sites is kept; with none,
     /// sites are never contacted.
     persistence: Option<WsPersistentStore>,
@@ -66,7 +66,7 @@ pub struct LinkPreviews {
 impl LinkPreviews {
     /// A cache that fetches previews from linked sites when the reader allows it.
     pub fn new(ctx: Context, client: HttpClient, persistence: WsPersistentStore) -> Self {
-        Self { client, persistence: Some(persistence), ..Self::offline(ctx) }
+        Self { client: Some(client), persistence: Some(persistence), ..Self::offline(ctx) }
     }
 
     /// A cache that never contacts a site, for markdown shown outside a note:
@@ -77,7 +77,7 @@ impl LinkPreviews {
             seq: Default::default(),
             ws_seq: crate::seq::ws_seq(&ctx),
             ctx,
-            client: Default::default(),
+            client: None,
             persistence: None,
         }
     }
@@ -196,8 +196,10 @@ impl LinkPreviews {
     /// Fetches and scrapes `url` off-thread, then bumps [`Self::seq`] and
     /// repaints. `attempts` counts prior consecutive failures.
     fn fetch(&self, url: String, attempts: u32) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         let this = self.clone();
-        let client = self.client.clone();
         let ctx = self.ctx.clone();
         spawn!({
             // a provider's own endpoint when it has one, else the page
@@ -259,4 +261,15 @@ fn failed_state(e: FetchError, attempts: u32) -> State {
         FetchError::Permanent(_) => None,
     };
     State::Failed { retry_at, attempts: attempts + 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_has_no_http_client() {
+        let previews = LinkPreviews::offline(Context::default());
+        assert!(previews.client.is_none());
+    }
 }
