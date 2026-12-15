@@ -6,7 +6,6 @@ use lb_rs::model::svg::buffer::{get_highlighter_colors, get_pen_colors};
 use lb_rs::model::svg::element::{DynamicColor, ManipulatorGroupId};
 use lyon::tessellation::{BuffersBuilder, FillOptions, FillTessellator, VertexBuffers};
 
-use crate::set_tool;
 use crate::tab::ExtendedInput as _;
 use crate::tab::svg_editor::CanvasAction;
 use crate::tab::svg_editor::renderer::VertexConstructor;
@@ -28,9 +27,10 @@ use crate::workspace::WsPersistentStore;
 use super::{BRUSH_THICKNESS_STEP, SCREEN_PADDING, Toolbar, ToolbarContext};
 
 impl Toolbar {
-    pub fn show_tools_island(
-        &mut self, ui: &mut egui::Ui, controls_rect: egui::Rect,
+    pub(super) fn show_tools_island(
+        &mut self, ui: &mut egui::Ui, tlbr_ctx: &mut ToolbarContext,
     ) -> InnerResponse<InnerResponse<InnerResponse<()>>> {
+        let controls_rect = tlbr_ctx.controls_rect;
         // Let Area measure invisibly before anchoring its first visible frame.
         // A previous-frame height places new or resized tools below the anchor.
         let style = ui.style().clone();
@@ -65,35 +65,35 @@ impl Toolbar {
                             .icon(&Icon::HAND.size(tool_icon_size))
                             .show(ui);
                         if selection_btn.clicked() || selection_btn.drag_started() {
-                            set_tool!(self, Tool::Selection);
+                            self.set_tool(Tool::Selection, tlbr_ctx.settings, tlbr_ctx.cfg);
                         }
 
                         let pen_btn = Button::default()
                             .icon(&Icon::BRUSH.size(tool_icon_size))
                             .show(ui);
                         if pen_btn.clicked() || pen_btn.drag_started() {
-                            set_tool!(self, Tool::Pen);
+                            self.set_tool(Tool::Pen, tlbr_ctx.settings, tlbr_ctx.cfg);
                         }
 
                         let highlighter_btn = Button::default()
                             .icon(&Icon::PENCIL.size(tool_icon_size))
                             .show(ui);
                         if highlighter_btn.clicked() || highlighter_btn.drag_started() {
-                            set_tool!(self, Tool::Highlighter);
+                            self.set_tool(Tool::Highlighter, tlbr_ctx.settings, tlbr_ctx.cfg);
                         }
 
                         let eraser_btn = Button::default()
                             .icon(&Icon::ERASER.size(tool_icon_size))
                             .show(ui);
                         if eraser_btn.clicked() || eraser_btn.drag_started() {
-                            set_tool!(self, Tool::Eraser);
+                            self.set_tool(Tool::Eraser, tlbr_ctx.settings, tlbr_ctx.cfg);
                         }
 
                         let shapes_btn = Button::default()
                             .icon(&Icon::SHAPES.size(tool_icon_size))
                             .show(ui);
                         if shapes_btn.clicked() || shapes_btn.drag_started() {
-                            set_tool!(self, Tool::Shapes);
+                            self.set_tool(Tool::Shapes, tlbr_ctx.settings, tlbr_ctx.cfg);
                         }
 
                         let active_rect = match self.active_tool {
@@ -191,10 +191,6 @@ impl Toolbar {
     pub fn show_tool_popovers_at_cursor(
         &mut self, ui: &mut egui::Ui, tlbr_ctx: &mut ToolbarContext,
     ) -> Option<Response> {
-        if self.show_tool_popover {
-            self.show_at_cursor_tool_popover = None;
-        }
-
         if self.show_at_cursor_tool_popover.is_none() || self.active_tool == Tool::Selection {
             return None;
         }
@@ -325,10 +321,11 @@ impl Toolbar {
         }
     }
 
-    pub fn hide_tool_popover(
+    pub(super) fn hide_tool_popover(
         &mut self, canvas_settings: &mut CanvasSettings, cfg: &mut WsPersistentStore,
     ) {
         self.show_tool_popover = false;
+        self.layout.tool_popover = None;
         self.show_at_cursor_tool_popover = None;
 
         let color = self.pen.active_color.light;
@@ -438,19 +435,17 @@ impl Toolbar {
 
 fn show_pen_popover(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarContext) {
     ui.set_width(220.0);
-    let max_height = (tlbr_ctx.controls_rect.height() - 2.0 * SCREEN_PADDING.y - 80.0).max(100.0);
-    egui::ScrollArea::vertical()
-        .id_salt("pen_settings_scroll")
-        .max_height(max_height)
-        .show(ui, |ui| show_pen_popover_contents(ui, pen, tlbr_ctx));
-}
-
-fn show_pen_popover_contents(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarContext) {
     ui.spacing_mut().slider_width = ui.available_width();
-    show_stroke_preview(ui, pen, tlbr_ctx);
-    // a bit hacky but without this there will be collision with
-    // thickness hints.
-    ui.add_space(20.0);
+    let compact = tlbr_ctx.controls_rect.height() < 650.0;
+    if compact {
+        // Fit the thirteen swatches into two rows and keep room for both sliders.
+        ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+        ui.spacing_mut().interact_size.y = 18.0;
+    } else {
+        show_stroke_preview(ui, pen, tlbr_ctx);
+    }
+    // Leave room above the slider for its thickness hints.
+    ui.add_space(if compact { 12.0 } else { 20.0 });
 
     show_thickness_slider(
         ui,
@@ -459,7 +454,9 @@ fn show_pen_popover_contents(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut To
         BRUSH_THICKNESS_STEP,
     );
 
-    ui.add_space(10.0);
+    if !compact {
+        ui.add_space(10.0);
+    }
 
     ui.horizontal(|ui| {
         ui.label("Fixed zoom thickness: ");
@@ -469,22 +466,30 @@ fn show_pen_popover_contents(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut To
         });
     });
 
-    ui.add_space(30.0);
+    if !compact {
+        ui.add_space(30.0);
+    }
 
     ui.horizontal_wrapped(|ui| {
         show_color_swatches(ui, get_pen_colors(), pen);
     });
 
-    ui.add_space(10.0);
+    if !compact {
+        ui.add_space(10.0);
+    }
 
     show_opacity_slider(ui, &mut pen.active_opacity, &pen.active_color);
 
-    ui.add_space(16.0);
-    show_advanced_pen_settings(ui, pen);
-    ui.add_space(4.0);
+    if !compact {
+        ui.add_space(16.0);
+    }
+    show_advanced_pen_settings(ui, pen, compact);
+    if !compact {
+        ui.add_space(4.0);
+    }
 }
 
-fn show_advanced_pen_settings(ui: &mut egui::Ui, pen: &mut Pen) -> Response {
+fn show_advanced_pen_settings(ui: &mut egui::Ui, pen: &mut Pen, compact: bool) -> Response {
     let chevron = if pen.show_advanced_settings { Icon::CHEVRON_UP } else { Icon::CHEVRON_DOWN };
     let response = ui.add_sized(
         [ui.available_width(), 30.0],
@@ -499,7 +504,9 @@ fn show_advanced_pen_settings(ui: &mut egui::Ui, pen: &mut Pen) -> Response {
     if !pen.show_advanced_settings {
         return response;
     }
-    ui.add_space(10.0);
+    if !compact {
+        ui.add_space(10.0);
+    }
     let label = ui.label(RichText::new("Sample error").size(13.0));
     ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(80.0);
     ui.add(
@@ -509,16 +516,17 @@ fn show_advanced_pen_settings(ui: &mut egui::Ui, pen: &mut Pen) -> Response {
             .suffix(" pt"),
     )
     .labelled_by(label.id);
-    ui.add(
-        egui::Label::new(
-            RichText::new("Higher values smooth more. Lower values follow your input.")
-                .small()
-                .weak(),
-        )
-        .wrap(),
-    );
-
-    ui.add_space(12.0);
+    if !compact {
+        ui.add(
+            egui::Label::new(
+                RichText::new("Higher values smooth more. Lower values follow your input.")
+                    .small()
+                    .weak(),
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+    }
     let label = ui.label(RichText::new("Pressure sensitivity").size(13.0));
     ui.add(
         egui::Slider::new(&mut pen.pressure_alpha, 0.0..=1.0)
@@ -535,14 +543,18 @@ fn show_advanced_pen_settings(ui: &mut egui::Ui, pen: &mut Pen) -> Response {
             }),
     )
     .labelled_by(label.id);
-    ui.add(
-        egui::Label::new(
-            RichText::new("Controls how pressure changes stroke width. 0% keeps a constant width.")
+    if !compact {
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Controls how pressure changes stroke width. 0% keeps a constant width.",
+                )
                 .small()
                 .weak(),
-        )
-        .wrap(),
-    );
+            )
+            .wrap(),
+        );
+    }
     response
 }
 
@@ -666,24 +678,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expanded_pen_popover_fits_short_viewports() {
+    fn pen_popover_grows_upward_and_fits_short_viewports() {
         use crate::tab::svg_editor::history::History;
         use crate::tab::svg_editor::{InputContext, ViewportSettings};
         use lb_rs::model::svg::buffer::Buffer;
-        for (height, dark) in [(700.0, true), (700.0, false), (320.0, false)] {
+        for (height, dark) in [(700.0, true), (650.0, false), (320.0, false)] {
             let ctx = crate::tab::markdown_editor::test_egui_ctx();
             ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-            let mut pen = Pen::default();
-            pen.show_advanced_settings = true;
-            pen.pressure_alpha = 0.5;
+            let mut toolbar = Toolbar::new(0, &CanvasSettings::default());
+            toolbar.show_tool_popover = true;
             let mut buffer = Buffer::new("<svg xmlns='http://www.w3.org/2000/svg'></svg>");
             let mut history = History::default();
             let mut settings = CanvasSettings::default();
             let mut viewport = ViewportSettings::default();
             let mut cfg = WsPersistentStore::in_memory();
             let input = InputContext::default();
-            for _ in 0..2 {
-                let mut rect = egui::Rect::NOTHING;
+            let mut collapsed = egui::Rect::NOTHING;
+            for frame in 0..6 {
+                toolbar.pen.show_advanced_settings = (2..4).contains(&frame);
                 let mut output = ctx.run_pass(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
@@ -694,33 +706,43 @@ mod tests {
                     },
                     |ctx| {
                         ctx.root_ui(|ui| {
-                            egui::Frame::window(ui.style()).show(ui, |ui| {
-                                let mut painter = ui.painter().clone();
-                                let mut context = ToolbarContext {
-                                    controls_rect: egui::Rect::from_min_size(
-                                        egui::Pos2::ZERO,
-                                        egui::vec2(300.0, height),
-                                    ),
-                                    painter: &mut painter,
-                                    buffer: &mut buffer,
-                                    history: &mut history,
-                                    settings: &mut settings,
-                                    viewport_settings: &mut viewport,
-                                    cfg: &mut cfg,
-                                    input_ctx: &input,
-                                    read_only: false,
-                                };
-                                rect = ui
-                                    .scope(|ui| show_pen_popover(ui, &mut pen, &mut context))
-                                    .response
-                                    .rect;
-                            });
+                            crate::tab::svg_editor::set_style(ui);
+                            let mut painter = ui.painter().clone();
+                            let mut context = ToolbarContext {
+                                controls_rect: egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(300.0, height),
+                                ),
+                                painter: &mut painter,
+                                buffer: &mut buffer,
+                                history: &mut history,
+                                settings: &mut settings,
+                                viewport_settings: &mut viewport,
+                                cfg: &mut cfg,
+                                input_ctx: &input,
+                                read_only: false,
+                            };
+                            toolbar.show_tools_island(ui, &mut context);
+                            toolbar.show_tool_popovers(ui, &mut context);
                         });
                     },
                 );
                 output.textures_delta.clear();
-                assert!(rect.height() <= height - 100.0, "{rect:?}");
-                assert!(rect.width() <= 222.0, "{rect:?}");
+                if frame % 2 == 0 {
+                    continue;
+                }
+                let rect = toolbar.layout.tool_popover.unwrap();
+                assert!(rect.top() >= 0.0 && rect.height() > 100.0, "{height} {frame} {rect:?}");
+                if frame == 1 {
+                    collapsed = rect;
+                } else {
+                    assert!((rect.bottom() - collapsed.bottom()).abs() < 1.0);
+                    if frame == 3 {
+                        assert!(rect.height() > collapsed.height() + 50.0);
+                    } else {
+                        assert!((rect.height() - collapsed.height()).abs() < 1.0);
+                    }
+                }
             }
         }
     }
@@ -746,7 +768,7 @@ mod tests {
                     ctx.root_ui(|ui| {
                         egui::CentralPanel::default().show(ui, |ui| {
                             ui.set_width(220.0);
-                            response = Some(show_advanced_pen_settings(ui, &mut pen));
+                            response = Some(show_advanced_pen_settings(ui, &mut pen, false));
                         });
                     });
                 },

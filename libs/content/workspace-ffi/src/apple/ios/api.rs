@@ -10,7 +10,6 @@ use workspace_rs::tab::markdown_editor::input::{
     Advance, Bound, Event, Gesture, Increment, Location, Region,
 };
 use workspace_rs::tab::markdown_editor::text_units::Unit;
-use workspace_rs::tab::svg_editor::Tool;
 use workspace_rs::tab::{ContentState, ExtendedInput as _, TabContent};
 
 use super::super::response::*;
@@ -812,11 +811,7 @@ pub unsafe extern "C" fn toggle_drawing_tool(obj: *mut c_void) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
     if let Some(svg) = obj.workspace.current_tab_svg_mut() {
-        svg.toolbar.set_tool(
-            svg.toolbar.previous_tool.unwrap_or(Tool::Pen),
-            &mut svg.settings,
-            &mut svg.cfg,
-        );
+        svg.toggle_previous_tool();
     }
 }
 
@@ -827,7 +822,7 @@ pub unsafe extern "C" fn show_tool_popover_at_cursor(obj: *mut c_void) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
     if let Some(svg) = obj.workspace.current_tab_svg_mut() {
-        svg.toolbar.toggle_at_cursor_tool_popover();
+        svg.toggle_at_cursor_tool_popover();
     }
 }
 

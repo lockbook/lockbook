@@ -87,7 +87,10 @@ impl SVGEditor {
                     ScreenPoint(paste_pos),
                 );
                 if !new_ids.is_empty() {
-                    self.toolbar.active_tool = Tool::Selection;
+                    if self.toolbar.active_tool() != Tool::Selection {
+                        self.toolbar
+                            .set_tool(Tool::Selection, &mut self.settings, &mut self.cfg);
+                    }
 
                     self.toolbar.selection.selected_elements = new_ids
                         .iter()
@@ -111,7 +114,7 @@ impl SVGEditor {
 
 pub(super) fn paste_images(
     ui: &egui::Ui, images: Vec<(Uuid, Arc<Vec<u8>>)>, position: egui::Pos2, toolbar: &mut Toolbar,
-    ctx: &mut ToolContext,
+    ctx: &mut ToolContext, cfg: &mut crate::workspace::WsPersistentStore,
 ) {
     let ids: Vec<_> = images
         .into_iter()
@@ -122,7 +125,9 @@ pub(super) fn paste_images(
     }
     ctx.history
         .save(super::Event::Insert(ids.iter().map(|&id| InsertElement { id }).collect()));
-    toolbar.active_tool = Tool::Selection;
+    if toolbar.active_tool() != Tool::Selection {
+        toolbar.set_tool(Tool::Selection, ctx.settings, cfg);
+    }
     toolbar.selection.selected_elements = ids
         .into_iter()
         .map(|id| SelectedElement { id, transform: Default::default() })

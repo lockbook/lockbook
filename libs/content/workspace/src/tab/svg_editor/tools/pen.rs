@@ -306,10 +306,11 @@ impl Pen {
         if let Some(EditableElement::Path(path)) = pen_ctx.buffer.elements.get_mut(&self.current_id)
         {
             path.diff_state.data_changed = true;
-            // Release coordinates are real samples too; missing pressure holds
-            // the last value rather than inventing a zero-pressure endpoint.
+            // Android can report zero force on lift at the last contact point.
+            // Keep its contact pressure, but allow a new endpoint to taper to zero.
             let pressure = payload
                 .force
+                .filter(|force| *force != 0.0 || !self.path_builder.ends_at(document_pos))
                 .map(|force| (force * 2.0 - 1.0) * self.pressure_alpha);
             self.path_builder.finish(
                 document_pos,

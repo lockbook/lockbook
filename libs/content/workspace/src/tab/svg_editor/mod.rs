@@ -597,7 +597,7 @@ fn execute_action(
     }
     match action {
         A::PasteImages { images, position } => {
-            clip::paste_images(ui, images, position, toolbar, ctx)
+            clip::paste_images(ui, images, position, toolbar, ctx, cfg)
         }
         A::Pen(event) => toolbar.pen.handle_tool_event(ui, event, ctx),
         A::Highlighter(event) => toolbar.highlighter.handle_tool_event(ui, event, ctx),
@@ -612,7 +612,7 @@ fn execute_action(
         A::Undo => ctx.history.undo(ctx.buffer),
         A::Redo => ctx.history.redo(ctx.buffer),
         A::SetTool(tool) => toolbar.set_tool(tool, ctx.settings, cfg),
-        A::ToggleToolPopover => toolbar.toggle_at_cursor_tool_popover(),
+        A::ToggleToolPopover => toolbar.toggle_at_cursor_tool_popover(ctx.settings, cfg),
         A::DeleteSelection => toolbar
             .selection
             .handle_tool_event(ui, SelectionEvent::Delete, ctx),
@@ -623,7 +623,7 @@ fn execute_action(
             .selection
             .handle_tool_event(ui, SelectionEvent::Cut, ctx),
         A::SelectAll => {
-            if toolbar.active_tool != Tool::Selection {
+            if toolbar.active_tool() != Tool::Selection {
                 toolbar.set_tool(Tool::Selection, ctx.settings, cfg);
             }
             toolbar

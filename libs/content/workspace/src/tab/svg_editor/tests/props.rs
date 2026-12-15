@@ -295,7 +295,7 @@ fn image_paste_selects_the_batch_and_undoes_once() {
             let expected_count = images.len();
             if inserted.len() != expected_count
                 || selected != inserted
-                || canvas.svg_ref().toolbar.active_tool != Tool::Selection
+                || canvas.svg_ref().toolbar.active_tool() != Tool::Selection
             {
                 return Err(format!(
                     "paste selection: inserted {inserted:?}, selected {selected:?}"
@@ -1138,19 +1138,27 @@ fn smoothed_strokes_survive_prediction_batching_save_and_history() {
 
 #[test]
 fn advanced_pen_values_are_saved_when_the_popover_closes() {
-    let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
-    let svg = canvas.svg();
-    svg.toolbar.pen.sample_error = 1.4;
-    svg.toolbar.pen.pressure_alpha = 0.7;
-    svg.toolbar
-        .hide_tool_popover(&mut svg.settings, &mut svg.cfg);
-    let settings = svg.cfg.get_canvas_settings().pen;
-    assert_eq!(settings.sample_error, 1.4);
-    assert_eq!(settings.pressure_alpha, 0.7);
-    let restored =
-        super::super::tools::pen::Pen::new(settings, super::super::tools::pen::PenKind::Pen);
-    assert_eq!(restored.sample_error, 1.4);
-    assert_eq!(restored.pressure_alpha, 0.7);
+    for close in [
+        CanvasAction::SetTool(Tool::Pen),
+        CanvasAction::SetTool(Tool::Eraser),
+        CanvasAction::ToggleToolPopover,
+    ] {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        let open = if matches!(close, CanvasAction::ToggleToolPopover) {
+            CanvasAction::ToggleToolPopover
+        } else {
+            CanvasAction::SetTool(Tool::Pen)
+        };
+        canvas.act(open);
+        assert!(canvas.svg().toolbar.has_visible_popover());
+        canvas.svg().toolbar.pen.sample_error = 1.4;
+        canvas.svg().toolbar.pen.pressure_alpha = 0.7;
+        canvas.act(close);
+        assert!(!canvas.svg().toolbar.has_visible_popover());
+        let settings = canvas.svg().cfg.get_canvas_settings().pen;
+        assert_eq!(settings.sample_error, 1.4);
+        assert_eq!(settings.pressure_alpha, 0.7);
+    }
 }
 
 #[test]
@@ -1190,4 +1198,16 @@ fn full_pressure_sensitivity_handles_zero_force_endpoints() {
     let mut reopened = TestCanvas::open_with_images(&saved, canvas.images.clone());
     reopened.set_viewport(canvas.master());
     differs("full pressure stroke", &canvas_mask(&canvas), &canvas_mask(&reopened)).unwrap();
+}
+
+#[test]
+fn zero_force_lift_preserves_contact_pressure_only_at_the_same_point() {
+    for (end_x, expected) in [(200.0, vec![0.5, 0.5]), (210.0, vec![0.5, -1.0])] {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        canvas.svg().toolbar.pen.pressure_alpha = 1.0;
+        let payload = |x, force| ToolPayload { pos: pos2(x, 300.0), force: Some(force), id: None };
+        canvas.act(CanvasAction::Pen(PathEvent::Draw(payload(200.0, 0.75))));
+        canvas.act(CanvasAction::Pen(PathEvent::End(payload(end_x, 0.0))));
+        assert_eq!(snapshot(&canvas)[0].pressures.as_ref().unwrap(), &expected);
+    }
 }

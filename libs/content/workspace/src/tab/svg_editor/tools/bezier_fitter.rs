@@ -129,6 +129,12 @@ impl BezierFitter {
         self.render(path, pressures);
     }
 
+    pub fn ends_at(&self, point: egui::Pos2) -> bool {
+        self.samples
+            .last()
+            .is_some_and(|s| s.pos == DVec2::new(point.x as f64, point.y as f64))
+    }
+
     pub fn finish(
         &mut self, point: egui::Pos2, pressure: Option<f32>,
         path: &mut Subpath<ManipulatorGroupId>, pressures: &mut Vec<f32>,
