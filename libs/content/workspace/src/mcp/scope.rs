@@ -1,7 +1,3 @@
-use lb_rs::blocking::Lb;
-
-pub const IGNORE_FILE: &str = ".agentignore";
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Grant {
     pub path: String,
@@ -13,7 +9,6 @@ pub struct Scope {
     folders: Vec<String>,
     read_only: Vec<String>,
     hidden: Vec<String>,
-    pub(super) ignores: Vec<(String, Vec<String>)>,
 }
 
 impl Scope {
@@ -69,14 +64,7 @@ impl Scope {
     }
 
     pub fn walled(&self, path: &str) -> bool {
-        let path = normalize(path);
-        if path.split('/').any(|seg| seg.starts_with('.')) {
-            return true;
-        }
-        self.ignores.iter().any(|(dir, patterns)| {
-            path.strip_prefix(dir.as_str())
-                .is_some_and(|rest| patterns.iter().any(|p| pattern_matches(p, rest)))
-        })
+        normalize(path).split('/').any(|seg| seg.starts_with('.'))
     }
 
     pub(super) fn refusal(&self, path: &str) -> String {
@@ -94,25 +82,6 @@ impl Scope {
                 folders.join(", ")
             )
         }
-    }
-
-    pub(super) fn load_ignores(&mut self, lb: &Lb) -> bool {
-        let mut ignores = Vec::new();
-        for file in lb.list_metadatas().unwrap_or_default() {
-            if file.name != IGNORE_FILE || !file.is_document() {
-                continue;
-            }
-            let (Ok(path), Ok(bytes)) = (lb.get_path_by_id(file.id), lb.read_document(file.id))
-            else {
-                continue;
-            };
-            let dir = folder(&path[..path.len() - IGNORE_FILE.len()]);
-            ignores.push((dir, parse_ignore(&String::from_utf8_lossy(&bytes))));
-        }
-        ignores.sort();
-        let changed = ignores != self.ignores;
-        self.ignores = ignores;
-        changed
     }
 }
 
@@ -149,42 +118,12 @@ pub(super) fn folder(path: &str) -> String {
     s
 }
 
-fn parse_ignore(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.trim_start_matches('/').to_string())
-        .collect()
-}
-
-fn pattern_matches(pattern: &str, rest: &str) -> bool {
-    let pattern: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let rest: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-    pattern.len() <= rest.len() && pattern.iter().zip(&rest).all(|(p, r)| glob(p, r))
-}
-
-fn glob(pattern: &str, text: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == text,
-        Some((head, tail)) => text.strip_prefix(head).is_some_and(|after| {
-            (0..=after.len())
-                .filter(|&i| after.is_char_boundary(i))
-                .any(|i| glob(tail, &after[i..]))
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn scope() -> Scope {
-        let mut scope = Scope::new("/team/");
-        scope.ignores.push((
-            "/team/".into(),
-            parse_ignore("# secrets\nprod-secrets/\n*.key\nnotes/private*.md\n"),
-        ));
-        scope
+        Scope::new("/team/")
     }
 
     #[test]
@@ -217,22 +156,20 @@ mod tests {
         assert!(s.writable("/team/todo.md"));
         let s = s.with_grant(&Grant { path: "/elsewhere/drafts".into(), write: true });
         assert!(s.writable("/elsewhere/drafts/a.md") && !s.writable("/elsewhere/note.md"));
-        let s = s.with_grant(&Grant { path: "/team/api.key".into(), write: true });
-        assert!(!s.visible("/team/api.key"));
+        let s = s.with_grant(&Grant { path: "/team/.secret/api.key".into(), write: true });
+        assert!(!s.visible("/team/.secret/api.key"));
     }
 
     #[test]
     fn walls_beat_folders_at_any_depth() {
         let s = scope();
-        assert!(s.walled("/team/prod-secrets/keys.md"));
-        assert!(s.walled("/team/prod-secrets/"));
-        assert!(s.walled("/team/api.key"));
-        assert!(s.walled("/team/notes/private-journal.md"));
-        assert!(!s.walled("/team/notes/public.md"));
         assert!(s.walled("/team/.agent/providers/x.json"));
-        assert!(s.walled("/team/.agentignore"));
-        assert!(!s.visible("/team/api.key"));
-        assert_eq!(s.refusal("/team/api.key"), "does not exist");
+        assert!(s.walled("/team/.secret/keys.md"));
+        assert!(s.walled("/team/.secret/"));
+        assert!(s.walled("/team/notes/.env"));
+        assert!(!s.walled("/team/notes/public.md"));
+        assert!(!s.visible("/team/.secret/keys.md"));
+        assert_eq!(s.refusal("/team/.secret/keys.md"), "does not exist");
     }
 
     #[test]
@@ -246,28 +183,12 @@ mod tests {
     }
 
     #[test]
-    fn ignore_files_only_cover_their_own_folder() {
-        let mut s = Scope::new("/");
-        s.ignores = scope().ignores;
-        assert!(!s.walled("/home/prod-secrets/keys.md"));
-    }
-
-    #[test]
     fn paths_normalize_before_checks() {
         let s = scope();
         assert!(s.visible("/team//todo.md"));
         assert!(!s.visible("/team/../elsewhere/note.md"));
-        assert!(s.walled("/team/x/../prod-secrets/k.md"));
+        assert!(s.walled("/team/x/../.secret/k.md"));
         assert_eq!(normalize("/a/b/../c/"), "/a/c/");
         assert_eq!(normalize("a//b"), "/a/b");
-    }
-
-    #[test]
-    fn globs_match_within_a_segment() {
-        assert!(glob("*.key", "api.key"));
-        assert!(glob("private*", "private-journal.md"));
-        assert!(!glob("*.key", "api.keys"));
-        assert!(glob("a*b*c", "axxbyyc"));
-        assert!(!glob("a*b", "ab/c"));
     }
 }

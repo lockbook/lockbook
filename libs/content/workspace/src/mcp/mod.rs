@@ -8,7 +8,7 @@ mod tests;
 use lb_rs::blocking::Lb;
 use serde_json::{Value, json};
 
-pub use scope::{Grant, IGNORE_FILE, Scope};
+pub use scope::{Grant, Scope};
 use scope::{folder, normalize};
 use tools::{Answer, Tools, schema, str_arg};
 pub use tools::{INSTRUCTIONS, Outcome, ToolSchema};
@@ -109,7 +109,6 @@ impl Mcp {
             return Err(Outcome::err("request_access needs a reason to show the user"));
         }
         let path = normalize(raw.trim());
-        self.tools.refresh();
         let scope = self.tools.scope();
         let exists = !scope.walled(&path) && !scope.hidden(&path);
         let Some(file) = self.tools.file_at(&path)?.filter(|_| exists) else {

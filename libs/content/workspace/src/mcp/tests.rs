@@ -24,8 +24,7 @@ fn small_vault() -> Lb {
     write(&lb, "/home/todo.md", "# Todo\n\n- milk\n");
     write(&lb, "/home/notes/plan.md", "# Plan\n\nShip Chat soon\n\n## Later\n\nvoice\n");
     write(&lb, "/home/team/public.md", "hello team");
-    write(&lb, "/home/team/secret/keys.md", "the team keys");
-    write(&lb, "/home/team/.agentignore", "secret/\n");
+    write(&lb, "/home/team/.secret/keys.md", "the team keys");
     write(&lb, "/elsewhere/x.md", "x marks the team");
     lb
 }
@@ -42,8 +41,8 @@ fn reads_stay_inside_the_scope() {
 
     let args = json!({"path": "/home/notes/plan.md", "section": "later"});
     assert_eq!(call(&mut tools, "read", args), ("## Later\n\nvoice".into(), true));
-    let (text, ok) = call(&mut tools, "read", json!({"path": "/home/team/secret/keys.md"}));
-    assert!(!ok && text == "/home/team/secret/keys.md does not exist", "{text}");
+    let (text, ok) = call(&mut tools, "read", json!({"path": "/home/team/.secret/keys.md"}));
+    assert!(!ok && text == "/home/team/.secret/keys.md does not exist", "{text}");
     let (text, ok) = call(&mut tools, "read", json!({"path": "/elsewhere/x.md"}));
     assert!(!ok && text.contains("outside"), "{text}");
     let (text, ok) = call(&mut tools, "read", json!({"path": "/home/notes"}));
@@ -62,7 +61,7 @@ fn search_is_lb_rs_search_over_what_the_scope_shows() {
     let (hits, _) = call(&mut tools, "search", json!({"query": "plan", "folder": "/home/team"}));
     assert_eq!(hits, "no matches");
     for (query, folder) in
-        [("keys", "/home"), ("x", "/home"), ("marks", "/elsewhere"), ("keys", "/home/team/secret")]
+        [("keys", "/home"), ("x", "/home"), ("marks", "/elsewhere"), ("keys", "/home/team/.secret")]
     {
         let (hits, ok) = call(&mut tools, "search", json!({"query": query, "folder": folder}));
         assert!(hits == "no matches" || !ok, "{query} in {folder}: {hits}");
@@ -78,10 +77,6 @@ fn search_is_lb_rs_search_over_what_the_scope_shows() {
     let (hits, _) = call(&mut tools, "search", json!({"query": "zucchini"}));
     assert_eq!(hits, "/home/todo.md\n  # Todo - milk - Zucchini");
 
-    write(&lb, "/home/.agentignore", "todo.md\n");
-    let (hits, _) = call(&mut tools, "search", json!({"query": "zucchini"}));
-    assert_eq!(hits, "no matches");
-
     let (text, ok) = call(&mut tools, "search", json!({"query": " "}));
     assert!(!ok && text == "search needs a query");
 }
@@ -92,8 +87,8 @@ fn writes_stay_inside_the_scope() {
     let mut tools = Tools::new(lb.clone(), Scope::new("/home/"));
 
     for (name, args) in [
-        ("create", json!({"path": "/home/team/secret/new.md"})),
-        ("move", json!({"path": "/home/todo.md", "to": "/home/team/secret/todo.md"})),
+        ("create", json!({"path": "/home/team/.secret/new.md"})),
+        ("move", json!({"path": "/home/todo.md", "to": "/home/team/.secret/todo.md"})),
     ] {
         assert!(matches!(tools.call(name, &args), Outcome::Abort { .. }), "{name}");
     }
@@ -136,7 +131,7 @@ fn delete_takes_notes_and_empty_folders() {
 
     let (text, ok) = call(&mut tools, "delete", json!({"path": "/home/notes"}));
     assert!(!ok && text == "/home/notes is not empty; delete what is in it first", "{text}");
-    let (text, ok) = call(&mut tools, "delete", json!({"path": "/home/team/secret"}));
+    let (text, ok) = call(&mut tools, "delete", json!({"path": "/home/team/.secret"}));
     assert!(!ok && text.contains("does not exist"), "{text}");
     assert!(lb.get_by_path("/home/notes/plan.md").is_ok());
 
@@ -151,7 +146,7 @@ fn delete_takes_notes_and_empty_folders() {
 fn a_file_is_named_by_its_link_or_id_as_well_as_its_path() {
     let lb = small_vault();
     let plan = lb.get_by_path("/home/notes/plan.md").unwrap().id;
-    let keys = lb.get_by_path("/home/team/secret/keys.md").unwrap().id;
+    let keys = lb.get_by_path("/home/team/.secret/keys.md").unwrap().id;
     let outside = lb.get_by_path("/elsewhere/x.md").unwrap().id;
     let notes = lb.get_by_path("/home/notes").unwrap().id;
     let mut tools = Tools::new(lb.clone(), Scope::new("/home/"));
@@ -349,7 +344,7 @@ fn walls_are_not_for_asking() {
     let lb = small_vault();
     let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/notes/").hiding("/home/talk.thread"));
     write(&lb, "/home/talk.thread", "{}");
-    for path in ["/home/team/secret", "/home/team/.agentignore", "/home/talk.thread", "/nowhere"] {
+    for path in ["/home/team/.secret", "/home/team/.agent", "/home/talk.thread", "/nowhere"] {
         let (text, ok) = asked(&mut mcp, json!({"path": path, "reason": "curious", "write": true}));
         assert!(!ok && text == format!("{path} does not exist"), "{text}");
     }
@@ -358,9 +353,9 @@ fn walls_are_not_for_asking() {
     assert!(mcp.asked().is_none());
 
     mcp.grant(Grant { path: "/home/team".into(), write: true });
-    let keys = json!({"path": "/home/team/secret/keys.md"});
-    assert_eq!(mcp.call("read", &keys), Outcome::err("/home/team/secret/keys.md does not exist"));
-    let create = json!({"path": "/home/team/secret/new.md"});
+    let keys = json!({"path": "/home/team/.secret/keys.md"});
+    assert_eq!(mcp.call("read", &keys), Outcome::err("/home/team/.secret/keys.md does not exist"));
+    let create = json!({"path": "/home/team/.secret/new.md"});
     assert!(matches!(mcp.call("create", &create), Outcome::Abort { .. }));
     assert!(mcp.aborted().is_some() && mcp.aborted().is_none());
 }

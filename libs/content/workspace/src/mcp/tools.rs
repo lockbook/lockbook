@@ -74,22 +74,14 @@ impl Tools {
         &self.scope
     }
 
-    pub fn set_scope(&mut self, mut scope: Scope) {
-        scope.ignores = std::mem::take(&mut self.scope.ignores);
+    pub fn set_scope(&mut self, scope: Scope) {
         if scope != self.scope {
             self.index = None;
         }
         self.scope = scope;
     }
 
-    pub(super) fn refresh(&mut self) {
-        if self.scope.load_ignores(&self.lb) {
-            self.index = None;
-        }
-    }
-
     pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
-        self.refresh();
         let answer = match name {
             "search" => self.search(args),
             "read" => self.read(args),
