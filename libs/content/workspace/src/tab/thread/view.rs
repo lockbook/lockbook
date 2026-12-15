@@ -116,6 +116,7 @@ enum Pick {
     Permission(Option<String>),
     Model(Option<String>),
     Effort(Option<String>),
+    Speed(Option<String>),
 }
 
 type Options = Vec<(String, Option<String>)>;
@@ -944,21 +945,16 @@ impl Thread {
             let taken = |m: &ModelInfo| m.efforts.iter().any(|e| Some(e.as_str()) == *effort);
             !lockbook || effort.is_none() || running.is_some_and(taken)
         };
+        let codex = match agent {
+            Agent::Runs(Harness::Codex) => self.codex_model(model.as_deref()),
+            _ => None,
+        };
         let efforts = match agent {
             Agent::Runs(Harness::Codex) => {
-                let chosen = self
-                    .codex_models
-                    .iter()
-                    .find(|m| Some(&m.id) == model.as_ref());
-                let running = chosen.or(self.codex_models.iter().find(|m| m.default));
                 let effort = |effort: &String| (effort_label(effort), Some(effort.clone()));
                 [("Default".to_string(), None)]
                     .into_iter()
-                    .chain(
-                        running
-                            .into_iter()
-                            .flat_map(|m| m.efforts.iter().map(effort)),
-                    )
+                    .chain(codex.into_iter().flat_map(|m| m.efforts.iter().map(effort)))
                     .collect()
             }
             _ => options(&EFFORTS.iter().filter(takes).copied().collect::<Vec<_>>()),
@@ -967,7 +963,7 @@ impl Thread {
             Agent::Runs(Harness::Codex) => (&CODEX_PERMISSIONS, &CODEX_PERMISSION_TIPS),
             _ => (&PERMISSIONS, &PERMISSION_TIPS),
         };
-        let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
+        let controls = |ui: &mut Ui| {
             let mut picked = None;
 
             if choosing {
@@ -1003,6 +999,22 @@ impl Thread {
                 let (_, choice) = choose(ui, t, "Thinking", &efforts, prefs.effort.as_deref());
                 picked = picked.or(choice.map(Pick::Effort));
             }
+            if let Some(model) = codex.filter(|m| !m.service_tiers.is_empty()) {
+                let mut speeds = options(&[("Codex default", None), ("Standard", Some("default"))]);
+                speeds.extend(
+                    model
+                        .service_tiers
+                        .iter()
+                        .map(|t| (t.name.clone(), Some(t.id.clone()))),
+                );
+                let (resp, choice) = choose(ui, t, "Speed", &speeds, prefs.service_tier.as_deref());
+                tip_text(
+                    ui.ctx(),
+                    &resp,
+                    "Saved for future turns and new threads. Faster speeds can use more credits.",
+                );
+                picked = picked.or(choice.map(Pick::Speed));
+            }
             if !lockbook {
                 let now = prefs.permission.as_deref();
                 let (resp, choice) = choose(ui, t, "Permissions", &options(permissions.0), now);
@@ -1019,11 +1031,19 @@ impl Thread {
                 picked = picked.or(choice.map(Pick::Permission));
             }
             picked
+        };
+        // Long folder and model names must not push the pickers over Stop or Send.
+        let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
+            ScrollArea::horizontal()
+                .id_salt(self.salt.with("thread_pickers"))
+                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                .max_height(TOOLBAR)
+                .show(ui, controls)
+                .inner
         });
         match picked {
             Some(Pick::Harness(harness)) => {
-                let fresh =
-                    ThreadPrefs { harness, model: None, effort: None, permission: None, ..prefs };
+                let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
                 self.set_prefs(fresh);
             }
             Some(Pick::Folder) => self.pick_folder(),
@@ -1033,9 +1053,8 @@ impl Thread {
             Some(Pick::Model(model)) if model.as_deref() == Some(ADD_KEY) => self.keying = true,
             Some(Pick::Model(model)) => {
                 let listed = self
-                    .codex_models
-                    .iter()
-                    .find(|m| Some(&m.id) == model.as_ref());
+                    .codex_model(model.as_deref())
+                    .filter(|_| agent == Agent::Runs(Harness::Codex));
                 let takes = |m: &Model| prefs.effort.as_ref().is_none_or(|e| m.efforts.contains(e));
                 let effort = match listed {
                     Some(listed) if !takes(listed) => None,
@@ -1044,6 +1063,9 @@ impl Thread {
                 self.set_prefs(ThreadPrefs { model, effort, ..prefs })
             }
             Some(Pick::Effort(effort)) => self.set_prefs(ThreadPrefs { effort, ..prefs }),
+            Some(Pick::Speed(service_tier)) => {
+                self.set_prefs(ThreadPrefs { service_tier, ..prefs })
+            }
             None => {}
         }
 

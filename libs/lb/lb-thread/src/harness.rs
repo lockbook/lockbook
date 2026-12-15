@@ -205,11 +205,11 @@ impl Running {
     }
 
     pub(crate) async fn say(
-        &mut self, message: Uuid, text: &str, pictures: &[Picture],
+        &mut self, message: Uuid, text: &str, pictures: &[Picture], service_tier: Option<String>,
     ) -> Result<(), Error> {
         match self {
             Running::Claude(running) => running.say(message, text, pictures).await,
-            Running::Codex(running) => running.say(message, text, pictures),
+            Running::Codex(running) => running.say(message, text, pictures, service_tier),
         }
     }
 

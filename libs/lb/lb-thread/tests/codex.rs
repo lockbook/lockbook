@@ -101,7 +101,17 @@ fn tools(buffer: &Buffer) -> Vec<render::Tool> {
 }
 
 fn message(prompt: &str) -> Command {
-    Command::Send { prompt: prompt.into(), model: None, effort: None, permission_mode: None }
+    request(prompt, None, None)
+}
+
+fn request(prompt: &str, effort: Option<&str>, service_tier: Option<&str>) -> Command {
+    Command::Send {
+        prompt: prompt.into(),
+        model: None,
+        effort: effort.map(str::to_owned),
+        service_tier: service_tier.map(str::to_owned),
+        permission_mode: None,
+    }
 }
 
 fn called(body: &Body) -> bool {
@@ -313,6 +323,32 @@ async fn a_codex_that_isnt_signed_in_says_how_to_sign_in() {
 }
 
 #[tokio::test]
+async fn speed_can_change_between_turns_without_restarting_codex() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    let events = hosted(&lb, id, &opts, |commands, mut events| async move {
+        for speed in [Some("priority"), Some("default"), None] {
+            commands
+                .send(request("settings", Some("high"), speed))
+                .unwrap();
+            line(&mut events, "the turn ends", |body| matches!(body, Body::End { .. })).await;
+        }
+        commands.send(Command::Settle).unwrap();
+    })
+    .await;
+
+    let started = events
+        .iter()
+        .filter(|e| matches!(e, Event::Process(Some(_))));
+    assert_eq!(started.count(), 1);
+    assert_eq!(
+        answers(&read(&lb, id).await.unwrap()),
+        ["priority high", "default high", "inherit high"]
+    );
+}
+
+#[tokio::test]
 async fn a_message_sent_into_a_turn_steers_it() {
     let Some(opts) = device("mac") else { return };
     let lb = test_core_with_account().await;
@@ -321,7 +357,9 @@ async fn a_message_sent_into_a_turn_steers_it() {
     hosted(&lb, id, &opts, |commands, mut events| async move {
         commands.send(message("sleep:600 first")).unwrap();
         line(&mut events, "the first calls a tool", called).await;
-        commands.send(message("second")).unwrap();
+        commands
+            .send(request("second", None, Some("priority")))
+            .unwrap();
         commands.send(Command::Settle).unwrap();
     })
     .await;

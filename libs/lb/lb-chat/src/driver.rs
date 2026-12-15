@@ -684,7 +684,13 @@ mod tests {
     impl Hosted {
         fn send(&self, prompt: &str) {
             let prompt = prompt.to_string();
-            self.tell(Command::Send { prompt, model: None, effort: None, permission_mode: None });
+            self.tell(Command::Send {
+                prompt,
+                model: None,
+                effort: None,
+                service_tier: None,
+                permission_mode: None,
+            });
         }
 
         fn tell(&self, command: Command) {

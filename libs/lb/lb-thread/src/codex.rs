@@ -39,7 +39,14 @@ pub struct Model {
     pub name: String,
     pub efforts: Vec<String>,
     pub effort: Option<String>,
+    pub service_tiers: Vec<ServiceTier>,
     pub default: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ServiceTier {
+    pub id: String,
+    pub name: String,
 }
 
 pub(crate) struct Running {
@@ -68,6 +75,7 @@ pub(crate) struct Running {
 struct Message {
     id: Uuid,
     input: Value,
+    service_tier: Option<String>,
     tries: u8,
 }
 
@@ -174,11 +182,25 @@ fn model(listed: &Value) -> Option<Model> {
         .get("supportedReasoningEfforts")
         .and_then(Value::as_array);
     let effort = |option: &Value| option.get("reasoningEffort")?.as_str().map(str::to_string);
+    let service_tiers = listed["serviceTiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tier| {
+            let id = tier["id"].as_str()?;
+            let name = tier["name"].as_str()?;
+            if id.is_empty() || id == "default" || name.is_empty() {
+                return None;
+            }
+            Some(ServiceTier { id: id.into(), name: name.into() })
+        })
+        .collect();
     Some(Model {
         id: text("id").or(text("model"))?,
         name: text("displayName").or(text("id"))?,
         efforts: efforts.into_iter().flatten().filter_map(effort).collect(),
         effort: text("defaultReasoningEffort"),
+        service_tiers,
         default: listed.get("isDefault").and_then(Value::as_bool) == Some(true),
     })
 }
@@ -429,7 +451,7 @@ impl Running {
     }
 
     pub(crate) fn say(
-        &mut self, message: Uuid, text: &str, pictures: &[Picture],
+        &mut self, message: Uuid, text: &str, pictures: &[Picture], service_tier: Option<String>,
     ) -> Result<(), Error> {
         if self.outbox.is_none() {
             return Err(Error::Codex("Codex is no longer listening".into()));
@@ -439,16 +461,16 @@ impl Running {
             let url = format!("data:{};base64,{}", picture.media, picture.data);
             json!({"type": "image", "url": url})
         }));
-        self.deliver(Message { id: message, input: json!(input), tries: 0 });
+        self.deliver(Message { id: message, input: json!(input), service_tier, tries: 0 });
         Ok(())
     }
 
     /// A fork is tentative until Codex accepts its first turn. Keep any early
     /// notifications queued for the host, just as for an ordinary start.
     pub(crate) async fn replace(
-        &mut self, message: Uuid, text: &str, pictures: &[Picture],
+        &mut self, message: Uuid, text: &str, pictures: &[Picture], service_tier: Option<String>,
     ) -> Result<(String, String), Error> {
-        self.say(message, text, pictures)?;
+        self.say(message, text, pictures, service_tier)?;
         let accepted = async {
             while self.starting {
                 let Some(line) = self.stdout.next_line().await? else {
@@ -487,6 +509,10 @@ impl Running {
         }
         if let Some(effort) = &self.effort {
             params["effort"] = json!(effort);
+        }
+        // Keep the thread's own setting intact so choosing the default restores it.
+        if let Some(tier) = &message.service_tier {
+            params["serviceTierForTurn"] = json!(tier);
         }
         self.request("turn/start", params, Pending::Start(message));
     }
@@ -1925,6 +1951,7 @@ mod tests {
                 name: "GPT-6".into(),
                 efforts: vec!["low".into(), "high".into()],
                 effort: Some("medium".into()),
+                service_tiers: vec![],
                 default: true,
             })
         );

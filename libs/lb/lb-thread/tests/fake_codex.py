@@ -86,7 +86,9 @@ def interrupted():
     return active["interrupt"].is_set() and not active["stubborn"]
 
 
-def run(record, turn, client, text):
+def run(record, turn, params):
+    client = params.get("clientUserMessageId") or str(uuid.uuid4())
+    text = told(params)
     thread = record["id"]
     words = text.split()
     earlier = sum(len(each["messages"]) for each in record["turns"])
@@ -178,8 +180,10 @@ def run(record, turn, client, text):
         item("completed", thread, turn, {"type": "imageView", "id": "v-" + turn, "path": path})
 
     said = text.strip().splitlines()[-1]
-    told = " with a record" if "<thread-history>" in text else ""
-    answer = f"heard {earlier} earlier{told}: {said}"
+    history = " with a record" if "<thread-history>" in text else ""
+    answer = f"heard {earlier} earlier{history}: {said}"
+    if said == "settings":
+        answer = f"{params.get('serviceTierForTurn', 'inherit')} {params.get('effort', 'inherit')}"
     with changed:
         steers = list(active["steers"])
     answer += "".join(f" + {steer}" for steer in steers)
@@ -233,8 +237,11 @@ def told(params):
 MODELS = [
     {"id": "gpt-fake-1", "model": "gpt-fake-1", "displayName": "GPT-Fake-1", "hidden": False,
      "isDefault": True, "defaultReasoningEffort": "low",
+     "serviceTiers": [{"id": "priority", "name": "Fast", "description": ""},
+                      {"id": "ultrafast", "name": "Ultrafast", "description": ""}],
      "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": ""},
-                                   {"reasoningEffort": "high", "description": ""}]},
+                                   {"reasoningEffort": "high", "description": ""},
+                                   {"reasoningEffort": "persistent", "description": ""}]},
     {"id": "gpt-fake-2", "model": "gpt-fake-2", "displayName": "GPT-Fake-2", "hidden": False,
      "isDefault": False, "defaultReasoningEffort": "medium",
      "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": ""},
@@ -291,11 +298,11 @@ def handle(method, params):
             turn = str(uuid.uuid4())
             active.update(thread=record["id"], turn=turn, steers=[], interrupt=threading.Event(),
                           stubborn="stubborn" in told(params).split())
-        client = params.get("clientUserMessageId") or str(uuid.uuid4())
-        text = told(params)
-        later(0.01, lambda: run(record, turn, client, text))
+        later(0.01, lambda: run(record, turn, params))
         return {"turn": {"id": turn, "items": [], "status": "inProgress", "error": None}}
     if method == "turn/steer":
+        if "serviceTierForTurn" in params or "serviceTier" in params:
+            raise LookupError("cannot change speed while steering")
         with changed:
             if not active["turn"] or active["turn"] != params.get("expectedTurnId"):
                 raise LookupError("no active turn to steer")
