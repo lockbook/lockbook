@@ -34,7 +34,7 @@ impl Presence {
     }
 
     pub fn signal(&self, signal: Vec<u8>) {
-        self.signals.send_replace(Some(signal));
+        let _ = self.signals.send(Some(signal));
     }
 }
 
@@ -99,10 +99,11 @@ mod task {
                 names: HashMap::new(),
                 wake,
             };
-            let tasks = vec![
-                tokio::spawn(follow.run()).abort_handle(),
-                tokio::spawn(send_signals(self.clone(), id, key, device, signalled)).abort_handle(),
-            ];
+            let mut tasks = vec![tokio::spawn(follow.run()).abort_handle()];
+            if consent {
+                let send = send_signals(self.clone(), id, key, device, signalled);
+                tasks.push(tokio::spawn(send).abort_handle());
+            }
             Ok(Presence { room: watched, signals, tasks })
         }
     }
