@@ -308,7 +308,6 @@ pub struct MdRender {
     // capabilities
     pub embeds: Box<dyn EmbedResolver>,
     pub link_resolver: Box<dyn LinkResolver>,
-    pub client: HttpClient,
     pub files: Arc<RwLock<FileCache>>,
     pub ws_seq: Arc<std::sync::atomic::AtomicU64>,
 
@@ -929,7 +928,6 @@ impl MdRender {
             ime_marked: None,
             embeds: Box::new(()),
             link_resolver: Box::new(()),
-            client: Default::default(),
             files: Arc::new(RwLock::new(FileCache::empty())),
             ws_seq,
             layout_cache: Default::default(),
@@ -1057,7 +1055,6 @@ impl MdRender {
             single_line: false,
             embeds: Box::new(()),
             link_resolver: Box::new(()),
-            client: Default::default(),
             files: Arc::new(RwLock::new(FileCache::empty())),
             layout_cache: Default::default(),
             previews,
@@ -1240,7 +1237,6 @@ impl Editor {
             layout.max_width = persistence.get_column_width();
         }
 
-        let client = crate::egress::http_client();
         let ws_seq = crate::seq::ws_seq(&ctx);
         // the external URL's origin, as lb-rs writes it for this account
         let open_origin = core.get_file_link_url(file_id).ok().and_then(|url| {
@@ -1330,7 +1326,6 @@ impl Editor {
 
             embeds,
             link_resolver,
-            client,
             files,
 
             layout_cache: Default::default(),
