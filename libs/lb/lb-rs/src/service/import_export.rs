@@ -193,6 +193,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             tree.overwrite_document_hmac(&id, Some(hmac), Some(size), &self.keychain)?;
         }
         let file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
+        tx.recheck(id);
         tx.end();
 
         self.events.meta_changed(Actor::User(None));

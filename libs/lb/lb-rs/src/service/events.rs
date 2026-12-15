@@ -1,14 +1,19 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use db_rs::View;
 pub use tokio::sync::broadcast::{self, Receiver, Sender};
 use tracing::*;
 use uuid::Uuid;
 
 use crate::io::CoreV5;
+pub use crate::io::Seq;
 use crate::{Lb, LbErrKind};
 
 #[derive(Clone)]
 pub struct EventSubs {
     tx: Sender<Event>,
+    seq: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Debug)]
@@ -16,15 +21,15 @@ pub enum Event {
     /// A metadata for a given id or it's descendants changed. The id returned
     /// may be deleted. Updates to document contents will not cause this
     /// message to be sent (unless a document was deleted).
-    MetadataChanged(Actor),
+    MetadataChanged(Actor, Seq),
 
     /// The contents of this document have changed either by this lb
     /// library or as a result of sync
-    DocumentWritten(Uuid, Actor),
+    DocumentWritten(Uuid, Actor, Seq),
 
     /// Changes from another process have been applied to our local views.
     /// Cached metadata and document contents may need to be reloaded.
-    IpcChangesApplied,
+    IpcChangesApplied(Seq),
 
     PendingSharesChanged,
 
@@ -47,21 +52,40 @@ pub enum Actor {
 impl Default for EventSubs {
     fn default() -> Self {
         let (tx, _) = broadcast::channel::<Event>(10000);
-        Self { tx }
+        Self { tx, seq: Default::default() }
+    }
+}
+
+impl Event {
+    pub fn seq(&self) -> Option<Seq> {
+        match self {
+            Event::MetadataChanged(_, seq)
+            | Event::DocumentWritten(_, _, seq)
+            | Event::IpcChangesApplied(seq) => Some(*seq),
+            _ => None,
+        }
     }
 }
 
 impl EventSubs {
+    pub(crate) fn advance(&self, seq: Seq) {
+        self.seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    pub(crate) fn seq(&self) -> Seq {
+        self.seq.load(Ordering::Acquire)
+    }
+
     pub(crate) fn pending_shares_changed(&self) {
         self.queue(Event::PendingSharesChanged);
     }
 
     pub(crate) fn meta_changed(&self, actor: Actor) {
-        self.queue(Event::MetadataChanged(actor));
+        self.queue(Event::MetadataChanged(actor, self.seq()));
     }
 
     pub(crate) fn doc_written(&self, id: Uuid, actor: Actor) {
-        self.queue(Event::DocumentWritten(id, actor));
+        self.queue(Event::DocumentWritten(id, actor, self.seq()));
     }
 
     pub(crate) fn sync_update(&self, s: SyncIncrement) {
@@ -75,6 +99,10 @@ impl EventSubs {
     /// executed after root and account are created
     pub(crate) fn signed_in(&self) {
         self.queue(Event::UserSignedIn);
+    }
+
+    pub(crate) fn ipc_changes_applied(&self) {
+        self.queue(Event::IpcChangesApplied(self.seq()));
     }
 
     fn queue(&self, evt: Event) {
@@ -108,7 +136,7 @@ impl<S, D> Lb<S, D> {
         // Read activity is deliberately excluded: reloading documents records
         // more reads, which must not trigger reloads in the other process.
         if changed {
-            self.events.queue(Event::IpcChangesApplied);
+            self.events.ipc_changes_applied();
         }
     }
 
