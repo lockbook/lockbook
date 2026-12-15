@@ -266,7 +266,10 @@ func explain(_ error: Error, _ model: String) -> String {
             break
         }
     }
-    let said = (error as NSError).localizedDescription
+    let said =
+        error is DecodingError
+        ? "Apple's model couldn't read what Lockbook sent: \(error)"
+        : (error as NSError).localizedDescription
     if model == PRIVATE_CLOUD && !entitled() {
         return "Private Cloud Compute isn't open to this build of Lockbook: \(said)"
     }

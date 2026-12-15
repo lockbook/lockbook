@@ -119,6 +119,13 @@ fn schema(name: &str, parameters: &Value) -> Value {
         object
             .entry("title")
             .or_insert_with(|| Value::String(format!("{name}_arguments")));
+        let order: Vec<Value> = match object.get("properties").and_then(Value::as_object) {
+            Some(properties) => properties.keys().cloned().map(Value::String).collect(),
+            None => Vec::new(),
+        };
+        object
+            .entry("x-order")
+            .or_insert_with(|| Value::Array(order));
     }
     schema
 }
