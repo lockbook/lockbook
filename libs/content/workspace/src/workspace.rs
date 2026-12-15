@@ -2319,7 +2319,10 @@ pub struct ThreadPrefs {
     pub harness: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Claude Code's permission mode.
+    /// Codex speed override. None inherits the native thread's setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    /// The agent's permission mode.
     pub permission: Option<String>,
 }
 

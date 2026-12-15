@@ -483,6 +483,7 @@ impl Thread {
             prompt: text,
             model: prefs.model,
             effort: prefs.effort,
+            service_tier: prefs.service_tier,
             permission_mode: prefs.permission,
         };
         let commands: Vec<Command> = self
@@ -577,18 +578,36 @@ impl Thread {
         self.agent() == Agent::Lockbook
     }
 
+    fn codex_model(&self, id: Option<&str>) -> Option<&Model> {
+        self.codex_models
+            .iter()
+            .find(|m| id.map_or(m.default, |id| m.id == id))
+    }
+
+    // A saved speed may no longer be available after changing models or accounts.
+    fn check_speed(&self, prefs: &mut ThreadPrefs) {
+        let Some(tier) = &prefs.service_tier else { return };
+        let supported = |m: &Model| {
+            !m.service_tiers.is_empty()
+                && (tier == "default" || m.service_tiers.iter().any(|t| t.id == *tier))
+        };
+        let loading = !self.listed || self.listing.is_some();
+        let model = self.codex_model(prefs.model.as_deref());
+        if prefs.harness.as_deref() != Some(Harness::Codex.id())
+            || (!loading && !model.is_some_and(supported))
+        {
+            prefs.service_tier = None;
+        }
+    }
+
     fn settings(&self) -> ThreadPrefs {
         let harness = self.agent().pref();
-        match harness == self.prefs.harness {
-            true => self.prefs.clone(),
-            false => ThreadPrefs {
-                harness,
-                model: None,
-                effort: None,
-                permission: None,
-                ..self.prefs.clone()
-            },
+        if harness != self.prefs.harness {
+            return ThreadPrefs { harness, dir: self.prefs.dir.clone(), ..Default::default() };
         }
+        let mut prefs = self.prefs.clone();
+        self.check_speed(&mut prefs);
+        prefs
     }
 
     pub fn kick_config_load(&mut self) {
@@ -817,7 +836,8 @@ impl Thread {
         finished
     }
 
-    fn set_prefs(&mut self, prefs: ThreadPrefs) {
+    fn set_prefs(&mut self, mut prefs: ThreadPrefs) {
+        self.check_speed(&mut prefs);
         self.persistence.set_thread_prefs(self.id, &prefs);
         self.prefs = prefs;
     }

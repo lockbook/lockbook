@@ -1161,6 +1161,64 @@ fn open_codex() -> Option<(TestWs, Uuid)> {
 }
 
 #[test]
+fn a_saved_speed_applies_even_before_the_codex_model_list_arrives() {
+    let Some((mut t, id)) = open_codex() else { return };
+    let a = thread(&mut t);
+    a.prefs.service_tier = Some("priority".into());
+    assert!(a.codex_models.is_empty());
+    a.set_prefs(ThreadPrefs { effort: Some("high".into()), ..a.settings() });
+    assert_eq!(a.persistence.get_thread_prefs(id).service_tier.as_deref(), Some("priority"));
+    a.send("settings".into());
+    until(&mut t, "the turn ends", |a| all_ended(a, 1));
+    assert_eq!(thread(&mut t).rows[0].view.answer, "priority high");
+}
+
+#[test]
+fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
+    fn label(t: &mut TestWs, name: &str) -> Option<egui::Pos2> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, t.size)),
+            ..Default::default()
+        };
+        let mut frame = t.ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
+        });
+        frame.textures_delta.clear();
+        frame.shapes.iter().find_map(|s| {
+            let egui::Shape::Text(text) = &s.shape else { return None };
+            let center = text.pos + text.galley.size() / 2.0;
+            (text.galley.text() == name && s.clip_rect.contains(center)).then_some(center)
+        })
+    }
+
+    let Some((mut t, id)) = open_codex() else { return };
+    until(&mut t, "codex's models are listed", |a| !a.codex_models.is_empty());
+    let a = thread(&mut t);
+    a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
+    std::fs::create_dir_all(a.prefs.dir.as_ref().unwrap()).unwrap();
+    for name in ["Thinking", "Persistent", "Speed", "Fast"] {
+        let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
+        click(&mut t, at);
+    }
+    let saved = thread(&mut t).persistence.get_thread_prefs(id);
+    assert_eq!(saved.service_tier.as_deref(), Some("priority"));
+    assert_eq!(saved.effort.as_deref(), Some("persistent"));
+    thread(&mut t).send("settings".into());
+    until(&mut t, "the turn ends", |a| all_ended(a, 1));
+    assert_eq!(thread(&mut t).rows[0].view.answer, "priority persistent");
+
+    for name in ["Model", "GPT-Fake-2"] {
+        let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
+        click(&mut t, at);
+    }
+    let saved = thread(&mut t).persistence.get_thread_prefs(id);
+    assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
+    assert_eq!(saved.service_tier, None);
+    assert!(label(&mut t, "Speed").is_none());
+    assert!(label(&mut t, "Fast").is_none());
+}
+
+#[test]
 fn a_pending_codex_approval_survives_closing_and_reopening_the_tab() {
     let Some((mut t, id)) = open_codex() else { return };
     thread(&mut t).send("approve".into());

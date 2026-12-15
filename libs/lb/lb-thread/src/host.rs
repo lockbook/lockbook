@@ -201,8 +201,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn command(&mut self, command: Command) -> Result<(), Error> {
         match command {
             Command::Send { .. } if self.closing => Ok(()),
-            Command::Send { prompt, model, effort, permission_mode } => {
-                self.send(prompt, Settings { model, effort, permission_mode })
+            Command::Send { prompt, model, effort, service_tier, permission_mode } => {
+                self.send(prompt, Settings { model, effort, permission_mode }, service_tier)
                     .await
             }
             Command::Stop => self.stop().await,
@@ -304,7 +304,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         Ok(())
     }
 
-    async fn send(&mut self, prompt: String, asked: Settings) -> Result<(), Error> {
+    async fn send(
+        &mut self, prompt: String, asked: Settings, service_tier: Option<String>,
+    ) -> Result<(), Error> {
         if !self.checked {
             self.check().await?;
         }
@@ -395,7 +397,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             if let Some(Running::Codex(codex)) = &mut self.running {
                 // Until turn/start succeeds, both the transcript and the next
                 // resume must still point to the original session.
-                match codex.replace(turn, &told, &pictures).await {
+                match codex.replace(turn, &told, &pictures, service_tier).await {
                     Ok((native, cwd)) => {
                         self.native = Some(native.clone());
                         let harness = self.harness.id().into();
@@ -418,7 +420,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
         self.write(start).await?;
         let said = match &mut self.running {
-            Some(running) => running.say(turn, &told, &pictures).await,
+            Some(running) => running.say(turn, &told, &pictures, service_tier).await,
             None => Ok(()),
         };
         match said {

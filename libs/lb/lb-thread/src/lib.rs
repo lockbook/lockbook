@@ -22,7 +22,7 @@ use lb_rs::model::errors::LbErr;
 use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
 pub use claude::find as find_claude;
-pub use codex::{Model, find as find_codex, models as codex_models};
+pub use codex::{Model, ServiceTier, find as find_codex, models as codex_models};
 pub use fork::{fork, seed};
 pub use harness::{Approval, Harness};
 pub use host::host;
@@ -168,7 +168,13 @@ pub async fn send<S: Server, D: LocalDocuments>(
 ) -> Result<Outcome, Error> {
     let (tx, rx) = unbounded_channel();
     let prompt = prompt.to_string();
-    let _ = tx.send(Command::Send { prompt, model: None, effort: None, permission_mode: None });
+    let _ = tx.send(Command::Send {
+        prompt,
+        model: None,
+        effort: None,
+        service_tier: None,
+        permission_mode: None,
+    });
     let _ = tx.send(Command::Settle);
 
     let (mine, outcome) = (Cell::new(None), Cell::new(None));

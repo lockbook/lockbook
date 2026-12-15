@@ -326,7 +326,13 @@ async fn a_claude_code_that_wont_stop_is_killed() {
 }
 
 fn message(prompt: &str) -> Command {
-    Command::Send { prompt: prompt.into(), model: None, effort: None, permission_mode: None }
+    Command::Send {
+        prompt: prompt.into(),
+        model: None,
+        effort: None,
+        service_tier: None,
+        permission_mode: None,
+    }
 }
 
 async fn line(
