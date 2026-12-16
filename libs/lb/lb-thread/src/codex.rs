@@ -1,8 +1,10 @@
 use crate::claude::{OUTPUT_MAX, PATCH_MAX, REPORT_MAX, TEXT_MAX, head, one_line, tail, title};
-use crate::harness::{Approval, Frame, Lifecycle, Picture, Session, Shot, Spawn, Stream, Turned};
+use crate::harness::{
+    Approval, Frame, Lifecycle, Model, Picture, ServiceTier, Session, Shot, Spawn, Stream, Turned,
+};
 use crate::process::Process;
 use crate::render::DECLINED;
-use crate::{Error, Serve, TOOLS};
+use crate::{Error, Serve, TOOLS, allowed_read_only};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -32,22 +34,6 @@ const QUIET: [&str; 11] = [
     "turn/diff/updated",
     "turn/moderationMetadata",
 ];
-
-#[derive(Clone, PartialEq, Debug)]
-pub struct Model {
-    pub id: String,
-    pub name: String,
-    pub efforts: Vec<String>,
-    pub effort: Option<String>,
-    pub service_tiers: Vec<ServiceTier>,
-    pub default: bool,
-}
-
-#[derive(Clone, PartialEq, Debug)]
-pub struct ServiceTier {
-    pub id: String,
-    pub name: String,
-}
 
 pub(crate) struct Running {
     process: Process,
@@ -934,14 +920,6 @@ async fn served(serve: &Serve) -> (Option<Value>, Option<String>) {
         "tools": tools,
     }]);
     (Some(namespace), instructions)
-}
-
-fn allowed_read_only(tool: &str, args: &Value) -> bool {
-    match tool {
-        "read" | "list" | "search" => true,
-        "request_access" => args.get("write").is_none_or(|write| write == false),
-        _ => false,
-    }
 }
 
 fn granted(asked: &Value) -> Value {
