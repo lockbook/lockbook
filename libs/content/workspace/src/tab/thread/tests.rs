@@ -1387,3 +1387,48 @@ fn antigravity_approvals_and_review_work_in_the_tab() {
             .starts_with("reject_once:")
     );
 }
+
+#[test]
+fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
+    let Some((mut t, _)) = open_antigravity() else { return };
+    thread(&mut t).send("sleep:20000 first".into());
+    until(&mut t, "first is underway", |a| {
+        a.rows.first().is_some_and(|row| !row.view.steps.is_empty())
+    });
+    thread(&mut t).send("second".into());
+    thread(&mut t).send("third".into());
+    until(&mut t, "both queued turns are rendered", |a| a.rows.len() == 3);
+    t.frame();
+    t.frame();
+
+    let salt = thread(&mut t).salt;
+    let second = thread(&mut t).rows[1].view.id;
+    let third = thread(&mut t).rows[2].view.id;
+    let send_now = |turn: Uuid| salt.with(turn).with(("ask", 0usize));
+    let remove = |turn: Uuid| salt.with(turn).with(("ask", 1usize));
+
+    let send_second = t
+        .ctx
+        .read_response(send_now(second))
+        .expect("first queued message shows Send now");
+    assert!(
+        t.ctx.read_response(send_now(third)).is_none(),
+        "second queued message must not show Send now"
+    );
+    let remove_third = t
+        .ctx
+        .read_response(remove(third))
+        .expect("second queued message still shows Remove");
+
+    click(&mut t, remove_third.rect.center());
+    until(&mut t, "third removed", |a| a.rows[2].view.ended.is_some());
+    click(&mut t, send_second.rect.center());
+    until(&mut t, "all end", |a| all_ended(a, 3));
+
+    let thread = thread(&mut t);
+    assert_eq!(
+        ended(thread),
+        [Some(Outcome::Steered), Some(Outcome::Done), Some(Outcome::Stopped)]
+    );
+    assert!(thread.rows[1].view.answer.ends_with(": second"));
+}
