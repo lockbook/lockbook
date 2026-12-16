@@ -22,6 +22,9 @@ impl<S, D> Lb<S, D> {
 
         let ui_file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
 
+        tx.recheck_all();
+        tx.end();
+
         self.events.meta_changed(Actor::User(None));
 
         Ok(ui_file)
@@ -41,6 +44,9 @@ impl<S, D> Lb<S, D> {
         let id = tree.create_at_path(path, root, &self.keychain, &self.entropy)?;
 
         let ui_file = tree.decrypt(&self.keychain, &id, &db.pub_key_lookup)?;
+
+        tx.recheck_all();
+        tx.end();
 
         self.events.meta_changed(Actor::User(None));
 

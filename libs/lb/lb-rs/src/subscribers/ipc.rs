@@ -135,6 +135,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         // Waiting for another process's database lock must not block a Tokio worker.
         task::spawn_blocking(move || runtime.block_on(async { core.begin_tx().await.end() }))
             .await
+            .map(drop)
             .map_unexpected()
     }
 }

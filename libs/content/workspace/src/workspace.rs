@@ -1298,7 +1298,7 @@ impl Workspace {
             match self.lb_rx.try_recv() {
                 Ok(evt) => {
                     match evt {
-                        Event::DocumentWritten(id, actor) => {
+                        Event::DocumentWritten(id, actor, _) => {
                             self.images.reload(id);
                             let event_origin = match actor {
                                 Actor::Sync => {
@@ -1337,8 +1337,8 @@ impl Workspace {
                         // provider file (e.g. from the file-tree menu) can't be
                         // matched — refresh every chat's config unconditionally.
                         #[cfg(not(target_family = "wasm"))]
-                        Event::MetadataChanged(_) => self.reload_chat_configs(),
-                        Event::IpcChangesApplied => {
+                        Event::MetadataChanged(..) => self.reload_chat_configs(),
+                        Event::IpcChangesApplied(_) => {
                             self.images.reload_files();
                             for session in &self.tab_strip {
                                 if let Some(id) = session.place.dest.backing_file() {

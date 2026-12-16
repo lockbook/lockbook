@@ -39,7 +39,7 @@ async fn socket_notifications_catch_up_without_a_caller_transaction() {
 
         for events in [&mut events, &mut second_events] {
             timeout(Duration::from_secs(5), async {
-                while !matches!(events.recv().await.unwrap(), Event::IpcChangesApplied) {}
+                while !matches!(events.recv().await.unwrap(), Event::IpcChangesApplied(_)) {}
             })
             .await
             .expect("the socket notification did not trigger catch-up");
@@ -70,7 +70,7 @@ async fn a_writer_process_notifies_before_closing_its_log_and_before_exit() {
 
     for expected in [123, 456] {
         timeout(Duration::from_secs(5), async {
-            while !matches!(events.recv().await.unwrap(), Event::IpcChangesApplied) {}
+            while !matches!(events.recv().await.unwrap(), Event::IpcChangesApplied(_)) {}
         })
         .await
         .expect("the writer process did not wake the reader");
