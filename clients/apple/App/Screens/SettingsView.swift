@@ -385,6 +385,7 @@ struct LogoutButton: View {
                 #if os(macOS)
                 FinderIntegration.shared.setEnabled(false) { AppState.lb.logoutAndExit() }
                 #else
+                QuickAction.setPinned([])
                 AppState.lb.logoutAndExit()
                 #endif
             }

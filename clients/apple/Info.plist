@@ -23,6 +23,25 @@
 	<string>Lockbook uses the camera to capture photos into your documents and to scan account QR codes.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Lockbook uses Face ID to protect access to your account keys.</string>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>app.lockbook.create</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>New File</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>square.and.pencil</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>app.lockbook.search</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Search</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>magnifyingglass</string>
+		</dict>
+	</array>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

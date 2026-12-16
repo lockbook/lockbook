@@ -22,6 +22,20 @@ import SwiftWorkspace
 
     var pinnedIds: Set<UUID> = []
 
+    var pinnedFiles: [File] {
+        pinnedIds
+            .compactMap { idsToFiles[$0] }
+            .sorted {
+                let (a, b) = ($0.name.lowercased(), $1.name.lowercased())
+
+                if a != b {
+                    return a < b
+                }
+
+                return $0.id < $1.id
+            }
+    }
+
     @ObservationIgnored private let statusDotDelay: TimeInterval = 2
     @ObservationIgnored private var candidateStatusDots: [UUID: SyncDot] = [:]
     @ObservationIgnored private var statusDotSince: [UUID: Date] = [:]
@@ -103,6 +117,7 @@ import SwiftWorkspace
                 self.recomputeStatusDots(status: AppState.lb.events.status)
                 #if os(iOS)
                     WidgetCenter.shared.reloadAllTimelines()
+                    QuickAction.setPinned(self.pinnedFiles)
                 #endif
             }
         }
