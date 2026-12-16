@@ -492,6 +492,7 @@ where
             }
 
             tx.end()?;
+            self.doc_live.revalidate(&lock.schema);
             drop(lock);
         }
 

@@ -1,6 +1,8 @@
+use crate::schema::ServerV6;
 use futures::Stream;
 use lb_rs::model::api::{LiveMessage, LivePeer, LiveSignal};
 use lb_rs::model::file_metadata::Owner;
+use lb_rs::model::tree_like::TreeLike;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -41,8 +43,9 @@ impl Drop for LiveStream {
     fn drop(&mut self) {
         let mut docs = self.live.docs.lock().unwrap();
         if let Some(watchers) = docs.get_mut(&self.id) {
-            watchers.retain(|watcher| watcher.stream != self.stream);
-            send_peers(watchers);
+            if retain(watchers, |watcher| watcher.stream != self.stream) {
+                send_peers(watchers);
+            }
             if watchers.is_empty() {
                 docs.remove(&self.id);
             }
@@ -51,15 +54,37 @@ impl Drop for LiveStream {
 }
 
 impl DocLive {
+    pub(crate) fn revalidate(&self, db: &ServerV6) {
+        let mut tree = db.metas.as_lazy();
+        self.docs.lock().unwrap().retain(|id, watchers| {
+            let Ok(false) = tree.calculate_deleted(id) else { return false };
+            let Ok(sources) = tree.access_sources(id) else { return false };
+            if retain(watchers, |watcher| {
+                let owner = &watcher.peer.owner;
+                let Some(owned) = db.owned_files.get(owner) else { return false };
+                let Some(shared) = db.shared_files.get(owner) else { return false };
+                owned.contains(id) || !shared.is_disjoint(&sources)
+            }) {
+                send_peers(watchers);
+            }
+            !watchers.is_empty()
+        });
+    }
+
     pub fn join(&self, id: Uuid, owner: Owner, device: Uuid, consent: bool) -> LiveStream {
         let (sender, receiver) = channel(QUEUED_MESSAGES);
         let stream = Uuid::new_v4();
         let mut docs = self.docs.lock().unwrap();
         let watchers = docs.entry(id).or_default();
-        watchers.retain(|watcher| (watcher.peer.owner, watcher.peer.device) != (owner, device));
+        let was_visible = retain(watchers, |w| (w.peer.owner, w.peer.device) != (owner, device));
+        if !consent && !was_visible {
+            let _ = sender.try_send(peers(watchers));
+        }
         let peer = LivePeer { owner, device, signal: None };
         watchers.push(Watcher { stream, peer, consent, sender });
-        send_peers(watchers);
+        if consent || was_visible {
+            send_peers(watchers);
+        }
         LiveStream { live: self.clone(), id, stream, receiver }
     }
 
@@ -77,31 +102,34 @@ impl DocLive {
     }
 }
 
-fn send(watchers: &mut Vec<Watcher>, message: LiveMessage, except: Uuid) {
-    let before = watchers.len();
+// Only a visible departure changes the roster, including when a slow receiver falls behind.
+fn retain(watchers: &mut Vec<Watcher>, mut keep: impl FnMut(&Watcher) -> bool) -> bool {
+    let mut visible_left = false;
     watchers.retain(|watcher| {
-        watcher.peer.device == except || watcher.sender.try_send(message.clone()).is_ok()
+        let keep = keep(watcher);
+        visible_left |= !keep && watcher.consent;
+        keep
     });
-    if watchers.len() != before {
+    visible_left
+}
+
+fn send(watchers: &mut Vec<Watcher>, message: LiveMessage, except: Uuid) {
+    if retain(watchers, |watcher| {
+        watcher.peer.device == except || watcher.sender.try_send(message.clone()).is_ok()
+    }) {
         send_peers(watchers);
     }
 }
 
+fn peers(watchers: &[Watcher]) -> LiveMessage {
+    let visible = watchers.iter().filter(|w| w.consent);
+    LiveMessage::Peers(visible.map(|w| w.peer.clone()).collect())
+}
+
 fn send_peers(watchers: &mut Vec<Watcher>) {
     loop {
-        let peers: Vec<LivePeer> = watchers
-            .iter()
-            .filter(|watcher| watcher.consent)
-            .map(|watcher| watcher.peer.clone())
-            .collect();
-        let before = watchers.len();
-        watchers.retain(|watcher| {
-            watcher
-                .sender
-                .try_send(LiveMessage::Peers(peers.clone()))
-                .is_ok()
-        });
-        if watchers.len() == before {
+        let peers = peers(watchers);
+        if !retain(watchers, |w| w.sender.try_send(peers.clone()).is_ok()) {
             return;
         }
     }
