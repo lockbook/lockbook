@@ -177,6 +177,18 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
         Ok(result)
     }
+
+    /// Whether this instance shares its on-disk database with other local processes over IPC.
+    pub fn has_ipc(&self) -> bool {
+        #[cfg(all(unix, not(target_os = "ios")))]
+        {
+            self.ipc.is_some()
+        }
+        #[cfg(not(all(unix, not(target_os = "ios"))))]
+        {
+            false
+        }
+    }
 }
 
 pub fn get_code_version() -> &'static str {

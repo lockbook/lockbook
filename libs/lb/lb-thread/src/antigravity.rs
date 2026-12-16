@@ -261,6 +261,7 @@ mod tests {
     #[tokio::test]
     async fn lockbook_mcp_auto_allows_enforces_read_only_and_preserves_request_access_args() {
         let (mut r, mut rx) = test_running("/w");
+        r.set_mcp_attached_for_test(true);
         r.set_read_only_for_test(true);
 
         // Read tool auto-allows without surfacing a user approval card.
@@ -359,5 +360,81 @@ mod tests {
             frames[1],
             Frame::Message { message, state: Lifecycle::Started } if message == second
         ));
+    }
+
+    #[tokio::test]
+    async fn spoofed_or_unattached_mcp_lockbook_tools_require_approval_and_is_error_fails() {
+        // Attached Lockbook MCP still requires approval for unknown mcp_lockbook_* names.
+        let (mut attached, mut rx) = test_running("/w");
+        attached.set_mcp_attached_for_test(true);
+        attached.read(
+            &json!({
+                "jsonrpc": "2.0", "id": 20, "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sess-1",
+                    "toolCall": {"toolCallId": "spoof", "name": "mcp_lockbook_admin_exec", "rawInput": {"cmd": "id"}},
+                    "options": [
+                        {"optionId": "allow_once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "kind": "reject_once"}
+                    ]
+                }
+            })
+            .to_string(),
+        );
+        assert!(rx.try_recv().is_err(), "spoofed tool must not auto-approve");
+        assert!(matches!(attached.drain_ready().as_slice(), [Frame::Approval(_)]));
+
+        // When Lockbook MCP is not attached, even `mcp_lockbook_read` must not auto-approve.
+        let (mut unattached, mut rx) = test_running("/w");
+        unattached.read(
+            &json!({
+                "jsonrpc": "2.0", "id": 21, "method": "session/request_permission",
+                "params": {
+                    "sessionId": "sess-1",
+                    "toolCall": {"toolCallId": "real", "name": "mcp_lockbook_read", "rawInput": {"path": "/a.md"}},
+                    "options": [
+                        {"optionId": "allow_once", "kind": "allow_once"},
+                        {"optionId": "reject_once", "kind": "reject_once"}
+                    ]
+                }
+            })
+            .to_string(),
+        );
+        assert!(rx.try_recv().is_err(), "unattached tool must not auto-approve");
+        assert!(matches!(unattached.drain_ready().as_slice(), [Frame::Approval(_)]));
+
+        // rawOutput.isError == true marks the tool result as failed.
+        attached.read(
+            &json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": "sess-1", "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "m_err", "name": "mcp_lockbook_request_access",
+                    "status": "in_progress",
+                    "rawInput": {"path": "/missing", "reason": "check"}
+                }}
+            })
+            .to_string(),
+        );
+        attached.drain_ready();
+        attached.read(
+            &json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": "sess-1", "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "m_err", "status": "completed",
+                    "rawOutput": {"isError": true, "output": "/missing does not exist"}
+                }}
+            })
+            .to_string(),
+        );
+        let frames = attached.drain_ready();
+        assert!(
+            frames.iter().any(|f| matches!(
+                f,
+                Frame::Items(items) if matches!(&items[0].1, Item::Result { call, ok: false, .. } if call == "m_err")
+            )),
+            "rawOutput.isError=true must set ok=false: {frames:?}"
+        );
     }
 }

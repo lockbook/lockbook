@@ -1,4 +1,5 @@
 mod scope;
+#[cfg(not(target_family = "wasm"))]
 pub mod stdio;
 mod text;
 pub mod thread;
@@ -17,6 +18,14 @@ pub use scope::{Grant, Scope};
 pub use thread::ThreadMcp;
 use tools::{Answer, Tools, schema, str_arg};
 pub use tools::{INSTRUCTIONS, Outcome, ToolSchema};
+
+/// Whether `name` is one of Lockbook's own MCP tools.
+pub fn is_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "search" | "read" | "list" | "edit" | "create" | "move" | "delete" | "request_access"
+    )
+}
 
 /// Whether a Lockbook MCP tool call is permitted in read-only mode.
 pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
@@ -199,7 +208,7 @@ impl Mcp {
         let result = match method {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": Self::listed() })),
+            "tools/list" => Ok(json!({ "tools": self.listed() })),
             "tools/call" => self.called(&params),
             other => Err((METHOD_NOT_FOUND, format!("no method named {other}"))),
         };
@@ -229,15 +238,22 @@ impl Mcp {
         let mut out = format!(
             "These tools work in the user's Lockbook, a vault of notes. You can work in {folders}."
         );
+        if self.read_only {
+            out.push_str(
+                " Lockbook is read only; you can list, search, read, and request read access.",
+            );
+        }
         for (path, text) in self.tools.instructions() {
             out.push_str(&format!("\n\n{path}:\n{text}"));
         }
         out
     }
 
-    fn listed() -> Vec<Value> {
+    fn listed(&self) -> Vec<Value> {
+        let empty = json!({});
         Self::schemas()
             .into_iter()
+            .filter(|s| !self.read_only || allowed_read_only(&s.name, &empty))
             .map(|s| json!({ "name": s.name, "description": s.description, "inputSchema": s.parameters }))
             .collect()
     }

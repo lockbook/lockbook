@@ -20,8 +20,15 @@ pub struct ServeArgs {
 /// Opens the Lockbook data directory with IPC notifications enabled (and no stdout logs) and
 /// serves MCP JSON-RPC 2.0 over stdin/stdout until EOF.
 pub fn run(args: ServeArgs) -> Result<(), String> {
-    if !Path::new(&args.data_dir).is_dir() {
+    if args.thread.is_some() && args.scope.is_some() {
+        return Err("--thread and --scope cannot be used together".into());
+    }
+    let dir = Path::new(&args.data_dir);
+    if !dir.is_dir() {
         return Err(format!("Lockbook data directory does not exist: {}", args.data_dir));
+    }
+    if !dir.join("CoreV5").is_dir() {
+        return Err(format!("not a Lockbook vault (missing CoreV5): {}", args.data_dir));
     }
     let config = Config {
         writeable_path: args.data_dir,
@@ -41,6 +48,9 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
 pub fn serve<R: BufRead, W: Write>(
     lb: Lb, thread: Option<Uuid>, scope: Option<&str>, read_only: bool, reader: R, mut writer: W,
 ) -> Result<(), String> {
+    if thread.is_some() && scope.is_some() {
+        return Err("--thread and --scope cannot be used together".into());
+    }
     match thread {
         Some(id) => {
             let mut handler = ThreadMcp::new(lb.clone(), id, read_only);
@@ -72,6 +82,9 @@ fn serve_lines<R: BufRead, W: Write>(
         let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
+        if message.get("id").is_none_or(Value::is_null) {
+            continue;
+        }
         if let Some(reply) = handle(&message) {
             writeln!(writer, "{reply}").map_err(|err| format!("stdout write failed: {err}"))?;
             writer

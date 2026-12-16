@@ -356,7 +356,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 (Some(native), _) => Session::Resume(native),
                 (None, _) => Session::New(&id),
             };
-            let data_dir = (!self.lb.config.writeable_path.is_empty())
+            let data_dir = (self.lb.has_ipc() && !self.lb.config.writeable_path.is_empty())
                 .then(|| PathBuf::from(&self.lb.config.writeable_path))
                 .filter(|dir| dir.join("CoreV5").is_dir());
             let spawned = Running::spawn(Spawn {

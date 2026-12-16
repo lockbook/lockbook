@@ -26,7 +26,7 @@ use crate::harness::{
 use crate::process::Process;
 use crate::render::DECLINED;
 use crate::{Error, TOOLS};
-use lb_mcp::allowed_read_only;
+use lb_mcp::{allowed_read_only, is_tool};
 use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
@@ -75,6 +75,7 @@ pub(crate) struct Running {
     fresh: bool,
     inited: bool,
     read_only: bool,
+    mcp_attached: bool,
     model: String,
     asked: u64,
     active: Option<Active>,
@@ -174,6 +175,7 @@ fn start(command: Command, program: &Path, dir: &Path, dialect: Dialect) -> Resu
         fresh: false,
         inited: false,
         read_only: false,
+        mcp_attached: false,
         model: String::new(),
         asked: 0,
         active: None,
@@ -208,6 +210,7 @@ impl Running {
         let mut mcp_servers = Vec::new();
         let mut system_append = String::new();
         if let Some(spec) = mcp_server_spec(spawn, self.read_only) {
+            self.mcp_attached = true;
             mcp_servers.push(spec);
             system_append.push_str(
                 "These tools work in the user's Lockbook, a vault of notes. Check Lockbook tools \
@@ -338,9 +341,8 @@ impl Running {
         }
 
         if let Some(mode) = spawn.permission_mode.and_then(acp_mode) {
-            let _ = self
-                .call("session/set_mode", json!({ "sessionId": self.session, "modeId": mode }))
-                .await;
+            self.call("session/set_mode", json!({ "sessionId": self.session, "modeId": mode }))
+                .await?;
         }
 
         Ok(())
@@ -580,13 +582,12 @@ impl Running {
                     self.on_update(update);
                 }
             }
-            (Some("_x.ai/session/prompt_complete"), None) => {
+            (Some("_x.ai/session/prompt_complete"), None)
                 if self.reactive
                     && self.active.is_none()
-                    && !self.calls.values().any(|c| c.reactive)
-                {
-                    self.finish_reactive();
-                }
+                    && !self.calls.values().any(|c| c.reactive) =>
+            {
+                self.finish_reactive();
             }
             _ => {}
         }
@@ -691,7 +692,10 @@ impl Running {
             .to_string();
 
         let lockbook_prefix = format!("mcp_{TOOLS}_");
-        if let Some(tool) = raw_name.strip_prefix(&lockbook_prefix) {
+        if self.mcp_attached
+            && let Some(tool) = raw_name.strip_prefix(&lockbook_prefix)
+            && is_tool(tool)
+        {
             let allowed = !self.read_only || allowed_read_only(tool, input);
             if !allowed && !call.is_empty() {
                 self.declined.insert(call);
@@ -1013,7 +1017,10 @@ impl Running {
                 .unwrap_or_default()
                 .to_string();
             Item::Subagent { agent: call_id.to_string(), title: sub_title, prompt }
-        } else if let Some(tool) = name.strip_prefix(&lockbook_prefix) {
+        } else if self.mcp_attached
+            && let Some(tool) = name.strip_prefix(&lockbook_prefix)
+            && is_tool(tool)
+        {
             let target = self.inside(&crate::claude::title(input));
             let mut call = Item::call(call_id.to_string(), tool.to_string(), target);
             if let Item::Call { args: kept, .. } = &mut call
@@ -1105,6 +1112,11 @@ impl Running {
         }
 
         let raw_output = update.get("rawOutput").unwrap_or(&Value::Null);
+        let is_error = raw_output
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let completed = completed && !is_error;
         let content_text = update
             .get("content")
             .and_then(Value::as_array)
@@ -1153,10 +1165,8 @@ impl Running {
 
     fn inside(&self, path: &str) -> String {
         for root in &self.roots {
-            if let Some(rest) = path
-                .strip_prefix(root.as_str())
-                .and_then(|r| r.strip_prefix('/'))
-            {
+            let root = root.trim_end_matches('/');
+            if let Some(rest) = path.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {
                 return rest.to_string();
             }
         }
@@ -1181,6 +1191,7 @@ impl Running {
             fresh: true,
             inited: false,
             read_only: false,
+            mcp_attached: false,
             model: model.into(),
             asked: 0,
             active: None,
@@ -1205,6 +1216,11 @@ impl Running {
     #[cfg(test)]
     pub(crate) fn set_read_only_for_test(&mut self, read_only: bool) {
         self.read_only = read_only;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mcp_attached_for_test(&mut self, attached: bool) {
+        self.mcp_attached = attached;
     }
 }
 

@@ -5,7 +5,7 @@ use lb_rs::model::core_config::Config;
 use serde_json::{Value, json};
 
 use super::tools::Tools;
-use super::{Ask, Grant, Mcp, Outcome, Scope, allowed_read_only};
+use super::{Ask, Grant, Mcp, Outcome, Scope, ThreadMcp, allowed_read_only, is_tool};
 
 fn test_lb() -> Lb {
     let config = Config {
@@ -507,4 +507,90 @@ fn stdio_serves_ndjson_and_enforces_read_only_for_a_thread() {
             .contains("read only")
     );
     assert!(lb.get_by_path("/home/nope.md").is_err());
+}
+
+#[test]
+fn is_tool_matches_exactly_all_registered_schemas() {
+    let names: Vec<String> = Mcp::schemas().into_iter().map(|s| s.name).collect();
+    assert_eq!(names.len(), 8);
+    for name in &names {
+        assert!(is_tool(name), "registered schema missing from is_tool: {name}");
+    }
+    for spoof in ["", "evil_exec", "read_file", "lockbook_read", "admin_delete"] {
+        assert!(!is_tool(spoof), "spoofed name matched is_tool: {spoof}");
+    }
+}
+
+#[test]
+fn read_only_tools_list_hides_write_tools_and_mentions_read_only_in_instructions() {
+    let lb = small_vault();
+    let mut mcp = Mcp::new(lb, Scope::new("/home")).with_read_only(true);
+
+    let init = mcp
+        .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}))
+        .unwrap();
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("read only"), "{instructions}");
+
+    let listed = mcp
+        .handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .unwrap();
+    let mut names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["list", "read", "request_access", "search"]);
+}
+
+#[test]
+fn thread_mcp_rescope_drops_access_when_thread_is_deleted() {
+    let lb = small_vault();
+    let thread_id = write(&lb, "/home/chat.thread", "");
+    let mut handler = ThreadMcp::new(lb.clone(), thread_id, false);
+
+    let ok = handler
+        .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read", "arguments": {"path": "/home/todo.md"}}}))
+        .unwrap();
+    assert_eq!(ok["result"]["isError"], false);
+
+    lb.delete_file(&thread_id).unwrap();
+
+    let denied = handler
+        .handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read", "arguments": {"path": "/home/todo.md"}}}))
+        .unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(handler.mcp().scope().folders().is_empty());
+}
+
+#[test]
+fn stdio_rejects_non_vault_dir_and_conflicting_thread_and_scope() {
+    use std::io::Cursor;
+
+    let tmp = std::env::temp_dir().join(format!("lb-mcp-not-a-vault-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let err = crate::stdio::run(crate::stdio::ServeArgs {
+        data_dir: tmp.to_string_lossy().into_owned(),
+        thread: None,
+        scope: None,
+        read_only: false,
+    })
+    .unwrap_err();
+    assert!(err.contains("CoreV5"), "{err}");
+    assert!(!tmp.join("CoreV5").exists(), "must not create CoreV5 in a non-vault dir");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let lb = small_vault();
+    let err = crate::stdio::serve(
+        lb,
+        Some(Uuid::new_v4()),
+        Some("/home"),
+        false,
+        Cursor::new(""),
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert!(err.contains("--thread") && err.contains("--scope"), "{err}");
 }

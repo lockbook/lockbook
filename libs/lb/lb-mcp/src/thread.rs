@@ -37,8 +37,9 @@ impl ThreadMcp {
             .lb
             .get_file_by_id(self.thread)
             .and_then(|file| self.lb.get_path_by_id(file.parent));
-        if let Ok(folder) = folder {
-            self.rescope_to(&normalize(&format!("{folder}/")));
+        match folder {
+            Ok(folder) => self.rescope_to(&normalize(&format!("{folder}/"))),
+            Err(_) => self.mcp.rescope(Scope::default()),
         }
     }
 

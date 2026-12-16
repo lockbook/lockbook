@@ -228,10 +228,10 @@ impl Options {
 
 /// This device's name: `LOCKBOOK_DEVICE` where set, otherwise its hostname (cached per process).
 pub fn device_name() -> String {
-    if let Ok(named) = std::env::var("LOCKBOOK_DEVICE") {
-        if !named.is_empty() {
-            return named;
-        }
+    if let Ok(named) = std::env::var("LOCKBOOK_DEVICE")
+        && !named.is_empty()
+    {
+        return named;
     }
     static HOSTNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOSTNAME
