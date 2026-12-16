@@ -68,7 +68,7 @@ fn run(
         let on_event = |event| match event {
             Event::Line(line) => print_line(&line),
             // the item prints once it's whole
-            Event::Writing(_) => {}
+            Event::Writing(_) | Event::Process(_) | Event::Approvals(_) => {}
         };
         let outcome = match harness.hosted() {
             true => lb_thread::send(lb, thread, &message, &opts, on_event, stop).await?,

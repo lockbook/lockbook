@@ -25,6 +25,7 @@ use lb_rs::model::errors::LbErr;
 use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 use serde_json::Value;
 
+pub use acp::find_mcp;
 pub use claude::find as find_claude;
 pub use codex::{Model, find as find_codex, models as codex_models};
 pub use fork::{fork, seed};
@@ -119,6 +120,8 @@ pub struct Options {
     pub grok: PathBuf,
     /// The Pi binary to run.
     pub pi: PathBuf,
+    /// The `lockbook` CLI binary used to serve Lockbook MCP tools over stdio to ACP sessions.
+    pub mcp: PathBuf,
     /// Where Claude Code stores its native session logs (used when rewinding to edit an earlier
     /// message).
     pub sessions: PathBuf,
@@ -148,6 +151,7 @@ impl Options {
             antigravity: antigravity::find(),
             grok: grok::find(),
             pi: pi::find(),
+            mcp: acp::find_mcp(),
             sessions: claude::sessions(),
             dir,
             device: device_name(),

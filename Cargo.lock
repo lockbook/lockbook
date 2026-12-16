@@ -4670,6 +4670,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-mcp"
+version = "26.12.11"
+dependencies = [
+ "chrono",
+ "lb-rs",
+ "serde_json",
+ "uuid",
+ "web-time",
+]
+
+[[package]]
 name = "lb-metrics"
 version = "0.1.0"
 dependencies = [
@@ -4767,6 +4778,7 @@ name = "lb-thread"
 version = "26.12.4"
 dependencies = [
  "base64 0.13.1",
+ "lb-mcp",
  "lb-rs",
  "libc",
  "serde",
@@ -4944,6 +4956,7 @@ dependencies = [
  "is-terminal",
  "lb-chat",
  "lb-fs",
+ "lb-mcp",
  "lb-rs",
  "lb-thread",
  "notify",
@@ -11847,6 +11860,7 @@ dependencies = [
  "lazy_static",
  "lb-chat",
  "lb-fonts",
+ "lb-mcp",
  "lb-rs",
  "lb-thread",
  "linkify",

@@ -19,18 +19,20 @@
 //!   [`Running::approve`]. `session/cancel` interrupts an active turn without terminating the
 //!   process.
 
-use crate::Error;
 use crate::claude::{OUTPUT_MAX, PATCH_MAX, TEXT_MAX, head, one_line, tail};
 use crate::harness::{
     Approval, Frame, Lifecycle, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded, Turned,
 };
 use crate::process::Process;
+use crate::render::DECLINED;
+use crate::{Error, TOOLS};
+use lb_mcp::allowed_read_only;
 use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdout, Command};
@@ -72,12 +74,14 @@ pub(crate) struct Running {
     roots: Vec<String>,
     fresh: bool,
     inited: bool,
+    read_only: bool,
     model: String,
     asked: u64,
     active: Option<Active>,
     reactive: bool,
     held: VecDeque<Queued>,
     calls: HashMap<String, Called>,
+    declined: HashSet<String>,
     subagents: Vec<String>,
     bg_tasks: HashSet<String>,
     /// `(thinking, agent, buffer)`. Subagent chunks aren't streamed to the main reply.
@@ -109,6 +113,7 @@ struct PendingApproval {
     rpc_id: Value,
     allow_id: String,
     deny_id: String,
+    call: String,
 }
 
 pub(crate) async fn spawn(
@@ -168,12 +173,14 @@ fn start(command: Command, program: &Path, dir: &Path, dialect: Dialect) -> Resu
         roots,
         fresh: false,
         inited: false,
+        read_only: false,
         model: String::new(),
         asked: 0,
         active: None,
         reactive: false,
         held: VecDeque::new(),
         calls: HashMap::new(),
+        declined: HashSet::new(),
         subagents: Vec::new(),
         bg_tasks: HashSet::new(),
         writing: None,
@@ -197,30 +204,51 @@ impl Running {
         )
         .await?;
 
+        self.read_only = spawn.permission_mode == Some("read-only");
+        let mut mcp_servers = Vec::new();
+        let mut system_append = String::new();
+        if let Some(spec) = mcp_server_spec(spawn, self.read_only) {
+            mcp_servers.push(spec);
+            system_append.push_str(
+                "These tools work in the user's Lockbook, a vault of notes. Check Lockbook tools \
+                 when asked about the user's notes.",
+            );
+            if self.read_only {
+                system_append.push_str(
+                    "\n\nLockbook is read only. You can list, search, read and request read access.",
+                );
+            }
+        }
+        let mut params = json!({ "cwd": self.cwd, "mcpServers": mcp_servers });
+        if !system_append.is_empty() {
+            params["_meta"] = json!({
+                "antigravity": {
+                    "systemPrompt": { "append": system_append }
+                }
+            });
+        }
+
         let begun = match spawn.session {
             Session::New(_) => {
                 self.fresh = true;
-                self.call("session/new", json!({ "cwd": self.cwd, "mcpServers": [] }))
-                    .await?
+                self.call("session/new", params).await?
             }
             Session::Resume(id) => {
                 self.fresh = false;
-                self.call(
-                    "session/resume",
-                    json!({ "sessionId": id, "cwd": self.cwd, "mcpServers": [] }),
-                )
-                .await
-                .map_err(|err| match err {
-                    Error::Harness(why) if why.is_empty() => Error::Harness(why),
-                    Error::Harness(why)
-                        if self.dialect.preserve_resume_error
-                            && !why.is_empty()
-                            && why != "Path not found." =>
-                    {
+                params["sessionId"] = json!(id);
+                self.call("session/resume", params)
+                    .await
+                    .map_err(|err| match err {
+                        Error::Harness(why) if why.is_empty() => Error::Harness(why),
                         Error::Harness(why)
-                    }
-                    _ => Error::Harness(self.dialect.missing_session(id)),
-                })?
+                            if self.dialect.preserve_resume_error
+                                && !why.is_empty()
+                                && why != "Path not found." =>
+                        {
+                            Error::Harness(why)
+                        }
+                        _ => Error::Harness(self.dialect.missing_session(id)),
+                    })?
             }
             Session::Fork { .. } => {
                 return Err(Error::Harness(format!(
@@ -353,11 +381,18 @@ impl Running {
         let Some(message) = answered? else { return Err(Error::Harness(String::new())) };
         match message.get("error") {
             Some(error) => {
+                let code = error.get("code").and_then(Value::as_i64);
                 let why = error
                     .get("message")
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("{} refused the request", self.dialect.label));
+                if code == Some(-32000) || why.to_lowercase().contains("authentication required") {
+                    return Err(Error::Harness(format!(
+                        "{} isn't signed in on this device. Sign in from a terminal, then send again.",
+                        self.dialect.label
+                    )));
+                }
                 Err(Error::Harness(why))
             }
             None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
@@ -456,6 +491,13 @@ impl Running {
         }
     }
 
+    pub(crate) fn send_now(&mut self) -> bool {
+        if (self.active.is_none() && !self.reactive) || self.held.is_empty() {
+            return false;
+        }
+        self.interrupt(false).is_ok()
+    }
+
     pub(crate) fn interrupt(&mut self, cancel_queued: bool) -> Result<(), Error> {
         let mut cancelled = false;
         if cancel_queued {
@@ -494,6 +536,9 @@ impl Running {
 
     pub(crate) fn approve(&mut self, approval: &str, allow: bool) -> bool {
         let Some(pending) = self.approvals.remove(approval) else { return false };
+        if !allow && !pending.call.is_empty() {
+            self.declined.insert(pending.call);
+        }
         let chosen = if allow { pending.allow_id } else { pending.deny_id };
         self.reply(
             pending.rpc_id,
@@ -591,7 +636,7 @@ impl Running {
             messages: Vec::new(),
         }));
 
-        if !aborted && let Some(next) = self.held.pop_front() {
+        if let Some(next) = self.held.pop_front() {
             self.start_prompt(next);
         }
     }
@@ -602,6 +647,10 @@ impl Running {
             return;
         }
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
+        let raw_name = tool_call
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let call = tool_call
             .get("toolCallId")
             .and_then(Value::as_str)
@@ -611,21 +660,17 @@ impl Running {
             .get("rawInput")
             .or_else(|| tool_call.get("args"))
             .unwrap_or(&Value::Null);
-        let asks = if let Some(cmd) = input_command(input) {
-            format!("run `{cmd}`")
-        } else if let Some(path) = input_path(input, tool_call) {
-            format!("edit {}", self.inside(path))
-        } else {
-            format!("use {}", self.tool_title(tool_call))
-        };
         let options = params.get("options").and_then(Value::as_array);
         let allow_id = options
             .into_iter()
             .flatten()
-            .find(|o| {
-                o.get("kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|k| k.starts_with("allow"))
+            .find(|o| o.get("kind").and_then(Value::as_str) == Some("allow_once"))
+            .or_else(|| {
+                options.into_iter().flatten().find(|o| {
+                    o.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.starts_with("allow"))
+                })
             })
             .and_then(|o| o.get("optionId").and_then(Value::as_str))
             .unwrap_or("allow")
@@ -633,22 +678,46 @@ impl Running {
         let deny_id = options
             .into_iter()
             .flatten()
-            .find(|o| {
-                o.get("kind")
-                    .and_then(Value::as_str)
-                    .is_some_and(|k| k.starts_with("reject"))
+            .find(|o| o.get("kind").and_then(Value::as_str) == Some("reject_once"))
+            .or_else(|| {
+                options.into_iter().flatten().find(|o| {
+                    o.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k.starts_with("reject"))
+                })
             })
             .and_then(|o| o.get("optionId").and_then(Value::as_str))
             .unwrap_or("deny")
             .to_string();
+
+        let lockbook_prefix = format!("mcp_{TOOLS}_");
+        if let Some(tool) = raw_name.strip_prefix(&lockbook_prefix) {
+            let allowed = !self.read_only || allowed_read_only(tool, input);
+            if !allowed && !call.is_empty() {
+                self.declined.insert(call);
+            }
+            let chosen = if allowed { allow_id } else { deny_id };
+            self.reply(id, json!({ "outcome": { "outcome": "selected", "optionId": chosen } }));
+            return;
+        }
+
+        let asks = if let Some(cmd) = input_command(input) {
+            format!("run `{cmd}`")
+        } else if let Some(path) = input_path(input, tool_call) {
+            format!("edit {}", self.inside(path))
+        } else {
+            format!("use {}", self.tool_title(tool_call))
+        };
 
         let id_str = match &id {
             Value::String(s) => s.clone(),
             other => other.to_string(),
         };
         let approval_id = format!("{}-{id_str}", self.dialect.approval_prefix);
-        self.approvals
-            .insert(approval_id.clone(), PendingApproval { rpc_id: id, allow_id, deny_id });
+        self.approvals.insert(
+            approval_id.clone(),
+            PendingApproval { rpc_id: id, allow_id, deny_id, call: call.clone() },
+        );
         self.ready.push_back(Frame::Approval(Approval {
             id: approval_id,
             call,
@@ -868,7 +937,11 @@ impl Running {
             self.flush_writing();
             self.subagents.retain(|id| id != call_id);
         }
-        let (ok, detail, summary) = self.tool_detail(&called, completed, update);
+        let (ok, detail, summary) = if self.declined.remove(call_id) {
+            (false, Detail::Text { text: DECLINED.into(), clipped: false }, DECLINED.into())
+        } else {
+            self.tool_detail(&called, completed, update)
+        };
         self.ready.push_back(Frame::Items(vec![(
             called.agent,
             Item::Result { call: call_id.to_string(), ok, detail },
@@ -927,6 +1000,7 @@ impl Running {
             TaskKind::Other
         };
         let agent = self.subagents.last().cloned();
+        let lockbook_prefix = format!("mcp_{TOOLS}_");
         let item = if is_subagent {
             let sub_title = input
                 .get("description")
@@ -939,6 +1013,19 @@ impl Running {
                 .unwrap_or_default()
                 .to_string();
             Item::Subagent { agent: call_id.to_string(), title: sub_title, prompt }
+        } else if let Some(tool) = name.strip_prefix(&lockbook_prefix) {
+            let target = self.inside(&crate::claude::title(input));
+            let mut call = Item::call(call_id.to_string(), tool.to_string(), target);
+            if let Item::Call { args: kept, .. } = &mut call
+                && tool == "request_access"
+            {
+                *kept = input.clone();
+            }
+            call
+        } else if let Some(rest) = name.strip_prefix("mcp_")
+            && let Some((server, tool)) = rest.split_once('_')
+        {
+            Item::call(call_id.to_string(), format!("mcp__{server}__{tool}"), title.clone())
         } else {
             Item::call(call_id.to_string(), name.clone(), title.clone())
         };
@@ -1093,12 +1180,14 @@ impl Running {
             roots: vec![cwd.into()],
             fresh: true,
             inited: false,
+            read_only: false,
             model: model.into(),
             asked: 0,
             active: None,
             reactive: false,
             held: VecDeque::new(),
             calls: HashMap::new(),
+            declined: HashSet::new(),
             subagents: Vec::new(),
             bg_tasks: HashSet::new(),
             writing: None,
@@ -1111,6 +1200,11 @@ impl Running {
     #[cfg(test)]
     pub(crate) fn drain_ready(&mut self) -> Vec<Frame> {
         self.ready.drain(..).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_only_for_test(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 }
 
@@ -1182,10 +1276,66 @@ fn acp_mode(permission_mode: &str) -> Option<&'static str> {
         "acceptEdits" => Some("accept-edits"),
         "plan" => Some("plan"),
         "auto" => Some("auto"),
-        "default" => Some("default"),
+        "default" | "read-only" => Some("default"),
         "bypassPermissions" => None,
         _ => None,
     }
+}
+
+/// Builds the ACP `stdio` MCP server entry pointing at `lockbook mcp` sharing the vault data
+/// directory over `lb-rs` IPC.
+fn mcp_server_spec(spawn: &Spawn<'_>, read_only: bool) -> Option<Value> {
+    let data_dir = spawn.data_dir?;
+    let bin = &spawn.opts.mcp;
+    if !bin.is_file() {
+        return None;
+    }
+    let mut args = vec![
+        "mcp".to_string(),
+        format!("--data-dir={}", data_dir.to_string_lossy()),
+        format!("--thread={}", spawn.thread),
+    ];
+    if read_only {
+        args.push("--read-only".to_string());
+    }
+    Some(json!({
+        "name": TOOLS,
+        "command": bin.to_string_lossy(),
+        "args": args,
+        "env": [],
+    }))
+}
+
+/// Locates the `lockbook` CLI binary (alongside the current executable, on `PATH`, or in standard
+/// user/Homebrew install directories) to serve `lockbook mcp` for ACP sessions.
+pub fn find_mcp() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    let exe_parent = exe_dir.and_then(Path::parent);
+    let beside = [exe_dir, exe_parent]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("lockbook"));
+
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let on_path = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| dir.join("lockbook"));
+    let installed = [".cargo/bin/lockbook", ".local/bin/lockbook"]
+        .iter()
+        .filter_map(|at| Some(home.as_ref()?.join(at)));
+    let shared = ["/opt/homebrew/bin/lockbook", "/usr/local/bin/lockbook"]
+        .iter()
+        .map(PathBuf::from);
+
+    beside
+        .chain(on_path)
+        .chain(installed)
+        .chain(shared)
+        .find(|at| at.is_file())
+        .unwrap_or_else(|| "lockbook".into())
 }
 
 /// What a command printed, out of the account a harness gives of running it, and whether it

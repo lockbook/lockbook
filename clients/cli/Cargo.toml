@@ -15,6 +15,7 @@ path = "src/main.rs"
 cli-rs = { version = "0.2.0" }
 lb-rs = { version = "26", path = "../../libs/lb/lb-rs" }
 lb-chat = { version = "26", path = "../../libs/lb/lb-chat" }
+lb-mcp = { version = "26", path = "../../libs/lb/lb-mcp" }
 is-terminal = "0.4.7"
 notify = "8.2.0"
 lb-fs = { version = "26", path = "../../libs/lb-fs/" }

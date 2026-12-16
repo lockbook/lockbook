@@ -829,9 +829,14 @@ pub fn show(
 
                         // Render each turn
                         let n_rows = thread.rows_len();
+                        let mut saw_queued = false;
                         for idx in 0..n_rows {
                             let turn_num = idx + 1;
                             let state = thread.row_state(idx, now_ms);
+                            let next_up = state == State::Sent && !saw_queued;
+                            if state == State::Sent {
+                                saw_queued = true;
+                            }
                             if matches!(state, State::Running | State::Sent) {
                                 any_running = true;
                             }
@@ -881,6 +886,7 @@ pub fn show(
                                     following,
                                     elsewhere,
                                     supports_queue_controls,
+                                    next_up,
                                     can_edit,
                                     is_editing_this,
                                     is_bookmarked,
@@ -1276,7 +1282,8 @@ fn paint_empty_state(
 fn paint_turn(
     ui: &mut Ui, ds: &DesktopDs, row: &mut Row, pictures: &ToolPictures, state: State,
     writing: Option<&Writing>, following: bool, elsewhere: bool, supports_queue_controls: bool,
-    can_edit: bool, is_editing_this: bool, is_bookmarked: bool, now_ms: i64, now_s: f64, col_w: f32,
+    next_up: bool, can_edit: bool, is_editing_this: bool, is_bookmarked: bool, now_ms: i64,
+    now_s: f64, col_w: f32,
     salt: Id, agent: &str, is_comment_active: bool, turn_threads: &[CommentThread],
     turn_draft: Option<&CommentAnchor>, focused_comment_thread: Option<Uuid>,
     arrival_state: Option<&(f32, Option<TextFragmentSpec>)>,
@@ -1601,48 +1608,50 @@ fn paint_turn(
                 }
                 rx = rm_r.left() - 6.0;
 
-                let (sn_sh, sn_m) = prepare_custom(
-                    ui.ctx(),
-                    "Send now",
-                    TextRole::Kicker.size(),
-                    TextRole::Kicker.line_height(),
-                    Weight::Strong,
-                    ds.cs.accent().text_low(),
-                    76.0,
-                    1,
-                    false,
-                    false,
-                );
-                let sn_w = sn_m.box_rect.width() + 12.0;
-                let sn_r = Rect::from_center_size(pos2(rx - sn_w * 0.5, qcy), vec2(sn_w, 20.0));
-                let sn_resp = ui.interact(sn_r, salt.with("ds_queued_send_now"), Sense::click());
-                if sn_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                if next_up {
+                    let (sn_sh, sn_m) = prepare_custom(
+                        ui.ctx(),
+                        "Send now",
+                        TextRole::Kicker.size(),
+                        TextRole::Kicker.line_height(),
+                        Weight::Strong,
+                        ds.cs.accent().text_low(),
+                        76.0,
+                        1,
+                        false,
+                        false,
+                    );
+                    let sn_w = sn_m.box_rect.width() + 12.0;
+                    let sn_r = Rect::from_center_size(pos2(rx - sn_w * 0.5, qcy), vec2(sn_w, 20.0));
+                    let sn_resp = ui.interact(sn_r, salt.with("ds_queued_send_now"), Sense::click());
+                    if sn_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let sn_fill = if sn_resp.hovered() {
+                        ds.cs.accent().ui_bg_hover()
+                    } else {
+                        ds.cs.accent().ui_bg()
+                    };
+                    ui.painter().rect_filled(sn_r, CornerRadius::same(5), sn_fill);
+                    paint_on_baseline(
+                        ui.painter(),
+                        sn_sh,
+                        sn_m,
+                        sn_r.left() + 6.0,
+                        qcy + sn_m.ascender_h * 0.5,
+                    );
+                    ds::show_tooltip(
+                        ui.ctx(),
+                        ds,
+                        &sn_resp,
+                        "Steer the running turn with this message now",
+                        None,
+                    );
+                    if sn_resp.clicked() {
+                        out.action = Some(TurnHoverAction::SendNow);
+                    }
+                    rx = sn_r.left() - 8.0;
                 }
-                let sn_fill = if sn_resp.hovered() {
-                    ds.cs.accent().ui_bg_hover()
-                } else {
-                    ds.cs.accent().ui_bg()
-                };
-                ui.painter().rect_filled(sn_r, CornerRadius::same(5), sn_fill);
-                paint_on_baseline(
-                    ui.painter(),
-                    sn_sh,
-                    sn_m,
-                    sn_r.left() + 6.0,
-                    qcy + sn_m.ascender_h * 0.5,
-                );
-                ds::show_tooltip(
-                    ui.ctx(),
-                    ds,
-                    &sn_resp,
-                    "Steer the running turn with this message now",
-                    None,
-                );
-                if sn_resp.clicked() {
-                    out.action = Some(TurnHoverAction::SendNow);
-                }
-                rx = sn_r.left() - 8.0;
             }
 
             let (qk_sh, qk_m) = prepare_custom(

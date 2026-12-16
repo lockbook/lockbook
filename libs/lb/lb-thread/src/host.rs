@@ -266,7 +266,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 self.stopping = None;
             }
         }
-        self.write(Body::End { turn, outcome, detail, reason }).await
+        self.write(Body::End { turn, outcome, detail, reason })
+            .await
     }
 
     fn open(&self) -> Vec<Uuid> {
@@ -355,10 +356,15 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 (Some(native), _) => Session::Resume(native),
                 (None, _) => Session::New(&id),
             };
+            let data_dir = (!self.lb.config.writeable_path.is_empty())
+                .then(|| PathBuf::from(&self.lb.config.writeable_path))
+                .filter(|dir| dir.join("CoreV5").is_dir());
             let spawned = Running::spawn(Spawn {
                 harness: self.harness,
                 opts: self.opts,
                 dir: &self.dir,
+                thread: self.thread,
+                data_dir: data_dir.as_deref(),
                 session,
                 model: settings.model.as_deref(),
                 effort: settings.effort.as_deref(),

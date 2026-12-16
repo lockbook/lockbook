@@ -270,6 +270,13 @@ impl Running {
         }
     }
 
+    pub(crate) fn send_now(&mut self) -> bool {
+        if self.active.is_none() || self.held.is_empty() {
+            return false;
+        }
+        self.interrupt(false).is_ok()
+    }
+
     pub(crate) fn interrupt(&mut self, cancel_queued: bool) -> Result<(), Error> {
         let mut cancelled = false;
         if cancel_queued {
@@ -398,7 +405,7 @@ impl Running {
                     aborted,
                     messages: Vec::new(),
                 }));
-                if !aborted && let Some(next) = self.held.pop_front() {
+                if let Some(next) = self.held.pop_front() {
                     self.start_prompt(next);
                 }
             }

@@ -222,6 +222,8 @@ pub(crate) struct Spawn<'a> {
     pub harness: Harness,
     pub opts: &'a Options,
     pub dir: &'a Path,
+    pub thread: Uuid,
+    pub data_dir: Option<&'a Path>,
     pub session: Session<'a>,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
@@ -319,7 +321,9 @@ impl Running {
     pub(crate) async fn send_now(&mut self) -> bool {
         match self {
             Running::Claude(running) => running.interrupt(false).await.is_ok(),
-            Running::Codex(_) | Running::Acp(_) | Running::Pi(_) => false,
+            Running::Acp(running) => running.send_now(),
+            Running::Pi(running) => running.send_now(),
+            Running::Codex(_) => false,
         }
     }
 

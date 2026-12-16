@@ -1,10 +1,30 @@
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
+use lb_rs::io::network::Network;
+use lb_rs::model::core_config::Config;
 use serde_json::{Value, json};
 
 use super::tools::Tools;
-use super::{Ask, Grant, Mcp, Outcome, Scope};
-use crate::test_utils::ws::offline_lb as test_lb;
+use super::{Ask, Grant, Mcp, Outcome, Scope, allowed_read_only};
+
+fn test_lb() -> Lb {
+    let config = Config {
+        writeable_path: String::new(),
+        logs: false,
+        stdout_logs: false,
+        colored_logs: false,
+        background_work: false,
+        ..Default::default()
+    };
+    let core = Lb::in_memory(config, Network::default()).unwrap();
+    let name: String = format!("mcp{}", Uuid::new_v4().simple())
+        .chars()
+        .take(30)
+        .collect();
+    let api_url = std::env::var("API_URL").unwrap_or_else(|_| "http://localhost:8000".into());
+    core.create_account(&name, &api_url, false).unwrap();
+    core
+}
 
 fn write(lb: &Lb, path: &str, text: &str) -> Uuid {
     let file = lb.create_at_path(path).unwrap();
@@ -24,8 +44,7 @@ fn small_vault() -> Lb {
     write(&lb, "/home/todo.md", "# Todo\n\n- milk\n");
     write(&lb, "/home/notes/plan.md", "# Plan\n\nShip Chat soon\n\n## Later\n\nvoice\n");
     write(&lb, "/home/team/public.md", "hello team");
-    write(&lb, "/home/team/secret/keys.md", "the team keys");
-    write(&lb, "/home/team/.agentignore", "secret/\n");
+    write(&lb, "/home/team/.secret/keys.md", "the team keys");
     write(&lb, "/elsewhere/x.md", "x marks the team");
     lb
 }
@@ -42,8 +61,8 @@ fn reads_stay_inside_the_scope() {
 
     let args = json!({"path": "/home/notes/plan.md", "section": "later"});
     assert_eq!(call(&mut tools, "read", args), ("## Later\n\nvoice".into(), true));
-    let (text, ok) = call(&mut tools, "read", json!({"path": "/home/team/secret/keys.md"}));
-    assert!(!ok && text == "/home/team/secret/keys.md does not exist", "{text}");
+    let (text, ok) = call(&mut tools, "read", json!({"path": "/home/team/.secret/keys.md"}));
+    assert!(!ok && text == "/home/team/.secret/keys.md does not exist", "{text}");
     let (text, ok) = call(&mut tools, "read", json!({"path": "/elsewhere/x.md"}));
     assert!(!ok && text.contains("outside"), "{text}");
     let (text, ok) = call(&mut tools, "read", json!({"path": "/home/notes"}));
@@ -62,7 +81,7 @@ fn search_is_lb_rs_search_over_what_the_scope_shows() {
     let (hits, _) = call(&mut tools, "search", json!({"query": "plan", "folder": "/home/team"}));
     assert_eq!(hits, "no matches");
     for (query, folder) in
-        [("keys", "/home"), ("x", "/home"), ("marks", "/elsewhere"), ("keys", "/home/team/secret")]
+        [("keys", "/home"), ("x", "/home"), ("marks", "/elsewhere"), ("keys", "/home/team/.secret")]
     {
         let (hits, ok) = call(&mut tools, "search", json!({"query": query, "folder": folder}));
         assert!(hits == "no matches" || !ok, "{query} in {folder}: {hits}");
@@ -78,10 +97,6 @@ fn search_is_lb_rs_search_over_what_the_scope_shows() {
     let (hits, _) = call(&mut tools, "search", json!({"query": "zucchini"}));
     assert_eq!(hits, "/home/todo.md\n  # Todo - milk - Zucchini");
 
-    write(&lb, "/home/.agentignore", "todo.md\n");
-    let (hits, _) = call(&mut tools, "search", json!({"query": "zucchini"}));
-    assert_eq!(hits, "no matches");
-
     let (text, ok) = call(&mut tools, "search", json!({"query": " "}));
     assert!(!ok && text == "search needs a query");
 }
@@ -92,8 +107,8 @@ fn writes_stay_inside_the_scope() {
     let mut tools = Tools::new(lb.clone(), Scope::new("/home/"));
 
     for (name, args) in [
-        ("create", json!({"path": "/home/team/secret/new.md"})),
-        ("move", json!({"path": "/home/todo.md", "to": "/home/team/secret/todo.md"})),
+        ("create", json!({"path": "/home/team/.secret/new.md"})),
+        ("move", json!({"path": "/home/todo.md", "to": "/home/team/.secret/todo.md"})),
     ] {
         assert!(matches!(tools.call(name, &args), Outcome::Abort { .. }), "{name}");
     }
@@ -136,7 +151,7 @@ fn delete_takes_notes_and_empty_folders() {
 
     let (text, ok) = call(&mut tools, "delete", json!({"path": "/home/notes"}));
     assert!(!ok && text == "/home/notes is not empty; delete what is in it first", "{text}");
-    let (text, ok) = call(&mut tools, "delete", json!({"path": "/home/team/secret"}));
+    let (text, ok) = call(&mut tools, "delete", json!({"path": "/home/team/.secret"}));
     assert!(!ok && text.contains("does not exist"), "{text}");
     assert!(lb.get_by_path("/home/notes/plan.md").is_ok());
 
@@ -151,7 +166,7 @@ fn delete_takes_notes_and_empty_folders() {
 fn a_file_is_named_by_its_link_or_id_as_well_as_its_path() {
     let lb = small_vault();
     let plan = lb.get_by_path("/home/notes/plan.md").unwrap().id;
-    let keys = lb.get_by_path("/home/team/secret/keys.md").unwrap().id;
+    let keys = lb.get_by_path("/home/team/.secret/keys.md").unwrap().id;
     let outside = lb.get_by_path("/elsewhere/x.md").unwrap().id;
     let notes = lb.get_by_path("/home/notes").unwrap().id;
     let mut tools = Tools::new(lb.clone(), Scope::new("/home/"));
@@ -349,7 +364,7 @@ fn walls_are_not_for_asking() {
     let lb = small_vault();
     let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/notes/").hiding("/home/talk.thread"));
     write(&lb, "/home/talk.thread", "{}");
-    for path in ["/home/team/secret", "/home/team/.agentignore", "/home/talk.thread", "/nowhere"] {
+    for path in ["/home/team/.secret", "/home/team/.agent", "/home/talk.thread", "/nowhere"] {
         let (text, ok) = asked(&mut mcp, json!({"path": path, "reason": "curious", "write": true}));
         assert!(!ok && text == format!("{path} does not exist"), "{text}");
     }
@@ -358,9 +373,9 @@ fn walls_are_not_for_asking() {
     assert!(mcp.asked().is_none());
 
     mcp.grant(Grant { path: "/home/team".into(), write: true });
-    let keys = json!({"path": "/home/team/secret/keys.md"});
-    assert_eq!(mcp.call("read", &keys), Outcome::err("/home/team/secret/keys.md does not exist"));
-    let create = json!({"path": "/home/team/secret/new.md"});
+    let keys = json!({"path": "/home/team/.secret/keys.md"});
+    assert_eq!(mcp.call("read", &keys), Outcome::err("/home/team/.secret/keys.md does not exist"));
+    let create = json!({"path": "/home/team/.secret/new.md"});
     assert!(matches!(mcp.call("create", &create), Outcome::Abort { .. }));
     assert!(mcp.aborted().is_some() && mcp.aborted().is_none());
 }
@@ -435,4 +450,61 @@ fn it_speaks_mcp() {
     assert_eq!(mcp.handle(&nameless).unwrap()["error"]["code"], -32602);
     let unknown = json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"});
     assert_eq!(mcp.handle(&unknown).unwrap()["error"]["code"], -32601);
+}
+
+#[test]
+fn read_only_allowlist_blocks_writes_and_write_access_requests() {
+    for tool in ["read", "list", "search", "request_access"] {
+        assert!(allowed_read_only(tool, &json!({})), "{tool}");
+    }
+    for tool in ["create", "edit", "move", "delete", "unknown"] {
+        assert!(!allowed_read_only(tool, &json!({})), "{tool}");
+    }
+    assert!(allowed_read_only("request_access", &json!({"write": false})));
+    assert!(!allowed_read_only("request_access", &json!({"write": true})));
+}
+
+#[test]
+fn stdio_serves_ndjson_and_enforces_read_only_for_a_thread() {
+    use std::io::Cursor;
+
+    let lb = small_vault();
+    let thread_id = write(&lb, "/home/chat.thread", "");
+    let input = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read", "arguments": {"path": "/home/todo.md"}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "create", "arguments": {"path": "/home/nope.md", "content": "x"}}}),
+    ]
+    .into_iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let mut out = Vec::new();
+    crate::stdio::serve(lb.clone(), Some(thread_id), None, true, Cursor::new(input), &mut out)
+        .unwrap();
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "notification produces no reply: {lines:?}");
+    assert_eq!(lines[0]["id"], 1);
+    assert_eq!(lines[1]["result"]["isError"], false);
+    assert!(
+        lines[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("milk")
+    );
+    assert_eq!(lines[2]["result"]["isError"], true);
+    assert!(
+        lines[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read only")
+    );
+    assert!(lb.get_by_path("/home/nope.md").is_err());
 }

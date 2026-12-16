@@ -3,6 +3,7 @@ use crate::harness::{Approval, Frame, Lifecycle, Picture, Session, Shot, Spawn, 
 use crate::process::Process;
 use crate::render::DECLINED;
 use crate::{Error, Serve, TOOLS};
+use lb_mcp::allowed_read_only;
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -908,14 +909,6 @@ async fn served(serve: &Serve) -> (Option<Value>, Option<String>) {
         "tools": tools,
     }]);
     (Some(namespace), instructions)
-}
-
-fn allowed_read_only(tool: &str, args: &Value) -> bool {
-    match tool {
-        "read" | "list" | "search" => true,
-        "request_access" => args.get("write").is_none_or(|write| write == false),
-        _ => false,
-    }
 }
 
 fn granted(asked: &Value) -> Value {
