@@ -147,6 +147,8 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
     thread.codex =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_codex.py").into();
+    thread.antigravity =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_agy.py").into();
     thread.sessions = Some(std::env::temp_dir().join("fake-claude-sessions/projects"));
     thread.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     Some((t, id))
@@ -658,6 +660,7 @@ fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
     t.idle(id);
     thread(&mut t).claude = "nowhere".into();
     thread(&mut t).codex = "nowhere".into();
+    thread(&mut t).antigravity = "nowhere".into();
 
     until(&mut t, "models are looked for", |thread| thread.keyless || !thread.models.is_empty());
     assert!(!thread(&mut t).keyed);
@@ -1081,6 +1084,9 @@ fn the_agent_is_the_one_chosen_or_else_the_first_on_this_device() {
     thread.prefs.harness = Some("codex".into());
     assert_eq!(thread.agent(), Agent::Runs(Harness::Codex));
     assert_eq!(thread.settings().harness.as_deref(), Some("codex"));
+    thread.prefs.harness = Some("antigravity".into());
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Antigravity));
+    assert_eq!(thread.settings().harness.as_deref(), Some("antigravity"));
     thread.prefs.harness = Some("lockbook".into());
     assert_eq!(thread.agent(), Agent::Lockbook);
 
@@ -1088,6 +1094,8 @@ fn the_agent_is_the_one_chosen_or_else_the_first_on_this_device() {
     thread.claude = "/nowhere/claude".into();
     assert_eq!(thread.agent(), Agent::Runs(Harness::Codex), "Claude Code isn't here");
     thread.codex = "/nowhere/codex".into();
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Antigravity), "Codex isn't here");
+    thread.antigravity = "/nowhere/agy".into();
     assert_eq!(thread.agent(), Agent::Lockbook);
 
     let session = Body::Session { harness: "codex".into(), native: "s".into(), cwd: DIR.into() };
@@ -1318,4 +1326,64 @@ fn rejecting_an_edit_preserves_both_the_transcript_and_the_session() {
     thread(&mut t).send("more".into());
     until(&mut t, "resumed", |a| all_ended(a, 6));
     assert_eq!(thread(&mut t).rows[5].view.answer, "heard 4 earlier: more");
+}
+
+fn open_antigravity() -> Option<(TestWs, Uuid)> {
+    let (mut t, id) = open(&Buffer::default())?;
+    let thread = thread(&mut t);
+    thread.prefs = ThreadPrefs { harness: Some("antigravity".into()), ..thread.prefs.clone() };
+    Some((t, id))
+}
+
+#[test]
+fn a_thread_antigravity_runs_lists_models_and_answers() {
+    let Some((mut t, id)) = open_antigravity() else { return };
+    until(&mut t, "antigravity's models are listed", |a| !a.antigravity_models.is_empty());
+    let models: Vec<String> = thread(&mut t)
+        .antigravity_models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect();
+    assert_eq!(models, ["gemini-fake-1", "gemini-fake-2"]);
+
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the turn ends", |a| all_ended(a, 1));
+    t.idle(id);
+    let thread = thread(&mut t);
+    assert_eq!(thread.error, None);
+    assert_eq!(thread.buffer.session().unwrap().harness, "antigravity");
+    assert_eq!(thread.rows[0].view.answer, "heard 0 earlier: hello");
+    assert_eq!(thread.rows[0].view.model.as_deref(), Some("gemini-fake-1"));
+    let render::Step::Tool(ran) = &thread.rows[0].view.steps[1] else { panic!("a step") };
+    assert_eq!((ran.verb().as_str(), ran.target.as_str()), ("Ran", "git status --short"));
+}
+
+#[test]
+fn antigravity_approvals_and_review_work_in_the_tab() {
+    let Some((mut t, _)) = open_antigravity() else { return };
+    thread(&mut t).send("approve multiline".into());
+    until(&mut t, "approval", |a| !a.approvals().is_empty());
+    let approval = thread(&mut t).approvals()[0].clone();
+    assert!(approval.asks.contains("echo first\necho second"), "{approval:?}");
+    let salt = thread(&mut t).salt;
+    let button = |label: &str| salt.with(("thread_ask", &approval.id, label));
+    assert!(t.ctx.read_response(button("Allow")).is_none());
+    let pos = t
+        .ctx
+        .read_response(button("Review…"))
+        .expect("Review button is shown for multiline command")
+        .rect
+        .center();
+    click(&mut t, pos);
+    assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
+    act(&mut t, vec![key(egui::Key::Escape)]);
+    assert!(thread(&mut t).reviewing.is_none());
+    thread(&mut t).approve(&approval.id, false);
+    until(&mut t, "denied", |a| all_ended(a, 1));
+    assert!(
+        thread(&mut t).rows[0]
+            .view
+            .answer
+            .starts_with("reject_once:")
+    );
 }
