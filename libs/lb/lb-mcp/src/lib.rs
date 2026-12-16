@@ -1,18 +1,60 @@
 mod scope;
+#[cfg(not(target_family = "wasm"))]
+pub mod stdio;
 mod text;
+pub mod thread;
 mod tools;
 
 #[cfg(test)]
 mod tests;
 
+use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
 use serde_json::{Value, json};
 
 use scope::folder;
 pub use scope::normalize;
 pub use scope::{Grant, Scope};
+pub use thread::ThreadMcp;
 use tools::{Answer, Tools, schema, str_arg};
 pub use tools::{INSTRUCTIONS, Outcome, ToolSchema};
+
+/// Whether `name` is one of Lockbook's own MCP tools.
+pub fn is_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "search" | "read" | "list" | "edit" | "create" | "move" | "delete" | "request_access"
+    )
+}
+
+/// Whether a Lockbook MCP tool call is permitted in read-only mode.
+pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
+    match tool {
+        "read" | "list" | "search" => true,
+        "request_access" => args.get("write").is_none_or(|write| write == false),
+        _ => false,
+    }
+}
+
+/// Extracts a Lockbook file UUID from an `lb://<id>` or `https://.../open/<id>` link.
+pub fn link_id(url: &str) -> Option<Uuid> {
+    let url = url.split(['#', '?']).next()?;
+    let id = match strip_prefix_ci(url, "lb://") {
+        Some(id) => id,
+        None => {
+            let rest =
+                strip_prefix_ci(url, "https://").or_else(|| strip_prefix_ci(url, "http://"))?;
+            rest.split_once('/')?.1.strip_prefix("open/")?
+        }
+    };
+    Uuid::parse_str(id.trim_end_matches('/')).ok()
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &text[prefix.len()..])
+}
 
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -30,11 +72,27 @@ pub struct Mcp {
     grants: Vec<Grant>,
     asked: Option<Ask>,
     aborted: Option<String>,
+    read_only: bool,
 }
 
 impl Mcp {
     pub fn new(lb: Lb, scope: Scope) -> Self {
-        Self { tools: Tools::new(lb, scope), grants: Vec::new(), asked: None, aborted: None }
+        Self {
+            tools: Tools::new(lb, scope),
+            grants: Vec::new(),
+            asked: None,
+            aborted: None,
+            read_only: false,
+        }
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     pub fn scope(&self) -> &Scope {
@@ -100,6 +158,11 @@ impl Mcp {
     }
 
     pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
+        if self.read_only && !allowed_read_only(name, args) {
+            return Outcome::err(
+                "Lockbook is read only. Ask the user to change permissions before writing.",
+            );
+        }
         let outcome = match name {
             "request_access" => self
                 .request_access(args)
@@ -145,7 +208,7 @@ impl Mcp {
         let result = match method {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": Self::listed() })),
+            "tools/list" => Ok(json!({ "tools": self.listed() })),
             "tools/call" => self.called(&params),
             other => Err((METHOD_NOT_FOUND, format!("no method named {other}"))),
         };
@@ -175,15 +238,22 @@ impl Mcp {
         let mut out = format!(
             "These tools work in the user's Lockbook, a vault of notes. You can work in {folders}."
         );
+        if self.read_only {
+            out.push_str(
+                " Lockbook is read only; you can list, search, read, and request read access.",
+            );
+        }
         for (path, text) in self.tools.instructions() {
             out.push_str(&format!("\n\n{path}:\n{text}"));
         }
         out
     }
 
-    fn listed() -> Vec<Value> {
+    fn listed(&self) -> Vec<Value> {
+        let empty = json!({});
         Self::schemas()
             .into_iter()
+            .filter(|s| !self.read_only || allowed_read_only(&s.name, &empty))
             .map(|s| json!({ "name": s.name, "description": s.description, "inputSchema": s.parameters }))
             .collect()
     }

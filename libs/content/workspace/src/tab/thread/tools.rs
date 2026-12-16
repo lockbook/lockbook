@@ -7,71 +7,36 @@ use image::{DynamicImage, ImageFormat};
 use lb_chat::{Call, Media, PDF, ToolOutcome, ToolSchema, Tools};
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
-use lb_rs::model::thread::{Body, Buffer};
 use resvg::{tiny_skia, usvg};
 use serde_json::Value;
 
-use crate::mcp::{Grant, Mcp, Outcome, Scope};
+use crate::mcp::{Mcp, Outcome, ThreadMcp};
 
 const PDF_MAX: usize = 8 * 1024 * 1024;
 const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
 
 #[derive(Clone)]
 pub struct ThreadTools {
-    lb: Lb,
-    thread: Uuid,
-    mcp: Arc<Mutex<Mcp>>,
+    inner: Arc<Mutex<ThreadMcp>>,
 }
 
 impl ThreadTools {
     pub fn new(lb: Lb, thread: Uuid) -> Self {
-        let mcp = Arc::new(Mutex::new(Mcp::new(lb.clone(), Scope::default())));
-        Self { lb, thread, mcp }
+        Self { inner: Arc::new(Mutex::new(ThreadMcp::new(lb, thread, false))) }
     }
 
-    pub fn mcp(&self) -> MutexGuard<'_, Mcp> {
-        self.mcp
+    fn lock(&self) -> MutexGuard<'_, ThreadMcp> {
+        self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn serve(&self, message: &Value) -> Option<Value> {
-        let folder = self
-            .lb
-            .get_file_by_id(self.thread)
-            .and_then(|file| self.lb.get_path_by_id(file.parent));
-        if let Ok(folder) = folder {
-            self.rescope(&crate::mcp::normalize(&format!("{folder}/")));
-        }
-        self.mcp().handle(message)
+        self.lock().handle(message)
     }
 
     fn rescope(&self, working_dir: &str) {
-        let granted = self.grants();
-        let scope = granted
-            .iter()
-            .fold(Scope::new(working_dir), Scope::with_grant);
-        self.mcp()
-            .rescope(match self.lb.get_path_by_id(self.thread) {
-                Ok(own) => scope.hiding(&own),
-                Err(_) => scope,
-            });
-    }
-
-    fn grants(&self) -> Vec<Grant> {
-        let (Ok(account), Ok(bytes)) = (self.lb.get_account(), self.lb.read_document(self.thread))
-        else {
-            return Vec::new();
-        };
-        let by = account.username.clone();
-        let thread = Buffer::new(&bytes);
-        let granted = thread.lines().filter_map(|line| match &line.body {
-            Body::Grant { path, write } if line.by == by => {
-                Some(Grant { path: path.clone(), write: *write })
-            }
-            _ => None,
-        });
-        granted.collect()
+        self.lock().rescope_to(working_dir);
     }
 
     fn look(&self, path: &str) -> Result<String, String> {
@@ -84,7 +49,7 @@ impl ThreadTools {
     }
 
     fn pdf(&self, path: &str) -> Result<Vec<u8>, String> {
-        let bytes = self.mcp().bytes(path)?;
+        let bytes = self.lock().mcp_mut().bytes(path)?;
         if bytes.len() > PDF_MAX {
             let mb = bytes.len() / (1024 * 1024);
             return Err(format!("{path} is {mb} MB, too large to show"));
@@ -93,7 +58,7 @@ impl ThreadTools {
     }
 
     fn pixels(&self, path: &str) -> Result<DynamicImage, String> {
-        let bytes = self.mcp().bytes(path)?;
+        let bytes = self.lock().mcp_mut().bytes(path)?;
         let unreadable = || format!("{path} could not be read as a picture");
         if !path.to_lowercase().ends_with(".svg") {
             return image::load_from_memory(&bytes).map_err(|_| unreadable());
@@ -136,7 +101,7 @@ impl Tools for ThreadTools {
                 Err(text) => ToolOutcome::err(text),
             };
         }
-        match self.mcp().call(&call.name, &call.args) {
+        match self.lock().mcp_mut().call(&call.name, &call.args) {
             Outcome::Done { text, ok } => ToolOutcome::Done { text, ok },
             Outcome::Abort { text } => ToolOutcome::Abort { text },
         }
@@ -144,7 +109,7 @@ impl Tools for ThreadTools {
 
     fn instructions(&mut self, working_dir: &str) -> Vec<(String, String)> {
         self.rescope(working_dir);
-        self.mcp().guidance()
+        self.lock().mcp().guidance()
     }
 
     fn media(&mut self, path: &str) -> Option<Media> {
