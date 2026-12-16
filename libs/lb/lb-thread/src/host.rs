@@ -340,6 +340,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         if let Some((_, Rewound::Lost)) = rewound {
             let title = self.harness.title();
             failed = Some(format!("{title}'s session no longer has that message to go back to."));
+        } else if let Some((_, Rewound::Unsupported)) = rewound {
+            let title = self.harness.title();
+            failed = Some(format!("{title} doesn't support going back to an earlier message."));
         } else if self.running.is_none() {
             let id = Uuid::new_v4().to_string();
             let native = match rewound {
@@ -351,10 +354,17 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 (Some(native), _) => Session::Resume(native),
                 (None, _) => Session::New(&id),
             };
+            let data_dir = self
+                .lb
+                .has_ipc()
+                .then(|| std::path::Path::new(&self.lb.config.writeable_path))
+                .filter(|dir| !dir.as_os_str().is_empty() && dir.join("CoreV5").is_dir());
             let spawned = Running::spawn(Spawn {
                 harness: self.harness,
                 opts: self.opts,
                 dir: &self.dir,
+                thread: self.thread,
+                data_dir,
                 session,
                 model: settings.model.as_deref(),
                 effort: settings.effort.as_deref(),

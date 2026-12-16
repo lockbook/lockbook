@@ -380,6 +380,34 @@ pub fn model_name(id: &str) -> String {
         let parts: Vec<String> = named.split('-').map(capital).collect();
         return format!("GPT-{}", parts.join("-"));
     }
+    if let Some(named) = id.strip_prefix("gemini-") {
+        let capital = |part: &str| {
+            let mut letters = part.chars();
+            match letters.next() {
+                Some(first) => first.to_uppercase().chain(letters).collect(),
+                None => String::new(),
+            }
+        };
+        let parts: Vec<&str> = named.split('-').collect();
+        let mut out = vec!["Gemini".to_string()];
+        let mut at = 0;
+        while at < parts.len() {
+            if !parts[at].is_empty() && parts[at].chars().all(|c| c.is_ascii_digit()) {
+                let start = at;
+                while at < parts.len()
+                    && !parts[at].is_empty()
+                    && parts[at].chars().all(|c| c.is_ascii_digit())
+                {
+                    at += 1;
+                }
+                out.push(parts[start..at].join("."));
+            } else {
+                out.push(capital(parts[at]));
+                at += 1;
+            }
+        }
+        return out.join(" ");
+    }
     let parts: Vec<&str> = id
         .trim_start_matches("claude-")
         .split('-')
@@ -643,6 +671,8 @@ mod tests {
         assert_eq!(model_name("claude-sonnet-5-5"), "Sonnet 5.5");
         assert_eq!(model_name("claude-3-5-haiku-20241022"), "Haiku 3.5");
         assert_eq!(model_name("opus"), "Opus");
+        assert_eq!(model_name("gemini-4-neon"), "Gemini 4 Neon");
+        assert_eq!(model_name("gemini-2-5-pro"), "Gemini 2.5 Pro");
         assert_eq!(duration(48_900), "48s");
         assert_eq!(duration(72_000), "1m 12s");
         assert_eq!(duration(7_500_000), "2h 5m");

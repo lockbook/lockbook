@@ -4775,9 +4775,11 @@ name = "lb-thread"
 version = "26.12.4"
 dependencies = [
  "base64 0.13.1",
+ "lb-mcp",
  "lb-rs",
  "libc",
  "serde_json",
+ "similar",
  "test_utils",
  "tokio",
  "urlencoding",

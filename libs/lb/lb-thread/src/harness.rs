@@ -1,4 +1,4 @@
-use crate::{Error, Options, claude, codex};
+use crate::{Error, Options, antigravity, claude, codex};
 use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -10,15 +10,17 @@ pub enum Harness {
     #[default]
     ClaudeCode,
     Codex,
+    Antigravity,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 2] = [Harness::ClaudeCode, Harness::Codex];
+    pub const ALL: [Harness; 3] = [Harness::ClaudeCode, Harness::Codex, Harness::Antigravity];
 
     pub fn id(self) -> &'static str {
         match self {
             Harness::ClaudeCode => claude::HARNESS,
             Harness::Codex => codex::HARNESS,
+            Harness::Antigravity => antigravity::HARNESS,
         }
     }
 
@@ -30,8 +32,25 @@ impl Harness {
         match self {
             Harness::ClaudeCode => "Claude Code",
             Harness::Codex => "Codex",
+            Harness::Antigravity => "Antigravity",
         }
     }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub efforts: Vec<String>,
+    pub effort: Option<String>,
+    pub service_tiers: Vec<ServiceTier>,
+    pub default: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ServiceTier {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -146,6 +165,8 @@ pub(crate) struct Spawn<'a> {
     pub harness: Harness,
     pub opts: &'a Options,
     pub dir: &'a Path,
+    pub thread: Uuid,
+    pub data_dir: Option<&'a Path>,
     pub session: Session<'a>,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
@@ -156,6 +177,7 @@ pub(crate) enum Rewound {
     At(String),
     Fresh,
     Lost,
+    Unsupported,
 }
 
 pub(crate) fn rewind(harness: Harness, opts: &Options, native: Option<&str>, to: Uuid) -> Rewound {
@@ -167,12 +189,14 @@ pub(crate) fn rewind(harness: Harness, opts: &Options, native: Option<&str>, to:
             None => Rewound::Lost,
         },
         Harness::Codex => Rewound::At(to.to_string()),
+        Harness::Antigravity => Rewound::Unsupported,
     }
 }
 
 pub(crate) enum Running {
     Claude(Box<claude::Running>),
     Codex(Box<codex::Running>),
+    Antigravity(Box<antigravity::Running>),
 }
 
 impl Running {
@@ -180,6 +204,9 @@ impl Running {
         match spawn.harness {
             Harness::ClaudeCode => Ok(Running::Claude(Box::new(claude::spawn(spawn).await?))),
             Harness::Codex => Ok(Running::Codex(Box::new(codex::spawn(spawn).await?))),
+            Harness::Antigravity => {
+                Ok(Running::Antigravity(Box::new(antigravity::spawn(spawn).await?)))
+            }
         }
     }
 
@@ -187,6 +214,7 @@ impl Running {
         match self {
             Running::Claude(running) => running.pid(),
             Running::Codex(running) => running.pid(),
+            Running::Antigravity(running) => running.pid(),
         }
     }
 
@@ -194,6 +222,7 @@ impl Running {
         match self {
             Running::Claude(running) => running.fresh(),
             Running::Codex(running) => running.fresh(),
+            Running::Antigravity(running) => running.fresh(),
         }
     }
 
@@ -201,6 +230,7 @@ impl Running {
         match self {
             Running::Claude(running) => running.next().await,
             Running::Codex(running) => running.next().await,
+            Running::Antigravity(running) => running.next().await,
         }
     }
 
@@ -210,6 +240,7 @@ impl Running {
         match self {
             Running::Claude(running) => running.say(message, text, pictures).await,
             Running::Codex(running) => running.say(message, text, pictures, service_tier),
+            Running::Antigravity(running) => running.say(message, text, pictures),
         }
     }
 
@@ -217,6 +248,7 @@ impl Running {
         match self {
             Running::Claude(running) => running.interrupt(cancel_queued).await,
             Running::Codex(running) => running.interrupt(cancel_queued),
+            Running::Antigravity(running) => running.interrupt(cancel_queued),
         }
     }
 
@@ -224,6 +256,7 @@ impl Running {
         match self {
             Running::Claude(running) => running.interrupt(false).await.is_ok(),
             Running::Codex(_) => false,
+            Running::Antigravity(running) => running.send_now(),
         }
     }
 
@@ -234,6 +267,10 @@ impl Running {
                 running.unsend(message);
                 Ok(())
             }
+            Running::Antigravity(running) => {
+                running.unsend(message);
+                Ok(())
+            }
         }
     }
 
@@ -241,6 +278,9 @@ impl Running {
         match self {
             Running::Claude(running) => running.stop_task(task).await,
             Running::Codex(_) => Err(Error::Codex("Codex leaves nothing running".into())),
+            Running::Antigravity(_) => {
+                Err(Error::Antigravity("Antigravity leaves nothing running".into()))
+            }
         }
     }
 
@@ -250,6 +290,7 @@ impl Running {
         match self {
             Running::Claude(running) => running.answer(request, reply).await,
             Running::Codex(running) => running.answer(request, reply),
+            Running::Antigravity(_) => Ok(()),
         }
     }
 
@@ -257,6 +298,7 @@ impl Running {
         match self {
             Running::Claude(_) => false,
             Running::Codex(running) => running.approve(approval, allow),
+            Running::Antigravity(running) => running.approve(approval, allow),
         }
     }
 
@@ -264,13 +306,14 @@ impl Running {
         match self {
             Running::Claude(running) => running.shots(),
             Running::Codex(running) => running.shots(),
+            Running::Antigravity(running) => running.shots(),
         }
     }
 
     pub(crate) fn finished(&mut self, call: &str, output: &str) -> Option<Detail> {
         match self {
             Running::Claude(running) => running.finished(call, output),
-            Running::Codex(_) => None,
+            Running::Codex(_) | Running::Antigravity(_) => None,
         }
     }
 
@@ -278,6 +321,7 @@ impl Running {
         match self {
             Running::Claude(running) => running.finish(grace).await,
             Running::Codex(running) => running.finish(grace).await,
+            Running::Antigravity(running) => running.finish(grace).await,
         }
     }
 }

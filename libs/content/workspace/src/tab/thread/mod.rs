@@ -60,11 +60,16 @@ pub struct Thread {
     /// The Claude Code this device runs turns with.
     claude: PathBuf,
     codex: PathBuf,
+    antigravity: PathBuf,
+    mcp: PathBuf,
     sessions: Option<PathBuf>,
     models: Vec<ModelInfo>,
     codex_models: Vec<Model>,
     listing: Option<Receiver<Vec<Model>>>,
     listed: bool,
+    antigravity_models: Vec<Model>,
+    agy_listing: Option<Receiver<Vec<Model>>>,
+    agy_listed: bool,
     keyless: bool,
     keyed: bool,
     keying: bool,
@@ -259,11 +264,16 @@ impl Thread {
             },
             claude: lb_thread::find_claude(),
             codex: lb_thread::find_codex(),
+            antigravity: lb_thread::find_antigravity(),
+            mcp: lb_thread::find_mcp(),
             sessions: None,
             models: Vec::new(),
             codex_models: Vec::new(),
             listing: None,
             listed: false,
+            antigravity_models: Vec::new(),
+            agy_listing: None,
+            agy_listed: false,
             keyless: false,
             keyed: false,
             keying: false,
@@ -571,6 +581,7 @@ impl Thread {
         match harness {
             Harness::ClaudeCode => self.claude.is_file(),
             Harness::Codex => self.codex.is_file(),
+            Harness::Antigravity => self.antigravity.is_file(),
         }
     }
 
@@ -582,6 +593,20 @@ impl Thread {
         self.codex_models
             .iter()
             .find(|m| id.map_or(m.default, |id| m.id == id))
+    }
+
+    fn antigravity_model(&self, id: Option<&str>) -> Option<&Model> {
+        self.antigravity_models
+            .iter()
+            .find(|m| id.map_or(m.default, |id| m.id == id))
+    }
+
+    fn harness_model(&self, harness: Harness, id: Option<&str>) -> Option<&Model> {
+        match harness {
+            Harness::Codex => self.codex_model(id),
+            Harness::Antigravity => self.antigravity_model(id),
+            Harness::ClaudeCode => None,
+        }
     }
 
     // A saved speed may no longer be available after changing models or accounts.
@@ -649,6 +674,14 @@ impl Thread {
         if let Some(listed) = arrived(&mut self.listing) {
             self.codex_models = listed;
         }
+        let agy = self.agent() == Agent::Runs(Harness::Antigravity);
+        if agy && !std::mem::replace(&mut self.agy_listed, true) {
+            let agy = self.antigravity.clone();
+            self.agy_listing = Some(spawn(&self.ctx, move || antigravity_models(agy)));
+        }
+        if let Some(listed) = arrived(&mut self.agy_listing) {
+            self.antigravity_models = listed;
+        }
     }
 
     pub fn composing(&self) -> bool {
@@ -686,19 +719,12 @@ impl Thread {
             Agent::Runs(harness) => Some(harness),
             Agent::Lockbook => None,
         };
-        let opts = harness.zip(self.dir()).map(|(harness, dir)| {
-            let mut opts = Options::new(dir);
-            opts.harness = harness;
-            opts.claude = self.claude.clone();
-            opts.codex = self.codex.clone();
-            if let Some(sessions) = &self.sessions {
-                opts.sessions = sessions.clone();
-            }
-            opts.device = self.device.clone();
-            let tools = tools::ThreadTools::new(self.core.clone(), self.id);
-            opts.serve = Some(Serve::new(move |message| tools.serve(&message)));
-            opts
-        });
+        let target = harness.zip(self.dir());
+        let claude = self.claude.clone();
+        let codex = self.codex.clone();
+        let antigravity = self.antigravity.clone();
+        let mcp = self.mcp.clone();
+        let sessions = self.sessions.clone();
 
         let (tx, rx) = channel();
         let (commands, taken) = unbounded_channel();
@@ -710,12 +736,26 @@ impl Thread {
                 ctx.request_repaint();
             };
             let on_event = |event| said(Ran::Event(Box::new(event)));
-            let result = match opts {
+            let result = match target {
                 None => {
                     let tools = Box::new(tools::ThreadTools::new(lb.clone(), id));
                     lb_chat::host(&lb, id, &device, tools, taken, on_event)
                 }
-                Some(opts) => block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event)),
+                Some((harness, dir)) => {
+                    let mut opts = Options::new(dir);
+                    opts.harness = harness;
+                    opts.claude = claude;
+                    opts.codex = codex;
+                    opts.antigravity = antigravity;
+                    opts.mcp = mcp;
+                    if let Some(sessions) = sessions {
+                        opts.sessions = sessions;
+                    }
+                    opts.device = device;
+                    let tools = tools::ThreadTools::new(lb.clone(), id);
+                    opts.serve = Some(Serve::new(move |message| tools.serve(&message)));
+                    block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event))
+                }
             };
             said(Ran::Done(result));
         });
@@ -932,6 +972,24 @@ fn codex_models(codex: PathBuf) -> Vec<Model> {
     let listed = block_on(lb_thread::codex_models(&codex)).unwrap_or_default();
     if let Ok(mut kept) = LISTED.lock() {
         kept.clone_from(&listed);
+    }
+    listed
+}
+
+fn antigravity_models(agy: PathBuf) -> Vec<Model> {
+    static LISTED: std::sync::Mutex<Option<(PathBuf, Vec<Model>)>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = LISTED.lock() {
+        if let Some((path, models)) = guard.as_ref() {
+            if *path == agy && !models.is_empty() {
+                return models.clone();
+            }
+        }
+    }
+    let listed = block_on(lb_thread::antigravity_models(&agy)).unwrap_or_default();
+    if !listed.is_empty() {
+        if let Ok(mut guard) = LISTED.lock() {
+            *guard = Some((agy, listed.clone()));
+        }
     }
     listed
 }
