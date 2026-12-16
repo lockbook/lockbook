@@ -523,7 +523,7 @@ impl Thread {
     }
 
     fn recover_if_needed(&mut self) {
-        if !matches!(self.harness(), Harness::ClaudeCode | Harness::Codex | Harness::Lockbook)
+        if !(self.harness().live() || self.harness() == Harness::Lockbook)
             || self.has_live_host
             || self.is_running
         {

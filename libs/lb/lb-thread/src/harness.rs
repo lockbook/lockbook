@@ -1,11 +1,10 @@
 //! The agents a thread's session can be.
 //!
-//! Claude Code and Codex run as persistent live hosts via [`Running`] (`lb_thread::host`),
-//! supporting steering, queuing, approvals, MCP tools, and rewind. Antigravity, Grok Build, and
-//! Pi run a turn at a time via [`oneshot`]. Lockbook's own runs in the app (`lb-chat`) and keeps
-//! its session in the thread itself.
+//! Claude Code, Codex, Antigravity, Grok Build, and Pi all run as persistent live hosts via
+//! [`Running`] (`lb_thread::host`). Lockbook's own runs in the app (`lb-chat`) and keeps its
+//! session in the thread itself.
 
-use crate::{Error, Options, antigravity, claude, codex, grok, pi};
+use crate::{Error, Options, acp, antigravity, claude, codex, grok, pi};
 use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -50,7 +49,7 @@ impl Harness {
 
     /// Whether this harness runs as a persistent live host (`lb_thread::host`).
     pub fn live(self) -> bool {
-        matches!(self, Harness::ClaudeCode | Harness::Codex)
+        self.hosted()
     }
 
     /// Whether this kind of device can run it. A phone runs no programs but the app.
@@ -64,9 +63,9 @@ impl Harness {
             Harness::Lockbook => "lockbook",
             Harness::ClaudeCode => claude::HARNESS,
             Harness::Codex => codex::HARNESS,
-            Harness::Antigravity => "antigravity",
-            Harness::GrokBuild => "grok_build",
-            Harness::Pi => "pi",
+            Harness::Antigravity => antigravity::HARNESS,
+            Harness::GrokBuild => grok::HARNESS,
+            Harness::Pi => pi::HARNESS,
         }
     }
 
@@ -251,6 +250,8 @@ pub(crate) fn rewind(harness: Harness, opts: &Options, native: Option<&str>, to:
 pub(crate) enum Running {
     Claude(Box<claude::Running>),
     Codex(Box<codex::Running>),
+    Acp(Box<acp::Running>),
+    Pi(Box<pi::Running>),
 }
 
 impl Running {
@@ -258,6 +259,9 @@ impl Running {
         match spawn.harness {
             Harness::ClaudeCode => Ok(Running::Claude(Box::new(claude::spawn(spawn).await?))),
             Harness::Codex => Ok(Running::Codex(Box::new(codex::spawn(spawn).await?))),
+            Harness::Antigravity => Ok(Running::Acp(Box::new(antigravity::spawn(spawn).await?))),
+            Harness::GrokBuild => Ok(Running::Acp(Box::new(grok::spawn(spawn).await?))),
+            Harness::Pi => Ok(Running::Pi(Box::new(pi::spawn(spawn).await?))),
             other => Err(Error::Harness(format!(
                 "{} does not run as a persistent live host",
                 other.label()
@@ -269,6 +273,8 @@ impl Running {
         match self {
             Running::Claude(running) => running.pid(),
             Running::Codex(running) => running.pid(),
+            Running::Acp(running) => running.pid(),
+            Running::Pi(running) => running.pid(),
         }
     }
 
@@ -276,6 +282,8 @@ impl Running {
         match self {
             Running::Claude(running) => running.fresh(),
             Running::Codex(running) => running.fresh(),
+            Running::Acp(running) => running.fresh(),
+            Running::Pi(running) => running.fresh(),
         }
     }
 
@@ -283,6 +291,8 @@ impl Running {
         match self {
             Running::Claude(running) => running.next().await,
             Running::Codex(running) => running.next().await,
+            Running::Acp(running) => running.next().await,
+            Running::Pi(running) => running.next().await,
         }
     }
 
@@ -292,6 +302,8 @@ impl Running {
         match self {
             Running::Claude(running) => running.say(message, text, pictures).await,
             Running::Codex(running) => running.say(message, text, pictures),
+            Running::Acp(running) => running.say(message, text, pictures),
+            Running::Pi(running) => running.say(message, text, pictures),
         }
     }
 
@@ -299,13 +311,15 @@ impl Running {
         match self {
             Running::Claude(running) => running.interrupt(cancel_queued).await,
             Running::Codex(running) => running.interrupt(cancel_queued),
+            Running::Acp(running) => running.interrupt(cancel_queued),
+            Running::Pi(running) => running.interrupt(cancel_queued),
         }
     }
 
     pub(crate) async fn send_now(&mut self) -> bool {
         match self {
             Running::Claude(running) => running.interrupt(false).await.is_ok(),
-            Running::Codex(_) => false,
+            Running::Codex(_) | Running::Acp(_) | Running::Pi(_) => false,
         }
     }
 
@@ -316,6 +330,14 @@ impl Running {
                 running.unsend(message);
                 Ok(())
             }
+            Running::Acp(running) => {
+                running.unsend(message);
+                Ok(())
+            }
+            Running::Pi(running) => {
+                running.unsend(message);
+                Ok(())
+            }
         }
     }
 
@@ -323,6 +345,8 @@ impl Running {
         match self {
             Running::Claude(running) => running.stop_task(task).await,
             Running::Codex(_) => Err(Error::Codex("Codex leaves nothing running".into())),
+            Running::Acp(_) => Err(Error::Harness("tasks are managed by the session".into())),
+            Running::Pi(_) => Err(Error::Harness("Pi leaves nothing running".into())),
         }
     }
 
@@ -332,13 +356,15 @@ impl Running {
         match self {
             Running::Claude(running) => running.answer(request, reply).await,
             Running::Codex(running) => running.answer(request, reply),
+            Running::Acp(_) | Running::Pi(_) => Ok(()),
         }
     }
 
     pub(crate) fn approve(&mut self, approval: &str, allow: bool) -> bool {
         match self {
-            Running::Claude(_) => false,
+            Running::Claude(_) | Running::Pi(_) => false,
             Running::Codex(running) => running.approve(approval, allow),
+            Running::Acp(running) => running.approve(approval, allow),
         }
     }
 
@@ -346,13 +372,15 @@ impl Running {
         match self {
             Running::Claude(running) => running.shots(),
             Running::Codex(running) => running.shots(),
+            Running::Acp(running) => running.shots(),
+            Running::Pi(running) => running.shots(),
         }
     }
 
     pub(crate) fn finished(&mut self, call: &str, output: &str) -> Option<Detail> {
         match self {
             Running::Claude(running) => running.finished(call, output),
-            Running::Codex(_) => None,
+            Running::Codex(_) | Running::Acp(_) | Running::Pi(_) => None,
         }
     }
 
@@ -360,203 +388,28 @@ impl Running {
         match self {
             Running::Claude(running) => running.finish(grace).await,
             Running::Codex(running) => running.finish(grace).await,
+            Running::Acp(running) => running.finish(grace).await,
+            Running::Pi(running) => running.finish(grace).await,
         }
     }
 }
 
-/// Single-turn process runner for Antigravity, Grok Build, and Pi.
-pub(crate) mod oneshot {
-    use super::{Harness, Stream};
-    use crate::{Error, antigravity, grok, pi};
-    use lb_rs::model::thread::Item;
-    use std::path::{Path, PathBuf};
-    use std::process::Stdio;
-    #[cfg(unix)]
-    use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-    use tokio::process::{Child, ChildStdout};
-    use tokio::task::JoinHandle;
-
-    #[cfg(unix)]
-    const STOP_GRACE: Duration = Duration::from_secs(5);
-    #[cfg(unix)]
-    const GROK_STOP_GRACE: Duration = Duration::from_secs(12);
-
-    pub(crate) enum Session<'a> {
-        New(&'a str),
-        Resume(&'a str),
-    }
-
-    pub(crate) struct Spawn<'a> {
-        pub harness: Harness,
-        pub program: &'a Path,
-        pub dir: &'a Path,
-        pub session: Session<'a>,
-        pub model: Option<&'a str>,
-        pub effort: Option<&'a str>,
-        pub permission_mode: Option<&'a str>,
-        pub prompt: &'a str,
-    }
-
-    pub(crate) struct Running {
-        pub child: Child,
-        pub stdout: Lines<BufReader<ChildStdout>>,
-        stderr: JoinHandle<String>,
-        #[cfg(unix)]
-        signal: libc::c_int,
-        #[cfg(unix)]
-        grace: Duration,
-    }
-
-    pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
-        if !spawn.dir.is_dir() {
-            return Err(Error::Harness(format!(
-                "the folder the session works in isn't on this device: {}",
-                spawn.dir.display()
-            )));
-        }
-        let (mut command, typed) = match spawn.harness {
-            Harness::Antigravity => antigravity::command(&spawn),
-            Harness::GrokBuild => grok::command(&spawn),
-            Harness::Pi => pi::command(&spawn),
-            other => {
-                return Err(Error::Harness(format!(
-                    "{} does not run via single-turn spawn",
-                    other.label()
-                )));
-            }
-        };
-        let mut child = command
-            .current_dir(spawn.dir)
-            .stdin(if typed.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|err| {
-                Error::Harness(format!("couldn't start {}: {err}", spawn.program.display()))
-            })?;
-
-        if let Some(typed) = typed {
-            let mut stdin = child.stdin.take().expect("stdin is piped");
-            stdin.write_all(typed.as_bytes()).await?;
-            drop(stdin);
-        }
-
-        let stdout = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
-        let mut stderr = child.stderr.take().expect("stderr is piped");
-        let stderr = tokio::spawn(async move {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text).await;
-            text
-        });
-        Ok(Running {
-            child,
-            stdout,
-            stderr,
-            #[cfg(unix)]
-            signal: match spawn.harness {
-                Harness::Pi => libc::SIGTERM,
-                _ => libc::SIGINT,
-            },
-            #[cfg(unix)]
-            grace: match spawn.harness {
-                Harness::GrokBuild => GROK_STOP_GRACE,
-                _ => STOP_GRACE,
-            },
-        })
-    }
-
-    impl Running {
-        pub(crate) async fn finish(mut self) -> Result<(bool, String), Error> {
-            let status = self.child.wait().await?;
-            let stderr = self.stderr.await.unwrap_or_default();
-            Ok((status.success(), stderr))
-        }
-
-        pub(crate) async fn stop(mut self) {
-            #[cfg(unix)]
-            if let Some(pid) = self.child.id() {
-                // SAFETY: signals a child this process started and hasn't waited for, so the id is
-                // still that child's
-                unsafe { libc::kill(pid as libc::pid_t, self.signal) };
-                let gone = async {
-                    while let Ok(Some(_)) = self.stdout.next_line().await {}
-                    self.child.wait().await
-                };
-                if tokio::time::timeout(self.grace, gone).await.is_ok() {
-                    self.stderr.abort();
-                    return;
-                }
-            }
-            let _ = self.child.kill().await;
-            self.stderr.abort();
-        }
-    }
-
-    #[derive(PartialEq, Debug)]
-    pub(crate) enum Frame {
-        Init {
-            session: String,
-            cwd: String,
-        },
-        Items(Vec<(Option<String>, Item)>),
-        Stream(Stream),
-        Result {
-            is_error: bool,
-            text: Option<String>,
-        },
-        Gone(String),
-        Other,
-    }
-
-    pub(crate) enum Import {
-        Antigravity(antigravity::Import),
-        Grok(grok::Import),
-        Pi(pi::Import),
-    }
-
-    impl Import {
-        pub(crate) fn new(spawn: &Spawn<'_>) -> Result<Self, Error> {
-            Ok(match spawn.harness {
-                Harness::Antigravity => Import::Antigravity(antigravity::Import::new(spawn)),
-                Harness::GrokBuild => Import::Grok(grok::Import::default()),
-                Harness::Pi => Import::Pi(pi::Import::default()),
-                other => {
-                    return Err(Error::Harness(format!(
-                        "{} does not use oneshot Import",
-                        other.label()
-                    )));
-                }
-            })
-        }
-
-        pub(crate) fn frames(&mut self, line: &str) -> Vec<Frame> {
-            match self {
-                Import::Antigravity(import) => import.frames(line),
-                Import::Grok(import) => vec![import.frame(line)],
-                Import::Pi(import) => import.frames(line),
-            }
-        }
-    }
-
-    pub(crate) fn on_this_device(name: &str, installed: &[&str]) -> PathBuf {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let installed = installed
-            .iter()
-            .filter_map(|at| Some(home.as_ref()?.join(at)));
-        let shared = ["/opt/homebrew/bin", "/usr/local/bin"]
-            .iter()
-            .map(|dir| Path::new(dir).join(name));
-        let on_path = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|dir| dir.join(name));
-        on_path
-            .chain(installed)
-            .chain(shared)
-            .find(|at| at.is_file())
-            .unwrap_or_else(|| name.into())
-    }
+pub(crate) fn on_this_device(name: &str, installed: &[&str]) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let installed = installed
+        .iter()
+        .filter_map(|at| Some(home.as_ref()?.join(at)));
+    let shared = ["/opt/homebrew/bin", "/usr/local/bin"]
+        .iter()
+        .map(|dir| Path::new(dir).join(name));
+    let on_path = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| dir.join(name));
+    on_path
+        .chain(installed)
+        .chain(shared)
+        .find(|at| at.is_file())
+        .unwrap_or_else(|| name.into())
 }

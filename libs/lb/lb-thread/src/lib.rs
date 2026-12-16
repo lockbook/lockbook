@@ -1,10 +1,11 @@
 //! Runs turns on a thread: a coding agent's session kept as a `.thread` document others can
 //! follow and fork (see [`lb_rs::model::thread`]).
 //!
-//! [`host`] runs a persistent live session (Claude Code or Codex) for as long as its messages
-//! keep coming, and [`send`] runs one turn of any hosted harness (Claude Code, Codex,
-//! Antigravity, Grok Build, Pi). [`fork`] is how anyone else continues.
+//! [`host`] runs a persistent live session for any hosted harness (Claude Code, Codex,
+//! Antigravity, Grok Build, Pi) for as long as its messages keep coming, and [`send`] runs one
+//! turn over [`host`]. [`fork`] is how anyone else continues.
 
+mod acp;
 mod antigravity;
 mod claude;
 mod codex;
@@ -17,13 +18,11 @@ mod process;
 pub mod render;
 mod session;
 
-use harness::Stream;
-use harness::oneshot::{self, Frame as OneshotFrame};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::errors::LbErr;
-use lb_rs::model::thread::{Body, Buffer, Checkout, Item, Line, Outcome};
+use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 use serde_json::Value;
 
 pub use claude::find as find_claude;
@@ -39,7 +38,6 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::unbounded_channel;
 use uuid::Uuid;
@@ -115,6 +113,12 @@ pub struct Options {
     pub claude: PathBuf,
     /// The Codex binary to run.
     pub codex: PathBuf,
+    /// The Antigravity binary to run.
+    pub antigravity: PathBuf,
+    /// The Grok Build binary to run.
+    pub grok: PathBuf,
+    /// The Pi binary to run.
+    pub pi: PathBuf,
     /// Where Claude Code stores its native session logs (used when rewinding to edit an earlier
     /// message).
     pub sessions: PathBuf,
@@ -141,6 +145,9 @@ impl Options {
             program: harness.find(),
             claude: claude::find(),
             codex: codex::find(),
+            antigravity: antigravity::find(),
+            grok: grok::find(),
+            pi: pi::find(),
             sessions: claude::sessions(),
             dir,
             device: device_name(),
@@ -172,6 +179,42 @@ impl Options {
                     &self.program
                 } else {
                     &self.codex
+                }
+            }
+            Harness::Antigravity => {
+                if self.antigravity != antigravity::find() {
+                    &self.antigravity
+                } else if self.harness == Harness::Antigravity
+                    && self.program != antigravity::find()
+                    && self.program != claude::find()
+                {
+                    &self.program
+                } else {
+                    &self.antigravity
+                }
+            }
+            Harness::GrokBuild => {
+                if self.grok != grok::find() {
+                    &self.grok
+                } else if self.harness == Harness::GrokBuild
+                    && self.program != grok::find()
+                    && self.program != claude::find()
+                {
+                    &self.program
+                } else {
+                    &self.grok
+                }
+            }
+            Harness::Pi => {
+                if self.pi != pi::find() {
+                    &self.pi
+                } else if self.harness == Harness::Pi
+                    && self.program != pi::find()
+                    && self.program != claude::find()
+                {
+                    &self.program
+                } else {
+                    &self.pi
                 }
             }
             _ => &self.program,
@@ -226,7 +269,7 @@ pub struct Writing {
 /// resolving ends it early. Only the thread's host may: anyone else gets [`Error::Thread`], and
 /// can [`fork`]. Works from what this device has of the thread where the server can't be reached.
 pub async fn send<S: Server, D: LocalDocuments>(
-    lb: &Lb<S, D>, thread: Uuid, prompt: &str, opts: &Options, mut on_event: impl FnMut(Event),
+    lb: &Lb<S, D>, thread: Uuid, prompt: &str, opts: &Options, on_event: impl FnMut(Event),
     stop: impl Future<Output = ()>,
 ) -> Result<Outcome, Error> {
     let _ = sync(lb).await;
@@ -245,26 +288,6 @@ pub async fn send<S: Server, D: LocalDocuments>(
             }
         },
     };
-    if harness.live() {
-        return send_live(lb, thread, prompt, opts, on_event, stop).await;
-    }
-
-    let me = Me { by: lb.get_account()?.username.clone(), device: opts.device.clone() };
-    let mut stop = pin!(stop);
-
-    if let Some(s) = &session
-        && (s.by != me.by || s.device != me.device)
-    {
-        return Err(Error::Thread(format!(
-            "This thread's session is hosted by {} on another device. Fork it to continue here.",
-            s.by
-        )));
-    }
-    let program = if session.is_some() && harness != opts.harness {
-        harness.find()
-    } else {
-        opts.program.clone()
-    };
     if !harness.hosted() {
         return Err(Error::Thread(format!(
             "This thread's session is {}'s own, kept in the thread: `lb_chat::host` runs its \
@@ -272,183 +295,7 @@ pub async fn send<S: Server, D: LocalDocuments>(
             harness.label()
         )));
     }
-    let dir = session
-        .as_ref()
-        .map_or(opts.dir.clone(), |s| PathBuf::from(s.cwd));
-    let mut native = session.as_ref().map(|s| s.native.to_string());
-    let fresh = Uuid::new_v4().to_string();
-    let told = match (&session, buffer.fork()) {
-        (None, Some(fork)) => format!("{}\n\n{prompt}", fork.seed),
-        _ => prompt.to_string(),
-    };
-
-    let turn = Uuid::new_v4();
-    let start = me.line(Body::Start {
-        turn,
-        prompt: prompt.to_string(),
-        checkout: checkout(&dir),
-        model: opts.model.clone(),
-        effort: opts.effort.clone(),
-        permission: opts.permission_mode.clone(),
-        from: None,
-    });
-    append(lb, thread, &start).await?;
-    on_event(Event::Line(start));
-
-    let resumed = native.clone();
-    let spawn = oneshot::Spawn {
-        harness,
-        program: &program,
-        dir: &dir,
-        session: match &resumed {
-            Some(native) => oneshot::Session::Resume(native),
-            None => oneshot::Session::New(&fresh),
-        },
-        model: opts.model.as_deref(),
-        effort: opts.effort.as_deref(),
-        permission_mode: opts.permission_mode.as_deref(),
-        prompt: &told,
-    };
-    let mut import = oneshot::Import::new(&spawn)?;
-    let started = oneshot::spawn(spawn).await;
-    let mut running = match started {
-        Ok(running) => running,
-        Err(err) => {
-            let line = me.line(Body::End {
-                turn,
-                outcome: Outcome::Failed,
-                detail: Some(err.to_string()),
-                reason: None,
-            });
-            append(lb, thread, &line).await?;
-            on_event(Event::Line(line));
-            let _ = push(lb, thread).await;
-            return Ok(Outcome::Failed);
-        }
-    };
-
-    let (dirty, finished) = (tokio::sync::Notify::new(), AtomicBool::new(false));
-    let pushing = async {
-        loop {
-            let _ = lb.sync().await;
-            dirty.notified().await;
-            if finished.load(Ordering::SeqCst) {
-                break;
-            }
-        }
-    };
-    let turning = async {
-        let mut writing: Option<Writing> = None;
-        let mut result = None;
-        let ended = 'reading: loop {
-            let line = tokio::select! {
-                _ = &mut stop => break Ended::Stopped,
-                line = running.stdout.next_line() => line?,
-            };
-            let Some(line) = line else { break Ended::Exited };
-            for frame in import.frames(&line) {
-                let bodies = match frame {
-                    OneshotFrame::Init { session, cwd } if native.as_ref() != Some(&session) => {
-                        native = Some(session.clone());
-                        vec![Body::Session { harness: harness.name().into(), native: session, cwd }]
-                    }
-                    OneshotFrame::Items(items) => {
-                        let written = |(agent, item): &(Option<String>, Item)| {
-                            agent.is_none()
-                                && matches!(item, Item::Thought { .. } | Item::Said { .. })
-                        };
-                        if items.iter().any(written)
-                            && let Some(whole) = writing.take()
-                        {
-                            on_event(Event::Writing(Writing { done: true, ..whole }));
-                        }
-                        items
-                            .into_iter()
-                            .map(|(agent, item)| Body::Item { turn, agent, item, whole: None })
-                            .collect()
-                    }
-                    OneshotFrame::Stream(part) => {
-                        match part {
-                            Stream::Begin { thinking } => {
-                                writing = Some(Writing {
-                                    turn,
-                                    thinking,
-                                    text: String::new(),
-                                    done: false,
-                                });
-                            }
-                            Stream::More(more) => {
-                                if let Some(writing) = &mut writing {
-                                    writing.text.push_str(&more);
-                                }
-                            }
-                            Stream::End => {
-                                if let Some(writing) = &mut writing {
-                                    writing.done = true;
-                                }
-                            }
-                        }
-                        if let Some(writing) = &writing {
-                            on_event(Event::Writing(writing.clone()));
-                        }
-                        writing = writing.filter(|writing| !writing.done);
-                        vec![]
-                    }
-                    OneshotFrame::Result { is_error, text } => {
-                        result = Some((is_error, text));
-                        vec![]
-                    }
-                    OneshotFrame::Gone(why) => break 'reading Ended::Gone(why),
-                    OneshotFrame::Init { .. } | OneshotFrame::Other => vec![],
-                };
-                for body in bodies {
-                    let line = me.line(body);
-                    append(lb, thread, &line).await?;
-                    on_event(Event::Line(line));
-                    dirty.notify_one();
-                }
-            }
-        };
-        let (outcome, detail) = match ended {
-            Ended::Stopped => {
-                running.stop().await;
-                (Outcome::Stopped, None)
-            }
-            Ended::Gone(why) => {
-                running.stop().await;
-                (Outcome::Failed, Some(why))
-            }
-            Ended::Exited => {
-                let (succeeded, stderr) = running.finish().await?;
-                match result {
-                    Some((false, _)) if succeeded => (Outcome::Done, None),
-                    failed => {
-                        let said = failed.and_then(|(is_error, text)| text.filter(|_| is_error));
-                        let stderr = claude::tail(&stderr, 2000).0;
-                        (Outcome::Failed, said.or(Some(stderr).filter(|left| !left.is_empty())))
-                    }
-                }
-            }
-        };
-        Ok::<_, Error>((outcome, detail))
-    };
-    let turned = async {
-        let turned = turning.await;
-        finished.store(true, Ordering::SeqCst);
-        dirty.notify_one();
-        turned
-    };
-    let (turned, ()) = tokio::join!(turned, pushing);
-
-    let (outcome, detail) = match turned {
-        Ok(end) => end,
-        Err(err) => (Outcome::Failed, Some(err.to_string())),
-    };
-    let line = me.line(Body::End { turn, outcome, detail, reason: None });
-    append(lb, thread, &line).await?;
-    on_event(Event::Line(line));
-    let _ = push(lb, thread).await;
-    Ok(outcome)
+    send_live(lb, thread, prompt, opts, on_event, stop).await
 }
 
 async fn send_live<S: Server, D: LocalDocuments>(
@@ -537,13 +384,6 @@ pub(crate) async fn sync<S: Server, D: LocalDocuments>(lb: &Lb<S, D>) -> Result<
             }
         }
     }
-}
-
-/// How the reading of a oneshot turn's output came to an end.
-enum Ended {
-    Exited,
-    Stopped,
-    Gone(String),
 }
 
 pub fn embeds(prompt: &str) -> Vec<&str> {

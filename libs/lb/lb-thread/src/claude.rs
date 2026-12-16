@@ -685,28 +685,6 @@ pub(crate) fn stream(frame: &Value) -> Option<Stream> {
     }
 }
 
-pub(crate) fn oneshot_result(frame: &Value) -> crate::harness::oneshot::Frame {
-    let is_error = frame
-        .get("is_error")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let text = frame
-        .get("result")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            let errors: Vec<&str> = frame
-                .get("errors")?
-                .as_array()?
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            (!errors.is_empty()).then(|| errors.join("; "))
-        });
-    crate::harness::oneshot::Frame::Result { is_error, text }
-}
-
 /// The Claude Code on this device: on the `PATH`, or where its installers put it. An app opened
 /// from a desktop doesn't get the `PATH` a shell would.
 pub fn find() -> PathBuf {

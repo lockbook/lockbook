@@ -487,6 +487,107 @@ async fn stopping_antigravity_ends_the_turn() {
 }
 
 #[tokio::test]
+async fn antigravity_host_keeps_process_alive_tracks_background_tasks_and_approvals() {
+    use lb_rs::model::thread::{Origin, TaskStatus};
+    use lb_thread::{Command, host};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    let Some(opts) = antigravity("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let (tx, rx) = unbounded_channel();
+    let pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let pids_seen = Arc::clone(&pids);
+    let tx_approve = tx.clone();
+    let wakeup_done = Arc::new(Notify::new());
+    let wakeup_hit = Arc::clone(&wakeup_done);
+    let approve_done = Arc::new(Notify::new());
+    let approve_hit = Arc::clone(&approve_done);
+    let turn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let turn_count_cb = Arc::clone(&turn_count);
+
+    // Turn 1: launch a background command (200ms) that outlives end_turn and triggers reactive wakeup.
+    tx.send(Command::Send {
+        prompt: "bg:200".into(),
+        model: None,
+        effort: None,
+        permission_mode: None,
+    })
+    .unwrap();
+
+    let host_task = tokio::spawn({
+        let lb = lb.clone();
+        let opts = opts.clone();
+        async move {
+            host(&lb, id, &opts, rx, move |event| match event {
+                Event::Process(Some(pid)) => pids_seen.lock().unwrap().push(pid),
+                Event::Approvals(approvals) => {
+                    for approval in approvals {
+                        let _ = tx_approve
+                            .send(Command::Approve { approval: approval.id, allow: true });
+                    }
+                }
+                Event::Line(line) => {
+                    if matches!(line.body, Body::End { .. }) {
+                        let n = turn_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        if n == 2 {
+                            wakeup_hit.notify_one();
+                        } else if n == 3 {
+                            approve_hit.notify_one();
+                        }
+                    }
+                }
+                _ => {}
+            })
+            .await
+        }
+    });
+
+    // Wait for Turn 1 + reactive wakeup Turn 2 to finish.
+    tokio::time::timeout(std::time::Duration::from_secs(10), wakeup_done.notified())
+        .await
+        .expect("background task wakeup turn didn't complete in time");
+
+    // Turn 3: interactive permission approval on the SAME persistent process!
+    tx.send(Command::Send {
+        prompt: "approve".into(),
+        model: None,
+        effort: None,
+        permission_mode: None,
+    })
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), approve_done.notified())
+        .await
+        .expect("approval turn didn't complete in time");
+
+    tx.send(Command::Settle).unwrap();
+    host_task.await.unwrap().unwrap();
+
+    // Only one ACP child process was spawned for all three turns!
+    assert_eq!(pids.lock().unwrap().len(), 1, "expected one persistent Antigravity process");
+
+    let buffer = read(&lb, id).await.unwrap();
+    let turns = buffer.turns();
+    assert_eq!(turns.len(), 3, "expected user turn + reactive task turn + approval turn");
+    assert_eq!(turns[0].end.unwrap().1, Outcome::Done);
+    assert!(matches!(turns[1].start.body, Body::Start { from: Some(Origin::Task), .. }));
+    assert_eq!(turns[1].end.unwrap().1, Outcome::Done);
+    assert_eq!(turns[2].end.unwrap().1, Outcome::Done);
+
+    let tasks = buffer.tasks();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, TaskStatus::Done);
+    assert!(answers(&buffer).contains(&"background finished: bg_ok"));
+    assert!(
+        answers(&buffer)
+            .iter()
+            .any(|a| a.contains("heard 1 earlier: approve"))
+    );
+}
+
+#[tokio::test]
 async fn grok_build_begins_a_session_under_the_name_given_and_resumes_it() {
     let Some(opts) = grok("mac") else { return };
     let lb = test_core_with_account().await;
@@ -632,6 +733,105 @@ async fn stopping_grok_build_ends_the_turn_and_the_command_it_ran() {
 }
 
 #[tokio::test]
+async fn grok_build_host_keeps_process_alive_tracks_background_tasks_and_approvals() {
+    use lb_rs::model::thread::{Origin, TaskStatus};
+    use lb_thread::{Command, host};
+    use std::sync::{Arc, Mutex};
+
+    let Some(opts) = grok("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let (commands, taken) = tokio::sync::mpsc::unbounded_channel();
+    let pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let pids_seen = Arc::clone(&pids);
+    let bg_done = Arc::new(Notify::new());
+    let bg_done_seen = Arc::clone(&bg_done);
+    let turns_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let turns_done_seen = Arc::clone(&turns_done);
+    let turn_notify = Arc::new(Notify::new());
+    let turn_notify_seen = Arc::clone(&turn_notify);
+    let commands_for_events = commands.clone();
+
+    let host_fut = host(&lb, id, &opts, taken, move |event| match event {
+        Event::Process(Some(pid)) => pids_seen.lock().unwrap().push(pid),
+        Event::Approvals(approvals) => {
+            for approval in approvals {
+                let _ = commands_for_events
+                    .send(Command::Approve { approval: approval.id, allow: true });
+            }
+        }
+        Event::Line(line) => match line.body {
+            Body::Task { status: TaskStatus::Done, .. } => {
+                bg_done_seen.notify_one();
+            }
+            Body::End { .. } => {
+                turns_done_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                turn_notify_seen.notify_waiters();
+            }
+            _ => {}
+        },
+        _ => {}
+    });
+
+    let drive = async {
+        commands
+            .send(Command::Send {
+                prompt: "bg:250".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), bg_done.notified())
+            .await
+            .expect("background task completes while host stays alive");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while turns_done.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                turn_notify.notified().await;
+            }
+        })
+        .await
+        .expect("reactive wakeup turn completes");
+
+        commands
+            .send(Command::Send {
+                prompt: "approve".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while turns_done.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                turn_notify.notified().await;
+            }
+        })
+        .await
+        .expect("approval turn completes");
+
+        let _ = commands.send(Command::Settle);
+    };
+
+    let (hosted, ()) = tokio::join!(host_fut, drive);
+    hosted.unwrap();
+
+    assert_eq!(pids.lock().unwrap().len(), 1, "expected one persistent Grok Build process");
+    let buffer = read(&lb, id).await.unwrap();
+    let turns = buffer.turns();
+    assert_eq!(turns.len(), 3);
+    assert!(matches!(turns[1].start.body, Body::Start { from: Some(Origin::Task), .. }));
+    let said = answers(&buffer);
+    assert!(said.iter().any(|s| s.contains("started background")), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|s| s.contains("background finished: bg_done")),
+        "{said:?}"
+    );
+    assert!(said.iter().any(|s| *s == "approved: ok"), "{said:?}");
+}
+
+#[tokio::test]
 async fn pi_begins_a_session_under_the_name_given_and_opens_it_again() {
     let Some(mut opts) = pi("mac") else { return };
     opts.model = Some("cerebras/gpt-oss-120b".into());
@@ -734,6 +934,88 @@ async fn stopping_pi_asks_it_to_terminate_so_that_it_ends_its_command() {
     assert!(matches!(items(&buffer).last(), Some(Item::Call { .. })));
     // interrupted instead, it would have died where it stood and left its command running
     assert!(interrupted(&buffer), "Pi was interrupted or killed, not asked to terminate");
+}
+
+#[tokio::test]
+async fn pi_host_keeps_process_alive_across_turns_and_abort() {
+    use lb_thread::{Command, host};
+    use std::sync::{Arc, Mutex};
+
+    let Some(opts) = pi("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let (commands, taken) = tokio::sync::mpsc::unbounded_channel();
+    let pids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let pids_seen = Arc::clone(&pids);
+    let called = Arc::new(Notify::new());
+    let called_seen = Arc::clone(&called);
+    let turns_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let turns_done_seen = Arc::clone(&turns_done);
+    let turn_notify = Arc::new(Notify::new());
+    let turn_notify_seen = Arc::clone(&turn_notify);
+
+    let host_fut = host(&lb, id, &opts, taken, move |event| match event {
+        Event::Process(Some(pid)) => pids_seen.lock().unwrap().push(pid),
+        Event::Line(line) => match line.body {
+            Body::Item { item: Item::Call { .. }, .. } => called_seen.notify_one(),
+            Body::End { .. } => {
+                turns_done_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                turn_notify_seen.notify_waiters();
+            }
+            _ => {}
+        },
+        _ => {}
+    });
+
+    let drive = async {
+        commands
+            .send(Command::Send {
+                prompt: "sleep:30000".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), called.notified())
+            .await
+            .expect("first turn starts tool call");
+        let _ = commands.send(Command::Stop);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while turns_done.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+                turn_notify.notified().await;
+            }
+        })
+        .await
+        .expect("stopped turn finishes");
+
+        commands
+            .send(Command::Send {
+                prompt: "after abort".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while turns_done.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                turn_notify.notified().await;
+            }
+        })
+        .await
+        .expect("second turn completes on same pi process");
+
+        let _ = commands.send(Command::Settle);
+    };
+
+    let (hosted, ()) = tokio::join!(host_fut, drive);
+    hosted.unwrap();
+
+    assert_eq!(pids.lock().unwrap().len(), 1, "expected one persistent Pi process");
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(buffer.turns()[0].end.unwrap().1, Outcome::Stopped);
+    assert_eq!(buffer.turns()[1].end.unwrap().1, Outcome::Done);
+    assert_eq!(answers(&buffer), ["heard 1 earlier: after abort"]);
 }
 
 /// Whether the stand-in wound down on being asked to stop, as it says by leaving a file.

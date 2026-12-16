@@ -511,28 +511,25 @@ fn send_now_unsend_and_edit_earlier_message_work_on_live_claude_session() {
 }
 
 #[test]
-fn stop_ends_my_turn_and_returns_what_waited_behind_it_to_the_message_box() {
-    // Non-persistent harness (Antigravity) keeps an explicit local queue that returns to the
-    // composer when the running turn is stopped.
+fn stop_ends_my_turn_and_cancels_what_waited_behind_it() {
     let Some((mut t, _)) = open(&Buffer::default()) else { return };
     {
         let th = thread(&mut t);
-        th.antigravity =
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_agy.py").into();
-        th.prefs = ThreadPrefs { harness: Some("antigravity".into()), ..th.prefs.clone() };
+        th.grok =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_grok.py").into();
+        th.prefs = ThreadPrefs { harness: Some("grok_build".into()), ..th.prefs.clone() };
     }
     thread(&mut t).send("sleep:20000".into());
-    thread(&mut t).send("never sent".into());
-    fill(&mut thread(&mut t).composer, "being typed");
     until(&mut t, "the turn begins", |thread| thread.running_turn().is_some());
+    thread(&mut t).send("never sent".into());
+    until(&mut t, "second turn is queued", |thread| thread.rows.len() == 2);
+    fill(&mut thread(&mut t).composer, "being typed");
     thread(&mut t).stop();
-    until(&mut t, "the turn ends", |thread| !thread.is_running());
+    until(&mut t, "the turns end", |thread| !thread.is_running());
 
     let thread = thread(&mut t);
-    assert_eq!(ended(thread), [Some(Outcome::Stopped)]);
-    // not sent, and not lost: it waits to be sent again, ahead of what was typed after it
-    assert!(thread.queue.is_empty());
-    assert_eq!(typed(thread), "never sent\n\nbeing typed");
+    assert_eq!(ended(thread), [Some(Outcome::Stopped), Some(Outcome::Stopped)]);
+    assert_eq!(typed(thread), "being typed");
 }
 
 fn typed(thread: &Thread) -> &str {

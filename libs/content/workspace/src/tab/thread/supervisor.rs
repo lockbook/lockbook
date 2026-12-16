@@ -57,7 +57,7 @@ pub struct PumpOutcome {
     pub unseen_changed: bool,
 }
 
-/// A single-turn run for non-persistent harnesses (Antigravity, Grok Build, Pi, Lockbook).
+/// A single-turn run (kept for synthetic preview states).
 struct Run {
     /// Known once its first line is written.
     turn: Option<Uuid>,
@@ -72,7 +72,7 @@ enum Ran {
     Done(Result<Outcome, String>),
 }
 
-/// A persistent live session (Claude Code, Codex, or Lockbook) hosted via `lb_thread::host` / `lb_chat::host_with_tools`.
+/// A persistent live session hosted via `lb_thread::host` / `lb_chat::host_with_tools`.
 struct LiveHost {
     commands: UnboundedSender<Command>,
     rx: Receiver<HostRan>,
@@ -95,9 +95,9 @@ struct ThreadSession {
     /// Messages that waited behind a turn which was stopped or failed. They aren't sent, and
     /// they were typed all the same: the thread's tab takes them back into its message box.
     returned: Vec<String>,
-    /// Persistent live session for Claude Code (supports steering, Send Now, Unsend, Rewind).
+    /// Persistent live session hosted via `lb_thread::host` / `lb_chat::host_with_tools`.
     live_host: Option<LiveHost>,
-    /// Single-turn run for other harnesses (and synthetic preview states).
+    /// Single-turn run (used by synthetic preview states).
     run: Option<Run>,
     /// When true, stopping a single-turn run promotes the next queued message immediately
     /// instead of returning the queue to the composer.
@@ -208,7 +208,7 @@ impl ThreadSupervisor {
                 session.run_config = Some(cfg);
             }
             session.run_config.as_ref().is_some_and(|c| {
-                matches!(c.harness, Harness::ClaudeCode | Harness::Codex | Harness::Lockbook)
+                c.harness.live() || c.harness == Harness::Lockbook
             })
         };
 
@@ -359,7 +359,10 @@ impl ThreadSupervisor {
         match cfg.harness {
             Harness::ClaudeCode => opts.claude = cfg.program.clone(),
             Harness::Codex => opts.codex = cfg.program.clone(),
-            _ => {}
+            Harness::Antigravity => opts.antigravity = cfg.program.clone(),
+            Harness::GrokBuild => opts.grok = cfg.program.clone(),
+            Harness::Pi => opts.pi = cfg.program.clone(),
+            Harness::Lockbook => {}
         }
         if let Some(sessions) = &cfg.sessions {
             opts.sessions = sessions.clone();

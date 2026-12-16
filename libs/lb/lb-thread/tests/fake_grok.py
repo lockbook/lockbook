@@ -1,131 +1,375 @@
 #!/usr/bin/env python3
-"""A stand-in for Grok Build's CLI, for tests: prints the frames a `grok -p --output-format
-streaming-messages-json --include-partial-messages` turn does, in the order it does, and keeps
-its sessions on this device as Grok keeps its own.
+"""A persistent ACP stand-in for Grok Build (`grok agent --no-leader ... stdio`), for tests.
 
-The prompt steers it as it does `fake_claude.py`: `sleep:<ms>` waits that long on the command
-it's running, `fail` ends the turn in an error, and `delegate` has a subagent run the command.
-Asked to resume a session it doesn't have, it prints an `init` that names no session and says
-why in its result, as Grok does. Interrupted while it waits, it ends the command, says the turn
-was cancelled, and leaves `<session>.interrupted` beside its sessions. Its answer says how many
-turns the session held before this one, and whether the prompt came with a thread's record.
+Speaks ACP JSON-RPC 2.0 over stdin/stdout and keeps sessions on disk beside other fake harness
+sessions:
+- `initialize`, `session/new`, `session/resume`, `session/set_config_option`,
+  `session/set_model`, `session/set_mode`, `session/prompt`, `session/cancel`.
+- `sleep:<ms>` sleeps during `run_terminal_command` and honours `session/cancel`, leaving
+  `<session>.interrupted` beside the session file.
+- `delegate` emits a `spawn_subagent` call with nested thought/call/result/text so tests verify
+  subagent attribution and stream isolation.
+- `bg:<ms>` leaves a background `run_terminal_command` `in_progress` across `end_turn`, completes
+  it after `<ms>` ms while idle, and streams a reactive followup reply ending with
+  `_x.ai/session/prompt_complete`.
+- `approve` sends a `session/request_permission` request and waits for the host's decision.
+- `fail` returns a JSON-RPC error for `session/prompt`.
 """
 
 import json
 import os
 import re
-import signal
 import sys
 import tempfile
+import threading
 import time
+import uuid
 
 
 def flag(name):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else None
 
 
+out_lock = threading.Lock()
+
+
 def emit(frame):
-    print(json.dumps(frame), flush=True)
+    with out_lock:
+        print(json.dumps(frame), flush=True)
 
 
-prompt = sys.stdin.read()
-sessions = os.path.join(tempfile.gettempdir(), "fake-grok-sessions")
-os.makedirs(sessions, exist_ok=True)
+assert "agent" in sys.argv and "stdio" in sys.argv, sys.argv
 
-resumed, fresh = flag("--resume"), flag("--session-id")
-session = resumed or fresh
-kept = os.path.join(sessions, session)
-if resumed and not os.path.exists(kept):
-    why = f"No saved copy of session {resumed} was found remotely."
-    emit({"type": "system", "subtype": "init", "session_id": "", "model": "unknown", "cwd": ""})
-    emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
-          "num_turns": 0, "stop_reason": None, "errors": [why], "session_id": ""})
-    sys.stderr.write(f"Error: {why}\n")
-    sys.exit(1)
-earlier = int(open(kept).read()) if resumed else 0
-model = flag("--model") or "grok-fake-1"
+sessions_dir = os.path.join(tempfile.gettempdir(), "fake-grok-sessions")
+os.makedirs(sessions_dir, exist_ok=True)
 
-
-def result(**more):
-    emit({"type": "result", "session_id": session, **more})
+state = {
+    "session": None,
+    "model": flag("--model") or "grok-fake-1",
+    "effort": flag("--reasoning-effort") or "high",
+    "mode": "default",
+    "turns": 0,
+    "cancel": threading.Event(),
+    "perm_lock": threading.Lock(),
+    "perm_waiters": {},
+    "req_seq": 0,
+}
 
 
-def interrupted(*_):
-    """Ctrl-C: Grok ends the command it was running, says the turn was cancelled, and exits."""
-    open(kept + ".interrupted", "w").close()
-    emit({"type": "user", "parent_tool_use_id": None, "session_id": session,
-          "message": {"role": "user", "content": [
-              {"type": "tool_result", "tool_use_id": "call-0",
-               "content": "tool call did not complete", "is_error": True}]}})
-    result(subtype="error_during_execution", is_error=True, stop_reason="cancelled",
-           errors=["cancelled"])
-    sys.exit(130)
+def session_path(sid):
+    return os.path.join(sessions_dir, sid)
 
 
-signal.signal(signal.SIGINT, interrupted)
-
-emit({"type": "system", "subtype": "init", "session_id": session, "model": model,
-      "cwd": os.getcwd(), "permissionMode": flag("--permission-mode") or "default"})
-
-# the session holds this turn however it comes out
-open(kept, "w").write(str(earlier + 1))
-
-if "fail" in prompt.split():
-    why = "it went wrong"
-    result(subtype="error_during_execution", is_error=True, stop_reason=None, errors=[why])
-    sys.stderr.write(f"Error: {why}\n")
-    sys.exit(1)
+def save_turns():
+    if state["session"]:
+        with open(session_path(state["session"]), "w") as f:
+            f.write(str(state["turns"]))
 
 
-def stream(event):
-    emit({"type": "stream_event", "parent_tool_use_id": None, "session_id": session,
-          "event": event})
+def update(payload):
+    emit({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": state["session"], "update": payload},
+    })
 
 
-def message(*blocks):
-    """One response of the model's: each part begun, written and ended, and then the whole of
-    it. Nothing says whose it is, the session's or a subagent's."""
-    for block in blocks:
-        kind = block["type"]
-        stream({"type": "content_block_start", "content_block": {"type": kind}})
-        delta = {"thinking": {"type": "thinking_delta", "thinking": block.get("thinking")},
-                 "text": {"type": "text_delta", "text": block.get("text")},
-                 "tool_use": {"type": "input_json_delta",
-                              "partial_json": json.dumps(block.get("input"))}}[kind]
-        stream({"type": "content_block_delta", "delta": delta})
-        stream({"type": "content_block_stop"})
-    emit({"type": "assistant", "parent_tool_use_id": None, "session_id": session,
-          "message": {"model": model, "content": list(blocks)}})
+def request_permission(call_id, command):
+    state["req_seq"] += 1
+    req_id = f"gperm-{state['req_seq']}"
+    ev = threading.Event()
+    box = {}
+    with state["perm_lock"]:
+        state["perm_waiters"][req_id] = (ev, box)
+    emit({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": state["session"],
+            "toolCall": {
+                "toolCallId": call_id,
+                "title": "run_terminal_command",
+                "rawInput": {"command": command},
+                "_meta": {"x.ai/tool": {"name": "run_terminal_command", "kind": "execute"}},
+            },
+            "options": [
+                {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny_once", "name": "Deny", "kind": "reject_once"},
+            ],
+        },
+    })
+    while not ev.wait(0.05):
+        if state["cancel"].is_set():
+            return "cancelled"
+    return box.get("optionId", "deny_once")
 
 
-def results(call, account):
-    emit({"type": "user", "parent_tool_use_id": None, "session_id": session,
-          "message": {"role": "user", "content": [
-              {"type": "tool_result", "tool_use_id": call, "content": json.dumps(account),
-               "is_error": False}]}})
+def sleep_cancellable(ms):
+    deadline = time.time() + ms / 1000.0
+    while time.time() < deadline:
+        if state["cancel"].is_set():
+            return True
+        time.sleep(0.02)
+    return state["cancel"].is_set()
 
 
-def run(call):
-    message({"type": "thinking", "thinking": "hm"},
-            {"type": "tool_use", "id": call, "name": "run_terminal_command",
-             "input": {"command": "ls", "description": "List the folder"}})
+def run_ls(call_id, prompt):
+    update({
+        "sessionUpdate": "agent_thought_chunk",
+        "content": {"type": "text", "text": "hm"},
+    })
+    update({
+        "sessionUpdate": "tool_call",
+        "toolCallId": call_id,
+        "title": "run_terminal_command",
+        "status": "in_progress",
+        "rawInput": {"command": "ls", "description": "List the folder"},
+        "_meta": {"x.ai/tool": {"name": "run_terminal_command", "kind": "execute"}},
+    })
     waits = re.search(r"sleep:(\d+)", prompt)
-    if waits:
-        time.sleep(int(waits.group(1)) / 1000)
-    results(call, {"type": "Bash", "output": [110], "exit_code": 0, "command": "ls",
-                   "output_for_prompt": "exit: 0\nnotes.txt\n"})
+    if waits and sleep_cancellable(int(waits.group(1))):
+        open(session_path(state["session"]) + ".interrupted", "w").close()
+        return False
+    update({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": call_id,
+        "status": "completed",
+        "content": [{"type": "content", "content": {"type": "text", "text": "notes.txt\n"}}],
+        "rawOutput": {
+            "type": "Bash",
+            "output": [110],
+            "exit_code": 0,
+            "command": "ls",
+            "output_for_prompt": "exit: 0\nnotes.txt\n",
+        },
+    })
+    return True
 
 
-if "delegate" in prompt.split():
-    message({"type": "tool_use", "id": "call-s", "name": "spawn_subagent",
-             "input": {"description": "List the folder", "prompt": "Run ls."}})
-    run("call-0")
-    message({"type": "text", "text": "notes.txt"})
-    results("call-s", {"type": "SubagentCompleted", "output": "notes.txt", "turns": 1})
-else:
-    run("call-0")
+def run_prompt(rpc_id, params):
+    state["cancel"].clear()
+    blocks = params.get("prompt") or []
+    prompt = "\n".join(
+        b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+    )
+    earlier = state["turns"]
+    state["turns"] += 1
+    save_turns()
 
-told = " with a record" if "<thread-history>" in prompt else ""
-answer = f"heard {earlier} earlier{told}: {prompt.strip().splitlines()[-1]}"
-message({"type": "text", "text": answer})
-result(subtype="success", is_error=False, result=answer, stop_reason="end_turn")
+    words = prompt.split()
+    if "fail" in words:
+        emit({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": -32000, "message": "it went wrong"},
+        })
+        return
+
+    if "approve" in words:
+        choice = request_permission("call-perm", "echo approved")
+        if state["cancel"].is_set() or choice == "cancelled":
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "cancelled"}})
+            return
+        reply = "approved: ok" if choice == "allow_once" else "denied: skipped"
+        update({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": reply},
+        })
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    bg = re.search(r"bg:(\d+)", prompt)
+    if bg:
+        ms = int(bg.group(1))
+        bg_id = f"bg-{state['turns']}"
+        update({
+            "sessionUpdate": "tool_call",
+            "toolCallId": bg_id,
+            "title": "run_terminal_command",
+            "status": "in_progress",
+            "rawInput": {"command": f"sleep {ms}ms && echo bg_done", "is_background": True},
+            "_meta": {"x.ai/tool": {"name": "run_terminal_command", "kind": "execute"}},
+        })
+        update({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": f"started background ({earlier})"},
+        })
+        emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+
+        def finish_bg():
+            time.sleep(ms / 1000.0)
+            update({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": bg_id,
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "bg_done\n"}}],
+                "rawOutput": {"type": "Bash", "output": [98], "exit_code": 0},
+            })
+            update({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "background finished: bg_done"},
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "method": "_x.ai/session/prompt_complete",
+                "params": {"sessionId": state["session"], "stopReason": "end_turn"},
+            })
+
+        threading.Thread(target=finish_bg, daemon=True).start()
+        return
+
+    if "delegate" in words:
+        update({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-s",
+            "title": "spawn_subagent",
+            "status": "in_progress",
+            "rawInput": {"description": "List the folder", "prompt": "Run ls."},
+            "_meta": {"x.ai/tool": {"name": "spawn_subagent", "kind": "subagent"}},
+        })
+        if not run_ls("call-0", prompt):
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "cancelled"}})
+            return
+        update({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "notes.txt"},
+        })
+        update({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-s",
+            "status": "completed",
+            "rawOutput": {"type": "SubagentCompleted", "output": "notes.txt", "turns": 1},
+        })
+    else:
+        if not run_ls("call-0", prompt):
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "cancelled"}})
+            return
+
+    told = " with a record" if "<thread-history>" in prompt else ""
+    last_line = prompt.strip().splitlines()[-1] if prompt.strip() else ""
+    answer = f"heard {earlier} earlier{told}: {last_line}"
+    update({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": answer},
+    })
+    emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"stopReason": "end_turn"}})
+
+
+def session_payload(sid):
+    return {
+        "sessionId": sid,
+        "models": {"currentModelId": state["model"]},
+        "configOptions": [
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": state["model"],
+                "options": [{"value": state["model"], "name": state["model"]}],
+            },
+            {
+                "id": "reasoning_effort",
+                "category": "thought_level",
+                "currentValue": state["effort"],
+                "options": [
+                    {"value": v, "name": v} for v in ("low", "medium", "high", "xhigh")
+                ],
+            },
+        ],
+    }
+
+
+def main():
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw)
+        except Exception:
+            continue
+
+        method = msg.get("method")
+        rpc_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        if method is None and rpc_id is not None:
+            with state["perm_lock"]:
+                waiter = state["perm_waiters"].pop(rpc_id, None)
+            if waiter:
+                ev, box = waiter
+                outcome = (msg.get("result") or {}).get("outcome") or {}
+                box["optionId"] = outcome.get("optionId", "cancelled")
+                ev.set()
+            continue
+
+        if method == "initialize":
+            emit({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": True,
+                        "promptCapabilities": {"image": True},
+                        "sessionCapabilities": {"resume": {}},
+                    },
+                },
+            })
+        elif method == "session/new":
+            sid = str(uuid.uuid4())
+            state["session"] = sid
+            state["turns"] = 0
+            save_turns()
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": session_payload(sid)})
+        elif method == "session/resume":
+            sid = params.get("sessionId") or ""
+            kept = session_path(sid)
+            if not sid or not os.path.exists(kept):
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {
+                        "code": -32603,
+                        "message": f"No saved copy of session {sid} was found remotely.",
+                    },
+                })
+                continue
+            state["session"] = sid
+            with open(kept) as f:
+                state["turns"] = int(f.read().strip() or "0")
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": session_payload(sid)})
+        elif method == "session/set_config_option":
+            cid = params.get("configId")
+            val = params.get("value")
+            if cid == "model" and val:
+                state["model"] = val
+            elif cid in ("reasoning_effort", "thought_level") and val:
+                state["effort"] = val
+            emit({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": session_payload(state["session"]),
+            })
+        elif method == "session/set_model":
+            if params.get("modelId"):
+                state["model"] = params["modelId"]
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {}})
+        elif method == "session/set_mode":
+            if params.get("modeId"):
+                state["mode"] = params["modeId"]
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {}})
+        elif method == "session/prompt":
+            threading.Thread(target=run_prompt, args=(rpc_id, params), daemon=True).start()
+        elif method == "session/cancel":
+            state["cancel"].set()
+        elif rpc_id is not None:
+            emit({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {"code": -32601, "message": f"method not found: {method}"},
+            })
+
+
+if __name__ == "__main__":
+    main()
