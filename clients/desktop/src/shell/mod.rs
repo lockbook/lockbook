@@ -327,8 +327,10 @@ impl ShellApp {
         if matches!(&self.session, Session::Error(s) if s == "not started") {
             self.session = Session::start(ctx);
         }
+        let was_ready = matches!(self.session, Session::Ready(_));
         self.session.poll(ctx);
         apply_onboard::poll_onboard_worker(self, ctx);
+        let entered_ready = !was_ready && matches!(self.session, Session::Ready(_));
         if let Some(r) = self.session.ready() {
             self.nudges.get_or_insert_with(|| nudge::Nudges::load(r));
         }
@@ -336,6 +338,9 @@ impl ShellApp {
         apply::poll_pdf_export(self);
         apply::poll_incoming_link(self, ctx);
         apply::poll_upgrade(self, ctx);
+        if entered_ready {
+            apply_account::spawn_sub_info_warm(self, ctx);
+        }
         if let Session::Ready(r) = &self.session {
             if self.lb_rx.is_none() {
                 self.lb_rx = Some(r.workspace.core.subscribe());

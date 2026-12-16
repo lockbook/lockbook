@@ -35,6 +35,8 @@ enum CheckoutResult {
 /// Typed state for async billing refreshes, Stripe Checkout, and Billing Portal.
 #[derive(Default)]
 pub(crate) struct BillingState {
+    /// One-shot background warm-up on session open; superseded by any explicit refresh.
+    sub_info_warm_rx: Option<mpsc::Receiver<Option<SubscriptionInfo>>>,
     refresh_rx: Option<mpsc::Receiver<BillingRefreshResult>>,
     checkout_rx: Option<mpsc::Receiver<CheckoutResult>>,
     portal_rx: Option<mpsc::Receiver<Result<String, String>>>,
@@ -48,6 +50,11 @@ impl BillingState {
     pub(crate) fn stop_browser_poll(&mut self) {
         self.browser_poll_started = None;
         self.last_poll = None;
+    }
+
+    pub(crate) fn cancel_in_flight_refreshes(&mut self) {
+        self.sub_info_warm_rx = None;
+        self.refresh_rx = None;
     }
 }
 
@@ -120,8 +127,32 @@ pub(crate) fn spawn_account_qr(app: &mut ShellApp, ctx: &Context) {
     });
 }
 
+/// Warms `sub_info` in the background once the session opens, without blocking
+/// startup or competing with an explicit Settings billing refresh.
+pub(crate) fn spawn_sub_info_warm(app: &mut ShellApp, ctx: &Context) {
+    if app.billing.refresh_rx.is_some() || app.billing.sub_info_warm_rx.is_some() {
+        return;
+    }
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    app.billing.sub_info_warm_rx = Some(rx);
+
+    let core = r.workspace.core.clone();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        if let Ok(sub_info) = core.get_subscription_info() {
+            if tx.send(sub_info).is_ok() {
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
 /// Refreshes usage cap and subscription info off the UI thread (deduped while in flight).
 pub(crate) fn spawn_billing_refresh(app: &mut ShellApp, ctx: &Context) {
+    app.billing.sub_info_warm_rx = None;
     if app.billing.refresh_rx.is_some() {
         return;
     }
@@ -204,6 +235,20 @@ pub(crate) fn open_billing_portal(app: &mut ShellApp, ctx: &Context) {
 /// Applies background billing refreshes, refreshes once on return from the billing portal,
 /// and polls while the Upgrade Browser stage is visible and waiting for Premium.
 pub(crate) fn poll_upgrade(app: &mut ShellApp, ctx: &Context) {
+    // 0. Drain startup subscription-info warm-up.
+    if let Some(rx) = &app.billing.sub_info_warm_rx {
+        match rx.try_recv() {
+            Ok(sub_info) => {
+                app.billing.sub_info_warm_rx = None;
+                if let Some(r) = app.session.ready_mut() {
+                    r.sub_info = sub_info;
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => app.billing.sub_info_warm_rx = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     // 1. Drain completed billing refresh.
     if let Some(rx) = &app.billing.refresh_rx {
         match rx.try_recv() {
