@@ -364,6 +364,16 @@ impl Thread {
                             && self.sending.is_empty()
                             && !matches!(self.host(), Host::Elsewhere { .. })
                             && states.iter().all(|state| matches!(state, State::Ended(_)));
+                        let first_queued = states.iter().enumerate().find_map(|(at, state)| {
+                            let id = match at.checked_sub(self.rows.len()) {
+                                Some(at) => self.sending[at].view.id,
+                                None => self.rows[at].view.id,
+                            };
+                            (busy
+                                && *state == State::Sent
+                                && self.run.as_ref().is_some_and(|run| run.open.contains(&id)))
+                            .then_some(id)
+                        });
                         for (at, state) in states.into_iter().enumerate() {
                             running |= !matches!(state, State::Quiet | State::Ended(_));
                             let row = match at.checked_sub(self.rows.len()) {
@@ -372,6 +382,9 @@ impl Thread {
                             };
                             let id = row.view.id;
                             let mine = row.view.by == self.me && row.view.device == self.device;
+                            let queued = busy
+                                && state == State::Sent
+                                && self.run.as_ref().is_some_and(|run| run.open.contains(&id));
                             let cx = Turn {
                                 t,
                                 lay,
@@ -382,9 +395,8 @@ impl Thread {
                                 salt: self.salt.with(id),
                                 agent,
                                 latest: latest == Some(at),
-                                queued: busy
-                                    && state == State::Sent
-                                    && self.run.as_ref().is_some_and(|run| run.open.contains(&id)),
+                                queued,
+                                next_up: queued && first_queued == Some(id),
                                 editable: settled
                                     && mine
                                     && agent != Agent::Runs(Harness::Antigravity),
@@ -1237,6 +1249,7 @@ struct Turn<'a> {
     agent: Agent,
     latest: bool,
     queued: bool,
+    next_up: bool,
     editable: bool,
     editing: bool,
     asked: &'a Cell<Option<Ask>>,
@@ -1624,11 +1637,20 @@ impl Turn<'_> {
             let mut x = lay.left + PLATE_PAD.x + label.size.x;
             label.paint(ui.painter(), pos2(lay.left + PLATE_PAD.x, y + Space::Xxs.pts()));
             let asks = [
-                ("Send now", "Stop what's underway and go on from this message", Ask::SendNow),
-                ("Remove", "Take this message back", Ask::Unsend(view.id)),
+                (
+                    self.next_up,
+                    "Send now",
+                    "Stop what's underway and go on from this message",
+                    Ask::SendNow,
+                ),
+                (true, "Remove", "Take this message back", Ask::Unsend(view.id)),
             ];
             let held = self.queued && self.agent != Agent::Runs(Harness::Codex);
-            for (at, (text, tip, ask)) in asks.into_iter().enumerate().filter(|_| held) {
+            for (at, (_, text, tip, ask)) in asks
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (show, ..))| held && *show)
+            {
                 let dot = GlyphonLabel::new(" · ", dim)
                     .font_size(STAMP_SIZE)
                     .build(ui.ctx());
