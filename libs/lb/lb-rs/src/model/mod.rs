@@ -39,6 +39,7 @@ pub mod staged;
 pub mod svg;
 pub mod symkey;
 pub mod text;
+pub mod thread;
 pub mod tree_like;
 pub mod usage;
 pub mod validate;

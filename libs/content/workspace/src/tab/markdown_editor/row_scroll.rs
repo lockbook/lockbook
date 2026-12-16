@@ -57,7 +57,8 @@ pub struct WheelGesture {
     /// The block wider than the note it began on and, once it has moved,
     /// whether along the rows. None: it's the page's.
     pan: Option<(RowScroller, Option<bool>)>,
-    /// How far it has moved while picking its axis.
+    /// How far it has moved while picking its axis. Once along the rows,
+    /// its distance along them and its travel down the page.
     travel: Vec2,
     /// Between a start and an end, for platforms that send them.
     phased: bool,
@@ -272,8 +273,10 @@ impl MdRender {
     /// Keeps a wheel or trackpad gesture over the note to one axis, as
     /// macOS scroll views do. One that begins on a block wider than the
     /// note picks the axis it first moves along, a touch drag's slop away,
-    /// and keeps it through its coast. One that begins elsewhere is the
-    /// page's, and no block it passes over scrolls.
+    /// and keeps it through its coast, unless it goes on to travel twice as
+    /// far down the page as along the rows, which makes it the page's. One
+    /// that begins elsewhere is the page's, and no block it passes over
+    /// scrolls.
     pub fn latch_wheel_axis(&mut self, ui: &mut Ui, rect: Rect) {
         // egui's: this long without an event ends a scroll action, or with
         // fingers resting on a trackpad between its start and end
@@ -321,14 +324,22 @@ impl MdRender {
                 }
                 return;
             };
-            if along.is_none() {
-                gesture.travel += *delta;
-                if gesture.travel.length() < SLOP {
-                    *delta = Vec2::ZERO;
-                    return;
+            match *along {
+                None => {
+                    gesture.travel += *delta;
+                    if gesture.travel.length() < SLOP {
+                        *delta = Vec2::ZERO;
+                        return;
+                    }
+                    *along = Some(gesture.travel.x.abs() > gesture.travel.y.abs());
+                    *delta = gesture.travel;
+                    gesture.travel.x = gesture.travel.x.abs();
                 }
-                *along = Some(gesture.travel.x.abs() > gesture.travel.y.abs());
-                *delta = gesture.travel;
+                Some(true) => {
+                    gesture.travel += Vec2::new(delta.x.abs(), delta.y);
+                    *along = Some(gesture.travel.y.abs() <= 2.0 * gesture.travel.x);
+                }
+                Some(false) => {}
             }
             if *along == Some(true) {
                 delta.y = 0.0;

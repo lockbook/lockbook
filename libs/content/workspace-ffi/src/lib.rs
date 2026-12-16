@@ -22,6 +22,8 @@ pub fn current_tab_type(ws: &Workspace) -> i32 {
                 #[cfg(not(target_family = "wasm"))]
                 TabContent::MindMap(_) => 7,
                 TabContent::SpaceInspector(_) => 8,
+                #[cfg(not(target_family = "wasm"))]
+                TabContent::Thread(_) => 9,
                 TabContent::Search(_) => 10,
             },
             _ => 1,
@@ -49,7 +51,8 @@ impl WgpuWorkspace<'_> {
         let keyboard_height =
             self.renderer.bottom_inset.unwrap_or(0) as f32 / self.renderer.screen.pixels_per_point;
 
-        // Soft-keyboard height (>0 when shown), so tabs can size bottom UI.
+        // Soft-keyboard height (>0 when shown), so tabs can size bottom UI —
+        // the chat composer drops its nav-bar padding while the keyboard is up.
         self.renderer.context.memory_mut(|m| {
             m.data
                 .insert_temp(egui::Id::unique("ws_keyboard_height"), keyboard_height)

@@ -8,8 +8,9 @@ mod tests;
 use lb_rs::blocking::Lb;
 use serde_json::{Value, json};
 
+use scope::folder;
+pub use scope::normalize;
 pub use scope::{Grant, Scope};
-use scope::{folder, normalize};
 use tools::{Answer, Tools, schema, str_arg};
 pub use tools::{INSTRUCTIONS, Outcome, ToolSchema};
 
@@ -38,6 +39,19 @@ impl Mcp {
 
     pub fn scope(&self) -> &Scope {
         self.tools.scope()
+    }
+
+    pub fn rescope(&mut self, scope: Scope) {
+        let scope = self.grants.iter().fold(scope, Scope::with_grant);
+        self.tools.set_scope(scope);
+    }
+
+    pub fn guidance(&self) -> Vec<(String, String)> {
+        self.tools.instructions()
+    }
+
+    pub fn bytes(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        self.tools.bytes(path)
     }
 
     pub fn grants(&self) -> &[Grant] {

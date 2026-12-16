@@ -92,7 +92,7 @@ fn within(folders: &[String], path: &str) -> bool {
         .any(|dir| path == dir.trim_end_matches('/') || path.starts_with(dir.as_str()))
 }
 
-pub(super) fn normalize(path: &str) -> String {
+pub fn normalize(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for seg in path.split('/') {
         match seg {

@@ -308,7 +308,6 @@ pub struct MdRender {
     // capabilities
     pub embeds: Box<dyn EmbedResolver>,
     pub link_resolver: Box<dyn LinkResolver>,
-    pub client: HttpClient,
     pub files: Arc<RwLock<FileCache>>,
     pub ws_seq: Arc<std::sync::atomic::AtomicU64>,
 
@@ -326,6 +325,7 @@ pub struct MdRender {
     pub width_seq: u64,
 
     pub viewport_height: f32,
+    pub image_cap: Option<f32>,
 
     // debug
     pub debug: bool,
@@ -928,7 +928,6 @@ impl MdRender {
             ime_marked: None,
             embeds: Box::new(()),
             link_resolver: Box::new(()),
-            client: Default::default(),
             files: Arc::new(RwLock::new(FileCache::empty())),
             ws_seq,
             layout_cache: Default::default(),
@@ -939,6 +938,7 @@ impl MdRender {
             width: Default::default(),
             width_seq: 0,
             viewport_height: Default::default(),
+            image_cap: None,
             debug: false,
             frame_times: [Instant::now(); 100],
             frame_times_idx: 0,
@@ -1055,7 +1055,6 @@ impl MdRender {
             single_line: false,
             embeds: Box::new(()),
             link_resolver: Box::new(()),
-            client: Default::default(),
             files: Arc::new(RwLock::new(FileCache::empty())),
             layout_cache: Default::default(),
             previews,
@@ -1065,6 +1064,7 @@ impl MdRender {
             width: Default::default(),
             width_seq: 0,
             viewport_height: Default::default(),
+            image_cap: None,
             reveal_seq: 0,
             text_seq: 0,
             tree: None,
@@ -1237,7 +1237,6 @@ impl Editor {
             layout.max_width = persistence.get_column_width();
         }
 
-        let client = crate::egress::http_client();
         let ws_seq = crate::seq::ws_seq(&ctx);
         // the external URL's origin, as lb-rs writes it for this account
         let open_origin = core.get_file_link_url(file_id).ok().and_then(|url| {
@@ -1327,7 +1326,6 @@ impl Editor {
 
             embeds,
             link_resolver,
-            client,
             files,
 
             layout_cache: Default::default(),
@@ -1339,6 +1337,7 @@ impl Editor {
             width: Default::default(),
             width_seq: 0,
             viewport_height: Default::default(),
+            image_cap: None,
             reveal_seq: 0,
             text_seq: 0,
             tree: None,
