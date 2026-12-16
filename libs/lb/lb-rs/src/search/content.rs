@@ -31,23 +31,26 @@ impl ContentSearcher {
     pub fn new(lb: &Lb) -> Self {
         let start = Instant::now();
         let metas = lb.list_metadatas().unwrap_or_default();
-        let paths = lb.list_paths_with_ids(None).unwrap_or_default();
+        let paths = Arc::new(lb.list_paths_with_ids(None).unwrap_or_default());
+
+        let descendants = build_descendants(&metas);
+        let path_to_id = paths.iter().map(|(id, path)| (path.clone(), *id)).collect();
 
         let md_files: Vec<File> = metas
-            .iter()
+            .into_iter()
             .filter(|m| m.is_document() && m.name.ends_with(".md"))
-            .cloned()
             .collect();
 
         let queue = Arc::new(Mutex::new(md_files));
-        let contents = Arc::new(Mutex::new(Vec::<(Uuid, String)>::new()));
+        let documents = Arc::new(Mutex::new(Vec::<Document>::new()));
 
         let handles: Vec<_> = (0..thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4))
             .map(|_| {
                 let queue = queue.clone();
-                let contents = contents.clone();
+                let paths = paths.clone();
+                let documents = documents.clone();
                 let lb = lb.clone();
                 thread::spawn(move || {
                     loop {
@@ -55,13 +58,27 @@ impl ContentSearcher {
                             return;
                         };
 
+                        let id = meta.id;
                         let doc = lb
                             .read_document(meta.id)
                             .ok()
                             .and_then(|bytes| String::from_utf8(bytes).ok());
 
                         if let Some(content) = doc {
-                            contents.lock().unwrap().push((meta.id, content));
+                            let path = paths
+                                .iter()
+                                .find(|(i, _)| *i == id)
+                                .map(|(_, p)| p.clone())
+                                .unwrap_or_default();
+
+                            let (parent, name) = split_path(&path);
+
+                            documents.lock().unwrap().push(Document {
+                                file: meta,
+                                filename: name.to_string(),
+                                parent_path: parent.to_string(),
+                                lowercased_content: content.to_lowercase(),
+                            });
                         }
                     }
                 })
@@ -72,47 +89,19 @@ impl ContentSearcher {
             h.join().unwrap();
         }
 
-        let contents = Arc::try_unwrap(contents)
+        let documents = Arc::try_unwrap(documents)
+            .ok()
             .expect("all workers joined")
             .into_inner()
             .unwrap();
-
-        let mut searcher = Self::from_documents(&metas, &paths, contents);
-        searcher.build_time = start.elapsed();
-        searcher
-    }
-
-    pub fn from_documents(
-        files: &[File], paths: &[(Uuid, String)],
-        contents: impl IntoIterator<Item = (Uuid, String)>,
-    ) -> Self {
-        let start = Instant::now();
-        let by_id: HashMap<Uuid, &File> = files.iter().map(|f| (f.id, f)).collect();
-        let path_of: HashMap<Uuid, &str> = paths
-            .iter()
-            .map(|(id, path)| (*id, path.as_str()))
-            .collect();
-
-        let documents = contents
-            .into_iter()
-            .filter_map(|(id, content)| {
-                let (parent, name) = split_path(path_of.get(&id).copied().unwrap_or_default());
-                Some(Document {
-                    file: (*by_id.get(&id)?).clone(),
-                    filename: name.to_string(),
-                    parent_path: parent.to_string(),
-                    lowercased_content: content.to_lowercase(),
-                })
-            })
-            .collect();
 
         Self {
             documents,
             results: Vec::new(),
             submitted_query: String::new(),
             build_time: start.elapsed(),
-            descendants: build_descendants(files),
-            path_to_id: paths.iter().map(|(id, path)| (path.clone(), *id)).collect(),
+            descendants,
+            path_to_id,
             filter_ids: None,
         }
     }
