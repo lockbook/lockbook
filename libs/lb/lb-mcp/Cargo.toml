@@ -1,0 +1,15 @@
+[package]
+name = "lb-mcp"
+version = "26.12.11"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "Scoped MCP server for a Lockbook vault."
+homepage = "https://lockbook.net"
+repository = "https://github.com/lockbook/lockbook/"
+
+[dependencies]
+chrono = "0.4"
+lb-rs = { version = "26", path = "../lb-rs" }
+serde_json = "1.0.44"
+uuid = { version = "1.2.2", features = ["v4", "serde"] }
+web-time = "1.1.0"

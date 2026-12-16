@@ -1226,16 +1226,7 @@ fn has_scheme(url: &str) -> bool {
 /// The file an id link names: `lb://<uuid>`, or the external URL
 /// `http(s)://<host>/open/<uuid>`. A query or `#fragment` rides along.
 pub fn link_id(url: &str) -> Option<Uuid> {
-    let url = url.split(['#', '?']).next()?;
-    let id = match strip_prefix_ci(url, "lb://") {
-        Some(id) => id,
-        None => {
-            let rest =
-                strip_prefix_ci(url, "https://").or_else(|| strip_prefix_ci(url, "http://"))?;
-            rest.split_once('/')?.1.strip_prefix("open/")?
-        }
-    };
-    Uuid::parse_str(id.trim_end_matches('/')).ok()
+    lb_mcp::link_id(url)
 }
 
 /// Whether an unresolved destination is a URL for the host to open: a
