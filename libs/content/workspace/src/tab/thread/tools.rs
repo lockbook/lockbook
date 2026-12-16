@@ -211,14 +211,14 @@ mod tests {
         let transcript = String::from_utf8(said.serialize()).unwrap();
         write(&lb, "/home/talk.thread", &transcript);
         write(&lb, "/home/other.thread", &transcript);
-        write(&lb, "/home/todo.md", "milk");
+        write(&lb, "/home/todo.md", "zebra crossing");
         let own = lb.get_by_path("/home/talk.thread").unwrap();
         let mut tools = ThreadTools::new(lb.clone(), own.id);
         tools.prepare("/home/");
 
         assert_eq!(done(call(&mut tools, "list", json!({}))).0, "other.thread\ntodo.md");
         let (hits, _) = done(call(&mut tools, "search", json!({"query": "zebra"})));
-        assert!(hits.contains("/home/other.thread") && !hits.contains("talk"), "{hits}");
+        assert_eq!(hits, "/home/todo.md\n  zebra crossing");
         assert_eq!(done(call(&mut tools, "search", json!({"query": "talk"}))).0, "no matches");
         let (text, ok) = done(call(&mut tools, "read", json!({"path": "/home/other.thread"})));
         assert!(ok && text.contains("zebra crossing"), "{text}");

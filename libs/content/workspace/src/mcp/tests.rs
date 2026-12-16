@@ -82,6 +82,42 @@ fn search_is_lb_rs_search_over_what_the_scope_shows() {
 }
 
 #[test]
+fn only_visible_markdown_hits_count_toward_the_search_limit() {
+    let lb = test_lb();
+    // These filename matches outrank every visible hit.
+    for i in 0..21 {
+        write(&lb, &format!("/private/needle-{i}.md"), "secret");
+    }
+    write(&lb, "/home/notes.md", "needle");
+    write(&lb, "/home/notes.txt", "needle");
+    write(&lb, "/shared/plan.md", "needle");
+    let scope = Scope::new("/home").with_grant(&Grant { path: "/shared".into(), write: false });
+    let mut tools = Tools::new(lb, scope);
+
+    let (hits, _) = call(&mut tools, "search", json!({"query": "needle"}));
+    assert_eq!(hits, "/home/notes.md\n  needle\n/shared/plan.md\n  needle");
+    let (hits, _) = call(&mut tools, "search", json!({"query": "needle", "folder": "/shared"}));
+    assert_eq!(hits, "/shared/plan.md\n  needle");
+}
+
+#[test]
+fn cached_search_hits_follow_scope_changes_and_skip_moved_notes() {
+    let lb = small_vault();
+    let mut tools = Tools::new(lb.clone(), Scope::new("/home"));
+    let search = |tools: &mut Tools| call(tools, "search", json!({"query": "milk"})).0;
+    assert!(search(&mut tools).contains("todo.md"));
+    tools.set_scope(Scope::new("/home").hiding("/home/todo.md"));
+    assert_eq!(search(&mut tools), "no matches");
+    tools.set_scope(Scope::new("/home"));
+    assert!(search(&mut tools).contains("todo.md"));
+
+    let note = lb.get_by_path("/home/todo.md").unwrap();
+    let elsewhere = lb.get_by_path("/elsewhere/").unwrap();
+    lb.move_file(&note.id, &elsewhere.id).unwrap();
+    assert_eq!(search(&mut tools), "no matches");
+}
+
+#[test]
 fn writes_stay_inside_the_scope() {
     let lb = small_vault();
     let mut tools = Tools::new(lb.clone(), Scope::new("/home/"));

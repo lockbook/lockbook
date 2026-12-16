@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use lb_rs::Uuid;
@@ -77,9 +78,6 @@ impl Tools {
     }
 
     pub fn set_scope(&mut self, scope: Scope) {
-        if scope != self.scope {
-            self.index = None;
-        }
         self.scope = scope;
     }
 
@@ -235,30 +233,6 @@ impl Tools {
         }
     }
 
-    fn index(&mut self) -> &mut ContentSearcher {
-        let fresh = self
-            .index
-            .as_ref()
-            .is_some_and(|(built, _)| built.elapsed() < INDEX_TTL);
-        if !fresh {
-            let files = self.lb.list_metadatas().unwrap_or_default();
-            let paths = self.lb.list_paths_with_ids(None).unwrap_or_default();
-            let mut contents = Vec::new();
-            for (id, path) in &paths {
-                if !searched(path) || !self.scope.visible(path) {
-                    continue;
-                }
-                let Ok(bytes) = self.lb.read_document(*id) else { continue };
-                if let Some(text) = readable(path, bytes) {
-                    contents.push((*id, text));
-                }
-            }
-            let searcher = ContentSearcher::from_documents(&files, &paths, contents);
-            self.index = Some((Instant::now(), searcher));
-        }
-        &mut self.index.as_mut().expect("built").1
-    }
-
     fn search(&mut self, args: &Value) -> Answer {
         let query = str_arg(args, "query");
         if query.trim().is_empty() {
@@ -272,38 +246,47 @@ impl Tools {
         if let Some(within) = within.as_ref().filter(|w| !self.scope.visible(w)) {
             return Err(format!("{within} {}", self.scope.refusal(within)).into());
         }
-        let searcher = self.index();
+        if self
+            .index
+            .as_ref()
+            .is_none_or(|(built, _)| built.elapsed() >= INDEX_TTL)
+        {
+            let searcher = self.lb.content_searcher();
+            self.index = Some((Instant::now(), searcher));
+        }
+        let (_, searcher) = self.index.as_mut().expect("built");
         searcher.query(&query);
-        let mut hits = Vec::new();
+
+        // A cached hit may have moved out of scope since the index was built.
+        let paths: HashMap<_, _> = self.lb.list_paths_with_ids(None)?.into_iter().collect();
+        let mut total = 0;
+        let mut out = Vec::new();
         for result in searcher.results() {
             let path = match result.parent_path.as_str() {
                 "/" => format!("/{}", result.filename),
                 parent => format!("{parent}/{}", result.filename),
             };
-            if within
-                .as_ref()
-                .is_some_and(|f| !path.starts_with(f.as_str()))
+            if paths.get(&result.id) != Some(&path)
+                || !self.scope.visible(&path)
+                || within.as_ref().is_some_and(|f| !path.starts_with(f))
             {
                 continue;
             }
-            let matches = &result.content_matches;
-            let at = matches.iter().find(|m| m.exact).or(matches.first());
-            hits.push((result.id, path, at.map(|m| m.range.start)));
-        }
-        if hits.is_empty() {
-            return Ok("no matches".into());
-        }
-        let total = hits.len();
-        let mut out = Vec::new();
-        for (id, path, at) in hits.into_iter().take(SEARCH_HITS) {
-            let text = match at {
-                Some(_) => self.lb.read_document(id).ok(),
-                None => None,
-            };
-            match (at, text.and_then(|bytes| readable(&path, bytes))) {
-                (Some(at), Some(text)) => out.push(format!("{path}\n  {}", snippet(&text, at))),
-                _ => out.push(path),
+            total += 1;
+            if total > SEARCH_HITS {
+                continue;
             }
+            let matches = &result.content_matches;
+            let hit = matches.iter().find(|m| m.exact).or(matches.first());
+            let line = hit.and_then(|m| {
+                let bytes = self.lb.read_document(result.id).ok()?;
+                let text = String::from_utf8(bytes).ok()?;
+                Some(format!("{path}\n  {}", snippet(&text, m.range.start)))
+            });
+            out.push(line.unwrap_or(path));
+        }
+        if total == 0 {
+            return Ok("no matches".into());
         }
         if total > SEARCH_HITS {
             out.push(format!("({} more; narrow the query or pass a folder)", total - SEARCH_HITS));
@@ -486,10 +469,6 @@ fn shown(path: &str) -> bool {
     pictured(path) || path.to_lowercase().ends_with(".pdf")
 }
 
-fn searched(path: &str) -> bool {
-    path.ends_with(".md") || path.ends_with(".txt") || path.ends_with(THREAD)
-}
-
 fn readable(path: &str, bytes: Vec<u8>) -> Option<String> {
     match path.ends_with(THREAD) {
         true => Some(thread_text(&Buffer::new(&bytes))),
@@ -528,7 +507,7 @@ pub fn schemas() -> Vec<ToolSchema> {
     vec![
         schema(
             "search",
-            "Find notes by words in their names or contents. Every word must appear. Returns paths with snippets.",
+            "Find Markdown notes by words in their names or contents. Every word must appear. Returns paths with snippets.",
             json!({
                 "query": { "type": "string", "description": "words to look for" },
                 "folder": { "type": "string", "description": "optional folder to search within" },
