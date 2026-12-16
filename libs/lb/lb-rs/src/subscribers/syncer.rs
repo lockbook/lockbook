@@ -83,6 +83,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         let pipeline: LbResult<()> = async {
             self.pull_updates(&mut sync_state).await?;
             self.push_local_changes().await?;
+            self.sync_v3_docs().await?;
             Ok(())
         }
         .await;

@@ -10,6 +10,7 @@ macro_rules! println {
 
 mod account;
 mod debug;
+mod doc;
 mod edit;
 mod imex;
 mod input;
@@ -118,6 +119,53 @@ fn run() -> CliResult<()> {
                 .subcommand(
                     Command::name("debuginfo").description("retrieve the debug-info string to help a lockbook engineer diagnose a problem")
                         .handler(debug::debug_info)
+                )
+                .subcommand(
+                    Command::name("doc").description("inspect and exercise a document's v3 log")
+                        .subcommand(
+                            Command::name("show").description("summarise the log: entries, authors, disk use, and whether it replays cleanly")
+                                .input(Arg::str("target").description("id or path of the document")
+                                    .completor(|prompt| input::file_completor(prompt, None)))
+                                .handler(|target| doc::show(target.get()))
+                        )
+                        .subcommand(
+                            Command::name("log").description("list every snapshot and diff, newest first")
+                                .input(Flag::bool("patch").description("print what each diff removed and inserted"))
+                                .input(Arg::str("target").description("id or path of the document")
+                                    .completor(|prompt| input::file_completor(prompt, None)))
+                                .handler(|patch, target| doc::log(patch.get(), target.get()))
+                        )
+                        .subcommand(
+                            Command::name("blame").description("print each line with the entry that last touched it; * marks entries not pushed")
+                                .input(Arg::str("target").description("id or path of the document")
+                                    .completor(|prompt| input::file_completor(prompt, None)))
+                                .handler(|target| doc::blame(target.get()))
+                        )
+                        .subcommand(
+                            Command::name("journal").description("list the log's transactions as this device wrote them")
+                                .input(Arg::str("target").description("id or path of the document")
+                                    .completor(|prompt| input::file_completor(prompt, None)))
+                                .handler(|target| doc::journal(target.get()))
+                        )
+                        .subcommand(
+                            Command::name("write").description("write stdin to the document's v3 log as a diff")
+                                .input(Flag::bool("snapshot").description("write a whole snapshot instead of a diff"))
+                                .input(Arg::str("target").description("id or path of the document")
+                                    .completor(|prompt| input::file_completor(prompt, None)))
+                                .handler(|snapshot, target| doc::write(snapshot.get(), target.get()))
+                        )
+                        .subcommand(
+                            Command::name("sync").description("pull and push this document's v3 log; sync the file itself first")
+                                .input(Arg::str("target").description("id or path of the document")
+                                    .completor(|prompt| input::file_completor(prompt, None)))
+                                .handler(|target| doc::sync(target.get()))
+                        )
+                        .subcommand(
+                            Command::name("cat").description("print the document's v3 content")
+                                .input(Arg::str("target").description("id or path of the document")
+                                    .completor(|prompt| input::file_completor(prompt, None)))
+                                .handler(|target| doc::cat(target.get()))
+                        )
                 )
         )
         .subcommand(

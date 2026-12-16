@@ -19,6 +19,7 @@ fn node(owner: &Account, parent: Uuid, kind: FileType) -> Meta {
         "file",
         kind,
         None,
+        false,
     )
     .unwrap()
 }

@@ -64,5 +64,6 @@ mod tree_tests;
 mod usage_tests;
 mod v3_events_tests;
 mod v3_log_tests;
+mod v3_presence_tests;
 mod validate_tests;
 mod write_from_base_tests;

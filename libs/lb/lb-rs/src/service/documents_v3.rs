@@ -10,7 +10,9 @@ use uuid::Uuid;
 
 use crate::Lb;
 use crate::io::docs::LocalDocuments;
+use crate::io::documents::doc_journal::DocJournal;
 use crate::io::documents::doc_log::DocLog;
+use crate::io::documents::history::{self, DocHistory};
 use crate::io::documents::store::{chunk_path, read_chunk, write_chunk};
 use crate::io::server::Server;
 use crate::model::api::*;
@@ -18,8 +20,9 @@ use crate::model::crypto::{AESKey, DecryptedDocument};
 use crate::model::doc_entry::{DocEntry, after, from_last_snapshot, head};
 use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_like::FileLike;
-use crate::model::file_metadata::{DocumentHmac, FileType};
+use crate::model::file_metadata::{DocumentHmac, FileType, Owner};
 use crate::model::filename::DocumentType;
+use crate::model::meta::Meta;
 use crate::model::tree_like::TreeLike;
 use crate::model::validate;
 
@@ -39,7 +42,18 @@ async fn for_chunks<F: Future<Output = LbResult<()>>>(
 }
 
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
-    async fn v3_doc(&self, id: Uuid) -> LbResult<(Uuid, AESKey, DocumentType)> {
+    pub async fn is_v3(&self, id: Uuid) -> LbResult<bool> {
+        let tx = self.ro_tx().await;
+        let db = tx.db();
+        let tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
+        let id = match tree.find(&id)?.file_type() {
+            FileType::Document | FileType::Folder => id,
+            FileType::Link { target } => target,
+        };
+        Ok(matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. }))
+    }
+
+    pub(crate) async fn v3_doc(&self, id: Uuid) -> LbResult<(Uuid, AESKey, DocumentType)> {
         let tx = self.ro_tx().await;
         let db = tx.db();
         let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
@@ -60,7 +74,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         self.read_v3(id, &key)
     }
 
-    pub async fn safe_write_diff(
+    pub async fn safe_write_diff_v3(
         &self, id: Uuid, old_hmac: Option<DocumentHmac>, content: &[u8], origin: Option<Uuid>,
     ) -> LbResult<DocumentHmac> {
         let (id, key, _) = self.v3_doc(id).await?;
@@ -128,6 +142,54 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 result => return result,
             }
         }
+    }
+
+    pub(crate) async fn sync_v3_docs(&self) -> LbResult<()> {
+        let ids = {
+            let tx = self.ro_tx().await;
+            let db = tx.db();
+            let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
+            let mut ids = vec![];
+            for id in tree.ids() {
+                if matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. })
+                    && !tree.is_invisible_id(id)?
+                {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        stream::iter(ids)
+            .for_each_concurrent(CONCURRENT_REQUESTS, |id| async move {
+                if let Err(err) = self.sync_doc_v3(id).await {
+                    warn!("v3 sync of {id} failed: {err:?}");
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    pub async fn doc_history(&self, id: Uuid) -> LbResult<DocHistory> {
+        let account = self.get_account()?;
+        let (id, key, _) = self.v3_doc(id).await?;
+        let dir = self.doc_dir(id);
+        let journal = DocJournal::open(&dir)?;
+        if let Err(err) = self.fetch_chunks(id, &journal.pushed()).await {
+            debug!("v3 history of {id} is missing chunks: {err:?}");
+        }
+        let mut history = history::replay(&dir, &key, journal)?;
+        let tx = self.ro_tx().await;
+        for replayed in &mut history.entries {
+            let author = Owner(replayed.entry.version.public_key);
+            let public = author.0.serialize_compressed();
+            let short = public[1..5].iter().map(|byte| format!("{byte:02x}"));
+            replayed.name = match tx.db().pub_key_lookup.get(&author) {
+                _ if author.0 == account.public_key() => account.username.clone(),
+                Some(name) => name.clone(),
+                None => short.collect(),
+            };
+        }
+        Ok(history)
     }
 
     pub async fn follow_doc_events(&self) -> LbResult<()> {

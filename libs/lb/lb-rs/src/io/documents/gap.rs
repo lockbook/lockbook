@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::model::errors::{LbErrKind, LbResult};
 
 use super::diff::DiffOp;
@@ -22,6 +24,15 @@ impl<T: Copy + Default> Gap<T> {
 
     pub(super) fn len(&self) -> usize {
         self.buf.len() - (self.end - self.start)
+    }
+
+    pub fn slice(&self, range: Range<usize>) -> Vec<T> {
+        let at = |at| if at < self.start { at } else { at + self.end - self.start };
+        range.map(|index| self.buf[at(index)]).collect()
+    }
+
+    pub fn to_vec(&self) -> Vec<T> {
+        [&self.buf[..self.start], &self.buf[self.end..]].concat()
     }
 
     pub fn finish(mut self) -> Vec<T> {

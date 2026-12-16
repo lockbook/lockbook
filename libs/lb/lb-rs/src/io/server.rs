@@ -84,6 +84,16 @@ pub trait Server: Clone + MaybeSend + MaybeSync + 'static {
         Output = Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>>,
     > + MaybeSend;
 
+    fn doc_live(
+        &self, account: &Account, request: DocLiveRequest,
+    ) -> impl Future<
+        Output = Result<impl Stream<Item = LiveMessage> + MaybeSend, ApiError<DocLogError>>,
+    > + MaybeSend;
+
+    fn doc_signal(
+        &self, account: &Account, request: DocSignalRequest,
+    ) -> impl Future<Output = ApiResult<DocSignalRequest>> + MaybeSend;
+
     fn get_public_key(
         &self, account: &Account, request: GetPublicKeyRequest,
     ) -> impl Future<Output = ApiResult<GetPublicKeyRequest>> + MaybeSend;

@@ -247,7 +247,7 @@ async fn save_temp_file_contents<P: AsRef<Path>>(
 
     // held through the write, so a save still running sets the base the next one merges from
     let mut last_saved = base.lock().await;
-    write_merging(&lb, id, &last_saved, secret.clone()).await?;
+    write_merging(&lb, id, &last_saved, secret.clone(), true).await?;
     *last_saved = secret;
     Ok(())
 }

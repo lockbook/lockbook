@@ -187,6 +187,27 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         Ok(hmac)
     }
 
+    #[instrument(level = "debug", skip(self, content), err(Debug))]
+    pub async fn safe_write_diff(
+        &self, id: Uuid, old_hmac: Option<DocumentHmac>, content: &[u8], origin: Option<Uuid>,
+    ) -> LbResult<DocumentHmac> {
+        let v3 = {
+            let tx = self.ro_tx().await;
+            let db = tx.db();
+            let tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
+            let target = match tree.find(&id)?.file_type() {
+                FileType::Document | FileType::Folder => id,
+                FileType::Link { target } => target,
+            };
+            matches!(tree.find(&target)?.timestamped_value.value, Meta::V3 { .. })
+        };
+        if v3 {
+            self.safe_write_diff_v3(id, old_hmac, content, origin).await
+        } else {
+            self.safe_write(id, old_hmac, content, origin).await
+        }
+    }
+
     /// Writes `ours`, an edit of `base`, to a document that may have changed since `base` was
     /// read from it. Changes made since merge in as sync would merge them; where the document's
     /// type has no merge it's left untouched and this returns `ReReadRequired`. `ours` equal to
@@ -194,6 +215,19 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
     #[instrument(level = "debug", skip(self, base, ours), err(Debug))]
     pub async fn write_from_base(
         &self, id: Uuid, base: &[u8], ours: Vec<u8>, origin: Option<Uuid>,
+    ) -> LbResult<(Option<DocumentHmac>, bool)> {
+        self.write_from_base_as(id, base, ours, origin, false).await
+    }
+
+    #[instrument(level = "debug", skip(self, base, ours), err(Debug))]
+    pub async fn write_from_base_diff(
+        &self, id: Uuid, base: &[u8], ours: Vec<u8>, origin: Option<Uuid>,
+    ) -> LbResult<(Option<DocumentHmac>, bool)> {
+        self.write_from_base_as(id, base, ours, origin, true).await
+    }
+
+    async fn write_from_base_as(
+        &self, id: Uuid, base: &[u8], ours: Vec<u8>, origin: Option<Uuid>, diff: bool,
     ) -> LbResult<(Option<DocumentHmac>, bool)> {
         let name = self.get_file_by_id(id).await?.name;
         loop {
@@ -211,7 +245,12 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             } else {
                 &ours
             };
-            match self.safe_write(id, hmac, content, origin).await {
+            let written = if diff {
+                self.safe_write_diff(id, hmac, content, origin).await
+            } else {
+                self.safe_write(id, hmac, content, origin).await
+            };
+            match written {
                 Ok(hmac) => return Ok((Some(hmac), moved)),
                 // another process wrote between our read and write; merge with that too
                 Err(err) if err.kind == LbErrKind::ReReadRequired => continue,
