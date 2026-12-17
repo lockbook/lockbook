@@ -81,6 +81,10 @@ pub(super) fn verify(app: &Path, distribution: Distribution) -> CliResult<()> {
         .into());
     }
 
+    if sparkle {
+        super::sparkle::verify_settings(&info, std::env::var("SPARKLE_PUBLIC_KEY")?.trim())?;
+    }
+
     let extension = app.join(EXTENSION);
     check_entitlements(&extension, true, false)?;
     let provider = bundle_info(&extension, PROVIDER)?;
@@ -130,12 +134,13 @@ fn signing_identity(bundle: &Path, identifier: &str) -> CliResult<String> {
 
 fn run(tool: &str, options: &[&str], paths: &[&Path]) -> CliResult<()> {
     Command::new(tool)
+        .env_remove("SPARKLE_PRIVATE_KEY")
         .args(options)
         .args(paths)
         .assert_success()
 }
 
-fn create_image(app: &Path, dmg: &Path) -> CliResult<()> {
+pub fn create_image(app: &Path, dmg: &Path) -> CliResult<()> {
     let stage = tempfile::tempdir()?;
     run("ditto", &[], &[app, &stage.path().join("Lockbook.app")])?;
     run("ln", &["-s", "/Applications"], &[&stage.path().join("Applications")])?;
@@ -144,6 +149,17 @@ fn create_image(app: &Path, dmg: &Path) -> CliResult<()> {
         &["create", "-volname", "Lockbook", "-fs", "APFS", "-format", "ULFO", "-srcfolder"],
         &[stage.path(), dmg],
     )
+}
+
+pub fn with_mounted_dmg<T>(
+    dmg: &Path, inspect: impl FnOnce(&Path) -> CliResult<T>,
+) -> CliResult<T> {
+    let tmp = tempfile::tempdir()?;
+    let mount = tmp.path().join("volume");
+    run("hdiutil", &["attach", "-readonly", "-nobrowse", "-mountpoint"], &[&mount, dmg])?;
+    let result = inspect(&mount);
+    run("hdiutil", &["detach"], &[&mount])?;
+    result
 }
 
 pub(super) fn package() -> CliResult<()> {
@@ -159,59 +175,25 @@ pub(super) fn package() -> CliResult<()> {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
-#[ignore = "requires the Store archive, macOS workspace and pinned Sparkle tools"]
+#[ignore = "requires the Store archive and standalone DMG from the Mac build"]
 fn standalone_install() -> CliResult<()> {
-    use super::{archive_command, sparkle};
-
-    let root = crate::places::root();
-    let store = root
-        .join(BUILD)
-        .join("Lockbook-macOS.xcarchive")
-        .join(APP_IN_ARCHIVE);
+    let build = crate::places::root().join(BUILD);
+    let store = build.join("Lockbook-macOS.xcarchive").join(APP_IN_ARCHIVE);
     verify(&store, Distribution::Store)?;
 
-    // Keep the downloadable CI archive and its dSYMs free of Sparkle.
     let tmp = tempfile::tempdir()?;
-    let archive = tmp.path().join("Direct.xcarchive");
-    let info = tmp.path().join("Info.plist");
-    let apple = root.join("clients/apple");
-    let (_, public) = sparkle::keypair();
-    sparkle::write_info_plist(&apple.join("Info.plist"), &info, &public)?;
-    archive_command(Distribution::Direct, &archive)
-        .current_dir(&root)
-        .args(["-skipPackageUpdates", "CODE_SIGNING_ALLOWED=NO"])
-        .arg(format!("LB_INFO_Direct={}", info.display()))
-        .assert_success()?;
-
-    let direct = archive.join(APP_IN_ARCHIVE);
-    // Xcode strips headers from the embedded framework. Re-sign that copy
-    // and the extension before signing the enclosing app, all ad hoc.
-    run("codesign", &["-fs", "-"], &[&direct.join("Contents/Frameworks/Sparkle.framework")])?;
-    for (bundle, entitlements) in [
-        (&direct.join(EXTENSION), "FileProvider/FileProvider.entitlements"),
-        (&direct, "macOS-Direct.entitlements"),
-    ] {
-        run("codesign", &["-fs", "-", "--entitlements"], &[&apple.join(entitlements), bundle])?;
-    }
-    let dmg = tmp.path().join(DMG);
-    create_image(&direct, &dmg)?;
     let installed = tmp.path().join("Applications/Lockbook.app");
     run("ditto", &[], &[&store, &installed])?;
-    let mount = tmp.path().join("volume");
-    run("hdiutil", &["attach", "-readonly", "-nobrowse", "-mountpoint"], &[&mount, &dmg])?;
-    let replace = || -> CliResult<()> {
+    with_mounted_dmg(&build.join(DMG), |mount| {
         if fs::read_link(mount.join("Applications"))? != Path::new("/Applications") {
             return Err("Unexpected Applications symlink in the DMG".into());
         }
         fs::rename(&installed, tmp.path().join("old.app"))?;
         run("ditto", &[], &[&mount.join("Lockbook.app"), &installed])
-    };
-    // Always detach, including when the link check or replacement failed.
-    replace().and(run("hdiutil", &["detach"], &[&mount]))?;
+    })?;
     verify(&installed, Distribution::Direct)?;
-    assert_eq!(bundle_info(&installed, APP)?["SUPublicEDKey"].as_string(), Some(public.as_str()));
     run("codesign", &["--verify", "--deep", "--strict"], &[&installed])?;
-    run("git", &["diff", "--no-index", "--quiet"], &[&direct, &installed])
+    run("git", &["diff", "--no-index", "--quiet"], &[&build.join("Lockbook.app"), &installed])
 }
 
 #[test]

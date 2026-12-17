@@ -1,6 +1,6 @@
 //! Keep historical URLs pinned to their release tags. Asking generate_appcast to
 //! merge the old feed would rewrite them to the current tag and staging filenames.
-use super::{APPCAST, ARCHIVE, archive_version, download, sparkle};
+use super::{APPCAST, DMG, archive_version, download, sparkle};
 use cli_rs::cli_error::CliResult;
 use roxmltree::{Document, Node};
 use std::collections::HashMap;
@@ -95,12 +95,12 @@ fn previous_archive(
     {
         return Err("Build number and release tag must both increase".into());
     }
-    let url = format!("{RELEASES}/{prior_tag}/{ARCHIVE}");
+    let url = format!("{RELEASES}/{prior_tag}/{DMG}");
     let file = enclosure(latest)?;
     if file.attribute("url") != Some(url.as_str()) {
         return Err("Unexpected previous release URL".into());
     }
-    let name = format!("previous-{prior}.zip");
+    let name = format!("previous-{prior}.dmg");
     let path = stage.join(&name);
     if mode == Mode::Local {
         fs::hard_link(dir.join(name), &path)?;
@@ -111,7 +111,7 @@ fn previous_archive(
 }
 
 pub(super) fn generate(dir: &Path, tag: &str, mode: Mode, key: &str) -> CliResult<()> {
-    let version = archive_version(&dir.join(ARCHIVE), tag)?;
+    let version = archive_version(&dir.join(DMG), tag)?;
     number::<2>(&version)?;
     number::<3>(tag)?;
     let tmp = tempfile::tempdir_in(dir)?;
@@ -140,7 +140,7 @@ pub(super) fn generate(dir: &Path, tag: &str, mode: Mode, key: &str) -> CliResul
         previous_archive(dir, stage, latest, &version, tag, mode, key)?;
     }
 
-    fs::hard_link(dir.join(ARCHIVE), stage.join(ARCHIVE))?;
+    fs::hard_link(dir.join(DMG), stage.join(DMG))?;
     let prefix = format!("{RELEASES}/{tag}/");
     sparkle(
         "generate_appcast",
@@ -164,11 +164,11 @@ pub(super) fn generate(dir: &Path, tag: &str, mode: Mode, key: &str) -> CliResul
     let full = enclosure(item)?;
     if field(item, "version") != Some(&version)
         || field(item, "shortVersionString") != Some(tag)
-        || full.attribute("url") != Some(format!("{prefix}{ARCHIVE}").as_str())
+        || full.attribute("url") != Some(format!("{prefix}{DMG}").as_str())
     {
         return Err("Generated feed does not match this release".into());
     }
-    verify_archive(&dir.join(ARCHIVE), full, key)?;
+    verify_archive(&dir.join(DMG), full, key)?;
 
     let mut deltas = Vec::new();
     for delta in item

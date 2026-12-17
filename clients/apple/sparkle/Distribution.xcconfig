@@ -1,19 +1,12 @@
 // Only the main app's macOS Release build selects a distribution.
-// Developer ID profiles cannot carry Private Cloud Compute. Both the CI ZIP
-// and the standalone release use the same unsandboxed, PCC-free entitlements.
 LB_DISTRIBUTION = Store
 LB_ENTITLEMENTS_Store = macOS-Release.entitlements
 LB_ENTITLEMENTS_Direct = macOS-Direct.entitlements
-LB_ENTITLEMENTS_CI = $(LB_ENTITLEMENTS_Direct)
-LB_FLAGS_CI = LOCKBOOK_DIRECT
-LB_FLAGS_Direct = LOCKBOOK_DIRECT LOCKBOOK_SPARKLE
+LB_FLAGS_Direct = LOCKBOOK_DIRECT
 
-// CI downloads must work without Sparkle keys or the production update feed.
 LB_INFO_Store = Info.plist
-LB_INFO_CI = $(LB_INFO_Store)
 LB_INFO_Direct = build/Sparkle/Info.plist
 LB_EXCLUDE_Store = Sparkle.framework Sparkle-LICENSE.txt
-LB_EXCLUDE_CI = $(LB_EXCLUDE_Store)
 LB_FRAMEWORKS_Direct = "$(SRCROOT)/build/Sparkle"
 
 INFOPLIST_FILE = Info.plist

@@ -3,6 +3,8 @@ use super::*;
 #[test]
 fn update_settings_track_the_latest_signed_feed() {
     let settings = update_settings("test");
+    verify_settings(&settings, "test").unwrap();
+    assert!(verify_settings(&settings, "wrong").is_err());
     assert_eq!(FEED, "https://github.com/lockbook/lockbook/releases/latest/download/appcast.xml");
     assert_eq!(settings["SUFeedURL"].as_string(), Some(FEED));
     for flag in [
@@ -23,9 +25,19 @@ mod macos {
     use std::{fs, path::Path, process::Command};
 
     const NOTES: &str = "Checks < and > & text including ]]>";
-    const PREVIOUS: &str = "previous-20261201.121212.zip";
+    const PREVIOUS: &str = "previous-20261201.121212.dmg";
     const DOWNLOAD: &str = "https://github.com/lockbook/lockbook/releases/download";
     const NS: &str = "http://www.andymatuschak.org/xml-namespaces/sparkle";
+
+    fn keypair() -> (String, String) {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let mut seed = [0; 32];
+        SystemRandom::new().fill(&mut seed).unwrap();
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        (BASE64_STANDARD.encode(seed), BASE64_STANDARD.encode(pair.public_key()))
+    }
 
     fn fixture(root: &Path, public: &str, tag: &str, day: u8, automatic: bool) -> CliResult<()> {
         let tmp = tempfile::tempdir_in(root)?;
@@ -54,11 +66,7 @@ mod macos {
             .args(["-fs", "-"])
             .arg(&app)
             .assert_success()?;
-        Command::new("ditto")
-            .args(["-ck", "--keepParent"])
-            .arg(app)
-            .arg(root.join(ARCHIVE))
-            .assert_success()
+        packaging::create_image(&app, &root.join(DMG))
     }
 
     fn flip_last_byte(path: &Path) -> CliResult<()> {
@@ -79,9 +87,9 @@ mod macos {
         fs::write(root.join("notes.txt"), NOTES)?;
         fixture(root, &public, "26.12.1", 1, true)?;
         generate(root, "26.12.1", Mode::Bootstrap, &key)?;
-        fs::hard_link(root.join(ARCHIVE), &previous)?;
+        fs::hard_link(root.join(DMG), &previous)?;
         assert!(generate(root, "26.12.1", Mode::Local, &key).is_err());
-        fs::remove_file(root.join(ARCHIVE))?;
+        fs::remove_file(root.join(DMG))?;
         fixture(root, &public, "26.12.2", 2, true)?;
 
         let first = fs::read_to_string(&feed)?;
@@ -111,7 +119,10 @@ mod macos {
                 .children()
                 .find(|n| n.has_tag_name("enclosure"))
                 .unwrap();
-            assert_eq!(enclosure.attribute("url").unwrap(), format!("{DOWNLOAD}/{tag}/{ARCHIVE}"));
+            assert_eq!(
+                enclosure.attribute("url").unwrap(),
+                format!("{DOWNLOAD}/{tag}/lockbook-macos.dmg")
+            );
         }
         let deltas = latest
             .children()
@@ -132,11 +143,13 @@ mod macos {
         assert!(verify_archive(&patch, delta, &key).is_err());
         flip_last_byte(&patch)?;
 
-        for (archive, folder) in [(PREVIOUS, "before"), (ARCHIVE, "after")] {
-            Command::new("ditto")
-                .current_dir(root)
-                .args(["-xk", archive, folder])
-                .assert_success()?;
+        for (archive, folder) in [(PREVIOUS, "before"), (DMG, "after")] {
+            packaging::with_mounted_dmg(&root.join(archive), |mount| {
+                Command::new("ditto")
+                    .arg(mount.join("Lockbook.app"))
+                    .arg(root.join(folder).join("Lockbook.app"))
+                    .assert_success()
+            })?;
         }
         Command::new(sdk().join("bin/BinaryDelta"))
             .current_dir(root)
@@ -161,14 +174,14 @@ mod macos {
         fs::write(root.join("notes.txt"), NOTES)?;
         fixture(root, &public, "26.12.1", 1, false)?;
         assert!(generate(root, "26.12.1", Mode::Bootstrap, &key).is_err());
-        fs::remove_file(root.join(ARCHIVE))?;
+        fs::remove_file(root.join(DMG))?;
         fixture(root, &public, "26.12.1", 1, true)?;
         assert!(generate(root, "26.12.2", Mode::Bootstrap, &key).is_err());
         assert!(generate(root, "26.12.1", Mode::Bootstrap, &keypair().0).is_err());
         assert!(!root.join("appcast.xml").exists());
 
         generate(root, "26.12.1", Mode::Bootstrap, &key)?;
-        fs::rename(root.join(ARCHIVE), root.join(PREVIOUS))?;
+        fs::rename(root.join(DMG), root.join(PREVIOUS))?;
         fixture(root, &public, "26.11.30", 2, true)?;
         assert!(generate(root, "26.11.30", Mode::Local, &key).is_err());
         Ok(())

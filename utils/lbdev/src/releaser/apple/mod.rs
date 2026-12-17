@@ -40,9 +40,9 @@ pub fn release() -> CliResult<()> {
     apple_ws_all()?;
     clean_build_dir();
     ios::release(false)?;
-    mac::app_store(false)?;
+    mac::app_store()?;
     app_store::submit_for_review()?;
-    mac::standalone(false)?;
+    mac::standalone()?;
     fs::write(Path::new(BUILD).join("notes.txt"), release.body.unwrap_or_default())?;
     Ok(())
 }
@@ -67,7 +67,6 @@ pub fn upload() -> CliResult<()> {
         upload(name, "application/zip")?;
     }
     upload(mac::DMG, "application/x-apple-diskimage")?;
-    upload(mac::ZIP, "application/zip")?;
     for entry in fs::read_dir(build)? {
         let name = entry?.file_name();
         if let Some(delta) = name.to_str().filter(|s| s.ends_with(".delta")) {

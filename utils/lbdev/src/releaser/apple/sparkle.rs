@@ -1,5 +1,8 @@
 //! Prepare the standalone app and sign updates with the pinned Sparkle tools.
-use super::{BUILD, mac::ZIP as ARCHIVE};
+use super::{
+    BUILD,
+    mac::{DMG, packaging},
+};
 use crate::releaser::utils::{lb_version, sha_file};
 use crate::utils::CommandRunner;
 use base64::prelude::{BASE64_STANDARD, Engine};
@@ -7,7 +10,7 @@ use cli_rs::cli_error::CliResult;
 use plist::{Dictionary, Value};
 use std::env;
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -107,41 +110,29 @@ pub fn prepare(require_key: bool) -> CliResult<()> {
         return Err("Set SPARKLE_PUBLIC_KEY to the public key from Sparkle's generate_keys".into());
     }
     prepare_tools()?;
-    write_info_plist(Path::new("clients/apple/Info.plist"), &sdk().join("Info.plist"), key.trim())
-}
-
-pub(super) fn write_info_plist(source: &Path, dest: &Path, public_key: &str) -> CliResult<()> {
-    let mut info: Dictionary = plist::from_file(source)?;
-    info.extend(update_settings(public_key));
-    plist::to_file_xml(dest, &info)?;
+    let mut info: Dictionary = plist::from_file("clients/apple/Info.plist")?;
+    info.extend(update_settings(key.trim()));
+    plist::to_file_xml(sdk().join("Info.plist"), &info)?;
     Ok(())
 }
 
-#[cfg(all(test, target_os = "macos"))]
-pub(super) fn keypair() -> (String, String) {
-    use ring::rand::{SecureRandom, SystemRandom};
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-
-    let mut seed = [0; 32];
-    SystemRandom::new().fill(&mut seed).unwrap();
-    let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-    (BASE64_STANDARD.encode(seed), BASE64_STANDARD.encode(pair.public_key()))
-}
-
 fn archive_version(path: &Path, tag: &str) -> CliResult<String> {
-    let mut archive = zip::ZipArchive::new(File::open(path)?)?;
-    let mut bytes = Vec::new();
-    archive
-        .by_name("Lockbook.app/Contents/Info.plist")?
-        .read_to_end(&mut bytes)?;
-    let info: Dictionary = plist::from_reader(Cursor::new(bytes))?;
+    let info: Dictionary = packaging::with_mounted_dmg(path, |mount| {
+        Ok(plist::from_file(mount.join("Lockbook.app/Contents/Info.plist"))?)
+    })?;
     let string = |field| info.get(field).and_then(Value::as_string);
     if string("CFBundleIdentifier") != Some("app.lockbook")
         || string("CFBundleShortVersionString") != Some(tag)
     {
         return Err("Archive does not match the Lockbook release tag".into());
     }
-    let public = string("SUPublicEDKey").unwrap_or_default();
+    verify_settings(&info, string("SUPublicEDKey").unwrap_or_default())?;
+    Ok(string("CFBundleVersion")
+        .ok_or("Missing CFBundleVersion")?
+        .to_owned())
+}
+
+pub(super) fn verify_settings(info: &Dictionary, public: &str) -> CliResult<()> {
     if public.is_empty()
         || info
             .get("SUAllowsAutomaticUpdates")
@@ -152,9 +143,7 @@ fn archive_version(path: &Path, tag: &str) -> CliResult<String> {
     {
         return Err("Expected a direct Lockbook build with automatic signed updates enabled".into());
     }
-    Ok(string("CFBundleVersion")
-        .ok_or("Missing CFBundleVersion")?
-        .to_owned())
+    Ok(())
 }
 
 // Only the signing process reads the secret. Keep it out of arguments and logs.

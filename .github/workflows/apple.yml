@@ -27,6 +27,7 @@ jobs:
       APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
       APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
       MAC_MINI_LOGIN_KEYCHAIN: ${{ secrets.MAC_MINI_LOGIN_KEYCHAIN }}
+      SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
     steps:
     - uses: actions/checkout@v4
     - name: Configure PATH
@@ -40,7 +41,6 @@ jobs:
       if: ${{ inputs.release }}
       env:
         GITHUB_TOKEN: ${{ github.token }}
-        SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
       run: cargo r -p lbdev releaser apple all
     - name: Sign the direct Mac release
       if: inputs.release
@@ -72,9 +72,19 @@ jobs:
         name: lockbook-ios-dsyms
         path: clients/apple/build/Lockbook-iOS.xcarchive/dSYMs
         if-no-files-found: error
-    - name: deploy macOS
+    - name: Deploy to the Mac App Store and build the standalone DMG
       if: ${{ !inputs.release }}
       run: cargo r -p lbdev releaser apple mac-app-store
+    - name: Test standalone installation and Sparkle updates
+      if: ${{ !inputs.release }}
+      run: cargo test --locked --offline -p lbdev 'releaser::apple::' -- --ignored
+    - name: Upload standalone Mac DMG
+      if: ${{ !inputs.release }}
+      uses: actions/upload-artifact@v7
+      with:
+        archive: false
+        path: clients/apple/build/lockbook-macos.dmg
+        if-no-files-found: error
     - name: Upload macOS dSYMs
       uses: actions/upload-artifact@v4
       with:
@@ -94,13 +104,6 @@ jobs:
     - name: build desktop
       if: ${{ !inputs.release }}
       run: cargo build -p lockbook-desktop --release
-    - name: Upload macOS app
-      if: ${{ !inputs.release }}
-      uses: actions/upload-artifact@v4
-      with:
-        name: lockbook-macos
-        path: clients/apple/build/lockbook-macos.app.zip
-        if-no-files-found: error
     - name: Upload macOS CLI
       if: ${{ !inputs.release }}
       uses: actions/upload-artifact@v4
@@ -113,8 +116,3 @@ jobs:
       with:
         name: lockbook-winit-macos
         path: target/release/lockbook-desktop
-    - name: Test standalone installation and Sparkle updates
-      if: ${{ !inputs.release }}
-      run: |
-        target/debug/lbdev releaser apple prepare-sparkle
-        cargo test --locked --offline -p lbdev 'releaser::apple::' -- --ignored
