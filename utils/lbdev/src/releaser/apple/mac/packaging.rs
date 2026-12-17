@@ -5,7 +5,6 @@ use crate::utils::CommandRunner;
 use cli_rs::cli_error::CliResult;
 use plist::{Dictionary, Value};
 use regex::Regex;
-#[cfg(all(test, target_os = "macos"))]
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -144,6 +143,10 @@ pub fn create_image(app: &Path, dmg: &Path) -> CliResult<()> {
     let stage = tempfile::tempdir()?;
     run("ditto", &[], &[app, &stage.path().join("Lockbook.app")])?;
     run("ln", &["-s", "/Applications"], &[&stage.path().join("Applications")])?;
+    // Finder's 560 × 280 layout centers 108 pt icons at (136, 118) and (424, 118).
+    let assets = crate::places::apple_dir().join("sparkle/dmg");
+    fs::copy(assets.join("layout.dsstore"), stage.path().join(".DS_Store"))?;
+    fs::copy(assets.join("background.tiff"), stage.path().join(".background.tiff"))?;
     run(
         "hdiutil",
         &["create", "-volname", "Lockbook", "-fs", "APFS", "-format", "ULFO", "-srcfolder"],
@@ -185,6 +188,9 @@ fn standalone_install() -> CliResult<()> {
     let installed = tmp.path().join("Applications/Lockbook.app");
     run("ditto", &[], &[&store, &installed])?;
     with_mounted_dmg(&build.join(DMG), |mount| {
+        if !mount.join(".DS_Store").is_file() || !mount.join(".background.tiff").is_file() {
+            return Err("Missing Finder layout or background in the DMG".into());
+        }
         if fs::read_link(mount.join("Applications"))? != Path::new("/Applications") {
             return Err("Unexpected Applications symlink in the DMG".into());
         }
