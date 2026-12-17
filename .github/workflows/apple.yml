@@ -37,9 +37,6 @@ jobs:
         GITHUB_TOKEN: ${{ github.token }}
         SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
       run: cargo r -p lbdev releaser apple all
-    - name: Verify the direct app and test the feed generator
-      if: inputs.release
-      run: cargo test --locked -p lbdev 'releaser::' -- --include-ignored --skip ad_hoc_install
     - name: Sign the direct Mac release
       if: inputs.release
       env:
@@ -112,3 +109,8 @@ jobs:
       with:
         name: lockbook-winit-macos
         path: target/release/lockbook-desktop
+    - name: Test standalone installation and Sparkle updates
+      if: ${{ !inputs.release }}
+      run: |
+        target/debug/lbdev releaser apple prepare-sparkle
+        cargo test --locked --offline -p lbdev 'releaser::apple::' -- --ignored

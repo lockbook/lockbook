@@ -45,36 +45,41 @@ pub fn standalone(clean_and_build: bool) -> CliResult<()> {
     notarize(DMG, DMG)
 }
 
-// Select the archive and export method together. Xcode cannot remove PCC
-// from a Store archive when re-signing it for Developer ID.
-fn archive_and_export(distribution: Distribution) -> CliResult<()> {
+fn archive_command(distribution: Distribution, path: &Path) -> Command {
     let channel = match distribution {
         Distribution::Store => "Store",
         Distribution::Ci => "CI",
         Distribution::Direct => "Direct",
     };
+    let mut cmd = Command::new("xcodebuild");
+    cmd.args([
+        "-workspace",
+        "clients/apple/lockbook.xcworkspace",
+        "-scheme",
+        "Lockbook",
+        "-destination",
+        "generic/platform=macOS",
+        "-configuration",
+        "Release",
+        "-archivePath",
+    ])
+    .arg(path)
+    .arg("archive")
+    .arg(format!("LB_DISTRIBUTION={channel}"))
+    .arg(format!("CURRENT_PROJECT_VERSION={}", build_number()));
+    cmd
+}
+
+// Select the archive and export method together. Xcode cannot remove PCC
+// from a Store archive when re-signing it for Developer ID.
+fn archive_and_export(distribution: Distribution) -> CliResult<()> {
     let (name, options) = match distribution {
         Distribution::Store => ("macOS", "exportOptions.plist"),
         Distribution::Ci | Distribution::Direct => ("Direct", "exportOptionsGHApp.plist"),
     };
     let path = format!("{BUILD}/Lockbook-{name}.xcarchive");
-    Command::new("xcodebuild")
-        .args([
-            "-allowProvisioningUpdates",
-            "-workspace",
-            "clients/apple/lockbook.xcworkspace",
-            "-scheme",
-            "Lockbook",
-            "-destination",
-            "generic/platform=macOS",
-            "-configuration",
-            "Release",
-            "-archivePath",
-            &path,
-            "archive",
-        ])
-        .arg(format!("LB_DISTRIBUTION={channel}"))
-        .arg(format!("CURRENT_PROJECT_VERSION={}", build_number()))
+    archive_command(distribution, Path::new(&path))
+        .arg("-allowProvisioningUpdates")
         .assert_success()?;
 
     packaging::verify(&Path::new(&path).join(APP_IN_ARCHIVE), distribution)?;

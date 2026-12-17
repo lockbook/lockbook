@@ -159,21 +159,46 @@ pub(super) fn package() -> CliResult<()> {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
-#[ignore = "requires an exported standalone app and a stapled DMG"]
-fn release_install() -> CliResult<()> {
-    let build = crate::places::root().join(BUILD);
-    check_install(&build, &build.join("Lockbook.app"), &build.join(DMG))
-}
+#[ignore = "requires the Store archive, macOS workspace and pinned Sparkle tools"]
+fn standalone_install() -> CliResult<()> {
+    use super::{archive_command, sparkle};
 
-#[cfg(all(test, target_os = "macos"))]
-fn check_install(build: &Path, direct: &Path, dmg: &Path) -> CliResult<()> {
-    let store = build.join("Lockbook-macOS.xcarchive").join(APP_IN_ARCHIVE);
+    let root = crate::places::root();
+    let store = root
+        .join(BUILD)
+        .join("Lockbook-macOS.xcarchive")
+        .join(APP_IN_ARCHIVE);
     verify(&store, Distribution::Store)?;
+
+    // Keep the downloadable CI archive and its dSYMs free of Sparkle.
     let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("Direct.xcarchive");
+    let info = tmp.path().join("Info.plist");
+    let apple = root.join("clients/apple");
+    let (_, public) = sparkle::keypair();
+    sparkle::write_info_plist(&apple.join("Info.plist"), &info, &public)?;
+    archive_command(Distribution::Direct, &archive)
+        .current_dir(&root)
+        .args(["-skipPackageUpdates", "CODE_SIGNING_ALLOWED=NO"])
+        .arg(format!("LB_INFO_Direct={}", info.display()))
+        .assert_success()?;
+
+    let direct = archive.join(APP_IN_ARCHIVE);
+    // Xcode strips headers from the embedded framework. Re-sign that copy
+    // and the extension before signing the enclosing app, all ad hoc.
+    run("codesign", &["-fs", "-"], &[&direct.join("Contents/Frameworks/Sparkle.framework")])?;
+    for (bundle, entitlements) in [
+        (&direct.join(EXTENSION), "FileProvider/FileProvider.entitlements"),
+        (&direct, "macOS-Direct.entitlements"),
+    ] {
+        run("codesign", &["-fs", "-", "--entitlements"], &[&apple.join(entitlements), bundle])?;
+    }
+    let dmg = tmp.path().join(DMG);
+    create_image(&direct, &dmg)?;
     let installed = tmp.path().join("Applications/Lockbook.app");
     run("ditto", &[], &[&store, &installed])?;
     let mount = tmp.path().join("volume");
-    run("hdiutil", &["attach", "-readonly", "-nobrowse", "-mountpoint"], &[&mount, dmg])?;
+    run("hdiutil", &["attach", "-readonly", "-nobrowse", "-mountpoint"], &[&mount, &dmg])?;
     let replace = || -> CliResult<()> {
         if fs::read_link(mount.join("Applications"))? != Path::new("/Applications") {
             return Err("Unexpected Applications symlink in the DMG".into());
@@ -184,8 +209,9 @@ fn check_install(build: &Path, direct: &Path, dmg: &Path) -> CliResult<()> {
     // Always detach, including when the link check or replacement failed.
     replace().and(run("hdiutil", &["detach"], &[&mount]))?;
     verify(&installed, Distribution::Direct)?;
+    assert_eq!(bundle_info(&installed, APP)?["SUPublicEDKey"].as_string(), Some(public.as_str()));
     run("codesign", &["--verify", "--deep", "--strict"], &[&installed])?;
-    run("git", &["diff", "--no-index", "--quiet"], &[direct, &installed])
+    run("git", &["diff", "--no-index", "--quiet"], &[&direct, &installed])
 }
 
 #[test]
@@ -203,16 +229,4 @@ fn distribution_entitlements() {
         entitlements.insert(PCC.into(), Value::Boolean(false));
         assert!(validate(&entitlements, sandboxed, pcc).is_err());
     }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-#[ignore = "requires ad hoc signed Store and Direct archives in clients/apple/build"]
-fn ad_hoc_install() {
-    let build = crate::places::root().join(BUILD);
-    let direct = build.join("Lockbook-Direct.xcarchive").join(APP_IN_ARCHIVE);
-    let tmp = tempfile::tempdir().unwrap();
-    let dmg = tmp.path().join(DMG);
-    create_image(&direct, &dmg).unwrap();
-    check_install(&build, &direct, &dmg).unwrap();
 }

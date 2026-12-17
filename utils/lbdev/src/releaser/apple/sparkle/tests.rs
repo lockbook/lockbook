@@ -20,9 +20,6 @@ fn update_settings_track_the_latest_signed_feed() {
 mod macos {
     use super::*;
     use crate::utils::CommandRunner;
-    use base64::prelude::{BASE64_STANDARD, Engine};
-    use ring::rand::{SecureRandom, SystemRandom};
-    use ring::signature::{Ed25519KeyPair, KeyPair};
     use sha2::{Digest, Sha256};
     use std::{fs, path::Path, process::Command};
 
@@ -30,13 +27,6 @@ mod macos {
     const PREVIOUS: &str = "previous-20261201.121212.zip";
     const DOWNLOAD: &str = "https://github.com/lockbook/lockbook/releases/download";
     const NS: &str = "http://www.andymatuschak.org/xml-namespaces/sparkle";
-
-    fn keypair() -> (String, String) {
-        let mut seed = [0; 32];
-        SystemRandom::new().fill(&mut seed).unwrap();
-        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-        (BASE64_STANDARD.encode(seed), BASE64_STANDARD.encode(pair.public_key()))
-    }
 
     fn fixture(root: &Path, public: &str, tag: &str, day: u8, automatic: bool) -> CliResult<()> {
         let tmp = tempfile::tempdir_in(root)?;

@@ -106,10 +106,25 @@ pub fn prepare(require_key: bool) -> CliResult<()> {
         return Err("Set SPARKLE_PUBLIC_KEY to the public key from Sparkle's generate_keys".into());
     }
     prepare_tools()?;
-    let mut info: Dictionary = plist::from_file("clients/apple/Info.plist")?;
-    info.extend(update_settings(key.trim()));
-    plist::to_file_xml(sdk().join("Info.plist"), &info)?;
+    write_info_plist(Path::new("clients/apple/Info.plist"), &sdk().join("Info.plist"), key.trim())
+}
+
+pub(super) fn write_info_plist(source: &Path, dest: &Path, public_key: &str) -> CliResult<()> {
+    let mut info: Dictionary = plist::from_file(source)?;
+    info.extend(update_settings(public_key));
+    plist::to_file_xml(dest, &info)?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn keypair() -> (String, String) {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let mut seed = [0; 32];
+    SystemRandom::new().fill(&mut seed).unwrap();
+    let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    (BASE64_STANDARD.encode(seed), BASE64_STANDARD.encode(pair.public_key()))
 }
 
 fn archive_version(path: &Path, tag: &str) -> CliResult<String> {
