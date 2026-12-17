@@ -40,7 +40,11 @@ struct OpenLbLinkModifier: ViewModifier {
     private func open(_ url: URL) {
         if url.scheme == "lb" {
             if url.host() == Self.sharedFilesHost {
+                // The share extension is iOS-only. Never import paths supplied
+                // by an external URL with the unsandboxed app's privileges.
+                #if !LOCKBOOK_DIRECT
                 importSharedFiles(url)
+                #endif
                 return
             }
 

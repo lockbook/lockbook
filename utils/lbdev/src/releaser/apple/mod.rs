@@ -22,17 +22,21 @@ pub fn release() -> CliResult<()> {
     apple_ws_all()?;
     clean_build_dir();
     ios::release(false)?;
-    mac::release(false, true, true)?;
-    upload_dsyms()?;
+    mac::app_store(false)?;
+    prepare_github_release()?;
     app_store::submit_for_review()?;
-    Ok(())
+    mac::standalone(false)
 }
 
-fn upload_dsyms() -> CliResult<()> {
+fn prepare_github_release() -> CliResult<()> {
     let client = ReleaseClient::new(Github::env().0).unwrap();
     let release = client
         .get_release_by_tag_name(&lb_repo(), &lb_version())
         .unwrap();
+
+    // The signing step reuses this release without giving the build the Sparkle private key.
+    fs::write("clients/apple/build/tag.txt", release.tag_name)?;
+    fs::write("clients/apple/build/notes.txt", release.body.unwrap_or_default())?;
 
     for (platform, name) in
         [("iOS", "lockbook-ios-dsyms.zip"), ("macOS", "lockbook-macos-dsyms.zip")]
