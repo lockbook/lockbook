@@ -42,7 +42,7 @@ struct UpgradeAccountView: View {
                     }
                     .padding(8)
                 }
-                Text("You pay on Stripe’s page in your browser. Cancel anytime.")
+                Text("Pay on Stripe’s page in your browser. Cancel anytime.")
                     .foregroundStyle(.secondary)
                 if stage == .failed {
                     Text("Couldn’t open Stripe Checkout. Please try again.").foregroundStyle(.red)
