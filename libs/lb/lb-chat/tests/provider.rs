@@ -47,12 +47,22 @@ fn a_turn_resolves_its_model_and_effort() {
         {\"data\":[{\"id\":\"new-2\"},{\"id\":\"new-1\"},\
         {\"id\":\"m\",\"capabilities\":{\"effort\":{\"low\":{\"supported\":true},\"high\":{\"supported\":true}}}}]}";
     let lb = account();
-    assert!(
-        Provider::resolve(&lb, None, None)
-            .unwrap_err()
-            .contains("needs an Anthropic API key")
-    );
-    assert!(Provider::offered(&lb).is_none());
+    assert!(Provider::keyed(&lb).is_none());
+    let apples = lb_chat::apple::models();
+    match apples.first() {
+        Some(apple) => {
+            assert_eq!(Provider::resolve(&lb, None, None).unwrap().model, apple.id);
+            assert_eq!(Provider::offered(&lb).unwrap().len(), apples.len());
+        }
+        None => {
+            assert!(
+                Provider::resolve(&lb, None, None)
+                    .unwrap_err()
+                    .contains("needs an Anthropic API key")
+            );
+            assert!(Provider::offered(&lb).is_none());
+        }
+    }
     let file =
         json!({ "kind": "anthropic", "base_url": serve(LISTING), "model": "m", "api_key": "k" });
     write(&lb, "/.agent/providers/anthropic.json", &file.to_string());
@@ -67,7 +77,8 @@ fn a_turn_resolves_its_model_and_effort() {
 
     let offered = Provider::offered(&lb).unwrap();
     let ids: Vec<&str> = offered.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["m", "new-2"]);
+    assert_eq!(ids[..2], ["m", "new-2"]);
+    assert_eq!(ids.len(), 2 + apples.len());
     assert_eq!(offered[0].efforts, ["low", "high"]);
 }
 
