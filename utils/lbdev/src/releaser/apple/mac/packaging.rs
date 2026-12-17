@@ -207,24 +207,6 @@ fn distribution_entitlements() {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
-#[ignore = "requires the Swift toolchain"]
-fn data_directories() -> CliResult<()> {
-    let tmp = tempfile::tempdir()?;
-    let test = tmp.path().join("test_data_directory");
-    for flags in [None, Some("-DLOCKBOOK_DIRECT")] {
-        Command::new("swiftc")
-            .current_dir(crate::places::apple_dir())
-            .args(flags)
-            .args(["App/State/MacDataDirectory.swift", "sparkle/test_data_directory.swift", "-o"])
-            .arg(&test)
-            .assert_success()?;
-        Command::new(&test).assert_success()?;
-    }
-    Ok(())
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
 #[ignore = "requires ad hoc signed Store and Direct archives in clients/apple/build"]
 fn ad_hoc_install() {
     let build = crate::places::root().join(BUILD);

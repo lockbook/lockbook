@@ -83,9 +83,11 @@ import SwiftWorkspace
                 guard let group = fm.containerURL(forSecurityApplicationGroupIdentifier: "group.app.lockbook") else {
                     throw CocoaError(.fileWriteNoPermission)
                 }
-                return try prepareMacDataDirectory(group: group, home: URL(fileURLWithPath: NSHomeDirectory())).path
+                let location = group.appendingPathComponent("data", isDirectory: true)
+                try fm.createDirectory(at: location, withIntermediateDirectories: true)
+                return location.path
             } catch {
-                fatalError("Could not move Lockbook data to its shared container: \(error)")
+                fatalError("Could not open Lockbook’s shared data directory: \(error)")
             }
         #else
             resolveIOSWritablePath()
