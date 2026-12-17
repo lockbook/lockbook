@@ -940,7 +940,8 @@ impl MdEdit {
     ) -> PreRenderState {
         self.clicked_comment_thread = None;
         self.renderer.dark_mode = ui.style().visuals.dark_mode;
-        self.renderer.set_viewport_height(ui.clip_rect().height());
+        self.renderer
+            .set_viewport_height(self.image_room.unwrap_or(ui.clip_rect().height()));
         let prior_entered_atom = self.renderer.entered_atom;
 
         ui.ctx().check_for_id_clash(id, rect, "");

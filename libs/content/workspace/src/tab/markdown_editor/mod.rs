@@ -571,6 +571,9 @@ pub struct MdEdit {
     /// Paints within its host's clip, not its own rect: an embed's pad takes
     /// what hangs past it, like a list's numbers.
     pub clip_to_host: bool,
+    /// The height images fit, where it isn't the view's: one drawn in a host that scrolls
+    /// is measured before it's drawn, and its host's clip is no measure of it.
+    pub image_room: Option<f32>,
 
     /// Document identity — link completions resolve relative paths against
     /// the current file's parent.
@@ -671,6 +674,7 @@ impl MdEdit {
             moved_after_paint: false,
             takes_focus: true,
             clip_to_host: false,
+            image_room: None,
             file_id,
             emoji_completions: Default::default(),
             language_completions: Default::default(),
@@ -1539,6 +1543,7 @@ impl Editor {
                 moved_after_paint: false,
                 takes_focus: true,
                 clip_to_host: false,
+                image_room: None,
                 file_id,
                 emoji_completions: Default::default(),
                 language_completions: Default::default(),

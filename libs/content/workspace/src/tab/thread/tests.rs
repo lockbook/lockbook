@@ -1264,3 +1264,38 @@ fn composer_ime_commits_emojis_and_dictation_without_premature_send() {
     assert_eq!(thread(&mut t).take_message(), "🚀 hello world");
     assert!(thread(&mut t).composer().renderer.ime_marked.is_none());
 }
+
+#[test]
+fn an_answers_picture_draws_in_the_room_kept_for_it() {
+    use crate::tab::markdown_editor::tests::harness::TestEmbeds;
+    let t = TestWs::offline();
+    let embeds = std::sync::Arc::new(TestEmbeds::default());
+    // taller than an answer lets a picture be, and than the window
+    embeds.complete("lb://pic", egui::vec2(1600.0, 3200.0));
+    let md = "Before.\n\n![pic](lb://pic)\n\nAfter.";
+    let mut answer = Selectable::new(t.ctx.clone());
+    answer.ensure_edit().renderer.embeds = Box::new(embeds);
+
+    let mut kept = 0.0;
+    for _ in 0..2 {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1000.0, 900.0))),
+            ..Default::default()
+        };
+        let mut full = t.ctx.run_ui(input, |ui| {
+            kept = answer.height(md, 680.0);
+            answer.show(ui, Id::new("answer"), md, pos2(0.0, 0.0), 680.0);
+        });
+        full.textures_delta.clear();
+    }
+
+    let edit = answer.edit.as_ref().unwrap();
+    let lowest = edit
+        .renderer
+        .fragments
+        .iter()
+        .map(|f| f.rect.bottom())
+        .fold(0.0, f32::max);
+    assert!(kept < 900.0, "the picture is held to an answer's, not the window's: {kept}");
+    assert!(lowest <= kept + 0.5, "what's after the picture draws within {kept}: {lowest}");
+}

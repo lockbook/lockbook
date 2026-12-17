@@ -1851,6 +1851,8 @@ impl Selectable {
             edit.renderer.layout.close_blank_lines = true;
             // a rule across the column would read as the end of the message
             edit.renderer.layout.title_rule = false;
+            // drawn at the height it was measured at, not at what shows of the thread
+            edit.image_room = Some(self.image_cap);
             edit.renderer.set_viewport_height(self.image_cap);
             if let Some((files, images, id)) = &self.resources {
                 edit.renderer.files = Arc::clone(files);
