@@ -11,8 +11,8 @@ use uuid::Uuid;
 #[tokio::test]
 #[ignore = "requires xpc.sh"]
 async fn rejected() {
-    assert!(crate::sandboxed());
-    assert!(available().await.is_err());
+    // Exercise XPC directly even for an unsandboxed impostor.
+    assert!(super::available().await.is_err());
 }
 
 #[tokio::test]

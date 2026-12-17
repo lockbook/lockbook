@@ -40,7 +40,7 @@ cp "$client" Client.app/Contents/MacOS/probe
 cat >Client.app/Contents/Info.plist <<EOF_APP
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>probe</string>
-<key>CFBundleIdentifier</key><string>app.lockbook.xpc-test</string>
+<key>CFBundleIdentifier</key><string>app.lockbook.harness-test</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 EOF_APP
@@ -78,15 +78,15 @@ probe() {
     grep -q "test result: ok. 1 passed" result.log
 }
 
-probe app.lockbook.xpc-test rejected
+probe app.lockbook.harness-test rejected
 service app.lockbook.wrong
-probe app.lockbook.xpc-test rejected
+probe app.lockbook.harness-test rejected
 launchctl bootout "$domain/$name"
 loaded=false
 
 if [[ -n "${LB_XPC_OTHER_IDENTITY:-}" ]]; then
     LB_SIGN_IDENTITY="$LB_XPC_OTHER_IDENTITY" service app.lockbook.cli
-    probe app.lockbook.xpc-test rejected
+    probe app.lockbook.harness-test rejected
     launchctl bootout "$domain/$name"
     loaded=false
 fi
@@ -94,9 +94,13 @@ fi
 service app.lockbook.cli
 probe app.lockbook.wrong rejected
 if [[ -n "${LB_XPC_OTHER_IDENTITY:-}" ]]; then
-    LB_SIGN_IDENTITY="$LB_XPC_OTHER_IDENTITY" probe app.lockbook.xpc-test rejected
+    # Do not ask macOS to open another team's sandbox container.
+    cp "$client" impostor
+    codesign --force --sign "$LB_XPC_OTHER_IDENTITY" --identifier app.lockbook.harness-test impostor
+    ./impostor --ignored --exact xpc::tests::rejected --nocapture | tee result.log
+    grep -q "test result: ok. 1 passed" result.log
 fi
-probe app.lockbook.xpc-test paired | while IFS= read -r line; do
+probe app.lockbook.harness-test paired | while IFS= read -r line; do
     echo "$line"
     if [[ "$line" == *"RESTART CLI" ]]; then launchctl kickstart -k "$domain/$name"; fi
 done

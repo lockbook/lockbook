@@ -5,7 +5,7 @@
 
 #ifdef LB_XPC_TEST
 #define LB_HARNESS_SERVICE "group.app.lockbook.harness.test"
-#define LB_CLIENT "app.lockbook.xpc-test"
+#define LB_CLIENT "app.lockbook.harness-test"
 #else
 #define LB_CLIENT "app.lockbook"
 #define LB_HARNESS_SERVICE "group.app.lockbook.harness"
