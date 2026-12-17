@@ -1364,6 +1364,73 @@ fn a_thread_antigravity_runs_lists_models_and_answers() {
     assert_eq!((ran.verb().as_str(), ran.target.as_str()), ("Ran", "git status --short"));
 }
 
+fn agy_turn(t: &mut TestWs, prompt: &str) -> String {
+    let next = thread(t).rows.len();
+    thread(t).send(prompt.into());
+    until(t, prompt, |a| all_ended(a, next + 1));
+    let view = &thread(t).rows[next].view;
+    let end = view.ended.as_ref().unwrap();
+    assert_eq!(end.outcome, Outcome::Done, "{prompt}: {:?}", end.detail);
+    view.answer.clone()
+}
+
+#[test]
+fn antigravity_uses_the_open_workspace_and_sees_new_grants_mid_session() {
+    let Some((mut t, id)) = open_antigravity() else { return };
+    let work = t.ws.core.create_at_path("/work/").unwrap();
+    t.ws.core.move_file(&id, &work.id).unwrap();
+    t.doc("plan.md", "launch on Tuesday");
+
+    let created = agy_turn(&mut t, "lockbook:create:/work/note.md:buy milk");
+    assert!(created.starts_with("lockbook said:"), "{created}");
+    let file = t.ws.core.get_by_path("/work/note.md").unwrap();
+    assert_eq!(t.ws.core.read_document(file.id).unwrap(), b"buy milk");
+    t.ws.core.write_document(file.id, b"buy bread").unwrap();
+    assert_eq!(agy_turn(&mut t, "lockbook:read:/work/note.md"), "lockbook said: buy bread");
+    assert!(agy_turn(&mut t, "lockbook:read:/work/pairing.thread").starts_with("lockbook said:"));
+    assert!(agy_turn(&mut t, "lockbook:read:/plan.md").starts_with("lockbook error:"));
+
+    agy_turn(&mut t, "lockbook:request_access:/plan.md");
+    assert_eq!(thread(&mut t).asking.as_ref().unwrap().path, "/plan.md");
+    thread(&mut t).answer(true);
+    until(&mut t, "grant accepted", |a| all_ended(a, 6));
+    assert_eq!(agy_turn(&mut t, "lockbook:read:/plan.md"), "lockbook said: launch on Tuesday");
+}
+
+#[test]
+fn antigravity_read_only_on_resume_is_enforced_by_acp_and_http() {
+    let Some((mut t, _)) = open_antigravity() else { return };
+    t.doc("note.md", "in scope");
+    agy_turn(&mut t, "hello");
+    let session = thread(&mut t).buffer.session().unwrap().native.to_owned();
+
+    thread(&mut t).prefs.permission = Some("read-only".into());
+    assert!(agy_turn(&mut t, "lockbook:create:/blocked.md").starts_with("denied:"));
+    assert!(agy_turn(&mut t, "mcp-direct:create:/blocked.md").contains("read only"));
+    assert!(t.ws.core.get_by_path("/blocked.md").is_err());
+    assert_eq!(agy_turn(&mut t, "lockbook:read:/note.md"), "lockbook said: in scope");
+
+    thread(&mut t).prefs.permission = None;
+    agy_turn(&mut t, "lockbook:create:/allowed.md");
+    assert!(t.ws.core.get_by_path("/allowed.md").is_ok());
+    assert_eq!(thread(&mut t).buffer.session().unwrap().native, session);
+}
+
+#[test]
+fn antigravity_checks_http_support_and_redacts_credentials_from_errors() {
+    for (case, expected) in [("no-http", "HTTP"), ("echo-config", "Bearer [redacted]")] {
+        let Some((mut t, _)) = open_antigravity() else { return };
+        let dir = thread(&mut t).dir().unwrap().join(case);
+        std::fs::create_dir(&dir).unwrap();
+        thread(&mut t).prefs.dir = Some(dir);
+        thread(&mut t).send("hello".into());
+        until(&mut t, case, |a| all_ended(a, 1));
+        let end = thread(&mut t).rows[0].view.ended.as_ref().unwrap();
+        assert_eq!(end.outcome, Outcome::Failed);
+        assert!(end.detail.as_deref().unwrap_or_default().contains(expected), "{case}");
+    }
+}
+
 #[test]
 fn antigravity_approvals_and_review_work_in_the_tab() {
     let Some((mut t, _)) = open_antigravity() else { return };

@@ -4,7 +4,7 @@ use crate::harness::{
 };
 use crate::process::Process;
 use crate::render::DECLINED;
-use crate::{Error, TOOLS, allowed_read_only};
+use crate::{Error, HttpMcp, TOOLS, allowed_read_only};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
@@ -28,6 +28,7 @@ pub(crate) struct Running {
     stdout: Lines<BufReader<ChildStdout>>,
     fresh: bool,
     machine: Machine,
+    mcp: Option<HttpMcp>,
 }
 
 pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
@@ -79,6 +80,7 @@ fn start(agy: &Path, dir: &Path, full_access: bool) -> Result<Running, Error> {
         stdout: BufReader::new(stdout).lines(),
         fresh: false,
         machine: Machine::new(dir.to_string_lossy().into_owned()),
+        mcp: None,
     })
 }
 
@@ -105,12 +107,52 @@ pub async fn models(agy: &Path) -> Result<Vec<Model>, Error> {
 
 impl Running {
     async fn begin(&mut self, spawn: &Spawn<'_>) -> Result<(), Error> {
-        self.handshake().await?;
+        let http = self.handshake().await?;
         let (acp_mode, read_only) = permission_mode(spawn.permission_mode);
         self.machine.read_only = read_only;
 
+        let mut mcp_servers = Vec::new();
+        let mut system_append = String::new();
+        if let Some(listen) = spawn.opts.serve.as_ref().and_then(|s| s.http.as_ref()) {
+            if !http {
+                return Err(Error::Antigravity(
+                    "This version of Antigravity doesn't advertise HTTP MCP support. Update agy to use Lockbook tools.".into(),
+                ));
+            }
+            let server = listen(read_only).map_err(|err| {
+                Error::Antigravity(format!("Couldn't start Lockbook's local MCP server: {err}"))
+            })?;
+            mcp_servers.push(json!({
+                "type": "http",
+                "name": TOOLS,
+                "url": server.url,
+                "headers": [{"name": "Authorization", "value": format!("Bearer {}", server.bearer)}],
+            }));
+            self.mcp = Some(server);
+            self.machine.import.mcp_attached = true;
+            system_append.push_str(
+                "These tools work in the user's Lockbook, a vault of notes. Check Lockbook tools \
+                 when asked about the user's notes.",
+            );
+            if read_only {
+                system_append.push_str(
+                    "\n\nLockbook is read only. You can list, search, read and request read access.",
+                );
+            }
+        }
+
         let cwd = spawn.dir.to_string_lossy().into_owned();
-        let mut params = json!({"cwd": cwd, "mcpServers": []});
+        let mut params = json!({
+            "cwd": cwd,
+            "mcpServers": mcp_servers,
+        });
+        if !system_append.is_empty() {
+            params["_meta"] = json!({
+                "antigravity": {
+                    "systemPrompt": {"append": system_append}
+                }
+            });
+        }
 
         let begun = match spawn.session {
             Session::New(_) => {
@@ -201,6 +243,7 @@ impl Running {
             loop {
                 match self.stdout.next_line().await {
                     Ok(Some(line)) => {
+                        let line = redact(self.mcp.as_ref(), line);
                         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
                         match (message.get("method"), message.get("id")) {
                             (None, Some(answered)) if answered.as_u64() == Some(id) => {
@@ -278,7 +321,7 @@ impl Running {
             }
             match self.stdout.next_line().await {
                 Ok(Some(line)) => {
-                    self.machine.receive(&line);
+                    self.machine.receive(&redact(self.mcp.as_ref(), line));
                     self.flush_outbound();
                 }
                 Ok(None) => return Ok(None),
@@ -331,13 +374,26 @@ impl Running {
     }
 
     pub(crate) async fn finish(mut self, grace: Duration) -> String {
+        if let Some(mcp) = &self.mcp {
+            mcp.task.abort();
+        }
         if !grace.is_zero() {
             self.machine.close();
             self.flush_outbound();
         }
         self.outbox = None;
-        self.process.finish(grace).await
+        redact(self.mcp.as_ref(), self.process.finish(grace).await)
     }
+}
+
+// ACP diagnostics can echo the session configuration. Keep the bearer out of synced turns.
+fn redact(mcp: Option<&HttpMcp>, text: String) -> String {
+    if let Some(mcp) = mcp
+        && text.contains(&mcp.bearer)
+    {
+        return text.replace(&mcp.bearer, "[redacted]");
+    }
+    text
 }
 
 /// Pure, IO-free ACP session state machine: owns the active turn, held follow-up queue, pending
