@@ -60,10 +60,10 @@ fn main() {
                         .input(Arg::name("bump-type").default(BumpType::Today))
                         .handler(|bump| releaser::version::bump(bump.get())),
                     )
-                .subcommand(Command::name("github-release").description("Create or resume a draft release").handler(releaser::github::create_release))
-                .subcommand(Command::name("publish-release").description("Verify and publish the staged GitHub draft").handler(releaser::github::publish))
+                .subcommand(Command::name("github-release").handler(releaser::github::create_release))
                 .subcommand(Command::name("apple")
                     .subcommand(Command::name("all").handler(releaser::apple::release))
+                    .subcommand(Command::name("upload").handler(releaser::apple::upload))
                     .subcommand(Command::name("cli").handler(releaser::apple::cli::release))
                     .subcommand(Command::name("cli-build").handler(releaser::apple::cli::build))
                     .subcommand(Command::name("update-brew").handler(releaser::apple::cli::update_brew))

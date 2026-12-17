@@ -1,7 +1,6 @@
 //! Keep historical URLs pinned to their release tags. Asking generate_appcast to
 //! merge the old feed would rewrite them to the current tag and staging filenames.
-use super::{APPCAST, ARCHIVE, FEED, archive_version, download, sparkle};
-use crate::releaser::utils::sha_file;
+use super::{APPCAST, ARCHIVE, archive_version, download, sparkle};
 use cli_rs::cli_error::CliResult;
 use roxmltree::{Document, Node};
 use std::collections::HashMap;
@@ -14,7 +13,7 @@ const RELEASES: &str = "https://github.com/lockbook/lockbook/releases/download";
 #[derive(PartialEq)]
 pub(super) enum Mode {
     Bootstrap,
-    Release,
+    Release(String),
     Local,
 }
 
@@ -85,6 +84,13 @@ fn previous_archive(
 ) -> CliResult<()> {
     let prior = field(latest, "version").ok_or("Missing previous build")?;
     let prior_tag = field(latest, "shortVersionString").ok_or("Missing previous tag")?;
+    if let Mode::Release(expected) = &mode {
+        if prior_tag != expected {
+            return Err(
+                format!("Expected the signed appcast for {expected}, found {prior_tag}").into()
+            );
+        }
+    }
     if number::<2>(version)? <= number::<2>(prior)? || number::<3>(tag)? <= number::<3>(prior_tag)?
     {
         return Err("Build number and release tag must both increase".into());
@@ -111,21 +117,22 @@ pub(super) fn generate(dir: &Path, tag: &str, mode: Mode, key: &str) -> CliResul
     let tmp = tempfile::tempdir_in(dir)?;
     let stage = tmp.path();
     let feed = dir.join(APPCAST);
-    let (previous, digest) = if mode == Mode::Bootstrap {
+    let previous = if mode == Mode::Bootstrap {
         if feed.exists() {
             return Err("Cannot bootstrap over an existing appcast".into());
         }
-        (None, "0".to_owned())
+        None
     } else {
-        let path = if mode == Mode::Local {
-            feed.clone()
-        } else {
+        let path = if let Mode::Release(previous_tag) = &mode {
+            number::<3>(previous_tag).map_err(|_| "Expected a previous Sparkle release tag")?;
             let path = stage.join("previous.xml");
-            download(FEED, &path)?;
+            download(&format!("{RELEASES}/{previous_tag}/{APPCAST}"), &path)?;
             path
+        } else {
+            feed.clone()
         };
         verify_feed(&path, key)?;
-        (Some(fs::read_to_string(&path)?), sha_file(&path)?)
+        Some(fs::read_to_string(&path)?)
     };
     let old = previous.as_deref().map(Document::parse).transpose()?;
     let history = old.as_ref().map(items).transpose()?.unwrap_or_default();
@@ -213,7 +220,6 @@ pub(super) fn generate(dir: &Path, tag: &str, mode: Mode, key: &str) -> CliResul
     for name in deltas {
         fs::rename(stage.join(name), dir.join(name))?;
     }
-    fs::write(dir.join("previous.sha256"), format!("{digest}\n"))?;
     fs::rename(output, feed)?;
     Ok(())
 }

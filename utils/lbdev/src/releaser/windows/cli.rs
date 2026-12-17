@@ -3,8 +3,10 @@ use std::io::Write;
 use std::process::Command;
 
 use cli_rs::cli_error::CliResult;
+use gh_release::ReleaseClient;
 
-use crate::releaser::github;
+use crate::releaser::secrets::Github;
+use crate::releaser::utils::{lb_repo, lb_version};
 use crate::utils::CommandRunner;
 
 pub fn release() -> CliResult<()> {
@@ -49,5 +51,14 @@ fn zip_binary(exe_path: &str, zip_path: &str) -> CliResult<()> {
 }
 
 fn upload(zip_path: &str, asset_name: &str) -> CliResult<()> {
-    github::release()?.upload(asset_name, "application/zip", zip_path)
+    let gh = Github::env();
+    let client = ReleaseClient::new(gh.0).unwrap();
+    let release = client
+        .get_release_by_tag_name(&lb_repo(), &lb_version())
+        .unwrap();
+    let file = File::open(zip_path).unwrap();
+    client
+        .upload_release_asset(&lb_repo(), release.id, asset_name, "application/zip", file, None)
+        .unwrap();
+    Ok(())
 }

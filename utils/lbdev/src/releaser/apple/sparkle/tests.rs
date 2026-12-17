@@ -20,7 +20,6 @@ fn update_settings_track_the_latest_signed_feed() {
 mod macos {
     use super::*;
     use crate::utils::CommandRunner;
-    use sha2::{Digest, Sha256};
     use std::{fs, path::Path, process::Command};
 
     const NOTES: &str = "Checks < and > & text including ]]>";
@@ -76,12 +75,10 @@ mod macos {
         let root = dir.path();
         let (key, public) = keypair();
         let feed = root.join("appcast.xml");
-        let digest = root.join("previous.sha256");
         let previous = root.join(PREVIOUS);
         fs::write(root.join("notes.txt"), NOTES)?;
         fixture(root, &public, "26.12.1", 1, true)?;
         generate(root, "26.12.1", Mode::Bootstrap, &key)?;
-        assert_eq!(fs::read_to_string(&digest)?.trim(), "0");
         fs::hard_link(root.join(ARCHIVE), &previous)?;
         assert!(generate(root, "26.12.1", Mode::Local, &key).is_err());
         fs::remove_file(root.join(ARCHIVE))?;
@@ -98,10 +95,6 @@ mod macos {
         flip_last_byte(&previous)?;
 
         generate(root, "26.12.2", Mode::Local, &key)?;
-        assert_eq!(
-            fs::read_to_string(digest)?.trim(),
-            hex::encode(Sha256::digest(first.as_bytes()))
-        );
         let xml = fs::read_to_string(feed)?;
         let doc = roxmltree::Document::parse(&xml)?;
         let mut items = doc.descendants().filter(|n| n.has_tag_name("item"));

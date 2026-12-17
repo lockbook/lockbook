@@ -6,6 +6,7 @@ pub mod sparkle;
 
 use chrono_tz::America::New_York;
 use cli_rs::cli_error::CliResult;
+use gh_release::{ReleaseClient, release::ReleaseInfo};
 use google_androidpublisher3::chrono::Utc;
 
 use std::fs;
@@ -13,7 +14,8 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::local::apple_ws_all;
-use crate::releaser::github;
+use crate::releaser::secrets::Github;
+use crate::releaser::utils::{lb_repo, lb_version};
 use crate::utils::CommandRunner;
 
 const BUILD: &str = "clients/apple/build";
@@ -23,18 +25,17 @@ const DSYMS: &[(&str, &str)] = &[
     ("Direct", "lockbook-macos-direct-dsyms.zip"),
 ];
 
-pub(super) fn release_assets() -> impl Iterator<Item = &'static str> {
-    [mac::DMG, mac::ZIP, cli::CLI_NAME, sparkle::APPCAST]
-        .into_iter()
-        .chain(DSYMS.iter().map(|&(_, name)| name))
+fn github_release() -> CliResult<(ReleaseClient, ReleaseInfo)> {
+    let client = ReleaseClient::new(Github::env().0).unwrap();
+    let tag = lb_version();
+    let release = client
+        .get_release_by_tag_name(&lb_repo(), &tag)
+        .map_err(|e| format!("Failed to find release {tag}: {e:?}"))?;
+    Ok((client, release))
 }
 
 pub fn release() -> CliResult<()> {
-    let draft = github::release()?;
-    if !draft.draft {
-        return Err(format!("Expected a draft for {}", draft.tag_name).into());
-    }
-
+    let (_, release) = github_release()?;
     cli::build()?;
     apple_ws_all()?;
     clean_build_dir();
@@ -42,23 +43,38 @@ pub fn release() -> CliResult<()> {
     mac::app_store(false)?;
     app_store::submit_for_review()?;
     mac::standalone(false)?;
-    stage_release(draft)
+    fs::write(Path::new(BUILD).join("notes.txt"), release.body.unwrap_or_default())?;
+    Ok(())
 }
 
-fn stage_release(draft: github::Release) -> CliResult<()> {
+pub fn upload() -> CliResult<()> {
+    let (client, release) = github_release()?;
     let build = Path::new(BUILD);
-    fs::write(build.join("release.id"), draft.id.to_string())?;
-    fs::write(build.join("tag.txt"), draft.tag_name)?;
-    fs::write(build.join("notes.txt"), draft.body.unwrap_or_default())?;
-    fs::copy(cli::tarred_binary(), build.join(cli::CLI_NAME))?;
+    let upload = |name: &str, mime: &str| -> CliResult<()> {
+        let file = fs::File::open(build.join(name))?;
+        client
+            .upload_release_asset(&lb_repo(), release.id, name, mime, file, None)
+            .map_err(|e| format!("Failed to upload {name}: {e:?}"))?;
+        Ok(())
+    };
 
+    cli::upload(&client, release.id)?;
     for &(platform, name) in DSYMS {
         Command::new("ditto")
             .current_dir(build)
             .args(["-ck", "--keepParent", &format!("Lockbook-{platform}.xcarchive/dSYMs"), name])
             .assert_success()?;
+        upload(name, "application/zip")?;
     }
-    Ok(())
+    upload(mac::DMG, "application/x-apple-diskimage")?;
+    upload(mac::ZIP, "application/zip")?;
+    for entry in fs::read_dir(build)? {
+        let name = entry?.file_name();
+        if let Some(delta) = name.to_str().filter(|s| s.ends_with(".delta")) {
+            upload(delta, "application/octet-stream")?;
+        }
+    }
+    upload(sparkle::APPCAST, "application/xml")
 }
 
 pub fn build_number() -> String {

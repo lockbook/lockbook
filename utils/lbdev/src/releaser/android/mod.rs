@@ -1,10 +1,10 @@
 use crate::set_android_version_code;
 use crate::utils::CommandRunner;
 
-use crate::releaser::github;
-use crate::releaser::secrets::PlayStore;
-use crate::releaser::utils::{android_version_code, lb_version};
+use super::secrets::*;
+use crate::releaser::utils::{android_version_code, lb_repo, lb_version};
 use cli_rs::cli_error::CliResult;
+use gh_release::ReleaseClient;
 use google_androidpublisher3::api::{AppEdit, LocalizedText, Track, TrackRelease};
 use google_androidpublisher3::{AndroidPublisher, hyper, hyper_rustls, oauth2};
 use std::fmt::Display;
@@ -82,12 +82,35 @@ fn release_gh() -> CliResult<()> {
         .args(["assembleFdroidRelease", "-PstandaloneApks=true", "--max-workers=2"])
         .current_dir("clients/android")
         .assert_success()?;
-    let release = github::release()?;
-    let apk = "application/vnd.android.package-archive";
-    release.upload("lockbook-android.apk", apk, format!("{OUTPUTS}/{PLAY_RELEASE_APK}"))?;
+    let gh = Github::env();
+    let client = ReleaseClient::new(gh.0).unwrap();
+    let release = client
+        .get_release_by_tag_name(&lb_repo(), &lb_version())
+        .unwrap();
+    let file = File::open(format!("{OUTPUTS}/{PLAY_RELEASE_APK}")).unwrap();
+
+    client
+        .upload_release_asset(
+            &lb_repo(),
+            release.id,
+            "lockbook-android.apk",
+            "application/vnd.android.package-archive",
+            file,
+            None,
+        )
+        .unwrap();
     for abi in APK_ABIS {
         let path = format!("{FDROID_STANDALONE_APKS}/app-fdroid-{abi}-release.apk");
-        release.upload(&format!("lockbook-android-fdroid-{abi}.apk"), apk, path)?;
+        client
+            .upload_release_asset(
+                &lb_repo(),
+                release.id,
+                &format!("lockbook-android-fdroid-{abi}.apk"),
+                "application/vnd.android.package-archive",
+                File::open(path).unwrap(),
+                None,
+            )
+            .unwrap();
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Prepare the standalone app and sign updates with the pinned Sparkle tools.
 use super::{BUILD, mac::ZIP as ARCHIVE};
-use crate::releaser::{github, utils::sha_file};
+use crate::releaser::utils::{lb_version, sha_file};
 use crate::utils::CommandRunner;
 use base64::prelude::{BASE64_STANDARD, Engine};
 use cli_rs::cli_error::CliResult;
@@ -57,14 +57,15 @@ fn prepare_tools() -> CliResult<()> {
     fs::create_dir_all(&sdk)?;
     let filename = format!("Sparkle-{VERSION}.tar.xz");
     let archive = sdk.join(&filename);
-    if !archive.exists() || sha_file(&archive)? != SHA256 {
+    let verified = || archive.exists() && sha_file(&archive.to_string_lossy()) == SHA256;
+    if !verified() {
         download(
             &format!(
                 "https://github.com/sparkle-project/Sparkle/releases/download/{VERSION}/{filename}"
             ),
             &archive,
         )?;
-        if sha_file(&archive)? != SHA256 {
+        if !verified() {
             return Err("Sparkle checksum mismatch".into());
         }
     }
@@ -174,18 +175,17 @@ fn sparkle(tool: &str, key: &str, args: &[&std::ffi::OsStr]) -> CliResult<()> {
 
 pub fn sign_updates(local: bool) -> CliResult<()> {
     let dir = Path::new(BUILD);
-    let tag = fs::read_to_string(dir.join("tag.txt"))?;
+    let tag = lb_version();
     let key = env::var("SPARKLE_PRIVATE_KEY").unwrap_or_default();
     if key.trim().is_empty() {
         return Err("SPARKLE_PRIVATE_KEY is required".into());
     }
     let mode = if local {
         Mode::Local
-    } else if env::var("SPARKLE_FIRST_RELEASE").as_deref() == Ok(tag.trim()) {
+    } else if env::var("SPARKLE_FIRST_RELEASE").as_deref() == Ok(&tag) {
         Mode::Bootstrap
     } else {
-        Mode::Release
+        Mode::Release(env::var("SPARKLE_PREVIOUS_TAG")?)
     };
-    generate(dir, tag.trim(), mode, key.trim())?;
-    github::write_apple_manifest(dir)
+    generate(dir, &tag, mode, key.trim())
 }

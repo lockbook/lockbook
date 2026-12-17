@@ -1,4 +1,3 @@
-use crate::releaser::github;
 use crate::releaser::secrets::Github;
 use crate::releaser::utils::{lb_repo, lb_version, sha_file};
 use crate::utils::CommandRunner;
@@ -145,6 +144,7 @@ pub fn build_x86() -> CliResult<()> {
 
 pub fn upload_deb_gh() -> CliResult<()> {
     let lb_version = &lb_version();
+    let gh = Github::env();
 
     let deb_scripts_location =
         "utils/lbdev/src/releaser/debian-build-scripts/ppa-lockbook-desktop/";
@@ -186,21 +186,47 @@ Description: The private, polished note-taking platform.
         .current_dir(deb_scripts_location)
         .assert_success()?;
 
-    let deb_file = format!("lockbook_{lb_version}_amd64.deb");
-    github::release()?.upload(
-        &deb_file,
-        "application/octet-stream",
-        format!("utils/lbdev/src/releaser/debian-build-scripts/{deb_file}"),
-    )
-}
+    let client = ReleaseClient::new(gh.0).unwrap();
+    let release = client
+        .get_release_by_tag_name(&lb_repo(), lb_version)
+        .unwrap();
 
+    let deb_file = format!("lockbook_{lb_version}_amd64.deb");
+
+    let output =
+        File::open(format!("utils/lbdev/src/releaser/debian-build-scripts/{deb_file}")).unwrap();
+
+    client
+        .upload_release_asset(
+            &lb_repo(),
+            release.id,
+            &deb_file,
+            "application/octet-stream",
+            output,
+            None,
+        )
+        .unwrap();
+    Ok(())
+}
 pub fn upload_gh() -> CliResult<()> {
     build_x86()?;
-    github::release()?.upload(
-        "lockbook-linux",
-        "application/octet-stream",
-        "target/x86_64-unknown-linux-gnu/release/lockbook-linux",
-    )
+    let gh = Github::env();
+    let client = ReleaseClient::new(gh.0).unwrap();
+    let release = client
+        .get_release_by_tag_name(&lb_repo(), &lb_version())
+        .unwrap();
+    let file = File::open("target/x86_64-unknown-linux-gnu/release/lockbook-linux").unwrap();
+    client
+        .upload_release_asset(
+            &lb_repo(),
+            release.id,
+            "lockbook-linux",
+            "application/octet-stream",
+            file,
+            None,
+        )
+        .unwrap();
+    Ok(())
 }
 
 pub fn build_appimage() -> CliResult<()> {
@@ -211,7 +237,10 @@ pub fn upload_appimage_gh() -> CliResult<()> {
     package_appimage(true)?;
 
     let client = ReleaseClient::new(Github::env().0).unwrap();
-    upload_appimage(&client, github::release()?.id);
+    let release = client
+        .get_release_by_tag_name(&lb_repo(), &lb_version())
+        .unwrap();
+    upload_appimage(&client, release.id);
     Ok(())
 }
 
@@ -338,7 +367,7 @@ fn appimage_system_lib(soname: &str) -> CliResult<PathBuf> {
 fn appimage_fetch(url: &str, sha256: &str) -> CliResult<PathBuf> {
     let out_dir = fs::canonicalize(APPIMAGE_OUT).unwrap();
     let path = out_dir.join(url.rsplit('/').next().unwrap());
-    let verified = |path: &Path| sha_file(path).is_ok_and(|hash| hash == sha256);
+    let verified = |path: &Path| path.exists() && sha_file(path.to_str().unwrap()) == sha256;
 
     if !verified(&path) {
         Command::new("curl")

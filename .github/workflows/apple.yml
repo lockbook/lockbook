@@ -6,11 +6,16 @@ on:
       release:
         type: boolean
         default: false
+      previous_tag:
+        description: Previous release tag for Sparkle updates (release builds only)
+        type: string
   workflow_call:
     inputs:
       release:
         type: boolean
         default: false
+      previous_tag:
+        type: string
 
 jobs:
   DeployApple:
@@ -42,23 +47,22 @@ jobs:
       env:
         SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         SPARKLE_FIRST_RELEASE: ${{ vars.SPARKLE_FIRST_RELEASE }}
+        SPARKLE_PREVIOUS_TAG: ${{ inputs.previous_tag }}
       run: target/debug/lbdev releaser apple sign-updates
-    - uses: actions/upload-artifact@v4
+    - name: Upload Apple assets and signed appcast
       if: inputs.release
-      with:
-        name: mac-sparkle
-        if-no-files-found: error
-        compression-level: 0
-        path: |
-          clients/apple/build/lockbook-*.zip
-          clients/apple/build/lockbook-macos.dmg
-          clients/apple/build/lockbook-cli-macos.tar.gz
-          clients/apple/build/release.id
-          clients/apple/build/assets.sha256
-          clients/apple/build/*.delta
-          clients/apple/build/appcast.xml
-          clients/apple/build/tag.txt
-          clients/apple/build/previous.sha256
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: target/debug/lbdev releaser apple upload
+    - name: Update the Homebrew tap
+      if: inputs.release
+      env:
+        GITHUB_TOKEN: ${{ secrets.FH_PAT }}
+        GIT_AUTHOR_NAME: parth
+        GIT_AUTHOR_EMAIL: parth@mehrotra.me
+        GIT_COMMITTER_NAME: parth
+        GIT_COMMITTER_EMAIL: parth@mehrotra.me
+      run: target/debug/lbdev releaser apple update-brew
     - name: deploy iOS
       if: ${{ !inputs.release }}
       run: cargo r -p lbdev releaser apple ios
