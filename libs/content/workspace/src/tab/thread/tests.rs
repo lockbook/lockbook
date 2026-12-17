@@ -1299,3 +1299,24 @@ fn an_answers_picture_draws_in_the_room_kept_for_it() {
     assert!(kept < 900.0, "the picture is held to an answer's, not the window's: {kept}");
     assert!(lowest <= kept + 0.5, "what's after the picture draws within {kept}: {lowest}");
 }
+
+#[test]
+fn a_messages_plate_is_as_wide_as_its_text_wraps() {
+    let t = TestWs::offline();
+    let mut prompt = Selectable::new(t.ctx.clone());
+    let row = prompt.height("continue", 500.0);
+    for md in [
+        "continue",
+        "Perfect, bring in the optional siblings too.",
+        "I don't know the exact branches to merge, can you guess? Let me know what you find and we can go from there, no rush on this one.",
+        "one line\nand another that is a good deal longer than the first",
+    ] {
+        let width = prompt.fit_width(md, 500.0);
+        let tall = prompt.height(md, 500.0);
+        assert!(width <= 500.0, "{md:?} fits in what it's given");
+        assert_eq!(prompt.height(md, width), tall, "{md:?} wraps no more at {width} than at 500");
+        if tall == row {
+            assert!(prompt.height(md, width - 2.0) > tall, "{md:?} has no room to spare at {width}");
+        }
+    }
+}

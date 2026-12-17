@@ -1813,6 +1813,8 @@ pub struct Selectable {
     edit: Option<MdEdit>,
     image_cap: f32,
     pending_comment_spans: Vec<CommentSpanHighlight>,
+    /// The last answer of [`Self::fit_width`], and the text and width it was for.
+    fit: Option<(String, f32, f32)>,
     /// Where it drew last.
     pub rect: Rect,
 }
@@ -1836,6 +1838,7 @@ impl Selectable {
             edit: None,
             image_cap,
             pending_comment_spans: Vec::new(),
+            fit: None,
             rect: Rect::NOTHING,
         }
     }
@@ -1880,6 +1883,26 @@ impl Selectable {
         let edit = self.ensure_edit();
         edit.renderer.set_viewport_height(cap);
         edit.measure_height(width)
+    }
+
+    /// The least width, of at most `max`, that `md` draws at in as few rows as it does at
+    /// `max`: what a plate drawn around it is as wide as. Found by drawing it, as nothing
+    /// else wraps text where this does, and a width a little short of that wraps a row's last
+    /// word under it.
+    pub fn fit_width(&mut self, md: &str, max: f32) -> f32 {
+        if let Some((text, for_max, width)) = &self.fit {
+            if text == md && *for_max == max {
+                return *width;
+            }
+        }
+        let rows = self.height(md, max);
+        let (mut short, mut fits) = (0.0, max);
+        while fits - short > 1.0 {
+            let mid = ((short + fits) / 2.0).floor();
+            if self.height(md, mid) > rows { short = mid } else { fits = mid }
+        }
+        self.fit = Some((md.to_string(), max, fits));
+        fits
     }
 
     /// Configure inline warm-amber comment span highlights for the next `show` pass.

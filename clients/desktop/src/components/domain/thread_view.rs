@@ -381,19 +381,9 @@ fn measure_thread_content_height(
             let inner_w = if prompt_needs_block_width(&row.view.prompt) {
                 max_text_w
             } else {
-                let (_, p_m) = prepare_custom(
-                    ctx,
-                    &row.view.prompt,
-                    TextRole::Prose.size(),
-                    22.0,
-                    Weight::Regular,
-                    ds.cs.neutral.text_high(),
-                    max_text_w,
-                    32,
-                    false,
-                    false,
-                );
-                (p_m.box_rect.width().ceil() + 4.0).clamp(24.0, max_text_w)
+                row.prompt
+                    .fit_width(&row.view.prompt, max_text_w)
+                    .clamp(24.0, max_text_w)
             };
             let prompt_h = row.prompt.height(&row.view.prompt, inner_w).max(20.0);
             h += PROMPT_PAD_Y + prompt_h + PROMPT_PAD_Y;
@@ -1441,22 +1431,13 @@ fn paint_turn(
         let max_bubble_w = prompt_bubble_max(col_w);
         let max_text_w = (max_bubble_w - PROMPT_PAD_X * 2.0).max(80.0);
         let prompt_text = row.view.prompt.as_str();
+        // as wide as the editor that draws it wraps it, which no other measure of text matches
         let inner_w = if prompt_needs_block_width(prompt_text) {
             max_text_w
         } else {
-            let (_, p_m) = prepare_custom(
-                ui.ctx(),
-                prompt_text,
-                TextRole::Prose.size(),
-                22.0,
-                Weight::Regular,
-                ds.cs.neutral.text_high(),
-                max_text_w,
-                32,
-                false,
-                false,
-            );
-            (p_m.box_rect.width().ceil() + 4.0).clamp(24.0, max_text_w)
+            row.prompt
+                .fit_width(prompt_text, max_text_w)
+                .clamp(24.0, max_text_w)
         };
 
         let prompt_spans = build_comment_spans(
