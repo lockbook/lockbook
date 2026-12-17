@@ -105,6 +105,9 @@ web-time = "1.1.0"
 saphyr-parser = "0.3.4"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false, features = [
     "charset",
     "http2",
