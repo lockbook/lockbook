@@ -9,7 +9,6 @@ repository = "https://github.com/lockbook/lockbook/"
 
 [dependencies]
 lb-rs = { version = "26", path = "../lb-rs" }
-lb-mcp = { version = "26", path = "../lb-mcp" }
 tokio = { version = "1.35.1", features = ["process", "io-util", "time", "sync", "macros", "rt"] }
 serde_json = "1.0.44"
 similar = "2.6.0"

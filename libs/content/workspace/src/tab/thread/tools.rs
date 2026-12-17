@@ -7,36 +7,91 @@ use image::{DynamicImage, ImageFormat};
 use lb_chat::{Call, Media, PDF, ToolOutcome, ToolSchema, Tools};
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
+use lb_rs::model::thread::{Body, Buffer};
+use lb_thread::Serve;
 use resvg::{tiny_skia, usvg};
 use serde_json::Value;
 
-use crate::mcp::{Mcp, Outcome, ThreadMcp};
+use crate::mcp::{Grant, Mcp, Outcome, Scope};
 
 const PDF_MAX: usize = 8 * 1024 * 1024;
 const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
 
 #[derive(Clone)]
 pub struct ThreadTools {
-    inner: Arc<Mutex<ThreadMcp>>,
+    lb: Lb,
+    thread: Uuid,
+    mcp: Arc<Mutex<Mcp>>,
 }
 
 impl ThreadTools {
     pub fn new(lb: Lb, thread: Uuid) -> Self {
-        Self { inner: Arc::new(Mutex::new(ThreadMcp::new(lb, thread, false))) }
+        let mcp = Arc::new(Mutex::new(Mcp::new(lb.clone(), Scope::default())));
+        Self { lb, thread, mcp }
     }
 
-    fn lock(&self) -> MutexGuard<'_, ThreadMcp> {
-        self.inner
+    pub fn mcp(&self) -> MutexGuard<'_, Mcp> {
+        self.mcp
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn serve(&self, message: &Value) -> Option<Value> {
-        self.lock().handle(message)
+    pub(super) fn into_serve(self) -> Serve {
+        let direct = self.clone();
+        Serve::new(move |message| direct.serve(&message)).with_http(move |read_only| {
+            let tools = self.clone();
+            crate::mcp::http::listen(move |message| tools.serve_http(message, read_only))
+        })
     }
 
-    fn rescope(&self, working_dir: &str) {
-        self.lock().rescope_to(working_dir);
+    pub fn serve(&self, message: &Value) -> Option<Value> {
+        self.scoped().handle(message)
+    }
+
+    pub fn serve_http(&self, message: &Value, read_only: bool) -> Option<Value> {
+        self.scoped()
+            .handle_with(message, read_only.then_some(lb_thread::allowed_read_only))
+    }
+
+    // Refresh and dispatch under the same lock. A deleted or inaccessible
+    // thread must never keep the previous request's scope.
+    fn scoped(&self) -> MutexGuard<'_, Mcp> {
+        let mut mcp = self.mcp();
+        let scope = self
+            .lb
+            .get_file_by_id(self.thread)
+            .and_then(|file| self.lb.get_path_by_id(file.parent))
+            .map(|folder| self.scope(&folder))
+            .unwrap_or_default();
+        if scope.working_dir().is_some() {
+            mcp.rescope(scope);
+        } else {
+            *mcp = Mcp::new(self.lb.clone(), Scope::default());
+        }
+        mcp
+    }
+
+    fn scope(&self, working_dir: &str) -> Scope {
+        let Ok(own) = self.lb.get_path_by_id(self.thread) else { return Scope::default() };
+        self.grants()
+            .iter()
+            .fold(Scope::new(working_dir).hiding(&own), Scope::with_grant)
+    }
+
+    fn grants(&self) -> Vec<Grant> {
+        let (Ok(account), Ok(bytes)) = (self.lb.get_account(), self.lb.read_document(self.thread))
+        else {
+            return Vec::new();
+        };
+        let by = account.username.clone();
+        let thread = Buffer::new(&bytes);
+        let granted = thread.lines().filter_map(|line| match &line.body {
+            Body::Grant { path, write } if line.by == by => {
+                Some(Grant { path: path.clone(), write: *write })
+            }
+            _ => None,
+        });
+        granted.collect()
     }
 
     fn look(&self, path: &str) -> Result<String, String> {
@@ -49,7 +104,7 @@ impl ThreadTools {
     }
 
     fn pdf(&self, path: &str) -> Result<Vec<u8>, String> {
-        let bytes = self.lock().mcp_mut().bytes(path)?;
+        let bytes = self.mcp().bytes(path)?;
         if bytes.len() > PDF_MAX {
             let mb = bytes.len() / (1024 * 1024);
             return Err(format!("{path} is {mb} MB, too large to show"));
@@ -58,7 +113,7 @@ impl ThreadTools {
     }
 
     fn pixels(&self, path: &str) -> Result<DynamicImage, String> {
-        let bytes = self.lock().mcp_mut().bytes(path)?;
+        let bytes = self.mcp().bytes(path)?;
         let unreadable = || format!("{path} could not be read as a picture");
         if !path.to_lowercase().ends_with(".svg") {
             return image::load_from_memory(&bytes).map_err(|_| unreadable());
@@ -90,7 +145,7 @@ impl Tools for ThreadTools {
     }
 
     fn prepare(&mut self, working_dir: &str) {
-        self.rescope(working_dir);
+        self.mcp().rescope(self.scope(working_dir));
     }
 
     fn call(&mut self, call: &Call) -> ToolOutcome {
@@ -101,15 +156,15 @@ impl Tools for ThreadTools {
                 Err(text) => ToolOutcome::err(text),
             };
         }
-        match self.lock().mcp_mut().call(&call.name, &call.args) {
+        match self.mcp().call(&call.name, &call.args) {
             Outcome::Done { text, ok } => ToolOutcome::Done { text, ok },
             Outcome::Abort { text } => ToolOutcome::Abort { text },
         }
     }
 
     fn instructions(&mut self, working_dir: &str) -> Vec<(String, String)> {
-        self.rescope(working_dir);
-        self.lock().mcp().guidance()
+        self.prepare(working_dir);
+        self.mcp().guidance()
     }
 
     fn media(&mut self, path: &str) -> Option<Media> {
@@ -163,6 +218,70 @@ mod tests {
             ToolOutcome::Done { text, ok } => (text, ok),
             ToolOutcome::Abort { text } => panic!("unexpected abort: {text}"),
         }
+    }
+
+    #[test]
+    fn read_only_mcp_limits_advertised_tools_and_checks_direct_calls() {
+        let lb = test_lb();
+        let thread = lb.create_at_path("/home/talk.thread").unwrap();
+        write(&lb, "/other/file.md", "private");
+        let tools = ThreadTools::new(lb.clone(), thread.id);
+        let rpc = |method: &str, params: Value, read_only: bool| {
+            let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            tools.serve_http(&request, read_only).unwrap()["result"].clone()
+        };
+        let hello = rpc("initialize", json!({}), true);
+        assert!(
+            hello["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("read only")
+        );
+        let list = rpc("tools/list", json!({}), true);
+        let names: Vec<_> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["search", "read", "list", "request_access"]);
+
+        let create = json!({"name": "create", "arguments": {"path": "/home/n.md", "text": "n"}});
+        assert_eq!(rpc("tools/call", create.clone(), true)["isError"], true);
+        assert!(lb.get_by_path("/home/n.md").is_err());
+        assert_eq!(rpc("tools/call", create, false)["isError"], false);
+        let request = |write| {
+            json!({"name": "request_access", "arguments": {
+                "path": "/other/", "reason": "test", "write": write,
+            }})
+        };
+        assert_eq!(rpc("tools/call", request(true), true)["isError"], true);
+        assert!(tools.mcp().asked().is_none());
+        assert_eq!(rpc("tools/call", request(false), true)["isError"], false);
+        assert!(!tools.mcp().asked().unwrap().write);
+    }
+
+    #[test]
+    fn mcp_drops_previous_scope_when_the_thread_is_deleted() {
+        let lb = test_lb();
+        let thread = lb.create_at_path("/home/talk.thread").unwrap();
+        write(&lb, "/home/n.md", "n");
+        let tools = ThreadTools::new(lb.clone(), thread.id);
+        let read = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "read", "arguments": {"path": "/home/n.md"},
+        }});
+        assert_eq!(tools.serve_http(&read, false).unwrap()["result"]["isError"], false);
+        tools
+            .mcp()
+            .grant(Grant { path: "/other/".into(), write: true });
+        lb.delete_file(&thread.id).unwrap();
+        assert_eq!(tools.serve_http(&read, false).unwrap()["result"]["isError"], true);
+        assert!(tools.mcp().scope().folders().is_empty());
+        let ask = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "request_access", "arguments": {"path": "/home/", "reason": "test"},
+        }});
+        assert_eq!(tools.serve_http(&ask, false).unwrap()["result"]["isError"], true);
+        assert!(tools.mcp().asked().is_none());
     }
 
     #[test]

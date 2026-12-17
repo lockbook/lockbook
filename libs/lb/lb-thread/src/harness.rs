@@ -165,8 +165,6 @@ pub(crate) struct Spawn<'a> {
     pub harness: Harness,
     pub opts: &'a Options,
     pub dir: &'a Path,
-    pub thread: Uuid,
-    pub data_dir: Option<&'a Path>,
     pub session: Session<'a>,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,

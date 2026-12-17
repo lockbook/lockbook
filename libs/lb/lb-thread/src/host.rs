@@ -354,17 +354,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 (Some(native), _) => Session::Resume(native),
                 (None, _) => Session::New(&id),
             };
-            let data_dir = self
-                .lb
-                .has_ipc()
-                .then(|| std::path::Path::new(&self.lb.config.writeable_path))
-                .filter(|dir| !dir.as_os_str().is_empty() && dir.join("CoreV5").is_dir());
             let spawned = Running::spawn(Spawn {
                 harness: self.harness,
                 opts: self.opts,
                 dir: &self.dir,
-                thread: self.thread,
-                data_dir,
                 session,
                 model: settings.model.as_deref(),
                 effort: settings.effort.as_deref(),

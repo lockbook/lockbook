@@ -4,8 +4,7 @@ use crate::harness::{
 };
 use crate::process::Process;
 use crate::render::DECLINED;
-use crate::{Error, Serve, TOOLS};
-use lb_mcp::allowed_read_only;
+use crate::{Error, Serve, TOOLS, allowed_read_only};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};

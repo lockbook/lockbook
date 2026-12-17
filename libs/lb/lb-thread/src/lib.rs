@@ -22,7 +22,7 @@ use lb_rs::io::server::Server;
 use lb_rs::model::errors::LbErr;
 use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
-pub use antigravity::{find as find_antigravity, find_mcp, models as antigravity_models};
+pub use antigravity::{find as find_antigravity, models as antigravity_models};
 pub use claude::find as find_claude;
 pub use codex::{find as find_codex, models as codex_models};
 pub use fork::{fork, seed};
@@ -86,8 +86,6 @@ pub struct Options {
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub antigravity: PathBuf,
-    /// The `lockbook` CLI binary used for `lockbook mcp` by harnesses that spawn MCP servers.
-    pub mcp: PathBuf,
     /// The folder a new session works in. A session already begun stays in its own.
     pub dir: PathBuf,
     /// What this device is called in the thread.
@@ -97,6 +95,15 @@ pub struct Options {
 }
 
 pub const TOOLS: &str = "lockbook";
+
+/// The subset of vault tools available to read-only sessions.
+pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
+    match tool {
+        "read" | "list" | "search" => true,
+        "request_access" => args.get("write").is_none_or(|write| write == false),
+        _ => false,
+    }
+}
 
 /// An authenticated endpoint for one harness process. Dropping it revokes access.
 pub struct HttpMcp {
@@ -112,15 +119,26 @@ impl Drop for HttpMcp {
 }
 
 #[derive(Clone)]
-pub struct Serve(Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>);
+pub struct Serve {
+    handle: Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>,
+    http: Option<Arc<dyn Fn(bool) -> std::io::Result<HttpMcp> + Send + Sync>>,
+}
 
 impl Serve {
     pub fn new(handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(handle))
+        Self { handle: Arc::new(handle), http: None }
+    }
+
+    /// Start a fresh listener only for harnesses that require a separate MCP transport.
+    pub fn with_http(
+        mut self, listen: impl Fn(bool) -> std::io::Result<HttpMcp> + Send + Sync + 'static,
+    ) -> Self {
+        self.http = Some(Arc::new(listen));
+        self
     }
 
     pub(crate) fn handle(&self, message: Value) -> Option<Value> {
-        (self.0)(message)
+        (self.handle)(message)
     }
 }
 
@@ -137,7 +155,6 @@ impl Options {
             claude: claude::find(),
             codex: codex::find(),
             antigravity: antigravity::find(),
-            mcp: antigravity::find_mcp(),
             dir,
             device: device_name(),
             sessions: claude::sessions(),

@@ -13,7 +13,7 @@ use lb_rs::search::ContentSearcher;
 
 use super::scope::{Scope, folder, normalize};
 use super::text::{headings, outline, page, section_of, snippet, thread_text, truncate};
-use crate::link_id;
+use crate::file_cache::link_id;
 
 const SEARCH_HITS: usize = 20;
 const LIST_CAP: usize = 200;

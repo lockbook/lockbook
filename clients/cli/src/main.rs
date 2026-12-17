@@ -285,36 +285,6 @@ fn run() -> CliResult<()> {
             Command::name("sync").description("sync your local changes back to lockbook servers") // todo also back
                 .handler(sync)
         )
-        .subcommand(
-            Command::name("mcp")
-                .description("run Lockbook's MCP server over stdin/stdout")
-                .input(
-                    Flag::<String>::new("data-dir")
-                        .description("path to the Lockbook data directory (defaults to the CLI vault)"),
-                )
-                .input(
-                    Flag::<Uuid>::new("thread")
-                        .description("scope tools to a thread's folder and its granted folders"),
-                )
-                .input(
-                    Flag::<String>::new("scope")
-                        .description("folder path to scope tools to (defaults to /)"),
-                )
-                .input(Flag::bool("read-only").description("allow read-only Lockbook tools only"))
-                .handler(|data_dir, thread, scope, read_only| {
-                    let data_dir = data_dir
-                        .value
-                        .clone()
-                        .unwrap_or_else(|| Config::writeable_path("cli"));
-                    lb_mcp::stdio::run(lb_mcp::stdio::ServeArgs {
-                        data_dir,
-                        thread: thread.value,
-                        scope: scope.value.clone(),
-                        read_only: read_only.get(),
-                    })
-                    .map_err(CliError::from)
-                }),
-        )
         .with_completions()
         .parse()
 }

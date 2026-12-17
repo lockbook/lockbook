@@ -15,7 +15,7 @@ use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
-use lb_thread::{Approval, Command, Event, Harness, Me, Model, Options, Serve, Writing};
+use lb_thread::{Approval, Command, Event, Harness, Me, Model, Options, Writing};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
@@ -61,7 +61,6 @@ pub struct Thread {
     claude: PathBuf,
     codex: PathBuf,
     antigravity: PathBuf,
-    mcp: PathBuf,
     sessions: Option<PathBuf>,
     models: Vec<ModelInfo>,
     codex_models: Vec<Model>,
@@ -265,7 +264,6 @@ impl Thread {
             claude: lb_thread::find_claude(),
             codex: lb_thread::find_codex(),
             antigravity: lb_thread::find_antigravity(),
-            mcp: lb_thread::find_mcp(),
             sessions: None,
             models: Vec::new(),
             codex_models: Vec::new(),
@@ -723,7 +721,6 @@ impl Thread {
         let claude = self.claude.clone();
         let codex = self.codex.clone();
         let antigravity = self.antigravity.clone();
-        let mcp = self.mcp.clone();
         let sessions = self.sessions.clone();
 
         let (tx, rx) = channel();
@@ -747,13 +744,12 @@ impl Thread {
                     opts.claude = claude;
                     opts.codex = codex;
                     opts.antigravity = antigravity;
-                    opts.mcp = mcp;
                     if let Some(sessions) = sessions {
                         opts.sessions = sessions;
                     }
                     opts.device = device;
                     let tools = tools::ThreadTools::new(lb.clone(), id);
-                    opts.serve = Some(Serve::new(move |message| tools.serve(&message)));
+                    opts.serve = Some(tools.into_serve());
                     block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event))
                 }
             };

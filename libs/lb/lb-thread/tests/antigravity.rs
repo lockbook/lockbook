@@ -1,7 +1,5 @@
-use lb_rs::Lb as DiskLb;
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Line, Outcome};
-use lb_rs::service::events::Event as LbEvent;
 use lb_thread::render::{self, DECLINED, Step};
 use lb_thread::{
     Approval, Command, Event, Harness, Options, Writing, antigravity_models, fork, host, read, send,
@@ -9,7 +7,7 @@ use lb_thread::{
 use std::future::pending;
 use std::path::PathBuf;
 use std::time::Duration;
-use test_utils::{test_config, test_core_with_account};
+use test_utils::test_core_with_account;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
@@ -28,21 +26,6 @@ fn device(device: &str) -> Option<Options> {
     opts.antigravity = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agy.py"));
     opts.device = device.into();
     Some(opts)
-}
-
-fn lockbook_cli_bin() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let target_dir = exe.parent()?.parent()?;
-    let bin = target_dir.join("lockbook");
-    if bin.is_file() {
-        Some(bin)
-    } else {
-        eprintln!(
-            "skipped: build lockbook CLI first with `cargo build -p lockbook` (looked at {})",
-            bin.display()
-        );
-        None
-    }
 }
 
 async fn thread<S: lb_rs::io::server::Server, D: lb_rs::io::docs::LocalDocuments>(
@@ -538,109 +521,4 @@ async fn fork_passes_history_and_edit_reports_unsupported() {
         "{:?}",
         ended(&after)
     );
-}
-
-#[tokio::test]
-async fn a_separate_lockbook_mcp_process_shares_the_vault_over_ipc_and_enforces_read_only() {
-    if test_utils::without_server() {
-        return;
-    }
-    let Some(mut opts) = device("mac") else { return };
-    let Some(cli_bin) = lockbook_cli_bin() else { return };
-    opts.mcp = cli_bin;
-
-    let mut cfg = test_config();
-    cfg.background_work = true;
-    let lb = DiskLb::init(cfg).await.unwrap();
-    lb.create_account(&test_utils::random_name(), &test_utils::url(), false)
-        .await
-        .unwrap();
-    let _sync = lb.syncer.lock().await;
-    let mut ipc_events = lb.subscribe();
-
-    let todo = lb.create_at_path("todo.md").await.unwrap();
-    lb.write_document(todo.id, b"buy milk").await.unwrap();
-    let secret = lb.create_at_path("secret/plan.md").await.unwrap();
-    lb.write_document(secret.id, b"ship ipc").await.unwrap();
-
-    let id = lb.create_at_path("work/pairing.thread").await.unwrap().id;
-    let work_note = lb.create_at_path("work/note.md").await.unwrap();
-    lb.write_document(work_note.id, b"in scope").await.unwrap();
-
-    // 1. Separate `lockbook mcp` reads an in-scope note from the shared vault data directory.
-    assert_eq!(say(&lb, id, "lockbook:read:/work/note.md", &opts).await, Outcome::Done);
-    let buffer = read(&lb, id).await.unwrap();
-    let first_answer = answers(&buffer).last().copied().unwrap_or_default();
-    assert!(first_answer.contains("in scope"), "expected in-scope read: {first_answer}");
-
-    // 2. Separate `lockbook mcp` creates a note in scope; host Lb receives IpcChangesApplied and reads it!
-    assert_eq!(
-        say(&lb, id, "lockbook:create:/work/from-mcp.md:written over ipc", &opts).await,
-        Outcome::Done
-    );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !matches!(ipc_events.recv().await.unwrap(), LbEvent::IpcChangesApplied) {}
-    })
-    .await
-    .expect("host Lb should receive IpcChangesApplied when lockbook mcp writes");
-    let created = lb.get_by_path("/work/from-mcp.md").await.unwrap();
-    assert_eq!(lb.read_document(created.id).await.unwrap(), b"written over ipc");
-
-    // 3. Out-of-scope folder is denied until host appends a Body::Grant, after which `lockbook mcp` refreshes.
-    assert_eq!(say(&lb, id, "lockbook:read:/secret/plan.md", &opts).await, Outcome::Done);
-    let buffer = read(&lb, id).await.unwrap();
-    let denied = answers(&buffer).last().copied().unwrap_or_default();
-    assert!(denied.starts_with("lockbook error:"), "expected scope error: {denied}");
-
-    let mut granted = buffer.clone();
-    granted.push(Line {
-        id: Uuid::new_v4(),
-        ts: 1,
-        by: lb.get_account().unwrap().username.clone(),
-        device: opts.device.clone(),
-        body: Body::Grant { path: "/secret/".into(), write: false },
-    });
-    lb.write_document(id, &granted.serialize()).await.unwrap();
-
-    assert_eq!(say(&lb, id, "lockbook:read:/secret/plan.md", &opts).await, Outcome::Done);
-    let buffer = read(&lb, id).await.unwrap();
-    let after_grant = answers(&buffer).last().copied().unwrap_or_default();
-    assert!(after_grant.contains("ship ipc"), "expected post-grant read: {after_grant}");
-
-    // 4. Switching to read-only blocks writes both at permission approval AND inside `lockbook mcp` itself.
-    let ro = |prompt: &str| Command::Send {
-        prompt: prompt.into(),
-        model: None,
-        effort: None,
-        service_tier: None,
-        permission_mode: Some("read-only".into()),
-    };
-    hosted(&lb, id, &opts, |commands, mut events| async move {
-        commands
-            .send(ro("lockbook:create:/work/blocked-perm.md:nope"))
-            .unwrap();
-        line(&mut events, "blocked-perm ended", |b| matches!(b, Body::End { .. })).await;
-        commands
-            .send(ro("mcp-direct:create:/work/blocked-direct.md:nope"))
-            .unwrap();
-        line(&mut events, "blocked-direct ended", |b| matches!(b, Body::End { .. })).await;
-        commands.send(ro("lockbook:read:/work/note.md")).unwrap();
-        line(&mut events, "read ended", |b| matches!(b, Body::End { .. })).await;
-        commands.send(Command::Close).unwrap();
-    })
-    .await;
-
-    let buffer = read(&lb, id).await.unwrap();
-    let all = answers(&buffer);
-    let n = all.len();
-    assert!(n >= 3, "{all:?}");
-    assert!(all[n - 3].starts_with("denied:"), "permission layer must block write: {}", all[n - 3]);
-    assert!(
-        all[n - 2].contains("read only"),
-        "lockbook mcp itself must reject writes in --read-only: {}",
-        all[n - 2]
-    );
-    assert!(all[n - 1].contains("in scope"), "reads still succeed in read-only: {}", all[n - 1]);
-    assert!(lb.get_by_path("/work/blocked-perm.md").await.is_err());
-    assert!(lb.get_by_path("/work/blocked-direct.md").await.is_err());
 }

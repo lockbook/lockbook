@@ -4,8 +4,7 @@ use crate::harness::{
 };
 use crate::process::Process;
 use crate::render::DECLINED;
-use crate::{Error, TOOLS};
-use lb_mcp::{allowed_read_only, is_tool};
+use crate::{Error, HttpMcp, TOOLS, allowed_read_only};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
@@ -29,6 +28,7 @@ pub(crate) struct Running {
     stdout: Lines<BufReader<ChildStdout>>,
     fresh: bool,
     machine: Machine,
+    mcp: Option<HttpMcp>,
 }
 
 pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
@@ -80,6 +80,7 @@ fn start(agy: &Path, dir: &Path, full_access: bool) -> Result<Running, Error> {
         stdout: BufReader::new(stdout).lines(),
         fresh: false,
         machine: Machine::new(dir.to_string_lossy().into_owned()),
+        mcp: None,
     })
 }
 
@@ -106,15 +107,29 @@ pub async fn models(agy: &Path) -> Result<Vec<Model>, Error> {
 
 impl Running {
     async fn begin(&mut self, spawn: &Spawn<'_>) -> Result<(), Error> {
-        self.handshake().await?;
+        let http = self.handshake().await?;
         let (acp_mode, read_only) = permission_mode(spawn.permission_mode);
         self.machine.read_only = read_only;
 
         let mut mcp_servers = Vec::new();
         let mut system_append = String::new();
-        if let Some(spec) = mcp_server_spec(spawn, read_only) {
+        if let Some(listen) = spawn.opts.serve.as_ref().and_then(|s| s.http.as_ref()) {
+            if !http {
+                return Err(Error::Antigravity(
+                    "This version of Antigravity doesn't advertise HTTP MCP support. Update agy to use Lockbook tools.".into(),
+                ));
+            }
+            let server = listen(read_only).map_err(|err| {
+                Error::Antigravity(format!("Couldn't start Lockbook's local MCP server: {err}"))
+            })?;
+            mcp_servers.push(json!({
+                "type": "http",
+                "name": TOOLS,
+                "url": server.url,
+                "headers": [{"name": "Authorization", "value": format!("Bearer {}", server.bearer)}],
+            }));
+            self.mcp = Some(server);
             self.machine.import.mcp_attached = true;
-            mcp_servers.push(spec);
             system_append.push_str(
                 "These tools work in the user's Lockbook, a vault of notes. Check Lockbook tools \
                  when asked about the user's notes.",
@@ -204,20 +219,21 @@ impl Running {
         Ok(())
     }
 
-    async fn handshake(&mut self) -> Result<(), Error> {
-        self.call(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {
-                    "name": "lockbook",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-            }),
-        )
-        .await?;
-        Ok(())
+    async fn handshake(&mut self) -> Result<bool, Error> {
+        let result = self
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "lockbook",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            )
+            .await?;
+        Ok(result.pointer("/agentCapabilities/mcpCapabilities/http") == Some(&Value::Bool(true)))
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
@@ -227,6 +243,7 @@ impl Running {
             loop {
                 match self.stdout.next_line().await {
                     Ok(Some(line)) => {
+                        let line = redact(self.mcp.as_ref(), line);
                         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
                         match (message.get("method"), message.get("id")) {
                             (None, Some(answered)) if answered.as_u64() == Some(id) => {
@@ -304,7 +321,7 @@ impl Running {
             }
             match self.stdout.next_line().await {
                 Ok(Some(line)) => {
-                    self.machine.receive(&line);
+                    self.machine.receive(&redact(self.mcp.as_ref(), line));
                     self.flush_outbound();
                 }
                 Ok(None) => return Ok(None),
@@ -357,13 +374,26 @@ impl Running {
     }
 
     pub(crate) async fn finish(mut self, grace: Duration) -> String {
+        if let Some(mcp) = &self.mcp {
+            mcp.task.abort();
+        }
         if !grace.is_zero() {
             self.machine.close();
             self.flush_outbound();
         }
         self.outbox = None;
-        self.process.finish(grace).await
+        redact(self.mcp.as_ref(), self.process.finish(grace).await)
     }
+}
+
+// ACP diagnostics can echo the session configuration. Keep the bearer out of synced turns.
+fn redact(mcp: Option<&HttpMcp>, text: String) -> String {
+    if let Some(mcp) = mcp
+        && text.contains(&mcp.bearer)
+    {
+        return text.replace(&mcp.bearer, "[redacted]");
+    }
+    text
 }
 
 /// Pure, IO-free ACP session state machine: owns the active turn, held follow-up queue, pending
@@ -794,28 +824,12 @@ fn permission_mode(mode: Option<&str>) -> (Option<&'static str>, bool) {
     }
 }
 
-/// Builds the ACP `stdio` MCP server entry pointing at `lockbook mcp` sharing the vault data
-/// directory over `lb-rs` IPC.
-fn mcp_server_spec(spawn: &Spawn<'_>, read_only: bool) -> Option<Value> {
-    let data_dir = spawn.data_dir?;
-    let bin = &spawn.opts.mcp;
-    if !bin.is_file() {
-        return None;
-    }
-    let mut args = vec![
-        "mcp".to_string(),
-        format!("--data-dir={}", data_dir.to_string_lossy()),
-        format!("--thread={}", spawn.thread),
-    ];
-    if read_only {
-        args.push("--read-only".to_string());
-    }
-    Some(json!({
-        "name": TOOLS,
-        "command": bin.to_string_lossy(),
-        "args": args,
-        "env": [],
-    }))
+/// Only auto-approve the exact tool names we expose, never arbitrary MCP prefixes.
+fn is_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "search" | "read" | "list" | "edit" | "create" | "move" | "delete" | "request_access"
+    )
 }
 
 fn current_model(value: &Value) -> Option<String> {
@@ -1401,38 +1415,6 @@ pub fn find() -> PathBuf {
         .chain(shared)
         .find(|at| at.is_file())
         .unwrap_or_else(|| "agy".into())
-}
-
-/// Locates the `lockbook` CLI binary (alongside the current executable, on `PATH`, or in standard
-/// user/Homebrew install directories) to run `lockbook mcp` for Antigravity sessions.
-pub fn find_mcp() -> PathBuf {
-    let exe = std::env::current_exe().ok();
-    let exe_dir = exe.as_deref().and_then(Path::parent);
-    let exe_parent = exe_dir.and_then(Path::parent);
-    let beside = [exe_dir, exe_parent]
-        .into_iter()
-        .flatten()
-        .map(|dir| dir.join("lockbook"));
-
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let on_path = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|dir| dir.join("lockbook"));
-    let installed = [".cargo/bin/lockbook", ".local/bin/lockbook"]
-        .iter()
-        .filter_map(|at| Some(home.as_ref()?.join(at)));
-    let shared = ["/opt/homebrew/bin/lockbook", "/usr/local/bin/lockbook"]
-        .iter()
-        .map(PathBuf::from);
-
-    beside
-        .chain(on_path)
-        .chain(installed)
-        .chain(shared)
-        .find(|at| at.is_file())
-        .unwrap_or_else(|| "lockbook".into())
 }
 
 #[cfg(test)]
