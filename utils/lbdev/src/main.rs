@@ -7,6 +7,7 @@ mod utils;
 use cli_rs::arg::Arg;
 use cli_rs::cli_error::Exit;
 use cli_rs::command::Command;
+use cli_rs::flag::Flag;
 use cli_rs::parser::Cmd;
 use releaser::version::BumpType;
 
@@ -59,7 +60,8 @@ fn main() {
                         .input(Arg::name("bump-type").default(BumpType::Today))
                         .handler(|bump| releaser::version::bump(bump.get())),
                     )
-                .subcommand(Command::name("github-release").handler(releaser::github::create_release))
+                .subcommand(Command::name("github-release").description("Create or resume a draft release").handler(releaser::github::create_release))
+                .subcommand(Command::name("publish-release").description("Verify and publish the staged GitHub draft").handler(releaser::github::publish))
                 .subcommand(Command::name("apple")
                     .subcommand(Command::name("all").handler(releaser::apple::release))
                     .subcommand(Command::name("cli").handler(releaser::apple::cli::release))
@@ -68,6 +70,11 @@ fn main() {
                     .subcommand(Command::name("ios").handler(|| releaser::apple::ios::release(true)))
                     .subcommand(Command::name("mac-app-store").handler(|| releaser::apple::mac::app_store(true)))
                     .subcommand(Command::name("mac-gh").description("Stage the standalone DMG and Sparkle archive for GitHub Releases").handler(|| releaser::apple::mac::standalone(true)))
+                    .subcommand(Command::name("prepare-sparkle").description("Install Sparkle tools and configure the app if SPARKLE_PUBLIC_KEY is set").handler(|| releaser::apple::sparkle::prepare(false)))
+                    .subcommand(Command::name("sign-updates")
+                        .description("Sign the staged Sparkle appcast and updates")
+                        .input(Flag::bool("local").description("Use a local appcast and previous-<build>.zip for offline testing"))
+                        .handler(|local| releaser::apple::sparkle::sign_updates(local.get())))
                     .subcommand(Command::name("app-store-submit").description("submits the archived iOS and macOS builds for app store review").handler(releaser::apple::app_store::submit_for_review))
                 )
                 .subcommand(Command::name("android")

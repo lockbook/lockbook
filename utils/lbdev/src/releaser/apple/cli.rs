@@ -4,12 +4,11 @@ use crate::releaser::utils::{lb_version, sha_file};
 use crate::utils::CommandRunner;
 use cli_rs::cli_error::CliResult;
 use std::env;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-pub(super) const CLI_NAME: &str = "lockbook-cli-macos.tar.gz";
+pub(crate) const CLI_NAME: &str = "lockbook-cli-macos.tar.gz";
 
 pub fn release() -> CliResult<()> {
     let release = github::release()?;
@@ -75,7 +74,7 @@ pub fn update_brew() -> CliResult<()> {
     }
 
     clone_brew_repo(&gh, &temp_dir)?;
-    overwrite_lockbook_rb(&temp_dir);
+    overwrite_lockbook_rb(&temp_dir)?;
     push_brew(&temp_dir)?;
 
     fs::remove_dir_all(&temp_dir).unwrap();
@@ -89,9 +88,9 @@ fn clone_brew_repo(gh: &Github, temp_dir: &Path) -> CliResult<()> {
         .assert_success()
 }
 
-fn overwrite_lockbook_rb(temp_dir: &Path) {
+fn overwrite_lockbook_rb(temp_dir: &Path) -> CliResult<()> {
     let version = lb_version();
-    let sha = sha_file(&tarred_binary());
+    let sha = sha_file(tarred_binary())?;
 
     let new_content = format!(
         r#"
@@ -116,8 +115,8 @@ end
     );
 
     let formula_path = temp_dir.join("Formula/lockbook.rb");
-    let mut file = File::create(formula_path).unwrap();
-    file.write_all(new_content.as_bytes()).unwrap();
+    fs::write(formula_path, new_content)?;
+    Ok(())
 }
 
 fn push_brew(temp_dir: &Path) -> CliResult<()> {

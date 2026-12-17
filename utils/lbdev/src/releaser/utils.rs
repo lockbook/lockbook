@@ -1,7 +1,9 @@
 use cli_rs::cli_error::CliResult;
 use gh_release::RepoInfo;
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use toml::Value;
 
@@ -34,12 +36,17 @@ pub fn android_version_code() -> CliResult<i64> {
         .unwrap())
 }
 
-pub fn sha_file(file: &str) -> String {
-    let bytes = fs::read(file).unwrap();
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let result = hasher.finalize();
-    hex::encode(result)
+pub fn sha_file(path: impl AsRef<Path>) -> CliResult<String> {
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hex::encode(digest.finalize()));
+        }
+        digest.update(&buf[..n]);
+    }
 }
 
 pub fn commit_hash() -> String {

@@ -46,9 +46,7 @@ jobs:
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          bash clients/apple/sparkle/publish.sh mac-sparkle
-          echo "tag=$(cat mac-sparkle/tag.txt)" >> "$GITHUB_OUTPUT"
+        run: cargo run --locked -p lbdev -- releaser publish-release
 
   update_homebrew:
     needs: release

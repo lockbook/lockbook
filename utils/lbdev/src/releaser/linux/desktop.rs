@@ -338,7 +338,7 @@ fn appimage_system_lib(soname: &str) -> CliResult<PathBuf> {
 fn appimage_fetch(url: &str, sha256: &str) -> CliResult<PathBuf> {
     let out_dir = fs::canonicalize(APPIMAGE_OUT).unwrap();
     let path = out_dir.join(url.rsplit('/').next().unwrap());
-    let verified = |path: &Path| path.exists() && sha_file(path.to_str().unwrap()) == sha256;
+    let verified = |path: &Path| sha_file(path).is_ok_and(|hash| hash == sha256);
 
     if !verified(&path) {
         Command::new("curl")

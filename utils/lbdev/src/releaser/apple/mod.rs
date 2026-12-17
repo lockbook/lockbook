@@ -2,6 +2,7 @@ pub mod app_store;
 pub mod cli;
 pub mod ios;
 pub mod mac;
+pub mod sparkle;
 
 use chrono_tz::America::New_York;
 use cli_rs::cli_error::CliResult;
@@ -14,6 +15,19 @@ use std::process::Command;
 use crate::local::apple_ws_all;
 use crate::releaser::github;
 use crate::utils::CommandRunner;
+
+const BUILD: &str = "clients/apple/build";
+const DSYMS: &[(&str, &str)] = &[
+    ("iOS", "lockbook-ios-dsyms.zip"),
+    ("macOS", "lockbook-macos-dsyms.zip"),
+    ("Direct", "lockbook-macos-direct-dsyms.zip"),
+];
+
+pub(super) fn release_assets() -> impl Iterator<Item = &'static str> {
+    [mac::DMG, mac::ZIP, cli::CLI_NAME, sparkle::APPCAST]
+        .into_iter()
+        .chain(DSYMS.iter().map(|&(_, name)| name))
+}
 
 pub fn release() -> CliResult<()> {
     let draft = github::release()?;
@@ -32,17 +46,13 @@ pub fn release() -> CliResult<()> {
 }
 
 fn stage_release(draft: github::Release) -> CliResult<()> {
-    let build = Path::new("clients/apple/build");
+    let build = Path::new(BUILD);
     fs::write(build.join("release.id"), draft.id.to_string())?;
     fs::write(build.join("tag.txt"), draft.tag_name)?;
     fs::write(build.join("notes.txt"), draft.body.unwrap_or_default())?;
     fs::copy(cli::tarred_binary(), build.join(cli::CLI_NAME))?;
 
-    for (platform, name) in [
-        ("iOS", "lockbook-ios-dsyms.zip"),
-        ("macOS", "lockbook-macos-dsyms.zip"),
-        ("Direct", "lockbook-macos-direct-dsyms.zip"),
-    ] {
+    for &(platform, name) in DSYMS {
         Command::new("ditto")
             .current_dir(build)
             .args(["-ck", "--keepParent", &format!("Lockbook-{platform}.xcarchive/dSYMs"), name])
@@ -59,8 +69,8 @@ pub fn build_number() -> String {
 }
 
 fn clean_build_dir() {
-    let build_dir = Path::new("clients/apple/build");
+    let build_dir = Path::new(BUILD);
     if build_dir.exists() {
-        fs::remove_dir_all("clients/apple/build").unwrap()
+        fs::remove_dir_all(build_dir).unwrap()
     }
 }

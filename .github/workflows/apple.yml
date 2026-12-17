@@ -39,31 +39,13 @@ jobs:
       run: cargo r -p lbdev releaser apple all
     - name: Verify the direct app and test the feed generator
       if: inputs.release
-      working-directory: clients/apple
-      run: |
-        python3 -B sparkle/test_install.py build/Lockbook-macOS.xcarchive/Products/Applications/Lockbook.app build/Lockbook.app build/lockbook-macos.dmg
-        for flags in "" "-DLOCKBOOK_DIRECT"; do
-          swiftc $flags App/State/MacDataDirectory.swift sparkle/test_data_directory.swift -o build/test_data_directory
-          build/test_data_directory
-        done
-        python3 -B sparkle/test_appcast.py
+      run: cargo test --locked -p lbdev 'releaser::' -- --include-ignored --skip ad_hoc_install
     - name: Sign the direct Mac release
       if: inputs.release
-      working-directory: clients/apple
       env:
         SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        FIRST_RELEASE: ${{ vars.SPARKLE_FIRST_RELEASE }}
-      run: |
-        tag=$(cat build/tag.txt)
-        if [[ "$tag" == "$FIRST_RELEASE" ]]; then
-          set -- --bootstrap
-        fi
-        python3 -B sparkle/appcast.py build "$tag" "$@"
-        cd build
-        shopt -s nullglob
-        shasum -a 256 lockbook-macos.dmg lockbook-macos.app.zip lockbook-cli-macos.tar.gz \
-          lockbook-ios-dsyms.zip lockbook-macos-dsyms.zip lockbook-macos-direct-dsyms.zip \
-          *.delta appcast.xml > assets.sha256
+        SPARKLE_FIRST_RELEASE: ${{ vars.SPARKLE_FIRST_RELEASE }}
+      run: target/debug/lbdev releaser apple sign-updates
     - uses: actions/upload-artifact@v4
       if: inputs.release
       with:

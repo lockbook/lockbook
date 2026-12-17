@@ -5,12 +5,16 @@ use cli_rs::cli_error::{CliError, CliResult};
 use std::path::Path;
 use std::process::Command;
 
-use super::{build_number, clean_build_dir};
+use super::{BUILD, build_number, clean_build_dir, sparkle};
 
-const BUILD: &str = "clients/apple/build";
-const ZIP: &str = "lockbook-macos.app.zip";
-const DMG: &str = "lockbook-macos.dmg";
+mod packaging;
 
+pub(crate) const ZIP: &str = "lockbook-macos.app.zip";
+pub(crate) const DMG: &str = "lockbook-macos.dmg";
+const APP_IN_ARCHIVE: &str = "Products/Applications/Lockbook.app";
+const TEAM: &str = "39ZS78S25U";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Distribution {
     Store,
     Ci,
@@ -35,13 +39,9 @@ pub fn standalone(clean_and_build: bool) -> CliResult<()> {
         apple_ws_macos()?;
         clean_build_dir();
     }
-    Command::new("python3")
-        .arg("clients/apple/sparkle/prepare.py")
-        .assert_success()?;
+    sparkle::prepare(true)?;
     archive_and_export(Distribution::Direct)?;
-    Command::new("python3")
-        .args(["-B", "clients/apple/sparkle/dmg.py"])
-        .assert_success()?;
+    packaging::package()?;
     notarize(DMG, DMG)
 }
 
@@ -77,13 +77,7 @@ fn archive_and_export(distribution: Distribution) -> CliResult<()> {
         .arg(format!("CURRENT_PROJECT_VERSION={}", build_number()))
         .assert_success()?;
 
-    let verify = |app: &Path| {
-        Command::new("python3")
-            .args(["-B", "clients/apple/sparkle/verify.py", channel])
-            .arg(app)
-            .assert_success()
-    };
-    verify(&Path::new(&path).join("Products/Applications/Lockbook.app"))?;
+    packaging::verify(&Path::new(&path).join(APP_IN_ARCHIVE), distribution)?;
 
     Command::new("xcodebuild")
         .args([
@@ -101,7 +95,7 @@ fn archive_and_export(distribution: Distribution) -> CliResult<()> {
     if matches!(distribution, Distribution::Store) {
         return Ok(());
     }
-    verify(&Path::new(BUILD).join("Lockbook.app"))?;
+    packaging::verify(&Path::new(BUILD).join("Lockbook.app"), distribution)?;
     notarize_app()
 }
 
@@ -119,7 +113,7 @@ fn notarize_app() -> CliResult<()> {
 }
 
 fn notarize(submission: &str, staple: &str) -> CliResult<()> {
-    // Avoid CommandRunner's debug rendering and retry on credential-bearing failures.
+    // Keep the password out of CommandRunner's error output.
     let status = Command::new("xcrun")
         .current_dir(BUILD)
         .args([
@@ -131,7 +125,7 @@ fn notarize(submission: &str, staple: &str) -> CliResult<()> {
             "--password",
             &AppStore::env().0,
             "--team-id",
-            "39ZS78S25U",
+            TEAM,
             "--wait",
         ])
         .status()?;

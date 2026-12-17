@@ -7,12 +7,16 @@ use serde::Deserialize;
 use std::fs::File;
 use std::path::Path;
 
+mod publish;
+pub(crate) use publish::{publish, write_apple_manifest};
+
 #[derive(Deserialize)]
 pub struct Release {
     pub id: u64,
     pub tag_name: String,
     pub body: Option<String>,
     pub draft: bool,
+    prerelease: bool,
     target_commitish: String,
     assets: Vec<Asset>,
 }
@@ -22,33 +26,58 @@ struct Asset {
     id: u64,
     name: String,
     state: String,
+    digest: Option<String>,
+}
+
+impl Asset {
+    fn uploaded(&self, hash: Option<&str>) -> bool {
+        self.state == "uploaded"
+            && hash.is_none_or(|expected| {
+                self.digest
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("sha256:"))
+                    == Some(expected)
+            })
+    }
 }
 
 impl Release {
     pub fn upload(&self, name: &str, mime: &str, path: impl AsRef<Path>) -> CliResult<()> {
         let client = ReleaseClient::new(Github::env().0).unwrap();
-        // A retry of the same commit can find other platforms already staged.
-        // Keep completed uploads and clear only an incomplete draft upload.
+        self.upload_asset(&client, name, mime, path.as_ref(), None)
+    }
+
+    fn upload_asset(
+        &self, client: &ReleaseClient, name: &str, mime: &str, path: &Path, hash: Option<&str>,
+    ) -> CliResult<()> {
+        // A retry may have already staged some files. Signed Apple assets
+        // must also match the exact bytes from the current signing run.
         if self.draft {
             if let Some(asset) = self.assets.iter().find(|a| a.name == name) {
-                if asset.state == "uploaded" {
+                if asset.uploaded(hash) {
                     return Ok(());
                 }
-                client.delete_release_asset(&lb_repo(), asset.id).unwrap();
+                client
+                    .delete_release_asset(&lb_repo(), asset.id)
+                    .map_err(|e| format!("Failed to replace draft asset {name}: {e:?}"))?;
             }
         }
         client
             .upload_release_asset(&lb_repo(), self.id, name, mime, File::open(path)?, None)
-            .unwrap();
+            .map_err(|e| format!("Failed to upload {name}: {e:?}"))?;
         Ok(())
     }
+}
+
+fn releases_url() -> String {
+    let repo = lb_repo();
+    format!("https://api.github.com/repos/{}/{}/releases", repo.owner, repo.repo_name)
 }
 
 // GitHub's releases/tags endpoint only returns published releases. Authenticated
 // listing also finds the draft while the platform jobs upload in parallel.
 fn find_release(token: &str, tag: &str) -> CliResult<Option<Release>> {
-    let repo = lb_repo();
-    let url = format!("https://api.github.com/repos/{}/{}/releases", repo.owner, repo.repo_name);
+    let url = releases_url();
     let client = reqwest::blocking::Client::builder()
         .user_agent("lbdev")
         .build()?;
