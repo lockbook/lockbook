@@ -70,6 +70,7 @@ const MODELS: [(&str, Option<&str>); 5] = [
     ("Haiku", Some("haiku")),
 ];
 const ADD_KEY: &str = "anthropic-key";
+const CHECK_SERVICE: &str = "check-service";
 const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
     ("Low", Some("low")),
@@ -101,14 +102,19 @@ const CODEX_PERMISSION_TIPS: [(Option<&str>, &str); 3] = [
     (Some("read-only"), "Lockbook notes are read only. Codex asks before writing to local files"),
     (Some("full-access"), "Everything goes ahead without asking, outside the folder too"),
 ];
-const ANTIGRAVITY_PERMISSIONS: [(&str, Option<&str>); 4] = [
+const ANTIGRAVITY_PERMISSIONS: [(&str, Option<&str>); 5] = [
     ("Default permissions", None),
+    ("Read only", Some("read-only")),
     ("Accept edits", Some("accept-edits")),
     ("Auto", Some("auto")),
     ("Full access", Some("full-access")),
 ];
-const ANTIGRAVITY_PERMISSION_TIPS: [(Option<&str>, &str); 4] = [
+const ANTIGRAVITY_PERMISSION_TIPS: [(Option<&str>, &str); 5] = [
     (None, "Antigravity asks before edits and commands"),
+    (
+        Some("read-only"),
+        "Lockbook notes are read only. Antigravity asks before local edits and commands",
+    ),
     (Some("accept-edits"), "Edits files in the folder without asking; still asks before commands"),
     (Some("auto"), "Antigravity approves edits and safe commands, and asks before risky actions"),
     (Some("full-access"), "Everything goes ahead without asking"),
@@ -150,7 +156,7 @@ impl Thread {
             self.take(lines);
         }
         if let Some(dir) = arrived(&mut self.picking).flatten() {
-            self.set_prefs(ThreadPrefs { dir: Some(dir), ..self.prefs.clone() });
+            self.choose_folder(dir);
         }
         if let Some(forked) = self.pump_fork() {
             ui.ctx().open_file(forked, true);
@@ -200,6 +206,7 @@ impl Thread {
                 let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
                 let mut took = None;
                 if pressed(Key::Escape) && self.keying {
+                    self.composer.set_text("");
                     self.keying = false;
                     took = Some(Key::Escape);
                 } else if pressed(Key::Escape) && (self.editing.is_some() || running) {
@@ -910,7 +917,7 @@ impl Thread {
         ui.painter()
             .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
         let tip = match (lockbook || dir.is_some(), running) {
-            (false, _) => "Choose a folder for turns to run in first".to_string(),
+            (false, _) => self.folder_hint(),
             (true, true) if lockbook || agent == Agent::Runs(Harness::Antigravity) => {
                 "Queue this: it's taken up when this turn ends".to_string()
             }
@@ -946,14 +953,23 @@ impl Thread {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
+        let check = match &self.service {
+            Some(service) if service.checking.is_some() => "Checking for coding agents…",
+            _ => "Check for coding agents",
+        };
+        let refresh = self
+            .service
+            .as_ref()
+            .map(|_| (check.into(), Some(CHECK_SERVICE.into())));
         let harnesses: Options = Harness::ALL
             .into_iter()
-            .filter(|harness| self.installed(*harness))
+            .filter(|harness| self.installed(*harness) || agent == Agent::Runs(*harness))
             .map(Agent::Runs)
             .chain([Agent::Lockbook])
             .map(|agent| (agent.title().to_string(), agent.pref()))
+            .chain(refresh)
             .collect();
-        let choosing = !begun && harnesses.len() > 1;
+        let choosing = !begun && self.run.is_none() && harnesses.len() > 1;
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
         let key =
             (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
@@ -1016,6 +1032,12 @@ impl Thread {
                 let (resp, choice) = choose(ui, t, "Claude Code", &harnesses, now);
                 tip_text(ui.ctx(), &resp, "The agent that answers in this thread");
                 picked = picked.or(choice.map(Pick::Harness));
+            } else if self.service.is_some()
+                && matches!(agent, Agent::Runs(h) if !self.installed(h))
+            {
+                if chip(ui, t, None, check, t.accent()).clicked() {
+                    picked = Some(Pick::Harness(Some(CHECK_SERVICE.into())));
+                }
             }
 
             if !lockbook {
@@ -1027,11 +1049,11 @@ impl Thread {
                         format!("This thread's session works in {}", dir.display())
                     }
                     Some(dir) => format!("The session will work in {}", dir.display()),
-                    None => "The folder on this device that the session works in".to_string(),
+                    None => self.folder_hint(),
                 };
                 tip_text(ui.ctx(), &resp, tip);
                 // a session stays in the folder it began in
-                if !begun && resp.clicked() {
+                if self.run.is_none() && (!begun || dir.is_none()) && resp.clicked() {
                     picked = Some(Pick::Folder);
                 }
             }
@@ -1086,9 +1108,16 @@ impl Thread {
                 .inner
         });
         match picked {
+            Some(Pick::Harness(Some(action))) if action == CHECK_SERVICE => self.discover(true),
             Some(Pick::Harness(harness)) => {
+                if keying && harness != agent.pref() {
+                    // The key entry field shares the composer with agent prompts.
+                    self.composer.set_text("");
+                    self.keying = false;
+                }
                 let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
                 self.set_prefs(fresh);
+                return;
             }
             Some(Pick::Folder) => self.pick_folder(),
             Some(Pick::Permission(permission)) => {
@@ -1132,7 +1161,7 @@ impl Thread {
                     false => self.send(text),
                 }
             } else if typed {
-                self.error = Some("Choose a folder for turns to run in.".into());
+                self.error = Some(self.folder_hint());
             }
         }
     }

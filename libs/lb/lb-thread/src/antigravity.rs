@@ -85,6 +85,10 @@ fn start(agy: &Path, dir: &Path, full_access: bool) -> Result<Running, Error> {
 }
 
 pub async fn models(agy: &Path) -> Result<Vec<Model>, Error> {
+    #[cfg(target_os = "macos")]
+    if crate::sandboxed() {
+        return crate::xpc::models(crate::Harness::Antigravity).await;
+    }
     let dir = std::env::temp_dir();
     let mut running = start(agy, &dir, false)?;
     let listed = async {
@@ -154,7 +158,7 @@ impl Running {
             });
         }
 
-        let begun = match spawn.session {
+        let begun = match &spawn.session {
             Session::New(_) => {
                 self.fresh = true;
                 self.call("session/new", params).await?
@@ -1394,10 +1398,13 @@ fn pictured(call: &str, media: &str, data: &str) -> Option<Shot> {
         "webp" => "webp",
         _ => return None,
     };
-    Some(Shot { call: call.to_string(), extension, data: data.to_string() })
+    Some(Shot { call: call.to_string(), extension: extension.into(), data: data.to_string() })
 }
 
 pub fn find() -> PathBuf {
+    if crate::sandboxed() {
+        return PathBuf::new();
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let installed = [".local/bin/agy", ".antigravity/bin/agy"]
         .iter()

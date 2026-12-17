@@ -1,13 +1,12 @@
 //! Stateless Streamable HTTP for local MCP clients. Each listener belongs to one client
-//! and can reach only the handler the workspace gave it.
+//! and can reach only the handler bound to that session.
 use std::convert::Infallible;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use crate::HttpMcp;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
@@ -15,7 +14,6 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use lb_thread::HttpMcp;
 use rand::RngCore;
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -23,6 +21,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+pub const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const CONNECTIONS: usize = 16;
 
@@ -44,7 +43,7 @@ pub fn listen(handle: impl FnMut(&Value) -> Option<Value> + Send + 'static) -> i
     rand::rngs::OsRng
         .try_fill_bytes(&mut secret)
         .map_err(io::Error::other)?;
-    let bearer = URL_SAFE_NO_PAD.encode(secret);
+    let bearer = base64::encode_config(secret, base64::URL_SAFE_NO_PAD);
     let endpoint = Arc::new(Endpoint {
         host,
         authorization: format!("Bearer {bearer}"),
@@ -110,7 +109,7 @@ impl<F: FnMut(&Value) -> Option<Value> + Send + 'static> Endpoint<F> {
             return empty(StatusCode::METHOD_NOT_ALLOWED);
         }
         if let Some(version) = headers.get("mcp-protocol-version") {
-            if !super::PROTOCOLS.iter().any(|v| version == *v) {
+            if !PROTOCOLS.iter().any(|v| version == *v) {
                 return empty(StatusCode::BAD_REQUEST);
             }
         }

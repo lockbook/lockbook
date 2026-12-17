@@ -2,7 +2,7 @@ use crate::local::apple_ws_macos;
 use crate::releaser::secrets::{AppStore, Github};
 use crate::releaser::utils::{lb_repo, lb_version};
 use crate::utils::CommandRunner;
-use cli_rs::cli_error::CliResult;
+use cli_rs::cli_error::{CliError, CliResult};
 use gh_release::ReleaseClient;
 use std::fs::File;
 use std::process::Command;
@@ -76,8 +76,34 @@ fn archive() -> CliResult<()> {
     Ok(())
 }
 
-fn notarize() -> CliResult<()> {
+pub(super) fn submit_for_notarization(zip: &str) -> CliResult<()> {
     let asc = AppStore::env();
+    let submission = Command::new("xcrun")
+        .args([
+            "notarytool",
+            "submit",
+            zip,
+            "--apple-id",
+            "parth@mehrotra.me",
+            "--password",
+            &asc.0,
+            "--team-id",
+            "39ZS78S25U",
+            "--wait",
+            "--output-format",
+            "json",
+        ])
+        .output()
+        .map_err(|err| CliError::from(err.to_string()))?;
+    let status =
+        serde_json::from_slice::<serde_json::Value>(&submission.stdout).unwrap_or_default();
+    if !submission.status.success() || status["status"] != "Accepted" {
+        return Err(CliError::from(format!("Notarization failed for {zip} ({status})")));
+    }
+    Ok(())
+}
+
+fn notarize() -> CliResult<()> {
     Command::new("ditto")
         .arg("-c")
         .arg("-k")
@@ -87,20 +113,7 @@ fn notarize() -> CliResult<()> {
         .current_dir("clients/apple/build")
         .assert_success()?;
 
-    Command::new("xcrun")
-        .args([
-            "notarytool",
-            "submit",
-            "clients/apple/build/lockbook-macos.app.zip",
-            "--apple-id",
-            "parth@mehrotra.me",
-            "--password",
-            &asc.0,
-            "--team-id",
-            "39ZS78S25U",
-            "--wait",
-        ])
-        .assert_success()?;
+    submit_for_notarization("clients/apple/build/lockbook-macos.app.zip")?;
 
     Command::new("xcrun")
         .args(["stapler", "staple", "-v", "clients/apple/build/Lockbook.app"])

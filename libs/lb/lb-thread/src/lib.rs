@@ -12,9 +12,41 @@ mod codex;
 mod fork;
 mod harness;
 mod host;
+pub mod http;
 mod process;
 pub mod render;
 mod session;
+#[cfg(target_os = "macos")]
+mod xpc;
+#[cfg(target_os = "macos")]
+pub use xpc::sandboxed;
+#[cfg(all(target_os = "macos", feature = "service"))]
+pub use xpc::serve;
+
+#[cfg(not(target_os = "macos"))]
+pub fn sandboxed() -> bool {
+    false
+}
+
+/// Query the optional CLI only when the current app is sandboxed.
+pub async fn available() -> Result<Vec<Harness>, Error> {
+    #[cfg(target_os = "macos")]
+    if sandboxed() {
+        return xpc::available().await;
+    }
+    Ok(installed())
+}
+
+fn installed() -> Vec<Harness> {
+    Harness::ALL
+        .into_iter()
+        .filter(|h| match h {
+            Harness::ClaudeCode => find_claude().is_file(),
+            Harness::Codex => find_codex().is_file(),
+            Harness::Antigravity => find_antigravity().is_file(),
+        })
+        .collect()
+}
 
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
@@ -120,12 +152,33 @@ impl Drop for HttpMcp {
 
 #[derive(Clone)]
 pub struct Serve {
-    handle: Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>,
+    handle: Arc<dyn Fn(Value, bool) -> Option<Value> + Send + Sync>,
     http: Option<Arc<dyn Fn(bool) -> std::io::Result<HttpMcp> + Send + Sync>>,
 }
 
 impl Serve {
     pub fn new(handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) -> Self {
+        Self::with_permissions(move |message, read_only| {
+            if read_only && message["method"] == "tools/call" {
+                let params = &message["params"];
+                if !allowed_read_only(params["name"].as_str()?, &params["arguments"]) {
+                    return Some(serde_json::json!({
+                        "jsonrpc": "2.0", "id": message["id"],
+                        "result": {
+                            "isError": true,
+                            "content": [{"type": "text", "text": "Lockbook is read only."}]
+                        }
+                    }));
+                }
+            }
+            handle(message)
+        })
+    }
+
+    /// The app supplies the read-only flag from the local run settings.
+    pub fn with_permissions(
+        handle: impl Fn(Value, bool) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
         Self { handle: Arc::new(handle), http: None }
     }
 
@@ -137,8 +190,12 @@ impl Serve {
         self
     }
 
+    fn scoped(&self, message: Value, read_only: bool) -> Option<Value> {
+        (self.handle)(message, read_only)
+    }
+
     pub(crate) fn handle(&self, message: Value) -> Option<Value> {
-        (self.handle)(message)
+        self.scoped(message, false)
     }
 }
 
@@ -166,6 +223,21 @@ impl Options {
 /// This device's name: `LOCKBOOK_DEVICE` where set, otherwise its hostname.
 pub fn device_name() -> String {
     let named = std::env::var("LOCKBOOK_DEVICE").ok();
+    #[cfg(target_os = "macos")]
+    let hostname = || {
+        let mut name = [0; 256];
+        // SAFETY: gethostname writes at most the supplied buffer length.
+        if unsafe { libc::gethostname(name.as_mut_ptr(), name.len()) } != 0 {
+            return None;
+        }
+        let bytes = name.map(|c| c as u8);
+        let host = std::ffi::CStr::from_bytes_until_nul(&bytes)
+            .ok()?
+            .to_str()
+            .ok()?;
+        Some(host.trim_end_matches(".local").to_string())
+    };
+    #[cfg(not(target_os = "macos"))]
     let hostname = || {
         let output = std::process::Command::new("hostname").output().ok()?;
         let name = String::from_utf8(output.stdout).ok()?;
@@ -343,7 +415,7 @@ fn now() -> i64 {
 }
 
 /// The git checkout at `dir`, if it is one.
-pub(crate) fn checkout(dir: &Path) -> Option<Checkout> {
+fn git_checkout(dir: &Path) -> Option<Checkout> {
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
             .current_dir(dir)

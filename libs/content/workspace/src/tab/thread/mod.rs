@@ -62,6 +62,8 @@ pub struct Thread {
     codex: PathBuf,
     antigravity: PathBuf,
     sessions: Option<PathBuf>,
+    /// In the sandbox, discovery runs off the UI thread through the optional CLI.
+    service: Option<Service>,
     models: Vec<ModelInfo>,
     codex_models: Vec<Model>,
     listing: Option<Receiver<Vec<Model>>>,
@@ -107,6 +109,13 @@ pub struct Thread {
     forked_from: Option<(Uuid, Option<String>)>,
     /// The view sat at the newest line last frame.
     following: bool,
+}
+
+#[derive(Default)]
+struct Service {
+    installed: Vec<Harness>,
+    checking: Option<Receiver<Result<Vec<Harness>, String>>>,
+    requested: bool,
 }
 
 struct Row {
@@ -265,6 +274,7 @@ impl Thread {
             codex: lb_thread::find_codex(),
             antigravity: lb_thread::find_antigravity(),
             sessions: None,
+            service: lb_thread::sandboxed().then(Service::default),
             models: Vec::new(),
             codex_models: Vec::new(),
             listing: None,
@@ -313,6 +323,12 @@ impl Thread {
         });
         thread.rebuild();
         thread.recover();
+        if !embedded
+            && (thread.buffer.session().is_none()
+                || !thread.lockbook() && thread.host() == Host::Here)
+        {
+            thread.discover(false);
+        }
         thread
     }
 
@@ -370,6 +386,10 @@ impl Thread {
     }
 
     fn answer(&mut self, allow: bool) {
+        if !self.lockbook() && self.dir().is_none() {
+            self.error = Some(self.folder_hint());
+            return;
+        }
         let Some(Asking { path, write, .. }) = self.asking.take() else { return };
         if allow {
             let grant = Command::Grant { path: path.clone(), write };
@@ -464,7 +484,7 @@ impl Thread {
     fn send(&mut self, text: String) {
         self.error = None;
         if !self.lockbook() && self.dir().is_none() {
-            self.error = Some("Choose a folder for turns to run in.".into());
+            self.error = Some(self.folder_hint());
             return;
         }
         let prefs = self.settings();
@@ -564,6 +584,10 @@ impl Thread {
             None => Some(Agent::Runs(Harness::ClaudeCode)),
             Some(harness) => Agent::named(harness),
         };
+        // Discovery can finish while the user is typing. Never reroute their prompt.
+        if self.service.is_some() {
+            return chosen.unwrap_or(Agent::Lockbook);
+        }
         let here = |agent: &Agent| match agent {
             Agent::Lockbook => true,
             Agent::Runs(harness) => self.installed(*harness),
@@ -576,6 +600,9 @@ impl Thread {
     }
 
     fn installed(&self, harness: Harness) -> bool {
+        if let Some(service) = &self.service {
+            return service.installed.contains(&harness);
+        }
         match harness {
             Harness::ClaudeCode => self.claude.is_file(),
             Harness::Codex => self.codex.is_file(),
@@ -614,7 +641,9 @@ impl Thread {
             !m.service_tiers.is_empty()
                 && (tier == "default" || m.service_tiers.iter().any(|t| t.id == *tier))
         };
-        let loading = !self.listed || self.listing.is_some();
+        let loading = !self.listed
+            || self.listing.is_some()
+            || self.service.is_some() && self.codex_models.is_empty();
         let model = self.codex_model(prefs.model.as_deref());
         if prefs.harness.as_deref() != Some(Harness::Codex.id())
             || (!loading && !model.is_some_and(supported))
@@ -652,8 +681,40 @@ impl Thread {
         self.offering = Some(spawn(&self.ctx, offer));
     }
 
+    fn discover(&mut self, requested: bool) {
+        let Some(service) = &mut self.service else { return };
+        service.requested |= requested;
+        if service.checking.is_none() {
+            service.checking = Some(spawn(&self.ctx, || block_on(lb_thread::available())));
+        }
+    }
+
     fn pump_offer(&mut self) {
-        let free = self.lockbook() && self.offering.is_none();
+        let agent = self.agent();
+        if let Some(service) = &mut self.service {
+            if let Some(found) = arrived(&mut service.checking) {
+                let requested = std::mem::take(&mut service.requested);
+                if requested || agent != Agent::Lockbook {
+                    self.error = match &found {
+                        Err(error) => Some(error.clone()),
+                        Ok(list) if list.is_empty() => {
+                            Some("The Lockbook CLI service found no coding agents.".into())
+                        }
+                        Ok(list) if matches!(agent, Agent::Runs(h) if !list.contains(&h)) => Some(
+                            format!("The Lockbook CLI service couldn't find {}.", agent.title()),
+                        ),
+                        _ => None,
+                    };
+                }
+                service.installed = found.unwrap_or_default();
+                self.listed = false;
+                self.agy_listed = false;
+            }
+            if matches!(agent, Agent::Runs(h) if !service.installed.contains(&h)) {
+                return;
+            }
+        }
+        let free = agent == Agent::Lockbook && self.offering.is_none();
         if free && !std::mem::replace(&mut self.asked, true) {
             self.offer(None);
         }
@@ -664,7 +725,7 @@ impl Thread {
             self.models = offered.unwrap_or_default();
             self.error = error.or(self.error.take());
         }
-        let codex = self.agent() == Agent::Runs(Harness::Codex);
+        let codex = agent == Agent::Runs(Harness::Codex);
         if codex && !std::mem::replace(&mut self.listed, true) {
             let codex = self.codex.clone();
             self.listing = Some(spawn(&self.ctx, move || codex_models(codex)));
@@ -672,7 +733,7 @@ impl Thread {
         if let Some(listed) = arrived(&mut self.listing) {
             self.codex_models = listed;
         }
-        let agy = self.agent() == Agent::Runs(Harness::Antigravity);
+        let agy = agent == Agent::Runs(Harness::Antigravity);
         if agy && !std::mem::replace(&mut self.agy_listed, true) {
             let agy = self.antigravity.clone();
             self.agy_listing = Some(spawn(&self.ctx, move || antigravity_models(agy)));
@@ -707,8 +768,22 @@ impl Thread {
     /// The folder turns run in: the session's once it has begun, till then the one chosen.
     fn dir(&self) -> Option<PathBuf> {
         match self.buffer.session() {
+            Some(session) if self.service.is_some() => self
+                .prefs
+                .dir
+                .clone()
+                .filter(|dir| dir == std::path::Path::new(session.cwd)),
             Some(session) => Some(PathBuf::from(session.cwd)),
             None => self.prefs.dir.clone(),
+        }
+    }
+
+    fn folder_hint(&self) -> String {
+        match self.buffer.session() {
+            Some(session) => {
+                format!("If you trust this project, choose {:?} to continue.", session.cwd)
+            }
+            None => "Choose a folder for turns to run in.".into(),
         }
     }
 
@@ -888,13 +963,28 @@ impl Thread {
             .set_thread_bookmarks(self.id, self.bookmarks.clone());
     }
 
+    fn choose_folder(&mut self, dir: PathBuf) {
+        if self.service.is_some()
+            && self
+                .buffer
+                .session()
+                .is_some_and(|s| dir != std::path::Path::new(s.cwd))
+        {
+            self.error = Some(self.folder_hint());
+            return;
+        }
+        self.error = None;
+        self.set_prefs(ThreadPrefs { dir: Some(dir), ..self.settings() });
+    }
+
     /// Asks for the folder turns run in, on a thread of its own as native dialogs want.
     fn pick_folder(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if self.picking.is_none() {
             let from = self.prefs.dir.clone();
             let pick = move || {
-                let mut dialog = rfd::FileDialog::new().set_title("Folder for this thread's turns");
+                let mut dialog =
+                    rfd::FileDialog::new().set_title("Choose a project you trust for this thread");
                 if let Some(from) = from {
                     dialog = dialog.set_directory(from);
                 }
@@ -962,7 +1052,7 @@ fn codex_models(codex: PathBuf) -> Vec<Model> {
         .lock()
         .map(|listed| listed.clone())
         .unwrap_or_default();
-    if !known.is_empty() {
+    if !known.is_empty() && !lb_thread::sandboxed() {
         return known;
     }
     let listed = block_on(lb_thread::codex_models(&codex)).unwrap_or_default();
@@ -976,7 +1066,7 @@ fn antigravity_models(agy: PathBuf) -> Vec<Model> {
     static LISTED: std::sync::Mutex<Option<(PathBuf, Vec<Model>)>> = std::sync::Mutex::new(None);
     if let Ok(guard) = LISTED.lock() {
         if let Some((path, models)) = guard.as_ref() {
-            if *path == agy && !models.is_empty() {
+            if *path == agy && !models.is_empty() && !lb_thread::sandboxed() {
                 return models.clone();
             }
         }

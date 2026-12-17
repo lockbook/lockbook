@@ -4,7 +4,7 @@ use crate::harness::{
     Stream, TaskBegan, TaskEnded, Turned,
 };
 use crate::session::{Command, Lease, lost};
-use crate::{Error, Event, Me, Options, Writing, append, checkout, embeds, push, read, sync};
+use crate::{Error, Event, Me, Options, Writing, append, embeds, push, read, sync};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
@@ -216,7 +216,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Command::StopTask(task) => self.stop_task(&task).await,
             Command::Approve { approval, allow } => {
                 if let Some(running) = &mut self.running {
-                    running.approve(&approval, allow);
+                    running.approve(&approval, allow).await;
                 }
                 self.resolved(&approval);
                 Ok(())
@@ -291,6 +291,15 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             )));
         }
         if let Some(s) = &session {
+            if crate::sandboxed()
+                && (self.harness != self.opts.harness
+                    || self.opts.dir != std::path::Path::new(s.cwd))
+            {
+                return Err(Error::Thread(
+                    "The project or agent changed during sync. Check the thread and try again."
+                        .into(),
+                ));
+            }
             self.dir = PathBuf::from(s.cwd);
             self.native = Some(s.native.to_string());
         }
@@ -330,10 +339,12 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Some(_) => self.spawned.clone(),
             None => asked,
         };
-        let rewound = rewind.map(|to| {
+        let rewound = if let Some(to) = rewind {
             let native = self.native.as_deref();
-            (to, harness::rewind(self.harness, self.opts, native, to))
-        });
+            Some((to, harness::rewind(self.harness, self.opts, native, to).await?))
+        } else {
+            None
+        };
 
         let mut failed = None;
         let mut fresh = false;
@@ -350,9 +361,11 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 _ => self.native.as_deref(),
             };
             let session = match (native, &rewound) {
-                (Some(from), Some((_, Rewound::At(at)))) => Session::Fork { from, at, id: &id },
-                (Some(native), _) => Session::Resume(native),
-                (None, _) => Session::New(&id),
+                (Some(from), Some((_, Rewound::At(at)))) => {
+                    Session::Fork { from: from.into(), at: at.clone(), id }
+                }
+                (Some(native), _) => Session::Resume(native.into()),
+                (None, _) => Session::New(id),
             };
             let spawned = Running::spawn(Spawn {
                 harness: self.harness,
@@ -379,7 +392,11 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let start = Body::Start {
             turn,
             prompt: prompt.clone(),
-            checkout: checkout(&self.dir),
+            checkout: match &self.running {
+                Some(running) => running.checkout(&self.dir).await,
+                None if crate::sandboxed() => None,
+                None => crate::git_checkout(&self.dir),
+            },
             model: settings.model.clone(),
             effort: settings.effort.clone(),
             permission: settings.permission_mode,
@@ -397,10 +414,12 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let pictures = self.pictures(&told).await;
         if let Some((to, rewound)) = rewound {
             let rewind = Body::Rewind { turn: to };
-            if let Some(Running::Codex(codex)) = &mut self.running {
+            if self.harness == Harness::Codex
+                && let Some(codex) = &mut self.running
+            {
                 // Until turn/start succeeds, both the transcript and the next
                 // resume must still point to the original session.
-                match codex.replace(turn, &told, &pictures, service_tier).await {
+                match codex.replace(turn, &told, pictures, service_tier).await {
                     Ok((native, cwd)) => {
                         self.native = Some(native.clone());
                         let harness = self.harness.id().into();
@@ -423,7 +442,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
         self.write(start).await?;
         let said = match &mut self.running {
-            Some(running) => running.say(turn, &told, &pictures, service_tier).await,
+            Some(running) => running.say(turn, &told, pictures, service_tier).await,
             None => Ok(()),
         };
         match said {
@@ -490,7 +509,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
         let file = self.child(at, name).await?;
         let bytes = self.lb.read_document(file).await.ok()?;
-        Some(Picture { media, data: base64::encode(bytes) })
+        Some(Picture { media: media.into(), data: base64::encode(bytes) })
     }
 
     async fn child(&self, folder: Uuid, name: &str) -> Option<Uuid> {
@@ -683,8 +702,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn asks(&mut self, request: String, message: Value) -> Result<(), Error> {
+        let read_only = self.spawned.permission_mode.as_deref() == Some("read-only");
         let reply = match self.opts.serve.clone() {
-            Some(serve) => tokio::task::spawn_blocking(move || serve.handle(message))
+            Some(serve) => tokio::task::spawn_blocking(move || serve.scoped(message, read_only))
                 .await
                 .ok()
                 .flatten(),
@@ -701,7 +721,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             return Ok(());
         };
         let Ok(bytes) = base64::decode(&shot.data) else { return Ok(()) };
-        let Some(path) = self.kept(&bytes, shot.extension).await else { return Ok(()) };
+        let Some(path) = self.kept(&bytes, &shot.extension).await else { return Ok(()) };
         let item = Item::Picture { call: shot.call, path };
         self.write(Body::Item { turn, agent: None, item }).await
     }
@@ -969,11 +989,14 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let ok = ended.status != TaskStatus::Failed;
         let detail = match (ended.report, runs, &call) {
             (true, _, _) => Some(claude::report(&ended.summary)),
-            (false, TaskKind::Command, Some(call)) => {
-                let output = ended.output.as_deref().map(claude::ending);
-                let running = self.running.as_mut();
-                running.and_then(|running| running.finished(call, &output.unwrap_or_default()))
-            }
+            (false, TaskKind::Command, Some(call)) => match self.running.as_mut() {
+                Some(running) => {
+                    running
+                        .finished(call, &ended.task, ended.output.as_deref())
+                        .await
+                }
+                None => None,
+            },
             _ => None,
         };
         if let (Some(detail), Some(turn), Some(call)) = (detail, turn, call) {

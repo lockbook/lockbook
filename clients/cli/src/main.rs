@@ -40,7 +40,7 @@ use lb_rs::{Lb, Uuid};
 use tokio::sync::broadcast::error::RecvError;
 
 fn run() -> CliResult<()> {
-    Command::name("lockbook")
+    let cli = Command::name("lockbook")
         .description("The private, polished note-taking platform.")
         .version(env!("CARGO_PKG_VERSION"))
         .subcommand(
@@ -284,9 +284,26 @@ fn run() -> CliResult<()> {
         .subcommand(
             Command::name("sync").description("sync your local changes back to lockbook servers") // todo also back
                 .handler(sync)
-        )
-        .with_completions()
-        .parse()
+        );
+    #[cfg(target_os = "macos")]
+    let cli = cli.subcommand(
+        Command::name("harness")
+            .description("provide local coding agents to the Mac app")
+            .subcommand(
+                Command::name("serve")
+                    .description("serve authenticated XPC sessions as a per-user launch agent")
+                    .handler(serve_harness),
+            ),
+    );
+    cli.with_completions().parse()
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::main]
+async fn serve_harness() -> CliResult<()> {
+    lb_thread::serve()
+        .await
+        .map_err(|e| CliError::from(e.to_string()))
 }
 
 fn print_out(args: std::fmt::Arguments) {

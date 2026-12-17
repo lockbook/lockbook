@@ -2646,8 +2646,21 @@ impl WsPersistentStore {
 
     pub fn get_thread_prefs(&self, thread: Uuid) -> ThreadPrefs {
         let data = self.data.read().unwrap();
-        let prefs = data.threads.get(&thread).or(data.threads.get(&Uuid::nil()));
-        prefs.cloned().unwrap_or_default()
+        if let Some(prefs) = data.threads.get(&thread) {
+            return prefs.clone();
+        }
+        let last = data.threads.get(&Uuid::nil());
+        #[cfg(target_os = "macos")]
+        if lb_thread::sandboxed() {
+            // A project selected for another thread doesn't authorize this one.
+            let mut prefs = last.cloned().unwrap_or_else(|| ThreadPrefs {
+                harness: Some(lb_chat::HARNESS.into()),
+                ..Default::default()
+            });
+            prefs.dir = None;
+            return prefs;
+        }
+        last.cloned().unwrap_or_default()
     }
 
     pub fn set_thread_prefs(&mut self, thread: Uuid, prefs: &ThreadPrefs) {

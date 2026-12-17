@@ -123,3 +123,49 @@ lockbook completions fish > ~/.config/fish/completions/lockbook.fish
 # zsh (ensure this directory is on $fpath before compinit; with oh-my-zsh, adjust $FPATH before sourcing oh-my-zsh)
 lockbook completions zsh > /usr/local/share/zsh/site-functions/_lockbook
 ```
+
+## Local coding agents in the sandboxed Mac app
+
+On macOS 26 or later, you can connect Claude Code, Codex or Antigravity to
+Threads through a separately installed, signed Lockbook CLI. Notes, sync,
+thread reading and built-in providers work without this service. Unsandboxed
+clients still run the agents directly.
+
+Install and sign in to the agents you want to use. They run outside the app
+sandbox with your user permissions, local configuration and project hooks.
+Only select projects you trust. Prompts, attachments and permitted tool results
+can go to the provider you select. The CLI service needs no Lockbook account.
+
+To opt in for this login, use Terminal as your normal user. The following
+registers an on-demand launch agent. Use a trusted absolute path to the
+official CLI and add any additional trusted tool directories to `PATH` in the
+job. The service does not load shell startup files.
+
+```sh
+job="$(mktemp -d)/group.app.lockbook.harness.plist"
+plutil -create xml1 "$job"
+plutil -insert Label -string group.app.lockbook.harness "$job"
+plutil -insert MachServices -json '{"group.app.lockbook.harness":true}' "$job"
+plutil -insert ProgramArguments -json '["harness","serve"]' "$job"
+plutil -insert ProgramArguments.0 -string "$(command -v lockbook)" "$job"
+plutil -insert EnvironmentVariables -json '{"PATH":"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}' "$job"
+launchctl bootstrap "gui/$(id -u)" "$job"
+```
+
+In a new thread, choose **Check for coding agents** in the agent menu,
+select a provider, then choose a project folder. For a synced session, select
+the same folder on its original Mac. After a disconnect, check the project
+for changes before sending another message. Lockbook never resends a prompt
+or approval automatically.
+
+To stop the service and remove this registration in the same shell, run
+
+```sh
+launchctl bootout "gui/$(id -u)/group.app.lockbook.harness"
+rm "$job"
+rmdir "$(dirname "$job")"
+```
+
+For an incompatible version, update the app and CLI through their respective
+distribution channels and register the service again. The app never installs
+or updates the CLI or the agents.

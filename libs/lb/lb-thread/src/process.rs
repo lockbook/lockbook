@@ -115,3 +115,14 @@ enum Signal {
     Terminate,
     Kill,
 }
+
+// A peer can disappear during a provider handshake, before there is a
+// Running to finish. Child::kill_on_drop only kills the group leader.
+#[cfg(all(target_os = "macos", feature = "service"))]
+impl Drop for Process {
+    fn drop(&mut self) {
+        if crate::xpc::serving() {
+            self.signal_group(Signal::Kill);
+        }
+    }
+}

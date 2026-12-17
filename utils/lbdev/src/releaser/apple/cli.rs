@@ -12,7 +12,32 @@ use std::process::Command;
 static CLI_NAME: &str = "lockbook-cli-macos.tar.gz";
 
 pub fn release() -> CliResult<()> {
-    build()?;
+    universal()?;
+    // Sign the final universal executable, before generating the Homebrew checksum.
+    let cli = "target/universal-cli/lockbook";
+    Command::new("codesign")
+        .args([
+            "--force",
+            "--sign",
+            "Developer ID Application",
+            "--timestamp",
+            "--options",
+            "runtime",
+            "--identifier",
+            "app.lockbook.cli",
+            cli,
+        ])
+        .assert_success()?;
+    let requirement = r#"anchor apple generic and certificate leaf[subject.OU] = "39ZS78S25U" and identifier "app.lockbook.cli""#;
+    Command::new("codesign")
+        .args(["--verify", "--strict", "-R", requirement, cli])
+        .assert_success()?;
+    let zip = "target/universal-cli/lockbook.zip";
+    Command::new("ditto")
+        .args(["-c", "-k", "--keepParent", cli, zip])
+        .assert_success()?;
+    super::mac::submit_for_notarization(zip)?;
+    tar_binary()?;
     upload();
     update_brew()?;
 
@@ -20,12 +45,14 @@ pub fn release() -> CliResult<()> {
 }
 
 pub fn build() -> CliResult<()> {
+    universal()?;
+    tar_binary()
+}
+
+fn universal() -> CliResult<()> {
     build_x86()?;
     build_arm()?;
-    lipo_binaries()?;
-    tar_binary()?;
-
-    Ok(())
+    lipo_binaries()
 }
 
 fn build_x86() -> CliResult<()> {

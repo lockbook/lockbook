@@ -1,5 +1,5 @@
 #[cfg(not(target_family = "wasm"))]
-pub mod http;
+pub use lb_thread::http;
 mod scope;
 mod text;
 mod tools;
@@ -16,6 +16,9 @@ pub use scope::{Grant, Scope};
 use tools::{Answer, Tools, schema, str_arg};
 pub use tools::{INSTRUCTIONS, Outcome, ToolSchema};
 
+#[cfg(not(target_family = "wasm"))]
+use http::PROTOCOLS;
+#[cfg(target_family = "wasm")]
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;

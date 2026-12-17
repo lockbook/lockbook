@@ -38,17 +38,14 @@ impl ThreadTools {
 
     pub(super) fn into_serve(self) -> Serve {
         let direct = self.clone();
-        Serve::new(move |message| direct.serve(&message)).with_http(move |read_only| {
-            let tools = self.clone();
-            crate::mcp::http::listen(move |message| tools.serve_http(message, read_only))
-        })
+        Serve::with_permissions(move |message, read_only| direct.serve(&message, read_only))
+            .with_http(move |read_only| {
+                let tools = self.clone();
+                crate::mcp::http::listen(move |message| tools.serve(message, read_only))
+            })
     }
 
-    pub fn serve(&self, message: &Value) -> Option<Value> {
-        self.scoped().handle(message)
-    }
-
-    pub fn serve_http(&self, message: &Value, read_only: bool) -> Option<Value> {
+    pub fn serve(&self, message: &Value, read_only: bool) -> Option<Value> {
         self.scoped()
             .handle_with(message, read_only.then_some(lb_thread::allowed_read_only))
     }
@@ -228,7 +225,7 @@ mod tests {
         let tools = ThreadTools::new(lb.clone(), thread.id);
         let rpc = |method: &str, params: Value, read_only: bool| {
             let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-            tools.serve_http(&request, read_only).unwrap()["result"].clone()
+            tools.serve(&request, read_only).unwrap()["result"].clone()
         };
         let hello = rpc("initialize", json!({}), true);
         assert!(
@@ -270,17 +267,17 @@ mod tests {
         let read = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": "read", "arguments": {"path": "/home/n.md"},
         }});
-        assert_eq!(tools.serve_http(&read, false).unwrap()["result"]["isError"], false);
+        assert_eq!(tools.serve(&read, false).unwrap()["result"]["isError"], false);
         tools
             .mcp()
             .grant(Grant { path: "/other/".into(), write: true });
         lb.delete_file(&thread.id).unwrap();
-        assert_eq!(tools.serve_http(&read, false).unwrap()["result"]["isError"], true);
+        assert_eq!(tools.serve(&read, false).unwrap()["result"]["isError"], true);
         assert!(tools.mcp().scope().folders().is_empty());
         let ask = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
             "name": "request_access", "arguments": {"path": "/home/", "reason": "test"},
         }});
-        assert_eq!(tools.serve_http(&ask, false).unwrap()["result"]["isError"], true);
+        assert_eq!(tools.serve(&ask, false).unwrap()["result"]["isError"], true);
         assert!(tools.mcp().asked().is_none());
     }
 

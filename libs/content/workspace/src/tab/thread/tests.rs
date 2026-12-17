@@ -1104,6 +1104,57 @@ fn the_agent_is_the_one_chosen_or_else_the_first_on_this_device() {
 }
 
 #[test]
+fn service_discovery_cannot_reroute_a_draft() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let a = thread(&mut t);
+    a.service = Some(Service::default());
+    a.prefs.harness = Agent::Lockbook.pref();
+    a.write("my draft");
+    let reply = |a: &mut Thread, result, requested| {
+        let (tx, rx) = channel();
+        tx.send(result).unwrap();
+        let service = a.service.as_mut().unwrap();
+        service.checking = Some(rx);
+        service.requested = requested;
+        a.pump_offer();
+    };
+    reply(a, Err("service unavailable".into()), false);
+    assert!(a.error.is_none());
+    assert!(a.lockbook());
+    assert!(!a.installed(Harness::ClaudeCode));
+    reply(a, Ok(vec![Harness::ClaudeCode]), true);
+    assert!(a.installed(Harness::ClaudeCode));
+    assert!(a.lockbook());
+    a.prefs.harness = Agent::Runs(Harness::ClaudeCode).pref();
+    reply(a, Err("wrong version".into()), true);
+    assert_eq!(a.error.as_deref(), Some("wrong version"));
+    assert_eq!(a.agent(), Agent::Runs(Harness::ClaudeCode));
+    assert_eq!(a.draft(), "my draft");
+}
+
+#[test]
+fn the_service_needs_a_locally_chosen_folder_even_to_resume() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let a = thread(&mut t);
+    a.service = Some(Service::default());
+    let session = |cwd: &str| Body::Session {
+        harness: "claude_code".into(),
+        native: "s".into(),
+        cwd: cwd.into(),
+    };
+    a.buffer.push(line(0, "travis", session(DIR)));
+    assert!(a.dir().is_none());
+    a.choose_folder("/other".into());
+    a.send("hello".into());
+    assert!(a.run.is_none());
+    assert!(a.error.as_ref().is_some_and(|error| error.contains(DIR)));
+    a.choose_folder(DIR.into());
+    assert_eq!(a.dir(), Some(DIR.into()));
+    a.buffer.push(line(1, "travis", session("/other")));
+    assert!(a.dir().is_none());
+}
+
+#[test]
 fn a_thread_codex_runs_reads_as_codexs() {
     let Some((mut t, id)) = open(&Buffer::default()) else { return };
     codex(&mut t);

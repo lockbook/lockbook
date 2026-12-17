@@ -23,3 +23,6 @@ colored = "3.0.0"
 arboard = "3"
 chrono = "0.4"
 rpassword = "7"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+lb-thread = { version = "26", path = "../../libs/lb/lb-thread", features = ["service"] }

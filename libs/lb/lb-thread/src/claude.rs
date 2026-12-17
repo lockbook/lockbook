@@ -38,6 +38,9 @@ pub(crate) const TEXT_MAX: usize = 1_000;
 pub(crate) const REPORT_MAX: usize = 4_000;
 
 pub(crate) fn sessions() -> PathBuf {
+    if crate::sandboxed() {
+        return PathBuf::new();
+    }
     let home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
@@ -46,6 +49,9 @@ pub(crate) fn sessions() -> PathBuf {
 }
 
 pub(crate) fn before(sessions: &Path, session: &str, message: Uuid) -> Option<Option<String>> {
+    if session.contains('/') {
+        return None;
+    }
     let name = format!("{session}.jsonl");
     let file = std::fs::read_dir(sessions)
         .ok()?
@@ -97,7 +103,7 @@ pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
         "summarized",
     ]);
     let fresh = matches!(spawn.session, Session::New(_));
-    match spawn.session {
+    match &spawn.session {
         Session::New(id) => command.args(["--session-id", id]),
         Session::Resume(id) => command.args(["--resume", id]),
         Session::Fork { from, at, id } => command.args([
@@ -617,7 +623,11 @@ fn shown(call: &str, content: &Value) -> Vec<Shot> {
             "image/webp" => "webp",
             _ => return None,
         };
-        Some(Shot { call: call.to_string(), extension, data: text("/source/data")?.to_string() })
+        Some(Shot {
+            call: call.to_string(),
+            extension: extension.into(),
+            data: text("/source/data")?.to_string(),
+        })
     };
     parts.iter().filter_map(shot).take(SHOTS_MAX).collect()
 }
@@ -687,6 +697,9 @@ fn stream(frame: &Value) -> Option<Stream> {
 /// The Claude Code on this device: on the `PATH`, or where its installers put it. An app opened
 /// from a desktop doesn't get the `PATH` a shell would.
 pub fn find() -> PathBuf {
+    if crate::sandboxed() {
+        return PathBuf::new();
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let installed = [".local/bin/claude", ".claude/local/claude", ".npm-global/bin/claude"]
         .iter()

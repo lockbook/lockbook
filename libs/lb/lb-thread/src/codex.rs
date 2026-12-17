@@ -140,6 +140,10 @@ fn start(codex: &Path, dir: &Path) -> Result<Running, Error> {
 }
 
 pub async fn models(codex: &Path) -> Result<Vec<Model>, Error> {
+    #[cfg(target_os = "macos")]
+    if crate::sandboxed() {
+        return crate::xpc::models(crate::Harness::Codex).await;
+    }
     let mut running = start(codex, &std::env::temp_dir())?;
     let listed = async {
         running.handshake().await?;
@@ -245,7 +249,7 @@ impl Running {
             }
             params
         };
-        let begun = match spawn.session {
+        let begun = match &spawn.session {
             Session::New(_) => {
                 self.fresh = true;
                 self.call("thread/start", new(&settings)).await?
@@ -1514,12 +1518,12 @@ fn shot(call: &str, path: &Path) -> Option<Shot> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    Some(Shot { call: call.to_string(), extension, data: base64::encode(bytes) })
+    Some(Shot { call: call.to_string(), extension: extension.into(), data: base64::encode(bytes) })
 }
 
 fn pictured(call: &str, media: &str, data: &str) -> Option<Shot> {
     let extension = extension(media.strip_prefix("image/")?)?;
-    Some(Shot { call: call.to_string(), extension, data: data.to_string() })
+    Some(Shot { call: call.to_string(), extension: extension.into(), data: data.to_string() })
 }
 
 fn extension(kind: &str) -> Option<&'static str> {
@@ -1576,6 +1580,9 @@ fn word(text: &str) -> Option<String> {
 }
 
 pub fn find() -> PathBuf {
+    if crate::sandboxed() {
+        return PathBuf::new();
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let installed = [".local/bin/codex", ".npm-global/bin/codex", ".cargo/bin/codex"]
         .iter()
