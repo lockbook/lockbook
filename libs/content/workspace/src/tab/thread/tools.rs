@@ -35,6 +35,17 @@ impl ThreadTools {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub fn serve(&self, message: &Value) -> Option<Value> {
+        let folder = self
+            .lb
+            .get_file_by_id(self.thread)
+            .and_then(|file| self.lb.get_path_by_id(file.parent));
+        if let Ok(folder) = folder {
+            self.rescope(&crate::mcp::normalize(&format!("{folder}/")));
+        }
+        self.mcp().handle(message)
+    }
+
     fn rescope(&self, working_dir: &str) {
         let granted = self.grants();
         let scope = granted

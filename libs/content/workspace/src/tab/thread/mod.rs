@@ -1,8 +1,10 @@
-//! A thread: an agent's session, kept as a document others can follow. Lockbook's own agent runs
-//! wherever a message is sent from.
+//! A thread: an agent's session, kept as a document others can follow. Claude Code's messages run
+//! on the device that began it; on any other, the tab reads it and offers a fork to continue from.
+//! Lockbook's own agent runs wherever a message is sent from.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
@@ -13,7 +15,7 @@ use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
-use lb_thread::{Command, Event, Me, Writing};
+use lb_thread::{Command, Event, Me, Options, Serve, Writing};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
@@ -55,6 +57,9 @@ pub struct Thread {
     /// Who and where this is, as the thread's lines name them.
     me: String,
     device: String,
+    /// The Claude Code this device runs turns with.
+    claude: PathBuf,
+    sessions: Option<PathBuf>,
     models: Vec<ModelInfo>,
     keyless: bool,
     asked: bool,
@@ -83,6 +88,10 @@ pub struct Thread {
     writing: Option<Writing>,
     /// What went wrong last, until dismissed or the next send.
     error: Option<String>,
+    /// The folder dialog, while it's up.
+    picking: Option<Receiver<Option<PathBuf>>>,
+    /// A fork of this thread being made, to open once it is.
+    forking: Option<Receiver<Result<Uuid, String>>>,
     /// The thread this one was forked from, by name where this device has it.
     forked_from: Option<(Uuid, Option<String>)>,
     /// The view sat at the newest line last frame.
@@ -239,6 +248,8 @@ impl Thread {
                 true => res.persistence.clone().get_device(),
                 false => lb_thread::device_name(),
             },
+            claude: lb_thread::find_claude(),
+            sessions: None,
             models: Vec::new(),
             keyless: false,
             asked: false,
@@ -264,6 +275,8 @@ impl Thread {
             recovering: None,
             writing: None,
             error: None,
+            picking: None,
+            forking: None,
             forked_from: None,
             following: true,
         };
@@ -314,7 +327,7 @@ impl Thread {
         for line in self.buffer.lines() {
             match &line.body {
                 Body::Item { turn, agent: None, item } if *turn == last.id => match item {
-                    Item::Call { call, name, args, .. } if name == "request_access" => {
+                    Item::Call { call, name, args, .. } if name.ends_with("request_access") => {
                         asked = Some((call, args));
                     }
                     Item::Result { call, ok: false, .. } => {
@@ -426,7 +439,11 @@ impl Thread {
 
     fn send(&mut self, text: String) {
         self.error = None;
-        let prefs = self.prefs.clone();
+        if !self.lockbook() && self.dir().is_none() {
+            self.error = Some("Choose a folder for turns to run in.".into());
+            return;
+        }
+        let prefs = self.settings();
         let now = chrono::Local::now().timestamp_millis();
         let echo = self.row(TurnView {
             id: Uuid::new_v4(),
@@ -436,6 +453,7 @@ impl Thread {
             started: now,
             last_activity: now,
             effort: prefs.effort.clone(),
+            permission: prefs.permission.clone(),
             ..Default::default()
         });
         self.sending.push(echo);
@@ -449,7 +467,7 @@ impl Thread {
             prompt: text,
             model: prefs.model,
             effort: prefs.effort,
-            permission_mode: None,
+            permission_mode: prefs.permission,
         };
         let commands: Vec<Command> = self
             .editing
@@ -514,8 +532,20 @@ impl Thread {
     }
 
     fn lockbook(&self) -> bool {
-        let session = self.buffer.session();
-        session.is_none_or(|session| session.harness == lb_chat::HARNESS)
+        match self.buffer.session() {
+            Some(session) => session.harness == lb_chat::HARNESS,
+            None => {
+                !self.claude.is_file() || self.prefs.harness.as_deref() == Some(lb_chat::HARNESS)
+            }
+        }
+    }
+
+    fn settings(&self) -> ThreadPrefs {
+        let harness = self.lockbook().then(|| lb_chat::HARNESS.to_string());
+        match harness == self.prefs.harness {
+            true => self.prefs.clone(),
+            false => ThreadPrefs { harness, model: None, effort: None, ..self.prefs.clone() },
+        }
     }
 
     pub fn kick_config_load(&mut self) {
@@ -566,11 +596,32 @@ impl Thread {
         match self.buffer.session() {
             None => Host::Nobody,
             Some(_) if self.lockbook() => Host::Here,
+            Some(s) if s.by == self.me && s.device == self.device => Host::Here,
             Some(s) => Host::Elsewhere { by: s.by.to_string(), device: s.device.to_string() },
         }
     }
 
+    /// The folder turns run in: the session's once it has begun, till then the one chosen.
+    fn dir(&self) -> Option<PathBuf> {
+        match self.buffer.session() {
+            Some(session) => Some(PathBuf::from(session.cwd)),
+            None => self.prefs.dir.clone(),
+        }
+    }
+
     fn begin(&self) -> Run {
+        let opts = self.dir().filter(|_| !self.lockbook()).map(|dir| {
+            let mut opts = Options::new(dir);
+            opts.claude = self.claude.clone();
+            if let Some(sessions) = &self.sessions {
+                opts.sessions = sessions.clone();
+            }
+            opts.device = self.device.clone();
+            let tools = tools::ThreadTools::new(self.core.clone(), self.id);
+            opts.serve = Some(Serve::new(move |message| tools.serve(&message)));
+            opts
+        });
+
         let (tx, rx) = channel();
         let (commands, taken) = unbounded_channel();
         let (lb, id, ctx, device) =
@@ -581,8 +632,14 @@ impl Thread {
                 ctx.request_repaint();
             };
             let on_event = |event| said(Ran::Event(Box::new(event)));
-            let tools = Box::new(tools::ThreadTools::new(lb.clone(), id));
-            said(Ran::Done(lb_chat::host(&lb, id, &device, tools, taken, on_event)));
+            let result = match opts {
+                None => {
+                    let tools = Box::new(tools::ThreadTools::new(lb.clone(), id));
+                    lb_chat::host(&lb, id, &device, tools, taken, on_event)
+                }
+                Some(opts) => block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event)),
+            };
+            said(Ran::Done(result));
         });
         let (open, heard) = (HashSet::new(), Vec::new());
         Run { commands, rx, open, hosting: Some(hosting), heard, done: false }
@@ -605,6 +662,34 @@ impl Thread {
         let run = self.run.as_mut()?;
         let _ = run.commands.send(Command::Close);
         run.hosting.take()
+    }
+
+    /// Begins a thread from this one's record, for continuing it on this device.
+    fn fork(&mut self) {
+        if self.forking.is_some() {
+            return;
+        }
+        self.error = None;
+        let (lb, id, device) = (self.core.async_lb().clone(), self.id, self.device.clone());
+        let fork = move || block_on(lb_thread::fork(&lb, id, &device));
+        self.forking = Some(spawn(&self.ctx, fork));
+    }
+
+    /// The fork just made, once, for the tab to open.
+    fn pump_fork(&mut self) -> Option<Uuid> {
+        let forked = match self.forking.as_ref()?.try_recv() {
+            Ok(forked) => forked,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("The fork stopped without saying why.".into()),
+        };
+        self.forking = None;
+        match forked {
+            Ok(id) => Some(id),
+            Err(err) => {
+                self.error = Some(err);
+                None
+            }
+        }
     }
 
     pub fn background(&mut self) {
@@ -668,6 +753,22 @@ impl Thread {
             .set_thread_bookmarks(self.id, self.bookmarks.clone());
     }
 
+    /// Asks for the folder turns run in, on a thread of its own as native dialogs want.
+    fn pick_folder(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if self.picking.is_none() {
+            let from = self.prefs.dir.clone();
+            let pick = move || {
+                let mut dialog = rfd::FileDialog::new().set_title("Folder for this thread's turns");
+                if let Some(from) = from {
+                    dialog = dialog.set_directory(from);
+                }
+                dialog.pick_folder()
+            };
+            self.picking = Some(spawn(&self.ctx, pick));
+        }
+    }
+
     /// How a turn stands right now.
     fn state(&self, view: &TurnView, now: i64) -> State {
         if let Some(ended) = &view.ended {
@@ -695,7 +796,6 @@ enum Host {
     /// No session yet: whoever sends first begins it.
     Nobody,
     Here,
-    /// Another agent's session, which runs on the device that began it.
     Elsewhere {
         by: String,
         device: String,

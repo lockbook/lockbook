@@ -125,12 +125,28 @@ fn sample(now: i64) -> (Buffer, Uuid) {
     (buffer, second)
 }
 
-/// A workspace with a thread of `lines` open.
+/// A workspace with a thread of `lines` open, its turns run by the stand-in for Claude Code
+/// that lb-thread's tests use. `None`, having said so, where there's no python for it.
 fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
+    let python = std::process::Command::new("python3")
+        .arg("--version")
+        .output();
+    if !python.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: the stand-in for Claude Code needs python3");
+        return None;
+    }
     let mut t = TestWs::new();
     let id = t.doc("pairing.thread", &String::from_utf8(lines.serialize()).unwrap());
     t.ws.open_file(id, true, true);
     t.idle(id);
+
+    let dir = std::env::temp_dir().join(format!("lb-thread-tab-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let thread = thread(&mut t);
+    thread.claude =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    thread.sessions = Some(std::env::temp_dir().join("fake-claude-sessions/projects"));
+    thread.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     Some((t, id))
 }
 
@@ -168,9 +184,63 @@ fn all_ended(thread: &Thread, turns: usize) -> bool {
     thread.rows.len() == turns && thread.rows.iter().all(|row| row.view.ended.is_some())
 }
 
+#[test]
+fn a_message_runs_a_turn_and_its_answer_arrives() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    t.idle(id);
+
+    // what the turn wrote and what the document holds are the same lines, each once
+    let saved = Buffer::new(&t.ws.core.read_document(id).unwrap());
+    let thread = thread(&mut t);
+    assert_eq!(thread.error, None);
+    assert_eq!(ended(thread), [Some(Outcome::Done)]);
+    assert!(thread.rows[0].view.answer.starts_with("heard 0 earlier"));
+    assert!(thread.rows[0].view.delivered.is_some());
+    assert_eq!(thread.buffer.lines().count(), saved.lines().count());
+    assert!(thread.run.is_some(), "the session stays up");
+    assert!(!thread.working());
+}
+
 fn key(key: egui::Key) -> egui::Event {
     let modifiers = egui::Modifiers::NONE;
     egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+}
+
+#[test]
+fn the_message_box_takes_keys_as_claude_code_does() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.frame();
+    t.frame();
+    t.frame_with(vec![egui::Event::Text("hello".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    let thread_now = thread(&mut t);
+    assert_eq!(thread_now.draft(), "");
+    assert_eq!(
+        thread_now.rows.len() + thread_now.sending.len(),
+        1,
+        "the message shows from the moment it's sent"
+    );
+    until(&mut t, "the first ends", |thread| all_ended(thread, 1));
+    assert!(thread(&mut t).sending.is_empty());
+
+    t.frame_with(vec![key(egui::Key::ArrowUp)]);
+    assert_eq!(thread(&mut t).draft(), "hello", "up brings back what was sent");
+    t.frame_with(vec![key(egui::Key::ArrowDown)]);
+    assert_eq!(thread(&mut t).draft(), "");
+
+    t.frame_with(vec![egui::Event::Text("sleep:20000 long".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    until(&mut t, "the second is underway", |thread| {
+        thread
+            .rows
+            .get(1)
+            .is_some_and(|row| !row.view.steps.is_empty())
+    });
+    t.frame_with(vec![key(egui::Key::Escape)]);
+    until(&mut t, "the second ends", |thread| all_ended(thread, 2));
+    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Done), Some(Outcome::Stopped)]);
 }
 
 #[test]
@@ -187,6 +257,28 @@ fn a_message_no_session_took_returns_to_the_box() {
     assert!(thread.error.is_some());
     assert!(thread.rows.is_empty() && thread.sending.is_empty());
     assert_eq!(thread.draft(), "hello");
+}
+
+#[test]
+fn a_turn_that_began_no_session_leaves_the_folder_to_choose() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let dir = thread(&mut t).prefs.dir.replace("/nowhere".into());
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the session gives up", |thread| thread.run.is_none());
+    thread(&mut t).prefs.dir = dir;
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 2));
+    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Failed), Some(Outcome::Done)]);
+}
+
+#[test]
+fn a_command_of_claude_codes_own_is_answered_with_what_it_printed() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("/context".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert!(thread.rows[0].view.answer.starts_with("## Context Usage"));
+    assert!(thread.rows[0].view.delivered.is_some());
 }
 
 #[test]
@@ -233,9 +325,152 @@ fn a_picture_in_the_message_box_shows_small() {
 }
 
 #[test]
+fn a_picture_a_call_returns_shows_under_the_call() {
+    use crate::tab::markdown_editor::widget::utils::wrap_layout::FragmentContent;
+
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("shot please".into());
+    until(&mut t, "the turn ends", |thread| ended(thread) == [Some(Outcome::Done)]);
+    thread(&mut t).rows[0].fold.chosen = Some(true);
+
+    let drawn = |thread: &Thread| {
+        let shots = thread.rows[0].shots.values().next()?;
+        let fragments = shots.renderer.fragments.iter();
+        let mut embeds = fragments.filter(|f| matches!(f.content, FragmentContent::Embed { .. }));
+        embeds.next().map(|f| f.rect)
+    };
+    until(&mut t, "the picture shows in its own shape", |thread| {
+        drawn(thread).is_some_and(|rect| (rect.width() / rect.height() - 2.0).abs() < 0.05)
+    });
+    let rect = drawn(thread(&mut t)).unwrap();
+    assert!(rect.height() <= SHOT_IMAGE, "{rect:?}");
+}
+
+#[test]
 fn a_message_is_sent_as_typed_less_the_blank_lines_around_it() {
     assert_eq!(message("\n \n    indented\r\n\tline2\n\n"), "    indented\n\tline2");
     assert_eq!(message("  hello  "), "  hello");
+}
+
+#[test]
+fn a_queued_message_can_be_sent_now_or_removed() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("sleep:20000 first".into());
+    until(&mut t, "the first is underway", |thread| {
+        thread
+            .rows
+            .first()
+            .is_some_and(|row| !row.view.steps.is_empty())
+    });
+    thread(&mut t).send("second".into());
+    thread(&mut t).send("third".into());
+    until(&mut t, "both are written", |thread| thread.rows.len() == 3);
+    let third = thread(&mut t).rows[2].view.id;
+    thread(&mut t).tell(Command::Unsend(third));
+    until(&mut t, "the third is taken back", |thread| thread.rows[2].view.ended.is_some());
+    thread(&mut t).tell(Command::SendNow);
+    until(&mut t, "all end", |thread| all_ended(thread, 3));
+
+    let thread = thread(&mut t);
+    assert_eq!(
+        ended(thread),
+        [Some(Outcome::Steered), Some(Outcome::Done), Some(Outcome::Stopped)]
+    );
+    assert!(thread.rows[1].view.answer.ends_with(": second"));
+    assert!(thread.rows[2].view.delivered.is_none());
+}
+
+#[test]
+fn editing_a_message_replaces_it_and_what_followed() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("first".into());
+    until(&mut t, "the first ends", |thread| all_ended(thread, 1));
+    thread(&mut t).send("second".into());
+    until(&mut t, "the second ends", |thread| all_ended(thread, 2));
+    thread(&mut t).send("third".into());
+    until(&mut t, "the third ends", |thread| all_ended(thread, 3));
+
+    let second = thread(&mut t).rows[1].view.id;
+    thread(&mut t).composer.set_text("half a thought");
+    thread(&mut t).edit(second);
+    assert_eq!(thread(&mut t).draft(), "second");
+    thread(&mut t).keep();
+    assert_eq!(thread(&mut t).draft(), "half a thought", "leaving the edit brings the draft back");
+    thread(&mut t).edit(second);
+    thread(&mut t).send("second, again".into());
+    assert_eq!(thread(&mut t).draft(), "half a thought", "and so does sending it");
+    until(&mut t, "the edit is answered", |thread| {
+        all_ended(thread, 2) && thread.rows[1].view.id != second
+    });
+    t.idle(id);
+
+    let thread = thread(&mut t);
+    assert!(thread.editing.is_none());
+    assert_eq!(thread.rows[0].view.answer, "heard 0 earlier: first");
+    assert_eq!(thread.rows[1].view.answer, "heard 1 earlier: second, again");
+}
+
+#[test]
+fn a_message_sent_during_my_turn_is_taken_into_it() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("sleep:300 first".into());
+    thread(&mut t).send("second".into());
+    until(&mut t, "the second is written", |thread| thread.rows.len() == 2);
+    let now = chrono::Local::now().timestamp_millis();
+    let thread = thread(&mut t);
+    let second = thread.state(&thread.rows[1].view, now);
+    assert!(second == State::Sent || thread.rows[1].view.delivered.is_some());
+
+    until(&mut t, "both turns end", |thread| all_ended(thread, 2));
+    let thread = self::thread(&mut t);
+    assert_eq!(ended(thread), [Some(Outcome::Steered), Some(Outcome::Done)]);
+    assert_eq!(thread.rows[1].view.answer, "heard 0 earlier: sleep:300 first + second");
+}
+
+#[test]
+fn stop_ends_my_turn_and_what_waited_behind_it() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("sleep:20000".into());
+    thread(&mut t).send("never read".into());
+    until(&mut t, "the turn is underway", |thread| {
+        thread.rows.len() == 2 && thread.rows[0].view.delivered.is_some()
+    });
+    thread(&mut t).tell(Command::Stop);
+    until(&mut t, "the turns end", |thread| all_ended(thread, 2));
+
+    assert_eq!(ended(thread(&mut t)), [Some(Outcome::Stopped), Some(Outcome::Stopped)]);
+}
+
+#[test]
+fn work_left_running_shows_until_it_ends_and_can_be_stopped() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("bg:60000 watch".into());
+    until(&mut t, "the turn ends with its task running", |thread| {
+        all_ended(thread, 1) && thread.tasks.len() == 1
+    });
+    let thread = thread(&mut t);
+    assert_eq!(thread.tasks[0].status, TaskStatus::Running);
+    assert!(thread.working(), "a task behind the thread keeps it working");
+    let lb_thread::render::Step::Tool(tool) = &thread.rows[0].view.steps[1] else {
+        panic!("not a tool: {:?}", thread.rows[0].view.steps)
+    };
+    assert!(tool.behind());
+
+    let task = thread.tasks[0].id.clone();
+    thread.tell(Command::StopTask(task));
+    until(&mut t, "the task stops", |thread| thread.tasks[0].status == TaskStatus::Stopped);
+    assert!(!self::thread(&mut t).working());
+}
+
+#[test]
+fn a_turn_claude_code_begins_itself_reads_as_its_own() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("bg:200 watch".into());
+    until(&mut t, "the task's turn ends", |thread| all_ended(thread, 2));
+    let thread = thread(&mut t);
+    assert!(!thread.rows[0].view.from_task && thread.rows[1].view.from_task);
+    assert_eq!(thread.rows[1].view.answer, "noticed: ls in the background");
+    assert_eq!(thread.tasks[0].status, TaskStatus::Done);
 }
 
 #[test]
@@ -298,6 +533,52 @@ fn a_turn_folds_when_it_ends_unless_its_being_read() {
     t.frame_with(vec![egui::Event::PointerMoved(pos2(2.0, 2.0))]);
     t.frame();
     assert!(!open(self::thread(&mut t), 1), "and folds once the reader leaves");
+}
+
+#[test]
+fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
+    let now = chrono::Local::now().timestamp_millis();
+    let (mut lines, underway) = sample(now);
+    lines.push(line(
+        now,
+        "travis",
+        Body::End { turn: underway, outcome: Outcome::Done, detail: None },
+    ));
+    let Some((mut t, id)) = open(&lines) else { return };
+    assert!(
+        matches!(thread(&mut t).host(), Host::Elsewhere { ref device, .. } if device == "travis-mac")
+    );
+
+    // a message can't be sent to someone else's session, even by a caller that tries
+    thread(&mut t).send("me too".into());
+    until(&mut t, "the send is refused", |thread| thread.run.is_none() && thread.error.is_some());
+    assert!(
+        thread(&mut t)
+            .error
+            .as_ref()
+            .is_some_and(|why| why.contains("Fork"))
+    );
+    assert_eq!(thread(&mut t).rows.len(), 2);
+
+    thread(&mut t).fork();
+    until(&mut t, "the fork opens", |thread| thread.id != id);
+    let forked = thread(&mut t);
+    assert_eq!(forked.host(), Host::Nobody);
+    assert_eq!(forked.forked_from, Some((id, Some("pairing".into()))));
+    assert!(forked.rows.is_empty());
+
+    // the fork's first turn is this device's own session, told the record
+    let dir = std::env::temp_dir().join(format!("lb-thread-tab-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    forked.claude =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    forked.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
+    forked.send("go on".into());
+    until(&mut t, "the fork's turn ends", |thread| all_ended(thread, 1));
+    let forked = thread(&mut t);
+    assert_eq!(forked.error, None);
+    assert_eq!(forked.host(), Host::Here);
+    assert_eq!(forked.rows[0].view.answer, "heard 0 earlier with a record: go on");
 }
 
 fn anthropic(said: &str) -> String {
@@ -373,6 +654,7 @@ fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
     let id = t.doc("research.thread", "");
     t.ws.open_file(id, true, true);
     t.idle(id);
+    thread(&mut t).claude = "nowhere".into();
 
     until(&mut t, "a key is asked for", |thread| thread.keyless);
     t.frame_with(vec![egui::Event::Text("sk-wrong".into())]);
@@ -421,6 +703,13 @@ fn a_thread_lockbooks_agent_runs_takes_messages_on_any_device() {
     let thread = thread(&mut t);
     assert!(thread.lockbook());
     assert_eq!(thread.host(), Host::Here);
+
+    thread.prefs = ThreadPrefs { model: Some("opus".into()), ..Default::default() };
+    assert!(thread.settings().model.is_none(), "a model chosen for Claude Code isn't asked for");
+    let harness = Some(lb_chat::HARNESS.to_string());
+    let chosen = ThreadPrefs { harness, model: Some("claude-test-2".into()), ..Default::default() };
+    thread.prefs = chosen.clone();
+    assert!(thread.settings() == chosen);
 }
 
 fn asking(me: &str, by: &str, ok: bool) -> Buffer {
@@ -558,6 +847,63 @@ fn an_answer_can_be_selected() {
     let thread = thread(&mut t);
     assert_eq!(thread.rows[0].answer.renderer.buffer.current.text, "The claim was written twice.");
     assert_eq!(thread.draft(), "x");
+}
+
+#[test]
+fn a_turn_goes_on_when_its_tab_closes() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("sleep:600 first".into());
+    until(&mut t, "the turn is underway", |thread| {
+        thread
+            .rows
+            .first()
+            .is_some_and(|row| row.view.delivered.is_some())
+    });
+    t.ws.close_tab(0);
+    assert!(opened(&mut t).is_none());
+    for _ in 0..10 {
+        t.frame();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    t.ws.open_file(id, true, true);
+    until(&mut t, "the turn ends as it would have", |thread| {
+        ended(thread) == [Some(Outcome::Done)]
+    });
+    assert!(thread(&mut t).rows[0].view.answer.ends_with("first"));
+    until(&mut t, "the session left behind settles", |thread| thread.run.is_none());
+}
+
+#[test]
+fn a_closed_thread_is_badged_while_it_works_and_until_its_seen() {
+    use crate::workspace::ThreadBadge;
+
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("sleep:600 first".into());
+    until(&mut t, "the turn is underway", |thread| {
+        thread
+            .rows
+            .first()
+            .is_some_and(|row| row.view.delivered.is_some())
+    });
+    assert_eq!(t.ws.thread_badge(id), ThreadBadge::Running);
+    t.ws.close_tab(0);
+    t.frame();
+    let _looking = Thread::new(b"", id, &t.ws.resources(), true);
+    assert_eq!(t.ws.thread_badge(id), ThreadBadge::Running);
+
+    let started = Instant::now();
+    while t.ws.thread_badge(id) != ThreadBadge::Unseen {
+        assert!(started.elapsed() < Duration::from_secs(30), "the badge never turned");
+        t.frame();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    t.ws.open_file(id, true, true);
+    until(&mut t, "the thread shows its turn ended", |thread| {
+        ended(thread) == [Some(Outcome::Done)]
+    });
+    assert_eq!(t.ws.thread_badge(id), ThreadBadge::None);
 }
 
 fn exchange(turns: usize) -> (Buffer, Vec<Uuid>) {
@@ -699,4 +1045,16 @@ fn a_scroll_with_alt_held_goes_from_marker_to_marker() {
     act(&mut t, vec![swipe(fingers, TouchPhase::Start, 0.0, Modifiers::NONE)]);
     act(&mut t, vec![swipe(fingers, TouchPhase::Move, 30.0, Modifiers::NONE)]);
     assert!((top(&mut t, 1) - landed - 30.0).abs() < 1.0);
+}
+
+#[test]
+fn claude_code_reads_a_note_through_lockbooks_tools() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.doc("todo.md", "buy milk");
+    thread(&mut t).send("lockbook:read:/todo.md".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert_eq!(thread.error, None);
+    let answer = &thread.rows[0].view.answer;
+    assert!(answer.starts_with("lockbook said: ") && answer.contains("buy milk"), "{answer}");
 }

@@ -1,7 +1,14 @@
-//! What every host of a thread shares: a `.thread` document others can follow (see
-//! [`lb_rs::model::thread`]), the commands a host takes and the events it reports, the lease that
-//! keeps a thread to one host on a device, and how a thread's lines read as turns.
+//! Runs turns on a thread: a coding agent's session kept as a `.thread` document others can
+//! follow and fork (see [`lb_rs::model::thread`]).
+//!
+//! [`host`] runs a thread's session for as long as its messages keep coming, and [`send`] runs
+//! one turn of it. The session is Claude Code's own, on the device that began it, and only that
+//! device sends: it resumes the session, and writes what Claude Code does into the thread as it
+//! goes, so anyone following sees the turn unfold. [`fork`] is how anyone else continues.
 
+mod claude;
+mod fork;
+mod host;
 pub mod render;
 mod session;
 
@@ -9,17 +16,29 @@ use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::errors::LbErr;
-use lb_rs::model::thread::{Body, Buffer, Line};
+use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
+pub use claude::find as find_claude;
+pub use fork::{fork, seed};
+pub use host::host;
+use serde_json::Value;
 pub use session::{Command, Lease, lost, recover};
+use std::cell::Cell;
 use std::fmt;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc::unbounded_channel;
 use uuid::Uuid;
 
 #[derive(Debug)]
 pub enum Error {
     Lb(LbErr),
     Io(std::io::Error),
+    /// Claude Code couldn't be run.
+    Claude(String),
     /// The thread can't be used as it is.
     Thread(String),
 }
@@ -29,7 +48,7 @@ impl fmt::Display for Error {
         match self {
             Error::Lb(err) => write!(f, "{err}"),
             Error::Io(err) => write!(f, "{err}"),
-            Error::Thread(msg) => write!(f, "{msg}"),
+            Error::Claude(msg) | Error::Thread(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -48,6 +67,51 @@ impl From<std::io::Error> for Error {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// The Claude Code to run.
+    pub claude: PathBuf,
+    /// The folder a new session works in. A session already begun stays in its own.
+    pub dir: PathBuf,
+    /// What this device is called in the thread.
+    pub device: String,
+    pub sessions: PathBuf,
+    pub serve: Option<Serve>,
+}
+
+pub const TOOLS: &str = "lockbook";
+
+#[derive(Clone)]
+pub struct Serve(Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>);
+
+impl Serve {
+    pub fn new(handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handle))
+    }
+
+    pub(crate) fn handle(&self, message: Value) -> Option<Value> {
+        (self.0)(message)
+    }
+}
+
+impl fmt::Debug for Serve {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Serve")
+    }
+}
+
+impl Options {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            claude: claude::find(),
+            dir,
+            device: device_name(),
+            sessions: claude::sessions(),
+            serve: None,
+        }
+    }
+}
+
 /// This device's name: `LOCKBOOK_DEVICE` where set, otherwise its hostname.
 pub fn device_name() -> String {
     let named = std::env::var("LOCKBOOK_DEVICE").ok();
@@ -62,7 +126,7 @@ pub fn device_name() -> String {
         .unwrap_or_else(|| "unknown device".into())
 }
 
-/// What a host reports as it goes.
+/// What [`host`] and [`send`] report as they go.
 #[derive(Clone, PartialEq, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Event {
@@ -81,6 +145,52 @@ pub struct Writing {
     pub thinking: bool,
     pub text: String,
     pub done: bool,
+}
+
+/// Sends `prompt` to the thread and runs the turn on this device, returning how it ended, once
+/// nothing the turn began is still running. `stop` resolving ends it early. Only the thread's
+/// host may: anyone else gets [`Error::Thread`], and can [`fork`]. Works from what this device
+/// has of the thread where the server can't be reached.
+pub async fn send<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, thread: Uuid, prompt: &str, opts: &Options, mut on_event: impl FnMut(Event),
+    stop: impl Future<Output = ()>,
+) -> Result<Outcome, Error> {
+    let (tx, rx) = unbounded_channel();
+    let prompt = prompt.to_string();
+    let _ = tx.send(Command::Send { prompt, model: None, effort: None, permission_mode: None });
+    let _ = tx.send(Command::Settle);
+
+    let (mine, outcome) = (Cell::new(None), Cell::new(None));
+    let watching = |event: Event| {
+        if let Event::Line(line) = &event {
+            match &line.body {
+                Body::Start { turn, from: None, .. } if mine.get().is_none() => {
+                    mine.set(Some(*turn))
+                }
+                Body::End { turn, outcome: how, .. }
+                    if mine.get() == Some(*turn) && outcome.get().is_none() =>
+                {
+                    outcome.set(Some(*how))
+                }
+                _ => {}
+            }
+        }
+        on_event(event)
+    };
+    let hosted = {
+        let mut hosting = pin!(host(lb, thread, opts, rx, watching));
+        let mut stop = pin!(stop);
+        tokio::select! {
+            hosted = &mut hosting => hosted,
+            _ = &mut stop => {
+                let _ = tx.send(Command::Stop);
+                let _ = tx.send(Command::Close);
+                hosting.await
+            }
+        }
+    };
+    hosted?;
+    Ok(outcome.get().unwrap_or(Outcome::Failed))
 }
 
 /// The thread as this device has it. Sync first for what others have added.
@@ -163,4 +273,24 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as i64)
         .unwrap_or_default()
+}
+
+/// The git checkout at `dir`, if it is one.
+pub(crate) fn checkout(dir: &Path) -> Option<Checkout> {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    Some(Checkout {
+        commit: git(&["rev-parse", "--short", "HEAD"])?,
+        branch: git(&["rev-parse", "--abbrev-ref", "HEAD"])?,
+        dirty: !git(&["status", "--porcelain"])?.is_empty(),
+    })
 }
