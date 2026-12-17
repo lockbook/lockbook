@@ -135,13 +135,6 @@ impl BezierFitter {
             .is_some_and(|s| s.pos == DVec2::new(point.x as f64, point.y as f64))
     }
 
-    pub fn finish(
-        &mut self, point: egui::Pos2, pressure: Option<f32>,
-        path: &mut Subpath<ManipulatorGroupId>, pressures: &mut Vec<f32>,
-    ) {
-        self.push(point, pressure, path, pressures);
-    }
-
     pub fn predict(
         &mut self, point: egui::Pos2, path: &mut Subpath<ManipulatorGroupId>,
         pressures: &mut Vec<f32>,
@@ -630,7 +623,7 @@ mod tests {
         builder.clear_prediction(&mut path, &mut pressures);
         assert_eq!(path.len(), 2);
         builder.push(pos2(f32::NAN, 0.0), None, &mut path, &mut pressures);
-        builder.finish(pos2(3.01, 4.0), None, &mut path, &mut pressures);
+        builder.push(pos2(3.01, 4.0), None, &mut path, &mut pressures);
         assert_eq!(path.manipulator_groups().last().unwrap().anchor.x, 3.01_f32 as f64);
         assert_eq!(pressures, vec![0.2, 0.2]);
         builder.clear();
@@ -665,7 +658,7 @@ mod tests {
         builder.clear_prediction(&mut path, &mut pressures);
         assert_eq!(path.len(), 2);
         builder.push(pos2(500.0, 10.0), None, &mut path, &mut pressures);
-        builder.finish(pos2(501.0, 10.0), None, &mut path, &mut pressures);
+        builder.push(pos2(501.0, 10.0), None, &mut path, &mut pressures);
         assert_eq!(path.manipulator_groups().last().unwrap().anchor, DVec2::new(501.0, 10.0));
         assert_eq!(path.len(), pressures.len());
     }

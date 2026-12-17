@@ -360,7 +360,7 @@ pub unsafe extern "C" fn end_of_document(obj: *mut c_void) -> CTextPosition {
 pub unsafe extern "C" fn touches_began(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
     obj.renderer.raw_input.events.push(egui::Event::Touch {
         device_id: TouchDeviceId(0),
@@ -388,7 +388,7 @@ pub unsafe extern "C" fn touches_began(obj: *mut c_void, id: u64, x: f32, y: f32
 pub unsafe extern "C" fn touches_moved(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
 
     obj.renderer.raw_input.events.push(egui::Event::Touch {
@@ -414,7 +414,7 @@ pub unsafe extern "C" fn touches_moved(obj: *mut c_void, id: u64, x: f32, y: f32
 pub unsafe extern "C" fn touches_ended(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
 
     obj.renderer.raw_input.events.push(egui::Event::Touch {
@@ -446,7 +446,7 @@ pub unsafe extern "C" fn touches_ended(obj: *mut c_void, id: u64, x: f32, y: f32
 #[instrument(level = "trace", skip(obj))]
 pub unsafe extern "C" fn touches_cancelled(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
 
     obj.renderer.raw_input.events.push(egui::Event::Touch {
@@ -467,7 +467,7 @@ pub unsafe extern "C" fn touches_cancelled(obj: *mut c_void, id: u64, x: f32, y:
 #[no_mangle]
 pub unsafe extern "C" fn touches_predicted(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
 
     obj.renderer

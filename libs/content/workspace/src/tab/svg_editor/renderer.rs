@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use egui::{Mesh, TextureHandle};
 use lb_rs::Uuid;
 use lb_rs::model::svg::diff::DiffState;
-use lb_rs::model::svg::element::{EditableElement, Image, Path, WeakPathPressures};
+use lb_rs::model::svg::element::{EditableElement, Image, Path, PolygonFill, WeakPathPressures};
 use lyon::path::{AttributeIndex, LineCap, LineJoin};
 use lyon::tessellation::{
     self, BuffersBuilder, FillVertexConstructor, StrokeOptions, StrokeTessellator,
@@ -60,6 +60,15 @@ struct MeshShape {
     bounds: egui::Rect,
 }
 
+impl MeshShape {
+    fn stale_at_zoom(&self, path: &Path, zoom: f32) -> bool {
+        // Polygon fills have no curves to refine. For centerlines, keep the
+        // target 0.1 pt tolerance within 0.15 pt while zooming in. Zooming
+        // out only costs extra triangles, so reuse finer meshes for longer.
+        path.fill.is_none() && (zoom > self.zoom * 1.5 || zoom * 5.0 < self.zoom)
+    }
+}
+
 impl Renderer {
     pub fn new(elements_count: usize) -> Self {
         Self {
@@ -71,7 +80,7 @@ impl Renderer {
 
     pub fn render_svg(
         &mut self, ui: &mut egui::Ui, view: CanvasView<'_>, painter: &mut egui::Painter,
-        opacity: impl Fn(Uuid, f32) -> f32,
+        live_ids: [Uuid; 2], opacity: impl Fn(Uuid, f32) -> f32,
     ) -> DiffState {
         let buffer = view.document();
         let coordinates = view.coordinates();
@@ -107,7 +116,7 @@ impl Renderer {
                 let stale = self
                     .mesh_cache
                     .get(id)
-                    .is_none_or(|mesh| zoom.max(mesh.zoom) / zoom.min(mesh.zoom) > 5.0);
+                    .is_none_or(|mesh| mesh.stale_at_zoom(path, zoom));
                 if !path.diff_state.is_dirty()
                     && !dark_mode_changed
                     && !stale
@@ -115,12 +124,22 @@ impl Renderer {
                 {
                     return None;
                 }
-                let mesh = tessellate_path(path, id, dark_mode, &buffer.weak_path_pressures, zoom)
-                    .map(|shape| MeshShape {
-                        shape,
-                        zoom,
-                        bounds: path_paint_bounds(path, id, &buffer.weak_path_pressures),
-                    });
+                let mesh = tessellate_path(
+                    path,
+                    dark_mode,
+                    buffer
+                        .weak_path_pressures
+                        .get(id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                    zoom,
+                    live_ids.contains(id),
+                )
+                .map(|shape| MeshShape {
+                    shape,
+                    zoom,
+                    bounds: path_paint_bounds(path, id, &buffer.weak_path_pressures),
+                });
                 Some((*id, mesh))
             })
             .collect();
@@ -144,6 +163,8 @@ impl Renderer {
             }
         }
 
+        // Painter::extend holds the egui context lock while consuming the iterator.
+        let pixels_per_point = ui.ctx().pixels_per_point();
         painter.extend(buffer.elements.iter().rev().filter_map(|(id, element)| {
             let mesh = self.mesh_cache.get(id)?;
             let bounds = coordinates
@@ -160,6 +181,12 @@ impl Renderer {
             let mut shape = coordinates.screen_mesh(&mesh.shape);
             let opacity = opacity(*id, element.opacity());
             if opacity != 1.0 {
+                // Opaque centerlines can also become temporarily translucent
+                // during an eraser or selection preview.
+                let preview = matches!(element, EditableElement::Path(p) if p.stroke.is_some_and(|s| s.opacity == 1.0));
+                if live_ids.contains(id) || preview {
+                    shape = super::coverage::mask(&shape, painter.clip_rect(), pixels_per_point);
+                }
                 for vertex in &mut shape.vertices {
                     vertex.color = vertex.color.linear_multiply(opacity);
                 }
@@ -213,56 +240,96 @@ fn path_paint_bounds(path: &Path, id: &Uuid, pressures: &WeakPathPressures) -> e
     path.bounding_box().expand(radius)
 }
 
-fn tessellate_path(
-    path: &Path, id: &Uuid, dark_mode: bool, pressures: &WeakPathPressures, zoom: f32,
+fn tessellate_fill(
+    first: &bezier_rs::Subpath<lb_rs::model::svg::element::ManipulatorGroupId>, fill: &PolygonFill,
+    dark_mode: bool,
 ) -> Option<Mesh> {
+    let mut builder = lyon::path::Path::builder();
+    for contour in std::iter::once(first).chain(&fill.additional) {
+        let (start, rest) = contour.manipulator_groups().split_first()?;
+        builder.begin(devc_to_point(start.anchor));
+        for group in rest {
+            builder.line_to(devc_to_point(group.anchor));
+        }
+        builder.end(true);
+    }
+    let rule = match fill.rule {
+        resvg::usvg::FillRule::NonZero => tessellation::FillRule::NonZero,
+        resvg::usvg::FillRule::EvenOdd => tessellation::FillRule::EvenOdd,
+    };
+    let color = ThemePalette::resolve_dynamic_color(fill.color, dark_mode);
+    let mut mesh = VertexBuffers::new();
+    tessellation::FillTessellator::new()
+        .tessellate_path(
+            &builder.build(),
+            &tessellation::FillOptions::default().with_fill_rule(rule),
+            &mut BuffersBuilder::new(&mut mesh, VertexConstructor { color }),
+        )
+        .ok()?;
+    Some(Mesh { indices: mesh.indices, vertices: mesh.vertices, texture_id: Default::default() })
+}
+
+fn tessellate_path(
+    path: &Path, dark_mode: bool, forces: &[f32], zoom: f32, live: bool,
+) -> Option<Mesh> {
+    if let Some(fill) = &path.fill {
+        return tessellate_fill(&path.data, fill, dark_mode);
+    }
     let stroke = path.stroke?;
     if path.data.is_empty() {
         return None;
     }
-    let color = ThemePalette::resolve_dynamic_color(stroke.color, dark_mode);
-    let mut builder = lyon::path::BuilderWithAttributes::new(1);
-    let mut started = false;
-    for i in 0..path.data.len_segments() {
-        let segment = path.data.get_segment(i)?;
-        // Pressure belongs to anchors, including both ends of a curve.
-        // Older paths can have fewer pressure entries; hold their last value.
-        let thickness_at = |anchor: usize| {
-            let force = pressures
-                .get(id)
-                .and_then(|forces| forces.get(anchor).or_else(|| forces.last()))
-                .copied()
-                .unwrap_or(0.0);
-            stroke.width * path.stroke_scale() * (1.0 + force)
-        };
-        if !started {
-            builder.begin(devc_to_point(segment.start()), &[thickness_at(0)]);
-            started = true;
+    // Cache the union for translucent SVG strokes and legacy pressure paths.
+    // Only live ink uses the screen-space mask on every frame.
+    if stroke.opacity < 1.0 && !live {
+        if let Some(mesh) = super::ink::outline(path, forces, 0.1 / f64::from(zoom))
+            .and_then(|(first, fill)| tessellate_fill(&first, &fill, dark_mode))
+        {
+            return Some(mesh);
         }
-        let thickness = thickness_at(i + 1);
+    }
+    let color = ThemePalette::resolve_dynamic_color(stroke.color, dark_mode);
+    // Lyon's variable-width joins can fold at tight reversals, even
+    // when every anchor has the same width. Use its fixed stroker then.
+    let width = stroke.width * path.stroke_scale();
+    let first_force = forces.first().copied().unwrap_or_default();
+    let first_width = width * (1.0 + first_force);
+    let variable = forces.iter().any(|&force| force != first_force);
+    let options = StrokeOptions::default()
+        .with_line_cap(LineCap::Round)
+        .with_line_join(LineJoin::Round)
+        .with_tolerance((0.1 / zoom).max(0.00001));
+    let options = if variable {
+        options.with_variable_line_width(STROKE_WIDTH)
+    } else {
+        options.with_line_width(first_width)
+    };
+
+    let mut width_attr = variable.then_some(first_width);
+    let mut builder = lyon::path::BuilderWithAttributes::new(width_attr.as_slice().len());
+    builder.begin(devc_to_point(path.data.get_segment(0)?.start()), width_attr.as_slice());
+    for (i, segment) in path.data.iter().enumerate() {
+        // Older paths can have fewer pressure entries. Hold their last value.
+        if let (Some(attr), Some(force)) = (&mut width_attr, forces.get(i + 1)) {
+            *attr = width * (1.0 + force);
+        }
+        let attributes = width_attr.as_slice();
         match (segment.handle_start(), segment.handle_end()) {
             (Some(start), Some(end)) => builder.cubic_bezier_to(
                 devc_to_point(start),
                 devc_to_point(end),
                 devc_to_point(segment.end()),
-                &[thickness],
+                attributes,
             ),
-            _ => builder.line_to(devc_to_point(segment.end()), &[thickness]),
+            _ => builder.line_to(devc_to_point(segment.end()), attributes),
         };
-    }
-    if !started {
-        return None;
     }
     builder.end(false);
     let mut mesh = VertexBuffers::new();
     StrokeTessellator::new()
         .tessellate_path(
             &builder.build(),
-            &StrokeOptions::default()
-                .with_line_cap(LineCap::Round)
-                .with_line_join(LineJoin::Round)
-                .with_tolerance((0.1 / zoom).max(0.00001))
-                .with_variable_line_width(STROKE_WIDTH),
+            &options,
             &mut BuffersBuilder::new(&mut mesh, VertexConstructor { color }),
         )
         .ok()?;
@@ -276,6 +343,26 @@ mod tests {
     use resvg::usvg::Transform;
 
     #[test]
+    fn zoom_refines_centerlines_early_and_reuses_polygon_fills() {
+        let buffer = Buffer::new(
+            "<svg xmlns='http://www.w3.org/2000/svg'>
+                <path fill='none' stroke='black' d='M0 0 C0 10 20 10 20 0'/>
+                <path fill='black' d='M0 0 L10 10 L20 0 Z'/>
+            </svg>",
+        );
+        let mesh = MeshShape { shape: Mesh::default(), zoom: 2.0, bounds: egui::Rect::NOTHING };
+        assert_eq!(buffer.elements.len(), 2);
+        for element in buffer.elements.values() {
+            let EditableElement::Path(path) = element else { unreachable!() };
+            assert!(!mesh.stale_at_zoom(path, 3.0));
+            assert!(!mesh.stale_at_zoom(path, 0.4));
+            assert_eq!(mesh.stale_at_zoom(path, 3.01), path.stroke.is_some());
+            assert_eq!(mesh.stale_at_zoom(path, 0.39), path.stroke.is_some());
+            assert_eq!(mesh.stale_at_zoom(path, 20.0), path.stroke.is_some());
+        }
+    }
+
+    #[test]
     fn paint_bounds_include_thick_strokes_crossing_the_viewport_edge() {
         let mut buffer = Buffer::new(
             "<svg xmlns='http://www.w3.org/2000/svg'><path fill='none' stroke='black' \
@@ -286,7 +373,8 @@ mod tests {
         buffer.weak_path_pressures.insert(id, vec![1.0]);
         let EditableElement::Path(path) = &buffer.elements[&id] else { unreachable!() };
         let bounds = path_paint_bounds(path, &id, &buffer.weak_path_pressures);
-        let mesh = tessellate_path(path, &id, false, &buffer.weak_path_pressures, 1.0).unwrap();
+        let mesh =
+            tessellate_path(path, false, &buffer.weak_path_pressures[&id], 1.0, true).unwrap();
         let viewport = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(100.0, 200.0));
 
         assert!(!path.bounding_box().intersects(viewport));
@@ -302,7 +390,8 @@ mod tests {
         let id = *buffer.elements.keys().next().unwrap();
         buffer.weak_path_pressures.insert(id, vec![-0.5, 1.0]);
         let EditableElement::Path(path) = &buffer.elements[&id] else { unreachable!() };
-        let mesh = tessellate_path(path, &id, false, &buffer.weak_path_pressures, 1.0).unwrap();
+        let mesh =
+            tessellate_path(path, false, &buffer.weak_path_pressures[&id], 1.0, true).unwrap();
         let end_radius = mesh
             .vertices
             .iter()

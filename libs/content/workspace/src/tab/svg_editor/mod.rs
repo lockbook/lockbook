@@ -1,8 +1,10 @@
 mod background;
 mod clip;
 mod coordinates;
+mod coverage;
 mod element;
 mod history;
+mod ink;
 mod keyboard_shortcuts;
 #[cfg(test)]
 mod tests;
@@ -501,6 +503,7 @@ impl SVGEditor {
                 ui,
                 coordinates::CanvasView::new(&self.buffer, self.viewport_settings.coordinates()),
                 &mut self.painter,
+                [self.toolbar.pen.current_id, self.toolbar.highlighter.current_id],
                 |id, opacity| {
                     self.toolbar.eraser.preview_opacity(
                         id,

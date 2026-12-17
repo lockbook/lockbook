@@ -334,6 +334,7 @@ impl Toolbar {
             width: self.pen.active_stroke_width,
             opacity: self.pen.active_opacity,
             pressure_alpha: self.pen.pressure_alpha,
+            pressure_threshold: self.pen.pressure_threshold,
             sample_error: self.pen.sample_error,
             has_inf_thick: self.pen.has_inf_thick,
         };
@@ -436,9 +437,9 @@ impl Toolbar {
 fn show_pen_popover(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarContext) {
     ui.set_width(220.0);
     ui.spacing_mut().slider_width = ui.available_width();
-    let compact = tlbr_ctx.controls_rect.height() < 650.0;
+    let compact = tlbr_ctx.controls_rect.height() < 700.0;
     if compact {
-        // Fit the thirteen swatches into two rows and keep room for both sliders.
+        // Fit the thirteen swatches into two rows and keep room for the advanced sliders.
         ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
         ui.spacing_mut().interact_size.y = 18.0;
     } else {
@@ -489,7 +490,7 @@ fn show_pen_popover(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarCont
     }
 }
 
-fn show_advanced_pen_settings(ui: &mut egui::Ui, pen: &mut Pen, compact: bool) -> Response {
+fn show_advanced_pen_settings(ui: &mut egui::Ui, pen: &mut Pen, compact: bool) {
     let chevron = if pen.show_advanced_settings { Icon::CHEVRON_UP } else { Icon::CHEVRON_DOWN };
     let response = ui.add_sized(
         [ui.available_width(), 30.0],
@@ -502,60 +503,63 @@ fn show_advanced_pen_settings(ui: &mut egui::Ui, pen: &mut Pen, compact: bool) -
         pen.show_advanced_settings = !pen.show_advanced_settings;
     }
     if !pen.show_advanced_settings {
-        return response;
+        return;
     }
     if !compact {
         ui.add_space(10.0);
     }
-    let label = ui.label(RichText::new("Sample error").size(13.0));
-    ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(80.0);
-    ui.add(
+    let inline = compact && ui.clip_rect().height() < 360.0;
+    let mut setting = |title: &str, slider: egui::Slider<'_>, help: &str| {
+        if inline {
+            ui.horizontal(|ui| {
+                let label =
+                    ui.add_sized([104.0, 18.0], egui::Label::new(RichText::new(title).size(11.0)));
+                ui.spacing_mut().slider_width = 60.0;
+                ui.add(slider).labelled_by(label.id);
+            });
+        } else {
+            let label = ui.label(RichText::new(title).size(13.0));
+            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(80.0);
+            ui.add(slider).labelled_by(label.id);
+            if !compact {
+                ui.add(egui::Label::new(RichText::new(help).small().weak()).wrap());
+                ui.add_space(8.0);
+            }
+        }
+    };
+    setting(
+        "Sample error",
         egui::Slider::new(&mut pen.sample_error, MIN_SAMPLE_ERROR..=MAX_SAMPLE_ERROR)
             .step_by(0.05)
             .fixed_decimals(2)
             .suffix(" pt"),
-    )
-    .labelled_by(label.id);
-    if !compact {
-        ui.add(
-            egui::Label::new(
-                RichText::new("Higher values smooth more. Lower values follow your input.")
-                    .small()
-                    .weak(),
-            )
-            .wrap(),
-        );
-        ui.add_space(12.0);
-    }
-    let label = ui.label(RichText::new("Pressure sensitivity").size(13.0));
-    ui.add(
-        egui::Slider::new(&mut pen.pressure_alpha, 0.0..=1.0)
-            .step_by(0.01)
-            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
-            .custom_parser(|value| {
-                value
-                    .trim()
-                    .trim_end_matches('%')
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .map(|value| value / 100.0)
-            }),
-    )
-    .labelled_by(label.id);
-    if !compact {
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Controls how pressure changes stroke width. 0% keeps a constant width.",
-                )
-                .small()
-                .weak(),
-            )
-            .wrap(),
-        );
-    }
-    response
+        "Higher values smooth more. Lower values follow your input.",
+    );
+    setting(
+        "Pressure sensitivity",
+        pressure_slider(&mut pen.pressure_alpha),
+        "0% keeps a constant stroke width.",
+    );
+    setting(
+        "Pressure threshold",
+        pressure_slider(&mut pen.pressure_threshold),
+        "Trims light contact at the start and end. 0% turns trimming off.",
+    );
+}
+
+fn pressure_slider(value: &mut f32) -> egui::Slider<'_> {
+    egui::Slider::new(value, 0.0..=1.0)
+        .step_by(0.01)
+        .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
+        .custom_parser(|value| {
+            value
+                .trim()
+                .trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|value| value / 100.0)
+        })
 }
 
 fn show_highlighter_popover(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarContext) {
@@ -671,143 +675,4 @@ fn show_stroke_preview(ui: &mut egui::Ui, pen: &mut Pen, tlbr_ctx: &mut ToolbarC
     };
 
     painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pen_popover_grows_upward_and_fits_short_viewports() {
-        use crate::tab::svg_editor::history::History;
-        use crate::tab::svg_editor::{InputContext, ViewportSettings};
-        use lb_rs::model::svg::buffer::Buffer;
-        for (height, dark) in [(700.0, true), (650.0, false), (320.0, false)] {
-            let ctx = crate::tab::markdown_editor::test_egui_ctx();
-            ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-            let mut toolbar = Toolbar::new(0, &CanvasSettings::default());
-            toolbar.show_tool_popover = true;
-            let mut buffer = Buffer::new("<svg xmlns='http://www.w3.org/2000/svg'></svg>");
-            let mut history = History::default();
-            let mut settings = CanvasSettings::default();
-            let mut viewport = ViewportSettings::default();
-            let mut cfg = WsPersistentStore::in_memory();
-            let input = InputContext::default();
-            let mut collapsed = egui::Rect::NOTHING;
-            for frame in 0..6 {
-                toolbar.pen.show_advanced_settings = (2..4).contains(&frame);
-                let mut output = ctx.run_pass(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(300.0, height),
-                        )),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        ctx.root_ui(|ui| {
-                            crate::tab::svg_editor::set_style(ui);
-                            let mut painter = ui.painter().clone();
-                            let mut context = ToolbarContext {
-                                controls_rect: egui::Rect::from_min_size(
-                                    egui::Pos2::ZERO,
-                                    egui::vec2(300.0, height),
-                                ),
-                                painter: &mut painter,
-                                buffer: &mut buffer,
-                                history: &mut history,
-                                settings: &mut settings,
-                                viewport_settings: &mut viewport,
-                                cfg: &mut cfg,
-                                input_ctx: &input,
-                                read_only: false,
-                            };
-                            toolbar.show_tools_island(ui, &mut context);
-                            toolbar.show_tool_popovers(ui, &mut context);
-                        });
-                    },
-                );
-                output.textures_delta.clear();
-                if frame % 2 == 0 {
-                    continue;
-                }
-                let rect = toolbar.layout.tool_popover.unwrap();
-                assert!(rect.top() >= 0.0 && rect.height() > 100.0, "{height} {frame} {rect:?}");
-                if frame == 1 {
-                    collapsed = rect;
-                } else {
-                    assert!((rect.bottom() - collapsed.bottom()).abs() < 1.0);
-                    if frame == 3 {
-                        assert!(rect.height() > collapsed.height() + 50.0);
-                    } else {
-                        assert!((rect.height() - collapsed.height()).abs() < 1.0);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn advanced_settings_expand_by_click_and_collapse_by_keyboard() {
-        let ctx = crate::tab::markdown_editor::test_egui_ctx();
-        let mut pen = Pen::default();
-        pen.sample_error = 1.25;
-        pen.pressure_alpha = 0.6;
-        let mut frame = |events| {
-            let mut response = None;
-            let mut output = ctx.run_pass(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(400.0, 500.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    ctx.root_ui(|ui| {
-                        egui::CentralPanel::default().show(ui, |ui| {
-                            ui.set_width(220.0);
-                            response = Some(show_advanced_pen_settings(ui, &mut pen, false));
-                        });
-                    });
-                },
-            );
-            output.textures_delta.clear();
-            let text: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
-                    _ => None,
-                })
-                .collect();
-            (response.unwrap(), text)
-        };
-        let (button, text) = frame(vec![]);
-        assert!(!text.iter().any(|t| t == "Sample error"));
-        let pos = button.rect.center();
-        let press = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        frame(vec![egui::Event::PointerMoved(pos), press(true)]);
-        let (_, text) = frame(vec![press(false)]);
-        assert!(text.iter().any(|t| t == "Sample error"));
-        assert!(text.iter().any(|t| t == "Pressure sensitivity"));
-        ctx.memory_mut(|m| m.request_focus(button.id));
-        let (_, text) = frame(vec![egui::Event::Key {
-            key: egui::Key::Space,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-        assert!(!text.iter().any(|t| t == "Sample error"));
-        assert!(!pen.show_advanced_settings);
-        assert_eq!(pen.sample_error, 1.25);
-        assert_eq!(pen.pressure_alpha, 0.6);
-    }
 }

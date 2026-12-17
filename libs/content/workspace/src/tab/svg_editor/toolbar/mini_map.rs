@@ -94,6 +94,7 @@ impl Toolbar {
             ui,
             CanvasView::new(tlbr_ctx.buffer, coordinates),
             &mut painter,
+            [self.pen.current_id, self.highlighter.current_id],
             |id, opacity| {
                 self.eraser
                     .preview_opacity(id, self.selection.preview_opacity(id).unwrap_or(opacity))
