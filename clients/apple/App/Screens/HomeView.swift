@@ -54,14 +54,6 @@ struct HomeView: View {
         #endif
     }
 
-    private var canUpgrade: Bool {
-        #if LOCKBOOK_DIRECT
-        AppState.shared.account?.isSubAccount == false && AppState.lb.events.status.usage.hasPremium != true
-        #else
-        true
-        #endif
-    }
-
     var body: some View {
         @Bindable var homeState = homeState
 
@@ -302,11 +294,9 @@ struct HomeView: View {
             }
         #endif
         .alert("You're out of space", isPresented: $showOutOfSpaceAlert) {
-            if canUpgrade {
-                Button("Upgrade") {
-                    upgradeModel = SettingsModel()
-                    showUpgrade = true
-                }
+            Button("Upgrade") {
+                upgradeModel = SettingsModel()
+                showUpgrade = true
             }
 
             Button("Don't show again") {
@@ -315,11 +305,7 @@ struct HomeView: View {
 
             Button("Dismiss", role: .cancel) {}
         } message: {
-            if canUpgrade {
-                Text("Your changes will stop syncing until you free up space or upgrade for more storage.")
-            } else {
-                Text("Your changes will stop syncing until you free up space.")
-            }
+            Text("Your changes will stop syncing until you free up space or upgrade for more storage.")
         }
         .sheet(isPresented: $showUpgrade) {
             if let upgradeModel {
