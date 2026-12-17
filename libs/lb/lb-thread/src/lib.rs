@@ -118,6 +118,19 @@ pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
     }
 }
 
+/// An authenticated endpoint for one harness process. Dropping it revokes access.
+pub struct HttpMcp {
+    pub url: String,
+    pub bearer: String,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HttpMcp {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub trait Serving: Send + Sync {
     fn handle(&self, message: Value) -> Option<Value>;
 
