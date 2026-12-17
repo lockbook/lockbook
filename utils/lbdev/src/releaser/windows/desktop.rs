@@ -1,19 +1,14 @@
-use std::fs::File;
 use std::path::Path;
 use std::process::Command;
 
 use cli_rs::cli_error::CliResult;
-use gh_release::ReleaseClient;
 
-use crate::releaser::secrets::Github;
-use crate::releaser::utils::{lb_repo, lb_version};
+use crate::releaser::github;
 use crate::utils::CommandRunner;
 
 pub fn release() -> CliResult<()> {
-    let gh = Github::env();
     build()?;
     upload(
-        &gh,
         "lockbook-windows-setup-x86_64.exe",
         "target/x86_64-pc-windows-msvc/release/winstaller.exe",
     )?;
@@ -22,10 +17,8 @@ pub fn release() -> CliResult<()> {
 }
 
 pub fn release_arm() -> CliResult<()> {
-    let gh = Github::env();
     build_arm()?;
     upload(
-        &gh,
         "lockbook-windows-setup-arm64.exe",
         "target/aarch64-pc-windows-msvc/release/winstaller.exe",
     )?;
@@ -62,24 +55,6 @@ fn build_for_target(target: &str) -> CliResult<()> {
     Ok(())
 }
 
-fn upload<P: AsRef<Path>>(gh: &Github, name: &str, fpath: P) -> CliResult<()> {
-    let client = ReleaseClient::new(gh.0.clone()).unwrap();
-
-    let release = client
-        .get_release_by_tag_name(&lb_repo(), &lb_version())
-        .unwrap();
-
-    let file = File::open(fpath).unwrap();
-    client
-        .upload_release_asset(
-            &lb_repo(),
-            release.id,
-            name,
-            "application/vnd.microsoft.portable-executable",
-            file,
-            None,
-        )
-        .unwrap();
-
-    Ok(())
+fn upload<P: AsRef<Path>>(name: &str, fpath: P) -> CliResult<()> {
+    github::release()?.upload(name, "application/vnd.microsoft.portable-executable", fpath)
 }

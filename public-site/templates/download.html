@@ -25,7 +25,8 @@
         <div class="dl-table">
           <h3>Desktop</h3>
           <div class="cmd"><span><a href="https://apps.apple.com/us/app/lockbook/id1526775001">App Store</a></span><a href="https://apps.apple.com/us/app/lockbook/id1526775001">apps.apple.com/us/app/lockbook/id1526775001</a></div>
-          <div class="cmd"><span>Standalone</span><a id="mac-download" href="https://github.com/lockbook/lockbook/releases">GitHub Releases</a></div>
+          {% set mac_download = get_env(name="MAC_DOWNLOAD", default="lockbook-macos.dmg") %}
+          <div class="cmd"><span><a href="https://github.com/lockbook/lockbook/releases/latest">Standalone</a></span><a href="https://github.com/lockbook/lockbook/releases/latest/download/{{ mac_download }}">{{ mac_download }}</a></div>
         </div>
         <div class="dl-table">
           <h3>CLI</h3>
@@ -150,20 +151,6 @@
         show(next);
       });
     });
-
-    // GitHub marks a release latest before its Mac assets have finished uploading.
-    // Link to the last complete Mac release, falling back to the releases page.
-    fetch('/updates/macos/appcast.xml').then(function (response) {
-      if (response.ok) return response.text();
-    }).then(function (xml) {
-      if (!xml) return;
-      var feed = new DOMParser().parseFromString(xml, 'application/xml');
-      var tag = feed.getElementsByTagNameNS('*', 'shortVersionString')[0];
-      if (!tag || !/^\d+\.\d+\.\d+$/.test(tag.textContent)) return;
-      var link = document.getElementById('mac-download');
-      link.href += '/download/' + tag.textContent + '/lockbook-macos.dmg';
-      link.textContent = 'lockbook-macos.dmg';
-    }).catch(function () {});
 
     function detect() {
       var ua = navigator.userAgent || '';

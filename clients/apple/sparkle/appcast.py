@@ -11,10 +11,9 @@ import tempfile
 from xml.etree import ElementTree as ET
 import zipfile
 
-from prepare import FEED, SDK, UPDATE_SETTINGS
+from prepare import FEED, RELEASES, SDK, UPDATE_SETTINGS
 
 ARCHIVE = "lockbook-macos.app.zip"
-RELEASES = "https://github.com/lockbook/lockbook/releases/download"
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 ET.register_namespace("sparkle", SPARKLE[1:-1])
 
@@ -44,7 +43,7 @@ def verify_archive(path, enclosure):
 def release_url(tag):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError(f"Invalid release tag {tag!r}")
-    return f"{RELEASES}/{tag}/"
+    return f"{RELEASES}/download/{tag}/"
 
 
 def build(version):

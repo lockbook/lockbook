@@ -1,8 +1,7 @@
-use crate::releaser::secrets::Github;
-use crate::releaser::utils::{lb_repo, lb_version};
+use crate::releaser::github;
+use crate::releaser::utils::lb_version;
 use crate::utils::CommandRunner;
 use cli_rs::cli_error::CliResult;
-use gh_release::ReleaseClient;
 use std::env;
 use std::fs;
 use std::fs::{File, OpenOptions};
@@ -99,7 +98,6 @@ apps:
 
 pub fn upload_deb() -> CliResult<()> {
     let lb_version = &lb_version();
-    let gh = Github::env();
 
     let deb_scripts_location = "utils/lbdev/src/releaser/debian-build-scripts/ppa-lockbook/";
     Command::new("dch")
@@ -140,49 +138,22 @@ Description: The private, polished note-taking platform.
         .current_dir(deb_scripts_location)
         .assert_success()?;
 
-    let client = ReleaseClient::new(gh.0).unwrap();
-    let release = client
-        .get_release_by_tag_name(&lb_repo(), lb_version)
-        .unwrap();
-
     let deb_file = format!("lockbook_{lb_version}_amd64.deb");
-
-    let output =
-        File::open(format!("utils/lbdev/src/releaser/debian-build-scripts/{deb_file}")).unwrap();
-
-    client
-        .upload_release_asset(
-            &lb_repo(),
-            release.id,
-            &deb_file,
-            "application/octet-stream",
-            output,
-            None,
-        )
-        .unwrap();
-    Ok(())
+    github::release()?.upload(
+        &deb_file,
+        "application/octet-stream",
+        format!("utils/lbdev/src/releaser/debian-build-scripts/{deb_file}"),
+    )
 }
 
 pub fn bin_gh() -> CliResult<()> {
     build_x86()?;
-    let gh = Github::env();
 
-    let client = ReleaseClient::new(gh.0).unwrap();
-    let release = client
-        .get_release_by_tag_name(&lb_repo(), &lb_version())
-        .unwrap();
-    let file = File::open("target/x86_64-unknown-linux-gnu/release/lockbook").unwrap();
-    client
-        .upload_release_asset(
-            &lb_repo(),
-            release.id,
-            "lockbook-cli-linux",
-            "application/octet-stream",
-            file,
-            None,
-        )
-        .unwrap();
-    Ok(())
+    github::release()?.upload(
+        "lockbook-cli-linux",
+        "application/octet-stream",
+        "target/x86_64-unknown-linux-gnu/release/lockbook",
+    )
 }
 
 pub fn update_aur() -> CliResult<()> {

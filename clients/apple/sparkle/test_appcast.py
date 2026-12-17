@@ -109,6 +109,12 @@ class TestAppcast(unittest.TestCase):
         subprocess.run(["git", "diff", "--no-index", "--quiet", applied,
                         after / "Lockbook.app"], check=True)
 
+    def test_feed_tracks_latest_but_downloads_are_pinned(self):
+        self.assertEqual(UPDATE_SETTINGS["SUFeedURL"],
+                         "https://github.com/lockbook/lockbook/releases/latest/download/appcast.xml")
+        self.assertEqual(appcast.release_url("26.12.1") + ARCHIVE,
+                         "https://github.com/lockbook/lockbook/releases/download/26.12.1/lockbook-macos.app.zip")
+
     def test_disabled_automatic_updates(self):
         self.assertIs(UPDATE_SETTINGS.get("SUEnableAutomaticChecks"), True)
         self.assertIs(UPDATE_SETTINGS.get("SUAutomaticallyUpdate"), True)

@@ -1,17 +1,74 @@
 name: Github Release
 on:
   workflow_dispatch:
+concurrency:
+  group: github-release
+  cancel-in-progress: false
+
 jobs:
-  release:
+  draft:
+    if: github.repository == 'lockbook/lockbook'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run release script
+      - name: Create or resume the draft for this commit
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cargo run -p lbdev -- releaser github-release
+
+  deploy_apple:
+    needs: draft
+    permissions:
+      contents: write
+    uses: ./.github/workflows/apple.yml
+    with:
+      release: true
+    secrets: inherit
+
+  release:
+    needs: deploy_apple
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-sparkle
+          path: mac-sparkle
+      - name: Verify Apple assets and publish the draft
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash clients/apple/sparkle/publish.sh mac-sparkle
+          echo "tag=$(cat mac-sparkle/tag.txt)" >> "$GITHUB_OUTPUT"
+
+  update_homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download the published CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release download "$TAG" --pattern lockbook-cli-macos.tar.gz --dir target/universal-cli
+      - name: Update the tap after the CLI is downloadable
+        env:
+          GITHUB_TOKEN: ${{ secrets.FH_PAT }}
+        run: |
+          git config --global user.name "parth"
+          git config --global user.email "parth@mehrotra.me"
+          cargo run -p lbdev -- releaser apple update-brew
 
   call_publish:
     needs: release
@@ -24,36 +81,26 @@ jobs:
     uses: ./.github/workflows/flatpak.yml
     secrets: inherit
 
-
   deploy_android:
-    needs: release
+    needs: draft
     uses: ./.github/workflows/android.yml
     with:
       environment: prod-play-store
     secrets: inherit
 
   deploy_windows:
-    needs: release
+    needs: draft
     uses: ./.github/workflows/windows.yml
     secrets: inherit
 
   deploy_windows_arm:
-    needs: release
+    needs: draft
     uses: ./.github/workflows/windows-arm.yml
     secrets: inherit
 
   package_windows_store:
-    needs: release
+    needs: draft
     uses: ./.github/workflows/windows-store.yml
-    secrets: inherit
-
-  deploy_apple:
-    needs: release
-    permissions:
-      contents: write
-    uses: ./.github/workflows/apple.yml
-    with:
-      release: true
     secrets: inherit
 
   deploy_aur:
@@ -62,12 +109,12 @@ jobs:
     secrets: inherit
 
   deploy_linux:
-    needs: release
+    needs: draft
     uses: ./.github/workflows/linux-release.yml
     secrets: inherit
 
   deploy_appimage:
-    needs: release
+    needs: draft
     uses: ./.github/workflows/appimage.yml
     secrets: inherit
 

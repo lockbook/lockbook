@@ -1,22 +1,24 @@
+use crate::releaser::github;
 use crate::releaser::secrets::Github;
-use crate::releaser::utils::{lb_repo, lb_version, sha_file};
+use crate::releaser::utils::{lb_version, sha_file};
 use crate::utils::CommandRunner;
 use cli_rs::cli_error::CliResult;
-use gh_release::ReleaseClient;
 use std::env;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-static CLI_NAME: &str = "lockbook-cli-macos.tar.gz";
+pub(super) const CLI_NAME: &str = "lockbook-cli-macos.tar.gz";
 
 pub fn release() -> CliResult<()> {
+    let release = github::release()?;
+    if release.draft {
+        return Err("Use the full Apple workflow to stage the CLI on a draft".into());
+    }
     build()?;
-    upload();
-    update_brew()?;
-
-    Ok(())
+    release.upload(CLI_NAME, "application/gzip", tarred_binary())?;
+    update_brew()
 }
 
 pub fn build() -> CliResult<()> {
@@ -60,30 +62,11 @@ fn tar_binary() -> CliResult<()> {
         .assert_success()
 }
 
-fn tarred_binary() -> String {
+pub(super) fn tarred_binary() -> String {
     format!("target/universal-cli/{CLI_NAME}")
 }
 
-fn upload() {
-    let gh = Github::env();
-    let client = ReleaseClient::new(gh.0).unwrap();
-    let release = client
-        .get_release_by_tag_name(&lb_repo(), &lb_version())
-        .unwrap();
-    let file = File::open(tarred_binary()).unwrap();
-    client
-        .upload_release_asset(
-            &lb_repo(),
-            release.id,
-            "lockbook-cli-macos.tar.gz",
-            "application/gzip",
-            file,
-            None,
-        )
-        .unwrap();
-}
-
-fn update_brew() -> CliResult<()> {
+pub fn update_brew() -> CliResult<()> {
     let gh = Github::env();
     let temp_dir = env::temp_dir().join("homebrew-lockbook");
 

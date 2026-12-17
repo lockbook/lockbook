@@ -22,15 +22,10 @@ jobs:
       APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
       APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
       MAC_MINI_LOGIN_KEYCHAIN: ${{ secrets.MAC_MINI_LOGIN_KEYCHAIN }}
-      GITHUB_TOKEN: ${{ secrets.FH_PAT }}
     steps:
     - uses: actions/checkout@v4
     - name: Configure PATH
       run: echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-    - name: Configure git identity
-      run: |
-        git config --global user.name "parth"
-        git config --global user.email "parth@mehrotra.me"
     - name: Setup Machine
       run: |
         rustup target add aarch64-apple-ios x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios-sim
@@ -39,6 +34,7 @@ jobs:
     - name: Release all
       if: ${{ inputs.release }}
       env:
+        GITHUB_TOKEN: ${{ github.token }}
         SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
       run: cargo r -p lbdev releaser apple all
     - name: Verify the direct app and test the feed generator
@@ -50,7 +46,6 @@ jobs:
           swiftc $flags App/State/MacDataDirectory.swift sparkle/test_data_directory.swift -o build/test_data_directory
           build/test_data_directory
         done
-        ditto -ck --keepParent build/Lockbook-Direct.xcarchive/dSYMs build/lockbook-macos-direct-dsyms.zip
         python3 -B sparkle/test_appcast.py
     - name: Sign the direct Mac release
       if: inputs.release
@@ -64,6 +59,11 @@ jobs:
           set -- --bootstrap
         fi
         python3 -B sparkle/appcast.py build "$tag" "$@"
+        cd build
+        shopt -s nullglob
+        shasum -a 256 lockbook-macos.dmg lockbook-macos.app.zip lockbook-cli-macos.tar.gz \
+          lockbook-ios-dsyms.zip lockbook-macos-dsyms.zip lockbook-macos-direct-dsyms.zip \
+          *.delta appcast.xml > assets.sha256
     - uses: actions/upload-artifact@v4
       if: inputs.release
       with:
@@ -71,9 +71,11 @@ jobs:
         if-no-files-found: error
         compression-level: 0
         path: |
+          clients/apple/build/lockbook-*.zip
           clients/apple/build/lockbook-macos.dmg
-          clients/apple/build/lockbook-macos.app.zip
-          clients/apple/build/lockbook-macos-direct-dsyms.zip
+          clients/apple/build/lockbook-cli-macos.tar.gz
+          clients/apple/build/release.id
+          clients/apple/build/assets.sha256
           clients/apple/build/*.delta
           clients/apple/build/appcast.xml
           clients/apple/build/tag.txt
@@ -128,48 +130,3 @@ jobs:
       with:
         name: lockbook-winit-macos
         path: target/release/lockbook-desktop
-
-  PublishSparkle:
-    needs: DeployApple
-    if: inputs.release
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-    - uses: actions/download-artifact@v4
-      with:
-        name: mac-sparkle
-    - uses: google-github-actions/setup-gcloud@v3
-    - name: Publish GitHub assets, then the signed appcast
-      env:
-        GH_TOKEN: ${{ github.token }}
-        GCP_PUB_SITE_SA_KEY: ${{ secrets.GCP_PUB_SITE_SA_KEY }}
-      shell: bash
-      run: |
-        gcloud auth activate-service-account --key-file=- <<< "$GCP_PUB_SITE_SA_KEY"
-        feed=gs://lockbook.net/updates/macos/appcast.xml
-        previous=$(cat previous.sha256)
-        generation=0
-        if [[ "$previous" != 0 ]]; then
-          generation=$(gcloud storage objects describe "$feed" --format='value(generation)')
-          current=$(gcloud storage cat "$feed" | sha256sum | cut -d' ' -f1)
-          if [[ "$current" != "$previous" ]]; then
-            echo "The published appcast has changed since this build was signed." >&2
-            exit 1
-          fi
-        fi
-
-        # On retry accept identical assets, but never overwrite a published URL.
-        tag=$(cat tag.txt)
-        uploaded=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
-          --jq '.assets[] | select(.state == "uploaded") | .digest + "  " + .name')
-        shopt -s nullglob
-        for asset in lockbook-macos.dmg lockbook-macos.app.zip lockbook-macos-direct-dsyms.zip *.delta appcast.xml; do
-          checksum=$(sha256sum "$asset")
-          if ! grep -Fxq "sha256:$checksum" <<< "$uploaded"; then
-            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$asset"
-          fi
-        done
-        # A delayed or concurrent run must never replace a newer feed.
-        gcloud storage cp --if-generation-match="$generation" --cache-control='no-cache' \
-          --content-type=application/xml appcast.xml "$feed"

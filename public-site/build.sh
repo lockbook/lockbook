@@ -17,6 +17,12 @@ if [ -z "$NO_WASM" ]; then
     rm -f static/wasm/base.html
 fi
 
+# The website deploys independently, including before the first DMG release.
+if [ "$DEPLOY" = true ] && ! curl -fsIL --max-time 15 -o /dev/null \
+    https://github.com/lockbook/lockbook/releases/latest/download/lockbook-macos.dmg; then
+    export MAC_DOWNLOAD=lockbook-macos.app.zip
+fi
+
 sh scripts/build-content.sh
 
 if [ "$DEPLOY" = true ]; then
