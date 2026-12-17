@@ -1,6 +1,6 @@
 import SwiftUI
 
-#if os(macOS) && LOCKBOOK_DIRECT
+#if os(macOS) && LOCKBOOK_SPARKLE
     import Sparkle
 
     @MainActor private final class AppUpdates: ObservableObject {
@@ -30,7 +30,7 @@ struct LockbookApp: App {
         URL(fileURLWithPath: ProcessInfo.processInfo.environment["LOCKBOOK_PATH"] ?? AppState.LB_LOC)
     }
     @State private var billingState = BillingState()
-    #if os(macOS) && LOCKBOOK_DIRECT
+    #if os(macOS) && LOCKBOOK_SPARKLE
         @StateObject private var updates = AppUpdates()
     #endif
 
@@ -55,7 +55,7 @@ struct LockbookApp: App {
             .handlesExternalEvents(matching: ["*"])
         #endif
         .commands {
-            #if os(macOS) && LOCKBOOK_DIRECT
+            #if os(macOS) && LOCKBOOK_SPARKLE
                 CommandGroup(after: .appInfo) {
                     Button("Check for Updates…", action: updates.checkForUpdates)
                         .disabled(!updates.canCheckForUpdates)

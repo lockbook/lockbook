@@ -11,16 +11,21 @@ const BUILD: &str = "clients/apple/build";
 const ZIP: &str = "lockbook-macos.app.zip";
 const DMG: &str = "lockbook-macos.dmg";
 
+enum Distribution {
+    Store,
+    Ci,
+    Direct,
+}
+
 pub fn app_store(clean_and_build: bool) -> CliResult<()> {
     if clean_and_build {
         apple_ws_macos()?;
         clean_build_dir();
     }
-    let archive = archive("Store", "macOS")?;
-    export(&archive, "exportOptions.plist")?;
+    archive_and_export(Distribution::Store)?;
     if clean_and_build {
-        // The non-release Apple workflow also collects a sandboxed test build.
-        export_app(&archive)?;
+        // Master also distributes a notarized ZIP, without production updates.
+        archive_and_export(Distribution::Ci)?;
     }
     upload_app_store()
 }
@@ -33,15 +38,25 @@ pub fn standalone(clean_and_build: bool) -> CliResult<()> {
     Command::new("python3")
         .arg("clients/apple/sparkle/prepare.py")
         .assert_success()?;
-    let archive = archive("Direct", "Direct")?;
-    export_app(&archive)?;
+    archive_and_export(Distribution::Direct)?;
     Command::new("python3")
         .args(["-B", "clients/apple/sparkle/dmg.py"])
         .assert_success()?;
     notarize(DMG, DMG)
 }
 
-fn archive(distribution: &str, name: &str) -> CliResult<String> {
+// Select the archive and export method together. Xcode cannot remove PCC
+// from a Store archive when re-signing it for Developer ID.
+fn archive_and_export(distribution: Distribution) -> CliResult<()> {
+    let channel = match distribution {
+        Distribution::Store => "Store",
+        Distribution::Ci => "CI",
+        Distribution::Direct => "Direct",
+    };
+    let (name, options) = match distribution {
+        Distribution::Store => ("macOS", "exportOptions.plist"),
+        Distribution::Ci | Distribution::Direct => ("Direct", "exportOptionsGHApp.plist"),
+    };
     let path = format!("{BUILD}/Lockbook-{name}.xcarchive");
     Command::new("xcodebuild")
         .args([
@@ -58,35 +73,39 @@ fn archive(distribution: &str, name: &str) -> CliResult<String> {
             &path,
             "archive",
         ])
-        .arg(format!("LB_DISTRIBUTION={distribution}"))
+        .arg(format!("LB_DISTRIBUTION={channel}"))
         .arg(format!("CURRENT_PROJECT_VERSION={}", build_number()))
         .assert_success()?;
 
-    let framework = Path::new(&path)
-        .join("Products/Applications/Lockbook.app/Contents/Frameworks/Sparkle.framework");
-    if framework.exists() != (distribution == "Direct") {
-        return Err(CliError { msg: format!("Unexpected Sparkle embedding in {path}"), status: 1 });
-    }
-    Ok(path)
-}
+    let verify = |app: &Path| {
+        Command::new("python3")
+            .args(["-B", "clients/apple/sparkle/verify.py", channel])
+            .arg(app)
+            .assert_success()
+    };
+    verify(&Path::new(&path).join("Products/Applications/Lockbook.app"))?;
 
-fn export(archive: &str, options: &str) -> CliResult<()> {
     Command::new("xcodebuild")
         .args([
             "-allowProvisioningUpdates",
             "-archivePath",
-            archive,
+            &path,
             "-exportPath",
             BUILD,
             "-exportOptionsPlist",
             &format!("clients/apple/{options}"),
             "-exportArchive",
         ])
-        .assert_success()
+        .assert_success()?;
+
+    if matches!(distribution, Distribution::Store) {
+        return Ok(());
+    }
+    verify(&Path::new(BUILD).join("Lockbook.app"))?;
+    notarize_app()
 }
 
-fn export_app(archive: &str) -> CliResult<()> {
-    export(archive, "exportOptionsGHApp.plist")?;
+fn notarize_app() -> CliResult<()> {
     let zip = || {
         Command::new("ditto")
             .args(["-ck", "--keepParent", "Lockbook.app", ZIP])

@@ -6,18 +6,7 @@ import subprocess
 import tempfile
 
 from prepare import APPLE
-
-GROUP = "group.app.lockbook"
-GROUPS = "com.apple.security.application-groups"
-
-
-def check_entitlements(bundle, sandboxed):
-    entitlements = plistlib.loads(subprocess.check_output(
-        ["codesign", "-d", "--entitlements", "-", "--xml", bundle]))
-    if entitlements.get("com.apple.security.app-sandbox", False) != sandboxed:
-        raise ValueError(f"Unexpected App Sandbox entitlement for {bundle}")
-    if GROUP not in entitlements.get(GROUPS, []):
-        raise ValueError(f"Missing {GROUP} entitlement for {bundle}")
+from verify import GROUP, GROUPS, check_entitlements
 
 
 def signing_identity(bundle, identifier, sandboxed):
@@ -26,7 +15,7 @@ def signing_identity(bundle, identifier, sandboxed):
     if not identity or "Runtime Version=" not in details or f"Identifier={identifier}\n" not in details:
         raise ValueError(f"Unexpected signing identity, identifier or runtime for {bundle}")
 
-    check_entitlements(bundle, sandboxed)
+    check_entitlements(bundle, sandboxed=sandboxed)
     # A group.* identifier must also be authorized in the Developer ID profile.
     profile = plistlib.loads(subprocess.check_output(
         ["security", "cms", "-D", "-i", bundle / "Contents/embedded.provisionprofile"]))
