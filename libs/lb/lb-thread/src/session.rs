@@ -17,6 +17,8 @@ pub enum Command {
         prompt: String,
         model: Option<String>,
         effort: Option<String>,
+        /// Codex speed for a new turn. Steering leaves the running turn unchanged.
+        service_tier: Option<String>,
         permission_mode: Option<String>,
     },
     Stop,
@@ -28,6 +30,10 @@ pub enum Command {
         write: bool,
     },
     StopTask(String),
+    Approve {
+        approval: String,
+        allow: bool,
+    },
     Settle,
     Close,
 }

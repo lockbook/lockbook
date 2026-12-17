@@ -145,6 +145,8 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
     let thread = thread(&mut t);
     thread.claude =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    thread.codex =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_codex.py").into();
     thread.sessions = Some(std::env::temp_dir().join("fake-claude-sessions/projects"));
     thread.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     Some((t, id))
@@ -655,6 +657,7 @@ fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
     t.ws.open_file(id, true, true);
     t.idle(id);
     thread(&mut t).claude = "nowhere".into();
+    thread(&mut t).codex = "nowhere".into();
 
     until(&mut t, "models are looked for", |thread| thread.keyless || !thread.models.is_empty());
     assert!(!thread(&mut t).keyed);
@@ -1062,4 +1065,257 @@ fn claude_code_reads_a_note_through_lockbooks_tools() {
     assert_eq!(thread.error, None);
     let answer = &thread.rows[0].view.answer;
     assert!(answer.starts_with("lockbook said: ") && answer.contains("buy milk"), "{answer}");
+}
+
+fn codex(t: &mut TestWs) {
+    let thread = thread(t);
+    let prefs = ThreadPrefs { harness: Some("codex".into()), ..thread.prefs.clone() };
+    thread.prefs = prefs;
+}
+
+#[test]
+fn the_agent_is_the_one_chosen_or_else_the_first_on_this_device() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    let thread = thread(&mut t);
+    assert_eq!(thread.agent(), Agent::Runs(Harness::ClaudeCode));
+    thread.prefs.harness = Some("codex".into());
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Codex));
+    assert_eq!(thread.settings().harness.as_deref(), Some("codex"));
+    thread.prefs.harness = Some("lockbook".into());
+    assert_eq!(thread.agent(), Agent::Lockbook);
+
+    thread.prefs.harness = None;
+    thread.claude = "/nowhere/claude".into();
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Codex), "Claude Code isn't here");
+    thread.codex = "/nowhere/codex".into();
+    assert_eq!(thread.agent(), Agent::Lockbook);
+
+    let session = Body::Session { harness: "codex".into(), native: "s".into(), cwd: DIR.into() };
+    thread.buffer.push(line(0, "travis", session));
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Codex), "a session keeps its agent");
+}
+
+#[test]
+fn a_thread_codex_runs_reads_as_codexs() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    codex(&mut t);
+    until(&mut t, "codex's models are listed", |thread| !thread.codex_models.is_empty());
+    let models: Vec<String> = thread(&mut t)
+        .codex_models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect();
+    assert_eq!(models, ["gpt-fake-1", "gpt-fake-2"]);
+
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    t.idle(id);
+    let thread = thread(&mut t);
+    assert_eq!(thread.error, None);
+    assert_eq!(thread.buffer.session().unwrap().harness, "codex");
+    assert_eq!(thread.rows[0].view.answer, "heard 0 earlier: hello");
+    assert_eq!(thread.rows[0].view.model.as_deref(), Some("gpt-fake-1"));
+    let render::Step::Tool(ran) = &thread.rows[0].view.steps[1] else { panic!("a step") };
+    assert_eq!((ran.verb().as_str(), ran.target.as_str()), ("Ran", "git status --short"));
+}
+
+#[test]
+fn what_codex_asks_to_do_is_the_users_to_allow() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    codex(&mut t);
+    thread(&mut t).send("approve".into());
+    until(&mut t, "codex asks", |thread| !thread.approvals().is_empty());
+    let approval = thread(&mut t).approvals()[0].clone();
+    assert_eq!(approval.asks, "run `/bin/zsh -lc 'git status --short'`");
+    assert_eq!(approval.reason.as_deref(), Some("it needs the network"));
+
+    thread(&mut t).approve(&approval.id, true);
+    until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
+    let thread = thread(&mut t);
+    assert!(thread.approvals().is_empty());
+    assert_eq!(thread.rows[0].view.answer, "accept: heard 0 earlier: approve");
+}
+
+#[test]
+fn a_message_sent_while_codex_works_steers_its_turn() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    codex(&mut t);
+    thread(&mut t).send("sleep:600 first".into());
+    until(&mut t, "the first is underway", |thread| {
+        thread
+            .rows
+            .first()
+            .is_some_and(|row| !row.view.steps.is_empty())
+    });
+    thread(&mut t).send("second".into());
+    until(&mut t, "both turns end", |thread| all_ended(thread, 2));
+    let thread = thread(&mut t);
+    assert_eq!(ended(thread), [Some(Outcome::Steered), Some(Outcome::Done)]);
+    assert_eq!(thread.rows[1].view.answer, "heard 0 earlier: sleep:600 first + second");
+}
+
+fn open_codex() -> Option<(TestWs, Uuid)> {
+    let (mut t, id) = open(&Buffer::default())?;
+    codex(&mut t);
+    Some((t, id))
+}
+
+#[test]
+fn a_saved_speed_applies_even_before_the_codex_model_list_arrives() {
+    let Some((mut t, id)) = open_codex() else { return };
+    let a = thread(&mut t);
+    a.prefs.service_tier = Some("priority".into());
+    assert!(a.codex_models.is_empty());
+    a.set_prefs(ThreadPrefs { effort: Some("high".into()), ..a.settings() });
+    assert_eq!(a.persistence.get_thread_prefs(id).service_tier.as_deref(), Some("priority"));
+    a.send("settings".into());
+    until(&mut t, "the turn ends", |a| all_ended(a, 1));
+    assert_eq!(thread(&mut t).rows[0].view.answer, "priority high");
+}
+
+#[test]
+fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
+    fn label(t: &mut TestWs, name: &str) -> Option<egui::Pos2> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, t.size)),
+            ..Default::default()
+        };
+        let mut frame = t.ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
+        });
+        frame.textures_delta.clear();
+        frame.shapes.iter().find_map(|s| {
+            let egui::Shape::Text(text) = &s.shape else { return None };
+            let center = text.pos + text.galley.size() / 2.0;
+            (text.galley.text() == name && s.clip_rect.contains(center)).then_some(center)
+        })
+    }
+
+    let Some((mut t, id)) = open_codex() else { return };
+    until(&mut t, "codex's models are listed", |a| !a.codex_models.is_empty());
+    let a = thread(&mut t);
+    a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
+    std::fs::create_dir_all(a.prefs.dir.as_ref().unwrap()).unwrap();
+    for name in ["Thinking", "Persistent", "Speed", "Fast"] {
+        let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
+        click(&mut t, at);
+    }
+    let saved = thread(&mut t).persistence.get_thread_prefs(id);
+    assert_eq!(saved.service_tier.as_deref(), Some("priority"));
+    assert_eq!(saved.effort.as_deref(), Some("persistent"));
+    thread(&mut t).send("settings".into());
+    until(&mut t, "the turn ends", |a| all_ended(a, 1));
+    assert_eq!(thread(&mut t).rows[0].view.answer, "priority persistent");
+
+    for name in ["Model", "GPT-Fake-2"] {
+        let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
+        click(&mut t, at);
+    }
+    let saved = thread(&mut t).persistence.get_thread_prefs(id);
+    assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
+    assert_eq!(saved.service_tier, None);
+    assert!(label(&mut t, "Speed").is_none());
+    assert!(label(&mut t, "Fast").is_none());
+}
+
+#[test]
+fn a_pending_codex_approval_survives_closing_and_reopening_the_tab() {
+    let Some((mut t, id)) = open_codex() else { return };
+    thread(&mut t).send("approve".into());
+    until(&mut t, "approval", |a| !a.approvals().is_empty());
+    let asked = thread(&mut t).approvals().to_vec();
+    t.ws.close_tab(0);
+    t.frame();
+    t.ws.open_file(id, true, true);
+    until(&mut t, "the tab reclaims the run", |a| a.working());
+    assert_eq!(thread(&mut t).approvals(), asked);
+    let deny = thread(&mut t)
+        .salt
+        .with(("thread_ask", &asked[0].id, "Deny"));
+    let pos = t
+        .ctx
+        .read_response(deny)
+        .expect("the prompt is visible")
+        .rect
+        .center();
+    click(&mut t, pos);
+    until(&mut t, "denied", |a| all_ended(a, 1));
+    assert!(thread(&mut t).approvals().is_empty());
+    assert!(thread(&mut t).rows[0].view.answer.starts_with("decline:"));
+}
+
+#[test]
+fn read_only_applies_to_lockbook_tools_even_on_resume() {
+    let Some((mut t, _)) = open_codex() else { return };
+    t.doc("existing.md", "readable");
+    thread(&mut t).send("hello".into());
+    until(&mut t, "a writable session begins", |a| all_ended(a, 1));
+    thread(&mut t).prefs.permission = Some("read-only".into());
+    thread(&mut t).send("lockbook:create:/readonly-test.md".into());
+    until(&mut t, "creation blocked", |a| all_ended(a, 2));
+    let row = &thread(&mut t).rows[1].view;
+    assert_eq!(row.permission.as_deref(), Some("read-only"));
+    assert!(row.answer.contains("read only"), "{}", row.answer);
+    assert!(t.ws.core.get_by_path("/readonly-test.md").is_err());
+    thread(&mut t).send("lockbook:read:/existing.md".into());
+    until(&mut t, "read allowed", |a| all_ended(a, 3));
+    assert!(thread(&mut t).rows[2].view.answer.contains("readable"));
+    thread(&mut t).prefs.permission = None;
+    thread(&mut t).send("lockbook:create:/readonly-test.md".into());
+    until(&mut t, "creation allowed", |a| all_ended(a, 4));
+    assert!(t.ws.core.get_by_path("/readonly-test.md").is_ok());
+}
+
+#[test]
+fn a_shortened_command_requires_review_before_approval() {
+    let Some((mut t, _)) = open_codex() else { return };
+    for (n, prompt, expected) in
+        [(1, "approve multiline", "echo first\necho second"), (2, "approve long", "end of command")]
+    {
+        thread(&mut t).send(prompt.into());
+        until(&mut t, "approval", |a| !a.approvals().is_empty());
+        let approval = thread(&mut t).approvals()[0].clone();
+        assert!(approval.asks.contains(expected), "{approval:?}");
+        let salt = thread(&mut t).salt;
+        let button = |label: &str| salt.with(("thread_ask", &approval.id, label));
+        assert!(t.ctx.read_response(button("Allow")).is_none());
+        let pos = t
+            .ctx
+            .read_response(button("Review…"))
+            .unwrap()
+            .rect
+            .center();
+        click(&mut t, pos);
+        assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
+        act(&mut t, vec![key(egui::Key::Escape)]);
+        assert!(thread(&mut t).reviewing.is_none());
+        assert_eq!(thread(&mut t).approvals(), std::slice::from_ref(&approval));
+        thread(&mut t).approve(&approval.id, false);
+        until(&mut t, "denied", |a| all_ended(a, n));
+    }
+}
+
+#[test]
+fn rejecting_an_edit_preserves_both_the_transcript_and_the_session() {
+    let Some((mut t, _)) = open_codex() else { return };
+    for (i, msg) in ["one", "two", "three"].into_iter().enumerate() {
+        thread(&mut t).send(msg.into());
+        until(&mut t, "finished", |a| all_ended(a, i + 1));
+    }
+    let original = thread(&mut t).buffer.session().unwrap().native.to_owned();
+    let two = thread(&mut t).rows[1].view.id;
+    thread(&mut t).edit(two);
+    thread(&mut t).send("refuse".into());
+    until(&mut t, "rejected", |a| ended(a).last() == Some(&Some(Outcome::Failed)));
+    let tab = thread(&mut t);
+    assert_eq!(tab.buffer.session().unwrap().native, original);
+    assert_eq!(tab.mine(), ["one", "two", "three", "refuse"]);
+    tab.send("again".into());
+    until(&mut t, "original session continues", |a| all_ended(a, 5));
+    assert_eq!(thread(&mut t).rows[4].view.answer, "heard 3 earlier: again");
+    // Changing effort forces another resume from the session in the document.
+    thread(&mut t).prefs.effort = Some("high".into());
+    thread(&mut t).send("more".into());
+    until(&mut t, "resumed", |a| all_ended(a, 6));
+    assert_eq!(thread(&mut t).rows[5].view.answer, "heard 4 earlier: more");
 }

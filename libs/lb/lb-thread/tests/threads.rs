@@ -254,7 +254,7 @@ async fn a_part_being_written_ends_once_and_its_item_follows() {
                 Body::Item { item: Item::Result { .. }, .. } => Some("result".to_string()),
                 _ => None,
             },
-            Event::Process(_) => None,
+            Event::Process(_) | Event::Approvals(_) => None,
         };
         seen.extend(what);
     };
@@ -326,7 +326,13 @@ async fn a_claude_code_that_wont_stop_is_killed() {
 }
 
 fn message(prompt: &str) -> Command {
-    Command::Send { prompt: prompt.into(), model: None, effort: None, permission_mode: None }
+    Command::Send {
+        prompt: prompt.into(),
+        model: None,
+        effort: None,
+        service_tier: None,
+        permission_mode: None,
+    }
 }
 
 async fn line(

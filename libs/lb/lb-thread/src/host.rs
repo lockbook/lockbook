@@ -1,5 +1,7 @@
-use crate::claude::{
-    self, Frame, Lifecycle, Picture, Running, Shot, Stream, TaskBegan, TaskEnded, Turned,
+use crate::claude;
+use crate::harness::{
+    self, Approval, Frame, Harness, Lifecycle, Picture, Rewound, Running, Session, Shot, Spawn,
+    Stream, TaskBegan, TaskEnded, Turned,
 };
 use crate::session::{Command, Lease, lost};
 use crate::{Error, Event, Me, Options, Writing, append, checkout, embeds, push, read, sync};
@@ -11,7 +13,6 @@ use lb_rs::model::thread::{Body, Item, Origin, Outcome, TaskKind, TaskStatus};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -49,9 +50,9 @@ pub async fn host<S: Server, D: LocalDocuments>(
             opts,
             on_event,
             dirty: &dirty,
+            harness: opts.harness,
             running: None,
             spawned: Settings::default(),
-            import: claude::Import::default(),
             checked: false,
             native: None,
             dir: opts.dir.clone(),
@@ -65,6 +66,7 @@ pub async fn host<S: Server, D: LocalDocuments>(
             tasks: HashMap::new(),
             news: Vec::new(),
             news_due: None,
+            approvals: Vec::new(),
             stopping: None,
             passing: None,
             rewind: None,
@@ -114,9 +116,9 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     on_event: F,
     dirty: &'a Notify,
 
+    harness: Harness,
     running: Option<Running>,
     spawned: Settings,
-    import: claude::Import,
     checked: bool,
     native: Option<String>,
     dir: PathBuf,
@@ -131,6 +133,7 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     tasks: HashMap<String, Tracked>,
     news: Vec<String>,
     news_due: Option<Instant>,
+    approvals: Vec<Approval>,
 
     stopping: Option<Stopping>,
     passing: Option<Uuid>,
@@ -142,9 +145,9 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     wrote: bool,
 }
 
-async fn next(running: &mut Option<Running>) -> std::io::Result<Option<String>> {
+async fn next(running: &mut Option<Running>) -> std::io::Result<Option<Vec<Frame>>> {
     match running {
-        Some(running) => running.stdout.next_line().await,
+        Some(running) => running.next().await,
         None => pending().await,
     }
 }
@@ -183,7 +186,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                         self.close().await?;
                     }
                 },
-                line = next(&mut self.running) => self.line(line).await?,
+                frames = next(&mut self.running) => self.frames(frames).await?,
                 _ = tokio::time::sleep_until(deadline) => {
                     if self.stopping.is_some() {
                         self.kill().await?;
@@ -198,8 +201,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn command(&mut self, command: Command) -> Result<(), Error> {
         match command {
             Command::Send { .. } if self.closing => Ok(()),
-            Command::Send { prompt, model, effort, permission_mode } => {
-                self.send(prompt, Settings { model, effort, permission_mode })
+            Command::Send { prompt, model, effort, service_tier, permission_mode } => {
+                self.send(prompt, Settings { model, effort, permission_mode }, service_tier)
                     .await
             }
             Command::Stop => self.stop().await,
@@ -211,6 +214,13 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
             Command::Grant { path, write } => self.write(Body::Grant { path, write }).await,
             Command::StopTask(task) => self.stop_task(&task).await,
+            Command::Approve { approval, allow } => {
+                if let Some(running) = &mut self.running {
+                    running.approve(&approval, allow);
+                }
+                self.resolved(&approval);
+                Ok(())
+            }
             Command::Settle => {
                 self.settling = true;
                 Ok(())
@@ -220,10 +230,16 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn write(&mut self, body: Body) -> Result<(), Error> {
-        let line = self.me.line(body);
-        append(self.lb, self.thread, &line).await?;
+        self.write_all([body]).await
+    }
+
+    async fn write_all<const N: usize>(&mut self, bodies: [Body; N]) -> Result<(), Error> {
+        let lines = bodies.map(|body| self.me.line(body));
+        crate::append_lines(self.lb, self.thread, &lines).await?;
         self.wrote = true;
-        (self.on_event)(Event::Line(line));
+        for line in lines {
+            (self.on_event)(Event::Line(line));
+        }
         self.dirty.notify_one();
         Ok(())
     }
@@ -256,10 +272,15 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let _ = sync(self.lb).await;
         let buffer = read(self.lb, self.thread).await?;
         let session = buffer.session();
-        if let Some(s) = &session
-            && s.harness != claude::HARNESS
-        {
-            return Err(Error::Thread("This thread is run by Lockbook's own agent.".into()));
+        if let Some(s) = &session {
+            let Some(harness) = Harness::named(s.harness) else {
+                let whose = match s.harness {
+                    "lockbook" => "Lockbook's own agent",
+                    other => other,
+                };
+                return Err(Error::Thread(format!("This thread is run by {whose}.")));
+            };
+            self.harness = harness;
         }
         if let Some(s) = &session
             && (s.by != self.me.by || s.device != self.me.device)
@@ -283,12 +304,12 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         Ok(())
     }
 
-    async fn send(&mut self, prompt: String, asked: Settings) -> Result<(), Error> {
+    async fn send(
+        &mut self, prompt: String, asked: Settings, service_tier: Option<String>,
+    ) -> Result<(), Error> {
         if !self.checked {
             self.check().await?;
         }
-        let mut fork = None;
-        let mut lost = false;
         let rewind = self.rewind.take();
         if rewind.is_some() {
             match self.open().is_empty() {
@@ -309,77 +330,97 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Some(_) => self.spawned.clone(),
             None => asked,
         };
-        if let Some(to) = rewind {
-            let at = match &self.native {
-                Some(native) => claude::before(&self.opts.sessions, native, to),
-                None => Some(None),
+        let rewound = rewind.map(|to| {
+            let native = self.native.as_deref();
+            (to, harness::rewind(self.harness, self.opts, native, to))
+        });
+
+        let mut failed = None;
+        let mut fresh = false;
+        if let Some((_, Rewound::Lost)) = rewound {
+            let title = self.harness.title();
+            failed = Some(format!("{title}'s session no longer has that message to go back to."));
+        } else if self.running.is_none() {
+            let id = Uuid::new_v4().to_string();
+            let native = match rewound {
+                Some((_, Rewound::Fresh)) => None,
+                _ => self.native.as_deref(),
             };
-            match at {
-                Some(at) => {
-                    self.write(Body::Rewind { turn: to }).await?;
-                    if at.is_none() {
-                        self.native = None;
-                    }
-                    fork = at;
-                }
-                None => lost = true,
-            }
-        }
-
-        let turn = Uuid::new_v4();
-        self.write(Body::Start {
-            turn,
-            prompt: prompt.clone(),
-            checkout: checkout(&self.dir),
-            model: settings.model.clone(),
-            effort: settings.effort.clone(),
-            permission: settings.permission_mode.clone(),
-            from: None,
-        })
-        .await?;
-
-        if lost {
-            let why = "Claude Code's session no longer has that message to go back to.";
-            return self.end(turn, Outcome::Failed, Some(why.into())).await;
-        }
-
-        let seeded = self.running.is_none() && self.native.is_none();
-        if self.running.is_none() {
-            let fresh = Uuid::new_v4().to_string();
-            let spawned = claude::spawn(claude::Spawn {
-                claude: &self.opts.claude,
+            let session = match (native, &rewound) {
+                (Some(from), Some((_, Rewound::At(at)))) => Session::Fork { from, at, id: &id },
+                (Some(native), _) => Session::Resume(native),
+                (None, _) => Session::New(&id),
+            };
+            let spawned = Running::spawn(Spawn {
+                harness: self.harness,
+                opts: self.opts,
                 dir: &self.dir,
-                session: match (&self.native, &fork) {
-                    (Some(from), Some(at)) => claude::Session::Fork { from, at, id: &fresh },
-                    (Some(native), None) => claude::Session::Resume(native),
-                    (None, _) => claude::Session::New(&fresh),
-                },
+                session,
                 model: settings.model.as_deref(),
                 effort: settings.effort.as_deref(),
                 permission_mode: settings.permission_mode.as_deref(),
-                serve: self.opts.serve.is_some(),
             })
             .await;
             match spawned {
                 Ok(running) => {
                     (self.on_event)(Event::Process(running.pid()));
+                    fresh = running.fresh();
                     self.running = Some(running);
-                    self.spawned = settings;
-                    self.import = claude::Import::default();
+                    self.spawned = settings.clone();
                 }
-                Err(err) => {
-                    return self.end(turn, Outcome::Failed, Some(err.to_string())).await;
-                }
+                Err(err) => failed = Some(err.to_string()),
             }
         }
 
+        let turn = Uuid::new_v4();
+        let start = Body::Start {
+            turn,
+            prompt: prompt.clone(),
+            checkout: checkout(&self.dir),
+            model: settings.model.clone(),
+            effort: settings.effort.clone(),
+            permission: settings.permission_mode,
+            from: None,
+        };
+        if let Some(why) = failed {
+            self.write(start).await?;
+            return self.end(turn, Outcome::Failed, Some(why)).await;
+        }
+
         let told = match &self.seed {
-            Some(seed) if seeded => format!("{seed}\n\n{prompt}"),
+            Some(seed) if fresh => format!("{seed}\n\n{prompt}"),
             _ => prompt,
         };
         let pictures = self.pictures(&told).await;
+        if let Some((to, rewound)) = rewound {
+            let rewind = Body::Rewind { turn: to };
+            if let Some(Running::Codex(codex)) = &mut self.running {
+                // Until turn/start succeeds, both the transcript and the next
+                // resume must still point to the original session.
+                match codex.replace(turn, &told, &pictures, service_tier).await {
+                    Ok((native, cwd)) => {
+                        self.native = Some(native.clone());
+                        let harness = self.harness.id().into();
+                        let session = Body::Session { harness, native, cwd };
+                        self.write_all([rewind, session, start]).await?;
+                        self.waiting.push(turn);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        self.rest().await;
+                        self.write(start).await?;
+                        return self.end(turn, Outcome::Failed, Some(err.to_string())).await;
+                    }
+                }
+            }
+            if matches!(rewound, Rewound::Fresh) {
+                self.native = None;
+            }
+            self.write(rewind).await?;
+        }
+        self.write(start).await?;
         let said = match &mut self.running {
-            Some(running) => running.say(turn, &told, &pictures).await,
+            Some(running) => running.say(turn, &told, &pictures, service_tier).await,
             None => Ok(()),
         };
         match said {
@@ -463,7 +504,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             return Ok(());
         };
         if let Some(running) = &mut self.running
-            && running.interrupt(false).await.is_ok()
+            && running.send_now().await
         {
             self.passing = Some(current);
         }
@@ -506,6 +547,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         if let Some(running) = self.running.take() {
             running.finish(EXIT_GRACE).await;
             (self.on_event)(Event::Process(None));
+            self.unasked();
         }
     }
 
@@ -513,6 +555,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         if let Some(running) = self.running.take() {
             running.finish(Duration::ZERO).await;
             (self.on_event)(Event::Process(None));
+            self.unasked();
         }
         self.stopping = None;
         let open = self.open();
@@ -547,9 +590,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             None => String::new(),
         };
         (self.on_event)(Event::Process(None));
+        self.unasked();
         let left = claude::tail(&stderr, 2000).0;
         let why = match left.is_empty() {
-            true => "Claude Code exited before the turn ended.".to_string(),
+            true => format!("{} exited before the turn ended.", self.harness.title()),
             false => left,
         };
         let stopping = self.stopping.take();
@@ -567,13 +611,18 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         self.tasks_gone(TaskStatus::Lost).await
     }
 
-    async fn line(&mut self, line: std::io::Result<Option<String>>) -> Result<(), Error> {
-        let line = match line {
-            Ok(Some(line)) => line,
-            Err(err) if err.kind() == ErrorKind::InvalidData => return Ok(()),
+    async fn frames(&mut self, frames: std::io::Result<Option<Vec<Frame>>>) -> Result<(), Error> {
+        let frames = match frames {
+            Ok(Some(frames)) => frames,
             Ok(None) | Err(_) => return self.exited().await,
         };
-        let frame = self.import.frame(&line);
+        for frame in frames {
+            self.frame(frame).await?;
+        }
+        Ok(())
+    }
+
+    async fn frame(&mut self, frame: Frame) -> Result<(), Error> {
         let passing = matches!(frame, Frame::TaskBegan(_) | Frame::Stream(_) | Frame::Asks { .. });
         if !passing && frame != Frame::Other {
             for task in std::mem::take(&mut self.listed) {
@@ -583,6 +632,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         match frame {
             Frame::Init { session, cwd } => self.began(session, cwd).await,
             Frame::Message { message, state } => self.message(message, state).await,
+            Frame::Refused { message, why } => self.refused(message, why).await,
             Frame::Items(items) => self.items(items).await,
             Frame::Stream(part) => {
                 self.stream(part);
@@ -593,12 +643,40 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Frame::Tasks(listed) => self.tasks_listed(listed).await,
             Frame::TaskEnded(ended) => self.task_reported(ended).await,
             Frame::Asks { request, message } => self.asks(request, message).await,
+            Frame::Approval(approval) => {
+                self.approvals.push(approval);
+                (self.on_event)(Event::Approvals(self.approvals.clone()));
+                Ok(())
+            }
+            Frame::Resolved(approval) => {
+                self.resolved(&approval);
+                Ok(())
+            }
             Frame::Other => Ok(()),
         }?;
-        for shot in self.import.shots() {
+        let shots = match &mut self.running {
+            Some(running) => running.shots(),
+            None => Vec::new(),
+        };
+        for shot in shots {
             self.keep(shot).await?;
         }
         Ok(())
+    }
+
+    fn resolved(&mut self, approval: &str) {
+        let asked = self.approvals.len();
+        self.approvals.retain(|asking| asking.id != approval);
+        if self.approvals.len() != asked {
+            (self.on_event)(Event::Approvals(self.approvals.clone()));
+        }
+    }
+
+    fn unasked(&mut self) {
+        if !self.approvals.is_empty() {
+            self.approvals.clear();
+            (self.on_event)(Event::Approvals(Vec::new()));
+        }
     }
 
     async fn asks(&mut self, request: String, message: Value) -> Result<(), Error> {
@@ -654,7 +732,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn began(&mut self, session: String, cwd: String) -> Result<(), Error> {
         if self.native.as_ref() != Some(&session) {
             self.native = Some(session.clone());
-            self.write(Body::Session { harness: claude::HARNESS.into(), native: session, cwd })
+            let harness = self.harness.id().into();
+            self.write(Body::Session { harness, native: session, cwd })
                 .await?;
         }
         self.news_due = None;
@@ -704,6 +783,14 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
     }
 
+    async fn refused(&mut self, message: Uuid, why: String) -> Result<(), Error> {
+        let Some(at) = self.waiting.iter().position(|turn| *turn == message) else {
+            return Ok(());
+        };
+        self.waiting.remove(at);
+        self.end(message, Outcome::Failed, Some(why)).await
+    }
+
     async fn items(&mut self, items: Vec<(Option<String>, Item)>) -> Result<(), Error> {
         let written = |(agent, item): &(Option<String>, Item)| {
             agent.is_none() && matches!(item, Item::Thought { .. } | Item::Said { .. })
@@ -714,9 +801,13 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             (self.on_event)(Event::Writing(Writing { done: true, ..whole }));
         }
         for (agent, item) in items {
-            let owner = agent
-                .as_ref()
-                .and_then(|call| self.owners.get(call).copied());
+            let owner = match (&agent, &item) {
+                (Some(agent), _) => self.owners.get(agent).copied(),
+                (None, Item::Result { call, .. } | Item::Picture { call, .. }) => {
+                    self.owners.get(call).copied()
+                }
+                _ => None,
+            };
             let Some(turn) = owner.or(self.current) else { continue };
             if let Item::Call { call, .. } | Item::Subagent { agent: call, .. } = &item {
                 self.owners.insert(call.clone(), turn);
@@ -877,7 +968,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             (true, _, _) => Some(claude::report(&ended.summary)),
             (false, TaskKind::Command, Some(call)) => {
                 let output = ended.output.as_deref().map(claude::ending);
-                self.import.finished(call, &output.unwrap_or_default())
+                let running = self.running.as_mut();
+                running.and_then(|running| running.finished(call, &output.unwrap_or_default()))
             }
             _ => None,
         };

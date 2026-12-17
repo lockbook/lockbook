@@ -78,8 +78,6 @@ const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Extra high", Some("xhigh")),
     ("Max", Some("max")),
 ];
-const HARNESSES: [(&str, Option<&str>); 2] =
-    [("Claude Code", None), ("Lockbook", Some(lb_chat::HARNESS))];
 const PERMISSIONS: [(&str, Option<&str>); 3] = [
     ("Default permissions", None),
     ("Accept edits", Some("acceptEdits")),
@@ -92,6 +90,16 @@ const PERMISSION_TIPS: [(Option<&str>, &str); 3] = [
         "Edits go ahead. Commands Claude Code would have to ask about are refused",
     ),
     (Some("bypassPermissions"), "Everything goes ahead without asking"),
+];
+const CODEX_PERMISSIONS: [(&str, Option<&str>); 3] = [
+    ("Default permissions", None),
+    ("Read only", Some("read-only")),
+    ("Full access", Some("full-access")),
+];
+const CODEX_PERMISSION_TIPS: [(Option<&str>, &str); 3] = [
+    (None, "Codex edits and runs commands in the folder, and asks before going beyond it"),
+    (Some("read-only"), "Lockbook notes are read only. Codex asks before writing to local files"),
+    (Some("full-access"), "Everything goes ahead without asking, outside the folder too"),
 ];
 
 /// Where the column of messages sits.
@@ -108,6 +116,7 @@ enum Pick {
     Permission(Option<String>),
     Model(Option<String>),
     Effort(Option<String>),
+    Speed(Option<String>),
 }
 
 type Options = Vec<(String, Option<String>)>;
@@ -150,7 +159,14 @@ impl Thread {
         // the message box takes its keys before anything is laid out, so it grows this frame
         let composer_id = self.salt.with("thread_composer");
         let mut send = false;
-        if !self.embedded && !elsewhere {
+        if self
+            .reviewing
+            .as_ref()
+            .is_some_and(|id| !self.approvals().iter().any(|a| a.id == *id))
+        {
+            self.reviewing = None;
+        }
+        if !self.embedded && !elsewhere && self.reviewing.is_none() {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
@@ -225,6 +241,7 @@ impl Thread {
         let notes = usize::from(behind)
             + usize::from(self.error.is_some())
             + usize::from(self.asking.is_some())
+            + self.approvals().len()
             + usize::from(self.editing.is_some());
         let notes_height = notes as f32 * WAITING_ROW;
         let turns = match self.embedded {
@@ -330,7 +347,7 @@ impl Thread {
                             .collect();
                         let busy = states.contains(&State::Running);
                         let asked = Cell::new(None);
-                        let lockbook = self.lockbook();
+                        let agent = self.agent();
                         let settled = !busy
                             && self.sending.is_empty()
                             && !matches!(self.host(), Host::Elsewhere { .. })
@@ -351,7 +368,7 @@ impl Thread {
                                 following,
                                 now,
                                 salt: self.salt.with(id),
-                                lockbook,
+                                agent,
                                 latest: latest == Some(at),
                                 queued: busy
                                     && state == State::Sent
@@ -538,7 +555,7 @@ impl Thread {
         let dim = t.neutral_fg_secondary();
         let said: String = view.prompt.chars().take(240).collect();
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-        let agent = if self.lockbook() { "Lockbook" } else { "Claude Code" };
+        let agent = self.agent().title();
         let agent = match view.model.as_deref() {
             Some(model) => format!("{agent} · {}", model_name(model)),
             None => agent.to_string(),
@@ -609,8 +626,20 @@ impl Thread {
         if let Some(asking) = self.asking.clone() {
             let how = if asking.write { "read and write in" } else { "read" };
             let text = format!("Lockbook asks to {how} {}: {}", asking.path, asking.reason);
-            if let Some(allow) = self.ask(ui, t, row, &text) {
+            if let Some(allow) = self.ask(ui, t, row, &text, "access") {
                 self.answer(allow);
+            }
+            row = row.translate(vec2(0.0, WAITING_ROW));
+        }
+
+        let agent = self.agent().title();
+        for approval in self.approvals().to_vec() {
+            let text = match &approval.reason {
+                Some(reason) => format!("{agent} asks to {}: {reason}", approval.asks),
+                None => format!("{agent} asks to {}", approval.asks),
+            };
+            if let Some(allow) = self.ask(ui, t, row, &text, &approval.id) {
+                self.approve(&approval.id, allow);
             }
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
@@ -703,10 +732,32 @@ impl Thread {
         resp.clicked()
     }
 
-    fn ask(&self, ui: &Ui, t: &Theme, row: Rect, text: &str) -> Option<bool> {
+    fn ask(&mut self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str) -> Option<bool> {
+        let button_text = |label: &str| {
+            ui.painter().layout_no_wrap(
+                label.into(),
+                FontId::proportional(TRACE_SIZE),
+                t.neutral_fg(),
+            )
+        };
+        let button_width = |label: &str| button_text(label).size().x + 2.0 * Space::Sm.pts();
+        let room = row.width()
+            - button_width("Deny")
+            - button_width("Review…").max(button_width("Allow"))
+            - 2.0 * Space::Xs.pts()
+            - Space::Sm.pts();
+        let label = GlyphonLabel::new(&text.replace(['\r', '\n'], " "), t.neutral_fg())
+            .font_size(TRACE_SIZE)
+            .max_width(room.max(1.0))
+            .text_overflow(TextOverflow::EndEllipsis)
+            .build(ui.ctx());
+        // Never allow a command directly from a shortened preview.
+        let review =
+            key != "access" && (label.elided || room <= 0.0 || text.contains(['\n', '\r']));
+        let positive = if review { "Review…" } else { "Allow" };
         let mut right = row.right();
         let mut answer = None;
-        for (label, allow) in [("Deny", false), ("Allow", true)] {
+        for (label, allow) in [("Deny", false), (positive, true)] {
             let (plate, ink) = match allow {
                 true => (t.neutral_fg(), t.neutral_bg()),
                 false => (t.neutral_bg_tertiary(), t.neutral_fg()),
@@ -716,26 +767,57 @@ impl Thread {
                     .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
             let size = vec2(said.size().x + 2.0 * Space::Sm.pts(), WAITING_ROW - Space::Xs.pts());
             let button = Rect::from_center_size(pos2(right - size.x / 2.0, row.center().y), size);
-            let resp = hand(ui, button, self.salt.with(("thread_ask", allow)));
+            let resp = hand(ui, button, self.salt.with(("thread_ask", key, label)));
             ui.painter()
                 .rect_filled(button, Radius::Control.corner(), plate);
             ui.painter()
                 .galley(button.center() - said.size() / 2.0, said, ink);
             if resp.clicked() {
-                answer = Some(allow);
+                if review && allow {
+                    self.reviewing = Some(key.to_owned());
+                } else {
+                    answer = Some(allow);
+                }
             }
             right = button.left() - Space::Xs.pts();
         }
-        let label = GlyphonLabel::new(&text.replace('\n', " "), t.neutral_fg())
-            .font_size(TRACE_SIZE)
-            .max_width(right - Space::Sm.pts() - row.left())
-            .text_overflow(TextOverflow::EndEllipsis)
-            .build(ui.ctx());
         let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
         let said = Rect::from_min_size(at, label.size);
-        let whole = ui.interact(said, self.salt.with("thread_ask_said"), Sense::hover());
-        tip_text(ui.ctx(), &whole, text);
+        let whole = ui.interact(said, self.salt.with(("thread_ask_said", key)), Sense::hover());
+        if !review {
+            tip_text(ui.ctx(), &whole, text);
+        }
         label.paint(ui.painter(), at);
+        if self.reviewing.as_deref() == Some(key) {
+            let size = ui.ctx().content_rect().size();
+            let modal =
+                egui::Modal::new(self.salt.with(("thread_review", key))).show(ui.ctx(), |ui| {
+                    ui.set_width((size.x - 2.0 * EDGE).clamp(120.0, COLUMN));
+                    ui.heading("Review request");
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .max_height(size.y * 0.6)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(text).monospace())
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Deny").clicked() {
+                            answer = Some(false);
+                        }
+                        if ui.button("Allow").clicked() {
+                            answer = Some(true);
+                        }
+                    });
+                });
+            if answer.is_some() || modal.should_close() {
+                self.reviewing = None;
+            }
+        }
         answer
     }
 
@@ -751,7 +833,8 @@ impl Thread {
         );
         self.composer.show(ui, text_rect, composer_id);
         self.text_rect = text_rect;
-        let lockbook = self.lockbook();
+        let agent = self.agent();
+        let lockbook = agent == Agent::Lockbook;
         let keying = lockbook && (self.keyless || self.keying);
         let typed = !self.draft().trim().is_empty();
         if self.draft().is_empty() {
@@ -801,10 +884,12 @@ impl Thread {
         ui.painter()
             .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
         let tip = match (lockbook || dir.is_some(), running) {
-            (false, _) => "Choose a folder for turns to run in first",
-            (true, true) if lockbook => "Queue this: it's taken up when this turn ends",
-            (true, true) => "Queue this: Claude Code reads it after its current step",
-            (true, false) => "Send",
+            (false, _) => "Choose a folder for turns to run in first".to_string(),
+            (true, true) if lockbook => "Queue this: it's taken up when this turn ends".to_string(),
+            (true, true) => {
+                format!("Queue this: {} reads it after its current step", agent.title())
+            }
+            (true, false) => "Send".to_string(),
         };
         tip_text(ui.ctx(), &send_resp, tip);
 
@@ -833,13 +918,25 @@ impl Thread {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
-        let choosing = !begun && self.claude.is_file();
+        let harnesses: Options = Harness::ALL
+            .into_iter()
+            .filter(|harness| self.installed(*harness))
+            .map(Agent::Runs)
+            .chain([Agent::Lockbook])
+            .map(|agent| (agent.title().to_string(), agent.pref()))
+            .collect();
+        let choosing = !begun && harnesses.len() > 1;
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
         let key =
             (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
-        let models: Options = match lockbook {
-            true => self.models.iter().map(offered).chain(key).collect(),
-            false => options(&MODELS),
+        let listed = |model: &Model| (model.name.clone(), Some(model.id.clone()));
+        let models: Options = match agent {
+            Agent::Lockbook => self.models.iter().map(offered).chain(key).collect(),
+            Agent::Runs(Harness::ClaudeCode) => options(&MODELS),
+            Agent::Runs(Harness::Codex) => [("Default".to_string(), None)]
+                .into_iter()
+                .chain(self.codex_models.iter().map(listed))
+                .collect(),
         };
         let own = self.models.first().filter(|_| lockbook);
         let model = prefs.model.clone().or(own.map(|own| own.id.clone()));
@@ -848,13 +945,30 @@ impl Thread {
             let taken = |m: &ModelInfo| m.efforts.iter().any(|e| Some(e.as_str()) == *effort);
             !lockbook || effort.is_none() || running.is_some_and(taken)
         };
-        let efforts = options(&EFFORTS.iter().filter(takes).copied().collect::<Vec<_>>());
-        let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
+        let codex = match agent {
+            Agent::Runs(Harness::Codex) => self.codex_model(model.as_deref()),
+            _ => None,
+        };
+        let efforts = match agent {
+            Agent::Runs(Harness::Codex) => {
+                let effort = |effort: &String| (effort_label(effort), Some(effort.clone()));
+                [("Default".to_string(), None)]
+                    .into_iter()
+                    .chain(codex.into_iter().flat_map(|m| m.efforts.iter().map(effort)))
+                    .collect()
+            }
+            _ => options(&EFFORTS.iter().filter(takes).copied().collect::<Vec<_>>()),
+        };
+        let permissions = match agent {
+            Agent::Runs(Harness::Codex) => (&CODEX_PERMISSIONS, &CODEX_PERMISSION_TIPS),
+            _ => (&PERMISSIONS, &PERMISSION_TIPS),
+        };
+        let controls = |ui: &mut Ui| {
             let mut picked = None;
 
             if choosing {
                 let now = prefs.harness.as_deref();
-                let (resp, choice) = choose(ui, t, "Claude Code", &options(&HARNESSES), now);
+                let (resp, choice) = choose(ui, t, "Claude Code", &harnesses, now);
                 tip_text(ui.ctx(), &resp, "The agent that answers in this thread");
                 picked = picked.or(choice.map(Pick::Harness));
             }
@@ -885,10 +999,27 @@ impl Thread {
                 let (_, choice) = choose(ui, t, "Thinking", &efforts, prefs.effort.as_deref());
                 picked = picked.or(choice.map(Pick::Effort));
             }
+            if let Some(model) = codex.filter(|m| !m.service_tiers.is_empty()) {
+                let mut speeds = options(&[("Codex default", None), ("Standard", Some("default"))]);
+                speeds.extend(
+                    model
+                        .service_tiers
+                        .iter()
+                        .map(|t| (t.name.clone(), Some(t.id.clone()))),
+                );
+                let (resp, choice) = choose(ui, t, "Speed", &speeds, prefs.service_tier.as_deref());
+                tip_text(
+                    ui.ctx(),
+                    &resp,
+                    "Saved for future turns and new threads. Faster speeds can use more credits.",
+                );
+                picked = picked.or(choice.map(Pick::Speed));
+            }
             if !lockbook {
                 let now = prefs.permission.as_deref();
-                let (resp, choice) = choose(ui, t, "Permissions", &options(&PERMISSIONS), now);
-                let tip = PERMISSION_TIPS
+                let (resp, choice) = choose(ui, t, "Permissions", &options(permissions.0), now);
+                let tip = permissions
+                    .1
                     .iter()
                     .find(|(value, _)| *value == now)
                     .map_or("", |(_, tip)| *tip);
@@ -900,18 +1031,41 @@ impl Thread {
                 picked = picked.or(choice.map(Pick::Permission));
             }
             picked
+        };
+        // Long folder and model names must not push the pickers over Stop or Send.
+        let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
+            ScrollArea::horizontal()
+                .id_salt(self.salt.with("thread_pickers"))
+                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                .max_height(TOOLBAR)
+                .show(ui, controls)
+                .inner
         });
         match picked {
             Some(Pick::Harness(harness)) => {
-                self.set_prefs(ThreadPrefs { harness, model: None, effort: None, ..prefs });
+                let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
+                self.set_prefs(fresh);
             }
             Some(Pick::Folder) => self.pick_folder(),
             Some(Pick::Permission(permission)) => {
                 self.set_prefs(ThreadPrefs { permission, ..prefs })
             }
             Some(Pick::Model(model)) if model.as_deref() == Some(ADD_KEY) => self.keying = true,
-            Some(Pick::Model(model)) => self.set_prefs(ThreadPrefs { model, ..prefs }),
+            Some(Pick::Model(model)) => {
+                let listed = self
+                    .codex_model(model.as_deref())
+                    .filter(|_| agent == Agent::Runs(Harness::Codex));
+                let takes = |m: &Model| prefs.effort.as_ref().is_none_or(|e| m.efforts.contains(e));
+                let effort = match listed {
+                    Some(listed) if !takes(listed) => None,
+                    _ => prefs.effort.clone(),
+                };
+                self.set_prefs(ThreadPrefs { model, effort, ..prefs })
+            }
             Some(Pick::Effort(effort)) => self.set_prefs(ThreadPrefs { effort, ..prefs }),
+            Some(Pick::Speed(service_tier)) => {
+                self.set_prefs(ThreadPrefs { service_tier, ..prefs })
+            }
             None => {}
         }
 
@@ -1045,7 +1199,7 @@ struct Turn<'a> {
     following: bool,
     now: i64,
     salt: Id,
-    lockbook: bool,
+    agent: Agent,
     latest: bool,
     queued: bool,
     editable: bool,
@@ -1438,7 +1592,8 @@ impl Turn<'_> {
                 ("Send now", "Stop what's underway and go on from this message", Ask::SendNow),
                 ("Remove", "Take this message back", Ask::Unsend(view.id)),
             ];
-            for (at, (text, tip, ask)) in asks.into_iter().enumerate().filter(|_| self.queued) {
+            let held = self.queued && self.agent != Agent::Runs(Harness::Codex);
+            for (at, (text, tip, ask)) in asks.into_iter().enumerate().filter(|_| held) {
                 let dot = GlyphonLabel::new(" · ", dim)
                     .font_size(STAMP_SIZE)
                     .build(ui.ctx());
@@ -1633,26 +1788,22 @@ impl Turn<'_> {
     /// What a rest on the message shows: when it was sent and what answered it.
     fn card(&self, ui: &Ui, hit: &Response, place: Rect, view: &TurnView) {
         let t = self.t;
-        let effort = match view.effort.as_deref() {
-            None => "Default".to_string(),
-            Some(effort) => EFFORTS
-                .iter()
-                .find(|(_, value)| *value == Some(effort))
-                .map_or(effort, |(label, _)| *label)
-                .to_string(),
-        };
+        let effort = view
+            .effort
+            .as_deref()
+            .map_or("Default".to_string(), effort_label);
         let model = view
             .model
             .as_deref()
             .map_or("Default".to_string(), model_name);
         let delivered = view.delivered.map(|at| ("Delivered", clock(at)));
-        let agent = if self.lockbook { "Lockbook" } else { "Claude Code" };
+        let agent = self.agent.title();
         let permission = permission_label(view.permission.as_deref());
         let rows = [("Sent", clock(view.started))]
             .into_iter()
             .chain(delivered)
             .chain([("Agent", agent.to_string()), ("Model", model), ("Thinking", effort)])
-            .chain((!self.lockbook).then_some(("Permissions", permission)));
+            .chain((self.agent != Agent::Lockbook).then_some(("Permissions", permission)));
         tip_card_placed(ui.ctx(), hit, place, 280.0, TIP_MARGIN, |ui| {
             egui::Grid::new("thread_message_card")
                 .num_columns(2)
@@ -1671,9 +1822,22 @@ impl Turn<'_> {
 fn permission_label(mode: Option<&str>) -> String {
     PERMISSIONS
         .iter()
+        .chain(&CODEX_PERMISSIONS)
         .find(|(_, value)| *value == mode)
         .map(|(label, _)| label.trim_end_matches(" permissions").to_string())
         .unwrap_or_else(|| mode.unwrap_or_default().to_string())
+}
+
+fn effort_label(effort: &str) -> String {
+    let known = EFFORTS.iter().find(|(_, value)| *value == Some(effort));
+    if let Some((label, _)) = known {
+        return label.to_string();
+    }
+    let mut letters = effort.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => String::new(),
+    }
 }
 
 /// A ring with a quarter of it turning.

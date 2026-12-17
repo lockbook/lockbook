@@ -15,7 +15,7 @@ use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
-use lb_thread::{Command, Event, Me, Options, Serve, Writing};
+use lb_thread::{Approval, Command, Event, Harness, Me, Model, Options, Serve, Writing};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
@@ -59,8 +59,12 @@ pub struct Thread {
     device: String,
     /// The Claude Code this device runs turns with.
     claude: PathBuf,
+    codex: PathBuf,
     sessions: Option<PathBuf>,
     models: Vec<ModelInfo>,
+    codex_models: Vec<Model>,
+    listing: Option<Receiver<Vec<Model>>>,
+    listed: bool,
     keyless: bool,
     keyed: bool,
     keying: bool,
@@ -71,6 +75,7 @@ pub struct Thread {
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
     asking: Option<Asking>,
+    reviewing: Option<String>,
     pub composer: MdEdit,
     text_rect: Rect,
     reported: (usize, u64),
@@ -136,6 +141,8 @@ pub(crate) struct Run {
     open: HashSet<Uuid>,
     hosting: Option<JoinHandle<()>>,
     heard: Vec<Ran>,
+    // A parked run can still be waiting for an answer when its tab reopens.
+    approvals: Vec<Approval>,
     done: bool,
 }
 
@@ -251,8 +258,12 @@ impl Thread {
                 false => lb_thread::device_name(),
             },
             claude: lb_thread::find_claude(),
+            codex: lb_thread::find_codex(),
             sessions: None,
             models: Vec::new(),
+            codex_models: Vec::new(),
+            listing: None,
+            listed: false,
             keyless: false,
             keyed: false,
             keying: false,
@@ -262,6 +273,7 @@ impl Thread {
             rows: Vec::new(),
             tasks: Vec::new(),
             asking: None,
+            reviewing: None,
             composer,
             text_rect: Rect::NOTHING,
             reported: (0, 0),
@@ -471,6 +483,7 @@ impl Thread {
             prompt: text,
             model: prefs.model,
             effort: prefs.effort,
+            service_tier: prefs.service_tier,
             permission_mode: prefs.permission,
         };
         let commands: Vec<Command> = self
@@ -535,21 +548,66 @@ impl Thread {
         }
     }
 
+    fn agent(&self) -> Agent {
+        if let Some(session) = self.buffer.session() {
+            return Agent::named(session.harness).unwrap_or(Agent::Runs(Harness::ClaudeCode));
+        }
+        let chosen = match self.prefs.harness.as_deref() {
+            None => Some(Agent::Runs(Harness::ClaudeCode)),
+            Some(harness) => Agent::named(harness),
+        };
+        let here = |agent: &Agent| match agent {
+            Agent::Lockbook => true,
+            Agent::Runs(harness) => self.installed(*harness),
+        };
+        let first = || Harness::ALL.into_iter().map(Agent::Runs).find(here);
+        chosen
+            .filter(here)
+            .or_else(first)
+            .unwrap_or(Agent::Lockbook)
+    }
+
+    fn installed(&self, harness: Harness) -> bool {
+        match harness {
+            Harness::ClaudeCode => self.claude.is_file(),
+            Harness::Codex => self.codex.is_file(),
+        }
+    }
+
     fn lockbook(&self) -> bool {
-        match self.buffer.session() {
-            Some(session) => session.harness == lb_chat::HARNESS,
-            None => {
-                !self.claude.is_file() || self.prefs.harness.as_deref() == Some(lb_chat::HARNESS)
-            }
+        self.agent() == Agent::Lockbook
+    }
+
+    fn codex_model(&self, id: Option<&str>) -> Option<&Model> {
+        self.codex_models
+            .iter()
+            .find(|m| id.map_or(m.default, |id| m.id == id))
+    }
+
+    // A saved speed may no longer be available after changing models or accounts.
+    fn check_speed(&self, prefs: &mut ThreadPrefs) {
+        let Some(tier) = &prefs.service_tier else { return };
+        let supported = |m: &Model| {
+            !m.service_tiers.is_empty()
+                && (tier == "default" || m.service_tiers.iter().any(|t| t.id == *tier))
+        };
+        let loading = !self.listed || self.listing.is_some();
+        let model = self.codex_model(prefs.model.as_deref());
+        if prefs.harness.as_deref() != Some(Harness::Codex.id())
+            || (!loading && !model.is_some_and(supported))
+        {
+            prefs.service_tier = None;
         }
     }
 
     fn settings(&self) -> ThreadPrefs {
-        let harness = self.lockbook().then(|| lb_chat::HARNESS.to_string());
-        match harness == self.prefs.harness {
-            true => self.prefs.clone(),
-            false => ThreadPrefs { harness, model: None, effort: None, ..self.prefs.clone() },
+        let harness = self.agent().pref();
+        if harness != self.prefs.harness {
+            return ThreadPrefs { harness, dir: self.prefs.dir.clone(), ..Default::default() };
         }
+        let mut prefs = self.prefs.clone();
+        self.check_speed(&mut prefs);
+        prefs
     }
 
     pub fn kick_config_load(&mut self) {
@@ -582,6 +640,14 @@ impl Thread {
             self.keying &= !keyed && !self.keyless;
             self.models = offered.unwrap_or_default();
             self.error = error.or(self.error.take());
+        }
+        let codex = self.agent() == Agent::Runs(Harness::Codex);
+        if codex && !std::mem::replace(&mut self.listed, true) {
+            let codex = self.codex.clone();
+            self.listing = Some(spawn(&self.ctx, move || codex_models(codex)));
+        }
+        if let Some(listed) = arrived(&mut self.listing) {
+            self.codex_models = listed;
         }
     }
 
@@ -616,9 +682,15 @@ impl Thread {
     }
 
     fn begin(&self) -> Run {
-        let opts = self.dir().filter(|_| !self.lockbook()).map(|dir| {
+        let harness = match self.agent() {
+            Agent::Runs(harness) => Some(harness),
+            Agent::Lockbook => None,
+        };
+        let opts = harness.zip(self.dir()).map(|(harness, dir)| {
             let mut opts = Options::new(dir);
+            opts.harness = harness;
             opts.claude = self.claude.clone();
+            opts.codex = self.codex.clone();
             if let Some(sessions) = &self.sessions {
                 opts.sessions = sessions.clone();
             }
@@ -648,13 +720,31 @@ impl Thread {
             said(Ran::Done(result));
         });
         let (open, heard) = (HashSet::new(), Vec::new());
-        Run { commands, rx, open, hosting: Some(hosting), heard, done: false }
+        Run {
+            commands,
+            rx,
+            open,
+            hosting: Some(hosting),
+            heard,
+            approvals: Vec::new(),
+            done: false,
+        }
     }
 
     fn tell(&self, command: Command) {
         if let Some(run) = &self.run {
             let _ = run.commands.send(command);
         }
+    }
+
+    fn approvals(&self) -> &[Approval] {
+        self.run.as_ref().map_or(&[], |run| &run.approvals)
+    }
+
+    fn approve(&mut self, approval: &str, allow: bool) {
+        let Some(run) = &mut self.run else { return };
+        run.approvals.retain(|asked| asked.id != approval);
+        self.tell(Command::Approve { approval: approval.to_string(), allow });
     }
 
     pub fn working(&self) -> bool {
@@ -725,6 +815,7 @@ impl Thread {
                         lines.push(line);
                     }
                     Event::Writing(writing) => self.writing = Some(writing),
+                    Event::Approvals(approvals) => run.approvals = approvals,
                     Event::Process(_) => {}
                 },
                 Ran::Done(result) => done = Some(result),
@@ -734,6 +825,7 @@ impl Thread {
         if let Some(result) = done {
             self.run = None;
             self.writing = None;
+            self.reviewing = None;
             self.error = result.err().or(self.error.take());
             let unsent: Vec<String> = self.sending.drain(..).map(|row| row.view.prompt).collect();
             if !unsent.is_empty() && self.draft().is_empty() {
@@ -744,7 +836,8 @@ impl Thread {
         finished
     }
 
-    fn set_prefs(&mut self, prefs: ThreadPrefs) {
+    fn set_prefs(&mut self, mut prefs: ThreadPrefs) {
+        self.check_speed(&mut prefs);
         self.persistence.set_thread_prefs(self.id, &prefs);
         self.prefs = prefs;
     }
@@ -795,6 +888,52 @@ impl Thread {
             (false, false) => State::Sent,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Agent {
+    Lockbook,
+    Runs(Harness),
+}
+
+impl Agent {
+    fn named(id: &str) -> Option<Self> {
+        match id {
+            lb_chat::HARNESS => Some(Agent::Lockbook),
+            id => Harness::named(id).map(Agent::Runs),
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Agent::Lockbook => "Lockbook",
+            Agent::Runs(harness) => harness.title(),
+        }
+    }
+
+    fn pref(self) -> Option<String> {
+        match self {
+            Agent::Runs(Harness::ClaudeCode) => None,
+            Agent::Lockbook => Some(lb_chat::HARNESS.to_string()),
+            Agent::Runs(harness) => Some(harness.id().to_string()),
+        }
+    }
+}
+
+fn codex_models(codex: PathBuf) -> Vec<Model> {
+    static LISTED: std::sync::Mutex<Vec<Model>> = std::sync::Mutex::new(Vec::new());
+    let known = LISTED
+        .lock()
+        .map(|listed| listed.clone())
+        .unwrap_or_default();
+    if !known.is_empty() {
+        return known;
+    }
+    let listed = block_on(lb_thread::codex_models(&codex)).unwrap_or_default();
+    if let Ok(mut kept) = LISTED.lock() {
+        kept.clone_from(&listed);
+    }
+    listed
 }
 
 #[derive(Clone, PartialEq, Debug)]
