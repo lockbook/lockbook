@@ -6,6 +6,115 @@ struct UpgradeAccountView: View {
 
     let settingsModel: SettingsModel
 
+    #if LOCKBOOK_DIRECT
+    @Environment(\.dismiss) private var dismiss
+    @State private var stage: Stage = .review
+
+    private enum Stage {
+        case review, opening, failed, waiting, timedOut, done
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(stage == .done ? "You’re on Premium" : "Upgrade to Premium")
+                .font(.title2.bold())
+
+            switch stage {
+            case .review, .opening, .failed:
+                let usage = settingsModel.usage ?? AppState.lb.events.status.usage
+                if let cap = usage.dataCap, usage.overCap {
+                    Text("Your files take up **\(usage.local.human)** and Free has room for **\(cap.human)**.")
+                }
+                Text("Premium has room for **30 GB** of notes and files.")
+                GroupBox {
+                    VStack(spacing: 12) {
+                        HStack {
+                            Text("Price")
+                            Spacer()
+                            Text("$2.99 / month").foregroundStyle(.secondary)
+                        }
+                        Divider()
+                        HStack {
+                            Text("Storage")
+                            Spacer()
+                            Text("30 GB").foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(8)
+                }
+                Text("You pay on Stripe’s page in your browser. Cancel anytime.")
+                    .foregroundStyle(.secondary)
+                if stage == .failed {
+                    Text("Couldn’t open Stripe Checkout. Please try again.").foregroundStyle(.red)
+                }
+                Text("[Terms of Service](https://lockbook.net/tos) · [Privacy Policy](https://lockbook.net/privacy-policy)")
+                    .font(.caption)
+            case .waiting:
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Finish paying in your browser.")
+                }
+            case .timedOut:
+                Text("We haven’t confirmed your upgrade yet. If you paid, check again before starting another checkout.")
+            case .done:
+                Text("You have room for **30 GB** of notes and files.")
+            }
+
+            HStack {
+                if stage != .done {
+                    Button("Back") {
+                        if stage == .waiting || stage == .timedOut {
+                            stage = .review
+                        } else {
+                            dismiss()
+                        }
+                    }
+                    .keyboardShortcut(.cancelAction)
+                }
+                Spacer()
+                switch stage {
+                case .opening:
+                    ProgressView().controlSize(.small)
+                case .review, .failed, .waiting:
+                    Button(stage == .waiting ? "Open the page again" : "Continue in browser") {
+                        stage = .opening
+                    }
+                    .disabled(billingState.openingStripe)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+                case .timedOut:
+                    Button("Check again") { stage = .waiting }
+                case .done:
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
+        .fixedSize(horizontal: false, vertical: true)
+        .task(id: stage) {
+            switch stage {
+            case .opening: await openCheckout()
+            case .waiting:
+                if let paid = try? await billingState.waitForPremium(), !Task.isCancelled {
+                    stage = paid ? .done : .timedOut
+                }
+            default: break
+            }
+        }
+    }
+
+    private func openCheckout() async {
+        do {
+            try await billingState.open(.checkout)
+            stage = .waiting
+        } catch let err as LbError where err.code == .alreadyPremium {
+            stage = .waiting
+        } catch {
+            if !Task.isCancelled { stage = .failed }
+        }
+    }
+    #else
     var body: some View {
         VStack(alignment: .leading) {
             Text("Expand your storage to **30GB** for **\(billingState.subProduct?.displayPrice ?? "$2.99")** a month.")
@@ -76,6 +185,7 @@ struct UpgradeAccountView: View {
             }
         }
     }
+    #endif
 }
 
 #Preview {

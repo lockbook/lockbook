@@ -54,6 +54,14 @@ struct HomeView: View {
         #endif
     }
 
+    private var canUpgrade: Bool {
+        #if LOCKBOOK_DIRECT
+        AppState.shared.account?.isSubAccount == false && AppState.lb.events.status.usage.hasPremium != true
+        #else
+        true
+        #endif
+    }
+
     var body: some View {
         @Bindable var homeState = homeState
 
@@ -282,6 +290,9 @@ struct HomeView: View {
             reconcileSyncPill()
 
             if status.outOfSpace, !hideOutOfSpaceAlert {
+                #if LOCKBOOK_DIRECT
+                guard !showUpgrade else { return }
+                #endif
                 showOutOfSpaceAlert = true
             }
         }
@@ -291,9 +302,11 @@ struct HomeView: View {
             }
         #endif
         .alert("You're out of space", isPresented: $showOutOfSpaceAlert) {
-            Button("Upgrade") {
-                upgradeModel = SettingsModel()
-                showUpgrade = true
+            if canUpgrade {
+                Button("Upgrade") {
+                    upgradeModel = SettingsModel()
+                    showUpgrade = true
+                }
             }
 
             Button("Don't show again") {
@@ -302,10 +315,17 @@ struct HomeView: View {
 
             Button("Dismiss", role: .cancel) {}
         } message: {
-            Text("Your changes will stop syncing until you free up space or upgrade for more storage.")
+            if canUpgrade {
+                Text("Your changes will stop syncing until you free up space or upgrade for more storage.")
+            } else {
+                Text("Your changes will stop syncing until you free up space.")
+            }
         }
         .sheet(isPresented: $showUpgrade) {
             if let upgradeModel {
+                #if LOCKBOOK_DIRECT
+                UpgradeAccountView(settingsModel: upgradeModel)
+                #else
                 NavigationStack {
                     UpgradeAccountView(settingsModel: upgradeModel)
                         .toolbar {
@@ -316,6 +336,7 @@ struct HomeView: View {
                 }
                 #if os(macOS)
                     .frame(minWidth: 420, minHeight: 520)
+                #endif
                 #endif
             }
         }

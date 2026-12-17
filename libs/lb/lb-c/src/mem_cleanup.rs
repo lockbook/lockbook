@@ -10,7 +10,7 @@ use crate::{
     LbAccountRes, LbContentSearcherResults, LbContentSearcherSnippet, LbCreateSubAccountRes,
     LbDocRes, LbExportAccountQRRes, LbExportAccountRes, LbFileListRes, LbFileRes,
     LbGetFileLinkUrlRes, LbIdListRes, LbInitRes, LbLastSyncedHuman, LbLastSyncedi64, LbNextNameRes,
-    LbPathRes, LbPathSearcherResults, LbPathsRes, LbStatus, LbSubAccountsRes,
+    LbPathRes, LbPathSearcherResults, LbPathsRes, LbStatus, LbStripeUrlRes, LbSubAccountsRes,
     LbSubscriptionInfoRes, LbUsageBreakdownRes, LbUsageMetrics, LbUsageMetricsRes, LbUsernamesRes,
 };
 
@@ -350,6 +350,14 @@ pub extern "C" fn lb_free_content_searcher_snippet(snippet: LbContentSearcherSni
         if !snippet.suffix.is_null() {
             drop(CString::from_raw(snippet.suffix));
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lb_free_stripe_url_res(res: LbStripeUrlRes) {
+    lb_free_err(res.err);
+    if !res.url.is_null() {
+        lb_free_str(res.url);
     }
 }
 

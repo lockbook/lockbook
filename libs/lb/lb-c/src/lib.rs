@@ -1229,6 +1229,29 @@ pub extern "C" fn lb_content_searcher_snippet(
     }
 }
 
+#[repr(C)]
+pub struct LbStripeUrlRes {
+    err: *mut LbFfiErr,
+    url: *mut c_char,
+}
+
+fn stripe_url_res(res: model::errors::LbResult<String>) -> LbStripeUrlRes {
+    match res {
+        Ok(url) => LbStripeUrlRes { err: null_mut(), url: cstring(url) },
+        Err(err) => LbStripeUrlRes { err: lb_err(err), url: null_mut() },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lb_stripe_checkout_url(lb: *mut Lb) -> LbStripeUrlRes {
+    stripe_url_res(rlb(lb).stripe_checkout_url())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lb_stripe_billing_portal_url(lb: *mut Lb) -> LbStripeUrlRes {
+    stripe_url_res(rlb(lb).stripe_billing_portal_url())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn lb_upgrade_account_app_store(
     lb: *mut Lb, original_transaction_id: *const c_char, app_account_token: *const c_char,
