@@ -147,6 +147,8 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
     thread.codex =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_codex.py").into();
+    thread.antigravity =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_agy.py").into();
     thread.sessions = Some(std::env::temp_dir().join("fake-claude-sessions/projects"));
     thread.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     Some((t, id))
@@ -658,6 +660,7 @@ fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
     t.idle(id);
     thread(&mut t).claude = "nowhere".into();
     thread(&mut t).codex = "nowhere".into();
+    thread(&mut t).antigravity = "nowhere".into();
 
     until(&mut t, "models are looked for", |thread| thread.keyless || !thread.models.is_empty());
     assert!(!thread(&mut t).keyed);
@@ -1081,6 +1084,9 @@ fn the_agent_is_the_one_chosen_or_else_the_first_on_this_device() {
     thread.prefs.harness = Some("codex".into());
     assert_eq!(thread.agent(), Agent::Runs(Harness::Codex));
     assert_eq!(thread.settings().harness.as_deref(), Some("codex"));
+    thread.prefs.harness = Some("antigravity".into());
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Antigravity));
+    assert_eq!(thread.settings().harness.as_deref(), Some("antigravity"));
     thread.prefs.harness = Some("lockbook".into());
     assert_eq!(thread.agent(), Agent::Lockbook);
 
@@ -1088,6 +1094,8 @@ fn the_agent_is_the_one_chosen_or_else_the_first_on_this_device() {
     thread.claude = "/nowhere/claude".into();
     assert_eq!(thread.agent(), Agent::Runs(Harness::Codex), "Claude Code isn't here");
     thread.codex = "/nowhere/codex".into();
+    assert_eq!(thread.agent(), Agent::Runs(Harness::Antigravity), "Codex isn't here");
+    thread.antigravity = "/nowhere/agy".into();
     assert_eq!(thread.agent(), Agent::Lockbook);
 
     let session = Body::Session { harness: "codex".into(), native: "s".into(), cwd: DIR.into() };
@@ -1318,4 +1326,176 @@ fn rejecting_an_edit_preserves_both_the_transcript_and_the_session() {
     thread(&mut t).send("more".into());
     until(&mut t, "resumed", |a| all_ended(a, 6));
     assert_eq!(thread(&mut t).rows[5].view.answer, "heard 4 earlier: more");
+}
+
+fn open_antigravity() -> Option<(TestWs, Uuid)> {
+    let (mut t, id) = open(&Buffer::default())?;
+    let thread = thread(&mut t);
+    thread.prefs = ThreadPrefs { harness: Some("antigravity".into()), ..thread.prefs.clone() };
+    Some((t, id))
+}
+
+#[test]
+fn a_thread_antigravity_runs_lists_models_and_answers() {
+    let Some((mut t, id)) = open_antigravity() else { return };
+    until(&mut t, "antigravity's models are listed", |a| !a.antigravity_models.is_empty());
+    let models: Vec<String> = thread(&mut t)
+        .antigravity_models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect();
+    assert_eq!(models, ["gemini-fake-1", "gemini-fake-2"]);
+
+    thread(&mut t).send("hello".into());
+    until(&mut t, "the turn ends", |a| all_ended(a, 1));
+    t.idle(id);
+    let thread = thread(&mut t);
+    assert_eq!(thread.error, None);
+    assert_eq!(thread.buffer.session().unwrap().harness, "antigravity");
+    assert_eq!(thread.rows[0].view.answer, "heard 0 earlier: hello");
+    assert_eq!(thread.rows[0].view.model.as_deref(), Some("gemini-fake-1"));
+    let render::Step::Tool(ran) = &thread.rows[0].view.steps[1] else { panic!("a step") };
+    assert_eq!((ran.verb().as_str(), ran.target.as_str()), ("Ran", "git status --short"));
+}
+
+fn agy_turn(t: &mut TestWs, prompt: &str) -> String {
+    let next = thread(t).rows.len();
+    thread(t).send(prompt.into());
+    until(t, prompt, |a| all_ended(a, next + 1));
+    let view = &thread(t).rows[next].view;
+    let end = view.ended.as_ref().unwrap();
+    assert_eq!(end.outcome, Outcome::Done, "{prompt}: {:?}", end.detail);
+    view.answer.clone()
+}
+
+#[test]
+fn antigravity_uses_the_open_workspace_and_sees_new_grants_mid_session() {
+    let Some((mut t, id)) = open_antigravity() else { return };
+    let work = t.ws.core.create_at_path("/work/").unwrap();
+    t.ws.core.move_file(&id, &work.id).unwrap();
+    t.doc("plan.md", "launch on Tuesday");
+
+    let created = agy_turn(&mut t, "lockbook:create:/work/note.md:buy milk");
+    assert!(created.starts_with("lockbook said:"), "{created}");
+    let file = t.ws.core.get_by_path("/work/note.md").unwrap();
+    assert_eq!(t.ws.core.read_document(file.id).unwrap(), b"buy milk");
+    t.ws.core.write_document(file.id, b"buy bread").unwrap();
+    assert_eq!(agy_turn(&mut t, "lockbook:read:/work/note.md"), "lockbook said: buy bread");
+    assert!(agy_turn(&mut t, "lockbook:read:/work/pairing.thread").contains("does not exist"));
+    assert!(agy_turn(&mut t, "lockbook:read:/plan.md").starts_with("lockbook error:"));
+
+    agy_turn(&mut t, "lockbook:request_access:/plan.md");
+    assert_eq!(thread(&mut t).asking.as_ref().unwrap().path, "/plan.md");
+    thread(&mut t).answer(true);
+    until(&mut t, "grant accepted", |a| all_ended(a, 6));
+    assert_eq!(agy_turn(&mut t, "lockbook:read:/plan.md"), "lockbook said: launch on Tuesday");
+}
+
+#[test]
+fn antigravity_read_only_on_resume_is_enforced_by_acp_and_http() {
+    let Some((mut t, _)) = open_antigravity() else { return };
+    t.doc("note.md", "in scope");
+    agy_turn(&mut t, "hello");
+    let session = thread(&mut t).buffer.session().unwrap().native.to_owned();
+
+    thread(&mut t).prefs.permission = Some("read-only".into());
+    assert!(agy_turn(&mut t, "lockbook:create:/blocked.md").starts_with("denied:"));
+    assert!(agy_turn(&mut t, "mcp-direct:create:/blocked.md").contains("read only"));
+    assert!(t.ws.core.get_by_path("/blocked.md").is_err());
+    assert_eq!(agy_turn(&mut t, "lockbook:read:/note.md"), "lockbook said: in scope");
+
+    thread(&mut t).prefs.permission = None;
+    agy_turn(&mut t, "lockbook:create:/allowed.md");
+    assert!(t.ws.core.get_by_path("/allowed.md").is_ok());
+    assert_eq!(thread(&mut t).buffer.session().unwrap().native, session);
+}
+
+#[test]
+fn antigravity_checks_http_support_and_redacts_credentials_from_errors() {
+    for (case, expected) in [("no-http", "HTTP"), ("echo-config", "Bearer [redacted]")] {
+        let Some((mut t, _)) = open_antigravity() else { return };
+        let dir = thread(&mut t).dir().unwrap().join(case);
+        std::fs::create_dir(&dir).unwrap();
+        thread(&mut t).prefs.dir = Some(dir);
+        thread(&mut t).send("hello".into());
+        until(&mut t, case, |a| all_ended(a, 1));
+        let end = thread(&mut t).rows[0].view.ended.as_ref().unwrap();
+        assert_eq!(end.outcome, Outcome::Failed);
+        assert!(end.detail.as_deref().unwrap_or_default().contains(expected), "{case}");
+    }
+}
+
+#[test]
+fn antigravity_approvals_and_review_work_in_the_tab() {
+    let Some((mut t, _)) = open_antigravity() else { return };
+    thread(&mut t).send("approve multiline".into());
+    until(&mut t, "approval", |a| !a.approvals().is_empty());
+    let approval = thread(&mut t).approvals()[0].clone();
+    assert!(approval.asks.contains("echo first\necho second"), "{approval:?}");
+    let salt = thread(&mut t).salt;
+    let button = |label: &str| salt.with(("thread_ask", &approval.id, label));
+    assert!(t.ctx.read_response(button("Allow")).is_none());
+    let pos = t
+        .ctx
+        .read_response(button("Review…"))
+        .expect("Review button is shown for multiline command")
+        .rect
+        .center();
+    click(&mut t, pos);
+    assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
+    act(&mut t, vec![key(egui::Key::Escape)]);
+    assert!(thread(&mut t).reviewing.is_none());
+    thread(&mut t).approve(&approval.id, false);
+    until(&mut t, "denied", |a| all_ended(a, 1));
+    assert!(
+        thread(&mut t).rows[0]
+            .view
+            .answer
+            .starts_with("reject_once:")
+    );
+}
+
+#[test]
+fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
+    let Some((mut t, _)) = open_antigravity() else { return };
+    thread(&mut t).send("sleep:20000 first".into());
+    until(&mut t, "first is underway", |a| {
+        a.rows.first().is_some_and(|row| !row.view.steps.is_empty())
+    });
+    thread(&mut t).send("second".into());
+    thread(&mut t).send("third".into());
+    until(&mut t, "both queued turns are rendered", |a| a.rows.len() == 3);
+    t.frame();
+    t.frame();
+
+    let salt = thread(&mut t).salt;
+    let second = thread(&mut t).rows[1].view.id;
+    let third = thread(&mut t).rows[2].view.id;
+    let send_now = |turn: Uuid| salt.with(turn).with(("ask", 0usize));
+    let remove = |turn: Uuid| salt.with(turn).with(("ask", 1usize));
+
+    let send_second = t
+        .ctx
+        .read_response(send_now(second))
+        .expect("first queued message shows Send now");
+    assert!(
+        t.ctx.read_response(send_now(third)).is_none(),
+        "second queued message must not show Send now"
+    );
+    let remove_third = t
+        .ctx
+        .read_response(remove(third))
+        .expect("second queued message still shows Remove");
+
+    click(&mut t, remove_third.rect.center());
+    until(&mut t, "third removed", |a| a.rows[2].view.ended.is_some());
+    click(&mut t, send_second.rect.center());
+    until(&mut t, "all end", |a| all_ended(a, 3));
+
+    let thread = thread(&mut t);
+    assert_eq!(
+        ended(thread),
+        [Some(Outcome::Steered), Some(Outcome::Done), Some(Outcome::Stopped)]
+    );
+    assert!(thread.rows[1].view.answer.ends_with(": second"));
 }

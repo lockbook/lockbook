@@ -6,6 +6,7 @@
 //! device sends: it resumes the session, and writes what Claude Code does into the thread as it
 //! goes, so anyone following sees the turn unfold. [`fork`] is how anyone else continues.
 
+mod antigravity;
 mod claude;
 mod codex;
 mod fork;
@@ -21,10 +22,11 @@ use lb_rs::io::server::Server;
 use lb_rs::model::errors::LbErr;
 use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
+pub use antigravity::{find as find_antigravity, models as antigravity_models};
 pub use claude::find as find_claude;
-pub use codex::{Model, ServiceTier, find as find_codex, models as codex_models};
+pub use codex::{find as find_codex, models as codex_models};
 pub use fork::{fork, seed};
-pub use harness::{Approval, Harness};
+pub use harness::{Approval, Harness, Model, ServiceTier};
 pub use host::host;
 use serde_json::Value;
 pub use session::{Command, Lease, lost, recover};
@@ -45,6 +47,7 @@ pub enum Error {
     /// Claude Code couldn't be run.
     Claude(String),
     Codex(String),
+    Antigravity(String),
     /// The thread can't be used as it is.
     Thread(String),
 }
@@ -54,7 +57,10 @@ impl fmt::Display for Error {
         match self {
             Error::Lb(err) => write!(f, "{err}"),
             Error::Io(err) => write!(f, "{err}"),
-            Error::Claude(msg) | Error::Codex(msg) | Error::Thread(msg) => write!(f, "{msg}"),
+            Error::Claude(msg)
+            | Error::Codex(msg)
+            | Error::Antigravity(msg)
+            | Error::Thread(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -79,6 +85,7 @@ pub struct Options {
     /// The Claude Code to run.
     pub claude: PathBuf,
     pub codex: PathBuf,
+    pub antigravity: PathBuf,
     /// The folder a new session works in. A session already begun stays in its own.
     pub dir: PathBuf,
     /// What this device is called in the thread.
@@ -89,16 +96,49 @@ pub struct Options {
 
 pub const TOOLS: &str = "lockbook";
 
+/// The subset of vault tools available to read-only sessions.
+pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
+    match tool {
+        "read" | "list" | "search" => true,
+        "request_access" => args.get("write").is_none_or(|write| write == false),
+        _ => false,
+    }
+}
+
+/// An authenticated endpoint for one harness process. Dropping it revokes access.
+pub struct HttpMcp {
+    pub url: String,
+    pub bearer: String,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HttpMcp {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[derive(Clone)]
-pub struct Serve(Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>);
+pub struct Serve {
+    handle: Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>,
+    http: Option<Arc<dyn Fn(bool) -> std::io::Result<HttpMcp> + Send + Sync>>,
+}
 
 impl Serve {
     pub fn new(handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(handle))
+        Self { handle: Arc::new(handle), http: None }
+    }
+
+    /// Start a fresh listener only for harnesses that require a separate MCP transport.
+    pub fn with_http(
+        mut self, listen: impl Fn(bool) -> std::io::Result<HttpMcp> + Send + Sync + 'static,
+    ) -> Self {
+        self.http = Some(Arc::new(listen));
+        self
     }
 
     pub(crate) fn handle(&self, message: Value) -> Option<Value> {
-        (self.0)(message)
+        (self.handle)(message)
     }
 }
 
@@ -114,6 +154,7 @@ impl Options {
             harness: Harness::default(),
             claude: claude::find(),
             codex: codex::find(),
+            antigravity: antigravity::find(),
             dir,
             device: device_name(),
             sessions: claude::sessions(),

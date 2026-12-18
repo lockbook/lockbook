@@ -101,6 +101,18 @@ const CODEX_PERMISSION_TIPS: [(Option<&str>, &str); 3] = [
     (Some("read-only"), "Lockbook notes are read only. Codex asks before writing to local files"),
     (Some("full-access"), "Everything goes ahead without asking, outside the folder too"),
 ];
+const ANTIGRAVITY_PERMISSIONS: [(&str, Option<&str>); 4] = [
+    ("Default permissions", None),
+    ("Accept edits", Some("accept-edits")),
+    ("Auto", Some("auto")),
+    ("Full access", Some("full-access")),
+];
+const ANTIGRAVITY_PERMISSION_TIPS: [(Option<&str>, &str); 4] = [
+    (None, "Antigravity asks before edits and commands"),
+    (Some("accept-edits"), "Edits files in the folder without asking; still asks before commands"),
+    (Some("auto"), "Antigravity approves edits and safe commands, and asks before risky actions"),
+    (Some("full-access"), "Everything goes ahead without asking"),
+];
 
 /// Where the column of messages sits.
 struct Lay {
@@ -352,6 +364,16 @@ impl Thread {
                             && self.sending.is_empty()
                             && !matches!(self.host(), Host::Elsewhere { .. })
                             && states.iter().all(|state| matches!(state, State::Ended(_)));
+                        let first_queued = states.iter().enumerate().find_map(|(at, state)| {
+                            let id = match at.checked_sub(self.rows.len()) {
+                                Some(at) => self.sending[at].view.id,
+                                None => self.rows[at].view.id,
+                            };
+                            (busy
+                                && *state == State::Sent
+                                && self.run.as_ref().is_some_and(|run| run.open.contains(&id)))
+                            .then_some(id)
+                        });
                         for (at, state) in states.into_iter().enumerate() {
                             running |= !matches!(state, State::Quiet | State::Ended(_));
                             let row = match at.checked_sub(self.rows.len()) {
@@ -360,6 +382,9 @@ impl Thread {
                             };
                             let id = row.view.id;
                             let mine = row.view.by == self.me && row.view.device == self.device;
+                            let queued = busy
+                                && state == State::Sent
+                                && self.run.as_ref().is_some_and(|run| run.open.contains(&id));
                             let cx = Turn {
                                 t,
                                 lay,
@@ -370,10 +395,11 @@ impl Thread {
                                 salt: self.salt.with(id),
                                 agent,
                                 latest: latest == Some(at),
-                                queued: busy
-                                    && state == State::Sent
-                                    && self.run.as_ref().is_some_and(|run| run.open.contains(&id)),
-                                editable: settled && mine,
+                                queued,
+                                next_up: queued && first_queued == Some(id),
+                                editable: settled
+                                    && mine
+                                    && agent != Agent::Runs(Harness::Antigravity),
                                 editing: self.editing == Some(id),
                                 asked: &asked,
                             };
@@ -885,7 +911,9 @@ impl Thread {
             .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
         let tip = match (lockbook || dir.is_some(), running) {
             (false, _) => "Choose a folder for turns to run in first".to_string(),
-            (true, true) if lockbook => "Queue this: it's taken up when this turn ends".to_string(),
+            (true, true) if lockbook || agent == Agent::Runs(Harness::Antigravity) => {
+                "Queue this: it's taken up when this turn ends".to_string()
+            }
             (true, true) => {
                 format!("Queue this: {} reads it after its current step", agent.title())
             }
@@ -937,6 +965,10 @@ impl Thread {
                 .into_iter()
                 .chain(self.codex_models.iter().map(listed))
                 .collect(),
+            Agent::Runs(Harness::Antigravity) => [("Default".to_string(), None)]
+                .into_iter()
+                .chain(self.antigravity_models.iter().map(listed))
+                .collect(),
         };
         let own = self.models.first().filter(|_| lockbook);
         let model = prefs.model.clone().or(own.map(|own| own.id.clone()));
@@ -949,18 +981,31 @@ impl Thread {
             Agent::Runs(Harness::Codex) => self.codex_model(model.as_deref()),
             _ => None,
         };
+        let dynamic_model = match agent {
+            Agent::Runs(harness @ (Harness::Codex | Harness::Antigravity)) => {
+                self.harness_model(harness, model.as_deref())
+            }
+            _ => None,
+        };
         let efforts = match agent {
-            Agent::Runs(Harness::Codex) => {
+            Agent::Runs(Harness::Codex | Harness::Antigravity) => {
                 let effort = |effort: &String| (effort_label(effort), Some(effort.clone()));
                 [("Default".to_string(), None)]
                     .into_iter()
-                    .chain(codex.into_iter().flat_map(|m| m.efforts.iter().map(effort)))
+                    .chain(
+                        dynamic_model
+                            .into_iter()
+                            .flat_map(|m| m.efforts.iter().map(effort)),
+                    )
                     .collect()
             }
             _ => options(&EFFORTS.iter().filter(takes).copied().collect::<Vec<_>>()),
         };
-        let permissions = match agent {
+        let (perm_choices, perm_tips): (&[_], &[_]) = match agent {
             Agent::Runs(Harness::Codex) => (&CODEX_PERMISSIONS, &CODEX_PERMISSION_TIPS),
+            Agent::Runs(Harness::Antigravity) => {
+                (&ANTIGRAVITY_PERMISSIONS, &ANTIGRAVITY_PERMISSION_TIPS)
+            }
             _ => (&PERMISSIONS, &PERMISSION_TIPS),
         };
         let controls = |ui: &mut Ui| {
@@ -1017,9 +1062,8 @@ impl Thread {
             }
             if !lockbook {
                 let now = prefs.permission.as_deref();
-                let (resp, choice) = choose(ui, t, "Permissions", &options(permissions.0), now);
-                let tip = permissions
-                    .1
+                let (resp, choice) = choose(ui, t, "Permissions", &options(perm_choices), now);
+                let tip = perm_tips
                     .iter()
                     .find(|(value, _)| *value == now)
                     .map_or("", |(_, tip)| *tip);
@@ -1052,9 +1096,12 @@ impl Thread {
             }
             Some(Pick::Model(model)) if model.as_deref() == Some(ADD_KEY) => self.keying = true,
             Some(Pick::Model(model)) => {
-                let listed = self
-                    .codex_model(model.as_deref())
-                    .filter(|_| agent == Agent::Runs(Harness::Codex));
+                let listed = match agent {
+                    Agent::Runs(harness @ (Harness::Codex | Harness::Antigravity)) => {
+                        self.harness_model(harness, model.as_deref())
+                    }
+                    _ => None,
+                };
                 let takes = |m: &Model| prefs.effort.as_ref().is_none_or(|e| m.efforts.contains(e));
                 let effort = match listed {
                     Some(listed) if !takes(listed) => None,
@@ -1202,6 +1249,7 @@ struct Turn<'a> {
     agent: Agent,
     latest: bool,
     queued: bool,
+    next_up: bool,
     editable: bool,
     editing: bool,
     asked: &'a Cell<Option<Ask>>,
@@ -1589,11 +1637,20 @@ impl Turn<'_> {
             let mut x = lay.left + PLATE_PAD.x + label.size.x;
             label.paint(ui.painter(), pos2(lay.left + PLATE_PAD.x, y + Space::Xxs.pts()));
             let asks = [
-                ("Send now", "Stop what's underway and go on from this message", Ask::SendNow),
-                ("Remove", "Take this message back", Ask::Unsend(view.id)),
+                (
+                    self.next_up,
+                    "Send now",
+                    "Stop what's underway and go on from this message",
+                    Ask::SendNow,
+                ),
+                (true, "Remove", "Take this message back", Ask::Unsend(view.id)),
             ];
             let held = self.queued && self.agent != Agent::Runs(Harness::Codex);
-            for (at, (text, tip, ask)) in asks.into_iter().enumerate().filter(|_| held) {
+            for (at, (_, text, tip, ask)) in asks
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (show, ..))| held && *show)
+            {
                 let dot = GlyphonLabel::new(" · ", dim)
                     .font_size(STAMP_SIZE)
                     .build(ui.ctx());
@@ -1823,6 +1880,7 @@ fn permission_label(mode: Option<&str>) -> String {
     PERMISSIONS
         .iter()
         .chain(&CODEX_PERMISSIONS)
+        .chain(&ANTIGRAVITY_PERMISSIONS)
         .find(|(_, value)| *value == mode)
         .map(|(label, _)| label.trim_end_matches(" permissions").to_string())
         .unwrap_or_else(|| mode.unwrap_or_default().to_string())

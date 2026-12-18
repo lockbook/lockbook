@@ -340,6 +340,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         if let Some((_, Rewound::Lost)) = rewound {
             let title = self.harness.title();
             failed = Some(format!("{title}'s session no longer has that message to go back to."));
+        } else if let Some((_, Rewound::Unsupported)) = rewound {
+            let title = self.harness.title();
+            failed = Some(format!("{title} doesn't support going back to an earlier message."));
         } else if self.running.is_none() {
             let id = Uuid::new_v4().to_string();
             let native = match rewound {
