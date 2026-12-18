@@ -3,7 +3,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::models::ModelInfo;
 use crate::provider::Provider;
-use crate::wire::{Call, Completion, Piece, Request, Turn};
+use crate::wire::{Call, Completion, Piece, Request};
 
 pub const ON_DEVICE: &str = "apple-on-device";
 pub const PRIVATE_CLOUD: &str = "apple-private-cloud";
@@ -41,11 +41,15 @@ pub fn unavailable() -> Vec<(String, String)> {
     listing().iter().filter_map(why).collect()
 }
 
+#[cfg(apple_models)]
 fn listing() -> Vec<Value> {
     serde_json::from_str(&bridge::models()).unwrap_or_default()
 }
 
+#[cfg(apple_models)]
 fn ask(provider: &Provider, req: &Request) -> Value {
+    use crate::wire::Turn;
+
     let turns = &req.turns;
     let asked = turns.iter().rposition(|turn| matches!(turn, Turn::User(_)));
     let (before, after) = turns.split_at(asked.unwrap_or(turns.len()));
@@ -113,6 +117,7 @@ fn ask(provider: &Provider, req: &Request) -> Value {
     })
 }
 
+#[cfg(apple_models)]
 fn schema(name: &str, parameters: &Value) -> Value {
     let mut schema = parameters.clone();
     if let Some(object) = schema.as_object_mut() {
@@ -130,6 +135,7 @@ fn schema(name: &str, parameters: &Value) -> Value {
     schema
 }
 
+#[cfg(apple_models)]
 pub async fn complete(
     provider: &Provider, req: &Request, deltas: &UnboundedSender<Piece>,
     asking: &UnboundedSender<Asked>,
@@ -299,33 +305,15 @@ mod bridge {
 }
 
 #[cfg(not(apple_models))]
-mod bridge {
-    use tokio::sync::mpsc::UnboundedSender;
+fn listing() -> Vec<Value> {
+    Vec::new()
+}
 
-    use super::Asked;
-
-    pub enum Heard {
-        Text(String),
-        Thinking(String),
-        Done,
-        Failed(String),
-    }
-
-    pub struct Running;
-
-    impl Running {
-        pub async fn next(&mut self) -> Option<Heard> {
-            None
-        }
-    }
-
-    pub fn models() -> String {
-        String::new()
-    }
-
-    pub fn respond(_: &str, _: UnboundedSender<Asked>, _: usize) -> Result<Running, String> {
-        Err("Apple's models aren't part of this build of Lockbook".into())
-    }
+#[cfg(not(apple_models))]
+pub async fn complete(
+    _: &Provider, _: &Request, _: &UnboundedSender<Piece>, _: &UnboundedSender<Asked>,
+) -> Result<Completion, String> {
+    Err("Apple's models aren't part of this build of Lockbook".into())
 }
 
 #[cfg(test)]
@@ -334,7 +322,7 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
-    use crate::wire::ToolSchema;
+    use crate::wire::{ToolSchema, Turn};
 
     #[test]
     fn the_model_on_this_device_calls_a_tool_it_was_given() {

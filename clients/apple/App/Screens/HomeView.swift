@@ -282,6 +282,9 @@ struct HomeView: View {
             reconcileSyncPill()
 
             if status.outOfSpace, !hideOutOfSpaceAlert {
+                #if LOCKBOOK_DIRECT
+                guard !showUpgrade else { return }
+                #endif
                 showOutOfSpaceAlert = true
             }
         }
@@ -306,6 +309,9 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showUpgrade) {
             if let upgradeModel {
+                #if LOCKBOOK_DIRECT
+                UpgradeAccountView(settingsModel: upgradeModel)
+                #else
                 NavigationStack {
                     UpgradeAccountView(settingsModel: upgradeModel)
                         .toolbar {
@@ -316,6 +322,7 @@ struct HomeView: View {
                 }
                 #if os(macOS)
                     .frame(minWidth: 420, minHeight: 520)
+                #endif
                 #endif
             }
         }

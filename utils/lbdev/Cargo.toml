@@ -20,3 +20,10 @@ tokio = { version = "1.20.1", features = ["rt-multi-thread"] }
 regex = "1.7.1"
 chrono-tz = "0.9"
 jsonwebtoken = "9.3.1"
+base64 = "0.22"
+plist = "1"
+roxmltree = "0.21"
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+ring = "0.17"

@@ -1,0 +1,168 @@
+//! Prepare the standalone app and sign updates with the pinned Sparkle tools.
+use super::{
+    BUILD,
+    mac::{DMG, packaging},
+};
+use crate::releaser::utils::{lb_version, sha_file};
+use crate::utils::CommandRunner;
+use base64::prelude::{BASE64_STANDARD, Engine};
+use cli_rs::cli_error::CliResult;
+use plist::{Dictionary, Value};
+use std::env;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+mod appcast;
+#[cfg(test)]
+mod tests;
+
+const VERSION: &str = "2.11.0";
+pub(crate) const APPCAST: &str = "appcast.xml";
+const SHA256: &str = "34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e";
+const FEED: &str = "https://github.com/lockbook/lockbook/releases/latest/download/appcast.xml";
+
+fn sdk() -> PathBuf {
+    // Cargo tests start in utils/lbdev. Release commands run at the repository root.
+    let root = if cfg!(test) { crate::places::root() } else { PathBuf::new() };
+    root.join(BUILD).join("Sparkle")
+}
+
+fn download(url: &str, dest: &Path) -> CliResult<()> {
+    let client = reqwest::blocking::Client::builder()
+        .https_only(true)
+        .user_agent("lbdev")
+        .build()?;
+    for attempt in 1..=3 {
+        let mut file = File::create(dest)?;
+        let result = client
+            .get(url)
+            .send()
+            .and_then(|response| response.error_for_status())
+            .and_then(|mut response| response.copy_to(&mut file));
+        match result {
+            Ok(_) => return Ok(()),
+            Err(e) if attempt == 3 || e.status().is_some_and(|s| s.is_client_error()) => {
+                return Err(e.into());
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_secs(attempt)),
+        }
+    }
+    unreachable!()
+}
+
+fn prepare_tools() -> CliResult<()> {
+    let sdk = sdk();
+    fs::create_dir_all(&sdk)?;
+    let filename = format!("Sparkle-{VERSION}.tar.xz");
+    let archive = sdk.join(&filename);
+    let verified = || archive.exists() && sha_file(&archive.to_string_lossy()) == SHA256;
+    if !verified() {
+        download(
+            &format!(
+                "https://github.com/sparkle-project/Sparkle/releases/download/{VERSION}/{filename}"
+            ),
+            &archive,
+        )?;
+        if !verified() {
+            return Err("Sparkle checksum mismatch".into());
+        }
+    }
+    // Preserve executable permissions for the framework helpers on shared Macs.
+    Command::new("/usr/bin/tar")
+        .current_dir(&sdk)
+        .args(["-xpf", &filename, "Sparkle.framework", "bin", "LICENSE"])
+        .assert_success()?;
+    fs::rename(sdk.join("LICENSE"), sdk.join("Sparkle-LICENSE.txt"))?;
+    Ok(())
+}
+
+fn update_settings(public_key: &str) -> Dictionary {
+    [
+        ("SUFeedURL", Value::from(FEED)),
+        ("SUPublicEDKey", public_key.into()),
+        ("SUEnableAutomaticChecks", true.into()),
+        ("SUAutomaticallyUpdate", true.into()),
+        ("SUVerifyUpdateBeforeExtraction", true.into()),
+        ("SURequireSignedFeed", true.into()),
+        ("SURequireFeedBundleIdentifier", true.into()),
+        ("SUSignedFeedFailureExpirationInterval", 0.into()),
+        ("SUAllowsKeyRotationBeforeExtraction", false.into()),
+        ("SUAllowsPackageUpdates", false.into()),
+    ]
+    .into_iter()
+    .collect()
+}
+
+pub fn prepare(require_key: bool) -> CliResult<()> {
+    let key = env::var("SPARKLE_PUBLIC_KEY").unwrap_or_default();
+    if !require_key && key.trim().is_empty() {
+        return prepare_tools();
+    }
+    if !BASE64_STANDARD
+        .decode(key.trim())
+        .is_ok_and(|k| k.len() == 32)
+    {
+        return Err("Set SPARKLE_PUBLIC_KEY to the public key from Sparkle's generate_keys".into());
+    }
+    prepare_tools()?;
+    let mut info: Dictionary = plist::from_file("clients/apple/Info.plist")?;
+    info.extend(update_settings(key.trim()));
+    plist::to_file_xml(sdk().join("Info.plist"), &info)?;
+    Ok(())
+}
+
+fn archive_version(path: &Path, tag: &str) -> CliResult<String> {
+    let info: Dictionary = packaging::with_mounted_dmg(path, |mount| {
+        Ok(plist::from_file(mount.join("Lockbook.app/Contents/Info.plist"))?)
+    })?;
+    let string = |field| info.get(field).and_then(Value::as_string);
+    if string("CFBundleIdentifier") != Some("app.lockbook")
+        || string("CFBundleShortVersionString") != Some(tag)
+    {
+        return Err("Archive does not match the Lockbook release tag".into());
+    }
+    verify_settings(&info, string("SUPublicEDKey").unwrap_or_default())?;
+    Ok(string("CFBundleVersion")
+        .ok_or("Missing CFBundleVersion")?
+        .to_owned())
+}
+
+pub(super) fn verify_settings(info: &Dictionary, public: &str) -> CliResult<()> {
+    if public.is_empty()
+        || info
+            .get("SUAllowsAutomaticUpdates")
+            .is_some_and(|v| v.as_boolean() != Some(true))
+        || update_settings(public)
+            .iter()
+            .any(|(k, v)| info.get(k) != Some(v))
+    {
+        return Err("Expected a direct Lockbook build with automatic signed updates enabled".into());
+    }
+    Ok(())
+}
+
+// Only the signing process reads the secret. Keep it out of arguments and logs.
+fn sparkle(tool: &str, key: &str, args: &[&std::ffi::OsStr]) -> CliResult<()> {
+    let mut child = Command::new(sdk().join("bin").join(tool))
+        .args(["--ed-key-file", "-"])
+        .args(args)
+        .env_remove("SPARKLE_PRIVATE_KEY")
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = child.stdin.take().unwrap().write_all(key.as_bytes());
+    if !child.wait()?.success() {
+        return Err(format!("Sparkle {tool} failed").into());
+    }
+    written?;
+    Ok(())
+}
+
+pub fn sign_updates() -> CliResult<()> {
+    let key = env::var("SPARKLE_PRIVATE_KEY").unwrap_or_default();
+    if key.trim().is_empty() {
+        return Err("SPARKLE_PRIVATE_KEY is required".into());
+    }
+    appcast::generate(Path::new(BUILD), &lb_version(), key.trim())
+}

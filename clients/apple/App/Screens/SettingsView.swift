@@ -124,6 +124,12 @@ import SwiftWorkspace
             .onAppear {
                 model.load()
             }
+            #if LOCKBOOK_DIRECT
+            .onChange(of: AppState.lb.events.status.usage.dataCap) {
+                model.usage = AppState.lb.events.status.usage
+                model.loadSubscriptionInfo()
+            }
+            #endif
         }
     }
 
@@ -417,6 +423,9 @@ struct UsageSettingsRows: View {
     let model: SettingsModel
 
     @State private var confirmCancelSubscription = false
+    #if LOCKBOOK_DIRECT
+    @State private var showUpgrade = false
+    #endif
     #if os(macOS)
         @AppStorage("usageBarMode") private var usageBarMode: UsageBarDisplayMode = .whenHalf
     #endif
@@ -428,11 +437,20 @@ struct UsageSettingsRows: View {
                 Spacer()
                 Text(isPremium ? "Premium" : "Free")
             }
+            #if LOCKBOOK_DIRECT
+            .sheet(isPresented: $showUpgrade) {
+                UpgradeAccountView(settingsModel: model)
+            }
+            #endif
 
             if !isPremium {
+                #if LOCKBOOK_DIRECT
+                Button("Upgrade now") { showUpgrade = true }
+                #else
                 NavigationLink("Upgrade now") {
                     UpgradeAccountView(settingsModel: model)
                 }
+                #endif
             }
         }
 
@@ -467,21 +485,69 @@ struct UsageSettingsRows: View {
         #endif
 
         if model.isPremium == true {
-            Button("Cancel Subscription", role: .destructive) {
-                confirmCancelSubscription = true
+            #if LOCKBOOK_DIRECT
+            switch model.paymentPlatform {
+            case .stripe:
+                StripeBillingButton(model: model)
+            case .appStore:
+                Text("Manage your subscription in the App Store.").foregroundStyle(.secondary)
+            case .googlePlay:
+                cancelButton
+            case nil:
+                EmptyView()
             }
-            .confirmationDialog(
-                "Are you sure you want to cancel your subscription?",
-                isPresented: $confirmCancelSubscription,
-                titleVisibility: .visible
-            ) {
-                Button("Confirm", role: .destructive) {
-                    model.cancelSubscription()
-                }
+            #else
+            cancelButton
+            #endif
+        }
+    }
+
+    private var cancelButton: some View {
+        Button("Cancel Subscription", role: .destructive) {
+            confirmCancelSubscription = true
+        }
+        .confirmationDialog(
+            "Are you sure you want to cancel your subscription?",
+            isPresented: $confirmCancelSubscription,
+            titleVisibility: .visible
+        ) {
+            Button("Confirm", role: .destructive) {
+                model.cancelSubscription()
             }
         }
     }
 }
+
+#if LOCKBOOK_DIRECT
+private struct StripeBillingButton: View {
+    let model: SettingsModel
+    @Environment(BillingState.self) private var billingState
+    @State private var opening = false
+    @State private var refreshOnReturn = false
+    @State private var failed = false
+
+    var body: some View {
+        Button("Manage billing…") { opening = true }
+            .disabled(opening || billingState.openingStripe)
+            .task(id: opening) {
+                guard opening else { return }
+                defer { opening = false }
+                do {
+                    try await billingState.open(.portal)
+                    refreshOnReturn = true
+                } catch {
+                    failed = !Task.isCancelled
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                guard refreshOnReturn else { return }
+                refreshOnReturn = false
+                model.load()
+            }
+            .alert("Couldn’t open Stripe billing. Please try again.", isPresented: $failed) {}
+    }
+}
+#endif
 
 struct AccountKeysView: View {
     let title: String

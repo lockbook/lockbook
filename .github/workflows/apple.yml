@@ -22,15 +22,11 @@ jobs:
       APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
       APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
       MAC_MINI_LOGIN_KEYCHAIN: ${{ secrets.MAC_MINI_LOGIN_KEYCHAIN }}
-      GITHUB_TOKEN: ${{ secrets.FH_PAT }}
+      SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
     steps:
     - uses: actions/checkout@v4
     - name: Configure PATH
       run: echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-    - name: Configure git identity
-      run: |
-        git config --global user.name "parth"
-        git config --global user.email "parth@mehrotra.me"
     - name: Setup Machine
       run: |
         rustup target add aarch64-apple-ios x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios-sim
@@ -38,7 +34,28 @@ jobs:
         security unlock-keychain -p $MAC_MINI_LOGIN_KEYCHAIN "$HOME/Library/Keychains/login.keychain-db"
     - name: Release all
       if: ${{ inputs.release }}
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
       run: cargo r -p lbdev releaser apple all
+    - name: Sign the direct Mac release
+      if: inputs.release
+      env:
+        SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+      run: target/debug/lbdev releaser apple sign-updates
+    - name: Upload Apple assets and signed appcast
+      if: inputs.release
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: target/debug/lbdev releaser apple upload
+    - name: Update the Homebrew tap
+      if: inputs.release
+      env:
+        GITHUB_TOKEN: ${{ secrets.FH_PAT }}
+        GIT_AUTHOR_NAME: parth
+        GIT_AUTHOR_EMAIL: parth@mehrotra.me
+        GIT_COMMITTER_NAME: parth
+        GIT_COMMITTER_EMAIL: parth@mehrotra.me
+      run: target/debug/lbdev releaser apple update-brew
     - name: deploy iOS
       if: ${{ !inputs.release }}
       run: cargo r -p lbdev releaser apple ios
@@ -48,14 +65,31 @@ jobs:
         name: lockbook-ios-dsyms
         path: clients/apple/build/Lockbook-iOS.xcarchive/dSYMs
         if-no-files-found: error
-    - name: deploy macOS
+    - name: Deploy to the Mac App Store and build the standalone DMG
       if: ${{ !inputs.release }}
       run: cargo r -p lbdev releaser apple mac-app-store
+    - name: Test standalone installation and Sparkle updates
+      if: ${{ !inputs.release }}
+      run: cargo test --locked --offline -p lbdev 'releaser::apple::' -- --ignored
+    - name: Upload standalone Mac DMG
+      if: ${{ !inputs.release }}
+      uses: actions/upload-artifact@v7
+      with:
+        archive: false
+        path: clients/apple/build/lockbook-macos.dmg
+        if-no-files-found: error
     - name: Upload macOS dSYMs
       uses: actions/upload-artifact@v4
       with:
         name: lockbook-macos-dsyms
         path: clients/apple/build/Lockbook-macOS.xcarchive/dSYMs
+        if-no-files-found: error
+    - name: Upload macOS Developer ID dSYMs
+      if: ${{ !inputs.release }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: lockbook-macos-direct-dsyms
+        path: clients/apple/build/Lockbook-Direct.xcarchive/dSYMs
         if-no-files-found: error
     - name: build CLI
       if: ${{ !inputs.release }}
@@ -63,12 +97,6 @@ jobs:
     - name: build desktop
       if: ${{ !inputs.release }}
       run: cargo build -p lockbook-desktop --release
-    - name: Upload macOS app
-      if: ${{ !inputs.release }}
-      uses: actions/upload-artifact@v4
-      with:
-        name: lockbook-macos
-        path: clients/apple/build/lockbook-macos.app.zip
     - name: Upload macOS CLI
       if: ${{ !inputs.release }}
       uses: actions/upload-artifact@v4

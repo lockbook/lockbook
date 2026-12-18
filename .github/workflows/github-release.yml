@@ -1,17 +1,18 @@
 name: Github Release
 on:
   workflow_dispatch:
+concurrency:
+  group: github-release
+  cancel-in-progress: false
+
 jobs:
   release:
+    if: github.repository == 'lockbook/lockbook'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: stable
 
       - name: Run release script
         env:
@@ -55,6 +56,8 @@ jobs:
 
   deploy_apple:
     needs: release
+    permissions:
+      contents: write
     uses: ./.github/workflows/apple.yml
     with:
       release: true

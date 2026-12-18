@@ -1,32 +1,55 @@
 use crate::local::apple_ws_macos;
-use crate::releaser::secrets::{AppStore, Github};
-use crate::releaser::utils::{lb_repo, lb_version};
+use crate::releaser::secrets::AppStore;
 use crate::utils::CommandRunner;
-use cli_rs::cli_error::CliResult;
-use gh_release::ReleaseClient;
-use std::fs::File;
+use cli_rs::cli_error::{CliError, CliResult};
+use std::path::Path;
 use std::process::Command;
 
-use super::{build_number, clean_build_dir};
+use super::{BUILD, build_number, clean_build_dir, sparkle};
 
-pub fn release(clean_and_build: bool, gh: bool, app_store: bool) -> CliResult<()> {
-    if clean_and_build {
-        apple_ws_macos()?;
-        clean_build_dir();
-    }
-    archive()?;
-    notarize()?;
-    if gh {
-        upload_gh()?;
-    }
+pub(super) mod packaging;
 
-    if app_store {
-        upload_app_store()?;
-    }
-    Ok(())
+pub(crate) const DMG: &str = "lockbook-macos.dmg";
+const APP_IN_ARCHIVE: &str = "Products/Applications/Lockbook.app";
+const TEAM: &str = "39ZS78S25U";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Distribution {
+    Store,
+    Direct,
 }
 
-fn archive() -> CliResult<()> {
+pub fn deploy(include_store: bool) -> CliResult<()> {
+    apple_ws_macos()?;
+    clean_build_dir();
+    if include_store {
+        app_store()?;
+    }
+    standalone()
+}
+
+pub(super) fn app_store() -> CliResult<()> {
+    archive_and_export(Distribution::Store)?;
+    upload_app_store()
+}
+
+pub(super) fn standalone() -> CliResult<()> {
+    sparkle::prepare(true)?;
+    archive_and_export(Distribution::Direct)?;
+    packaging::verify(&Path::new(BUILD).join("Lockbook.app"), Distribution::Direct)?;
+    notarize_app()?;
+    packaging::package()?;
+    notarize(DMG, DMG)
+}
+
+// Select the archive and export method together. Xcode cannot remove PCC
+// from a Store archive when re-signing it for Developer ID.
+fn archive_and_export(distribution: Distribution) -> CliResult<()> {
+    let (channel, name, options) = match distribution {
+        Distribution::Store => ("Store", "macOS", "exportOptions.plist"),
+        Distribution::Direct => ("Direct", "Direct", "exportOptionsGHApp.plist"),
+    };
+    let path = format!("{BUILD}/Lockbook-{name}.xcarchive");
     Command::new("xcodebuild")
         .args([
             "-allowProvisioningUpdates",
@@ -39,103 +62,69 @@ fn archive() -> CliResult<()> {
             "-configuration",
             "Release",
             "-archivePath",
-            "clients/apple/build/Lockbook-macOS.xcarchive",
+            &path,
             "archive",
         ])
+        .arg(format!("LB_DISTRIBUTION={channel}"))
         .arg(format!("CURRENT_PROJECT_VERSION={}", build_number()))
         .assert_success()?;
 
-    // creates .app to upload to github
+    packaging::verify(&Path::new(&path).join(APP_IN_ARCHIVE), distribution)?;
+
     Command::new("xcodebuild")
         .args([
             "-allowProvisioningUpdates",
             "-archivePath",
-            "clients/apple/build/Lockbook-macOS.xcarchive",
+            &path,
             "-exportPath",
-            "clients/apple/build/",
+            BUILD,
             "-exportOptionsPlist",
-            "clients/apple/exportOptionsGHApp.plist",
+            &format!("clients/apple/{options}"),
             "-exportArchive",
         ])
-        .assert_success()?;
-
-    // creates .pkg to upload to the app store
-    Command::new("xcodebuild")
-        .args([
-            "-allowProvisioningUpdates",
-            "-archivePath",
-            "clients/apple/build/Lockbook-macOS.xcarchive",
-            "-exportPath",
-            "clients/apple/build/",
-            "-exportOptionsPlist",
-            "clients/apple/exportOptions.plist",
-            "-exportArchive",
-        ])
-        .assert_success()?;
-
-    Ok(())
+        .assert_success()
 }
 
-fn notarize() -> CliResult<()> {
-    let asc = AppStore::env();
+fn notarize_app() -> CliResult<()> {
+    let submission = "notarization.zip";
     Command::new("ditto")
-        .arg("-c")
-        .arg("-k")
-        .arg("--keepParent")
-        .arg("Lockbook.app")
-        .arg("lockbook-macos.app.zip")
-        .current_dir("clients/apple/build")
+        .args(["-ck", "--keepParent", "Lockbook.app", submission])
+        .current_dir(BUILD)
         .assert_success()?;
+    let result = notarize(submission, "Lockbook.app");
+    std::fs::remove_file(Path::new(BUILD).join(submission))?;
+    result
+}
 
-    Command::new("xcrun")
+fn notarize(submission: &str, staple: &str) -> CliResult<()> {
+    // Keep the password out of CommandRunner's error output.
+    let status = Command::new("xcrun")
+        .current_dir(BUILD)
         .args([
             "notarytool",
             "submit",
-            "clients/apple/build/lockbook-macos.app.zip",
+            submission,
             "--apple-id",
             "parth@mehrotra.me",
             "--password",
-            &asc.0,
+            &AppStore::env().0,
             "--team-id",
-            "39ZS78S25U",
+            TEAM,
             "--wait",
         ])
-        .assert_success()?;
-
-    Command::new("xcrun")
-        .args(["stapler", "staple", "-v", "clients/apple/build/Lockbook.app"])
-        .assert_success()?;
-
-    Command::new("ditto")
-        .arg("-c")
-        .arg("-k")
-        .arg("--keepParent")
-        .arg("Lockbook.app")
-        .arg("lockbook-macos.app.zip")
-        .current_dir("clients/apple/build")
-        .assert_success()?;
-
-    Ok(())
-}
-
-fn upload_gh() -> CliResult<()> {
-    let gh = Github::env();
-    let client = ReleaseClient::new(gh.0).unwrap();
-    let release = client
-        .get_release_by_tag_name(&lb_repo(), &lb_version())
-        .unwrap();
-    let file = File::open("clients/apple/build/lockbook-macos.app.zip").unwrap();
-    client
-        .upload_release_asset(
-            &lb_repo(),
-            release.id,
-            "lockbook-macos.app.zip",
-            "application/zip",
-            file,
-            None,
-        )
-        .unwrap();
-
+        .status()?;
+    if !status.success() {
+        return Err(CliError {
+            msg: format!("Notarization failed for {submission}"),
+            status: status.code().unwrap_or(1),
+        });
+    }
+    for action in ["staple", "validate"] {
+        Command::new("xcrun")
+            .current_dir(BUILD)
+            .args(["stapler", action, staple])
+            .assert_success()?;
+    }
     Ok(())
 }
 

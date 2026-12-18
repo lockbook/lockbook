@@ -1,0 +1,19 @@
+// Only the main app's macOS Release build selects a distribution.
+LB_DISTRIBUTION = Store
+LB_ENTITLEMENTS_Store = macOS-Release.entitlements
+LB_ENTITLEMENTS_Direct = macOS-Direct.entitlements
+LB_FLAGS_Direct = LOCKBOOK_DIRECT
+
+LB_INFO_Store = Info.plist
+LB_INFO_Direct = build/Sparkle/Info.plist
+LB_EXCLUDE_Store = Sparkle.framework Sparkle-LICENSE.txt
+LB_FRAMEWORKS_Direct = "$(SRCROOT)/build/Sparkle"
+
+INFOPLIST_FILE = Info.plist
+INFOPLIST_FILE[sdk=macosx*] = $(LB_INFO_$(LB_DISTRIBUTION))
+CODE_SIGN_ENTITLEMENTS = Lockbook.entitlements
+CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = $(LB_ENTITLEMENTS_$(LB_DISTRIBUTION))
+EXCLUDED_SOURCE_FILE_NAMES[sdk=iphone*] = $(inherited) $(LB_EXCLUDE_Store)
+EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*] = $(inherited) $(LB_EXCLUDE_$(LB_DISTRIBUTION))
+SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=macosx*] = $(inherited) $(LB_FLAGS_$(LB_DISTRIBUTION))
+FRAMEWORK_SEARCH_PATHS[sdk=macosx*] = $(inherited) $(LB_FRAMEWORKS_$(LB_DISTRIBUTION))

@@ -51,6 +51,8 @@ public protocol LbAPI {
     func pathSearcher() -> PathSearching
     func searchAccepted(id: UUID) -> Result<Void, LbError>
     func contentSearcher() -> ContentSearching
+    func stripeCheckoutURL() -> Result<String, LbError>
+    func stripeBillingPortalURL() -> Result<String, LbError>
     func upgradeAccountAppStore(originalTransactionId: String, appAccountToken: String) -> Result<Void, LbError>
     func cancelSubscription() -> Result<Void, LbError>
     func getSubscriptionInfo() -> Result<SubscriptionInfo?, LbError>
@@ -583,6 +585,22 @@ public class Lb: LbAPI {
         LbContentSearcher(lb: lb)
     }
 
+    public func stripeCheckoutURL() -> Result<String, LbError> {
+        stripeURL(lb_stripe_checkout_url(lb))
+    }
+
+    public func stripeBillingPortalURL() -> Result<String, LbError> {
+        stripeURL(lb_stripe_billing_portal_url(lb))
+    }
+
+    private func stripeURL(_ res: LbStripeUrlRes) -> Result<String, LbError> {
+        defer { lb_free_stripe_url_res(res) }
+        if let err = res.err {
+            return .failure(LbError(err.pointee))
+        }
+        return .success(String(cString: res.url))
+    }
+
     public func upgradeAccountAppStore(originalTransactionId: String, appAccountToken: String) -> Result<Void, LbError> {
         let err = lb_upgrade_account_app_store(lb, originalTransactionId, appAccountToken)
 
@@ -757,6 +775,8 @@ public class MockLb: LbAPI {
     }
     public func pathSearcher() -> PathSearching { MockPathSearcher() }
     public func contentSearcher() -> ContentSearching { MockContentSearcher() }
+    public func stripeCheckoutURL() -> Result<String, LbError> { .success("https://checkout.stripe.com/") }
+    public func stripeBillingPortalURL() -> Result<String, LbError> { .success("https://billing.stripe.com/") }
     public func upgradeAccountAppStore(originalTransactionId: String, appAccountToken: String) -> Result<Void, LbError> { .success(()) }
     public func cancelSubscription() -> Result<Void, LbError> { .success(()) }
     public func getSubscriptionInfo() -> Result<SubscriptionInfo?, LbError> { .success(nil) }
