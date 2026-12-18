@@ -18,7 +18,7 @@ async fn a_device_that_missed_snapshots_gets_every_entry<S: Server>(
 
     let mut content = b"one\n".to_vec();
     first
-        .safe_write_diff(id, None, &content, None)
+        .safe_write_diff_v3(id, None, &content, None)
         .await
         .unwrap();
     first.sync_doc_v3(id).await.unwrap();
@@ -33,7 +33,7 @@ async fn a_device_that_missed_snapshots_gets_every_entry<S: Server>(
         } else {
             let (hmac, _) = first.read_doc_v3(id).await.unwrap();
             first
-                .safe_write_diff(id, hmac, &content, None)
+                .safe_write_diff_v3(id, hmac, &content, None)
                 .await
                 .unwrap();
         }
@@ -53,12 +53,19 @@ async fn a_device_that_missed_snapshots_gets_every_entry<S: Server>(
         .join("documents_v3")
         .join(id.to_string())
         .join("chunks");
-    assert_eq!(fs::read_dir(chunks).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&chunks).unwrap().count(), 1);
+
+    let history = second.doc_history(id).await.unwrap();
+    let seqs: Vec<u64> = history.entries.iter().map(|at| at.entry.seq).collect();
+    assert_eq!(seqs, [1, 2, 3, 4, 5]);
+    assert_eq!(history.problems, Vec::<String>::new());
+    assert_eq!(history.content, content);
+    assert_eq!(fs::read_dir(&chunks).unwrap().count(), 2);
 
     content.extend_from_slice(b"six\n");
     let (hmac, _) = second.read_doc_v3(id).await.unwrap();
     second
-        .safe_write_diff(id, hmac, &content, None)
+        .safe_write_diff_v3(id, hmac, &content, None)
         .await
         .unwrap();
     second.sync_doc_v3(id).await.unwrap();
