@@ -200,4 +200,16 @@ impl<S: Server> Server for GatedServer<S> {
     ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>> {
         self.server.doc_events(account).await
     }
+
+    async fn doc_live(
+        &self, account: &Account, request: DocLiveRequest,
+    ) -> Result<impl Stream<Item = LiveMessage> + MaybeSend, ApiError<DocLogError>> {
+        self.server.doc_live(account, request).await
+    }
+
+    async fn doc_signal(
+        &self, account: &Account, request: DocSignalRequest,
+    ) -> ApiResult<DocSignalRequest> {
+        self.server.doc_signal(account, request).await
+    }
 }

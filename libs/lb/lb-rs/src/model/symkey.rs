@@ -27,9 +27,9 @@ pub fn encrypt<T: Serialize + DeserializeOwned>(
 }
 
 pub fn decrypt<T: DeserializeOwned>(key: &AESKey, to_decrypt: &AESEncrypted<T>) -> LbResult<T> {
-    let nonce = GenericArray::from_slice(&to_decrypt.nonce);
+    let nonce: &[u8; 12] = to_decrypt.nonce.as_slice().try_into().map_unexpected()?;
     let decrypted = convert_key(key)
-        .decrypt(nonce, Payload { msg: &to_decrypt.value, aad: &[] })
+        .decrypt(nonce.into(), Payload { msg: &to_decrypt.value, aad: &[] })
         .map_err(|err| LbErrKind::Crypto(CryptoError::Decryption(err)))?;
     let deserialized = bincode::deserialize(&decrypted).map_unexpected()?;
     Ok(deserialized)

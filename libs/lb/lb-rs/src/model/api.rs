@@ -158,6 +158,7 @@ pub enum DocLogError {
     ChunkNotFound,
     ChunkTooLarge,
     BadSignature,
+    InvalidSignal,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -227,6 +228,49 @@ impl Request for DocEventsRequest {
     type Error = DocLogError;
     const METHOD: Method = Method::GET;
     const ROUTE: &'static str = "/doc-events";
+}
+
+pub type LiveSignal = AESEncrypted<Vec<u8>>;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct DocLiveRequest {
+    pub id: Uuid,
+    pub device: Uuid,
+    pub consent: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct LivePeer {
+    pub owner: Owner,
+    pub device: Uuid,
+    pub signal: Option<LiveSignal>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum LiveMessage {
+    Peers(Vec<LivePeer>),
+    Signal(LivePeer),
+}
+
+impl Request for DocLiveRequest {
+    type Response = ();
+    type Error = DocLogError;
+    const METHOD: Method = Method::GET;
+    const ROUTE: &'static str = "/doc-live";
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct DocSignalRequest {
+    pub id: Uuid,
+    pub device: Uuid,
+    pub signal: LiveSignal,
+}
+
+impl Request for DocSignalRequest {
+    type Response = ();
+    type Error = DocLogError;
+    const METHOD: Method = Method::POST;
+    const ROUTE: &'static str = "/doc-signal";
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]

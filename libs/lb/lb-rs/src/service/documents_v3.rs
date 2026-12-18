@@ -40,7 +40,18 @@ async fn for_chunks<F: Future<Output = LbResult<()>>>(
 }
 
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
-    async fn v3_doc(&self, id: Uuid) -> LbResult<(Uuid, AESKey, DocumentType)> {
+    pub async fn is_v3(&self, id: Uuid) -> LbResult<bool> {
+        let tx = self.ro_tx().await;
+        let db = tx.db();
+        let tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
+        let id = match tree.find(&id)?.file_type() {
+            FileType::Document | FileType::Folder => id,
+            FileType::Link { target } => target,
+        };
+        Ok(matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. }))
+    }
+
+    pub(crate) async fn v3_doc(&self, id: Uuid) -> LbResult<(Uuid, AESKey, DocumentType)> {
         let tx = self.ro_tx().await;
         let db = tx.db();
         let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
