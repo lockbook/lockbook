@@ -111,6 +111,7 @@ pub const BETA_USERS: &[&str] = &[
     "paulhovey",
     "amumu",
     "coreycole",
+    "ken",
 ];
 
 /// Users who get developer-only checks, like panicking when a frame or lock overruns its budget.
