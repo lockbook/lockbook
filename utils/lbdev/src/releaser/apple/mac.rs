@@ -38,8 +38,7 @@ pub(super) fn standalone() -> CliResult<()> {
     archive_and_export(Distribution::Direct)?;
     packaging::verify(&Path::new(BUILD).join("Lockbook.app"), Distribution::Direct)?;
     notarize_app()?;
-    packaging::package()?;
-    notarize(DMG, DMG)
+    packaging::package()
 }
 
 // Select the archive and export method together. Xcode cannot remove PCC
@@ -91,12 +90,7 @@ fn notarize_app() -> CliResult<()> {
         .args(["-ck", "--keepParent", "Lockbook.app", submission])
         .current_dir(BUILD)
         .assert_success()?;
-    let result = notarize(submission, "Lockbook.app");
-    std::fs::remove_file(Path::new(BUILD).join(submission))?;
-    result
-}
 
-fn notarize(submission: &str, staple: &str) -> CliResult<()> {
     // Keep the password out of CommandRunner's error output.
     let status = Command::new("xcrun")
         .current_dir(BUILD)
@@ -112,7 +106,9 @@ fn notarize(submission: &str, staple: &str) -> CliResult<()> {
             TEAM,
             "--wait",
         ])
-        .status()?;
+        .status();
+    std::fs::remove_file(Path::new(BUILD).join(submission))?;
+    let status = status?;
     if !status.success() {
         return Err(CliError {
             msg: format!("Notarization failed for {submission}"),
@@ -122,7 +118,7 @@ fn notarize(submission: &str, staple: &str) -> CliResult<()> {
     for action in ["staple", "validate"] {
         Command::new("xcrun")
             .current_dir(BUILD)
-            .args(["stapler", action, staple])
+            .args(["stapler", action, "Lockbook.app"])
             .assert_success()?;
     }
     Ok(())

@@ -98,21 +98,25 @@ pub(super) fn verify(app: &Path, distribution: Distribution) -> CliResult<()> {
     Ok(())
 }
 
-fn signing_identity(bundle: &Path, identifier: &str) -> CliResult<String> {
+fn verify_developer_id(bundle: &Path, identifier: &str) -> CliResult<()> {
     let output = Command::new("codesign")
         .arg("-dvv")
         .arg(bundle)
         .success_output()?;
     let details = String::from_utf8([output.stderr, output.stdout].concat())?;
     let authority =
-        Regex::new(&format!(r"(?m)^Authority=(Developer ID Application: .+ \({TEAM}\))$"))?;
+        Regex::new(&format!(r"(?m)^Authority=Developer ID Application: .+ \({TEAM}\)$"))?;
     let expected = format!("Identifier={identifier}");
-    let identity = authority
-        .captures(&details)
-        .filter(|_| details.contains("Runtime Version=") && details.lines().any(|l| l == expected))
-        .ok_or_else(|| {
-            format!("Unexpected signing identity, identifier or runtime for {}", bundle.display())
-        })?;
+    if !authority.is_match(&details)
+        || !details.contains("Runtime Version=")
+        || !details.lines().any(|line| line == expected)
+    {
+        return Err(format!(
+            "Unexpected signing identity, identifier or runtime for {}",
+            bundle.display()
+        )
+        .into());
+    }
 
     // A group.* identifier must also be authorized in the Developer ID profile.
     check_entitlements(bundle, identifier == PROVIDER, false)?;
@@ -128,7 +132,7 @@ fn signing_identity(bundle: &Path, identifier: &str) -> CliResult<String> {
     {
         return Err(format!("Missing {GROUP} authorization for {}", bundle.display()).into());
     }
-    Ok(identity[1].to_owned())
+    Ok(())
 }
 
 fn run(tool: &str, options: &[&str], paths: &[&Path]) -> CliResult<()> {
@@ -169,11 +173,10 @@ pub(super) fn package() -> CliResult<()> {
     let app = Path::new(BUILD).join("Lockbook.app");
     let dmg = Path::new(BUILD).join(DMG);
     run("codesign", &["--verify", "--deep", "--strict"], &[&app])?;
-    let identity = signing_identity(&app, APP)?;
-    signing_identity(&app.join(EXTENSION), PROVIDER)?;
-    create_image(&app, &dmg)?;
-    run("codesign", &["--sign", &identity, "--timestamp"], &[&dmg])?;
-    run("codesign", &["--verify", "--strict"], &[&dmg])
+    verify_developer_id(&app, APP)?;
+    verify_developer_id(&app.join(EXTENSION), PROVIDER)?;
+    // Xcode can cloud-sign the app. Signing the outer DMG would require a local identity.
+    create_image(&app, &dmg)
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -198,6 +201,7 @@ fn standalone_install() -> CliResult<()> {
         run("ditto", &[], &[&mount.join("Lockbook.app"), &installed])
     })?;
     verify(&installed, Distribution::Direct)?;
+    run("xcrun", &["stapler", "validate"], &[&installed])?;
     run("codesign", &["--verify", "--deep", "--strict"], &[&installed])?;
     run("git", &["diff", "--no-index", "--quiet"], &[&build.join("Lockbook.app"), &installed])
 }
