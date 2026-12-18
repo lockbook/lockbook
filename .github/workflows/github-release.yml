@@ -10,19 +10,9 @@ jobs:
     if: github.repository == 'lockbook/lockbook'
     permissions:
       contents: write
-    outputs:
-      previous_tag: ${{ steps.previous.outputs.tag }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Remember the previous release before latest changes
-        id: previous
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Run release script
         env:
@@ -71,7 +61,6 @@ jobs:
     uses: ./.github/workflows/apple.yml
     with:
       release: true
-      previous_tag: ${{ needs.release.outputs.previous_tag }}
     secrets: inherit
 
   deploy_aur:

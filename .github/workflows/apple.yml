@@ -6,16 +6,11 @@ on:
       release:
         type: boolean
         default: false
-      previous_tag:
-        description: Previous release tag for Sparkle updates (release builds only)
-        type: string
   workflow_call:
     inputs:
       release:
         type: boolean
         default: false
-      previous_tag:
-        type: string
 
 jobs:
   DeployApple:
@@ -46,8 +41,6 @@ jobs:
       if: inputs.release
       env:
         SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        SPARKLE_FIRST_RELEASE: ${{ vars.SPARKLE_FIRST_RELEASE }}
-        SPARKLE_PREVIOUS_TAG: ${{ inputs.previous_tag }}
       run: target/debug/lbdev releaser apple sign-updates
     - name: Upload Apple assets and signed appcast
       if: inputs.release

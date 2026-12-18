@@ -15,9 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 mod appcast;
-#[cfg(all(test, target_os = "macos"))]
-use appcast::verify_archive;
-use appcast::{Mode, generate};
 #[cfg(test)]
 mod tests;
 
@@ -162,19 +159,10 @@ fn sparkle(tool: &str, key: &str, args: &[&std::ffi::OsStr]) -> CliResult<()> {
     Ok(())
 }
 
-pub fn sign_updates(local: bool) -> CliResult<()> {
-    let dir = Path::new(BUILD);
-    let tag = lb_version();
+pub fn sign_updates() -> CliResult<()> {
     let key = env::var("SPARKLE_PRIVATE_KEY").unwrap_or_default();
     if key.trim().is_empty() {
         return Err("SPARKLE_PRIVATE_KEY is required".into());
     }
-    let mode = if local {
-        Mode::Local
-    } else if env::var("SPARKLE_FIRST_RELEASE").as_deref() == Ok(&tag) {
-        Mode::Bootstrap
-    } else {
-        Mode::Release(env::var("SPARKLE_PREVIOUS_TAG")?)
-    };
-    generate(dir, &tag, mode, key.trim())
+    appcast::generate(Path::new(BUILD), &lb_version(), key.trim())
 }

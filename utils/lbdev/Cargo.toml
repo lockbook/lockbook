@@ -22,7 +22,6 @@ chrono-tz = "0.9"
 jsonwebtoken = "9.3.1"
 base64 = "0.22"
 plist = "1"
-quick-xml = "0.41"
 roxmltree = "0.21"
 tempfile = "3"
 

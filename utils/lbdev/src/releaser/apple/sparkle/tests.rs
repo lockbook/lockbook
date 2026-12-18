@@ -25,7 +25,6 @@ mod macos {
     use std::{fs, path::Path, process::Command};
 
     const NOTES: &str = "Checks < and > & text including ]]>";
-    const PREVIOUS: &str = "previous-20261201.121212.dmg";
     const DOWNLOAD: &str = "https://github.com/lockbook/lockbook/releases/download";
     const NS: &str = "http://www.andymatuschak.org/xml-namespaces/sparkle";
 
@@ -39,7 +38,7 @@ mod macos {
         (BASE64_STANDARD.encode(seed), BASE64_STANDARD.encode(pair.public_key()))
     }
 
-    fn fixture(root: &Path, public: &str, tag: &str, day: u8, automatic: bool) -> CliResult<()> {
+    fn fixture(root: &Path, public: &str, automatic: bool) -> CliResult<()> {
         let tmp = tempfile::tempdir_in(root)?;
         let app = tmp.path().join("Lockbook.app");
         let contents = app.join("Contents");
@@ -54,12 +53,12 @@ mod macos {
             ("CFBundleIdentifier", "app.lockbook"),
             ("CFBundleExecutable", "Lockbook"),
             ("CFBundlePackageType", "APPL"),
-            ("CFBundleShortVersionString", tag),
+            ("CFBundleShortVersionString", "26.12.1"),
             ("LSMinimumSystemVersion", "26.0"),
         ] {
             info.insert(key.into(), value.into());
         }
-        info.insert("CFBundleVersion".into(), format!("202612{day:02}.121212").into());
+        info.insert("CFBundleVersion".into(), "20261201.121212".into());
         info.insert("SUAllowsAutomaticUpdates".into(), automatic.into());
         plist::Value::Dictionary(info).to_file_xml(contents.join("Info.plist"))?;
         Command::new("codesign")
@@ -78,112 +77,57 @@ mod macos {
 
     #[test]
     #[ignore = "requires the pinned Sparkle tools"]
-    fn signed_updates_preserve_history_and_reconstruct_the_new_app() -> CliResult<()> {
+    fn signed_feed_contains_only_the_current_dmg() -> CliResult<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let (key, public) = keypair();
-        let feed = root.join("appcast.xml");
-        let previous = root.join(PREVIOUS);
+        let feed = root.join(APPCAST);
+        let dmg = root.join(DMG);
         fs::write(root.join("notes.txt"), NOTES)?;
-        fixture(root, &public, "26.12.1", 1, true)?;
-        generate(root, "26.12.1", Mode::Bootstrap, &key)?;
-        fs::hard_link(root.join(DMG), &previous)?;
-        assert!(generate(root, "26.12.1", Mode::Local, &key).is_err());
-        fs::remove_file(root.join(DMG))?;
-        fixture(root, &public, "26.12.2", 2, true)?;
-
-        let first = fs::read_to_string(&feed)?;
-        assert!(first.contains("Checks"));
-        fs::write(&feed, first.replace("Checks", "Broken"))?;
-        assert!(generate(root, "26.12.2", Mode::Local, &key).is_err());
-        fs::write(&feed, &first)?;
-        flip_last_byte(&previous)?;
-        assert!(generate(root, "26.12.2", Mode::Local, &key).is_err());
-        assert_eq!(fs::read_to_string(&feed)?, first);
-        flip_last_byte(&previous)?;
-
-        generate(root, "26.12.2", Mode::Local, &key)?;
-        let xml = fs::read_to_string(feed)?;
+        fs::write(&feed, "stale feed")?;
+        fixture(root, &public, true)?;
+        appcast::generate(root, "26.12.1", &key)?;
+        let xml = fs::read_to_string(&feed)?;
         let doc = roxmltree::Document::parse(&xml)?;
         let mut items = doc.descendants().filter(|n| n.has_tag_name("item"));
-        let latest = items.next().unwrap();
-        let old = items.next().unwrap();
+        let item = items.next().unwrap();
         assert!(items.next().is_none());
-        let description = latest
+        assert!(!item.children().any(|n| n.has_tag_name((NS, "deltas"))));
+        let description = item
             .children()
             .find(|n| n.has_tag_name("description"))
             .unwrap();
         assert_eq!(description.text(), Some(NOTES));
-        for (item, tag) in [(latest, "26.12.2"), (old, "26.12.1")] {
-            let enclosure = item
-                .children()
-                .find(|n| n.has_tag_name("enclosure"))
-                .unwrap();
-            assert_eq!(
-                enclosure.attribute("url").unwrap(),
-                format!("{DOWNLOAD}/{tag}/lockbook-macos.dmg")
-            );
-        }
-        let deltas = latest
-            .children()
-            .find(|n| n.has_tag_name((NS, "deltas")))
-            .unwrap();
-        let delta = deltas
+        let full = item
             .children()
             .find(|n| n.has_tag_name("enclosure"))
             .unwrap();
-        assert_eq!(delta.attribute((NS, "deltaFrom")), Some("20261201.121212"));
-        let url = delta.attribute("url").unwrap();
-        let filename = url.rsplit('/').next().unwrap();
-        assert!(filename.ends_with(".delta"));
-        assert_eq!(url, format!("{DOWNLOAD}/26.12.2/{filename}"));
-        let patch = root.join(filename);
-        verify_archive(&patch, delta, &key)?;
-        flip_last_byte(&patch)?;
-        assert!(verify_archive(&patch, delta, &key).is_err());
-        flip_last_byte(&patch)?;
+        assert_eq!(
+            full.attribute("url").unwrap(),
+            format!("{DOWNLOAD}/26.12.1/lockbook-macos.dmg")
+        );
 
-        for (archive, folder) in [(PREVIOUS, "before"), (DMG, "after")] {
-            packaging::with_mounted_dmg(&root.join(archive), |mount| {
-                Command::new("ditto")
-                    .arg(mount.join("Lockbook.app"))
-                    .arg(root.join(folder).join("Lockbook.app"))
-                    .assert_success()
-            })?;
-        }
-        Command::new(sdk().join("bin/BinaryDelta"))
-            .current_dir(root)
-            .args(["apply", "before/Lockbook.app", "applied.app", filename])
-            .assert_success()?;
-        Command::new("codesign")
-            .current_dir(root)
-            .args(["--verify", "--deep", "--strict", "applied.app"])
-            .assert_success()?;
-        Command::new("git")
-            .current_dir(root)
-            .args(["diff", "--no-index", "--quiet", "applied.app", "after/Lockbook.app"])
-            .assert_success()
+        fs::write(&feed, xml.replace("Checks", "Broken"))?;
+        assert!(appcast::verify_feed(&feed, &key).is_err());
+        flip_last_byte(&dmg)?;
+        assert!(appcast::verify_archive(&dmg, full, &key).is_err());
+        Ok(())
     }
 
     #[test]
     #[ignore = "requires the pinned Sparkle tools"]
-    fn refuses_disabled_updates_wrong_tag_or_key_and_older_release() -> CliResult<()> {
+    fn refuses_disabled_updates_wrong_tag_or_key() -> CliResult<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let (key, public) = keypair();
         fs::write(root.join("notes.txt"), NOTES)?;
-        fixture(root, &public, "26.12.1", 1, false)?;
-        assert!(generate(root, "26.12.1", Mode::Bootstrap, &key).is_err());
+        fixture(root, &public, false)?;
+        assert!(appcast::generate(root, "26.12.1", &key).is_err());
         fs::remove_file(root.join(DMG))?;
-        fixture(root, &public, "26.12.1", 1, true)?;
-        assert!(generate(root, "26.12.2", Mode::Bootstrap, &key).is_err());
-        assert!(generate(root, "26.12.1", Mode::Bootstrap, &keypair().0).is_err());
-        assert!(!root.join("appcast.xml").exists());
-
-        generate(root, "26.12.1", Mode::Bootstrap, &key)?;
-        fs::rename(root.join(DMG), root.join(PREVIOUS))?;
-        fixture(root, &public, "26.11.30", 2, true)?;
-        assert!(generate(root, "26.11.30", Mode::Local, &key).is_err());
+        fixture(root, &public, true)?;
+        assert!(appcast::generate(root, "26.12.2", &key).is_err());
+        assert!(appcast::generate(root, "26.12.1", &keypair().0).is_err());
+        assert!(!root.join(APPCAST).exists());
         Ok(())
     }
 }

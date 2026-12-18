@@ -67,12 +67,6 @@ pub fn upload() -> CliResult<()> {
         upload(name, "application/zip")?;
     }
     upload(mac::DMG, "application/x-apple-diskimage")?;
-    for entry in fs::read_dir(build)? {
-        let name = entry?.file_name();
-        if let Some(delta) = name.to_str().filter(|s| s.ends_with(".delta")) {
-            upload(delta, "application/octet-stream")?;
-        }
-    }
     upload(sparkle::APPCAST, "application/xml")
 }
 

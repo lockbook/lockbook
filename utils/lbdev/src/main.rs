@@ -7,7 +7,6 @@ mod utils;
 use cli_rs::arg::Arg;
 use cli_rs::cli_error::Exit;
 use cli_rs::command::Command;
-use cli_rs::flag::Flag;
 use cli_rs::parser::Cmd;
 use releaser::version::BumpType;
 
@@ -72,9 +71,8 @@ fn main() {
                     .subcommand(Command::name("mac-gh").description("Build the standalone Mac DMG").handler(|| releaser::apple::mac::deploy(false)))
                     .subcommand(Command::name("prepare-sparkle").description("Install Sparkle tools and configure the app if SPARKLE_PUBLIC_KEY is set").handler(|| releaser::apple::sparkle::prepare(false)))
                     .subcommand(Command::name("sign-updates")
-                        .description("Sign the staged Sparkle appcast and updates")
-                        .input(Flag::bool("local").description("Use a local appcast and previous-<build>.dmg for offline testing"))
-                        .handler(|local| releaser::apple::sparkle::sign_updates(local.get())))
+                        .description("Sign the standalone DMG and generate its Sparkle appcast")
+                        .handler(releaser::apple::sparkle::sign_updates))
                     .subcommand(Command::name("app-store-submit").description("submits the archived iOS and macOS builds for app store review").handler(releaser::apple::app_store::submit_for_review))
                 )
                 .subcommand(Command::name("android")
