@@ -25,7 +25,7 @@ pub struct ThreadTools {
 
 impl ThreadTools {
     pub fn new(lb: Lb, thread: Uuid) -> Self {
-        let mcp = Arc::new(Mutex::new(Mcp::new(lb.clone(), Scope::default())));
+        let mcp = Arc::new(Mutex::new(Mcp::new(lb.clone(), Scope::default()).with_thread(thread)));
         Self { lb, thread, mcp }
     }
 
@@ -114,7 +114,8 @@ impl ThreadTools {
 
 impl Tools for ThreadTools {
     fn schemas(&self) -> Vec<ToolSchema> {
-        Mcp::schemas()
+        self.mcp()
+            .schemas()
             .into_iter()
             .map(|s| ToolSchema {
                 name: s.name,
@@ -198,6 +199,41 @@ mod tests {
             ToolOutcome::Done { text, ok } => (text, ok),
             ToolOutcome::Abort { text } => panic!("unexpected abort: {text}"),
         }
+    }
+
+    #[test]
+    fn current_thread_tracks_the_file_across_renames() {
+        let lb = test_lb();
+        let id = lb.create_at_path("/home/talk.thread").unwrap().id;
+        let mut tools = ThreadTools::new(lb.clone(), id);
+        tools.prepare("/home/");
+        assert!(tools.schemas().iter().any(|s| s.name == "current_thread"));
+        let (text, ok) = done(call(&mut tools, "current_thread", json!({})));
+        assert!(ok, "{text}");
+        let info = |name: &str| {
+            json!({
+                "id": id, "name": name, "path": format!("/home/{name}"), "link": format!("lb://{id}")
+            })
+        };
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), info("talk.thread"));
+
+        lb.rename_file(&id, "renamed.thread").unwrap();
+        let list = tools
+            .serve(&json!({"id": 1, "method": "tools/list"}))
+            .unwrap();
+        assert!(
+            list["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "current_thread")
+        );
+        let reply = tools
+            .serve(&json!({"id": 2, "method": "tools/call", "params": {"name": "current_thread"}}))
+            .unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), info("renamed.thread"));
+        assert!(!done(call(&mut tools, "read", json!({"path": format!("lb://{id}")}))).1);
     }
 
     #[test]

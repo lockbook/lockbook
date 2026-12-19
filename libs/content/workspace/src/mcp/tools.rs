@@ -95,6 +95,12 @@ impl Tools {
         answer.map_or_else(|refused| refused, Outcome::ok)
     }
 
+    pub(super) fn thread_info(&self, id: Uuid) -> Answer {
+        let path = self.lb.get_path_by_id(id)?;
+        let name = path.rsplit('/').next().unwrap_or_default();
+        Ok(json!({"id": id, "name": name, "path": path, "link": format!("lb://{id}")}).to_string())
+    }
+
     pub fn instructions(&self) -> Vec<(String, String)> {
         let dir = self.scope.working_dir().unwrap_or_default();
         let mut found = Vec::new();
