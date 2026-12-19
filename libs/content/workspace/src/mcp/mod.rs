@@ -5,6 +5,7 @@ mod tools;
 #[cfg(test)]
 mod tests;
 
+use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
 use serde_json::{Value, json};
 
@@ -27,6 +28,7 @@ pub struct Ask {
 
 pub struct Mcp {
     tools: Tools,
+    thread: Option<Uuid>,
     grants: Vec<Grant>,
     asked: Option<Ask>,
     aborted: Option<String>,
@@ -34,7 +36,18 @@ pub struct Mcp {
 
 impl Mcp {
     pub fn new(lb: Lb, scope: Scope) -> Self {
-        Self { tools: Tools::new(lb, scope), grants: Vec::new(), asked: None, aborted: None }
+        Self {
+            tools: Tools::new(lb, scope),
+            thread: None,
+            grants: Vec::new(),
+            asked: None,
+            aborted: None,
+        }
+    }
+
+    pub fn with_thread(mut self, thread: Uuid) -> Self {
+        self.thread = Some(thread);
+        self
     }
 
     pub fn scope(&self) -> &Scope {
@@ -84,7 +97,7 @@ impl Mcp {
         self.aborted.take()
     }
 
-    pub fn schemas() -> Vec<ToolSchema> {
+    pub fn schemas(&self) -> Vec<ToolSchema> {
         let mut schemas = tools::schemas();
         schemas.push(schema(
             "request_access",
@@ -96,12 +109,24 @@ impl Mcp {
             }),
             &["path", "reason"],
         ));
+        if self.thread.is_some() {
+            schemas.push(schema(
+                "current_thread",
+                "Get the current Lockbook thread's id, filename (name), absolute path and lb:// link without reading its transcript.",
+                json!({}),
+                &[],
+            ));
+        }
         schemas
     }
 
     pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
-        let outcome = match name {
-            "request_access" => self
+        let outcome = match (name, self.thread) {
+            ("current_thread", Some(id)) => self
+                .tools
+                .thread_info(id)
+                .map_or_else(|err| err, Outcome::ok),
+            ("request_access", _) => self
                 .request_access(args)
                 .map_or_else(|refused| refused, Outcome::ok),
             _ => self.tools.call(name, args),
@@ -145,7 +170,7 @@ impl Mcp {
         let result = match method {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": Self::listed() })),
+            "tools/list" => Ok(json!({ "tools": self.listed() })),
             "tools/call" => self.called(&params),
             other => Err((METHOD_NOT_FOUND, format!("no method named {other}"))),
         };
@@ -181,8 +206,8 @@ impl Mcp {
         out
     }
 
-    fn listed() -> Vec<Value> {
-        Self::schemas()
+    fn listed(&self) -> Vec<Value> {
+        self.schemas()
             .into_iter()
             .map(|s| json!({ "name": s.name, "description": s.description, "inputSchema": s.parameters }))
             .collect()
