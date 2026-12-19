@@ -8,6 +8,7 @@ public protocol LbAPI {
 
     func createAccount(username: String, apiUrl: String?, welcomeDoc: Bool) -> Result<Account, LbError>
     func importAccount(key: String, apiUrl: String?) -> Result<Account, LbError>
+    var isBeta: Bool { get }
     func getAccount() -> Result<Account, LbError>
     func deleteAccount() -> Result<Void, LbError>
     func logoutAndExit()
@@ -118,6 +119,10 @@ public class Lb: LbAPI {
         }
 
         return .success(Account(res))
+    }
+
+    public var isBeta: Bool {
+        lb_is_beta(lb)
     }
 
     public func getAccount() -> Result<Account, LbError> {
@@ -713,6 +718,8 @@ public class MockLb: LbAPI {
     public func importAccount(key _: String, apiUrl _: String?) -> Result<Account, LbError> {
         .success(account)
     }
+
+    public var isBeta = false
 
     public func getAccount() -> Result<Account, LbError> {
         .success(account)

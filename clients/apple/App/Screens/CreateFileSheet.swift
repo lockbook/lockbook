@@ -63,7 +63,7 @@ struct CreateFileSheet: View {
 
             if renameTarget == nil {
                 Picker("Type", selection: $type) {
-                    ForEach(NewFileType.allCases) { type in
+                    ForEach(NewFileType.available(isBeta: AppState.lb.isBeta)) { type in
                         Text(type.label).tag(type)
                     }
                 }
@@ -329,6 +329,12 @@ struct CreateFileSheet: View {
         let fullName = name + (type.ext ?? "")
         let fileType: FileType = type == .folder ? .folder : .document
 
+        if type != .folder, !AppState.lb.isBeta,
+           fullName.split(separator: ".", omittingEmptySubsequences: false).last?.lowercased() == "thread" {
+            error = "Creating threads is only available to beta users."
+            return
+        }
+
         switch AppState.lb.createFile(name: fullName, parent: parent.id, fileType: fileType) {
         case let .success(file):
             filesModel.loadFiles()
@@ -358,8 +364,13 @@ enum LocationChoice: Equatable {
 enum NewFileType: CaseIterable, Identifiable {
     case markdown
     case drawing
+    case thread
     case folder
     case other
+
+    static func available(isBeta: Bool) -> [Self] {
+        allCases.filter { isBeta || $0 != .thread }
+    }
 
     var id: Self {
         self
@@ -369,6 +380,7 @@ enum NewFileType: CaseIterable, Identifiable {
         switch self {
         case .markdown: "Note"
         case .drawing: "Drawing"
+        case .thread: "Thread"
         case .folder: "Folder"
         case .other: "Other"
         }
@@ -378,6 +390,7 @@ enum NewFileType: CaseIterable, Identifiable {
         switch self {
         case .markdown: ".md"
         case .drawing: ".svg"
+        case .thread: ".thread"
         case .folder: nil
         case .other: nil
         }

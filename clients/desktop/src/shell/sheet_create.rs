@@ -179,8 +179,13 @@ fn create_form_body(app: &mut ShellApp, ui: &mut egui::Ui, t: &Theme, queue: &mu
         }
         _ => return,
     };
-    let mut kind_i = kind.index();
-    let labels: Vec<&str> = CreateKind::ALL.iter().map(|k| k.label()).collect();
+    let is_beta = app
+        .session
+        .ready()
+        .is_some_and(|r| r.workspace.account.is_beta());
+    let kinds = CreateKind::available(is_beta);
+    let mut kind_i = kinds.iter().position(|k| *k == kind).unwrap_or_default();
+    let labels: Vec<&str> = kinds.iter().map(|k| k.label()).collect();
     let edit_id = Id::unique("shell_create_field").with("edit");
     let need_focus = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("shell_create_need_focus"))
@@ -203,7 +208,7 @@ fn create_form_body(app: &mut ShellApp, ui: &mut egui::Ui, t: &Theme, queue: &mu
 
     sheet_band_centered(ui, crate::components::segmented_h(), |ui| {
         if segmented(ui, t, &labels, &mut kind_i).changed() {
-            queue.push(A::CreateSetKind(CreateKind::from_index(kind_i)));
+            queue.push(A::CreateSetKind(kinds[kind_i]));
         }
     });
     ui.add(Spacer::new(Space::Md));

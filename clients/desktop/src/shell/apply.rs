@@ -18,6 +18,7 @@ use lb::model::file::File;
 use lb::model::file_metadata::FileType;
 use rfd::FileDialog;
 use workspace_rs::file_cache::{Change, FileCache, FilesExt};
+use workspace_rs::show::DocType;
 use workspace_rs::tab::{ContentState, Destination, Place, TabSaveContent};
 
 use super::ShellApp;
@@ -1266,7 +1267,12 @@ fn confirm_create(app: &mut ShellApp) {
             return;
         };
         let parent_id = parent.unwrap_or_else(|| r.workspace.effective_focused_parent());
-        if create_name_taken(r, parent_id, &full_name) {
+        if !is_folder
+            && DocType::from_name(&full_name) == DocType::Thread
+            && !r.workspace.account.is_beta()
+        {
+            Err("Creating threads is only available to beta users.".into())
+        } else if create_name_taken(r, parent_id, &full_name) {
             Err("A file with that name already exists".into())
         } else {
             let file_type = if is_folder { FileType::Folder } else { FileType::Document };

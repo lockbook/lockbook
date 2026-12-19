@@ -148,6 +148,11 @@ pub extern "C" fn lb_import_account(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn lb_is_beta(lb: *mut Lb) -> bool {
+    rlb(lb).get_account().is_ok_and(|account| account.is_beta())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn lb_get_account(lb: *mut Lb) -> LbAccountRes {
     let lb = rlb(lb);
 
