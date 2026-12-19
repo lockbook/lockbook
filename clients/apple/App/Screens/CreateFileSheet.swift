@@ -63,7 +63,7 @@ struct CreateFileSheet: View {
 
             if renameTarget == nil {
                 Picker("Type", selection: $type) {
-                    ForEach(NewFileType.allCases) { type in
+                    ForEach(NewFileType.available(isBeta: AppState.lb.isBeta)) { type in
                         Text(type.label).tag(type)
                     }
                 }
@@ -358,8 +358,13 @@ enum LocationChoice: Equatable {
 enum NewFileType: CaseIterable, Identifiable {
     case markdown
     case drawing
+    case thread
     case folder
     case other
+
+    static func available(isBeta: Bool) -> [Self] {
+        allCases.filter { isBeta || $0 != .thread }
+    }
 
     var id: Self {
         self
@@ -369,6 +374,7 @@ enum NewFileType: CaseIterable, Identifiable {
         switch self {
         case .markdown: "Note"
         case .drawing: "Drawing"
+        case .thread: "Thread"
         case .folder: "Folder"
         case .other: "Other"
         }
@@ -378,6 +384,7 @@ enum NewFileType: CaseIterable, Identifiable {
         switch self {
         case .markdown: ".md"
         case .drawing: ".svg"
+        case .thread: ".thread"
         case .folder: nil
         case .other: nil
         }
