@@ -841,7 +841,7 @@
             if event.state == .ended {
                 let currentScrollId = Int(Date().timeIntervalSince1970)
                 scrollId = currentScrollId
-                touches_ended(wsHandle, UInt64.random(in: UInt64.min ... UInt64.max), 0.0, 0.0, 0.0)
+                touches_ended(wsHandle, UInt64.random(in: UInt64.min ... UInt64.max), 0.0, 0.0, .nan)
 
                 kineticTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) {
                     [weak self] timer in
@@ -989,6 +989,13 @@
             return super.gestureRecognizerShouldBegin(gestureRecognizer)
         }
 
+        // Match Android's missing-pressure sentinel. Zero is a real Pencil
+        // reading, particularly when the tip lifts off the screen.
+        private func stylusForce(_ touch: UITouch) -> Float {
+            guard touch.type == .pencil, touch.maximumPossibleForce > 0 else { return .nan }
+            return Float(touch.force / touch.maximumPossibleForce)
+        }
+
         override public func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             for touch in touches {
                 if touch.type == .indirectPointer {
@@ -999,9 +1006,9 @@
 
                 for touch in event!.coalescedTouches(for: touch)! {
                     let location = touch.preciseLocation(in: self)
-                    let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
+                    let force = stylusForce(touch)
                     touches_began(
-                        wsHandle, value, Float(location.x), Float(location.y), Float(force)
+                        wsHandle, value, Float(location.x), Float(location.y), force
                     )
                 }
             }
@@ -1033,17 +1040,17 @@
                 let value = getTouchID(for: touch)
 
                 let location = touch.preciseLocation(in: self)
-                let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
+                let force = stylusForce(touch)
 
                 for touch in event!.predictedTouches(for: touch)! {
                     let location = touch.preciseLocation(in: self)
-                    let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
+                    let force = stylusForce(touch)
                     touches_predicted(
-                        wsHandle, value, Float(location.x), Float(location.y), Float(force)
+                        wsHandle, value, Float(location.x), Float(location.y), force
                     )
                 }
 
-                touches_moved(wsHandle, value, Float(location.x), Float(location.y), Float(force))
+                touches_moved(wsHandle, value, Float(location.x), Float(location.y), force)
             }
 
             setNeedsDisplay(frame)
@@ -1058,8 +1065,8 @@
                 let value = getTouchID(for: touch)
 
                 let location = touch.preciseLocation(in: self)
-                let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
-                touches_ended(wsHandle, value, Float(location.x), Float(location.y), Float(force))
+                let force = stylusForce(touch)
+                touches_ended(wsHandle, value, Float(location.x), Float(location.y), force)
 
                 touchMap.removeValue(forKey: ObjectIdentifier(touch))
             }
@@ -1077,10 +1084,10 @@
                 let value = getTouchID(for: touch)
 
                 let location = touch.preciseLocation(in: self)
-                let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
+                let force = stylusForce(touch)
 
                 touches_cancelled(
-                    wsHandle, value, Float(location.x), Float(location.y), Float(force)
+                    wsHandle, value, Float(location.x), Float(location.y), force
                 )
 
                 touchMap.removeValue(forKey: ObjectIdentifier(touch))

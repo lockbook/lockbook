@@ -1033,6 +1033,15 @@ impl Selection {
 
         ui.add_space(25.0);
 
+        if self.selected_elements.iter().any(|sel| {
+            matches!(
+                selection_ctx.buffer.elements.get(&sel.id),
+                Some(EditableElement::Path(path)) if path.fill.is_some()
+            )
+        }) {
+            return buffer_changed;
+        }
+
         let range = DEFAULT_PEN_STROKE_WIDTH..=10.0;
         let slider_res = show_thickness_slider(ui, &mut stroke.width, range, 0.0);
 

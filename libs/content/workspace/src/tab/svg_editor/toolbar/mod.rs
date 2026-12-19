@@ -41,17 +41,17 @@ const SCREEN_PADDING: egui::Pos2 =
 
 #[derive(Default)]
 pub struct Toolbar {
-    pub active_tool: Tool,
+    active_tool: Tool,
     pub pen: Pen,
     pub highlighter: Pen,
     pub eraser: Eraser,
     pub selection: Selection,
     pub shapes_tool: ShapesTool,
-    pub previous_tool: Option<Tool>,
+    previous_tool: Option<Tool>,
 
     pub hide_overlay: bool,
-    pub show_tool_popover: bool,
-    pub show_at_cursor_tool_popover: Option<Option<egui::Pos2>>,
+    show_tool_popover: bool,
+    show_at_cursor_tool_popover: Option<Option<egui::Pos2>>,
     layout: ToolbarLayout,
     pub viewport_popover: Option<ViewportPopover>,
     renderer: Renderer,
@@ -218,29 +218,6 @@ impl ViewportSettings {
         self.bottom_locked = false;
     }
 }
-#[macro_export]
-macro_rules! set_tool {
-    ($obj:expr, $new_tool:expr) => {
-        $obj.selection.cancel_opacity_preview();
-        $obj.eraser.cancel_preview();
-        if $obj.active_tool != $new_tool {
-            $obj.show_tool_popover = false;
-            $obj.layout.tool_popover = None;
-
-            if (matches!($new_tool, Tool::Selection)) {
-                $obj.selection = $crate::tab::svg_editor::tools::selection::Selection::default();
-            }
-            $obj.previous_tool = Some($obj.active_tool);
-            $obj.active_tool = $new_tool;
-        } else {
-            if $obj.show_tool_popover == true {
-                $obj.show_tool_popover = false;
-            } else {
-                $obj.show_tool_popover = true;
-            }
-        }
-    };
-}
 
 impl Toolbar {
     pub fn active_brush_size(&self) -> Option<f32> {
@@ -279,12 +256,27 @@ impl Toolbar {
         if self.active_tool == Tool::Highlighter { &mut self.highlighter } else { &mut self.pen }
     }
 
-    pub fn set_tool(
+    pub(super) fn active_tool(&self) -> Tool {
+        self.active_tool
+    }
+
+    pub(super) fn set_tool(
         &mut self, new_tool: Tool, settings: &mut CanvasSettings, cfg: &mut WsPersistentStore,
     ) {
-        set_tool!(self, new_tool);
-        if !self.show_tool_popover {
-            self.hide_tool_popover(settings, cfg);
+        self.selection.cancel_opacity_preview();
+        self.eraser.cancel_preview();
+        if self.active_tool == new_tool && !self.tool_popover_open() {
+            self.show_tool_popover = true;
+            return;
+        }
+
+        self.hide_tool_popover(settings, cfg);
+        if self.active_tool != new_tool {
+            if new_tool == Tool::Selection {
+                self.selection = Selection::default();
+            }
+            self.previous_tool = Some(self.active_tool);
+            self.active_tool = new_tool;
         }
     }
 
@@ -377,7 +369,7 @@ impl Toolbar {
             return res;
         }
 
-        self.show_tools_island(ui, tlbr_ctx.controls_rect);
+        self.show_tools_island(ui, tlbr_ctx);
         self.show_tool_popovers(ui, tlbr_ctx);
 
         res
@@ -406,7 +398,7 @@ impl Toolbar {
             };
         }
 
-        if self.show_tool_popover || self.show_at_cursor_tool_popover.is_some() {
+        if self.tool_popover_open() {
             islands.push(self.layout.tool_popover);
         };
 
@@ -416,10 +408,18 @@ impl Toolbar {
             .collect::<Vec<egui::Rect>>()
     }
 
-    pub fn toggle_at_cursor_tool_popover(&mut self) {
-        // If there's a popover then hide it. If there's no popover then show it.
-        self.show_at_cursor_tool_popover =
-            if self.show_at_cursor_tool_popover.is_some() { None } else { Some(None) };
+    fn tool_popover_open(&self) -> bool {
+        self.show_tool_popover || self.show_at_cursor_tool_popover.is_some()
+    }
+
+    pub(super) fn toggle_at_cursor_tool_popover(
+        &mut self, settings: &mut CanvasSettings, cfg: &mut WsPersistentStore,
+    ) {
+        if self.tool_popover_open() {
+            self.hide_tool_popover(settings, cfg);
+        } else if self.active_tool != Tool::Selection {
+            self.show_at_cursor_tool_popover = Some(None);
+        }
     }
 
     fn show_overlay_toggle(
@@ -468,9 +468,7 @@ impl Toolbar {
     }
 
     pub fn has_visible_popover(&self) -> bool {
-        self.show_tool_popover
-            || self.viewport_popover.is_some()
-            || self.show_at_cursor_tool_popover.is_some()
+        self.tool_popover_open() || self.viewport_popover.is_some()
     }
 
     pub fn close_all_popovers(
@@ -478,7 +476,6 @@ impl Toolbar {
     ) {
         self.hide_tool_popover(settings, cfg);
         self.viewport_popover = None;
-        self.show_at_cursor_tool_popover = None;
     }
 }
 
@@ -508,6 +505,19 @@ fn get_non_additive(color: &egui::Color32) -> egui::Color32 {
 }
 
 impl SVGEditor {
+    pub fn toggle_previous_tool(&mut self) {
+        self.toolbar.set_tool(
+            self.toolbar.previous_tool.unwrap_or(Tool::Pen),
+            &mut self.settings,
+            &mut self.cfg,
+        );
+    }
+
+    pub fn toggle_at_cursor_tool_popover(&mut self) {
+        self.toolbar
+            .toggle_at_cursor_tool_popover(&mut self.settings, &mut self.cfg);
+    }
+
     pub fn detect_islands_interaction(&self, pointer: egui::Pos2) -> bool {
         let islands = [
             self.toolbar.layout.history_island,

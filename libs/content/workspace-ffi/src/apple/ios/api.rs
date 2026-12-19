@@ -10,7 +10,6 @@ use workspace_rs::tab::markdown_editor::input::{
     Advance, Bound, Event, Gesture, Increment, Location, Region,
 };
 use workspace_rs::tab::markdown_editor::text_units::Unit;
-use workspace_rs::tab::svg_editor::Tool;
 use workspace_rs::tab::{ContentState, ExtendedInput as _, TabContent};
 
 use super::super::response::*;
@@ -361,7 +360,7 @@ pub unsafe extern "C" fn end_of_document(obj: *mut c_void) -> CTextPosition {
 pub unsafe extern "C" fn touches_began(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
     obj.renderer.raw_input.events.push(egui::Event::Touch {
         device_id: TouchDeviceId(0),
@@ -389,7 +388,7 @@ pub unsafe extern "C" fn touches_began(obj: *mut c_void, id: u64, x: f32, y: f32
 pub unsafe extern "C" fn touches_moved(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
 
     obj.renderer.raw_input.events.push(egui::Event::Touch {
@@ -415,7 +414,7 @@ pub unsafe extern "C" fn touches_moved(obj: *mut c_void, id: u64, x: f32, y: f32
 pub unsafe extern "C" fn touches_ended(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
 
     obj.renderer.raw_input.events.push(egui::Event::Touch {
@@ -447,7 +446,7 @@ pub unsafe extern "C" fn touches_ended(obj: *mut c_void, id: u64, x: f32, y: f32
 #[instrument(level = "trace", skip(obj))]
 pub unsafe extern "C" fn touches_cancelled(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
 
     obj.renderer.raw_input.events.push(egui::Event::Touch {
@@ -468,7 +467,7 @@ pub unsafe extern "C" fn touches_cancelled(obj: *mut c_void, id: u64, x: f32, y:
 #[no_mangle]
 pub unsafe extern "C" fn touches_predicted(obj: *mut c_void, id: u64, x: f32, y: f32, force: f32) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
-    let force = if force == 0.0 { None } else { Some(force) };
+    let force = force.is_finite().then_some(force);
     let pos = obj.renderer.pos_from_points(x, y);
 
     obj.renderer
@@ -812,11 +811,7 @@ pub unsafe extern "C" fn toggle_drawing_tool(obj: *mut c_void) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
     if let Some(svg) = obj.workspace.current_tab_svg_mut() {
-        svg.toolbar.set_tool(
-            svg.toolbar.previous_tool.unwrap_or(Tool::Pen),
-            &mut svg.settings,
-            &mut svg.cfg,
-        );
+        svg.toggle_previous_tool();
     }
 }
 
@@ -827,7 +822,7 @@ pub unsafe extern "C" fn show_tool_popover_at_cursor(obj: *mut c_void) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
 
     if let Some(svg) = obj.workspace.current_tab_svg_mut() {
-        svg.toolbar.toggle_at_cursor_tool_popover();
+        svg.toggle_at_cursor_tool_popover();
     }
 }
 

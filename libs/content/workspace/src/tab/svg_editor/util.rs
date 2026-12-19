@@ -13,7 +13,11 @@ pub fn pointer_intersects_element(
 ) -> bool {
     match el {
         EditableElement::Path(p) => {
-            pointer_intersects_outline(&p.data, pos, last_pos, error_radius)
+            if p.fill.is_some() {
+                p.intersects_fill(pos_to_dvec(pos), error_radius)
+            } else {
+                pointer_intersects_outline(&p.data, pos, last_pos, error_radius)
+            }
         }
         EditableElement::Image(img) => {
             let rect = img.bounding_box().expand(error_radius as f32);

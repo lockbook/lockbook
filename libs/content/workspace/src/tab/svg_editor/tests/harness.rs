@@ -149,7 +149,7 @@ impl TestCanvas {
     /// Picks a tool by its key, or its button when it has none. Choosing the
     /// active tool again opens its popover, so this only switches.
     pub fn tool(&mut self, tool: Tool) {
-        if self.svg_ref().toolbar.active_tool == tool {
+        if self.svg_ref().toolbar.active_tool() == tool {
             return;
         }
         if let Some(binding) = BINDINGS.iter().find(
