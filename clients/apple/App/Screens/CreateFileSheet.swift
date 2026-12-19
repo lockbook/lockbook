@@ -329,12 +329,6 @@ struct CreateFileSheet: View {
         let fullName = name + (type.ext ?? "")
         let fileType: FileType = type == .folder ? .folder : .document
 
-        if type != .folder, !AppState.lb.isBeta,
-           fullName.split(separator: ".", omittingEmptySubsequences: false).last?.lowercased() == "thread" {
-            error = "Creating threads is only available to beta users."
-            return
-        }
-
         switch AppState.lb.createFile(name: fullName, parent: parent.id, fileType: fileType) {
         case let .success(file):
             filesModel.loadFiles()
