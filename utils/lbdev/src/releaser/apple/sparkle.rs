@@ -5,7 +5,6 @@ use super::{
 };
 use crate::releaser::utils::{lb_version, sha_file};
 use crate::utils::CommandRunner;
-use base64::prelude::{BASE64_STANDARD, Engine};
 use cli_rs::cli_error::CliResult;
 use plist::{Dictionary, Value};
 use std::env;
@@ -21,6 +20,7 @@ mod tests;
 const VERSION: &str = "2.11.0";
 pub(crate) const APPCAST: &str = "appcast.xml";
 const SHA256: &str = "34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e";
+pub(super) const PUBLIC_KEY: &str = "YA31xSE9arVLWVCuPKgSg0T+TJ8jfhvH8+p0qWFZHDk=";
 const FEED: &str = "https://github.com/lockbook/lockbook/releases/latest/download/appcast.xml";
 
 fn sdk() -> PathBuf {
@@ -95,20 +95,10 @@ fn update_settings(public_key: &str) -> Dictionary {
     .collect()
 }
 
-pub fn prepare(require_key: bool) -> CliResult<()> {
-    let key = env::var("SPARKLE_PUBLIC_KEY").unwrap_or_default();
-    if !require_key && key.trim().is_empty() {
-        return prepare_tools();
-    }
-    if !BASE64_STANDARD
-        .decode(key.trim())
-        .is_ok_and(|k| k.len() == 32)
-    {
-        return Err("Set SPARKLE_PUBLIC_KEY to the public key from Sparkle's generate_keys".into());
-    }
+pub fn prepare() -> CliResult<()> {
     prepare_tools()?;
     let mut info: Dictionary = plist::from_file("clients/apple/Info.plist")?;
-    info.extend(update_settings(key.trim()));
+    info.extend(update_settings(PUBLIC_KEY));
     plist::to_file_xml(sdk().join("Info.plist"), &info)?;
     Ok(())
 }

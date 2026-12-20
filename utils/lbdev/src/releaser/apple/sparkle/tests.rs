@@ -1,4 +1,5 @@
 use super::*;
+use base64::prelude::{BASE64_STANDARD, Engine};
 
 #[test]
 fn update_settings_track_the_latest_signed_feed() {

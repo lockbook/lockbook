@@ -34,7 +34,7 @@ pub(super) fn app_store() -> CliResult<()> {
 }
 
 pub(super) fn standalone() -> CliResult<()> {
-    sparkle::prepare(true)?;
+    sparkle::prepare()?;
     archive_and_export(Distribution::Direct)?;
     packaging::verify(&Path::new(BUILD).join("Lockbook.app"), Distribution::Direct)?;
     notarize_app()?;
