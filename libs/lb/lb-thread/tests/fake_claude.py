@@ -137,15 +137,21 @@ def control(frame):
 replies = {}
 
 
-def lockbook(name, arguments):
+def lockbook(name, arguments, timeout=10):
     request = f"mcp-{time.time()}"
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": name, "arguments": arguments}}
     emit({"type": "control_request", "request_id": request,
           "request": {"subtype": "mcp_message", "server_name": "lockbook", "message": call}})
     with changed:
-        changed.wait_for(lambda: request in replies or state["eof"], timeout=10)
-        reply = replies.pop(request, None) or {}
+        changed.wait_for(lambda: request in replies or state["eof"], timeout=timeout)
+        reply = replies.pop(request, None)
+    if reply is None:
+        cancel = {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                  "params": {"requestId": 1, "reason": "SdkError: Request timed out"}}
+        emit({"type": "control_request", "request_id": f"mcp-{time.time()}",
+              "request": {"subtype": "mcp_message", "server_name": "lockbook", "message": cancel}})
+        return "timed out"
     content = ((reply.get("mcp_response") or {}).get("result") or {}).get("content") or []
     return "".join(block.get("text", "") for block in content) or "no answer"
 
@@ -326,8 +332,10 @@ def turn(message):
     answer = f"heard {earlier} earlier{told}: {prompt.strip().splitlines()[-1]}"
     answer += "".join(f" + {steer}" for steer in steers)
     asked = re.search(r"lockbook:(\w+):(\S+)", prompt)
+    patience = re.search(r"mcp-timeout:(\d+)", prompt)
     if asked and "--mcp-config" in sys.argv:
-        answer = "lockbook said: " + lockbook(asked.group(1), {"path": asked.group(2)})
+        timeout = int(patience.group(1)) if patience else 10
+        answer = "lockbook said: " + lockbook(asked.group(1), {"path": asked.group(2)}, timeout)
     part({"type": "text", "text": answer}, {"type": "text_delta", "text": answer})
     result(messages, subtype="success", is_error=False, result=answer,
            terminal_reason="completed")

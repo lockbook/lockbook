@@ -646,6 +646,7 @@ impl Machine {
             call: call_id,
             asks,
             reason: None,
+            wider: None,
         }));
     }
 

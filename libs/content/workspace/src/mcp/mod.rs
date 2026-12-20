@@ -20,6 +20,13 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Wants {
+    pub asks: String,
+    pub grants: Vec<Grant>,
+    pub folders: Vec<Grant>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ask {
     pub path: String,
     pub reason: String,
@@ -101,32 +108,20 @@ impl Mcp {
         let mut schemas = tools::schemas();
         schemas.push(schema(
             "request_access",
-            "Ask the user to let you into a folder outside the ones you can work in, or to let you write where you can only read. The user answers in their own time; stop and wait for them.",
+            "Ask the user to let you into a folder or note outside the ones you can work in, or to let you write where you can only read. A call that reaches there asks them by itself; this asks ahead, with your reason. The user answers in their own time; stop and wait for them.",
             json!({
-                "path": { "type": "string", "description": "absolute path of the folder, or of one note" },
+                "path": { "type": "string", "description": "absolute path of the folder or note, or of a note you mean to create" },
                 "reason": { "type": "string", "description": "what you need it for, shown to the user" },
                 "write": { "type": "boolean", "description": "ask to write there as well as read" },
             }),
             &["path", "reason"],
         ));
-        if self.thread.is_some() {
-            schemas.push(schema(
-                "current_thread",
-                "Get the current Lockbook thread's id, filename (name), absolute path and lb:// link without reading its transcript.",
-                json!({}),
-                &[],
-            ));
-        }
         schemas
     }
 
     pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
-        let outcome = match (name, self.thread) {
-            ("current_thread", Some(id)) => self
-                .tools
-                .thread_info(id)
-                .map_or_else(|err| err, Outcome::ok),
-            ("request_access", _) => self
+        let outcome = match name {
+            "request_access" => self
                 .request_access(args)
                 .map_or_else(|refused| refused, Outcome::ok),
             _ => self.tools.call(name, args),
@@ -149,11 +144,16 @@ impl Mcp {
         }
         let path = normalize(raw.trim());
         let scope = self.tools.scope();
-        let exists = !scope.walled(&path) && !scope.hidden(&path);
-        let Some(file) = self.tools.file_at(&path)?.filter(|_| exists) else {
-            return Err(format!("{path} does not exist").into());
+        let there = match scope.walled(&path) {
+            true => None,
+            false => Some(self.tools.file_at(&path)?),
         };
-        let path = if file.is_folder() { folder(&path) } else { path };
+        let path = match there {
+            Some(Some(file)) if file.is_folder() => folder(&path),
+            Some(Some(_)) => path,
+            Some(None) if write && !path.ends_with('/') => path,
+            _ => return Err(format!("{path} does not exist").into()),
+        };
         if scope.writable(&path) || (!write && scope.allowed(&path)) {
             return Err(format!("you can already work in {path}").into());
         }
@@ -161,6 +161,20 @@ impl Mcp {
         let told = format!("asked the user to let you {how} {path}; stop and wait for them");
         self.asked = Some(Ask { path, reason, write });
         Ok(told)
+    }
+
+    pub fn wants(&self, message: &Value) -> Option<Wants> {
+        if message.get("method")?.as_str()? != "tools/call" {
+            return None;
+        }
+        let params = message.get("params")?;
+        let name = params.get("name")?.as_str()?;
+        let none = json!({});
+        self.wants_call(name, params.get("arguments").unwrap_or(&none))
+    }
+
+    pub fn wants_call(&self, name: &str, args: &Value) -> Option<Wants> {
+        self.tools.wants(name, args)
     }
 
     pub fn handle(&mut self, message: &Value) -> Option<Value> {
@@ -195,11 +209,24 @@ impl Mcp {
         })
     }
 
+    pub fn whereabouts(&self) -> Option<String> {
+        let id = self.thread?;
+        let path = self.tools.path_of(id)?;
+        Some(format!(
+            "This conversation is the Lockbook thread {path}. Its link, lb://{id}, stays the same \
+             when the thread is moved or renamed: use the link to refer to the thread."
+        ))
+    }
+
     fn instructions(&self) -> String {
         let folders = self.scope().folders().join(", ");
         let mut out = format!(
-            "These tools work in the user's Lockbook, a vault of notes. You can work in {folders}."
+            "These tools work in the user's Lockbook, a vault of notes. You can work in {folders}; \
+             a call that reaches anywhere else asks the user, and waits for their answer."
         );
+        if let Some(whereabouts) = self.whereabouts() {
+            out.push_str(&format!(" {whereabouts}"));
+        }
         for (path, text) in self.tools.instructions() {
             out.push_str(&format!("\n\n{path}:\n{text}"));
         }

@@ -6,6 +6,7 @@
 //! device sends: it resumes the session, and writes what Claude Code does into the thread as it
 //! goes, so anyone following sees the turn unfold. [`fork`] is how anyone else continues.
 
+mod access;
 mod antigravity;
 mod claude;
 mod codex;
@@ -24,6 +25,7 @@ use lb_rs::io::server::Server;
 use lb_rs::model::errors::LbErr;
 use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
+pub use access::{Access, Answer, HOLD, Wanted};
 pub use antigravity::{find as find_antigravity, models as antigravity_models};
 pub use claude::find as find_claude;
 pub use codex::{find as find_codex, models as codex_models};
@@ -102,6 +104,7 @@ pub struct Options {
     pub device: String,
     pub sessions: PathBuf,
     pub serve: Option<Serve>,
+    pub hold: Duration,
 }
 
 pub const TOOLS: &str = "lockbook";
@@ -115,16 +118,40 @@ pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
     }
 }
 
+pub trait Serving: Send + Sync {
+    fn handle(&self, message: Value) -> Option<Value>;
+
+    fn wants(&self, _message: &Value) -> Option<Wanted> {
+        None
+    }
+}
+
+struct Handler<H>(H);
+
+impl<H: Fn(Value) -> Option<Value> + Send + Sync> Serving for Handler<H> {
+    fn handle(&self, message: Value) -> Option<Value> {
+        (self.0)(message)
+    }
+}
+
 #[derive(Clone)]
-pub struct Serve(Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>);
+pub struct Serve(Arc<dyn Serving>);
 
 impl Serve {
     pub fn new(handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(handle))
+        Self::with(Handler(handle))
+    }
+
+    pub fn with(serving: impl Serving + 'static) -> Self {
+        Self(Arc::new(serving))
     }
 
     pub(crate) fn handle(&self, message: Value) -> Option<Value> {
-        (self.0)(message)
+        self.0.handle(message)
+    }
+
+    pub(crate) fn wants(&self, message: &Value) -> Option<Wanted> {
+        self.0.wants(message)
     }
 }
 
@@ -145,6 +172,7 @@ impl Options {
             device: device_name(),
             sessions: claude::sessions(),
             serve: None,
+            hold: HOLD,
         }
     }
 }

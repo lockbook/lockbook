@@ -8,10 +8,11 @@ use lb_chat::{Call, Media, PDF, ToolOutcome, ToolSchema, Tools};
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
 use lb_rs::model::thread::{Body, Buffer};
+use lb_thread::{Access, Serving, Wanted};
 use resvg::{tiny_skia, usvg};
 use serde_json::Value;
 
-use crate::mcp::{Grant, Mcp, Outcome, Scope};
+use crate::mcp::{Grant, Mcp, Outcome, Scope, Wants};
 
 const PDF_MAX: usize = 8 * 1024 * 1024;
 const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
@@ -36,6 +37,16 @@ impl ThreadTools {
     }
 
     pub fn serve(&self, message: &Value) -> Option<Value> {
+        self.rescope_to_thread();
+        self.mcp().handle(message)
+    }
+
+    pub fn wants(&self, message: &Value) -> Option<Wants> {
+        self.rescope_to_thread();
+        self.mcp().wants(message)
+    }
+
+    fn rescope_to_thread(&self) {
         let folder = self
             .lb
             .get_file_by_id(self.thread)
@@ -43,7 +54,6 @@ impl ThreadTools {
         if let Ok(folder) = folder {
             self.rescope(&crate::mcp::normalize(&format!("{folder}/")));
         }
-        self.mcp().handle(message)
     }
 
     fn rescope(&self, working_dir: &str) {
@@ -51,11 +61,7 @@ impl ThreadTools {
         let scope = granted
             .iter()
             .fold(Scope::new(working_dir), Scope::with_grant);
-        self.mcp()
-            .rescope(match self.lb.get_path_by_id(self.thread) {
-                Ok(own) => scope.hiding(&own),
-                Err(_) => scope,
-            });
+        self.mcp().rescope(scope);
     }
 
     fn grants(&self) -> Vec<Grant> {
@@ -112,6 +118,16 @@ impl ThreadTools {
     }
 }
 
+impl Serving for ThreadTools {
+    fn handle(&self, message: Value) -> Option<Value> {
+        self.serve(&message)
+    }
+
+    fn wants(&self, message: &Value) -> Option<Wanted> {
+        ThreadTools::wants(self, message).map(wanted)
+    }
+}
+
 impl Tools for ThreadTools {
     fn schemas(&self) -> Vec<ToolSchema> {
         self.mcp()
@@ -143,9 +159,17 @@ impl Tools for ThreadTools {
         }
     }
 
+    fn wants(&mut self, call: &Call) -> Option<Wanted> {
+        self.mcp().wants_call(&call.name, &call.args).map(wanted)
+    }
+
     fn instructions(&mut self, working_dir: &str) -> Vec<(String, String)> {
         self.rescope(working_dir);
         self.mcp().guidance()
+    }
+
+    fn thread(&mut self) -> Option<String> {
+        self.mcp().whereabouts()
     }
 
     fn media(&mut self, path: &str) -> Option<Media> {
@@ -171,6 +195,14 @@ impl Tools for ThreadTools {
         };
         Some(Media { mime: mime.into(), data: STANDARD.encode(bytes.into_inner()) })
     }
+}
+
+fn wanted(wants: Wants) -> Wanted {
+    let access = |grants: Vec<Grant>| {
+        let to = |Grant { path, write }| Access { path, write };
+        grants.into_iter().map(to).collect()
+    };
+    Wanted { asks: wants.asks, grants: access(wants.grants), folders: access(wants.folders) }
 }
 
 fn is_pdf(path: &str) -> bool {
@@ -202,42 +234,36 @@ mod tests {
     }
 
     #[test]
-    fn current_thread_tracks_the_file_across_renames() {
+    fn the_agent_is_told_which_thread_it_is_in_and_knows_it_by_its_link() {
         let lb = test_lb();
         let id = lb.create_at_path("/home/talk.thread").unwrap().id;
         let mut tools = ThreadTools::new(lb.clone(), id);
         tools.prepare("/home/");
-        assert!(tools.schemas().iter().any(|s| s.name == "current_thread"));
-        let (text, ok) = done(call(&mut tools, "current_thread", json!({})));
-        assert!(ok, "{text}");
-        let info = |name: &str| {
-            json!({
-                "id": id, "name": name, "path": format!("/home/{name}"), "link": format!("lb://{id}")
-            })
+        assert!(tools.schemas().iter().all(|s| s.name != "current_thread"));
+        let told = |tools: &ThreadTools| {
+            let hello = json!({"id": 0, "method": "initialize", "params": {}});
+            let reply = tools.serve(&hello).unwrap();
+            reply["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .to_string()
         };
-        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), info("talk.thread"));
+        let link = format!("lb://{id}");
+        let said = told(&tools);
+        assert!(said.contains("the Lockbook thread /home/talk.thread.") && said.contains(&link));
+        assert_eq!(tools.thread(), tools.mcp().whereabouts());
+        assert!(tools.thread().unwrap().contains(&link));
 
         lb.rename_file(&id, "renamed.thread").unwrap();
-        let list = tools
-            .serve(&json!({"id": 1, "method": "tools/list"}))
-            .unwrap();
-        assert!(
-            list["result"]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|s| s["name"] == "current_thread")
-        );
-        let reply = tools
-            .serve(&json!({"id": 2, "method": "tools/call", "params": {"name": "current_thread"}}))
-            .unwrap();
-        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), info("renamed.thread"));
-        assert!(!done(call(&mut tools, "read", json!({"path": format!("lb://{id}")}))).1);
+        assert!(told(&tools).contains("the Lockbook thread /home/renamed.thread."));
+        let moved = json!({"path": link, "to": "/home/talks/renamed.thread"});
+        assert!(done(call(&mut tools, "move", moved)).1);
+        assert_eq!(lb.get_path_by_id(id).unwrap(), "/home/talks/renamed.thread");
+        assert!(done(call(&mut tools, "read", json!({"path": link}))).1);
     }
 
     #[test]
-    fn a_thread_does_not_exist_to_its_own_tools_and_other_threads_do() {
+    fn a_thread_is_a_file_its_agent_can_read_and_move_but_not_change() {
         let lb = test_lb();
         let mut said = Buffer::default();
         said.push(Line {
@@ -263,45 +289,32 @@ mod tests {
         let mut tools = ThreadTools::new(lb.clone(), own.id);
         tools.prepare("/home/");
 
-        assert_eq!(done(call(&mut tools, "list", json!({}))).0, "other.thread\ntodo.md");
+        let listed = "other.thread\ntalk.thread\ntodo.md";
+        assert_eq!(done(call(&mut tools, "list", json!({}))).0, listed);
         let (hits, _) = done(call(&mut tools, "search", json!({"query": "zebra"})));
         assert_eq!(hits, "/home/todo.md\n  zebra crossing");
-        assert_eq!(done(call(&mut tools, "search", json!({"query": "talk"}))).0, "no matches");
-        let (text, ok) = done(call(&mut tools, "read", json!({"path": "/home/other.thread"})));
-        assert!(ok && text.contains("zebra crossing"), "{text}");
-
-        for (tool, args) in [
-            ("read", json!({"path": "/home/talk.thread"})),
-            ("list", json!({"path": "/home/talk.thread"})),
-            ("edit", json!({"path": "/home/talk.thread", "old": "zebra", "new": "horse"})),
-            ("move", json!({"path": "/home/talk.thread", "to": "/home/moved.thread"})),
-            ("delete", json!({"path": "/home/talk.thread"})),
-        ] {
-            let (text, ok) = done(call(&mut tools, tool, args));
-            assert!(!ok && text.ends_with("does not exist"), "{tool}: {text}");
+        for path in ["/home/talk.thread", "/home/other.thread"] {
+            let (text, ok) = done(call(&mut tools, "read", json!({ "path": path })));
+            assert!(ok && text.contains("zebra crossing"), "{text}");
+            let edit = json!({"path": path, "old": "zebra", "new": "horse"});
+            let (text, ok) = done(call(&mut tools, "edit", edit));
+            assert!(!ok && text.contains("whose contents you can only read"), "{text}");
+            let unthreaded = json!({"path": path, "to": "/home/plain.md"});
+            let (text, ok) = done(call(&mut tools, "move", unthreaded));
+            assert!(!ok && text.contains("can't change a file's extension"), "{text}");
         }
-
-        let (text, ok) = done(call(&mut tools, "create", json!({"path": "/home/talk.thread"})));
+        let (text, ok) = done(call(&mut tools, "create", json!({"path": "/home/new.thread"})));
         assert!(!ok && text.contains("not yours to make"), "{text}");
         let onto = json!({"path": "/home/todo.md", "to": "/home/new.thread"});
         let (text, ok) = done(call(&mut tools, "move", onto));
-        assert!(!ok && text.contains("not yours to make"), "{text}");
-        for (tool, args) in [
-            ("edit", json!({"path": "/home/other.thread", "old": "zebra", "new": "horse"})),
-            ("move", json!({"path": "/home/other.thread", "to": "/home/moved.md"})),
-            ("delete", json!({"path": "/home/other.thread"})),
-        ] {
-            let (text, ok) = done(call(&mut tools, tool, args));
-            assert!(!ok && text.contains("which you can only read"), "{tool}: {text}");
-        }
-        assert_eq!(lb.get_path_by_id(own.id).unwrap(), "/home/talk.thread");
+        assert!(!ok && text.contains("can't change a file's extension"), "{text}");
         assert_eq!(lb.read_document(own.id).unwrap(), transcript.as_bytes());
 
-        lb.rename_file(&own.id, "renamed.thread").unwrap();
-        tools.prepare("/home/");
-        assert_eq!(done(call(&mut tools, "list", json!({}))).0, "other.thread\ntodo.md");
-        let (text, ok) = done(call(&mut tools, "read", json!({"path": "/home/renamed.thread"})));
-        assert!(!ok && text.ends_with("does not exist"), "{text}");
+        let renamed = json!({"path": "/home/talk.thread", "to": "/home/zebras.thread"});
+        assert!(done(call(&mut tools, "move", renamed)).1);
+        assert_eq!(lb.get_path_by_id(own.id).unwrap(), "/home/zebras.thread");
+        assert!(done(call(&mut tools, "delete", json!({"path": "/home/other.thread"}))).1);
+        assert_eq!(done(call(&mut tools, "list", json!({}))).0, "todo.md\nzebras.thread");
     }
 
     #[test]

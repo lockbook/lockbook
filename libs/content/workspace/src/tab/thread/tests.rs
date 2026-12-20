@@ -723,7 +723,7 @@ fn a_thread_lockbooks_agent_runs_takes_messages_on_any_device() {
     assert!(thread.settings() == chosen);
 }
 
-fn asking(me: &str, by: &str, ok: bool) -> Buffer {
+fn asking(me: &str, by: &str, ok: bool, ended: bool) -> Buffer {
     let now = chrono::Local::now().timestamp_millis();
     let turn = Uuid::new_v4();
     let session =
@@ -743,7 +743,9 @@ fn asking(me: &str, by: &str, ok: bool) -> Buffer {
     lines.push(line(now, by, ask(turn, "compare the plans")));
     lines.push(line(now, by, Body::Item { turn, agent: None, item: asked }));
     lines.push(line(now, by, Body::Item { turn, agent: None, item: answered }));
-    lines.push(line(now, by, Body::End { turn, outcome: Outcome::Done, detail: None }));
+    if ended {
+        lines.push(line(now, by, Body::End { turn, outcome: Outcome::Done, detail: None }));
+    }
     lines
 }
 
@@ -757,15 +759,19 @@ fn access_the_agent_asks_for_is_the_users_to_give() {
         t.idle(id);
     };
 
-    open(&mut t, "refused.thread", asking(&me, &me, false));
+    open(&mut t, "refused.thread", asking(&me, &me, false, true));
     assert_eq!(thread(&mut t).asking, None);
-    open(&mut t, "theirs.thread", asking(&me, "travis", true));
+    open(&mut t, "theirs.thread", asking(&me, "travis", true, true));
     assert_eq!(thread(&mut t).asking, None);
 
-    open(&mut t, "asked.thread", asking(&me, &me, true));
-    t.frame();
     let asked =
         Asking { path: "/elsewhere/".into(), reason: "to compare the plans".into(), write: false };
+    open(&mut t, "running.thread", asking(&me, &me, true, false));
+    t.frame();
+    assert_eq!(thread(&mut t).asking, Some(asked.clone()), "asked while the turn runs");
+
+    open(&mut t, "asked.thread", asking(&me, &me, true, true));
+    t.frame();
     assert_eq!(thread(&mut t).asking, Some(asked));
 
     thread(&mut t).answer(true);
@@ -1137,7 +1143,7 @@ fn what_codex_asks_to_do_is_the_users_to_allow() {
     assert_eq!(approval.asks, "run `/bin/zsh -lc 'git status --short'`");
     assert_eq!(approval.reason.as_deref(), Some("it needs the network"));
 
-    thread(&mut t).approve(&approval.id, true);
+    thread(&mut t).approve(&approval.id, Answer::Allow);
     until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
     let thread = thread(&mut t);
     assert!(thread.approvals().is_empty());
@@ -1298,7 +1304,7 @@ fn a_shortened_command_requires_review_before_approval() {
         act(&mut t, vec![key(egui::Key::Escape)]);
         assert!(thread(&mut t).reviewing.is_none());
         assert_eq!(thread(&mut t).approvals(), std::slice::from_ref(&approval));
-        thread(&mut t).approve(&approval.id, false);
+        thread(&mut t).approve(&approval.id, Answer::Deny);
         until(&mut t, "denied", |a| all_ended(a, n));
     }
 }
@@ -1378,7 +1384,7 @@ fn antigravity_approvals_and_review_work_in_the_tab() {
     assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
     act(&mut t, vec![key(egui::Key::Escape)]);
     assert!(thread(&mut t).reviewing.is_none());
-    thread(&mut t).approve(&approval.id, false);
+    thread(&mut t).approve(&approval.id, Answer::Deny);
     until(&mut t, "denied", |a| all_ended(a, 1));
     assert!(
         thread(&mut t).rows[0]

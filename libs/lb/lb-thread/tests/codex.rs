@@ -1,8 +1,8 @@
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Line, Outcome};
 use lb_thread::render::{self, DECLINED, Step};
 use lb_thread::{
-    Approval, Command, Event, Harness, Options, Serve, Writing, codex_models, fork, host, read,
-    send,
+    Answer, Approval, Command, Event, Harness, Options, Serve, Writing, codex_models, fork, host,
+    read, send,
 };
 use serde_json::json;
 use std::future::pending;
@@ -459,7 +459,10 @@ async fn approved(allow: bool) -> Option<(Buffer, Vec<Event>)> {
         assert_eq!(approval.asks, "run `/bin/zsh -lc 'git status --short'`");
         assert_eq!(approval.reason.as_deref(), Some("it needs the network"));
         let approval = approval.id.clone();
-        commands.send(Command::Approve { approval, allow }).unwrap();
+        let answer = if allow { Answer::Allow } else { Answer::Deny };
+        commands
+            .send(Command::Approve { approval, answer })
+            .unwrap();
         commands.send(Command::Settle).unwrap();
     })
     .await;

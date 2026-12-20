@@ -59,6 +59,7 @@ pub struct Approval {
     pub call: String,
     pub asks: String,
     pub reason: Option<String>,
+    pub wider: Option<String>,
 }
 
 pub(crate) struct Picture {

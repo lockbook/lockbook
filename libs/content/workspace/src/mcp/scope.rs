@@ -8,7 +8,6 @@ pub struct Grant {
 pub struct Scope {
     folders: Vec<String>,
     read_only: Vec<String>,
-    hidden: Vec<String>,
 }
 
 impl Scope {
@@ -30,12 +29,6 @@ impl Scope {
         self
     }
 
-    pub fn hiding(mut self, path: &str) -> Self {
-        self.hidden
-            .push(normalize(path).trim_end_matches('/').to_string());
-        self
-    }
-
     pub fn folders(&self) -> &[String] {
         &self.folders
     }
@@ -45,14 +38,7 @@ impl Scope {
     }
 
     pub fn visible(&self, path: &str) -> bool {
-        self.allowed(path) && !self.walled(path) && !self.hidden(path)
-    }
-
-    pub fn hidden(&self, path: &str) -> bool {
-        let path = normalize(path);
-        self.hidden
-            .iter()
-            .any(|hidden| hidden == path.trim_end_matches('/'))
+        self.allowed(path) && !self.walled(path)
     }
 
     pub fn allowed(&self, path: &str) -> bool {
@@ -170,16 +156,6 @@ mod tests {
         assert!(!s.walled("/team/notes/public.md"));
         assert!(!s.visible("/team/.secret/keys.md"));
         assert_eq!(s.refusal("/team/.secret/keys.md"), "does not exist");
-    }
-
-    #[test]
-    fn a_hidden_path_is_out_and_its_neighbours_are_not() {
-        let s = scope().hiding("/team/talk.thread");
-        assert!(!s.visible("/team/talk.thread"));
-        assert!(!s.visible("/team//talk.thread/"));
-        assert!(!s.walled("/team/talk.thread"));
-        assert!(s.visible("/team/other.thread"));
-        assert!(s.visible("/team/deep/talk.thread"));
     }
 
     #[test]

@@ -17,8 +17,8 @@ use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
 use lb_thread::{
-    Account, Approval, Command, Event, Fetch, Harness, Me, Method, Model, Options, Serve, Signing,
-    Writing,
+    Account, Answer, Approval, Command, Event, Fetch, Harness, Me, Method, Model, Options, Serve,
+    Signing, Writing,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -395,9 +395,7 @@ impl Thread {
 
     fn asked(&self) -> Option<Asking> {
         let turns = self.buffer.turns();
-        let last = turns
-            .last()
-            .filter(|turn| !turn.is_open() && turn.start.by == self.me)?;
+        let last = turns.last().filter(|turn| turn.start.by == self.me)?;
         let mut asked = None;
         for line in self.buffer.lines() {
             match &line.body {
@@ -1014,7 +1012,7 @@ impl Thread {
                     }
                     opts.device = device;
                     let tools = tools::ThreadTools::new(lb.clone(), id);
-                    opts.serve = Some(Serve::new(move |message| tools.serve(&message)));
+                    opts.serve = Some(Serve::with(tools));
                     block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event))
                 }
             };
@@ -1042,10 +1040,10 @@ impl Thread {
         self.run.as_ref().map_or(&[], |run| &run.approvals)
     }
 
-    fn approve(&mut self, approval: &str, allow: bool) {
+    fn approve(&mut self, approval: &str, answer: Answer) {
         let Some(run) = &mut self.run else { return };
         run.approvals.retain(|asked| asked.id != approval);
-        self.tell(Command::Approve { approval: approval.to_string(), allow });
+        self.tell(Command::Approve { approval: approval.to_string(), answer });
     }
 
     pub fn working(&self) -> bool {

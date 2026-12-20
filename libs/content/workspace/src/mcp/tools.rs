@@ -11,7 +11,8 @@ use lb_rs::model::file::File;
 use lb_rs::model::thread::Buffer;
 use lb_rs::search::ContentSearcher;
 
-use super::scope::{Scope, folder, normalize};
+use super::Wants;
+use super::scope::{Grant, Scope, folder, normalize};
 use super::text::{headings, outline, page, section_of, snippet, thread_text, truncate};
 use crate::file_cache::link_id;
 
@@ -95,10 +96,8 @@ impl Tools {
         answer.map_or_else(|refused| refused, Outcome::ok)
     }
 
-    pub(super) fn thread_info(&self, id: Uuid) -> Answer {
-        let path = self.lb.get_path_by_id(id)?;
-        let name = path.rsplit('/').next().unwrap_or_default();
-        Ok(json!({"id": id, "name": name, "path": path, "link": format!("lb://{id}")}).to_string())
+    pub(super) fn path_of(&self, id: Uuid) -> Option<String> {
+        self.lb.get_path_by_id(id).ok()
     }
 
     pub fn instructions(&self) -> Vec<(String, String)> {
@@ -163,6 +162,125 @@ impl Tools {
         Ok(normalize(raw))
     }
 
+    pub(super) fn wants(&self, name: &str, args: &Value) -> Option<Wants> {
+        let path = match name {
+            "create" => normalize(&str_arg(args, "path")),
+            _ => self.reach(&str_arg(args, "path"))?,
+        };
+        if self.scope.walled(&path) {
+            return None;
+        }
+        let file = self.file_at(&path).ok()?;
+        let (asks, touched) = match name {
+            "read" => {
+                file.filter(File::is_document)?;
+                (format!("read {path}"), vec![(path, false)])
+            }
+            "list" => {
+                file.filter(File::is_folder)?;
+                let path = folder(&path);
+                (format!("list {path}"), vec![(path, false)])
+            }
+            "edit" => {
+                file.filter(File::is_document)?;
+                if path.ends_with(THREAD) || str_arg(args, "old").is_empty() {
+                    return None;
+                }
+                (format!("edit {path}"), vec![(path, true)])
+            }
+            "create" => {
+                if file.is_some() || path.ends_with('/') || path.ends_with(THREAD) {
+                    return None;
+                }
+                (format!("create {path}"), vec![(path, true)])
+            }
+            "move" => {
+                let file = file?;
+                let to = normalize(&str_arg(args, "to"));
+                if to.ends_with('/') || self.scope.walled(&to) || self.file_at(&to).ok()?.is_some()
+                {
+                    return None;
+                }
+                let refused = match file.is_document() {
+                    true => extension(&path) != extension(&to),
+                    false => self.holds_walls(&path),
+                };
+                if refused {
+                    return None;
+                }
+                let path = if file.is_folder() { folder(&path) } else { path };
+                (format!("move {path} to {to}"), vec![(path, true), (to, true)])
+            }
+            "delete" => {
+                let file = file?;
+                if file.is_folder() {
+                    let children = self.lb.get_children(&file.id).ok()?;
+                    if children.iter().any(|c| c.id != file.id) {
+                        return None;
+                    }
+                }
+                let path = if file.is_folder() { folder(&path) } else { path };
+                (format!("delete {path}"), vec![(path, true)])
+            }
+            _ => return None,
+        };
+        let grants: Vec<Grant> = touched
+            .into_iter()
+            .filter(|(path, write)| match write {
+                true => !self.scope.writable(path),
+                false => !self.scope.allowed(path),
+            })
+            .map(|(path, write)| Grant { path, write })
+            .collect();
+        if grants.is_empty() {
+            return None;
+        }
+        let around = grants
+            .iter()
+            .map(|grant| Grant { path: self.around(&grant.path), write: grant.write });
+        let folders = tidy(around.collect());
+        Some(Wants { asks, grants, folders })
+    }
+
+    fn reach(&self, raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        if raw.starts_with('/') {
+            return Some(normalize(raw));
+        }
+        let bare = raw.split(['#', '?']).next().unwrap_or_default();
+        let id = link_id(raw).or_else(|| Uuid::parse_str(bare).ok())?;
+        self.lb.get_path_by_id(id).ok()
+    }
+
+    fn around(&self, path: &str) -> String {
+        let mut dir = match path.ends_with('/') {
+            true => path.to_string(),
+            false => folder(path.rsplit_once('/').map_or("/", |(dir, _)| dir)),
+        };
+        while dir != "/"
+            && !self
+                .file_at(&dir)
+                .ok()
+                .flatten()
+                .is_some_and(|f| f.is_folder())
+        {
+            let parent = dir
+                .trim_end_matches('/')
+                .rsplit_once('/')
+                .map_or("/", |(up, _)| up);
+            dir = folder(parent);
+        }
+        dir
+    }
+
+    fn holds_walls(&self, path: &str) -> bool {
+        let inside = folder(path);
+        let Ok(paths) = self.lb.list_paths(None) else { return true };
+        paths
+            .iter()
+            .any(|held| held.starts_with(&inside) && self.scope.walled(held))
+    }
+
     pub(super) fn file_at(&self, path: &str) -> Result<Option<File>, String> {
         match self.lb.get_by_path(path) {
             Ok(file) => Ok(Some(file)),
@@ -180,9 +298,6 @@ impl Tools {
 
     fn writable_file(&self, path: &str) -> Result<File, String> {
         let file = self.visible_file(path)?;
-        if path.ends_with(THREAD) {
-            return Err(format!("{path} is a thread, which you can only read"));
-        }
         match self.scope.writable(path) {
             true => Ok(file),
             false => {
@@ -223,15 +338,9 @@ impl Tools {
         if !self.scope.allowed(&path) {
             return Err(format!("{path} {}", self.scope.refusal(&path)).into());
         }
-        if path.ends_with(THREAD) {
-            return Err(Outcome::err("a thread is not yours to make; choose another name"));
-        }
         if !self.scope.writable(&path) {
             let ask = "request_access asks the user to let you write";
             return Err(format!("{path} is in a folder you can only read; {ask}").into());
-        }
-        if self.scope.hidden(&path) {
-            return Err(format!("{path} is taken; choose another path").into());
         }
         match self.file_at(&path)? {
             Some(_) => Err(format!("{path} already exists").into()),
@@ -272,7 +381,9 @@ impl Tools {
                 "/" => format!("/{}", result.filename),
                 parent => format!("{parent}/{}", result.filename),
             };
+            // todo: parth will revisit the idea of searching threads soon
             if paths.get(&result.id) != Some(&path)
+                || path.ends_with(THREAD)
                 || !self.scope.visible(&path)
                 || within.as_ref().is_some_and(|f| !path.starts_with(f))
             {
@@ -390,6 +501,9 @@ impl Tools {
         if old.is_empty() {
             return Err(Outcome::err("old must not be empty; use create for a new note"));
         }
+        if path.ends_with(THREAD) {
+            return Err(format!("{path} is a thread, whose contents you can only read").into());
+        }
         let file = self.writable_file(&path)?;
         if file.is_folder() {
             return Err(format!("{path} is a folder").into());
@@ -422,7 +536,11 @@ impl Tools {
 
     fn create(&mut self, args: &Value) -> Answer {
         let text = str_arg(args, "text");
-        let (path, id) = self.put(&str_arg(args, "path"), text.as_bytes())?;
+        let path = str_arg(args, "path");
+        if normalize(&path).ends_with(THREAD) {
+            return Err(Outcome::err("a thread is not yours to make; choose another name"));
+        }
+        let (path, id) = self.put(&path, text.as_bytes())?;
         match self.lb.get_file_link_url(id) {
             Ok(link) => Ok(format!("created {path} ({link})")),
             Err(_) => Ok(format!("created {path}")),
@@ -433,6 +551,13 @@ impl Tools {
         let path = self.target(&str_arg(args, "path"))?;
         let file = self.movable_file(&path)?;
         let to = self.free(&str_arg(args, "to"))?;
+        if file.is_document() && extension(&path) != extension(&to) {
+            let keep = match extension(&path) {
+                Some(ext) => format!("keep .{ext} at the end of the name"),
+                None => "keep the name without one".into(),
+            };
+            return Err(format!("moving can't change a file's extension; {keep}").into());
+        }
         let (dir, name) = to.rsplit_once('/').unwrap_or_default();
         let dir = format!("{dir}/");
         let parent = match self.lb.get_by_path(&dir) {
@@ -473,6 +598,30 @@ fn pictured(path: &str) -> bool {
 
 fn shown(path: &str) -> bool {
     pictured(path) || path.to_lowercase().ends_with(".pdf")
+}
+
+fn extension(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => Some(ext),
+        _ => None,
+    }
+}
+
+fn tidy(mut grants: Vec<Grant>) -> Vec<Grant> {
+    grants.sort_by(|a, b| a.path.cmp(&b.path).then(b.write.cmp(&a.write)));
+    grants.dedup();
+    let covers = |by: &Grant, of: &Grant| {
+        by != of
+            && (by.write || !of.write)
+            && (of.path == by.path || (by.path.ends_with('/') && of.path.starts_with(&by.path)))
+    };
+    let kept: Vec<Grant> = grants
+        .iter()
+        .filter(|of| !grants.iter().any(|by| covers(by, of)))
+        .cloned()
+        .collect();
+    kept
 }
 
 fn readable(path: &str, bytes: Vec<u8>) -> Option<String> {

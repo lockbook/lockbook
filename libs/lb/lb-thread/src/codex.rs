@@ -770,7 +770,7 @@ impl Running {
         reason: Option<String>,
     ) {
         self.requests.insert(key.clone(), request);
-        let approval = Approval { id: key, call, asks, reason };
+        let approval = Approval { id: key, call, asks, reason, wider: None };
         self.ready.push_back(Frame::Approval(approval));
     }
 
