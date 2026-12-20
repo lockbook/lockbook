@@ -148,14 +148,14 @@ impl<T> Default for Entries<T> {
 pub fn show<T: Clone>(
     resp: &Response, t: &Theme, build: impl FnOnce(&mut Entries<T>),
 ) -> Option<T> {
-    show_open(resp, t, resp.secondary_clicked(), build)
+    show_open(resp, t, resp.secondary_clicked(), false, t.neutral_bg(), build, |_| false)
 }
 
 /// Like [`show`], but a primary click opens the menu (picker / “copy as…”).
 pub fn show_click<T: Clone>(
     resp: &Response, t: &Theme, build: impl FnOnce(&mut Entries<T>),
 ) -> Option<T> {
-    show_open(resp, t, resp.clicked(), build)
+    show_open(resp, t, resp.clicked(), false, t.neutral_bg(), build, |_| false)
 }
 
 /// A menu a click on `resp` opens and a second click puts away; a right
@@ -164,7 +164,15 @@ pub fn show_toggle<T: Clone>(
     resp: &Response, t: &Theme, build: impl FnOnce(&mut Entries<T>),
 ) -> Option<T> {
     let open = (resp.clicked() && !is_open(resp)) || resp.secondary_clicked();
-    show_open(resp, t, open, build)
+    show_open(resp, t, open, false, t.neutral_bg(), build, |_| false)
+}
+
+/// Opens a picker above its button. Navigation choices can keep the picker open.
+pub fn show_above<T: Clone>(
+    resp: &Response, t: &Theme, background: Color32, build: impl FnOnce(&mut Entries<T>),
+    keep_open: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    show_open(resp, t, resp.clicked() && !is_open(resp), true, background, build, keep_open)
 }
 
 /// Puts the open menu away, whoever hosts it.
@@ -194,7 +202,8 @@ pub fn open_host(ctx: &egui::Context) -> Option<Id> {
 }
 
 fn show_open<T: Clone>(
-    resp: &Response, t: &Theme, open: bool, build: impl FnOnce(&mut Entries<T>),
+    resp: &Response, t: &Theme, open: bool, above: bool, background: Color32,
+    build: impl FnOnce(&mut Entries<T>), keep_open: impl FnOnce(&T) -> bool,
 ) -> Option<T> {
     let ctx = &resp.ctx;
     if !open && !is_open(resp) {
@@ -233,36 +242,70 @@ fn show_open<T: Clone>(
         .input(|i| i.pointer.interact_pos())
         .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
 
+    let content_height: f32 = menu
+        .rows
+        .iter()
+        .map(|row| match row {
+            Row::Item { .. } => control_height(),
+            Row::Sep => 2.0 * Space::Xxs.pts() + STROKE_HAIRLINE,
+        })
+        .sum();
+    let mut bounds = ctx.content_rect();
+    if above {
+        bounds.max.y = resp.rect.top() - Space::Xs.pts();
+    }
+    let max_height = (bounds.height() - 2.0 * f32::from(menu_pad())).max(1.0);
+    let scrollable = content_height > max_height;
+
     let root_area = Area::new(area_id())
         .order(Order::Foreground)
-        .fixed_pos(state.pos)
-        .constrain(true)
+        .fixed_pos(if above { pos2(resp.rect.left(), bounds.bottom()) } else { state.pos })
+        .pivot(if above { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP })
+        .constrain_to(bounds)
         .default_size(vec2(0.0, 0.0))
         .sense(Sense::hover())
         .show(ctx, |ui| {
-            menu_frame(t).show(ui, |ui| {
+            menu_frame(t).fill(background).show(ui, |ui| {
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     let content_w = measure_panel_width(ui, &menu.rows, with_icons);
+                    let content_w = if above {
+                        content_w
+                            .max(185.0)
+                            .min((bounds.width() - 2.0 * f32::from(menu_pad())).max(1.0))
+                    } else {
+                        content_w
+                    };
                     ui.set_min_width(content_w);
                     ui.set_max_width(content_w);
 
-                    let painted = paint_rows(
-                        ui,
-                        t,
-                        &menu.rows,
-                        Id::unique(("lb_ctx_root", state.host)),
-                        content_w,
-                        with_icons,
-                    );
+                    let mut paint = |ui: &mut Ui| {
+                        let painted = paint_rows(
+                            ui,
+                            t,
+                            background,
+                            &menu.rows,
+                            Id::unique(("lb_ctx_root", state.host)),
+                            content_w,
+                            with_icons,
+                        );
 
-                    for (row, pr) in menu.rows.iter().zip(painted.iter()) {
-                        // Ignore the open frame’s click (pointer still down / same event).
-                        if pr.clicked && !just_opened {
-                            if let Row::Item { value, .. } = row {
-                                chosen = Some(value.clone());
+                        for (row, pr) in menu.rows.iter().zip(painted.iter()) {
+                            // Ignore the open frame’s click (pointer still down / same event).
+                            if pr.clicked && !just_opened {
+                                if let Row::Item { value, .. } = row {
+                                    chosen = Some(value.clone());
+                                }
                             }
                         }
+                    };
+                    if scrollable {
+                        egui::ScrollArea::vertical()
+                            .id_salt(state.host)
+                            .max_height(max_height)
+                            .show(ui, paint);
+                    } else {
+                        paint(ui);
                     }
                 });
             });
@@ -274,13 +317,15 @@ fn show_open<T: Clone>(
         && ctx.input(|i| i.pointer.any_click())
         && pointer.is_some_and(|p| !root_panel_rect.contains(p));
     let scrolled = !just_opened
+        && !(scrollable && pointer.is_some_and(|p| root_panel_rect.contains(p)))
         && ctx.input(|i| {
             i.events
                 .iter()
                 .any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO))
         });
 
-    if chosen.is_some() || escape || click_outside || scrolled {
+    let selected_action = chosen.as_ref().is_some_and(|choice| !keep_open(choice));
+    if selected_action || escape || click_outside || scrolled {
         ctx.memory_mut(|m| {
             m.data.remove::<OpenState>(open_id());
         });
@@ -324,7 +369,8 @@ struct PaintRowOut {
 }
 
 fn paint_rows<T>(
-    ui: &mut Ui, t: &Theme, rows: &[Row<T>], id_salt: Id, content_w: f32, with_icons: bool,
+    ui: &mut Ui, t: &Theme, background: Color32, rows: &[Row<T>], id_salt: Id, content_w: f32,
+    with_icons: bool,
 ) -> Vec<PaintRowOut> {
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
@@ -346,6 +392,7 @@ fn paint_rows<T>(
                 out.push(paint_one_row(
                     ui,
                     t,
+                    background,
                     id_salt.with(i),
                     content_w,
                     with_icons,
@@ -361,7 +408,7 @@ fn paint_rows<T>(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_one_row(
-    ui: &mut Ui, t: &Theme, row_id: Id, content_w: f32, with_icons: bool,
+    ui: &mut Ui, t: &Theme, background: Color32, row_id: Id, content_w: f32, with_icons: bool,
     icon: Option<&'static str>, label: &str, danger: bool,
 ) -> PaintRowOut {
     let (rect, _) = ui.allocate_at_least(vec2(content_w, control_height()), Sense::hover());
@@ -375,11 +422,11 @@ fn paint_one_row(
 
     if hover_t > 0.0 {
         let target = if danger {
-            t.neutral_bg().lerp_to_gamma(t.danger(), FG_HOVER)
+            background.lerp_to_gamma(t.danger(), FG_HOVER)
         } else {
-            t.wash_toward_neutral_fg(t.neutral_bg(), FG_HOVER)
+            t.wash_toward_neutral_fg(background, FG_HOVER)
         };
-        let fill = t.neutral_bg().lerp_to_gamma(target, hover_t);
+        let fill = background.lerp_to_gamma(target, hover_t);
         let wash = rect.shrink(crate::style::chrome::row_wash_inset());
         ui.painter().rect_filled(wash, Radius::Sm.corner(), fill);
     }

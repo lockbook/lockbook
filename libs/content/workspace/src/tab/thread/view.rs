@@ -9,9 +9,8 @@ use chrono::{DateTime, Local};
 use egui::scroll_area::ScrollBarVisibility;
 use egui::style::ScrollAnimation;
 use egui::{
-    Align, Align2, Color32, FontId, Key, Layout, Modifiers, MouseWheelSource, MouseWheelUnit,
-    Order, Pos2, Response, RichText, ScrollArea, Sense, Shape, Stroke, TouchPhase, Ui, UiBuilder,
-    pos2, vec2,
+    Align, Align2, Color32, FontId, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Order, Pos2,
+    Response, RichText, ScrollArea, Sense, Shape, Stroke, TouchPhase, Ui, UiBuilder, pos2, vec2,
 };
 use lb_chat::ModelInfo;
 use lb_rs::model::thread::TaskKind;
@@ -22,8 +21,8 @@ use crate::TextBufferArea;
 use crate::show::InputStateExt as _;
 use crate::style::{
     HOVER_ANIM_SECS, Radius, STROKE_HAIRLINE, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole,
-    canvas_overlay_frame, context_menu, paint_plate, phosphor, phosphor_font_id, place_at,
-    sense_click, tip_card_placed, tip_text,
+    canvas_overlay_frame, context_menu, paint_plate, phosphor, phosphor_font_id, sense_click,
+    tip_card_placed, tip_text,
 };
 use crate::tab::ExtendedOutput as _;
 use crate::theme::palette_v2::Palette;
@@ -41,16 +40,23 @@ const EDGE: f32 = 16.0;
 /// How far the work under a fold sits in from the column.
 const INDENT: f32 = 20.0;
 const TURN_GAP: f32 = 28.0;
+const CONVERSATION_BOTTOM_PAD: f32 = 30.0;
 
 const PROMPT_SIZE: f32 = 15.0;
 const TRACE_SIZE: f32 = 13.0;
 const MORE_LINES: usize = 10;
 const STAMP_SIZE: f32 = 11.0;
+const MESSAGE_ACTION_SIZE: f32 = 22.0;
+const MESSAGE_ACTION_GAP: f32 = Space::Sm.pts();
 const PLATE_PAD: egui::Vec2 = vec2(14.0, 9.0);
 
-const BOX_PAD: f32 = 14.0;
+const BOX_PAD: f32 = 20.0;
+const BOX_TOOLBAR_BOTTOM_PAD: f32 = Space::Xs.pts();
+const BOX_TOOLBAR_GAP: f32 = 8.0;
 const BOX_TEXT_MAX: f32 = 220.0;
 const TOOLBAR: f32 = 28.0;
+const SETTINGS_HEIGHT: f32 = 34.0;
+const SETTINGS_PAD: f32 = Space::Sm.pts();
 const WAITING_ROW: f32 = 24.0;
 const ALLOW_FOLDER: &str = "Allow folder";
 const BARS: f32 = if cfg!(target_os = "android") { 60.0 } else { EDGE };
@@ -122,8 +128,19 @@ struct Lay {
     narrow: bool,
 }
 
+#[derive(Clone, Copy)]
+enum SettingsPage {
+    Overview,
+    Agent,
+    Model,
+    Thinking,
+    Speed,
+    Permissions,
+}
+
 #[derive(Clone)]
 enum Pick {
+    Browse(SettingsPage, usize),
     Harness(Option<String>),
     Folder,
     Permission(Option<String>),
@@ -181,7 +198,35 @@ impl Thread {
         {
             self.reviewing = None;
         }
-        if !self.embedded && !elsewhere && self.reviewing.is_none() {
+        let settings_open = ["thread_model", "thread_authorization"]
+            .into_iter()
+            .any(|name| context_menu::is_open_id(ui.ctx(), self.salt.with(name)));
+        if let Some(edit) = &mut self.editing {
+            edit.rect = Rect::NOTHING;
+            let id = self.salt.with(edit.turn).with("edit_prompt");
+            if !self.embedded && !elsewhere && !settings_open && ui.memory(|m| m.has_focus(id)) {
+                let composing = edit.field.renderer.ime_marked.is_some();
+                let completing = edit.field.emoji_completions.active
+                    || edit.field.link_completions.active
+                    || edit.field.language_completions.active;
+                if !composing && ui.input_mut(|i| i.consume_key_exact(Modifiers::NONE, Key::Escape))
+                {
+                    self.keep();
+                } else if !composing
+                    && ui.input_mut(|i| {
+                        i.consume_key(Modifiers::COMMAND, Key::Enter)
+                            || (!completing && i.consume_key_exact(Modifiers::NONE, Key::Enter))
+                    })
+                {
+                    self.save_edit();
+                } else {
+                    let events = edit.field.drain_workspace_events(ui.ctx());
+                    edit.field.event.internal_events.extend(events);
+                    let _ = edit.field.handle_input(ui.ctx(), id);
+                }
+            }
+        }
+        if !self.embedded && !elsewhere && self.reviewing.is_none() && !settings_open {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
@@ -192,6 +237,7 @@ impl Thread {
             let focused = ui.memory(|m| m.has_focus(composer_id));
             let composing = self.composer.renderer.ime_marked.is_some();
             send = focused
+                && self.editing.is_none()
                 && !composing
                 && ui.ctx().input_mut(|i| {
                     i.consume_key(Modifiers::COMMAND, Key::Enter)
@@ -208,11 +254,8 @@ impl Thread {
                 } else if pressed(Key::Escape) && self.signing_hint().is_some() {
                     self.stop_signing();
                     took = Some(Key::Escape);
-                } else if pressed(Key::Escape) && (self.editing.is_some() || running) {
-                    match self.editing {
-                        Some(_) => self.keep(),
-                        None => self.tell(Command::Stop),
-                    }
+                } else if pressed(Key::Escape) && running {
+                    self.tell(Command::Stop);
                     took = Some(Key::Escape);
                 } else if pressed(Key::ArrowUp) && self.recall(true) {
                     took = Some(Key::ArrowUp);
@@ -241,10 +284,12 @@ impl Thread {
         let text_height = self
             .composer
             .measure_height(text_width)
-            .clamp(self.composer.row_height(), BOX_TEXT_MAX);
+            .clamp(2.0 * self.composer.row_height(), BOX_TEXT_MAX);
         let box_height = match elsewhere {
             true => Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
-            false => BOX_PAD + text_height + Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
+            false => {
+                BOX_PAD + text_height + BOX_TOOLBAR_GAP + SETTINGS_HEIGHT + BOX_TOOLBAR_BOTTOM_PAD
+            }
         };
         let keyboard = ui.memory(|m| m.data.get_temp::<f32>(Id::unique("ws_keyboard_height")));
         let below = if keyboard.unwrap_or(0.0) > 0.0 { EDGE } else { BARS };
@@ -260,15 +305,13 @@ impl Thread {
             + usize::from(self.error.is_some())
             + usize::from(self.signing_row())
             + usize::from(self.asking.is_some())
-            + self.approvals().len()
-            + usize::from(self.editing.is_some());
+            + self.approvals().len();
         let notes_height = notes as f32 * WAITING_ROW;
         let turns = match self.embedded {
             true => full,
-            false => Rect::from_min_max(
-                full.min,
-                pos2(full.right(), box_rect.top() - Space::Sm.pts() - notes_height),
-            ),
+            false => {
+                Rect::from_min_max(full.min, pos2(full.right(), box_rect.top() - notes_height))
+            }
         };
 
         self.show_turns(ui, &t, &lay, turns, now);
@@ -285,9 +328,24 @@ impl Thread {
                 }
             }
         }
-        let seqs = (self.composer.renderer.buffer.current.seq, self.composer.renderer.text_seq);
+        let mut field = &self.composer;
+        let mut field_id = composer_id;
+        if let Some(edit) = &self.editing {
+            let id = self.salt.with(edit.turn).with("edit_prompt");
+            if edit.rect.is_finite() && ui.memory(|m| m.has_focus(id)) {
+                self.text_rect = edit.rect;
+                field = &edit.field;
+                field_id = id;
+            }
+        }
+        let seqs = (field_id, field.renderer.buffer.current.seq, field.renderer.text_seq);
         let reported = std::mem::replace(&mut self.reported, seqs);
-        (self.text_rect, seqs.0 != reported.0, seqs.1 != reported.1)
+        let field_changed = seqs.0 != reported.0;
+        (
+            self.text_rect,
+            field_changed || seqs.1 != reported.1,
+            field_changed || seqs.2 != reported.2,
+        )
     }
 
     fn show_turns(&mut self, ui: &mut Ui, t: &Theme, lay: &Lay, rect: Rect, now: i64) {
@@ -367,10 +425,7 @@ impl Thread {
                         let busy = states.contains(&State::Running);
                         let asked = Cell::new(None);
                         let agent = self.agent();
-                        let settled = !busy
-                            && self.sending.is_empty()
-                            && !matches!(self.host(), Host::Elsewhere { .. })
-                            && states.iter().all(|state| matches!(state, State::Ended(_)));
+                        let settled = self.can_edit_messages(now);
                         let first_queued = states.iter().enumerate().find_map(|(at, state)| {
                             let id = match at.checked_sub(self.rows.len()) {
                                 Some(at) => self.sending[at].view.id,
@@ -381,6 +436,15 @@ impl Thread {
                                 && self.run.as_ref().is_some_and(|run| run.open.contains(&id)))
                             .then_some(id)
                         });
+                        let mut authors = self
+                            .rows
+                            .iter()
+                            .chain(&self.sending)
+                            .filter(|row| !row.view.from_task)
+                            .map(|row| row.view.by.as_str());
+                        let multiple_authors = authors
+                            .next()
+                            .is_some_and(|first| authors.any(|author| author != first));
                         for (at, state) in states.into_iter().enumerate() {
                             running |= !matches!(state, State::Quiet | State::Ended(_));
                             let row = match at.checked_sub(self.rows.len()) {
@@ -402,12 +466,16 @@ impl Thread {
                                 salt: self.salt.with(id),
                                 agent,
                                 latest: latest == Some(at),
+                                show_sender: multiple_authors && row.view.by != self.me,
                                 queued,
                                 next_up: queued && first_queued == Some(id),
                                 editable: settled
                                     && mine
+                                    && !self.embedded
                                     && agent != Agent::Runs(Harness::Antigravity),
-                                editing: self.editing == Some(id),
+                                forkable: !self.embedded
+                                    && self.forking.is_none()
+                                    && state != State::Sending,
                                 asked: &asked,
                             };
                             if !row.view.from_task {
@@ -422,12 +490,18 @@ impl Thread {
                                     ScrollAnimation::none(),
                                 );
                             }
-                            y = cx.show(ui, row, y, &mut areas) + TURN_GAP;
+                            let edit = self.editing.as_mut().filter(|edit| edit.turn == id);
+                            y = cx.show(ui, row, y, &mut areas, edit) + TURN_GAP;
+                        }
+                        if !self.embedded && (!self.rows.is_empty() || !self.sending.is_empty()) {
+                            // This padding scrolls with the conversation.
+                            y = y - TURN_GAP + CONVERSATION_BOTTOM_PAD;
                         }
                         match asked.get() {
                             Some(Ask::SendNow) => self.tell(Command::SendNow),
                             Some(Ask::Unsend(turn)) => self.tell(Command::Unsend(turn)),
                             Some(Ask::Edit(turn)) => self.edit(turn),
+                            Some(Ask::Fork(turn, reply)) => self.fork_message(turn, reply),
                             None => {}
                         }
                         crate::paint_text(ui.painter(), ui.clip_rect(), areas);
@@ -679,15 +753,6 @@ impl Thread {
             let wider = approval.wider.as_deref();
             if let Some(answer) = self.ask(ui, t, row, &text, &approval.id, wider) {
                 self.approve(&approval.id, answer);
-            }
-            row = row.translate(vec2(0.0, WAITING_ROW));
-        }
-
-        if self.editing.is_some() {
-            let text = "Editing an earlier message: sending replaces it and everything after it";
-            let keep = "Keep the thread as it is (Esc)";
-            if self.note(ui, t, row, text, t.neutral_fg_secondary(), keep) {
-                self.keep();
             }
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
@@ -1018,7 +1083,14 @@ impl Thread {
         &mut self, ui: &mut Ui, t: &Theme, rect: Rect, text_height: f32, composer_id: Id,
         send_key: bool,
     ) {
-        paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
+        let base = t.neutral_bg_secondary();
+        let composer_fill = if t.light() {
+            base.lerp_to_gamma(t.neutral_bg(), 0.4)
+        } else {
+            t.wash_toward_neutral_fg(base, 0.055)
+        };
+        ui.painter()
+            .rect_filled(rect, Radius::Surface.corner(), composer_fill);
 
         let text_rect = Rect::from_min_size(
             rect.min + vec2(BOX_PAD, BOX_PAD),
@@ -1042,7 +1114,7 @@ impl Thread {
             };
             let hint = ui.painter().layout_no_wrap(
                 hint.into(),
-                FontId::proportional(row * 0.85),
+                FontId::proportional(COMPOSER_TEXT_SIZE),
                 t.neutral(),
             );
             let top = text_rect.top() + (row - hint.size().y) / 2.0;
@@ -1050,23 +1122,22 @@ impl Thread {
                 .galley(pos2(text_rect.left(), top), hint, t.neutral());
         }
 
+        let bar_bottom = rect.bottom() - BOX_TOOLBAR_BOTTOM_PAD;
         let bar = Rect::from_min_max(
-            pos2(
-                rect.left() + BOX_PAD - Space::Sm.pts(),
-                rect.bottom() - Space::Sm.pts() - TOOLBAR,
-            ),
-            pos2(rect.right() - Space::Sm.pts(), rect.bottom() - Space::Sm.pts()),
+            pos2(rect.left() + BOX_PAD - Space::Sm.pts(), bar_bottom - SETTINGS_HEIGHT),
+            pos2(rect.right() - Space::Md.pts(), bar_bottom),
         );
 
         // send, and stop beside it while a turn of mine runs
         let side = vec2(TOOLBAR, TOOLBAR);
-        let send_rect = Rect::from_min_size(pos2(bar.right() - TOOLBAR, bar.top()), side);
+        let send_rect =
+            Rect::from_min_size(pos2(bar.right() - TOOLBAR, bar.center().y - TOOLBAR / 2.0), side);
         let stop_rect = send_rect.translate(vec2(-TOOLBAR - Space::Xs.pts(), 0.0));
         let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
         let dir = self.dir();
         let begun = self.buffer.session().is_some();
         let signing = self.signing_hint().is_some();
-        let can_send = typed && (lockbook || signing || dir.is_some());
+        let can_send = typed && self.editing.is_none() && (lockbook || signing || dir.is_some());
 
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
@@ -1075,28 +1146,35 @@ impl Thread {
         };
         ui.painter()
             .rect_filled(send_rect, Radius::Control.corner(), plate);
-        let arrow =
+        if running && !typed {
+            paint_spinner(ui, send_rect.center(), plate.lerp_to_gamma(ink, 0.25), ink);
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        } else {
+            let arrow =
+                ui.painter()
+                    .layout_no_wrap(phosphor::ARROW_UP.into(), phosphor_font_id(15.0), ink);
             ui.painter()
-                .layout_no_wrap(phosphor::ARROW_UP.into(), phosphor_font_id(15.0), ink);
-        ui.painter()
-            .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
-        let tip = match (lockbook || dir.is_some(), running) {
-            (false, _) => "Choose a folder for turns to run in first".to_string(),
-            (true, true) if lockbook || agent == Agent::Runs(Harness::Antigravity) => {
+                .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
+        }
+        let tip = match (self.editing.is_some(), lockbook || dir.is_some(), running) {
+            (true, _, _) => "Finish editing the message first".to_string(),
+            (false, false, _) => "Choose a folder for turns to run in first".to_string(),
+            (false, true, true) if lockbook || agent == Agent::Runs(Harness::Antigravity) => {
                 "Queue this: it's taken up when this turn ends".to_string()
             }
-            (true, true) => {
+            (false, true, true) => {
                 format!("Queue this: {} reads it after its current step", agent.title())
             }
-            (true, false) => "Send".to_string(),
+            (false, true, false) => "Send".to_string(),
         };
         tip_text(ui.ctx(), &send_resp, tip);
 
         if running {
             let stop = ui.interact(stop_rect, self.salt.with("thread_stop"), sense_click());
+            let rest = t.neutral_bg_tertiary();
             let plate = match stop.hovered() {
-                true => t.neutral_bg_tertiary(),
-                false => t.neutral_bg_secondary(),
+                true => t.wash_toward_neutral_fg(rest, Theme::HOVER_WASH),
+                false => rest,
             };
             ui.painter()
                 .rect_filled(stop_rect, Radius::Control.corner(), plate);
@@ -1109,15 +1187,20 @@ impl Thread {
         }
 
         // where turns run and with what, at the left
-        let pickers =
-            Rect::from_min_max(bar.min, pos2(stop_rect.left() - Space::Sm.pts(), bar.max.y));
+        let pickers = Rect::from_min_max(
+            bar.min,
+            pos2(
+                if running { stop_rect.left() } else { send_rect.left() } - Space::Xs.pts(),
+                bar.max.y,
+            ),
+        );
         let prefs = self.settings();
         let waits = self.working();
         let folder = dir.as_ref().map(|dir| {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
-        let fetching = self.fetching();
+        let _fetching = self.fetching();
         let downloads = Harness::ALL.into_iter().filter(|harness| {
             !self.installed(*harness)
                 && harness.downloadable()
@@ -1139,7 +1222,8 @@ impl Thread {
                 )
             }))
             .collect();
-        let choosing = !begun && harnesses.len() > 1;
+        let choosing =
+            self.forking.is_none() && harnesses.iter().any(|(_, value)| *value != agent.pref());
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
         let key =
             (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
@@ -1158,11 +1242,6 @@ impl Thread {
         };
         let own = self.models.first().filter(|_| lockbook);
         let model = prefs.model.clone().or(own.map(|own| own.id.clone()));
-        let takes = |(_, effort): &&(&str, Option<&str>)| {
-            let running = self.models.iter().find(|m| Some(&m.id) == model.as_ref());
-            let taken = |m: &ModelInfo| m.efforts.iter().any(|e| Some(e.as_str()) == *effort);
-            !lockbook || effort.is_none() || running.is_some_and(taken)
-        };
         let codex = match agent {
             Agent::Runs(Harness::Codex) => self.codex_model(model.as_deref()),
             _ => None,
@@ -1173,19 +1252,27 @@ impl Thread {
             }
             _ => None,
         };
-        let efforts = match agent {
+        let model_efforts: &[String] = match agent {
+            Agent::Lockbook => self
+                .models
+                .iter()
+                .find(|m| Some(&m.id) == model.as_ref())
+                .map_or(&[], |m| m.efforts.as_slice()),
             Agent::Runs(Harness::Codex | Harness::Antigravity) => {
-                let effort = |effort: &String| (effort_label(effort), Some(effort.clone()));
-                [("Default".to_string(), None)]
-                    .into_iter()
-                    .chain(
-                        dynamic_model
-                            .into_iter()
-                            .flat_map(|m| m.efforts.iter().map(effort)),
-                    )
-                    .collect()
+                dynamic_model.map_or(&[], |m| m.efforts.as_slice())
             }
-            _ => options(&EFFORTS.iter().filter(takes).copied().collect::<Vec<_>>()),
+            Agent::Runs(Harness::ClaudeCode) => &[],
+        };
+        let efforts: Options = match agent {
+            Agent::Runs(Harness::ClaudeCode) => options(&EFFORTS),
+            _ => [("Default".to_string(), None)]
+                .into_iter()
+                .chain(
+                    model_efforts
+                        .iter()
+                        .map(|effort| (effort_label(effort), Some(effort.clone()))),
+                )
+                .collect(),
         };
         let (perm_choices, perm_tips): (&[_], &[_]) = match agent {
             Agent::Runs(Harness::Codex) => (&CODEX_PERMISSIONS, &CODEX_PERMISSION_TIPS),
@@ -1194,88 +1281,342 @@ impl Thread {
             }
             _ => (&PERMISSIONS, &PERMISSION_TIPS),
         };
-        let controls = |ui: &mut Ui| {
-            let mut picked = None;
-
-            if choosing {
-                let now = prefs.harness.as_deref();
-                let (resp, choice) = choose(ui, t, "Claude Code", &harnesses, now);
-                tip_text(ui.ctx(), &resp, "The agent that answers in this thread");
-                picked = picked.or(choice.map(Pick::Harness));
-            }
-
-            if let Some(fetching) = &fetching {
-                let ink = t.neutral_fg_secondary();
-                let resp = chip(ui, t, Some(phosphor::DOWNLOAD_SIMPLE), fetching, ink);
-                tip_text(ui.ctx(), &resp, "It's installed where its own installer puts it");
-            }
-
-            if !lockbook {
-                let ink = if folder.is_some() { t.neutral_fg_secondary() } else { t.accent() };
-                let label = folder.as_deref().unwrap_or("Choose folder");
-                let resp = chip(ui, t, Some(phosphor::FOLDER), label, ink);
-                let tip = match &dir {
-                    Some(dir) if begun => {
-                        format!("This thread's session works in {}", dir.display())
-                    }
-                    Some(dir) => format!("The session will work in {}", dir.display()),
-                    None => "The folder on this device that the session works in".to_string(),
-                };
-                tip_text(ui.ctx(), &resp, tip);
-                // a session stays in the folder it began in
-                if !begun && resp.clicked() {
-                    picked = Some(Pick::Folder);
-                }
-            }
-
-            if models.len() > 1 {
-                let (_, choice) = choose(ui, t, "Model", &models, model.as_deref());
-                picked = picked.or(choice.map(Pick::Model));
-            }
-            if efforts.len() > 1 {
-                let (_, choice) = choose(ui, t, "Thinking", &efforts, prefs.effort.as_deref());
-                picked = picked.or(choice.map(Pick::Effort));
-            }
-            if let Some(model) = codex.filter(|m| !m.service_tiers.is_empty()) {
-                let mut speeds = options(&[("Codex default", None), ("Standard", Some("default"))]);
-                speeds.extend(
-                    model
-                        .service_tiers
-                        .iter()
-                        .map(|t| (t.name.clone(), Some(t.id.clone()))),
-                );
-                let (resp, choice) = choose(ui, t, "Speed", &speeds, prefs.service_tier.as_deref());
-                tip_text(
-                    ui.ctx(),
-                    &resp,
-                    "Saved for future turns and new threads. Faster speeds can use more credits.",
-                );
-                picked = picked.or(choice.map(Pick::Speed));
-            }
-            if !lockbook {
-                let now = prefs.permission.as_deref();
-                let (resp, choice) = choose(ui, t, "Permissions", &options(perm_choices), now);
-                let tip = perm_tips
-                    .iter()
-                    .find(|(value, _)| *value == now)
-                    .map_or("", |(_, tip)| *tip);
-                let tip = match waits {
-                    true => format!("{tip}. A change takes hold once nothing is running"),
-                    false => tip.to_string(),
-                };
-                tip_text(ui.ctx(), &resp, tip);
-                picked = picked.or(choice.map(Pick::Permission));
-            }
-            picked
+        let permissions = (perm_choices, perm_tips);
+        let authorization_help = if lockbook {
+            "\nLockbook asks for access when it needs permission to work with your notes.".into()
+        } else {
+            let detail = permissions
+                .1
+                .iter()
+                .find(|(value, _)| *value == prefs.permission.as_deref())
+                .map_or("", |(_, tip)| *tip);
+            let pending =
+                if waits { "\nChanges take effect when current work finishes." } else { "" };
+            format!("\n{detail}{pending}")
         };
-        // Long folder and model names must not push the pickers over Stop or Send.
-        let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
+        let mut picked = None;
+        let model_label = models
+            .iter()
+            .find(|(_, value)| value.as_deref() == model.as_deref())
+            .map(|(name, _)| name.as_str())
+            .unwrap_or("Default");
+        let permission_label = permissions
+            .0
+            .iter()
+            .find(|(_, value)| *value == prefs.permission.as_deref())
+            .map_or("Default permissions", |(label, _)| *label);
+        ui.scope_builder(UiBuilder::new().max_rect(pickers), |ui| {
             ScrollArea::horizontal()
-                .id_salt(self.salt.with("thread_pickers"))
+                .id_salt(self.salt.with("thread_settings_bar"))
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                .max_height(TOOLBAR)
-                .show(ui, controls)
-                .inner
+                .max_height(SETTINGS_HEIGHT)
+                .show(ui, |ui| {
+                    let painter = ui.painter().clone();
+                    let text_width = |text: &str| {
+                        painter
+                            .layout_no_wrap(
+                                text.into(),
+                                FontId::proportional(COMPOSER_TEXT_SIZE),
+                                t.neutral_fg(),
+                            )
+                            .size()
+                            .x
+                    };
+                    // The OpenAI SVG includes clear space around the visible mark.
+                    let (logo_size, logo_inset) = match agent {
+                        Agent::Runs(Harness::Codex) => (22.0, 6.0),
+                        _ => (18.0, 0.0),
+                    };
+                    let label_gap = Space::Xs.pts();
+                    let meter_gap = label_gap + Space::Xxs.pts();
+                    let meter_width = 4.0;
+                    let model_name = painter.layout_no_wrap(
+                        model_label.into(),
+                        FontId::proportional(COMPOSER_TEXT_SIZE),
+                        t.neutral_fg(),
+                    );
+                    let model_width = model_name.size().x
+                        + (logo_size - 2.0 * logo_inset)
+                        + meter_width
+                        + 2.0 * SETTINGS_PAD
+                        + label_gap
+                        + meter_gap;
+                    let authorization_label =
+                        if lockbook { "Lockbook permissions" } else { permission_label };
+                    let folder_label = folder.as_deref().unwrap_or("Choose folder");
+                    let authorization_width = text_width(authorization_label)
+                        + if lockbook { 0.0 } else { text_width(folder_label) + 46.0 }
+                        + 2.0 * SETTINGS_PAD;
+                    let content_width = model_width + Space::Sm.pts() + authorization_width;
+                    let (pickers, _) = ui.allocate_exact_size(
+                        vec2(content_width.max(ui.available_width()), SETTINGS_HEIGHT),
+                        Sense::hover(),
+                    );
+                    let model_rect =
+                        Rect::from_min_size(pickers.min, vec2(model_width, SETTINGS_HEIGHT));
+                    let authorization_rect = Rect::from_min_max(
+                        pos2(pickers.right() - authorization_width, pickers.top()),
+                        pickers.max,
+                    );
+                    let model_resp =
+                        ui.interact(model_rect, self.salt.with("thread_model"), sense_click());
+                    let auth_resp = ui.interact(
+                        authorization_rect,
+                        self.salt.with("thread_authorization"),
+                        sense_click(),
+                    );
+                    for resp in [&model_resp, &auth_resp] {
+                        if resp.hovered() || context_menu::is_open(resp) {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                Radius::Control.corner(),
+                                t.wash_toward_neutral_fg(composer_fill, 0.035),
+                            );
+                        }
+                    }
+                    let logo_rect = Rect::from_center_size(
+                        pos2(
+                            model_rect.left() + SETTINGS_PAD + logo_size / 2.0 - logo_inset,
+                            model_rect.center().y,
+                        ),
+                        vec2(logo_size, logo_size),
+                    );
+                    paint_harness_logo(ui, t, logo_rect, agent);
+                    // Default is the empty track. Each explicit level adds one equal step.
+                    let level = prefs
+                        .effort
+                        .as_ref()
+                        .and_then(|selected| {
+                            efforts
+                                .iter()
+                                .position(|(_, value)| value.as_ref() == Some(selected))
+                        })
+                        .map_or(0.0, |index| index as f32 / (efforts.len() - 1) as f32);
+                    let meter = Rect::from_center_size(
+                        pos2(
+                            model_rect.right() - SETTINGS_PAD - meter_width / 2.0,
+                            model_rect.center().y,
+                        ),
+                        vec2(meter_width, 15.0),
+                    );
+                    ui.painter().rect_filled(meter, 2, t.neutral_bg_tertiary());
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            pos2(meter.left(), meter.bottom() - meter.height() * level),
+                            meter.max,
+                        ),
+                        2,
+                        t.neutral_fg_secondary(),
+                    );
+                    let model_name_pos = pos2(
+                        logo_rect.right() - logo_inset + label_gap,
+                        model_rect.center().y - model_name.size().y / 2.0,
+                    );
+                    ui.painter()
+                        .galley(model_name_pos, model_name, t.neutral_fg());
+                    let authorization_rect = authorization_rect.shrink2(vec2(SETTINGS_PAD, 0.0));
+                    let folder_width = text_width(folder_label) + 19.0;
+                    let folder_rect = Rect::from_min_max(
+                        pos2(authorization_rect.right() - folder_width, authorization_rect.top()),
+                        authorization_rect.max,
+                    );
+                    let folder_icon = ui.painter().layout_no_wrap(
+                        phosphor::FOLDER.into(),
+                        phosphor_font_id(14.0),
+                        t.neutral_fg_secondary(),
+                    );
+                    if !lockbook {
+                        ui.painter().galley(
+                            pos2(
+                                folder_rect.left(),
+                                folder_rect.center().y - folder_icon.size().y / 2.0,
+                            ),
+                            folder_icon,
+                            t.neutral_fg_secondary(),
+                        );
+                        toolbar_label(
+                            ui,
+                            folder_label,
+                            t.neutral_fg_secondary(),
+                            Rect::from_min_max(
+                                pos2(folder_rect.left() + 19.0, folder_rect.top()),
+                                folder_rect.max,
+                            ),
+                            false,
+                        );
+                    }
+                    let approval_rect = Rect::from_min_max(
+                        authorization_rect.min,
+                        pos2(
+                            if lockbook {
+                                authorization_rect.right()
+                            } else {
+                                folder_rect.left() - 19.0
+                            },
+                            authorization_rect.bottom(),
+                        ),
+                    );
+                    toolbar_label(
+                        ui,
+                        authorization_label,
+                        t.neutral_fg_secondary(),
+                        approval_rect,
+                        true,
+                    );
+                    if !lockbook {
+                        toolbar_label(
+                            ui,
+                            "in",
+                            t.neutral_fg_secondary(),
+                            Rect::from_min_max(
+                                pos2(folder_rect.left() - 17.0, folder_rect.top()),
+                                pos2(folder_rect.left() - Space::Xs.pts(), folder_rect.bottom()),
+                            ),
+                            false,
+                        );
+                    }
+                    tip_text(
+                        ui.ctx(),
+                        &model_resp,
+                        format!(
+                            "{} · {model_label} · Thinking: {}",
+                            agent.title(),
+                            prefs
+                                .effort
+                                .as_deref()
+                                .map(effort_label)
+                                .unwrap_or("Default".into())
+                        ),
+                    );
+                    tip_text(
+                        ui.ctx(),
+                        &auth_resp,
+                        format!(
+                            "{authorization_label}{}",
+                            dir.as_ref()
+                                .map(|dir| format!(" in {}", dir.display()))
+                                .unwrap_or_default()
+                        ) + &authorization_help,
+                    );
+                    let speed_options = || {
+                        let mut speeds =
+                            options(&[("Codex default", None), ("Standard", Some("default"))]);
+                        speeds.extend(codex.into_iter().flat_map(|model| {
+                            model
+                                .service_tiers
+                                .iter()
+                                .map(|tier| (tier.name.clone(), Some(tier.id.clone())))
+                        }));
+                        speeds
+                    };
+                    let model_pick =
+                        settings_menu(&model_resp, t, |menu, page, offset| match page {
+                            SettingsPage::Overview => {
+                                if choosing {
+                                    let label = if begun {
+                                        "Continue in a new thread…"
+                                    } else {
+                                        "Agent…"
+                                    };
+                                    menu.item(
+                                        phosphor::CARET_RIGHT,
+                                        label,
+                                        Pick::Browse(SettingsPage::Agent, 0),
+                                    );
+                                }
+                                if models.len() > 1
+                                    || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
+                                {
+                                    menu.item(
+                                        phosphor::CARET_RIGHT,
+                                        "Model…",
+                                        Pick::Browse(SettingsPage::Model, 0),
+                                    );
+                                }
+                                if efforts.len() > 1 {
+                                    menu.item(
+                                        phosphor::CARET_RIGHT,
+                                        "Thinking…",
+                                        Pick::Browse(SettingsPage::Thinking, 0),
+                                    );
+                                }
+                                if codex.is_some_and(|model| !model.service_tiers.is_empty()) {
+                                    menu.item(
+                                        phosphor::CARET_RIGHT,
+                                        "Speed…",
+                                        Pick::Browse(SettingsPage::Speed, 0),
+                                    );
+                                }
+                            }
+                            SettingsPage::Agent => {
+                                let mut agents = harnesses.clone();
+                                if begun {
+                                    agents.retain(|(_, value)| *value != agent.pref());
+                                    for (label, _) in &mut agents {
+                                        *label = format!("Continue with {label}");
+                                    }
+                                }
+                                setting_options(
+                                    menu,
+                                    page,
+                                    offset,
+                                    &agents,
+                                    agent.pref().as_deref(),
+                                    Pick::Harness,
+                                );
+                            }
+                            SettingsPage::Model => setting_options(
+                                menu,
+                                page,
+                                offset,
+                                &models,
+                                model.as_deref(),
+                                Pick::Model,
+                            ),
+                            SettingsPage::Thinking => setting_options(
+                                menu,
+                                page,
+                                offset,
+                                &efforts,
+                                prefs.effort.as_deref(),
+                                Pick::Effort,
+                            ),
+                            SettingsPage::Speed => setting_options(
+                                menu,
+                                page,
+                                offset,
+                                &speed_options(),
+                                prefs.service_tier.as_deref(),
+                                Pick::Speed,
+                            ),
+                            SettingsPage::Permissions => {}
+                        });
+                    let authorization_pick = settings_menu(&auth_resp, t, |menu, page, offset| {
+                        if lockbook {
+                            return;
+                        }
+                        if matches!(page, SettingsPage::Permissions) {
+                            setting_options(
+                                menu,
+                                page,
+                                offset,
+                                &options(permissions.0),
+                                prefs.permission.as_deref(),
+                                Pick::Permission,
+                            );
+                        } else {
+                            menu.item(
+                                phosphor::CARET_RIGHT,
+                                "Permissions…",
+                                Pick::Browse(SettingsPage::Permissions, 0),
+                            );
+                            if !begun {
+                                menu.item(phosphor::FOLDER, "Choose folder…", Pick::Folder);
+                            }
+                        }
+                    });
+                    picked = model_pick.or(authorization_pick);
+                });
         });
         let fetch = |value: &str| {
             let id = value.strip_prefix(DOWNLOAD)?;
@@ -1294,7 +1635,11 @@ impl Thread {
             }
             Some(Pick::Harness(harness)) => {
                 let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
-                self.set_prefs(fresh);
+                if begun {
+                    self.fork(Some(fresh));
+                } else if fresh.harness != agent.pref() {
+                    self.set_prefs(fresh);
+                }
             }
             Some(Pick::Folder) => self.pick_folder(),
             Some(Pick::Permission(permission)) => {
@@ -1319,7 +1664,7 @@ impl Thread {
             Some(Pick::Speed(service_tier)) => {
                 self.set_prefs(ThreadPrefs { service_tier, ..prefs })
             }
-            None => {}
+            Some(Pick::Browse(..)) | None => {}
         }
 
         if (send_key || send_resp.clicked()) && can_send && signing {
@@ -1330,9 +1675,7 @@ impl Thread {
             if can_send {
                 self.error = None;
                 let text = message(self.draft());
-                if keying || self.editing.is_none() {
-                    self.composer.set_text("");
-                }
+                self.composer.set_text("");
                 match keying {
                     true => {
                         self.keyless = false;
@@ -1341,7 +1684,7 @@ impl Thread {
                     }
                     false => self.send(text),
                 }
-            } else if typed {
+            } else if typed && self.editing.is_none() {
                 self.error = Some("Choose a folder for turns to run in.".into());
             }
         }
@@ -1353,7 +1696,7 @@ impl Thread {
     /// and the way to continue from here.
     fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
         paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
-        let inner = rect.shrink2(vec2(BOX_PAD, Space::Sm.pts()));
+        let inner = rect.shrink2(vec2(14.0, Space::Sm.pts()));
 
         let label = if self.forking.is_some() { "Forking…" } else { "Fork to continue here" };
         let ink = t.neutral_bg();
@@ -1374,7 +1717,7 @@ impl Thread {
             "Begins a new thread on this device, whose agent starts from a record of this one",
         );
         if resp.clicked() {
-            self.fork();
+            self.fork(None);
         }
 
         let whose = format!("This session is on {by}'s {device}.");
@@ -1388,22 +1731,132 @@ impl Thread {
     }
 }
 
-fn choose(
-    ui: &mut Ui, t: &Theme, title: &str, options: &Options, now: Option<&str>,
-) -> (Response, Option<Option<String>>) {
-    let chosen = options.iter().find(|(_, value)| value.as_deref() == now);
-    let chosen = chosen.filter(|(_, value)| value.is_some());
-    let label = chosen.map_or(title, |(label, _)| label);
-    let resp = chip(ui, t, None, label, t.neutral_fg_secondary());
-    let choice = context_menu::show_click(&resp, t, |entries| {
-        for (label, value) in options {
-            match value.as_deref() == now {
-                true => entries.item(phosphor::CHECK, label, value.clone()),
-                false => entries.item_plain(label, value.clone()),
-            }
-        }
+fn toolbar_label(ui: &Ui, text: &str, color: Color32, rect: Rect, right_aligned: bool) {
+    let label =
+        ui.painter()
+            .layout_no_wrap(text.into(), FontId::proportional(COMPOSER_TEXT_SIZE), color);
+    let x = if right_aligned { rect.right() - label.size().x } else { rect.left() };
+    let y = rect.center().y - label.size().y / 2.0;
+    ui.painter().galley(pos2(x, y), label, color);
+}
+
+fn paint_harness_logo(ui: &Ui, t: &Theme, rect: Rect, agent: Agent) {
+    let (name, svg): (&str, &[u8]) = match agent {
+        Agent::Runs(Harness::ClaudeCode) => (
+            "claude",
+            include_bytes!("../../../../../../public-site/static/android/brands/claude-code.svg"),
+        ),
+        Agent::Runs(Harness::Codex) => (
+            "openai",
+            include_bytes!("../../../../../../public-site/static/android/brands/openai.svg"),
+        ),
+        Agent::Runs(Harness::Antigravity) => (
+            "antigravity",
+            include_bytes!("../../../../../../public-site/static/android/brands/antigravity.svg"),
+        ),
+        Agent::Lockbook => ("lockbook", include_bytes!("../../../../../../docs/graphics/logo.svg")),
+    };
+    let id = Id::unique(("thread_harness_logo", name));
+    let texture = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<egui::TextureHandle>(id));
+    let texture = texture.or_else(|| {
+        let tree = resvg::usvg::Tree::from_data(svg, &Default::default()).ok()?;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(64, 64)?;
+        let scale = 64.0 / tree.size().width().max(tree.size().height());
+        let transform = resvg::usvg::Transform::from_translate(
+            (64.0 - tree.size().width() * scale) / 2.0,
+            (64.0 - tree.size().height() * scale) / 2.0,
+        )
+        .pre_scale(scale, scale);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        // Use the SVG's silhouette so every harness follows the active theme.
+        let pixels = pixmap
+            .data()
+            .chunks_exact(4)
+            .map(|pixel| Color32::from_white_alpha(pixel[3]))
+            .collect();
+        let texture = ui.ctx().load_texture(
+            name,
+            egui::ColorImage::new([64, 64], pixels),
+            Default::default(),
+        );
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, texture.clone()));
+        Some(texture)
     });
-    (resp, choice)
+    if let Some(texture) = texture {
+        ui.painter().image(
+            texture.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            t.neutral_fg(),
+        );
+    }
+}
+
+fn message_fill(t: &Theme) -> Color32 {
+    t.neutral_bg_secondary().lerp_to_gamma(t.accent_bg(), 0.24)
+}
+
+fn settings_menu(
+    response: &Response, theme: &Theme,
+    build: impl FnOnce(&mut context_menu::Entries<Pick>, SettingsPage, usize),
+) -> Option<Pick> {
+    let id = response.id.with("settings_page");
+    let (page, offset) = if context_menu::is_open(response) {
+        response
+            .ctx
+            .data_mut(|data| data.get_temp(id))
+            .unwrap_or((SettingsPage::Overview, 0))
+    } else {
+        response
+            .ctx
+            .data_mut(|data| data.remove::<(SettingsPage, usize)>(id));
+        (SettingsPage::Overview, 0)
+    };
+    let choice = context_menu::show_above(
+        response,
+        theme,
+        theme.neutral_bg_secondary(),
+        |menu| build(menu, page, offset),
+        |choice| matches!(choice, Pick::Browse(..)),
+    );
+    if let Some(Pick::Browse(page, offset)) = choice {
+        response
+            .ctx
+            .data_mut(|data| data.insert_temp(id, (page, offset)));
+        return None;
+    }
+    choice
+}
+
+fn setting_options(
+    menu: &mut context_menu::Entries<Pick>, page: SettingsPage, offset: usize, options: &Options,
+    selected: Option<&str>, pick: impl Fn(Option<String>) -> Pick,
+) {
+    // Leave room for Back and both pagination controls on a middle page.
+    let page_size = if options.len() <= 6 { 6 } else { 4 };
+    menu.item(phosphor::ARROW_LEFT, "Back", Pick::Browse(SettingsPage::Overview, 0));
+    menu.separator();
+    for (label, value) in options.iter().skip(offset).take(page_size) {
+        let choice = pick(value.clone());
+        if value.as_deref() == selected {
+            menu.item(phosphor::CHECK, label, choice);
+        } else {
+            menu.item_plain(label, choice);
+        }
+    }
+    if offset > 0 {
+        menu.item(
+            phosphor::ARROW_LEFT,
+            "Previous choices",
+            Pick::Browse(page, offset.saturating_sub(page_size)),
+        );
+    }
+    if offset + page_size < options.len() {
+        menu.item(phosphor::ARROW_RIGHT, "More choices", Pick::Browse(page, offset + page_size));
+    }
 }
 
 fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
@@ -1411,38 +1864,35 @@ fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A picker in the message box: what's chosen, and a caret.
-fn chip(ui: &mut Ui, t: &Theme, icon: Option<&'static str>, label: &str, ink: Color32) -> Response {
-    let pad = Space::Sm.pts();
-    let gap = Space::Xs.pts();
-    let label: String = match label.chars().count() > 28 {
-        true => label.chars().take(27).chain(['…']).collect(),
-        false => label.to_string(),
-    };
-    let painter = ui.painter().clone();
-    let icon = icon.map(|icon| painter.layout_no_wrap(icon.into(), phosphor_font_id(14.0), ink));
-    let text = painter.layout_no_wrap(label, FontId::proportional(TRACE_SIZE), ink);
-    let caret = painter.layout_no_wrap(phosphor::CARET_DOWN.into(), phosphor_font_id(10.0), ink);
-    let lead = icon.as_ref().map_or(0.0, |icon| icon.size().x + gap);
-    let width = pad + lead + text.size().x + gap + caret.size().x + pad;
+fn copy_message(
+    ui: &Ui, t: &Theme, id: Id, button: Rect, message: Rect, text: &str, tooltip: &str,
+) {
+    use crate::style::button::COPY_FEEDBACK_SECS;
 
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, TOOLBAR), sense_click());
-    if resp.hovered() || context_menu::is_open(&resp) {
-        painter.rect_filled(rect, Radius::Control.corner(), t.neutral_bg_secondary());
+    let now = ui.input(|i| i.time);
+    let copied = ui
+        .ctx()
+        .data(|data| data.get_temp::<f64>(id))
+        .is_some_and(|until| now < until);
+    if !copied && !ui.rect_contains_pointer(message.union(button)) {
+        return;
     }
-    let mut x = rect.left() + pad;
-    let mut put = |galley: std::sync::Arc<egui::Galley>, after: f32| {
-        let top = rect.center().y - galley.size().y / 2.0;
-        let width = galley.size().x;
-        painter.galley(pos2(x, top), galley, ink);
-        x += width + after;
-    };
-    if let Some(icon) = icon {
-        put(icon, gap);
+    let resp = hand(ui, button, id);
+    let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
+    let glyph = if copied { phosphor::CHECK } else { phosphor::COPY };
+    let glyph = ui
+        .painter()
+        .layout_no_wrap(glyph.into(), phosphor_font_id(14.0), ink);
+    ui.painter()
+        .galley(pos2(button.left(), button.center().y - glyph.size().y / 2.0), glyph, ink);
+    tip_text(ui.ctx(), &resp, if copied { "Copied" } else { tooltip });
+    if resp.clicked() {
+        ui.ctx().copy_text(text.to_owned());
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, now + COPY_FEEDBACK_SECS));
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(COPY_FEEDBACK_SECS));
     }
-    put(text, gap);
-    put(caret, 0.0);
-    resp
 }
 
 /// What drawing one turn takes besides the turn.
@@ -1458,10 +1908,11 @@ struct Turn<'a> {
     salt: Id,
     agent: Agent,
     latest: bool,
+    show_sender: bool,
     queued: bool,
     next_up: bool,
     editable: bool,
-    editing: bool,
+    forkable: bool,
     asked: &'a Cell<Option<Ask>>,
 }
 
@@ -1488,11 +1939,15 @@ enum Ask {
     SendNow,
     Unsend(Uuid),
     Edit(Uuid),
+    Fork(Uuid, bool),
 }
 
 impl Turn<'_> {
     /// Draws the turn from `top` down and returns where it ends.
-    fn show(&self, ui: &mut Ui, row: &mut Row, top: f32, areas: &mut Vec<TextBufferArea>) -> f32 {
+    fn show(
+        &self, ui: &mut Ui, row: &mut Row, top: f32, areas: &mut Vec<TextBufferArea>,
+        edit: Option<&mut InlineEdit>,
+    ) -> f32 {
         let (t, lay) = (self.t, self.lay);
         let view = &row.view;
         let dim = t.neutral_fg_secondary();
@@ -1501,7 +1956,7 @@ impl Turn<'_> {
 
         y = match view.from_task {
             true => self.notice(ui, view, y),
-            false => self.message(ui, view, &mut row.prompt, y, areas),
+            false => self.message(ui, view, &mut row.prompt, y, areas, edit),
         };
         if matches!(self.state, State::Sent | State::Sending) {
             return y - Space::Sm.pts();
@@ -1575,28 +2030,6 @@ impl Turn<'_> {
             ui.painter().galley(at, caret, dim);
         }
         header.paint(ui.painter(), header_at);
-        if view.ended.is_some() && !view.answer.trim().is_empty() {
-            let center = pos2(lay.left + lay.width - 11.0, header_rect.center().y);
-            let button = Rect::from_center_size(center, vec2(22.0, 22.0));
-            let resp = hand(ui, button, self.salt.with("copy"));
-            let at = ui.input(|i| i.time);
-            let copied = at < row.copied;
-            if copied || ui.rect_contains_pointer(row.area) {
-                let ink = if resp.hovered() { t.neutral_fg() } else { dim };
-                let glyph = if copied { phosphor::CHECK } else { phosphor::COPY };
-                let glyph = ui
-                    .painter()
-                    .layout_no_wrap(glyph.into(), phosphor_font_id(14.0), ink);
-                ui.painter()
-                    .galley(button.center() - glyph.size() / 2.0, glyph, ink);
-            }
-            tip_text(ui.ctx(), &resp, if copied { "Copied" } else { "Copy the answer" });
-            if resp.clicked() {
-                ui.ctx().copy_text(view.answer.clone());
-                row.copied = at + 1.2;
-                ui.ctx().request_repaint_after_secs(1.2);
-            }
-        }
         y = header_rect.bottom() + Space::Sm.pts();
 
         row.trace = Rect::NOTHING;
@@ -1694,6 +2127,33 @@ impl Turn<'_> {
                 reader.show(ui, rect, id);
             }
             y = rect.bottom();
+            if view.ended.is_some() {
+                let copy = Rect::from_min_size(
+                    pos2(rect.left(), y + MESSAGE_ACTION_GAP),
+                    egui::Vec2::splat(MESSAGE_ACTION_SIZE),
+                );
+                let fork = copy.translate(vec2(MESSAGE_ACTION_SIZE, 0.0));
+                let hover = rect.union(fork);
+                copy_message(
+                    ui,
+                    t,
+                    self.salt.with("copy_answer"),
+                    copy,
+                    hover,
+                    answer,
+                    "Copy the answer",
+                );
+                if self.forkable && ui.rect_contains_pointer(hover) {
+                    self.message_action(
+                        ui,
+                        fork,
+                        phosphor::FLOW_ARROW,
+                        "Fork through this reply",
+                        Ask::Fork(view.id, true),
+                    );
+                }
+                y = copy.bottom();
+            }
         }
 
         let detail = view.ended.as_ref().and_then(|end| end.detail.as_deref());
@@ -1710,45 +2170,48 @@ impl Turn<'_> {
         y
     }
 
+    fn message_action(&self, ui: &Ui, button: Rect, icon: &'static str, tip: &str, ask: Ask) {
+        let resp = hand(ui, button, self.salt.with(tip));
+        let ink = if resp.hovered() { self.t.neutral_fg() } else { self.t.neutral_fg_secondary() };
+        let glyph = ui
+            .painter()
+            .layout_no_wrap(icon.into(), phosphor_font_id(14.0), ink);
+        ui.painter().galley(
+            pos2(button.left(), button.center().y - glyph.size().y / 2.0),
+            glyph,
+            ink,
+        );
+        tip_text(ui.ctx(), &resp, tip);
+        if resp.clicked() {
+            self.asked.set(Some(ask));
+        }
+    }
+
     fn message(
         &self, ui: &mut Ui, view: &TurnView, rich: &mut MdLabel, top: f32,
-        areas: &mut Vec<TextBufferArea>,
+        areas: &mut Vec<TextBufferArea>, edit: Option<&mut InlineEdit>,
     ) -> f32 {
         let (t, lay) = (self.t, self.lay);
         let (ink, dim) = (t.neutral_fg(), t.neutral_fg_secondary());
         let mut y = top;
 
-        let name = GlyphonLabel::new_rich(vec![(view.by.as_str(), true)], ink)
-            .font_size(TRACE_SIZE)
-            .max_width(if lay.narrow { lay.width * 0.6 } else { GUTTER })
-            .text_overflow(TextOverflow::EndEllipsis)
-            .build(ui.ctx());
-        let stamp = GlyphonLabel::new(&clock(view.started), dim)
-            .font_size(STAMP_SIZE)
-            .build(ui.ctx());
-        let (name_size, stamp_size) = (name.size, stamp.size);
-        let line = PROMPT_SIZE * 1.4;
-        let (name_at, stamp_at) = match lay.narrow {
-            true => (
-                pos2(lay.left, y),
-                pos2(
-                    lay.left + name_size.x + Space::Sm.pts(),
-                    y + name_size.y - stamp_size.y - 1.0,
-                ),
-            ),
-            false => {
-                let name_top = y + PLATE_PAD.y + (line - name_size.y) / 2.0;
-                (
-                    pos2(lay.left - GAP - name_size.x, name_top),
-                    pos2(lay.left - GAP - stamp_size.x, name_top + name_size.y + 1.0),
-                )
-            }
-        };
-        if lay.narrow {
-            y += name_size.y + Space::Xs.pts();
+        let right = lay.left + lay.width;
+        let max_width = lay.width * 0.6;
+        if self.show_sender {
+            let name = GlyphonLabel::new_rich(vec![(view.by.as_str(), true)], ink)
+                .font_size(TRACE_SIZE)
+                .max_width(max_width)
+                .text_overflow(TextOverflow::EndEllipsis)
+                .build(ui.ctx());
+            let at = pos2(right - name.size.x, y);
+            y += name.size.y + Space::Xs.pts();
+            name.paint(ui.painter(), at);
         }
 
-        let inner = lay.width - 2.0 * PLATE_PAD.x;
+        let inner = max_width - 2.0 * PLATE_PAD.x;
+        if let Some(edit) = edit {
+            return self.edit_bubble(ui, edit, pos2(right - max_width, y), max_width);
+        }
         let (size, plain) = match marked(&view.prompt) {
             true => {
                 let height = rich.height(&view.prompt, inner);
@@ -1767,41 +2230,18 @@ impl Turn<'_> {
                 (prompt.size, Some(prompt))
             }
         };
-        let plate = Rect::from_min_size(pos2(lay.left, y), size + 2.0 * PLATE_PAD);
-        let name_rect = Rect::from_min_size(name_at, name_size);
-        let hit = ui.interact(plate.union(name_rect), self.salt.with("message"), Sense::hover());
-        ui.painter()
-            .rect_filled(plate, Radius::Surface.corner(), t.neutral_bg_secondary());
-        if self.editing {
-            ui.painter().rect_stroke(
-                plate,
-                Radius::Surface.corner(),
-                egui::Stroke::new(1.0, t.accent()),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let pencil = Rect::from_center_size(
-            pos2(plate.right() + Space::Sm.pts() + 10.0, plate.center().y),
-            vec2(22.0, 22.0),
+        let action_width = MESSAGE_ACTION_SIZE
+            * (1 + usize::from(self.forkable) + usize::from(self.editable)) as f32;
+        let plate_size = vec2(
+            (size.x + 2.0 * PLATE_PAD.x)
+                .max(action_width)
+                .min(max_width),
+            size.y + 2.0 * PLATE_PAD.y,
         );
-        let near = plate.union(name_rect).union(pencil);
-        if self.editable && plate.right() + 36.0 < lay.left + lay.width + 40.0 {
-            let resp = hand(ui, pencil, self.salt.with("edit"));
-            if ui.rect_contains_pointer(near) {
-                let ink = if resp.hovered() { t.neutral_fg() } else { dim };
-                let glyph = ui.painter().layout_no_wrap(
-                    phosphor::PENCIL.into(),
-                    phosphor_font_id(14.0),
-                    ink,
-                );
-                ui.painter()
-                    .galley(pencil.center() - glyph.size() / 2.0, glyph, ink);
-            }
-            tip_text(ui.ctx(), &resp, "Edit this message and go on from here");
-            if resp.clicked() {
-                self.asked.set(Some(Ask::Edit(view.id)));
-            }
-        }
+        let plate = Rect::from_min_size(pos2(right - plate_size.x, y), plate_size);
+        let hit = ui.interact(plate, self.salt.with("message"), Sense::hover());
+        ui.painter()
+            .rect_filled(plate, Radius::Surface.corner(), message_fill(t));
         match plain {
             Some(prompt) => prompt.paint(ui.painter(), plate.min + PLATE_PAD),
             None if ui.is_rect_visible(plate) => {
@@ -1811,17 +2251,6 @@ impl Turn<'_> {
                 areas.extend(text);
             }
             None => {}
-        }
-        name.paint(ui.painter(), name_at);
-        stamp.paint(ui.painter(), stamp_at);
-        if self.state == State::Running {
-            let center = match lay.narrow {
-                true => {
-                    pos2(stamp_at.x + stamp_size.x + Space::Sm.pts() + 6.0, name_rect.center().y)
-                }
-                false => pos2(name_rect.left() - Space::Sm.pts() - 6.0, name_rect.center().y),
-            };
-            spinner(ui, t, center);
         }
         self.card(ui, &hit, plate, view);
         y = plate.bottom();
@@ -1839,13 +2268,21 @@ impl Turn<'_> {
             (_, Some(_)) if self.latest => Some("Delivered"),
             _ => None,
         };
+        let copy = Rect::from_min_size(
+            pos2(plate.left(), y + MESSAGE_ACTION_GAP),
+            egui::Vec2::splat(MESSAGE_ACTION_SIZE),
+        );
+        let fork = copy.translate(vec2(MESSAGE_ACTION_SIZE, 0.0));
+        let pencil =
+            fork.translate(vec2(if self.forkable { MESSAGE_ACTION_SIZE } else { 0.0 }, 0.0));
+        let actions = Rect::from_min_size(copy.min, vec2(action_width, MESSAGE_ACTION_SIZE));
+        let mut hover = plate.union(actions);
+        let mut footer_bottom = copy.bottom();
         if let Some(status) = status {
             let label = GlyphonLabel::new(status, dim)
                 .font_size(STAMP_SIZE)
                 .build(ui.ctx());
             let height = label.size.y;
-            let mut x = lay.left + PLATE_PAD.x + label.size.x;
-            label.paint(ui.painter(), pos2(lay.left + PLATE_PAD.x, y + Space::Xxs.pts()));
             let asks = [
                 (
                     self.next_up,
@@ -1856,6 +2293,29 @@ impl Turn<'_> {
                 (true, "Remove", "Take this message back", Ask::Unsend(view.id)),
             ];
             let held = self.queued && self.agent != Agent::Runs(Harness::Codex);
+            let actions_width: f32 = asks
+                .iter()
+                .filter(|(show, ..)| held && *show)
+                .map(|(_, text, _, _)| {
+                    GlyphonLabel::new(&format!(" · {text}"), dim)
+                        .font_size(STAMP_SIZE)
+                        .build(ui.ctx())
+                        .size
+                        .x
+                })
+                .sum();
+            let status_width = label.size.x + actions_width;
+            let beside = actions.right() + Space::Xs.pts();
+            let (left, footer_y) = if beside + status_width <= right {
+                (beside, copy.center().y - height / 2.0)
+            } else {
+                (plate.left().min((right - status_width).max(lay.left)), copy.bottom())
+            };
+            let status_rect = Rect::from_min_size(pos2(left, footer_y), vec2(status_width, height));
+            hover = hover.union(status_rect);
+            footer_bottom = footer_bottom.max(status_rect.bottom());
+            let mut x = left + label.size.x;
+            label.paint(ui.painter(), pos2(left, footer_y));
             for (at, (_, text, tip, ask)) in asks
                 .into_iter()
                 .enumerate()
@@ -1865,12 +2325,12 @@ impl Turn<'_> {
                     .font_size(STAMP_SIZE)
                     .build(ui.ctx());
                 let dot_wide = dot.size.x;
-                dot.paint(ui.painter(), pos2(x, y + Space::Xxs.pts()));
+                dot.paint(ui.painter(), pos2(x, footer_y));
                 x += dot_wide;
                 let measure = GlyphonLabel::new(text, dim)
                     .font_size(STAMP_SIZE)
                     .build(ui.ctx());
-                let rect = Rect::from_min_size(pos2(x, y + Space::Xxs.pts()), measure.size);
+                let rect = Rect::from_min_size(pos2(x, footer_y), measure.size);
                 let resp = hand(ui, rect, self.salt.with(("ask", at)));
                 let ink = if resp.hovered() { t.neutral_fg() } else { t.accent() };
                 GlyphonLabel::new(text, ink)
@@ -1883,9 +2343,59 @@ impl Turn<'_> {
                 }
                 x = rect.right();
             }
-            y += Space::Xxs.pts() + height;
         }
-        y + Space::Sm.pts()
+        if ui.rect_contains_pointer(hover) {
+            if self.forkable {
+                self.message_action(
+                    ui,
+                    fork,
+                    phosphor::FLOW_ARROW,
+                    "Fork through this message",
+                    Ask::Fork(view.id, false),
+                );
+            }
+            if self.editable {
+                self.message_action(
+                    ui,
+                    pencil,
+                    phosphor::PENCIL,
+                    "Edit this message",
+                    Ask::Edit(view.id),
+                );
+            }
+        }
+        copy_message(
+            ui,
+            t,
+            self.salt.with("copy_prompt"),
+            copy,
+            hover,
+            &view.prompt,
+            "Copy the message",
+        );
+        footer_bottom + Space::Sm.pts()
+    }
+
+    fn edit_bubble(&self, ui: &mut Ui, edit: &mut InlineEdit, origin: Pos2, width: f32) -> f32 {
+        let inner = width - 2.0 * PLATE_PAD.x;
+        let height = edit
+            .field
+            .measure_height(inner)
+            .clamp(edit.field.row_height(), BOX_TEXT_MAX);
+        edit.rect = Rect::from_min_size(origin + PLATE_PAD, vec2(inner, height));
+        let plate = Rect::from_min_size(origin, vec2(width, height + 2.0 * PLATE_PAD.y));
+        ui.painter().rect(
+            plate,
+            Radius::Surface.corner(),
+            message_fill(self.t),
+            Stroke::new(1.0, self.t.accent()),
+            egui::StrokeKind::Inside,
+        );
+        let editor = self.salt.with("edit_prompt");
+        edit.field.show(ui, edit.rect, editor);
+        edit.field.show_completions(ui);
+
+        plate.bottom() + Space::Sm.pts()
     }
 
     fn notice(&self, ui: &mut Ui, view: &TurnView, top: f32) -> f32 {
@@ -2110,17 +2620,20 @@ fn effort_label(effort: &str) -> String {
 
 /// A ring with a quarter of it turning.
 fn spinner(ui: &Ui, t: &Theme, center: Pos2) {
+    paint_spinner(ui, center, t.neutral_bg_tertiary(), t.fg().get_color(Palette::Yellow));
+}
+
+fn paint_spinner(ui: &Ui, center: Pos2, track: Color32, ink: Color32) {
     const RADIUS: f32 = 5.5;
     let turn = ui.input(|i| i.time).fract() as f32 * TAU;
     ui.painter()
-        .circle_stroke(center, RADIUS, Stroke::new(1.5, t.neutral_bg_tertiary()));
+        .circle_stroke(center, RADIUS, Stroke::new(1.5, track));
     let arc = (0..=8).map(|step| {
         let angle = turn + step as f32 / 8.0 * FRAC_PI_2;
         center + RADIUS * vec2(angle.cos(), angle.sin())
     });
-    let hue = t.fg().get_color(Palette::Yellow);
     ui.painter()
-        .add(Shape::line(arc.collect(), Stroke::new(1.5, hue)));
+        .add(Shape::line(arc.collect(), Stroke::new(1.5, ink)));
 }
 
 /// A moment as a clock shows it, with the day where that isn't today.

@@ -90,11 +90,10 @@ pub struct Thread {
     reviewing: Option<String>,
     pub composer: MdEdit,
     text_rect: Rect,
-    reported: (usize, u64),
-    editing: Option<Uuid>,
+    reported: (egui::Id, usize, u64),
+    editing: Option<InlineEdit>,
     sending: Vec<Row>,
     recalled: Option<usize>,
-    aside: Option<String>,
     jump: bool,
     seek: Option<(Uuid, u64)>,
     detent: Option<f32>,
@@ -117,6 +116,12 @@ pub struct Thread {
     following: bool,
 }
 
+struct InlineEdit {
+    turn: Uuid,
+    field: MdEdit,
+    rect: Rect,
+}
+
 struct Row {
     view: TurnView,
     prompt: MdLabel,
@@ -125,7 +130,6 @@ struct Row {
     fold: Fold,
     opened: HashSet<String>,
     area: Rect,
-    copied: f64,
     /// Where the open trace drew last frame.
     trace: Rect,
 }
@@ -280,11 +284,14 @@ fn wire(
     renderer.image_cap = Some(cap);
 }
 
+const COMPOSER_TEXT_SIZE: f32 = 15.0;
+
 type Offered = (Option<Vec<ModelInfo>>, bool, Option<String>);
 
 impl Thread {
     pub fn new(bytes: &[u8], id: Uuid, res: &TabResources, embedded: bool) -> Self {
         let mut composer = MdEdit::empty(res.ctx.clone());
+        composer.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
         wire(&mut composer.renderer, &res.files, &res.images, id, COMPOSER_IMAGE);
         composer.file_id = id;
 
@@ -335,11 +342,10 @@ impl Thread {
             reviewing: None,
             composer,
             text_rect: Rect::NOTHING,
-            reported: (0, 0),
+            reported: (Id::NULL, 0, 0),
             editing: None,
             sending: Vec::new(),
             recalled: None,
-            aside: None,
             jump: false,
             seek: None,
             detent: None,
@@ -459,7 +465,6 @@ impl Thread {
             fold: Fold::default(),
             opened: HashSet::new(),
             area: Rect::NOTHING,
-            copied: 0.0,
             trace: Rect::NOTHING,
         }
     }
@@ -511,6 +516,10 @@ impl Thread {
     }
 
     fn send(&mut self, text: String) {
+        self.send_replacing(text, None);
+    }
+
+    fn send_replacing(&mut self, text: String, replaced: Option<Uuid>) {
         self.error = None;
         if !self.lockbook() && self.dir().is_none() {
             self.error = Some("Choose a folder for turns to run in.".into());
@@ -532,10 +541,6 @@ impl Thread {
         self.sending.push(echo);
         self.recalled = None;
         self.jump = true;
-        if self.editing.is_some() {
-            let draft = self.aside.take().unwrap_or_default();
-            self.write(&draft);
-        }
         let command = Command::Send {
             prompt: text,
             model: prefs.model,
@@ -543,9 +548,7 @@ impl Thread {
             service_tier: prefs.service_tier,
             permission_mode: prefs.permission,
         };
-        let commands: Vec<Command> = self
-            .editing
-            .take()
+        let commands: Vec<Command> = replaced
             .map(Command::Rewind)
             .into_iter()
             .chain([command])
@@ -562,23 +565,60 @@ impl Thread {
         }
     }
 
+    fn can_edit_messages(&self, now: i64) -> bool {
+        self.sending.is_empty()
+            && !matches!(self.host(), Host::Elsewhere { .. })
+            && self
+                .rows
+                .iter()
+                .all(|row| matches!(self.state(&row.view, now), State::Ended(_)))
+    }
+
     fn edit(&mut self, turn: Uuid) {
         let Some(row) = self.rows.iter().find(|row| row.view.id == turn) else { return };
-        let prompt = row.view.prompt.clone();
-        if self.editing.is_none() {
-            self.aside = Some(self.draft().to_string());
+        let mut field = MdEdit::empty(self.ctx.clone());
+        field.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
+        field.renderer.spell_check = self.composer.renderer.spell_check;
+        wire(&mut field.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE);
+        field.file_id = self.id;
+        field.set_text(&row.view.prompt);
+        let end = field.renderer.buffer.current.segs.last_cursor_position();
+        field.renderer.buffer.current.selection = (end, end);
+        self.editing = Some(InlineEdit { turn, field, rect: Rect::NOTHING });
+        self.ctx
+            .memory_mut(|m| m.request_focus(self.salt.with(turn).with("edit_prompt")));
+    }
+
+    fn save_edit(&mut self) {
+        let Some(edit) = self.editing.as_ref() else { return };
+        if !self.can_edit_messages(chrono::Local::now().timestamp_millis()) {
+            return;
         }
-        self.write(&prompt);
-        self.editing = Some(turn);
-        self.recalled = None;
-        let composer = self.salt.with("thread_composer");
-        self.ctx.memory_mut(|m| m.request_focus(composer));
+        let text = message(&edit.field.renderer.buffer.current.text);
+        if text.trim().is_empty() {
+            return;
+        }
+        let turn = edit.turn;
+        let Some(row) = self.rows.iter().find(|row| row.view.id == turn) else {
+            self.keep();
+            return;
+        };
+        let changed = text != row.view.prompt;
+        self.keep();
+        if changed {
+            self.send_replacing(text, Some(turn));
+        }
     }
 
     fn keep(&mut self) {
-        self.editing = None;
-        let draft = self.aside.take().unwrap_or_default();
-        self.write(&draft);
+        if let Some(edit) = self.editing.take() {
+            let editor = self.salt.with(edit.turn).with("edit_prompt");
+            self.ctx.memory_mut(|m| {
+                if m.has_focus(editor) {
+                    m.request_focus(self.salt.with("thread_composer"));
+                }
+            });
+        }
     }
 
     fn recover(&mut self) {
@@ -950,7 +990,16 @@ impl Thread {
     }
 
     pub fn focused_field(&mut self) -> Option<&mut MdEdit> {
-        self.composing().then_some(&mut self.composer)
+        if !self.composing() {
+            return None;
+        }
+        let focused = self.ctx.memory(|m| m.focused());
+        if let Some(edit) = &mut self.editing {
+            if focused == Some(self.salt.with(edit.turn).with("edit_prompt")) {
+                return Some(&mut edit.field);
+            }
+        }
+        Some(&mut self.composer)
     }
 
     pub fn will_consume_touch(&self, pos: Pos2) -> bool {
@@ -1060,13 +1109,41 @@ impl Thread {
     }
 
     /// Begins a thread from this one's record, for continuing it on this device.
-    fn fork(&mut self) {
+    fn fork(&mut self, prefs: Option<ThreadPrefs>) {
+        self.fork_through(prefs, None);
+    }
+
+    fn fork_message(&mut self, turn: Uuid, reply: bool) {
+        let through = self
+            .buffer
+            .turns()
+            .into_iter()
+            .find(|entry| entry.id == turn)
+            .and_then(|entry| {
+                if reply { entry.end.map(|(line, _)| line.id) } else { Some(entry.start.id) }
+            });
+        let Some(through) = through else {
+            self.error = Some("This message is no longer available to fork.".into());
+            return;
+        };
+        let prefs = ThreadPrefs { dir: self.dir(), ..self.settings() };
+        self.fork_through(Some(prefs), Some(through));
+    }
+
+    fn fork_through(&mut self, prefs: Option<ThreadPrefs>, through: Option<Uuid>) {
         if self.forking.is_some() {
             return;
         }
         self.error = None;
         let (lb, id, device) = (self.core.async_lb().clone(), self.id, self.device.clone());
-        let fork = move || block_on(lb_thread::fork(&lb, id, &device));
+        let mut persistence = self.persistence.clone();
+        let fork = move || {
+            let forked = block_on(lb_thread::fork_through(&lb, id, &device, through))?;
+            if let Some(prefs) = prefs {
+                persistence.set_thread_prefs(forked, &prefs);
+            }
+            Ok(forked)
+        };
         self.forking = Some(spawn(&self.ctx, fork));
     }
 
