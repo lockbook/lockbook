@@ -5,7 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,7 +16,10 @@ use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
-use lb_thread::{Approval, Command, Event, Fetch, Harness, Me, Model, Options, Serve, Writing};
+use lb_thread::{
+    Account, Approval, Command, Event, Fetch, Harness, Me, Method, Model, Options, Serve, Signing,
+    Writing,
+};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
@@ -70,6 +74,7 @@ pub struct Thread {
     agy_listing: Option<Receiver<Vec<Model>>>,
     agy_listed: bool,
     downloading: Option<Downloading>,
+    account: Option<(Harness, Signed)>,
     keyless: bool,
     keyed: bool,
     keying: bool,
@@ -222,6 +227,25 @@ struct Downloading {
     done: Option<Receiver<Result<PathBuf, String>>>,
 }
 
+enum Signed {
+    Checking(Option<Receiver<Result<Account, String>>>),
+    In,
+    Out(Vec<Method>),
+    Keying(Method, Vec<Method>),
+    Signing(Box<SigningIn>),
+}
+
+struct SigningIn {
+    method: Method,
+    methods: Vec<Method>,
+    now: Arc<Mutex<Signing>>,
+    opened: bool,
+    pasting: bool,
+    stop: Arc<AtomicBool>,
+    codes: Sender<String>,
+    done: Option<Receiver<Result<(), String>>>,
+}
+
 fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {
     let got = waiting.as_ref()?.try_recv();
     if !matches!(got, Err(TryRecvError::Empty)) {
@@ -280,6 +304,7 @@ impl Thread {
             agy_listing: None,
             agy_listed: false,
             downloading: None,
+            account: None,
             keyless: false,
             keyed: false,
             keying: false,
@@ -689,6 +714,147 @@ impl Thread {
             self.antigravity_models = listed;
         }
         self.pump_download();
+        self.pump_account();
+    }
+
+    fn cli(&self, harness: Harness) -> PathBuf {
+        match harness {
+            Harness::ClaudeCode => self.claude.clone(),
+            Harness::Codex => self.codex.clone(),
+            Harness::Antigravity => self.antigravity.clone(),
+        }
+    }
+
+    fn check_account(&mut self, harness: Harness) {
+        let cli = self.cli(harness);
+        let asked = spawn(&self.ctx, move || {
+            lb_thread::account(harness, &cli).map_err(|err| err.to_string())
+        });
+        self.account = Some((harness, Signed::Checking(Some(asked))));
+    }
+
+    fn pump_account(&mut self) {
+        let harness = match self.agent() {
+            Agent::Runs(harness) if self.installed(harness) => harness,
+            _ => {
+                self.account = None;
+                return;
+            }
+        };
+        if self.account.as_ref().is_none_or(|(had, _)| *had != harness) {
+            self.check_account(harness);
+        }
+        let Some((_, signed)) = &mut self.account else { return };
+        match signed {
+            Signed::Checking(asked) => match arrived(asked) {
+                Some(Ok(Account::In(_))) | Some(Err(_)) => *signed = Signed::In,
+                Some(Ok(Account::Out(methods))) => *signed = Signed::Out(methods),
+                None => {}
+            },
+            Signed::Signing(signing) => {
+                let now = signing
+                    .now
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                match now {
+                    Signing::Open(url) if harness == Harness::Codex && !signing.opened => {
+                        signing.opened = true;
+                        self.ctx.open_url(egui::OpenUrl { url, new_tab: true });
+                    }
+                    Signing::Paste => signing.pasting = true,
+                    _ => {}
+                }
+                match arrived(&mut signing.done) {
+                    Some(Ok(())) => *signed = Signed::In,
+                    Some(Err(err)) => {
+                        let title = harness.title();
+                        self.error = Some(format!("Couldn't sign in to {title}: {err}"));
+                        self.check_account(harness);
+                    }
+                    None => {}
+                }
+            }
+            Signed::In | Signed::Out(_) | Signed::Keying(..) => {}
+        }
+    }
+
+    fn sign_in(&mut self, method: Method, key: Option<String>) {
+        let Some(harness) = self.account.as_ref().map(|(harness, _)| *harness) else { return };
+        let (ctx, cli) = (self.ctx.clone(), self.cli(harness));
+        self.error = None;
+        let Some((_, signed)) = &mut self.account else { return };
+        let methods = match signed {
+            Signed::Out(methods) | Signed::Keying(_, methods) => methods.clone(),
+            _ => return,
+        };
+        if method.key.is_some() && key.is_none() {
+            *signed = Signed::Keying(method, methods);
+            return;
+        }
+        let now = Arc::new(Mutex::new(Signing::Waiting));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (codes, pasted) = channel();
+        let (seen, halt, id, waker) = (now.clone(), stop.clone(), method.id.clone(), ctx.clone());
+        let done = spawn(&waker, move || {
+            let on = |signing| {
+                *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = signing;
+                ctx.request_repaint();
+            };
+            lb_thread::sign_in(harness, &cli, &id, key.as_deref(), &halt, &pasted, on)
+                .map_err(|err| err.to_string())
+        });
+        *signed = Signed::Signing(Box::new(SigningIn {
+            method,
+            methods,
+            now,
+            opened: false,
+            pasting: false,
+            stop,
+            codes,
+            done: Some(done),
+        }));
+    }
+
+    fn stop_signing(&mut self) {
+        let Some((_, signed)) = &mut self.account else { return };
+        let methods = match signed {
+            Signed::Keying(_, methods) => methods.clone(),
+            Signed::Signing(signing) => {
+                signing.stop.store(true, Ordering::Relaxed);
+                signing.methods.clone()
+            }
+            _ => return,
+        };
+        *signed = Signed::Out(methods);
+    }
+
+    fn signing_hint(&self) -> Option<String> {
+        match &self.account {
+            Some((_, Signed::Keying(method, _))) => {
+                Some(format!("Paste your {}", method.key.as_deref().unwrap_or("key")))
+            }
+            Some((_, Signed::Signing(signing))) if signing.pasting => {
+                Some("Paste the code from your browser".into())
+            }
+            _ => None,
+        }
+    }
+
+    fn signing_text(&mut self, text: String) {
+        match &self.account {
+            Some((_, Signed::Keying(method, _))) => {
+                let method = method.clone();
+                self.sign_in(method, Some(text));
+            }
+            Some((_, Signed::Signing(signing))) => {
+                let _ = signing.codes.send(text);
+                if let Some((_, Signed::Signing(signing))) = &mut self.account {
+                    signing.pasting = false;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn download(&mut self, harness: Harness) {
@@ -913,6 +1079,9 @@ impl Thread {
                             _ => writing.done,
                         };
                         self.writing = self.writing.take().filter(|writing| !ended(writing));
+                        if matches!(line.body, Body::End { outcome: Outcome::Failed, .. }) {
+                            self.account = None;
+                        }
                         lines.push(line);
                     }
                     Event::Writing(writing) => self.writing = Some(writing),

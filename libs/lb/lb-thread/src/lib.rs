@@ -16,6 +16,7 @@ mod host;
 mod process;
 pub mod render;
 mod session;
+mod signin;
 
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
@@ -32,6 +33,7 @@ pub use harness::{Approval, Harness, Model, ServiceTier};
 pub use host::host;
 use serde_json::Value;
 pub use session::{Command, Lease, lost, recover};
+pub use signin::{Account, Method, Signing, account, sign_in};
 use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
@@ -51,6 +53,7 @@ pub enum Error {
     Codex(String),
     Antigravity(String),
     Download(String),
+    SignIn(String),
     /// The thread can't be used as it is.
     Thread(String),
 }
@@ -64,6 +67,7 @@ impl fmt::Display for Error {
             | Error::Codex(msg)
             | Error::Antigravity(msg)
             | Error::Download(msg)
+            | Error::SignIn(msg)
             | Error::Thread(msg) => write!(f, "{msg}"),
         }
     }
