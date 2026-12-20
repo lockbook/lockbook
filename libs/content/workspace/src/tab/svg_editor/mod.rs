@@ -3,6 +3,7 @@ mod clip;
 mod coordinates;
 mod coverage;
 mod element;
+pub(crate) mod gpu;
 mod history;
 mod ink;
 mod keyboard_shortcuts;
@@ -484,6 +485,9 @@ impl SVGEditor {
             }
         }
 
+        self.toolbar.pen.flush(&mut tool_context);
+        self.toolbar.highlighter.flush(&mut tool_context);
+
         if previous_brush_size != self.toolbar.active_brush_size() {
             self.input_controller
                 .refresh_hover_indicator(ui.ctx(), &layout_ctx);
@@ -594,6 +598,14 @@ fn execute_action(
     cfg: &mut WsPersistentStore,
 ) {
     use CanvasAction as A;
+    // Batch consecutive samples, but preserve command order for operations
+    // such as selection, copying or a viewport change in the same frame.
+    if !matches!(action, A::Pen(_)) {
+        toolbar.pen.flush(ctx);
+    }
+    if !matches!(action, A::Highlighter(_)) {
+        toolbar.highlighter.flush(ctx);
+    }
     if matches!(action, A::Undo | A::Redo) {
         toolbar.selection.cancel_opacity_preview();
         toolbar.eraser.cancel_preview();

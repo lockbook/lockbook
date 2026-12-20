@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use egui::{Mesh, TextureHandle};
 use lb_rs::Uuid;
@@ -9,16 +10,20 @@ use lyon::tessellation::{
     self, BuffersBuilder, FillVertexConstructor, StrokeOptions, StrokeTessellator,
     StrokeVertexConstructor, VertexBuffers,
 };
+use rayon::iter::Either;
 use rayon::prelude::*;
 use resvg::usvg::ImageKind;
+use web_time::{Duration, Instant};
 
 use super::coordinates::CanvasView;
-use super::coordinates::DocumentRect;
+use super::coordinates::{ScreenPoint, ScreenRect};
 use super::element::BoundedElement;
 use super::util::devc_to_point;
 use crate::theme::palette::ThemePalette;
 
 const STROKE_WIDTH: AttributeIndex = 0;
+const REFINEMENT_BUDGET: Duration = Duration::from_millis(1);
+const REFINEMENT_BATCH_SIZE: usize = 64;
 
 pub struct VertexConstructor {
     pub(crate) color: epaint::Color32,
@@ -44,8 +49,8 @@ impl StrokeVertexConstructor<epaint::Vertex> for VertexConstructor {
     }
 }
 
-/// Meshes are cached in document space. Each consumer projects a copy into
-/// its own viewport, without changing the buffer or generating document diffs.
+/// Each new document-space tessellation has a distinct Arc identity. The GPU
+/// cache uses that identity as the element's immutable geometry revision.
 #[derive(Default)]
 pub struct Renderer {
     mesh_cache: HashMap<Uuid, MeshShape>,
@@ -55,7 +60,7 @@ pub struct Renderer {
 }
 
 struct MeshShape {
-    shape: Mesh,
+    shape: Arc<super::gpu::Revision>,
     zoom: f32,
     bounds: egui::Rect,
 }
@@ -67,6 +72,73 @@ impl MeshShape {
         // out only costs extra triangles, so reuse finer meshes for longer.
         path.fill.is_none() && (zoom > self.zoom * 1.5 || zoom * 5.0 < self.zoom)
     }
+
+    fn intersects_clip(&self, document_clip: egui::Rect) -> bool {
+        !self.bounds.is_finite() || self.bounds.intersects(document_clip)
+    }
+
+    fn screen_error(&self, zoom: f32) -> f32 {
+        // Nominal tessellation tolerance, converted from document to screen points.
+        (0.1 / self.zoom).max(0.00001) * zoom
+    }
+}
+
+struct Refinement<'a> {
+    paint_index: usize,
+    id: Uuid,
+    path: &'a Path,
+    screen_error: f32,
+    focus_distance: f32,
+}
+
+fn refine_meshes(
+    candidates: &mut [Refinement<'_>], updates: &mut Vec<(Uuid, Option<MeshShape>)>,
+    build_mesh: impl Fn(Uuid, &Path) -> (Uuid, Option<MeshShape>) + Sync, budget: Duration,
+) -> usize {
+    if candidates.is_empty() {
+        return 0;
+    }
+    let start = Instant::now();
+    // Candidates arrive in document order. Refining individual paths by
+    // distance interleaves new GPU pages with old ones at every zoom step.
+    // Prioritize equal-error neighbours together by their closest member.
+    // Within each group the nearest path still goes first if a batch splits it.
+    for group in candidates.chunk_by_mut(|a, b| {
+        a.screen_error == b.screen_error
+            && a.paint_index / REFINEMENT_BATCH_SIZE == b.paint_index / REFINEMENT_BATCH_SIZE
+    }) {
+        group.sort_unstable_by(|a, b| {
+            a.focus_distance
+                .total_cmp(&b.focus_distance)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let nearest = group[0].focus_distance;
+        for candidate in group {
+            candidate.focus_distance = nearest;
+        }
+    }
+    // Stable sorting keeps groups intact even when several touch the focus.
+    candidates.sort_by(|a, b| {
+        b.screen_error
+            .total_cmp(&a.screen_error)
+            .then_with(|| a.focus_distance.total_cmp(&b.focus_distance))
+    });
+
+    let mut refined = 0;
+    for batch in candidates.chunks(REFINEMENT_BATCH_SIZE) {
+        // Always make progress, even if sorting consumed the budget. A running
+        // Lyon batch cannot be interrupted, so the deadline is a soft limit.
+        if refined > 0 && start.elapsed() >= budget {
+            break;
+        }
+        updates.par_extend(
+            batch
+                .par_iter()
+                .map(|candidate| build_mesh(candidate.id, candidate.path)),
+        );
+        refined += batch.len();
+    }
+    refined
 }
 
 impl Renderer {
@@ -85,6 +157,17 @@ impl Renderer {
         let buffer = view.document();
         let coordinates = view.coordinates();
         let zoom = coordinates.zoom().max(0.001);
+        // Convert the clip once, keeping a screen pixel of slack at its edges.
+        // Cached paint bounds are already in document space.
+        let clip_rect = painter.clip_rect();
+        let document_clip = coordinates
+            .document_rect(ScreenRect(clip_rect.expand(1.0)))
+            .into_inner();
+        let focus = ui
+            .input(|input| input.pointer.hover_pos())
+            .filter(|pos| clip_rect.contains(*pos))
+            .unwrap_or_else(|| clip_rect.center());
+        let document_focus = coordinates.document_point(ScreenPoint(focus)).into_inner();
         let dark_mode = ui.visuals().dark_mode;
         let dark_mode_changed = dark_mode != self.dark_mode;
         self.dark_mode = dark_mode;
@@ -105,44 +188,72 @@ impl Renderer {
         self.tex_cache
             .retain(|id, _| buffer.elements.get(id).is_some_and(|el| !el.deleted()));
 
-        let paths: Vec<_> = buffer
+        let build_mesh = |id: Uuid, path: &Path| {
+            let mesh = tessellate_path(
+                path,
+                dark_mode,
+                buffer
+                    .weak_path_pressures
+                    .get(&id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                zoom,
+                live_ids.contains(&id),
+            )
+            .map(|shape| MeshShape {
+                shape: Arc::new(shape.into()),
+                zoom,
+                bounds: path_paint_bounds(path, &id, &buffer.weak_path_pressures),
+            });
+            (id, mesh)
+        };
+
+        let (mut paths, mut refinements): (Vec<_>, Vec<_>) = buffer
             .elements
             .par_iter()
-            .filter_map(|(id, el)| {
+            .enumerate()
+            .filter_map(|(index, (id, el))| {
                 let EditableElement::Path(path) = el else { return None };
                 if path.deleted {
                     return None;
                 }
-                let stale = self
-                    .mesh_cache
-                    .get(id)
-                    .is_none_or(|mesh| mesh.stale_at_zoom(path, zoom));
-                if !path.diff_state.is_dirty()
-                    && !dark_mode_changed
-                    && !stale
-                    && !self.request_rerender
-                {
-                    return None;
+                // Only cached, unchanged geometry may be refined over several frames.
+                // Edits and theme changes must refresh before their flags are cleared.
+                if let Some(mesh) = self.mesh_cache.get(id).filter(|_| {
+                    !path.diff_state.is_dirty() && !dark_mode_changed && !self.request_rerender
+                }) {
+                    if !mesh.stale_at_zoom(path, zoom) || !mesh.intersects_clip(document_clip) {
+                        return None;
+                    }
+                    if !live_ids.contains(id) {
+                        let focus_distance = mesh
+                            .bounds
+                            .intersect(document_clip)
+                            .center()
+                            .distance_sq(document_focus);
+                        return Some(Either::Right(Refinement {
+                            paint_index: buffer.elements.len() - 1 - index,
+                            id: *id,
+                            path,
+                            screen_error: mesh.screen_error(zoom),
+                            focus_distance: if focus_distance.is_finite() {
+                                focus_distance
+                            } else {
+                                f32::INFINITY
+                            },
+                        }));
+                    }
                 }
-                let mesh = tessellate_path(
-                    path,
-                    dark_mode,
-                    buffer
-                        .weak_path_pressures
-                        .get(id)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default(),
-                    zoom,
-                    live_ids.contains(id),
-                )
-                .map(|shape| MeshShape {
-                    shape,
-                    zoom,
-                    bounds: path_paint_bounds(path, id, &buffer.weak_path_pressures),
-                });
-                Some((*id, mesh))
+                Some(Either::Left(build_mesh(*id, path)))
             })
-            .collect();
+            .partition_map(|update| update);
+
+        let refined = refine_meshes(&mut refinements, &mut paths, build_mesh, REFINEMENT_BUDGET);
+        if refined < refinements.len() {
+            // Keep painting the old meshes and reconsider the remaining work
+            // against the next frame's viewport and zoom.
+            ui.ctx().request_repaint();
+        }
         for (id, mesh) in paths {
             if let Some(mesh) = mesh {
                 self.mesh_cache.insert(id, mesh);
@@ -163,23 +274,31 @@ impl Renderer {
             }
         }
 
-        // Painter::extend holds the egui context lock while consuming the iterator.
         let pixels_per_point = ui.ctx().pixels_per_point();
-        painter.extend(buffer.elements.iter().rev().filter_map(|(id, element)| {
-            let mesh = self.mesh_cache.get(id)?;
-            let bounds = coordinates
-                .screen_rect(DocumentRect(mesh.bounds))
-                .into_inner();
-            // Keep a screen pixel of slack at the viewport edge. Reject before
-            // allocating or projecting vertices for invisible meshes.
-            if (bounds.is_finite() && !painter.clip_rect().expand(1.0).intersects(bounds))
-                || mesh.shape.vertices.is_empty()
+        let mut gpu = super::gpu::Canvas::new(painter, coordinates);
+        let mut shapes = Vec::new();
+        for (id, element) in buffer.elements.iter().rev() {
+            let Some(mesh) = self.mesh_cache.get(id) else { continue };
+            if !mesh.intersects_clip(document_clip)
                 || mesh.shape.indices.is_empty()
+                || mesh.shape.vertices.is_empty()
             {
-                return None;
+                continue;
+            }
+            let opacity = opacity(*id, element.opacity());
+            // Lyon uses a single color per path. Images, opacity previews and
+            // translucent ink retain the existing texture and coverage paths.
+            if let Some(canvas) = &mut gpu {
+                if opacity == 1.0
+                    && matches!(element, EditableElement::Path(_))
+                    && mesh.shape.vertices[0].color.a() == 255
+                {
+                    canvas.push(&mesh.shape);
+                    continue;
+                }
+                canvas.flush(&mut shapes);
             }
             let mut shape = coordinates.screen_mesh(&mesh.shape);
-            let opacity = opacity(*id, element.opacity());
             if opacity != 1.0 {
                 // Opaque centerlines can also become temporarily translucent
                 // during an eraser or selection preview.
@@ -191,8 +310,12 @@ impl Renderer {
                     vertex.color = vertex.color.linear_multiply(opacity);
                 }
             }
-            Some(egui::Shape::mesh(shape))
-        }));
+            shapes.push(egui::Shape::mesh(shape));
+        }
+        if let Some(canvas) = &mut gpu {
+            canvas.flush(&mut shapes);
+        }
+        painter.extend(shapes);
         self.request_rerender = false;
 
         diff_state
@@ -221,8 +344,10 @@ impl Renderer {
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
-        self.mesh_cache
-            .insert(id, MeshShape { shape: mesh, zoom: 1.0, bounds: img.bounding_box() });
+        self.mesh_cache.insert(
+            id,
+            MeshShape { shape: Arc::new(mesh.into()), zoom: 1.0, bounds: img.bounding_box() },
+        );
     }
 }
 
@@ -342,6 +467,8 @@ mod tests {
     use lb_rs::model::svg::buffer::Buffer;
     use resvg::usvg::Transform;
 
+    use super::super::coordinates::CanvasCoordinates;
+
     #[test]
     fn zoom_refines_centerlines_early_and_reuses_polygon_fills() {
         let buffer = Buffer::new(
@@ -350,7 +477,11 @@ mod tests {
                 <path fill='black' d='M0 0 L10 10 L20 0 Z'/>
             </svg>",
         );
-        let mesh = MeshShape { shape: Mesh::default(), zoom: 2.0, bounds: egui::Rect::NOTHING };
+        let mesh = MeshShape {
+            shape: Arc::new(Mesh::default().into()),
+            zoom: 2.0,
+            bounds: egui::Rect::NOTHING,
+        };
         assert_eq!(buffer.elements.len(), 2);
         for element in buffer.elements.values() {
             let EditableElement::Path(path) = element else { unreachable!() };
@@ -360,6 +491,178 @@ mod tests {
             assert_eq!(mesh.stale_at_zoom(path, 0.39), path.stroke.is_some());
             assert_eq!(mesh.stale_at_zoom(path, 20.0), path.stroke.is_some());
         }
+    }
+
+    #[test]
+    fn refinement_budget_prioritizes_visual_error_then_focus() {
+        let buffer = Buffer::new(
+            "<svg xmlns='http://www.w3.org/2000/svg'>
+                <path fill='none' stroke='black' d='M0 0 C0 10 20 10 20 0'/>
+            </svg>",
+        );
+        let EditableElement::Path(path) = buffer.elements.values().next().unwrap() else {
+            unreachable!()
+        };
+        let mesh = |zoom| MeshShape {
+            shape: Arc::new(Mesh::default().into()),
+            zoom,
+            bounds: egui::Rect::NOTHING,
+        };
+        let coarse = mesh(1.0);
+        let fine = mesh(2.0);
+        let zoom = 4.0;
+        assert!(coarse.screen_error(zoom) > fine.screen_error(zoom));
+        let mut candidates = vec![Refinement {
+            paint_index: 0,
+            id: Uuid::nil(),
+            path,
+            screen_error: fine.screen_error(zoom),
+            focus_distance: 0.0,
+        }];
+        candidates.extend((1..=REFINEMENT_BATCH_SIZE + 1).rev().map(|i| Refinement {
+            paint_index: i,
+            id: Uuid::from_u128(i as u128),
+            path,
+            screen_error: coarse.screen_error(zoom),
+            focus_distance: i as f32,
+        }));
+
+        // An exhausted budget still allows one batch to make progress. The
+        // zero duration makes this assertion independent of machine speed.
+        let mut updates = Vec::new();
+        let build = |id, _: &Path| (id, Some(mesh(zoom)));
+        let refined = refine_meshes(&mut candidates, &mut updates, build, Duration::ZERO);
+        assert_eq!(refined, REFINEMENT_BATCH_SIZE);
+        assert_eq!(updates.len(), refined);
+        assert_eq!(candidates[0].id, Uuid::from_u128(1));
+        assert_eq!(candidates[refined - 1].id, Uuid::from_u128(refined as u128));
+        assert_eq!(candidates[refined].id, Uuid::from_u128(refined as u128 + 1));
+        assert_eq!(candidates[refined + 1].id, Uuid::nil());
+        assert!(
+            updates
+                .iter()
+                .all(|(id, _)| { id.as_u128() > 0 && id.as_u128() <= refined as u128 })
+        );
+
+        // The remaining work can be completed in the subsequent frame.
+        let remaining =
+            refine_meshes(&mut candidates[refined..], &mut updates, build, Duration::ZERO);
+        assert_eq!(remaining, 2);
+        assert_eq!(updates.len(), candidates.len());
+    }
+
+    #[test]
+    fn refinement_keeps_equal_error_neighbours_together_when_focus_is_interleaved() {
+        let buffer = Buffer::new(
+            "<svg xmlns='http://www.w3.org/2000/svg'>
+                <path fill='none' stroke='black' d='M0 0 L20 0'/>
+            </svg>",
+        );
+        let EditableElement::Path(path) = buffer.elements.values().next().unwrap() else {
+            unreachable!()
+        };
+        let n = REFINEMENT_BATCH_SIZE;
+        // Every other path in both spans is close to the pointer. The second
+        // span contains the closest path, so it should be refined in full.
+        let mut candidates: Vec<_> = (0..2 * n)
+            .rev()
+            .map(|i| Refinement {
+                paint_index: i,
+                id: Uuid::from_u128(i as u128),
+                path,
+                screen_error: 1.0,
+                focus_distance: if i == n {
+                    0.0
+                } else if i % 2 == 0 {
+                    1.0
+                } else {
+                    20.0
+                },
+            })
+            .collect();
+        let mut updates = Vec::new();
+        let count =
+            refine_meshes(&mut candidates, &mut updates, |id, _| (id, None), Duration::ZERO);
+        assert_eq!(count, n);
+        assert!(updates.iter().all(|(id, _)| id.as_u128() >= n as u128));
+    }
+
+    #[test]
+    fn zoom_refreshes_visible_meshes_and_defers_offscreen_meshes() {
+        let near = Uuid::from_u128(1);
+        let far = Uuid::from_u128(2);
+        let mut buffer = Buffer::new(&format!(
+            "<svg xmlns='http://www.w3.org/2000/svg'>
+                <path id='{near}' fill='none' stroke='black' stroke-width='6' d='M-2 10 L-2 20'/>
+                <path id='{far}' fill='none' stroke='black' d='M500 10 C500 20 520 20 520 10'/>
+            </svg>"
+        ));
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let frame = |renderer: &mut Renderer, buffer: &Buffer, transform, dark_mode| {
+            let mut diff = DiffState::default();
+            let input = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+            let output = ctx.run_pass(input, |ctx| {
+                ctx.root_ui(|ui| {
+                    ui.visuals_mut().dark_mode = dark_mode;
+                    let mut painter = ui.painter_at(viewport);
+                    diff = renderer.render_svg(
+                        ui,
+                        CanvasView::new(buffer, CanvasCoordinates::new(transform)),
+                        &mut painter,
+                        [Uuid::nil(); 2],
+                        |_, opacity| opacity,
+                    );
+                });
+            });
+            let painted = output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(shape.shape, egui::Shape::Mesh(_)))
+                .count();
+            (diff, painted)
+        };
+        let mut renderer = Renderer::new(2);
+        frame(&mut renderer, &buffer, Transform::identity(), false);
+        assert_eq!(renderer.mesh_cache[&near].zoom, 1.0);
+        assert_eq!(renderer.mesh_cache[&far].zoom, 1.0);
+        for element in buffer.elements.values_mut() {
+            let EditableElement::Path(path) = element else { unreachable!() };
+            path.diff_state = DiffState::default();
+        }
+
+        // The near centerline itself is offscreen, but its stroke crosses the edge.
+        let zoomed = Transform::from_scale(2.0, 2.0);
+        let (diff, painted) = frame(&mut renderer, &buffer, zoomed, false);
+        assert!(!diff.is_dirty());
+        assert_eq!(painted, 1);
+        assert_eq!(renderer.mesh_cache[&near].zoom, 2.0);
+        assert_eq!(renderer.mesh_cache[&far].zoom, 1.0);
+
+        // Panning at the same zoom brings the stale mesh into view.
+        let (diff, painted) =
+            frame(&mut renderer, &buffer, zoomed.post_translate(-1000.0, 0.0), false);
+        assert!(!diff.is_dirty());
+        assert_eq!(painted, 1);
+        assert_eq!(renderer.mesh_cache[&far].zoom, 2.0);
+
+        // An offscreen edit still refreshes geometry and bounds immediately.
+        let old_bounds = renderer.mesh_cache[&far].bounds;
+        buffer.elements[&far].transform(Transform::from_translate(75.0, 0.0));
+        let zoomed = Transform::from_scale(4.0, 4.0);
+        let (diff, _) = frame(&mut renderer, &buffer, zoomed, false);
+        assert!(diff.is_dirty());
+        assert_eq!(renderer.mesh_cache[&far].zoom, 4.0);
+        assert_eq!(renderer.mesh_cache[&far].bounds, old_bounds.translate(egui::vec2(75.0, 0.0)));
+        let EditableElement::Path(path) = &mut buffer.elements[&far] else { unreachable!() };
+        path.diff_state = DiffState::default();
+
+        // Theme changes and explicit invalidations are also eager.
+        frame(&mut renderer, &buffer, Transform::from_scale(8.0, 8.0), true);
+        assert_eq!(renderer.mesh_cache[&far].zoom, 8.0);
+        renderer.request_rerender = true;
+        frame(&mut renderer, &buffer, Transform::from_scale(16.0, 16.0), true);
+        assert_eq!(renderer.mesh_cache[&far].zoom, 16.0);
     }
 
     #[test]

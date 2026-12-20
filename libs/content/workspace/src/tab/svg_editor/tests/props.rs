@@ -1082,6 +1082,48 @@ fn eraser_preview_does_not_change_saved_opacity() {
 }
 
 #[test]
+fn stylus_moves_in_one_frame_preserve_interior_pressure_and_geometry() {
+    use egui::TouchPhase::{End, Move, Start};
+
+    let touch = |phase, x, force| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(1),
+        phase,
+        pos: pos2(x, 300.0),
+        force: Some(force),
+    };
+    let draw = |batch_size| {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        canvas.tool(Tool::Pen);
+        canvas.svg().toolbar.pen.pressure_alpha = 0.5;
+        canvas.frame(vec![touch(Start, 200.0, 0.5)]);
+        let moves = [touch(Move, 210.0, 0.5), touch(Move, 220.0, 0.9), touch(Move, 230.0, 0.5)];
+        for batch in moves.chunks(batch_size) {
+            canvas.frame(batch.to_vec());
+        }
+        let live = snapshot(&canvas);
+        assert_eq!(live.len(), 1);
+        assert!(
+            live[0]
+                .pressures
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|p| *p > 0.35)
+        );
+        canvas.frame(vec![touch(End, 230.0, 0.0)]);
+        let finished = snapshot(&canvas);
+        assert_eq!(finished.len(), 1);
+        assert!(finished[0].fill.is_some());
+        [live, finished]
+    };
+    for (mut batched, single) in draw(3).into_iter().zip(draw(1)) {
+        batched[0].id = single[0].id;
+        assert_eq!(batched, single);
+    }
+}
+
+#[test]
 fn smoothed_strokes_survive_prediction_batching_save_and_history() {
     for tool in [Tool::Pen, Tool::Highlighter] {
         let wrap = if tool == Tool::Pen { CanvasAction::Pen } else { CanvasAction::Highlighter };

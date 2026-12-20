@@ -53,7 +53,7 @@ impl CanvasImages for TestImages {
 pub struct TestCanvas {
     pub tab: TabContent,
     pub images: TestImages,
-    ctx: egui::Context,
+    pub(super) ctx: egui::Context,
     time: f64,
     /// What the last frame painted.
     pub shapes: Vec<egui::epaint::ClippedShape>,
@@ -96,6 +96,17 @@ impl TestCanvas {
     }
 
     pub fn frame(&mut self, events: Vec<Event>) {
+        let mut out = self.run_frame(events);
+        out.textures_delta.clear();
+        let canvas_clip = self.svg_ref().painter.clip_rect();
+        self.shapes = out
+            .shapes
+            .into_iter()
+            .filter(|shape| shape.clip_rect == canvas_clip)
+            .collect();
+    }
+
+    fn run_frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
         self.time += 1. / 60.;
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
@@ -104,7 +115,7 @@ impl TestCanvas {
             ..Default::default()
         };
         let ctx = self.ctx.clone();
-        let mut out = ctx.run_pass(input, |ctx| {
+        ctx.run_pass(input, |ctx| {
             ctx.set_lb_theme(Theme::default(Mode::Dark));
             crate::register_font_system(ctx);
             ctx.root_ui(|ui| {
@@ -112,14 +123,29 @@ impl TestCanvas {
                     self.svg().show(ui);
                 })
             });
-        });
-        out.textures_delta.clear();
-        let canvas_clip = self.svg_ref().painter.clip_rect();
-        self.shapes = out
-            .shapes
-            .into_iter()
-            .filter(|shape| shape.clip_rect == canvas_clip)
-            .collect();
+        })
+    }
+
+    /// Run a complete CPU frame, including egui's conversion of shapes to paint
+    /// primitives. Match the production wgpu renderer's tessellation options.
+    pub fn bench_frame(&mut self, actions: impl IntoIterator<Item = CanvasAction>) {
+        drop(std::hint::black_box(self.render_frame(actions)));
+    }
+
+    pub fn render_frame(
+        &mut self, actions: impl IntoIterator<Item = CanvasAction>,
+    ) -> egui_wgpu_renderer::OffscreenFrame {
+        self.queue_actions(actions);
+        let out = self.run_frame(vec![]);
+        self.ctx
+            .tessellation_options_mut(|options| options.feathering = false);
+        egui_wgpu_renderer::OffscreenFrame {
+            paint_jobs: self.ctx.tessellate(out.shapes, out.pixels_per_point),
+            textures: out.textures_delta,
+            pixels_per_point: out.pixels_per_point,
+            size_in_pixels: [SCREEN.x as u32, SCREEN.y as u32],
+            clear: egui_wgpu_renderer::wgpu::Color::TRANSPARENT,
+        }
     }
 
     pub fn key(&mut self, key: Key, modifiers: Modifiers) {
@@ -135,6 +161,11 @@ impl TestCanvas {
 
     /// Several commands can arrive before the next frame is rendered.
     pub fn act_many(&mut self, actions: impl IntoIterator<Item = CanvasAction>) {
+        self.queue_actions(actions);
+        self.frame(vec![]);
+    }
+
+    fn queue_actions(&mut self, actions: impl IntoIterator<Item = CanvasAction>) {
         for action in actions {
             if let CanvasAction::PasteImages { images, .. } = &action {
                 for (id, bytes) in images {
@@ -143,7 +174,6 @@ impl TestCanvas {
             }
             self.ctx.push_event(crate::tab::Event::Canvas(action));
         }
-        self.frame(vec![]);
     }
 
     /// Picks a tool by its key, or its button when it has none. Choosing the

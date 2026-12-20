@@ -114,6 +114,10 @@ impl CanvasCoordinates {
         Self { to_screen, to_document: to_screen.invert().unwrap_or_default() }
     }
 
+    pub(super) fn to_screen(self) -> Transform {
+        self.to_screen
+    }
+
     pub fn zoom(self) -> f32 {
         self.to_screen.sx.hypot(self.to_screen.ky)
     }

@@ -40,6 +40,11 @@ pub enum PenKind {
     Highlighter,
 }
 
+enum PendingFit {
+    Real,
+    Predicted(egui::Pos2),
+}
+
 pub struct Pen {
     kind: PenKind,
     pub active_color: DynamicColor,
@@ -52,6 +57,7 @@ pub struct Pen {
     pub has_inf_thick: bool,
     pub(crate) show_advanced_settings: bool,
     path_builder: BezierFitter,
+    pending_fit: Option<PendingFit>,
     endpoints: EndpointFilter,
     pub current_id: Uuid, // todo: this should be at a higher component state, maybe in buffer
 }
@@ -207,10 +213,9 @@ impl InputControllerTool for Pen {
     }
 
     fn handle_tool_event(&mut self, _: &mut egui::Ui, event: PathEvent, pen_ctx: &mut ToolContext) {
-        if self.path_builder.has_prediction {
-            self.clear_predicted_points(pen_ctx);
-        }
-
+        // A real update replaces any preview, even when the endpoint filter
+        // holds the entire update. Only the last prediction can be visible.
+        self.pending_fit = Some(PendingFit::Real);
         match event {
             PathEvent::Draw(payload) | PathEvent::End(payload) => {
                 let ending = matches!(event, PathEvent::End(_));
@@ -233,11 +238,13 @@ impl InputControllerTool for Pen {
                 }
                 if ending {
                     self.endpoints = EndpointFilter::default();
+                    self.flush(pen_ctx);
                     self.end(pen_ctx);
                 }
             }
             PathEvent::CancelStroke => {
                 self.endpoints = EndpointFilter::default();
+                self.pending_fit = None;
                 self.cancel_path(pen_ctx);
             }
             PathEvent::PredictedDraw(payload) => {
@@ -248,7 +255,8 @@ impl InputControllerTool for Pen {
                 {
                     let pointer =
                         CanvasPointer::new(payload, pen_ctx.viewport_settings.coordinates());
-                    self.predict_draw(pen_ctx, pointer);
+                    self.pending_fit =
+                        Some(PendingFit::Predicted(pointer.document_pos.into_inner()));
                 }
             }
         }
@@ -317,6 +325,7 @@ impl Pen {
             active_stroke_width: settings.width,
             current_id: Uuid::new_v4(),
             path_builder: BezierFitter::default(),
+            pending_fit: None,
             endpoints: EndpointFilter::default(),
             active_opacity: settings.opacity,
             has_inf_thick: settings.has_inf_thick,
@@ -392,7 +401,7 @@ impl Pen {
             let pressure = payload
                 .force
                 .map(|force| (force * 2.0 - 1.0) * self.pressure_alpha);
-            self.path_builder.push(
+            self.path_builder.append(
                 document_pos,
                 pressure,
                 &mut path.data,
@@ -450,34 +459,28 @@ impl Pen {
         self.current_id = Uuid::new_v4();
     }
 
-    fn predict_draw(&mut self, pen_ctx: &mut ToolContext<'_>, payload: CanvasPointer) {
-        if let Some(EditableElement::Path(path)) = pen_ctx.buffer.elements.get_mut(&self.current_id)
-        {
-            path.diff_state.data_changed = true;
-            self.path_builder.predict(
-                payload.document_pos.into_inner(),
-                &mut path.data,
-                pen_ctx
-                    .buffer
-                    .weak_path_pressures
-                    .entry(self.current_id)
-                    .or_default(),
-            );
+    /// Materialize the tail once, just before a command can read it or
+    /// the frame is painted. Predictions never enter the real fitter.
+    pub(in crate::tab::svg_editor) fn flush(&mut self, ctx: &mut ToolContext) {
+        let Some(fit) = self.pending_fit.take() else { return };
+        let Some(EditableElement::Path(path)) = ctx.buffer.elements.get_mut(&self.current_id)
+        else {
+            return;
+        };
+        if !self.path_builder.has_samples() {
+            return;
         }
-    }
-
-    fn clear_predicted_points(&mut self, pen_ctx: &mut ToolContext<'_>) {
-        if let Some(EditableElement::Path(path)) = pen_ctx.buffer.elements.get_mut(&self.current_id)
-        {
-            path.diff_state.data_changed = true;
-            self.path_builder.clear_prediction(
-                &mut path.data,
-                pen_ctx
-                    .buffer
-                    .weak_path_pressures
-                    .entry(self.current_id)
-                    .or_default(),
-            );
+        path.diff_state.data_changed = true;
+        let pressures = ctx
+            .buffer
+            .weak_path_pressures
+            .entry(self.current_id)
+            .or_default();
+        match fit {
+            PendingFit::Real => self.path_builder.render(&mut path.data, pressures),
+            PendingFit::Predicted(point) => {
+                self.path_builder.predict(point, &mut path.data, pressures)
+            }
         }
     }
 }

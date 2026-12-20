@@ -48,7 +48,6 @@ pub struct BezierFitter {
     pub tolerance: f64,
     /// Set to 1 / zoom when used in a document-space editor.
     pub units_per_screen_point: f64,
-    pub has_prediction: bool,
     samples: Vec<Sample>,
     start_tangent: Option<DVec2>,
     committed: usize,
@@ -59,7 +58,6 @@ impl Default for BezierFitter {
         Self {
             tolerance: 0.75,
             units_per_screen_point: 1.0,
-            has_prediction: false,
             samples: vec![],
             start_tangent: None,
             committed: 0,
@@ -68,7 +66,9 @@ impl Default for BezierFitter {
 }
 
 impl BezierFitter {
-    pub fn push(
+    /// Consume every real sample in order, including any prefix commits.
+    /// Leave fitting the mutable tail to render() at the end of the batch.
+    pub fn append(
         &mut self, point: egui::Pos2, pressure: Option<f32>,
         path: &mut Subpath<ManipulatorGroupId>, pressures: &mut Vec<f32>,
     ) {
@@ -126,7 +126,19 @@ impl BezierFitter {
                 tangent
             });
         }
+    }
+
+    #[cfg(test)]
+    fn push(
+        &mut self, point: egui::Pos2, pressure: Option<f32>,
+        path: &mut Subpath<ManipulatorGroupId>, pressures: &mut Vec<f32>,
+    ) {
+        self.append(point, pressure, path, pressures);
         self.render(path, pressures);
+    }
+
+    pub fn has_samples(&self) -> bool {
+        !self.samples.is_empty()
     }
 
     pub fn ends_at(&self, point: egui::Pos2) -> bool {
@@ -136,19 +148,11 @@ impl BezierFitter {
     }
 
     pub fn predict(
-        &mut self, point: egui::Pos2, path: &mut Subpath<ManipulatorGroupId>,
-        pressures: &mut Vec<f32>,
+        &self, point: egui::Pos2, path: &mut Subpath<ManipulatorGroupId>, pressures: &mut Vec<f32>,
     ) {
         let mut preview = self.clone();
-        preview.push(point, None, path, pressures);
-        self.has_prediction = true;
-    }
-
-    pub fn clear_prediction(
-        &mut self, path: &mut Subpath<ManipulatorGroupId>, pressures: &mut Vec<f32>,
-    ) {
-        self.render(path, pressures);
-        self.has_prediction = false;
+        preview.append(point, None, path, pressures);
+        preview.render(path, pressures);
     }
 
     pub fn clear(&mut self) {
@@ -159,7 +163,7 @@ impl BezierFitter {
         };
     }
 
-    fn render(&self, path: &mut Subpath<ManipulatorGroupId>, pressures: &mut Vec<f32>) {
+    pub fn render(&self, path: &mut Subpath<ManipulatorGroupId>, pressures: &mut Vec<f32>) {
         if self.samples.is_empty() {
             return;
         }
@@ -565,6 +569,32 @@ mod tests {
     }
 
     #[test]
+    fn batched_tail_matches_incremental_fits_across_commits_and_predictions() {
+        for scale in [0.1, 1.0] {
+            let mut batched = BezierFitter::default();
+            let mut single = BezierFitter::default();
+            let mut a = Subpath::new(vec![], false);
+            let mut b = Subpath::new(vec![], false);
+            let (mut wa, mut wb) = (vec![], vec![]);
+            for batch in samples(800).chunks(13) {
+                for s in batch {
+                    let p = pos2((scale * s.pos.x) as f32, (scale * s.pos.y) as f32);
+                    let pressure = Some((s.pos.x as f32 * 0.08).sin() * 0.3);
+                    single.push(p, pressure, &mut a, &mut wa);
+                    batched.append(p, pressure, &mut b, &mut wb);
+                }
+                batched.render(&mut b, &mut wb);
+                assert_eq!(single.committed, batched.committed);
+                assert_eq!(geometry(&a), geometry(&b));
+                assert_eq!(wa, wb);
+                // A disposable preview may cross the length limit itself.
+                batched.predict(pos2(900.0, 50.0), &mut b, &mut wb);
+            }
+            assert!(batched.committed > 0);
+        }
+    }
+
+    #[test]
     fn streaming_tail_is_bounded_and_committed_geometry_stays_fixed() {
         let mut builder = BezierFitter::default();
         let mut path = Subpath::new(vec![], false);
@@ -606,7 +636,7 @@ mod tests {
         let before = geometry(&path);
         let forces = pressures.clone();
         builder.predict(pos2(300.0, 30.0), &mut path, &mut pressures);
-        builder.clear_prediction(&mut path, &mut pressures);
+        builder.render(&mut path, &mut pressures);
         assert_eq!(geometry(&path), before);
         assert_eq!(pressures, forces);
     }
@@ -620,7 +650,7 @@ mod tests {
         assert_eq!(path.len(), 2);
         assert_eq!(pressures, vec![0.2, 0.2]);
         builder.predict(pos2(10.0, 10.0), &mut path, &mut pressures);
-        builder.clear_prediction(&mut path, &mut pressures);
+        builder.render(&mut path, &mut pressures);
         assert_eq!(path.len(), 2);
         builder.push(pos2(f32::NAN, 0.0), None, &mut path, &mut pressures);
         builder.push(pos2(3.01, 4.0), None, &mut path, &mut pressures);
@@ -655,7 +685,7 @@ mod tests {
         let mut pressures = vec![];
         builder.push(pos2(10.0, 10.0), Some(0.3), &mut path, &mut pressures);
         builder.predict(pos2(500.0, 10.0), &mut path, &mut pressures);
-        builder.clear_prediction(&mut path, &mut pressures);
+        builder.render(&mut path, &mut pressures);
         assert_eq!(path.len(), 2);
         builder.push(pos2(500.0, 10.0), None, &mut path, &mut pressures);
         builder.push(pos2(501.0, 10.0), None, &mut path, &mut pressures);

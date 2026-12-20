@@ -40,6 +40,7 @@ mod test_utils;
 
 pub use output::Response;
 pub use tab::Event;
+pub use tab::svg_editor::gpu::configure_svg_renderer;
 
 pub fn register_fonts(fonts: &mut epaint::text::FontDefinitions) {
     tab::markdown_editor::register_fonts(fonts)

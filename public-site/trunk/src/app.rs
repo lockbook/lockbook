@@ -89,6 +89,7 @@ impl LbWebApp {
             panic!("must use wgpu as graphics target")
         };
 
+        workspace_rs::configure_svg_renderer(&ctx, wgpu.target_format, 1);
         workspace_rs::register_render_callback_resources(
             &wgpu.device,
             &wgpu.queue,

@@ -137,6 +137,20 @@ class WorkspaceTouchForwarder(
             }
 
             MotionEvent.ACTION_MOVE -> {
+                // History excludes the current sample. Keep chronological order
+                // across pointers and leave finger gesture sampling unchanged.
+                for (h in 0 until event.historySize) {
+                    for (i in 0 until event.pointerCount) {
+                        if (event.getToolType(i) != MotionEvent.TOOL_TYPE_STYLUS) continue
+                        Workspace.touchesMoved(
+                            wgpuObj,
+                            event.getPointerId(i),
+                            event.getHistoricalX(i, h) + touchOffsetX,
+                            event.getHistoricalY(i, h) + touchOffsetY,
+                            stylusPressure(event.getHistoricalPressure(i, h)),
+                        )
+                    }
+                }
                 for (i in 0 until event.pointerCount) {
                     Workspace.touchesMoved(
                         wgpuObj,
@@ -255,6 +269,9 @@ class WorkspaceTouchForwarder(
         return left.coerceAtLeast(1) to right.coerceAtLeast(1)
     }
 
+    // Preserve the existing Z Fold scaling for both historical and current samples.
+    private fun stylusPressure(pressure: Float): Float = pressure * 10f
+
     private fun getEventPressure(
         event: MotionEvent,
         actionIndex: Int,
@@ -262,7 +279,7 @@ class WorkspaceTouchForwarder(
         val touchType = event.getToolType(actionIndex)
 
         return if (touchType == MotionEvent.TOOL_TYPE_STYLUS) {
-            event.pressure * 10f // hack: on the z-fold the range is 0-0.1, uplift this to 0-1
+            stylusPressure(event.getPressure(actionIndex))
         } else {
             Float.NaN
         }
