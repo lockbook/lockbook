@@ -69,7 +69,7 @@ fn main() {
                     .subcommand(Command::name("ios").handler(|| releaser::apple::ios::release(true)))
                     .subcommand(Command::name("mac-app-store").description("Deploy to the Mac App Store and build the standalone DMG").handler(|| releaser::apple::mac::deploy(true)))
                     .subcommand(Command::name("mac-gh").description("Build the standalone Mac DMG").handler(|| releaser::apple::mac::deploy(false)))
-                    .subcommand(Command::name("prepare-sparkle").description("Install Sparkle tools and configure the app if SPARKLE_PUBLIC_KEY is set").handler(|| releaser::apple::sparkle::prepare(false)))
+                    .subcommand(Command::name("prepare-sparkle").description("Install Sparkle tools and configure the standalone app").handler(releaser::apple::sparkle::prepare))
                     .subcommand(Command::name("sign-updates")
                         .description("Sign the standalone DMG and generate its Sparkle appcast")
                         .handler(releaser::apple::sparkle::sign_updates))

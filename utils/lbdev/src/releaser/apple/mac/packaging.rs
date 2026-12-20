@@ -81,7 +81,7 @@ pub(super) fn verify(app: &Path, distribution: Distribution) -> CliResult<()> {
     }
 
     if sparkle {
-        super::sparkle::verify_settings(&info, std::env::var("SPARKLE_PUBLIC_KEY")?.trim())?;
+        super::sparkle::verify_settings(&info, super::sparkle::PUBLIC_KEY)?;
     }
 
     let extension = app.join(EXTENSION);

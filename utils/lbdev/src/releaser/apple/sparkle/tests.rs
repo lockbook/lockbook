@@ -22,6 +22,7 @@ fn update_settings_track_the_latest_signed_feed() {
 mod macos {
     use super::*;
     use crate::utils::CommandRunner;
+    use base64::prelude::{BASE64_STANDARD, Engine};
     use std::{fs, path::Path, process::Command};
 
     const NOTES: &str = "Checks < and > & text including ]]>";
