@@ -218,6 +218,15 @@ pub fn apple_run_ios(name: String) -> CliResult<()> {
 }
 pub fn apple_run_macos() -> CliResult<()> {
     apple_ws_macos()?;
+    std::env::set_current_dir(root())?;
+    if std::env::var("SPARKLE_PUBLIC_KEY").is_err() {
+        let key = Command::new("gh")
+            .args(["variable", "get", "SPARKLE_PUBLIC_KEY"])
+            .success_output()?
+            .stdout;
+        std::env::set_var("SPARKLE_PUBLIC_KEY", String::from_utf8_lossy(&key).trim());
+    }
+    crate::releaser::apple::sparkle::prepare(true)?;
 
     Command::new("xcodebuild")
         .args([
@@ -232,6 +241,7 @@ pub fn apple_run_macos() -> CliResult<()> {
             "-archivePath",
             "clients/apple/build/Lockbook-macOS.xcarchive",
             "archive",
+            "LB_DISTRIBUTION=Direct",
         ])
         .current_dir(root())
         .assert_success()?;
