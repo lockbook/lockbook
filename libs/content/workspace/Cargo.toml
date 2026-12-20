@@ -42,6 +42,7 @@ extra-grammars = [
 base64 = "0.22"
 basic-human-duration = "0.2.0"
 bezier-rs = "0.2.0"
+bytemuck = "1"
 chrono = "0.4"
 db-rs = "0.3.7"
 color-art = "0.3.9"
@@ -71,6 +72,7 @@ lb-fonts = { git = "https://github.com/lockbook/lb-fonts" }
 lb-rs = { path = "../../lb/lb-rs" }
 linkify = "0.10.0"
 lyon = "1.0.1"
+i_overlay = "9.3.0"
 rand = "0.8.5"
 unicode-linebreak = "0.1"
 unicode-script = "0.5"

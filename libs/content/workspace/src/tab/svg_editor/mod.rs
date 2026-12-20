@@ -1,8 +1,11 @@
 mod background;
 mod clip;
 mod coordinates;
+mod coverage;
 mod element;
+pub(crate) mod gpu;
 mod history;
+mod ink;
 mod keyboard_shortcuts;
 #[cfg(test)]
 mod tests;
@@ -482,6 +485,9 @@ impl SVGEditor {
             }
         }
 
+        self.toolbar.pen.flush(&mut tool_context);
+        self.toolbar.highlighter.flush(&mut tool_context);
+
         if previous_brush_size != self.toolbar.active_brush_size() {
             self.input_controller
                 .refresh_hover_indicator(ui.ctx(), &layout_ctx);
@@ -501,6 +507,7 @@ impl SVGEditor {
                 ui,
                 coordinates::CanvasView::new(&self.buffer, self.viewport_settings.coordinates()),
                 &mut self.painter,
+                [self.toolbar.pen.current_id, self.toolbar.highlighter.current_id],
                 |id, opacity| {
                     self.toolbar.eraser.preview_opacity(
                         id,
@@ -591,13 +598,21 @@ fn execute_action(
     cfg: &mut WsPersistentStore,
 ) {
     use CanvasAction as A;
+    // Batch consecutive samples, but preserve command order for operations
+    // such as selection, copying or a viewport change in the same frame.
+    if !matches!(action, A::Pen(_)) {
+        toolbar.pen.flush(ctx);
+    }
+    if !matches!(action, A::Highlighter(_)) {
+        toolbar.highlighter.flush(ctx);
+    }
     if matches!(action, A::Undo | A::Redo) {
         toolbar.selection.cancel_opacity_preview();
         toolbar.eraser.cancel_preview();
     }
     match action {
         A::PasteImages { images, position } => {
-            clip::paste_images(ui, images, position, toolbar, ctx)
+            clip::paste_images(ui, images, position, toolbar, ctx, cfg)
         }
         A::Pen(event) => toolbar.pen.handle_tool_event(ui, event, ctx),
         A::Highlighter(event) => toolbar.highlighter.handle_tool_event(ui, event, ctx),
@@ -612,7 +627,7 @@ fn execute_action(
         A::Undo => ctx.history.undo(ctx.buffer),
         A::Redo => ctx.history.redo(ctx.buffer),
         A::SetTool(tool) => toolbar.set_tool(tool, ctx.settings, cfg),
-        A::ToggleToolPopover => toolbar.toggle_at_cursor_tool_popover(),
+        A::ToggleToolPopover => toolbar.toggle_at_cursor_tool_popover(ctx.settings, cfg),
         A::DeleteSelection => toolbar
             .selection
             .handle_tool_event(ui, SelectionEvent::Delete, ctx),
@@ -623,7 +638,7 @@ fn execute_action(
             .selection
             .handle_tool_event(ui, SelectionEvent::Cut, ctx),
         A::SelectAll => {
-            if toolbar.active_tool != Tool::Selection {
+            if toolbar.active_tool() != Tool::Selection {
                 toolbar.set_tool(Tool::Selection, ctx.settings, cfg);
             }
             toolbar

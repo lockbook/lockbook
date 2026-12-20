@@ -145,7 +145,7 @@ fn view(b: &Buffer) -> View {
         .filter_map(|(id, el)| match el {
             EditableElement::Path(p) if !p.deleted && p.data.len() > 1 => {
                 let data = &p.data;
-                let s = p.stroke.unwrap();
+                let s = el.stroke().unwrap();
                 Some(Seen {
                     id: b.id_map.get(id).cloned().unwrap_or(id.to_string()),
                     pts: data
@@ -295,7 +295,7 @@ fn image_paste_selects_the_batch_and_undoes_once() {
             let expected_count = images.len();
             if inserted.len() != expected_count
                 || selected != inserted
-                || canvas.svg_ref().toolbar.active_tool != Tool::Selection
+                || canvas.svg_ref().toolbar.active_tool() != Tool::Selection
             {
                 return Err(format!(
                     "paste selection: inserted {inserted:?}, selected {selected:?}"
@@ -533,7 +533,7 @@ fn gen_erase_case(bytes: &[u8]) -> EraseCase {
 
 /// Exact editable path state: includes Bézier handles and pressure, unlike the
 /// rounded anchor-only view used by the save/reload properties. These actions
-/// create unfilled paths; renderer caches and dirty flags are not drawing state.
+/// include compound fills. Renderer caches and dirty flags are not drawing state.
 #[derive(Clone, Debug)]
 struct StrokeSnapshot {
     id: Uuid,
@@ -541,6 +541,7 @@ struct StrokeSnapshot {
     visible: bool,
     transform: Transform,
     stroke: Option<(DynamicColor, f32, f32)>,
+    fill: Option<lb_rs::model::svg::element::PolygonFill>,
     pressures: Option<Vec<f32>>,
 }
 
@@ -571,6 +572,7 @@ impl PartialEq for StrokeSnapshot {
             && geometry(&self.data) == geometry(&other.data)
             && transform(self.transform) == transform(other.transform)
             && stroke(self.stroke) == stroke(other.stroke)
+            && self.fill == other.fill
             && pressures(&self.pressures) == pressures(&other.pressures)
     }
 }
@@ -589,6 +591,7 @@ fn snapshot(canvas: &TestCanvas) -> Vec<StrokeSnapshot> {
                 stroke: path
                     .stroke
                     .map(|stroke| (stroke.color, stroke.width, stroke.opacity)),
+                fill: path.fill.clone(),
                 pressures: buffer.weak_path_pressures.get(id).cloned(),
             }),
             _ => None,
@@ -1076,4 +1079,370 @@ fn eraser_preview_does_not_change_saved_opacity() {
     assert!(canvas_view(&canvas).is_empty());
     canvas.act(CanvasAction::Undo);
     assert_eq!(canvas.file(), before);
+}
+
+#[test]
+fn stylus_moves_in_one_frame_preserve_interior_pressure_and_geometry() {
+    use egui::TouchPhase::{End, Move, Start};
+
+    let touch = |phase, x, force| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(1),
+        phase,
+        pos: pos2(x, 300.0),
+        force: Some(force),
+    };
+    let draw = |batch_size| {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        canvas.tool(Tool::Pen);
+        canvas.svg().toolbar.pen.pressure_alpha = 0.5;
+        canvas.frame(vec![touch(Start, 200.0, 0.5)]);
+        let moves = [touch(Move, 210.0, 0.5), touch(Move, 220.0, 0.9), touch(Move, 230.0, 0.5)];
+        for batch in moves.chunks(batch_size) {
+            canvas.frame(batch.to_vec());
+        }
+        let live = snapshot(&canvas);
+        assert_eq!(live.len(), 1);
+        assert!(
+            live[0]
+                .pressures
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|p| *p > 0.35)
+        );
+        canvas.frame(vec![touch(End, 230.0, 0.0)]);
+        let finished = snapshot(&canvas);
+        assert_eq!(finished.len(), 1);
+        assert!(finished[0].fill.is_some());
+        [live, finished]
+    };
+    for (mut batched, single) in draw(3).into_iter().zip(draw(1)) {
+        batched[0].id = single[0].id;
+        assert_eq!(batched, single);
+    }
+}
+
+#[test]
+fn smoothed_strokes_survive_prediction_batching_save_and_history() {
+    for tool in [Tool::Pen, Tool::Highlighter] {
+        let wrap = if tool == Tool::Pen { CanvasAction::Pen } else { CanvasAction::Highlighter };
+        let payload = |i: usize| {
+            let t = i as f32 / 100.0;
+            ToolPayload {
+                pos: pos2(200.0 + 200.0 * t, 250.0 + 40.0 * (t * 6.0).sin()),
+                force: Some(0.3 + t * 0.4),
+                id: None,
+            }
+        };
+        let mut expected: Option<Vec<StrokeSnapshot>> = None;
+        for predicted in [false, true] {
+            let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+            canvas.tool(tool);
+            canvas.svg().toolbar.pen.pressure_alpha = 0.5;
+            canvas.svg().toolbar.highlighter.pressure_alpha = 0.5;
+            let mut actions = vec![];
+            for i in 0..=100 {
+                actions.push(wrap(PathEvent::Draw(payload(i))));
+                if predicted {
+                    let mut prediction = payload(i);
+                    prediction.pos += vec2(15.0, -10.0);
+                    actions.push(wrap(PathEvent::PredictedDraw(prediction)));
+                }
+            }
+            actions.push(wrap(PathEvent::End(payload(100))));
+            Program::actions(actions)
+                .with_batches(vec![if predicted { 17 } else { 1 }])
+                .run(&mut canvas);
+            let drawn = snapshot(&canvas);
+            assert_eq!(drawn.len(), 1);
+            assert!(drawn[0].fill.is_some() && drawn[0].data.closed());
+            assert!(drawn[0].pressures.is_none() && drawn[0].stroke.is_none());
+            if let Some(mut prior) = expected.clone() {
+                // Element IDs are random for independently created strokes.
+                prior[0].id = drawn[0].id;
+                assert_eq!(prior, drawn);
+            }
+            expected = Some(drawn.clone());
+            let saved = canvas.save();
+            let mut reopened = TestCanvas::open_with_images(&saved, canvas.images.clone());
+            reopened.set_viewport(canvas.master());
+            let restored = snapshot(&reopened);
+            assert!(!saved.contains("lb_path_pressures"));
+            assert_eq!(saved.matches("<path ").count(), 1);
+            assert_eq!(restored, drawn);
+            differs("reopened smoothed stroke", &canvas_mask(&canvas), &canvas_mask(&reopened))
+                .unwrap();
+            canvas.act(CanvasAction::Undo);
+            assert!(snapshot(&canvas).is_empty());
+            canvas.act(CanvasAction::Redo);
+            assert_eq!(snapshot(&canvas), drawn);
+        }
+    }
+}
+
+#[test]
+fn advanced_pen_values_are_saved_when_the_popover_closes() {
+    for close in [
+        CanvasAction::SetTool(Tool::Pen),
+        CanvasAction::SetTool(Tool::Eraser),
+        CanvasAction::ToggleToolPopover,
+    ] {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        let open = if matches!(close, CanvasAction::ToggleToolPopover) {
+            CanvasAction::ToggleToolPopover
+        } else {
+            CanvasAction::SetTool(Tool::Pen)
+        };
+        canvas.act(open);
+        assert!(canvas.svg().toolbar.has_visible_popover());
+        canvas.svg().toolbar.pen.sample_error = 1.4;
+        canvas.svg().toolbar.pen.pressure_alpha = 0.7;
+        canvas.svg().toolbar.pen.pressure_threshold = 0.14;
+        canvas.act(close);
+        assert!(!canvas.svg().toolbar.has_visible_popover());
+        let settings = canvas.svg().cfg.get_canvas_settings().pen;
+        assert_eq!(settings.sample_error, 1.4);
+        assert_eq!(settings.pressure_alpha, 0.7);
+        assert_eq!(settings.pressure_threshold, 0.14);
+    }
+}
+
+#[test]
+fn sample_error_controls_the_number_of_fitted_pen_segments() {
+    let counts: Vec<_> = [0.05, 0.75, 3.0]
+        .into_iter()
+        .map(|error| {
+            let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+            canvas.svg().toolbar.pen.sample_error = error;
+            let payload = |i: usize| ToolPayload {
+                pos: pos2(200.0 + i as f32, 300.0 + (i as f32 * 0.35).sin() * 0.5),
+                force: None,
+                id: None,
+            };
+            let mut events: Vec<_> = (0..=240)
+                .map(|i| CanvasAction::Pen(PathEvent::Draw(payload(i))))
+                .collect();
+            events.push(CanvasAction::Pen(PathEvent::End(payload(240))));
+            canvas.act_many(events);
+            snapshot(&canvas)[0].data.len_segments()
+        })
+        .collect();
+    assert!(counts[0] > counts[1], "{counts:?}");
+    assert!(counts[1] >= counts[2], "{counts:?}");
+}
+
+#[test]
+fn full_pressure_sensitivity_handles_zero_force_endpoints() {
+    let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+    canvas.svg().toolbar.pen.pressure_alpha = 1.0;
+    let payload = |x, force| ToolPayload { pos: pos2(x, 300.0), force: Some(force), id: None };
+    for (x, force) in [(200.0, 0.0), (205.0, 0.1), (220.0, 1.0), (240.0, 0.0)] {
+        canvas.act(CanvasAction::Pen(PathEvent::Draw(payload(x, force))));
+    }
+    canvas.act(CanvasAction::Pen(PathEvent::End(payload(240.0, 0.0))));
+    let saved = canvas.save();
+    let mut reopened = TestCanvas::open_with_images(&saved, canvas.images.clone());
+    reopened.set_viewport(canvas.master());
+    differs("full pressure stroke", &canvas_mask(&canvas), &canvas_mask(&reopened)).unwrap();
+}
+
+#[test]
+fn zero_force_lift_preserves_contact_pressure_only_at_the_same_point() {
+    for end_x in [200.0, 210.0] {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        canvas.svg().toolbar.pen.pressure_alpha = 1.0;
+        let payload = |x, force| ToolPayload { pos: pos2(x, 300.0), force: Some(force), id: None };
+        canvas.act(CanvasAction::Pen(PathEvent::Draw(payload(200.0, 0.75))));
+        canvas.act(CanvasAction::Pen(PathEvent::End(payload(end_x, 0.0))));
+        let stroke = &snapshot(&canvas)[0];
+        let [min, max] = stroke.data.bounding_box().unwrap();
+        assert!((min.x - 199.25).abs() < 0.01);
+        let expected_right = if end_x == 200.0 { 200.75 } else { 210.0 };
+        assert!((max.x - expected_right).abs() < 0.01);
+    }
+}
+
+// Count paint operations at an off-grid point away from shared triangle edges.
+fn paint_count(canvas: &TestCanvas, p: Pos2) -> usize {
+    canvas
+        .shapes
+        .iter()
+        .map(|clipped| {
+            let egui::Shape::Mesh(mesh) = &clipped.shape else { return 0 };
+            mesh.indices
+                .chunks_exact(3)
+                .filter(|tri| {
+                    let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[i as usize].pos);
+                    let side = |a: Pos2, b: Pos2| (b - a).rot90().dot(p - a);
+                    let signs = [side(a, b), side(b, c), side(c, a)];
+                    signs.iter().all(|&s| s > 0.) || signs.iter().all(|&s| s < 0.)
+                })
+                .count()
+        })
+        .sum()
+}
+
+#[test]
+fn translucent_crossings_paint_once_per_stroke_live_final_and_reopened() {
+    for sensitivity in [0.0, 0.5] {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        canvas.tool(Tool::Highlighter);
+        canvas.svg().toolbar.highlighter.pressure_alpha = sensitivity;
+        let payload = |x, y| ToolPayload { pos: pos2(x, y), force: Some(0.8), id: None };
+        let crossing = pos2(300.31, 300.17);
+        for count in 1..=2 {
+            for (x, y) in [(250., 250.), (350., 350.), (250., 350.), (350., 250.)] {
+                canvas.act(CanvasAction::Highlighter(PathEvent::Draw(payload(x, y))));
+            }
+            assert_eq!(paint_count(&canvas, crossing), count, "live");
+            canvas.act(CanvasAction::Highlighter(PathEvent::End(payload(350., 250.))));
+            assert_eq!(paint_count(&canvas, crossing), count, "final");
+            let saved = canvas.save();
+            assert_eq!(saved.matches("<path ").count(), count);
+            assert!(!saved.contains("lb_path_pressures"));
+            assert_eq!(saved.contains("fill-rule="), sensitivity > 0.);
+            let mut reopened = TestCanvas::open(&saved);
+            reopened.set_viewport(canvas.master());
+            assert_eq!(paint_count(&reopened, crossing), count, "reopened");
+        }
+    }
+}
+
+#[test]
+fn compound_ink_keeps_holes_and_islands_when_transformed_and_saved() {
+    use super::super::element::BoundedElement;
+    use super::super::util::pointer_intersects_element;
+    let mut buffer = Buffer::new(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><path
+        fill="black" fill-opacity="0.4" d="M0 0L100 0L100 100L0 100Z M20 20L20 80L80 80L80 20Z M150 0L200 0L200 50L150 50Z"/></svg>"#,
+    );
+    let el = buffer.elements.values_mut().next().unwrap();
+    el.transform(Transform::from_translate(10., 20.));
+    el.set_opacity(0.6);
+    let saved = buffer.serialize();
+    let reopened = Buffer::new(&saved);
+    let el = reopened.elements.values().next().unwrap();
+    assert_eq!(el.opacity(), 0.6);
+    assert_eq!(el.bounding_box().max, pos2(210., 120.));
+    assert!(pointer_intersects_element(el, pos2(20., 30.), None, 1.));
+    assert!(!pointer_intersects_element(el, pos2(60., 70.), None, 1.));
+    assert!(pointer_intersects_element(el, pos2(185., 45.), None, 1.));
+}
+
+#[test]
+fn remote_pen_lift_replaces_live_pressure_with_standard_svg() {
+    use lb_rs::model::filename::DocumentType;
+
+    let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+    canvas.svg().toolbar.pen.pressure_alpha = 0.8;
+    canvas.act(CanvasAction::SetPenWidth(10.));
+    let payload = |x, force| ToolPayload { pos: pos2(x, 300.), force: Some(force), id: None };
+    canvas.act(CanvasAction::Pen(PathEvent::Draw(payload(200., 0.1))));
+    canvas.act(CanvasAction::Pen(PathEvent::Draw(payload(300., 1.0))));
+    let live = canvas.save();
+    assert!(live.contains("lb_path_pressures"));
+    canvas.act(CanvasAction::Pen(PathEvent::End(payload(400., 0.1))));
+    let saved = canvas.save();
+    let merged = DocumentType::Drawing
+        .merge(live.as_bytes(), live.as_bytes(), saved.as_bytes())
+        .unwrap();
+    let merged = std::str::from_utf8(&merged).unwrap();
+    assert!(!merged.contains("lb_path_pressures"));
+    let svg = viewer_mask(merged, canvas.master(), false);
+    assert!(svg[305 * SIDE as usize + 300]);
+    assert!(!svg[305 * SIDE as usize + 205]);
+    differs("SVG pressure outline", &canvas_mask(&canvas), &svg).unwrap();
+}
+
+#[test]
+fn constant_width_sharp_turn_has_no_notch_at_494_percent() {
+    // The variable-width stroker leaves a gap just below the round join
+    // of these two cubics. Sample inside the incoming stroke on that side.
+    let mut canvas = TestCanvas::open(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><path fill="none" stroke="black"
+        stroke-width="5" d="M61 80 C58 72 60 65 60 60 C65 65 69 72 70 80"/></svg>"#,
+    );
+    for z in [1.0, 4.94] {
+        canvas.set_viewport(Transform::from_scale(z, z));
+        assert!(paint_count(&canvas, pos2(57.65 * z, 61.1 * z)) > 0);
+    }
+}
+
+#[test]
+fn pen_trims_light_endpoints_in_screen_space_even_with_constant_width() {
+    for zoom in [0.25, 1.0, 4.0] {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        canvas.set_viewport(Transform::from_scale(zoom, zoom));
+        canvas.svg().toolbar.pen.pressure_alpha = 0.0;
+        let sample = |x, force| ToolPayload { pos: pos2(x, 300.), force: Some(force), id: None };
+        canvas.act(CanvasAction::Pen(PathEvent::Draw(sample(197., 0.02))));
+        assert!(snapshot(&canvas).is_empty());
+        for (x, f) in [(200., 0.08), (240., 0.5), (241., 0.04), (242., 0.03), (243., 0.06)] {
+            canvas.act(CanvasAction::Pen(PathEvent::Draw(sample(x, f))));
+        }
+        canvas.act(CanvasAction::Pen(PathEvent::PredictedDraw(sample(280., 0.8))));
+        let before_lift = snapshot(&canvas);
+        canvas.act(CanvasAction::Pen(PathEvent::End(sample(244., 0.0))));
+        let drawn = snapshot(&canvas);
+        assert_eq!(drawn[0].data, before_lift[0].data);
+        let [min, max] = drawn[0].data.bounding_box().unwrap();
+        assert_eq!((min.x, max.x), (200.0 / zoom as f64, 241.0 / zoom as f64));
+        canvas.act(CanvasAction::Undo);
+        assert!(snapshot(&canvas).is_empty());
+        canvas.act(CanvasAction::Redo);
+        assert_eq!(snapshot(&canvas), drawn);
+    }
+}
+
+#[test]
+fn pressure_recovery_restores_the_same_curve_and_width_as_unfiltered_input() {
+    let draw = |threshold| {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        canvas.svg().toolbar.pen.pressure_alpha = 0.7;
+        canvas.svg().toolbar.pen.pressure_threshold = threshold;
+        let sample = |x, y, force| ToolPayload { pos: pos2(x, y), force: Some(force), id: None };
+        for (x, y, f) in [
+            (180., 300., 0.4),
+            (200., 300., 0.6),
+            (201., 301., 0.02),
+            (202., 301., 0.06),
+            (203., 300., 0.5),
+        ] {
+            canvas.act(CanvasAction::Pen(PathEvent::Draw(sample(x, y, f))));
+        }
+        canvas.act(CanvasAction::Pen(PathEvent::End(sample(220., 300., 0.4))));
+        snapshot(&canvas).remove(0)
+    };
+    let mut filtered = draw(0.08);
+    let original = draw(0.0);
+    filtered.id = original.id;
+    assert_eq!(filtered, original);
+}
+
+#[test]
+fn pressure_threshold_preserves_light_marks_and_can_be_disabled() {
+    for (threshold, force, distance) in [
+        (0.08, Some(0.01), 0.),
+        (0.08, Some(0.01), 2.),
+        (0.08, Some(0.01), 12.),
+        (0.08, None, 2.),
+        (0.0, Some(0.01), 2.),
+    ] {
+        let mut canvas = TestCanvas::open(r#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#);
+        canvas.svg().toolbar.pen.pressure_threshold = threshold;
+        canvas.svg().toolbar.pen.pressure_alpha = 0.0;
+        let sample = |x, force| ToolPayload { pos: pos2(x, 300.), force, id: None };
+        canvas.act(CanvasAction::Pen(PathEvent::Draw(sample(100., Some(0.01)))));
+        canvas.act(CanvasAction::Pen(PathEvent::CancelStroke));
+        for i in 0..=distance as i32 {
+            canvas.act(CanvasAction::Pen(PathEvent::Draw(sample(200. + i as f32, force))));
+        }
+        let lift = if threshold == 0.0 { 203.0 } else { 200. + distance };
+        canvas.act(CanvasAction::Pen(PathEvent::End(sample(lift, force.map(|_| 0.)))));
+        let drawn = snapshot(&canvas);
+        assert_eq!(drawn.len(), 1);
+        let [min, max] = drawn[0].data.bounding_box().unwrap();
+        assert_eq!((min.x, max.x), (200., lift as f64));
+    }
 }

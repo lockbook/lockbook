@@ -32,19 +32,11 @@ impl BoundedElement for Image {
 
 impl BoundedElement for Path {
     fn bounding_box(&self) -> egui::Rect {
-        let default_rect = egui::Rect::NOTHING;
-        if self.data.len() < 2 {
-            return default_rect;
-        }
-        let bb = match self.data.bounding_box() {
-            Some(val) => val,
-            None => return default_rect,
-        };
-
-        egui::Rect {
-            min: egui::pos2(bb[0].x as f32, bb[0].y as f32),
-            max: egui::pos2(bb[1].x as f32, bb[1].y as f32),
-        }
+        self.contours()
+            .filter(|c| c.len() >= 2)
+            .filter_map(|c| c.bounding_box())
+            .map(super::util::bb_to_rect)
+            .fold(egui::Rect::NOTHING, |a, b| a.union(b))
     }
 }
 

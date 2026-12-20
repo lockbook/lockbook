@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::WeakTransform;
 use super::diff::DiffState;
 use super::element::{
-    Color, DynamicColor, EditableElement, ManipulatorGroupId, Path, Stroke,
+    Color, DynamicColor, EditableElement, ManipulatorGroupId, Path, PolygonFill, Stroke,
     SvgSerializationContext, SvgSerialize, WeakImages, WeakPathPressures,
 };
 
@@ -86,7 +86,7 @@ impl Buffer {
             // Their viewport was already removed when the document was saved.
             for el in elements.values_mut() {
                 if let EditableElement::Path(path) = el {
-                    path.data.apply_transform(u_transform_to_bezier(
+                    path.transform_geometry(u_transform_to_bezier(
                         &path.transform.invert().unwrap_or_default(),
                     ));
                 }
@@ -144,6 +144,9 @@ impl Buffer {
 
                         if let Some(remote_pressure) = remote_buffer.weak_path_pressures.get(id) {
                             local_weak_pressures.insert(*id, remote_pressure.clone());
+                        } else {
+                            // A remote pen lift can replace an in-progress centerline.
+                            local_weak_pressures.remove(id);
                         }
                     }
                 } else {
@@ -327,14 +330,16 @@ pub fn parse_child(
             } else {
                 None
             };
-            let data = usvg_d_to_subpath(path);
+            let (data, fill) = polygon_fill(path)
+                .map(|(data, fill)| (data, Some(fill)))
+                .unwrap_or_else(|| (usvg_d_to_subpath(path), None));
 
             elements.insert(
                 id,
                 EditableElement::Path(Path {
                     data,
                     visible: path.is_visible(),
-                    fill: path.fill().cloned(),
+                    fill,
                     stroke,
                     transform: path.abs_transform(),
                     diff_state,
@@ -433,6 +438,47 @@ pub fn get_background_colors() -> Vec<DynamicColor> {
     let bg = DynamicColor { light: Color::white(), dark: Color::black() };
 
     vec![soft_pink_beige, warm_gray, nice_green, pastel_blue, bg]
+}
+
+fn polygon_fill(path: &usvg::Path) -> Option<(Subpath<ManipulatorGroupId>, PolygonFill)> {
+    if path.stroke().is_some() {
+        return None;
+    }
+    let fill = path.fill()?;
+    let Paint::Color(color) = fill.paint() else { return None };
+    let transform = u_transform_to_bezier(&path.abs_transform());
+    let mut contours = Vec::new();
+    let mut points = Vec::new();
+    for segment in path.data().segments() {
+        match segment {
+            PathSegment::MoveTo(p) if points.is_empty() => points.push(p),
+            PathSegment::LineTo(p) => points.push(p),
+            PathSegment::Close => {
+                if points.len() >= 3 {
+                    contours.push(Subpath::from_anchors(
+                        points.drain(..).map(|p| {
+                            transform.transform_point2(DVec2::new(p.x.into(), p.y.into()))
+                        }),
+                        true,
+                    ));
+                }
+                points.clear();
+            }
+            _ => return None,
+        }
+    }
+    if !points.is_empty() || contours.is_empty() {
+        return None;
+    }
+    Some((
+        contours.remove(0),
+        PolygonFill {
+            color: get_dyn_color(Color::new_rgb(color.red, color.green, color.blue)),
+            opacity: fill.opacity().get(),
+            rule: fill.rule(),
+            additional: contours,
+        },
+    ))
 }
 
 fn usvg_d_to_subpath(path: &usvg::Path) -> Subpath<ManipulatorGroupId> {

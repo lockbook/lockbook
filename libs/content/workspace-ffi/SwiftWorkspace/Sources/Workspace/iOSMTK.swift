@@ -841,7 +841,7 @@
             if event.state == .ended {
                 let currentScrollId = Int(Date().timeIntervalSince1970)
                 scrollId = currentScrollId
-                touches_ended(wsHandle, UInt64.random(in: UInt64.min ... UInt64.max), 0.0, 0.0, 0.0)
+                touches_ended(wsHandle, UInt64.random(in: UInt64.min ... UInt64.max), 0.0, 0.0, .nan)
 
                 kineticTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) {
                     [weak self] timer in
@@ -989,6 +989,27 @@
             return super.gestureRecognizerShouldBegin(gestureRecognizer)
         }
 
+        // Match Android's missing-pressure sentinel. Zero is a real Pencil
+        // reading, particularly when the tip lifts off the screen.
+        private func stylusForce(_ touch: UITouch) -> Float {
+            guard touch.type == .pencil, touch.maximumPossibleForce > 0 else { return .nan }
+            return Float(touch.force / touch.maximumPossibleForce)
+        }
+
+        // UIKit includes the current Pencil sample last. Use the original
+        // touch's ID throughout, since the samples are separate UITouch objects.
+        private func samples(for touch: UITouch, event: UIEvent?) -> [UITouch] {
+            guard touch.type == .pencil,
+                  let samples = event?.coalescedTouches(for: touch), !samples.isEmpty
+            else { return [touch] }
+            return samples
+        }
+
+        private func forwardMove(_ sample: UITouch, id: UInt64) {
+            let p = sample.preciseLocation(in: self)
+            touches_moved(wsHandle, id, Float(p.x), Float(p.y), stylusForce(sample))
+        }
+
         override public func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             for touch in touches {
                 if touch.type == .indirectPointer {
@@ -997,12 +1018,12 @@
                 }
                 let value = getTouchID(for: touch, createIfMissing: true)
 
-                for touch in event!.coalescedTouches(for: touch)! {
-                    let location = touch.preciseLocation(in: self)
-                    let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
-                    touches_began(
-                        wsHandle, value, Float(location.x), Float(location.y), Float(force)
-                    )
+                let samples = samples(for: touch, event: event)
+                guard let first = samples.first else { continue }
+                let p = first.preciseLocation(in: self)
+                touches_began(wsHandle, value, Float(p.x), Float(p.y), stylusForce(first))
+                for sample in samples.dropFirst() {
+                    forwardMove(sample, id: value)
                 }
             }
 
@@ -1032,18 +1053,14 @@
                 }
                 let value = getTouchID(for: touch)
 
-                let location = touch.preciseLocation(in: self)
-                let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
-
-                for touch in event!.predictedTouches(for: touch)! {
-                    let location = touch.preciseLocation(in: self)
-                    let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
-                    touches_predicted(
-                        wsHandle, value, Float(location.x), Float(location.y), Float(force)
-                    )
+                for sample in samples(for: touch, event: event) {
+                    forwardMove(sample, id: value)
                 }
 
-                touches_moved(wsHandle, value, Float(location.x), Float(location.y), Float(force))
+                for prediction in event?.predictedTouches(for: touch) ?? [] {
+                    let p = prediction.preciseLocation(in: self)
+                    touches_predicted(wsHandle, value, Float(p.x), Float(p.y), stylusForce(prediction))
+                }
             }
 
             setNeedsDisplay(frame)
@@ -1057,9 +1074,12 @@
                 }
                 let value = getTouchID(for: touch)
 
+                for sample in samples(for: touch, event: event).dropLast() {
+                    forwardMove(sample, id: value)
+                }
                 let location = touch.preciseLocation(in: self)
-                let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
-                touches_ended(wsHandle, value, Float(location.x), Float(location.y), Float(force))
+                let force = stylusForce(touch)
+                touches_ended(wsHandle, value, Float(location.x), Float(location.y), force)
 
                 touchMap.removeValue(forKey: ObjectIdentifier(touch))
             }
@@ -1077,10 +1097,10 @@
                 let value = getTouchID(for: touch)
 
                 let location = touch.preciseLocation(in: self)
-                let force = touch.force != 0 ? touch.force / touch.maximumPossibleForce : 0
+                let force = stylusForce(touch)
 
                 touches_cancelled(
-                    wsHandle, value, Float(location.x), Float(location.y), Float(force)
+                    wsHandle, value, Float(location.x), Float(location.y), force
                 )
 
                 touchMap.removeValue(forKey: ObjectIdentifier(touch))

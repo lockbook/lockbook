@@ -578,6 +578,7 @@ fn init_with_renderer(mut renderer: RendererState<'static>) -> WgpuLockbook<'sta
     let sample_count = renderer.backend().sample_count;
     let format =
         RendererState::text_format(&renderer.backend().adapter, &renderer.backend().surface);
+    workspace_rs::configure_svg_renderer(&renderer.context, format, sample_count);
     let backend = renderer.backend_mut();
     workspace_rs::register_render_callback_resources(
         &backend.device,

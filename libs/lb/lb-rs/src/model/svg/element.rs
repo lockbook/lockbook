@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::ops::{Deref, DerefMut};
 
 use bezier_rs::{Identifier, Subpath};
 use serde::{Deserialize, Serialize};
 
-use usvg::{self, Fill, ImageKind, NonZeroRect, Text, Transform};
+use usvg::{self, ImageKind, NonZeroRect, Text, Transform};
 use uuid::Uuid;
 
 use super::buffer::u_transform_to_bezier;
@@ -45,6 +46,28 @@ impl SvgSerialize for Path {
     fn to_string(&self, context: &mut SvgSerializationContext<'_>) -> String {
         if self.deleted {
             return String::new();
+        }
+        if let Some(fill) = &self.fill {
+            let color = fill.color.light;
+            let rule = match fill.rule {
+                usvg::FillRule::NonZero => "nonzero",
+                usvg::FillRule::EvenOdd => "evenodd",
+            };
+            let mut svg = format!(
+                "<path id='{}' fill='rgb({},{},{})' fill-opacity='{}' fill-rule='{}' d='",
+                context.svg_id, color.red, color.green, color.blue, fill.opacity, rule,
+            );
+            // One compound path applies opacity once, including at crossings.
+            for contour in self.contours() {
+                for (i, group) in contour.manipulator_groups().iter().enumerate() {
+                    let cmd = if i == 0 { 'M' } else { 'L' };
+                    write!(svg, "{cmd}{},{}", group.anchor.x as f32, group.anchor.y as f32)
+                        .unwrap();
+                }
+                svg.push('Z');
+            }
+            svg.push_str("'/>");
+            return svg;
         }
         let mut curve_attrs = " ".to_string();
         if let Some(stroke) = self.stroke {
@@ -90,13 +113,23 @@ pub struct Path {
     /// Geometry in document coordinates; independent of every editor viewport.
     pub data: Subpath<ManipulatorGroupId>,
     pub visible: bool,
-    pub fill: Option<Fill>,
+    pub fill: Option<PolygonFill>,
     pub stroke: Option<Stroke>,
     /// Accumulated element edits, used to scale stroke width. Geometry already
     /// contains these edits; rendering must not apply this matrix again.
     pub transform: Transform,
     pub diff_state: DiffState,
     pub deleted: bool,
+}
+
+/// A solid polygon. The first contour is Path::data, the rest can be holes
+/// or separate islands. All contours are closed and have linear segments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolygonFill {
+    pub color: DynamicColor,
+    pub opacity: f32,
+    pub rule: usvg::FillRule,
+    pub additional: Vec<Subpath<ManipulatorGroupId>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,11 +184,62 @@ impl PartialEq for Path {
             && self.visible == other.visible
             && self.transform == other.transform
             && self.deleted == other.deleted
+            && self.fill == other.fill
             && self.stroke == other.stroke
     }
 }
 
 impl Path {
+    pub fn contours(&self) -> impl Iterator<Item = &Subpath<ManipulatorGroupId>> {
+        std::iter::once(&self.data).chain(self.fill.iter().flat_map(|fill| &fill.additional))
+    }
+
+    /// Test a circular brush against the polygon edges and interior in one
+    /// pass. A pressure outline can contain thousands of linear edges.
+    pub fn intersects_fill(&self, point: glam::DVec2, radius: f64) -> bool {
+        let Some(fill) = &self.fill else { return false };
+        let mut winding = 0;
+        for contour in self.contours() {
+            let points = contour.manipulator_groups();
+            let Some(last) = points.last() else { continue };
+            let mut a = last.anchor;
+            for group in points {
+                let b = group.anchor;
+                if point.y >= a.y.min(b.y) - radius && point.y <= a.y.max(b.y) + radius {
+                    let edge = b - a;
+                    let offset = point - a;
+                    let length_sq = edge.length_squared();
+                    if length_sq > 0.0 {
+                        let t = (offset.dot(edge) / length_sq).clamp(0.0, 1.0);
+                        if (offset - edge * t).length_squared() <= radius * radius {
+                            return true;
+                        }
+                    }
+                    // Half-open crossings count shared vertices only once.
+                    if a.y <= point.y && b.y > point.y && edge.perp_dot(offset) > 0.0 {
+                        winding += 1;
+                    } else if b.y <= point.y && a.y > point.y && edge.perp_dot(offset) < 0.0 {
+                        winding -= 1;
+                    }
+                }
+                a = b;
+            }
+        }
+        match fill.rule {
+            usvg::FillRule::NonZero => winding != 0,
+            usvg::FillRule::EvenOdd => winding % 2 != 0,
+        }
+    }
+
+    pub fn transform_geometry(&mut self, transform: glam::DAffine2) {
+        self.data.apply_transform(transform);
+        if let Some(fill) = &mut self.fill {
+            for contour in &mut fill.additional {
+                contour.apply_transform(transform);
+            }
+        }
+    }
+
     pub fn stroke_scale(&self) -> f32 {
         (self.transform.sx.hypot(self.transform.ky) + self.transform.kx.hypot(self.transform.sy))
             / 2.0
@@ -348,7 +432,7 @@ impl EditableElement {
             EditableElement::Path(path) => {
                 path.diff_state.transformed = Some(transform);
                 path.transform = path.transform.post_concat(transform);
-                path.data.apply_transform(u_transform_to_bezier(&transform));
+                path.transform_geometry(u_transform_to_bezier(&transform));
             }
             EditableElement::Image(img) => {
                 img.diff_state.transformed = Some(transform);
@@ -371,7 +455,7 @@ impl EditableElement {
 
     pub fn opacity(&self) -> f32 {
         match self {
-            EditableElement::Path(path) => path.stroke.map_or(1.0, |stroke| stroke.opacity),
+            EditableElement::Path(_) => self.stroke().map_or(1.0, |stroke| stroke.opacity),
             EditableElement::Image(image) => image.opacity,
             EditableElement::Text(_) => todo!(),
         }
@@ -382,6 +466,8 @@ impl EditableElement {
             EditableElement::Path(path) => {
                 if let Some(stroke) = &mut path.stroke {
                     stroke.opacity = opacity;
+                } else if let Some(fill) = &mut path.fill {
+                    fill.opacity = opacity;
                 }
             }
             EditableElement::Image(image) => image.opacity = opacity,
@@ -396,7 +482,14 @@ impl EditableElement {
 
     pub fn stroke(&self) -> Option<Stroke> {
         match self {
-            EditableElement::Path(path) => path.stroke,
+            // Share color and opacity editing with strokes. A fill has no editable width.
+            EditableElement::Path(path) => path.stroke.or_else(|| {
+                path.fill.as_ref().map(|fill| Stroke {
+                    color: fill.color,
+                    opacity: fill.opacity,
+                    width: 0.0,
+                })
+            }),
             EditableElement::Image(_) => None,
             EditableElement::Text(_) => todo!(),
         }
@@ -404,7 +497,14 @@ impl EditableElement {
 
     pub fn set_stroke(&mut self, stroke: Stroke) {
         match self {
-            EditableElement::Path(path) => path.stroke = Some(stroke),
+            EditableElement::Path(path) => {
+                if let Some(fill) = &mut path.fill {
+                    fill.color = stroke.color;
+                    fill.opacity = stroke.opacity;
+                } else {
+                    path.stroke = Some(stroke);
+                }
+            }
             EditableElement::Image(_) => {}
             EditableElement::Text(_) => {}
         }
