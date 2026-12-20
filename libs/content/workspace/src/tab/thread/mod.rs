@@ -5,8 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,10 @@ use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
-use lb_thread::{Approval, Command, Event, Harness, Me, Model, Options, Serve, Writing};
+use lb_thread::{
+    Account, Approval, Command, Event, Fetch, Harness, Me, Method, Model, Options, Serve, Signing,
+    Writing,
+};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
@@ -69,6 +73,10 @@ pub struct Thread {
     antigravity_models: Vec<Model>,
     agy_listing: Option<Receiver<Vec<Model>>>,
     agy_listed: bool,
+    downloading: Option<Downloading>,
+    account: Option<(Harness, Signed)>,
+    rechecking: Option<Receiver<Result<Account, String>>>,
+    focused: bool,
     keyless: bool,
     keyed: bool,
     keying: bool,
@@ -215,6 +223,45 @@ fn spawn<T: Send + 'static>(
     rx
 }
 
+struct Downloading {
+    harness: Harness,
+    fetch: Arc<Mutex<Fetch>>,
+    done: Option<Receiver<Result<PathBuf, String>>>,
+}
+
+enum Signed {
+    Checking(Option<Receiver<Result<Account, String>>>),
+    In,
+    Out(Vec<Method>),
+    Keying(Method, Vec<Method>),
+    Signing(Box<SigningIn>),
+    Terminal(String),
+}
+
+#[derive(Clone)]
+enum Way {
+    With(Method),
+    Terminal { open: bool },
+}
+
+struct SigningIn {
+    method: Method,
+    now: Arc<Mutex<Signing>>,
+    opened: bool,
+    stop: Arc<AtomicBool>,
+    codes: Sender<String>,
+    done: Option<Receiver<Result<(), String>>>,
+}
+
+impl SigningIn {
+    fn now(&self) -> Signing {
+        self.now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {
     let got = waiting.as_ref()?.try_recv();
     if !matches!(got, Err(TryRecvError::Empty)) {
@@ -272,6 +319,10 @@ impl Thread {
             antigravity_models: Vec::new(),
             agy_listing: None,
             agy_listed: false,
+            downloading: None,
+            account: None,
+            rechecking: None,
+            focused: true,
             keyless: false,
             keyed: false,
             keying: false,
@@ -680,6 +731,220 @@ impl Thread {
         if let Some(listed) = arrived(&mut self.agy_listing) {
             self.antigravity_models = listed;
         }
+        self.pump_download();
+        self.pump_account();
+    }
+
+    fn cli(&self, harness: Harness) -> PathBuf {
+        match harness {
+            Harness::ClaudeCode => self.claude.clone(),
+            Harness::Codex => self.codex.clone(),
+            Harness::Antigravity => self.antigravity.clone(),
+        }
+    }
+
+    fn ask_account(&self, harness: Harness) -> Receiver<Result<Account, String>> {
+        let cli = self.cli(harness);
+        spawn(&self.ctx, move || lb_thread::account(harness, &cli).map_err(|err| err.to_string()))
+    }
+
+    fn check_account(&mut self, harness: Harness) {
+        self.rechecking = None;
+        self.account = Some((harness, Signed::Checking(Some(self.ask_account(harness)))));
+    }
+
+    fn pump_account(&mut self) {
+        let harness = match self.agent() {
+            Agent::Runs(harness) if self.installed(harness) => harness,
+            _ => {
+                self.account = None;
+                return;
+            }
+        };
+        if self.account.as_ref().is_none_or(|(had, _)| *had != harness) {
+            self.check_account(harness);
+        }
+        let focused = self.ctx.input(|i| i.focused);
+        let returned = focused && !std::mem::replace(&mut self.focused, focused);
+        let out = matches!(self.account, Some((_, Signed::Out(_) | Signed::Terminal(_))));
+        if returned && out {
+            self.rechecking = Some(self.ask_account(harness));
+        }
+        let signed_in = matches!(arrived(&mut self.rechecking), Some(Ok(Account::In(_))));
+        if signed_in && out {
+            self.account = Some((harness, Signed::In));
+        }
+        let Some((_, signed)) = &mut self.account else { return };
+        match signed {
+            Signed::Checking(asked) => match arrived(asked) {
+                Some(Ok(Account::In(_))) | Some(Err(_)) => *signed = Signed::In,
+                Some(Ok(Account::Out(methods))) => *signed = Signed::Out(methods),
+                None => {}
+            },
+            Signed::Signing(signing) => {
+                if harness == Harness::Codex && !signing.opened {
+                    if let Signing::Open(url) = signing.now() {
+                        signing.opened = true;
+                        self.ctx.open_url(egui::OpenUrl { url, new_tab: true });
+                    }
+                }
+                match arrived(&mut signing.done) {
+                    Some(Ok(())) => *signed = Signed::In,
+                    Some(Err(err)) => {
+                        if !signing.stop.load(Ordering::Relaxed) {
+                            let title = harness.title();
+                            self.error = Some(format!("Couldn't sign in to {title}: {err}"));
+                        }
+                        self.check_account(harness);
+                    }
+                    None => {}
+                }
+            }
+            Signed::In | Signed::Out(_) | Signed::Keying(..) | Signed::Terminal(_) => {}
+        }
+    }
+
+    fn sign_in(&mut self, method: Method, key: Option<String>) {
+        let Some(harness) = self.account.as_ref().map(|(harness, _)| *harness) else { return };
+        let (ctx, cli) = (self.ctx.clone(), self.cli(harness));
+        self.error = None;
+        let Some((_, signed)) = &mut self.account else { return };
+        let methods = match signed {
+            Signed::Out(methods) | Signed::Keying(_, methods) => std::mem::take(methods),
+            _ => return,
+        };
+        if method.key.is_some() && key.is_none() {
+            *signed = Signed::Keying(method, methods);
+            return;
+        }
+        let now = Arc::new(Mutex::new(Signing::Waiting));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (codes, answers) = channel();
+        let (seen, halt, id, waker) = (now.clone(), stop.clone(), method.id.clone(), ctx.clone());
+        let done = spawn(&waker, move || {
+            let on = |signing| {
+                *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = signing;
+                ctx.request_repaint();
+            };
+            lb_thread::sign_in(harness, &cli, &id, key.as_deref(), &halt, &answers, on)
+                .map_err(|err| err.to_string())
+        });
+        *signed = Signed::Signing(Box::new(SigningIn {
+            method,
+            now,
+            opened: false,
+            stop,
+            codes,
+            done: Some(done),
+        }));
+    }
+
+    fn sign_in_terminal(&mut self, open: bool) {
+        let Some((harness, Signed::Out(_))) = &self.account else { return };
+        let harness = *harness;
+        let command = lb_thread::terminal(harness, &self.cli(harness));
+        self.error = None;
+        match open {
+            true => {
+                let opened = lb_thread::open_terminal(&command);
+                self.error = opened
+                    .err()
+                    .map(|err| format!("Couldn't open a terminal: {err}"));
+            }
+            false => self.ctx.copy_text(command.clone()),
+        }
+        self.account = Some((harness, Signed::Terminal(command)));
+    }
+
+    fn stop_signing(&mut self) {
+        let Some((_, signed)) = &mut self.account else { return };
+        match signed {
+            Signed::Keying(_, methods) => *signed = Signed::Out(std::mem::take(methods)),
+            Signed::Signing(signing) => signing.stop.store(true, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    fn signing_hint(&self) -> Option<String> {
+        match &self.account {
+            Some((_, Signed::Keying(method, _))) => {
+                Some(format!("Paste your {}", method.key.as_deref().unwrap_or("key")))
+            }
+            Some((_, Signed::Signing(signing))) => match signing.now() {
+                Signing::Asks { prompt, .. } => Some(prompt),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn signing_text(&mut self, text: String) {
+        match &self.account {
+            Some((_, Signed::Keying(method, _))) => {
+                let method = method.clone();
+                self.sign_in(method, Some(text));
+            }
+            Some((_, Signed::Signing(signing))) => {
+                let _ = signing.codes.send(text);
+            }
+            _ => {}
+        }
+    }
+
+    fn download(&mut self, harness: Harness) {
+        if self.downloading.is_some() {
+            return;
+        }
+        let fetch = Arc::new(Mutex::new(Fetch::Asking));
+        let (seen, ctx) = (fetch.clone(), self.ctx.clone());
+        let done = spawn(&self.ctx, move || {
+            let on = |now| {
+                *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
+                ctx.request_repaint();
+            };
+            lb_thread::download(harness, on).map_err(|err| err.to_string())
+        });
+        self.error = None;
+        self.downloading = Some(Downloading { harness, fetch, done: Some(done) });
+    }
+
+    fn pump_download(&mut self) {
+        let Some(downloading) = &mut self.downloading else { return };
+        let Some(done) = arrived(&mut downloading.done) else { return };
+        let harness = downloading.harness;
+        self.downloading = None;
+        match done {
+            Ok(at) => match harness {
+                Harness::ClaudeCode => self.claude = at,
+                Harness::Codex => self.codex = at,
+                Harness::Antigravity => {
+                    self.antigravity = at;
+                    self.agy_listed = false;
+                }
+            },
+            Err(err) => self.error = Some(format!("Couldn't download {}: {err}", harness.title())),
+        }
+    }
+
+    fn fetching(&self) -> Option<String> {
+        let downloading = self.downloading.as_ref()?;
+        let title = downloading.harness.title();
+        let fetch = downloading
+            .fetch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Some(match fetch {
+            Fetch::Asking => format!("Finding {title}…"),
+            Fetch::Downloading { got, of: Some(of) } if of > 0 => {
+                format!("Downloading {title} {}%", got * 100 / of)
+            }
+            Fetch::Downloading { got, .. } => {
+                format!("Downloading {title} {} MB", got / (1024 * 1024))
+            }
+            Fetch::Checking => format!("Checking {title}…"),
+            Fetch::Installing => format!("Installing {title}…"),
+        })
     }
 
     pub fn composing(&self) -> bool {
@@ -848,6 +1113,9 @@ impl Thread {
                             _ => writing.done,
                         };
                         self.writing = self.writing.take().filter(|writing| !ended(writing));
+                        if matches!(line.body, Body::End { outcome: Outcome::Failed, .. }) {
+                            self.account = None;
+                        }
                         lines.push(line);
                     }
                     Event::Writing(writing) => self.writing = Some(writing),
