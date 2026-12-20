@@ -1,0 +1,488 @@
+use crate::{Error, Harness, antigravity, claude};
+use serde_json::Value;
+use sha2::{Digest, Sha256, Sha512};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const CLAUDE: &str = "https://downloads.claude.ai/claude-code-releases";
+const ANTIGRAVITY: &str = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app";
+const CHUNK: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fetch {
+    Asking,
+    Downloading { got: u64, of: Option<u64> },
+    Checking,
+    Installing,
+}
+
+impl Harness {
+    pub fn downloadable(self) -> bool {
+        match self {
+            Harness::ClaudeCode => platform(Vendor::Claude).is_some(),
+            Harness::Antigravity => platform(Vendor::Antigravity).is_some(),
+            Harness::Codex => false,
+        }
+    }
+}
+
+pub fn download(harness: Harness, on: impl FnMut(Fetch)) -> Result<PathBuf, Error> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| failed("there's no home folder to install into"))?;
+    match harness {
+        Harness::ClaudeCode => {
+            fetch_claude(CLAUDE, &home, on)?;
+            installed(claude::find(), "Claude Code")
+        }
+        Harness::Antigravity => {
+            fetch_antigravity(ANTIGRAVITY, &home, on)?;
+            installed(antigravity::find(), "Antigravity")
+        }
+        Harness::Codex => Err(failed("Codex can't be downloaded from here yet")),
+    }
+}
+
+fn installed(at: PathBuf, title: &str) -> Result<PathBuf, Error> {
+    match at.is_file() {
+        true => Ok(at),
+        false => Err(failed(&format!("{title} was downloaded but can't be found"))),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Vendor {
+    Claude,
+    Antigravity,
+}
+
+fn platform(vendor: Vendor) -> Option<String> {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "linux" => "linux",
+        _ => return None,
+    };
+    let arch = match (vendor, std::env::consts::ARCH) {
+        (Vendor::Claude, "x86_64") => "x64",
+        (Vendor::Antigravity, "x86_64") => "amd64",
+        (_, "aarch64") => "arm64",
+        _ => return None,
+    };
+    let on_musl = os == "linux"
+        && ["/lib/libc.musl-x86_64.so.1", "/lib/libc.musl-aarch64.so.1"]
+            .iter()
+            .any(|lib| Path::new(lib).exists());
+    let (sep, musl) = match vendor {
+        Vendor::Claude => ("-", "-musl"),
+        Vendor::Antigravity => ("_", "_musl"),
+    };
+    Some(format!("{os}{sep}{arch}{}", if on_musl { musl } else { "" }))
+}
+
+fn fetch_claude(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Result<(), Error> {
+    let platform = platform(Vendor::Claude).ok_or_else(|| failed("this device isn't supported"))?;
+    on(Fetch::Asking);
+    let client = client()?;
+    let version = text(&client, &format!("{base}/latest"))?;
+    let version = version.trim();
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+');
+    if version.is_empty() || !version.chars().all(plain) {
+        return Err(failed("the release server answered with something that isn't a version"));
+    }
+    let manifest = json(&client, &format!("{base}/{version}/manifest.json"))?;
+    let entry = &manifest["platforms"][platform.as_str()];
+    let checksum = hex_field(entry, "checksum", 64)
+        .ok_or_else(|| failed(&format!("there's no Claude Code for {platform}")))?;
+
+    let downloads = home.join(".claude/downloads");
+    fs::create_dir_all(&downloads).map_err(io)?;
+    let binary = downloads.join(format!("claude-{version}-{platform}"));
+    let url = format!("{base}/{version}/{platform}/claude");
+    let got = fetch(&client, &url, &binary, &mut on);
+    let got = got.and_then(|()| {
+        on(Fetch::Checking);
+        verify::<Sha256>(&binary, &checksum)
+    });
+    if let Err(err) = got {
+        let _ = fs::remove_file(&binary);
+        return Err(err);
+    }
+    executable(&binary)?;
+
+    on(Fetch::Installing);
+    let ran = Command::new(&binary)
+        .arg("install")
+        .current_dir(&downloads)
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_file(&binary);
+    let ran = ran.map_err(io)?;
+    if !ran.status.success() {
+        let said = String::from_utf8_lossy(&ran.stderr);
+        let said = said.lines().rev().find(|line| !line.trim().is_empty());
+        return Err(failed(&format!(
+            "Claude Code's installer failed{}",
+            said.map(|said| format!(": {}", said.trim()))
+                .unwrap_or_default()
+        )));
+    }
+    Ok(())
+}
+
+fn fetch_antigravity(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Result<(), Error> {
+    let platform =
+        platform(Vendor::Antigravity).ok_or_else(|| failed("this device isn't supported"))?;
+    on(Fetch::Asking);
+    let client = client()?;
+    let manifest = json(&client, &format!("{base}/manifests/{platform}.json"))?;
+    let url = manifest["url"]
+        .as_str()
+        .filter(|url| secure(url))
+        .ok_or_else(|| failed("the release manifest has no download"))?;
+    let checksum = hex_field(&manifest, "sha512", 128)
+        .ok_or_else(|| failed("the release manifest has no checksum"))?;
+
+    let staging = home.join(".cache/antigravity/staging");
+    fs::create_dir_all(&staging).map_err(io)?;
+    let packed = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .ends_with(".tar.gz");
+    let payload = staging.join(if packed { "agy.tar.gz" } else { "agy" });
+    let unpacked = staging.join("antigravity");
+    let cleanup = || {
+        let _ = fs::remove_file(&payload);
+        let _ = fs::remove_file(&unpacked);
+    };
+    let placed = (|| {
+        fetch(&client, url, &payload, &mut on)?;
+        on(Fetch::Checking);
+        verify::<Sha512>(&payload, &checksum)?;
+        on(Fetch::Installing);
+        let binary = match packed {
+            true => {
+                let untar = Command::new("tar")
+                    .arg("-xzf")
+                    .arg(&payload)
+                    .arg("-C")
+                    .arg(&staging)
+                    .arg("antigravity")
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(io)?;
+                if !untar.status.success() || !unpacked.is_file() {
+                    return Err(failed("the download couldn't be unpacked"));
+                }
+                &unpacked
+            }
+            false => &payload,
+        };
+        place(binary, &home.join(".local/bin/agy"))
+    })();
+    cleanup();
+    placed
+}
+
+fn secure(url: &str) -> bool {
+    url.starts_with("https://") || (cfg!(test) && url.starts_with("http://127.0.0.1:"))
+}
+
+fn place(binary: &Path, at: &Path) -> Result<(), Error> {
+    let dir = at
+        .parent()
+        .ok_or_else(|| failed("there's no folder to install into"))?;
+    fs::create_dir_all(dir).map_err(io)?;
+    let name = at.file_name().unwrap_or_default().to_string_lossy();
+    let fresh = dir.join(format!(".{name}.{}", std::process::id()));
+    fs::copy(binary, &fresh).map_err(io)?;
+    let placed = executable(&fresh).and_then(|()| fs::rename(&fresh, at).map_err(io));
+    if placed.is_err() {
+        let _ = fs::remove_file(&fresh);
+    }
+    placed
+}
+
+fn executable(path: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(io)?;
+    }
+    Ok(())
+}
+
+fn client() -> Result<reqwest::blocking::Client, Error> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(None)
+        .build()
+        .map_err(|err| failed(&err.to_string()))
+}
+
+fn get(
+    client: &reqwest::blocking::Client, url: &str,
+) -> Result<reqwest::blocking::Response, Error> {
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|_| failed("the release server couldn't be reached"))?;
+    match response.status().is_success() {
+        true => Ok(response),
+        false => Err(failed(&format!("the release server answered {}", response.status()))),
+    }
+}
+
+fn text(client: &reqwest::blocking::Client, url: &str) -> Result<String, Error> {
+    get(client, url)?
+        .text()
+        .map_err(|_| failed("the release server's answer couldn't be read"))
+}
+
+fn json(client: &reqwest::blocking::Client, url: &str) -> Result<Value, Error> {
+    serde_json::from_str(&text(client, url)?)
+        .map_err(|_| failed("the release manifest couldn't be read"))
+}
+
+fn hex_field(value: &Value, key: &str, len: usize) -> Option<String> {
+    let hex = value.get(key)?.as_str()?.to_ascii_lowercase();
+    let ok = hex.len() == len && hex.chars().all(|c| c.is_ascii_hexdigit());
+    ok.then_some(hex)
+}
+
+fn fetch(
+    client: &reqwest::blocking::Client, url: &str, to: &Path, on: &mut impl FnMut(Fetch),
+) -> Result<(), Error> {
+    let mut response = get(client, url)?;
+    let of = response.content_length();
+    let mut file = fs::File::create(to).map_err(io)?;
+    let mut buf = vec![0; CHUNK];
+    let mut got = 0;
+    on(Fetch::Downloading { got, of });
+    loop {
+        let read = response
+            .read(&mut buf)
+            .map_err(|_| failed("the download was cut off"))?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buf[..read]).map_err(io)?;
+        got += read as u64;
+        on(Fetch::Downloading { got, of });
+    }
+    file.flush().map_err(io)?;
+    if of.is_some_and(|of| of != got) {
+        return Err(failed("the download was cut off"));
+    }
+    Ok(())
+}
+
+fn verify<D: Digest>(path: &Path, expected: &str) -> Result<(), Error> {
+    let mut file = fs::File::open(path).map_err(io)?;
+    let mut hasher = D::new();
+    let mut buf = vec![0; CHUNK];
+    loop {
+        let read = file.read(&mut buf).map_err(io)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    match actual == expected {
+        true => Ok(()),
+        false => Err(failed("the download doesn't match its checksum, so it wasn't installed")),
+    }
+}
+
+fn failed(why: &str) -> Error {
+    Error::Download(why.to_string())
+}
+
+fn io(err: std::io::Error) -> Error {
+    Error::Download(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                let found = files.iter().find(|(at, _)| *at == path);
+                let (status, body) = match found {
+                    Some((_, body)) => ("200 OK", body.clone()),
+                    None => ("404 Not Found", Vec::new()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        base
+    }
+
+    fn hex<D: Digest>(bytes: &[u8]) -> String {
+        D::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn home() -> PathBuf {
+        let home = std::env::temp_dir().join(format!("lb-download-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn manifest(url: &str, sha512: &str) -> Vec<u8> {
+        serde_json::json!({"version": "1.2.3", "url": url, "sha512": sha512})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn platforms_are_named_the_way_each_vendor_names_them() {
+        let (Some(claude), Some(agy)) = (platform(Vendor::Claude), platform(Vendor::Antigravity))
+        else {
+            return;
+        };
+        assert!(claude.contains('-') && !claude.contains('_'), "{claude}");
+        assert!(agy.contains('_') && !agy.contains('-'), "{agy}");
+        assert!(!claude.contains("amd64") && !agy.contains("x64"));
+    }
+
+    #[test]
+    fn antigravity_is_downloaded_checked_and_put_where_it_is_found() {
+        let Some(platform) = platform(Vendor::Antigravity) else { return };
+        let manifest_at = Box::leak(format!("/manifests/{platform}.json").into_boxed_str());
+        let script = b"#!/bin/sh\necho agy\n".to_vec();
+
+        let packing = home();
+        fs::write(packing.join("antigravity"), &script).unwrap();
+        let packed = Command::new("tar")
+            .args(["-czf", "agy.tar.gz", "antigravity"])
+            .current_dir(&packing)
+            .status()
+            .unwrap();
+        assert!(packed.success());
+        let tarball = fs::read(packing.join("agy.tar.gz")).unwrap();
+
+        for (file, body) in [("/agy", script.clone()), ("/agy.tar.gz", tarball)] {
+            let files = serve(vec![(file, body.clone())]);
+            let base = serve(vec![(
+                manifest_at,
+                manifest(&format!("{files}{file}"), &hex::<Sha512>(&body)),
+            )]);
+            let home = home();
+            let mut seen = Vec::new();
+            fetch_antigravity(&base, &home, |fetch| seen.push(fetch)).unwrap();
+            let agy = home.join(".local/bin/agy");
+            let ran = Command::new(&agy).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&ran.stdout), "agy\n", "{file}");
+            assert_eq!(seen.first(), Some(&Fetch::Asking));
+            assert_eq!(seen.last(), Some(&Fetch::Installing));
+            let staging = home.join(".cache/antigravity/staging");
+            assert_eq!(fs::read_dir(staging).unwrap().count(), 0, "{file}");
+
+            let tampered = serve(vec![(
+                manifest_at,
+                manifest(&format!("{files}{file}"), &hex::<Sha512>(b"x")),
+            )]);
+            let fresh = super::tests::home();
+            let err = fetch_antigravity(&tampered, &fresh, |_| {}).unwrap_err();
+            assert!(err.to_string().contains("checksum"), "{err}");
+            assert!(!fresh.join(".local/bin/agy").exists());
+        }
+
+        let insecure =
+            serve(vec![(manifest_at, manifest("ftp://example.com/agy", &hex::<Sha512>(b"x")))]);
+        let err = fetch_antigravity(&insecure, &home(), |_| {}).unwrap_err();
+        assert!(err.to_string().contains("no download"), "{err}");
+    }
+
+    #[test]
+    fn a_download_that_doesnt_match_its_checksum_is_never_installed() {
+        let home = home();
+        let payload = home.join("payload");
+        fs::write(&payload, b"tampered").unwrap();
+        let err = verify::<Sha512>(&payload, &hex::<Sha512>(b"genuine")).unwrap_err();
+        assert!(err.to_string().contains("checksum"), "{err}");
+        verify::<Sha512>(&payload, &hex::<Sha512>(b"tampered")).unwrap();
+    }
+
+    #[test]
+    fn a_fetch_reports_its_progress_and_lands_whole() {
+        let body = vec![7u8; CHUNK * 3 + 5];
+        let base = serve(vec![("/file", body.clone())]);
+        let home = home();
+        let to = home.join("file");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut on = |fetch: Fetch| seen.lock().unwrap().push(fetch);
+        fetch(&client().unwrap(), &format!("{base}/file"), &to, &mut on).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), body);
+        let seen = seen.lock().unwrap();
+        let of = Some(body.len() as u64);
+        assert_eq!(seen.first(), Some(&Fetch::Downloading { got: 0, of }));
+        assert_eq!(seen.last(), Some(&Fetch::Downloading { got: body.len() as u64, of }));
+    }
+
+    #[test]
+    fn claude_code_is_checked_before_its_installer_runs() {
+        let Some(platform) = platform(Vendor::Claude) else { return };
+        let genuine = b"#!/bin/sh\nexit 0\n".to_vec();
+        let manifest = serde_json::json!({"platforms": {platform.clone(): {
+            "checksum": hex::<Sha256>(b"something else"), "size": genuine.len(),
+        }}});
+        let binary_at = Box::leak(format!("/9.9.9/{platform}/claude").into_boxed_str());
+        let base = serve(vec![
+            ("/latest", b"9.9.9\n".to_vec()),
+            ("/9.9.9/manifest.json", manifest.to_string().into_bytes()),
+            (binary_at, genuine),
+        ]);
+        let home = home();
+        let err = fetch_claude(&base, &home, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("checksum"), "{err}");
+        let left = fs::read_dir(home.join(".claude/downloads"))
+            .unwrap()
+            .count();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_version_that_isnt_one_is_refused() {
+        let base = serve(vec![("/latest", b"<html>nope</html>".to_vec())]);
+        if platform(Vendor::Claude).is_none() {
+            return;
+        }
+        let err = fetch_claude(&base, &home(), |_| {}).unwrap_err();
+        assert!(err.to_string().contains("isn't a version"), "{err}");
+    }
+}

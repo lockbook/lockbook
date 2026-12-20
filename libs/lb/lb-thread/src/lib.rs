@@ -9,6 +9,7 @@
 mod antigravity;
 mod claude;
 mod codex;
+mod download;
 mod fork;
 mod harness;
 mod host;
@@ -25,6 +26,7 @@ use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 pub use antigravity::{find as find_antigravity, models as antigravity_models};
 pub use claude::find as find_claude;
 pub use codex::{find as find_codex, models as codex_models};
+pub use download::{Fetch, download};
 pub use fork::{fork, seed};
 pub use harness::{Approval, Harness, Model, ServiceTier};
 pub use host::host;
@@ -48,6 +50,7 @@ pub enum Error {
     Claude(String),
     Codex(String),
     Antigravity(String),
+    Download(String),
     /// The thread can't be used as it is.
     Thread(String),
 }
@@ -60,6 +63,7 @@ impl fmt::Display for Error {
             Error::Claude(msg)
             | Error::Codex(msg)
             | Error::Antigravity(msg)
+            | Error::Download(msg)
             | Error::Thread(msg) => write!(f, "{msg}"),
         }
     }

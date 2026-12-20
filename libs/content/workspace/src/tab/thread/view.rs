@@ -133,6 +133,8 @@ enum Pick {
 
 type Options = Vec<(String, Option<String>)>;
 
+const DOWNLOAD: &str = "download:";
+
 fn options(options: &[(&str, Option<&str>)]) -> Options {
     let owned =
         |(label, value): &(&str, Option<&str>)| (label.to_string(), value.map(str::to_string));
@@ -946,12 +948,27 @@ impl Thread {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
+        let fetching = self.fetching();
+        let downloads = Harness::ALL.into_iter().filter(|harness| {
+            !self.installed(*harness)
+                && harness.downloadable()
+                && self
+                    .downloading
+                    .as_ref()
+                    .is_none_or(|d| d.harness != *harness)
+        });
         let harnesses: Options = Harness::ALL
             .into_iter()
             .filter(|harness| self.installed(*harness))
             .map(Agent::Runs)
             .chain([Agent::Lockbook])
             .map(|agent| (agent.title().to_string(), agent.pref()))
+            .chain(downloads.map(|harness| {
+                (
+                    format!("Download {}", harness.title()),
+                    Some(format!("{DOWNLOAD}{}", harness.id())),
+                )
+            }))
             .collect();
         let choosing = !begun && harnesses.len() > 1;
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
@@ -1016,6 +1033,12 @@ impl Thread {
                 let (resp, choice) = choose(ui, t, "Claude Code", &harnesses, now);
                 tip_text(ui.ctx(), &resp, "The agent that answers in this thread");
                 picked = picked.or(choice.map(Pick::Harness));
+            }
+
+            if let Some(fetching) = &fetching {
+                let ink = t.neutral_fg_secondary();
+                let resp = chip(ui, t, Some(phosphor::DOWNLOAD_SIMPLE), fetching, ink);
+                tip_text(ui.ctx(), &resp, "It's installed where its own installer puts it");
             }
 
             if !lockbook {
@@ -1085,7 +1108,21 @@ impl Thread {
                 .show(ui, controls)
                 .inner
         });
+        let fetch = |value: &str| {
+            let id = value.strip_prefix(DOWNLOAD)?;
+            Harness::ALL.into_iter().find(|harness| harness.id() == id)
+        };
         match picked {
+            Some(Pick::Harness(Some(value))) if fetch(&value).is_some() => {
+                let harness = fetch(&value).unwrap_or_default();
+                let wanted = Some(harness.id().to_string());
+                self.set_prefs(ThreadPrefs {
+                    harness: wanted,
+                    dir: prefs.dir,
+                    ..Default::default()
+                });
+                self.download(harness);
+            }
             Some(Pick::Harness(harness)) => {
                 let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
                 self.set_prefs(fresh);

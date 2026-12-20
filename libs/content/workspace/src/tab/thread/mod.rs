@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use lb_chat::{ModelInfo, Provider};
 use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
-use lb_thread::{Approval, Command, Event, Harness, Me, Model, Options, Serve, Writing};
+use lb_thread::{Approval, Command, Event, Fetch, Harness, Me, Model, Options, Serve, Writing};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
@@ -69,6 +69,7 @@ pub struct Thread {
     antigravity_models: Vec<Model>,
     agy_listing: Option<Receiver<Vec<Model>>>,
     agy_listed: bool,
+    downloading: Option<Downloading>,
     keyless: bool,
     keyed: bool,
     keying: bool,
@@ -215,6 +216,12 @@ fn spawn<T: Send + 'static>(
     rx
 }
 
+struct Downloading {
+    harness: Harness,
+    fetch: Arc<Mutex<Fetch>>,
+    done: Option<Receiver<Result<PathBuf, String>>>,
+}
+
 fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {
     let got = waiting.as_ref()?.try_recv();
     if !matches!(got, Err(TryRecvError::Empty)) {
@@ -272,6 +279,7 @@ impl Thread {
             antigravity_models: Vec::new(),
             agy_listing: None,
             agy_listed: false,
+            downloading: None,
             keyless: false,
             keyed: false,
             keying: false,
@@ -680,6 +688,63 @@ impl Thread {
         if let Some(listed) = arrived(&mut self.agy_listing) {
             self.antigravity_models = listed;
         }
+        self.pump_download();
+    }
+
+    fn download(&mut self, harness: Harness) {
+        if self.downloading.is_some() {
+            return;
+        }
+        let fetch = Arc::new(Mutex::new(Fetch::Asking));
+        let (seen, ctx) = (fetch.clone(), self.ctx.clone());
+        let done = spawn(&self.ctx, move || {
+            let on = |now| {
+                *seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
+                ctx.request_repaint();
+            };
+            lb_thread::download(harness, on).map_err(|err| err.to_string())
+        });
+        self.error = None;
+        self.downloading = Some(Downloading { harness, fetch, done: Some(done) });
+    }
+
+    fn pump_download(&mut self) {
+        let Some(downloading) = &mut self.downloading else { return };
+        let Some(done) = arrived(&mut downloading.done) else { return };
+        let harness = downloading.harness;
+        self.downloading = None;
+        match done {
+            Ok(at) => match harness {
+                Harness::ClaudeCode => self.claude = at,
+                Harness::Codex => self.codex = at,
+                Harness::Antigravity => {
+                    self.antigravity = at;
+                    self.agy_listed = false;
+                }
+            },
+            Err(err) => self.error = Some(format!("Couldn't download {}: {err}", harness.title())),
+        }
+    }
+
+    fn fetching(&self) -> Option<String> {
+        let downloading = self.downloading.as_ref()?;
+        let title = downloading.harness.title();
+        let fetch = downloading
+            .fetch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Some(match fetch {
+            Fetch::Asking => format!("Finding {title}…"),
+            Fetch::Downloading { got, of: Some(of) } if of > 0 => {
+                format!("Downloading {title} {}%", got * 100 / of)
+            }
+            Fetch::Downloading { got, .. } => {
+                format!("Downloading {title} {} MB", got / (1024 * 1024))
+            }
+            Fetch::Checking => format!("Checking {title}…"),
+            Fetch::Installing => format!("Installing {title}…"),
+        })
     }
 
     pub fn composing(&self) -> bool {
