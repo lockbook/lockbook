@@ -7,6 +7,9 @@ struct CreateFileSheet: View {
     @Environment(HomeState.self) private var homeState
     @Environment(WorkspaceInputState.self) private var workspaceInput
     @Environment(WorkspaceOutputState.self) private var workspaceOutput
+    #if os(iOS)
+        @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     enum Mode {
         case create(location: LocationChoice)
@@ -23,7 +26,12 @@ struct CreateFileSheet: View {
         case let .create(location):
             renameTarget = nil
             _location = State(initialValue: location)
-            _type = State(initialValue: .lastCreated)
+
+            if let last = NewFileType.lastCreated {
+                _type = State(initialValue: last)
+            } else {
+                _picking = State(initialValue: true)
+            }
         case let .rename(file):
             renameTarget = file
 
@@ -34,6 +42,7 @@ struct CreateFileSheet: View {
     }
 
     @State private var type: NewFileType = .markdown
+    @State private var picking = false
     @State private var renameExt: String? = nil
     @State private var name = Self.defaultName
     @State private var lastAutoName = Self.defaultName
@@ -41,6 +50,9 @@ struct CreateFileSheet: View {
     @State private var location: LocationChoice = .root
     @State private var showFolderPicker = false
     @State private var error = ""
+    #if os(iOS)
+        @State private var sheetHeight: CGFloat = 380
+    #endif
     @FocusState private var nameFocused: Bool
 
     static var defaultName: String {
@@ -50,91 +62,39 @@ struct CreateFileSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            #if os(macOS)
-                HStack {
-                    Text(renameTarget == nil ? "New File" : "Rename")
-                        .font(.headline)
+        VStack(spacing: 0) {
+            header
 
-                    Spacer()
+            Divider()
 
-                    SheetCloseButton()
-                }
-            #endif
-
-            if renameTarget == nil {
-                Picker("Type", selection: $type) {
-                    ForEach(NewFileType.available(isBeta: AppState.lb.isBeta)) { type in
-                        Text(type.label).tag(type)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+            if picking {
+                typePicker
+            } else {
+                form
             }
 
-            HStack(spacing: 2) {
-                TextField("Name", text: $name, selection: $selection)
-                    .textFieldStyle(.plain)
-                    .autocapitalizationDisabled()
-                    .focused($nameFocused)
-                    .onSubmit(submit)
+            Divider()
 
-                if let ext = displayExt {
-                    Text(ext)
-                        .foregroundStyle(.secondary)
-                }
-
-                #if os(iOS)
-                    if nameFocused, !name.isEmpty {
-                        Button {
-                            selection = nil
-                            name = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.leading, 4)
-                    }
-                #endif
-            }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.15)))
-
-            locationRow
-
-            Text(error)
-                .foregroundStyle(.red)
-                .fontWeight(.bold)
-                .lineLimit(1, reservesSpace: true)
-
-            Spacer(minLength: 0)
-
-            Button(action: submit) {
-                Text(renameTarget == nil ? "Create" : "Save")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(name.isEmpty)
+            footer
         }
-        .padding()
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             if let renameTarget, let parent = filesModel.idsToFiles[renameTarget.parent] {
                 location = parent.isRoot ? .root : .custom(parent)
             }
 
             refreshAutoName()
-
-            nameFocused = true
-            #if os(macOS)
-                selection = TextSelection(range: name.startIndex ..< name.endIndex)
-            #endif
         }
         .onChange(of: location) {
+            error = ""
             refreshAutoName()
         }
         .onChange(of: type) {
+            error = ""
             refreshAutoName()
+        }
+        .onChange(of: name) {
+            error = ""
         }
         #if os(iOS)
             .onChange(of: nameFocused) { _, focused in
@@ -149,41 +109,228 @@ struct CreateFileSheet: View {
             }
         }
         #if os(iOS)
-            .presentationDetents([.height(330)])
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sheetHeight = $0 }
+            .frame(width: wide ? Self.wideWidth : nil)
+            .presentationDetents([.height(sheetHeight)])
+            .presentationSizing(.fitted)
         #else
-            .frame(width: 420, height: 300)
+            .frame(width: Self.wideWidth)
         #endif
+    }
+
+    private static let wideWidth: CGFloat = 620
+
+    private var wide: Bool {
+        #if os(iOS)
+            horizontalSizeClass == .regular
+        #else
+            true
+        #endif
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            if !picking, renameTarget == nil {
+                Button(action: showPicker) {
+                    Image(systemName: "chevron.left")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Back")
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.title3)
+                    .fontWeight(.semibold)
+
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            SheetCloseButton()
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+
+    private var title: String {
+        if renameTarget != nil {
+            return "Rename"
+        }
+
+        return picking ? "New File" : type.title
+    }
+
+    private var subtitle: String? {
+        if let renameTarget {
+            return renameTarget.name
+        }
+
+        return picking ? nil : type.summary
+    }
+
+    private var typePicker: some View {
+        let types = NewFileType.cards(isBeta: AppState.lb.isBeta)
+
+        return Group {
+            if wide {
+                HStack(spacing: 12) {
+                    ForEach(types) { cardType in
+                        typeCard(cardType)
+                            .frame(width: 136)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                LazyVGrid(
+                    columns: Array(
+                        repeating: GridItem(.flexible(), spacing: 12),
+                        count: types.count == 3 ? 3 : 2
+                    ),
+                    spacing: 12
+                ) {
+                    ForEach(types) { cardType in
+                        typeCard(cardType)
+                    }
+                }
+            }
+        }
+        .padding(20)
+    }
+
+    private func typeCard(_ cardType: NewFileType) -> some View {
+        TypeCard(type: cardType, highlighted: cardType == type, artHeight: wide ? 116 : 84) {
+            choose(cardType)
+        }
+        .keyboardShortcut(cardType == type ? .defaultAction : nil)
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if renameTarget == nil {
+                typeRow
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                fieldLabel("Name")
+
+                nameField
+
+                if !error.isEmpty {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                }
+            }
+
+            locationRow
+        }
+        .padding(20)
+        .onAppear(perform: focusName)
+    }
+
+    private var typeRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: type.symbol)
+                .font(.title3)
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(type.tint)
+                .frame(width: 36, height: 36)
+                .background(RoundedRectangle(cornerRadius: 8).fill(type.tint.opacity(0.12)))
+
+            Text(type.rowLabel)
+                .fontWeight(.medium)
+
+            Spacer(minLength: 0)
+
+            Button("Change", action: showPicker)
+                .buttonStyle(.borderless)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.2)))
+    }
+
+    private var nameField: some View {
+        HStack(spacing: 2) {
+            TextField("Name", text: $name, selection: $selection)
+                .textFieldStyle(.plain)
+                .autocapitalizationDisabled()
+                .focused($nameFocused)
+                .onSubmit(submit)
+
+            if let ext = displayExt {
+                Text(ext)
+                    .foregroundStyle(.secondary)
+            }
+
+            #if os(iOS)
+                if nameFocused, !name.isEmpty {
+                    Button {
+                        selection = nil
+                        name = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 4)
+                }
+            #endif
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.gray.opacity(0.12)))
+        #if os(macOS)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(nameFocused ? Color.accentColor : .clear, lineWidth: 2)
+            )
+        #endif
+    }
+
+    private func fieldLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.subheadline)
+            .fontWeight(.medium)
     }
 
     private var locationRow: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Location")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            fieldLabel("Location")
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    locationChip("Home", systemImage: "house.fill", isSelected: location == .root) {
-                        location = .root
-                    }
+            ChipFlow(spacing: 8) {
+                locationChip("Home", systemImage: "house", isSelected: location == .root) {
+                    location = .root
+                }
 
-                    if let doc = openDocFile, alongsideFolder != nil, doc.id != renameTarget?.id {
-                        locationChip(
-                            "Alongside \(doc.name)",
-                            systemImage: "arrow.turn.down.right",
-                            isSelected: location == .alongside
-                        ) {
-                            location = .alongside
-                        }
-                    }
-
+                if let doc = openDocFile, alongsideFolder != nil, doc.id != renameTarget?.id {
                     locationChip(
-                        customChipLabel,
-                        systemImage: "folder.fill",
-                        isSelected: customFolder != nil
+                        "Alongside \(doc.name)",
+                        systemImage: FileIconHelper.docNameToSystemImageName(name: doc.name),
+                        isSelected: location == .alongside
                     ) {
-                        showFolderPicker = true
+                        location = .alongside
                     }
+                }
+
+                locationChip(
+                    customChipLabel,
+                    systemImage: "folder",
+                    isSelected: customFolder != nil
+                ) {
+                    showFolderPicker = true
                 }
             }
         }
@@ -196,17 +343,60 @@ struct CreateFileSheet: View {
             Label(title, systemImage: systemImage)
                 .font(.callout)
                 .lineLimit(1)
+                .truncationMode(.middle)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .foregroundStyle(isSelected ? Color.accentColor : .primary)
                 .background(
-                    Capsule().fill(
-                        isSelected ? Color.accentColor.opacity(0.2) : Color.gray.opacity(0.15)
+                    RoundedRectangle(cornerRadius: 7).fill(
+                        isSelected ? Color.accentColor.opacity(0.12) : Color.clear
                     )
                 )
-                .contentShape(Capsule())
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7).strokeBorder(
+                        isSelected ? Color.accentColor.opacity(0.5) : Color.secondary.opacity(0.3)
+                    )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var footer: some View {
+        if picking {
+            Button("Other…") {
+                choose(.other)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+        } else {
+            HStack(spacing: 10) {
+                if wide {
+                    Spacer(minLength: 0)
+                }
+
+                Button {
+                    dismiss()
+                } label: {
+                    Text("Cancel")
+                        .frame(maxWidth: wide ? nil : .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                Button(action: submit) {
+                    Text(renameTarget == nil ? "Create" : "Save")
+                        .frame(maxWidth: wide ? nil : .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(name.isEmpty)
+            }
+            .controlSize(.large)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
     }
 
     private var openDocFile: File? {
@@ -227,7 +417,7 @@ struct CreateFileSheet: View {
 
     private var customChipLabel: String {
         guard let customFolder else {
-            return "Choose..."
+            return "Choose…"
         }
 
         return customFolder.isRoot ? "Home" : customFolder.name
@@ -254,6 +444,26 @@ struct CreateFileSheet: View {
         }
 
         return (String(file.name[..<dot]), String(file.name[dot...]))
+    }
+
+    private func choose(_ newType: NewFileType) {
+        withAnimation(.snappy) {
+            type = newType
+            picking = false
+        }
+    }
+
+    private func showPicker() {
+        withAnimation(.snappy) {
+            picking = true
+        }
+    }
+
+    private func focusName() {
+        nameFocused = true
+        #if os(macOS)
+            selection = TextSelection(range: name.startIndex ..< name.endIndex)
+        #endif
     }
 
     private func refreshAutoName() {
@@ -347,6 +557,65 @@ struct CreateFileSheet: View {
     }
 }
 
+private struct TypeCard: View {
+    let type: NewFileType
+    let highlighted: Bool
+    let artHeight: CGFloat
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 0) {
+                Image(systemName: type.symbol)
+                    .font(.system(size: artHeight * 0.36))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(type.tint)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: artHeight)
+                    .background(type.tint.opacity(hovering ? 0.14 : 0.08))
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(type.label)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+
+                    Text(type.caption)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(.background)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10).strokeBorder(
+                    highlighted ? Color.accentColor : Color.secondary.opacity(0.25),
+                    lineWidth: highlighted ? 2 : 1
+                )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(TypeCardButtonStyle())
+        .onHover { hovering = $0 }
+        .accessibilityLabel("\(type.label), \(type.caption)")
+    }
+}
+
+private struct TypeCardButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(.snappy(duration: 0.15), value: configuration.isPressed)
+    }
+}
+
 enum LocationChoice: Equatable {
     case root
     case alongside
@@ -364,24 +633,24 @@ enum NewFileType: String, CaseIterable, Identifiable {
     case folder
     case other
 
-    static func available(isBeta: Bool) -> [Self] {
-        allCases.filter { isBeta || $0 != .thread }
+    static func cards(isBeta: Bool) -> [Self] {
+        [.markdown, .drawing, .thread, .folder].filter { isBeta || $0 != .thread }
     }
 
     private static let lastCreatedKey = "lastNewFileType"
 
-    static var lastCreated: Self {
+    static var lastCreated: Self? {
         get {
             guard let saved = UserDefaults.standard.string(forKey: lastCreatedKey).flatMap(Self.init),
-                  available(isBeta: AppState.lb.isBeta).contains(saved)
+                  saved != .thread || AppState.lb.isBeta
             else {
-                return .markdown
+                return nil
             }
 
             return saved
         }
         set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: lastCreatedKey)
+            UserDefaults.standard.set(newValue?.rawValue, forKey: lastCreatedKey)
         }
     }
 
@@ -396,6 +665,55 @@ enum NewFileType: String, CaseIterable, Identifiable {
         case .thread: "Thread"
         case .folder: "Folder"
         case .other: "Other"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .other: "New File"
+        default: "New \(label)"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .markdown: "Markdown document"
+        case .drawing: "SVG drawing"
+        case .thread: "Conversation with an agent"
+        case .folder: "Directory"
+        case .other: "Type the full name, extension included"
+        }
+    }
+
+    var caption: String {
+        ext ?? "Directory"
+    }
+
+    var rowLabel: String {
+        switch self {
+        case .folder: "Folder"
+        case .other: "Other file type"
+        default: "\(label) (\(ext ?? ""))"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .markdown: "doc.text"
+        case .drawing: "scribble.variable"
+        case .thread: "bubble.left.and.bubble.right"
+        case .folder: "folder.fill"
+        case .other: "doc"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .markdown: .blue
+        case .drawing: .orange
+        case .thread: .purple
+        case .folder: .cyan
+        case .other: .gray
         }
     }
 
