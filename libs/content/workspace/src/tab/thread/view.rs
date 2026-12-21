@@ -143,8 +143,8 @@ fn options(options: &[(&str, Option<&str>)]) -> Options {
 
 impl Thread {
     pub fn show(&mut self, ui: &mut Ui) -> (Rect, bool, bool) {
-        self.pump();
-        self.pump_offer();
+        self.poll_run();
+        self.poll_offer();
         if !self.embedded {
             self.persistence.set_thread_unseen(self.id, false);
         }
@@ -154,7 +154,7 @@ impl Thread {
         if let Some(dir) = arrived(&mut self.picking).flatten() {
             self.set_prefs(ThreadPrefs { dir: Some(dir), ..self.prefs.clone() });
         }
-        if let Some(forked) = self.pump_fork() {
+        if let Some(forked) = self.poll_fork() {
             ui.ctx().open_file(forked, true);
         }
         let host = self.host();

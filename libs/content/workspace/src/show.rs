@@ -39,7 +39,7 @@ impl Workspace {
         crate::widgets::math::MathCache::of(ui.ctx()).begin_frame();
         self.tabs.begin_frame();
         #[cfg(not(target_family = "wasm"))]
-        self.pump_threads();
+        self.poll_threads();
         for slot in &self.tab_strip {
             self.tabs.promote(&slot.id);
         }

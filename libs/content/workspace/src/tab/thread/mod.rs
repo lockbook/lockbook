@@ -703,7 +703,7 @@ impl Thread {
         self.offering = Some(spawn(&self.ctx, offer));
     }
 
-    fn pump_offer(&mut self) {
+    fn poll_offer(&mut self) {
         let free = self.lockbook() && self.offering.is_none();
         if free && !std::mem::replace(&mut self.asked, true) {
             self.offer(None);
@@ -731,8 +731,8 @@ impl Thread {
         if let Some(listed) = arrived(&mut self.agy_listing) {
             self.antigravity_models = listed;
         }
-        self.pump_download();
-        self.pump_account();
+        self.poll_download();
+        self.poll_account();
     }
 
     fn cli(&self, harness: Harness) -> PathBuf {
@@ -753,7 +753,7 @@ impl Thread {
         self.account = Some((harness, Signed::Checking(Some(self.ask_account(harness)))));
     }
 
-    fn pump_account(&mut self) {
+    fn poll_account(&mut self) {
         let harness = match self.agent() {
             Agent::Runs(harness) if self.installed(harness) => harness,
             _ => {
@@ -908,7 +908,7 @@ impl Thread {
         self.downloading = Some(Downloading { harness, fetch, done: Some(done) });
     }
 
-    fn pump_download(&mut self) {
+    fn poll_download(&mut self) {
         let Some(downloading) = &mut self.downloading else { return };
         let Some(done) = arrived(&mut downloading.done) else { return };
         let harness = downloading.harness;
@@ -1073,7 +1073,7 @@ impl Thread {
     }
 
     /// The fork just made, once, for the tab to open.
-    fn pump_fork(&mut self) -> Option<Uuid> {
+    fn poll_fork(&mut self) -> Option<Uuid> {
         let forked = match self.forking.as_ref()?.try_recv() {
             Ok(forked) => forked,
             Err(TryRecvError::Empty) => return None,
@@ -1090,12 +1090,12 @@ impl Thread {
     }
 
     pub fn background(&mut self) {
-        if self.pump() {
+        if self.poll_run() {
             self.persistence.set_thread_unseen(self.id, true);
         }
     }
 
-    fn pump(&mut self) -> bool {
+    fn poll_run(&mut self) -> bool {
         let Some(run) = &mut self.run else { return false };
         let finished = run.listen();
         let mut lines = Vec::new();

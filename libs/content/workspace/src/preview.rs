@@ -2,7 +2,7 @@
 //!
 //! A preview owns a private egui context dressed like the live one, builds
 //! its tab from a bundle of its own (image textures and link previews belong
-//! to a context), pumps frames until the tab settles, and renders the last
+//! to a context), runs frames until the tab settles, and renders the last
 //! one through an egui renderer of its own on the live device: texture ids
 //! are per context, so one renderer can't serve two.
 

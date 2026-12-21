@@ -216,7 +216,7 @@ pub(crate) fn executable(path: &Path) -> Result<(), Error> {
 }
 
 fn client() -> Result<reqwest::blocking::Client, Error> {
-    reqwest::blocking::Client::builder()
+    reqwest::blocking::ClientBuilder::from(lb_rs::io::network::client_builder())
         .connect_timeout(Duration::from_secs(30))
         .timeout(None)
         .build()
