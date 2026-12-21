@@ -309,8 +309,7 @@ impl Thread {
             APPROVAL_OPEN_SECS,
         );
         let open_eased = 1.0 - (1.0 - open_t).powi(3);
-        let has_approval_panel = open_t > 0.001
-            && (approval_open || self.last_approval.is_some());
+        let has_approval_panel = open_t > 0.001 && (approval_open || self.last_approval.is_some());
         let approval_width = (lay.width - 2.0 * APPROVAL_SIDE_INSET).max(120.0);
 
         let swap_id = self.salt.with("approval_swap");
@@ -330,9 +329,7 @@ impl Thread {
         };
         let (prev_idx, mut swap_at, mut swap_dir, mut from_h, last_h) = ui
             .ctx()
-            .data_mut(|d| {
-                d.get_temp::<(usize, Option<f64>, f32, Option<f32>, f32)>(swap_id)
-            })
+            .data_mut(|d| d.get_temp::<(usize, Option<f64>, f32, Option<f32>, f32)>(swap_id))
             .unwrap_or((active_idx, None, 1.0, None, 0.0));
         if approval_open && active_idx != prev_idx {
             swap_dir = if active_idx > prev_idx { 1.0 } else { -1.0 };
@@ -362,11 +359,8 @@ impl Thread {
             Some(fh) if page_t < 1.0 => fh + (target_approval_h - fh) * page_t,
             _ => target_approval_h,
         };
-        let visible_approval_h = if has_approval_panel {
-            animated_approval_h * open_eased
-        } else {
-            0.0
-        };
+        let visible_approval_h =
+            if has_approval_panel { animated_approval_h * open_eased } else { 0.0 };
         if has_approval_panel {
             ui.ctx().data_mut(|d| {
                 d.insert_temp(
@@ -1393,9 +1387,11 @@ impl Thread {
                 t.neutral_fg_secondary(),
                 body_shifted.width(),
             );
-            body_child
-                .painter()
-                .galley(pos2(body_shifted.left(), by), rg, t.neutral_fg_secondary());
+            body_child.painter().galley(
+                pos2(body_shifted.left(), by),
+                rg,
+                t.neutral_fg_secondary(),
+            );
         }
 
         // Action row (stationary across switches, right-aligned: Deny, optional Allow folder, Allow)

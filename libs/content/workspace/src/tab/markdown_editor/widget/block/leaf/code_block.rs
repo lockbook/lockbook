@@ -303,7 +303,8 @@ impl<'ast> MdRender {
         let fill = self
             .code_block_fill
             .unwrap_or_else(|| theme.neutral_bg_secondary());
-        ui.painter().rect_filled(rect, Radius::Control.corner(), fill);
+        ui.painter()
+            .rect_filled(rect, Radius::Control.corner(), fill);
 
         let padding = self.layout.block_padding;
         let row_height = self.layout.row_height;
