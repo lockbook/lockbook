@@ -232,7 +232,7 @@ impl Mcp {
     }
 
     fn instructions(&self) -> String {
-        let folders = self.scope().folders().join(", ");
+        let folders = self.scope().writable_paths().join(", ");
         let mut out = format!(
             "These tools work in the user's Lockbook, a vault of notes. You can work in {folders}. \
              If you call a tool on a path anywhere else, the user is asked to allow it, and the \
