@@ -29,8 +29,6 @@ use crate::theme::palette_v2::Palette;
 use crate::widgets::GlyphonLabel;
 use crate::widgets::glyphon_label::TextOverflow;
 
-/// The margin the sender's name sits in, and its gap to the column.
-const GUTTER: f32 = 96.0;
 const GAP: f32 = 16.0;
 /// The widest the column of messages gets.
 const COLUMN: f32 = 680.0;
@@ -1374,7 +1372,7 @@ impl Thread {
                 body_shifted.width(),
             );
             crate::paint_text(body_child.painter(), body_clip, text);
-            self.approval_code.paint_over(&mut body_child);
+            self.approval_code.paint_over(&body_child);
         }
         let mut by = code_rect.bottom();
 
@@ -2294,7 +2292,9 @@ fn harness_logo_texture(ui: &Ui, t: &Theme, agent: Agent) -> Option<(egui::Textu
         resvg::render(&tree, transform, &mut pixmap.as_mut());
         let pixels = pixmap
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| {
                 if tinted {
                     Color32::from_white_alpha(pixel[3])
