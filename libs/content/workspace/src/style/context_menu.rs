@@ -194,7 +194,8 @@ impl<T> Entries<T> {
         &mut self, label: impl Into<String>, steps: Vec<(String, T)>, selected: usize,
         flash: Option<(bool, String, T)>,
     ) {
-        self.rows.push(Row::Slider { label: label.into(), steps, selected, flash });
+        self.rows
+            .push(Row::Slider { label: label.into(), steps, selected, flash });
     }
 
     /// A row with no icon; a menu of only these drops the icon column.
@@ -498,10 +499,8 @@ pub fn show_above_cascade<T: Clone>(
                     if height_animating {
                         ui.set_min_height(animated_height);
                         ui.set_max_height(animated_height);
-                        let clip = Rect::from_min_size(
-                            ui.cursor().min,
-                            vec2(content_w, animated_height),
-                        );
+                        let clip =
+                            Rect::from_min_size(ui.cursor().min, vec2(content_w, animated_height));
                         ui.set_clip_rect(ui.clip_rect().intersect(clip));
                     }
 
@@ -514,10 +513,9 @@ pub fn show_above_cascade<T: Clone>(
                             );
                             let clip = ui.clip_rect().intersect(outer_rect);
                             let shifted = outer_rect.min + vec2(slide_x, 0.0);
-                            let mut child = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(Rect::from_min_size(shifted, vec2(content_w, max_height))),
-                            );
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(
+                                Rect::from_min_size(shifted, vec2(content_w, max_height)),
+                            ));
                             child.set_clip_rect(clip);
                             child.multiply_opacity(page_opacity);
                             paint_rows(
@@ -591,8 +589,7 @@ pub fn show_above_cascade<T: Clone>(
     let now = ctx.input(|i| i.time);
     let hovering_same_trigger =
         hovered_trigger.is_some() && hovered_trigger.map(|(idx, _)| idx) == prev_sub_idx;
-    let hovering_other =
-        (hovered_trigger.is_some() && !hovering_same_trigger) || hovered_leaf;
+    let hovering_other = (hovered_trigger.is_some() && !hovering_same_trigger) || hovered_leaf;
     let in_safe_triangle = match (pointer, state.sub_rect, state.aim_anchor) {
         (Some(p), Some(sub_rect), Some((anchor_pos, anchor_time)))
             if hovering_other && !sub_rect.contains(p) =>
@@ -1217,17 +1214,15 @@ fn paint_slider_row<T: Clone>(
             } else {
                 t.neutral_fg_secondary()
             };
-            ui.painter().circle_filled(pos2(x, control_cy), 1.5, dot_ink);
+            ui.painter()
+                .circle_filled(pos2(x, control_cy), 1.5, dot_ink);
         }
 
         // Thumb
         ui.painter()
             .circle_filled(pos2(cur_x, control_cy), thumb_r, t.neutral_fg());
-        ui.painter().circle_stroke(
-            pos2(cur_x, control_cy),
-            thumb_r,
-            Stroke::new(1.0, background),
-        );
+        ui.painter()
+            .circle_stroke(pos2(cur_x, control_cy), thumb_r, Stroke::new(1.0, background));
 
         if resp.clicked() || resp.dragged() {
             if let Some(pos) = resp.interact_pointer_pos() {
@@ -1256,11 +1251,7 @@ fn paint_one_row<T>(
     submenu_open: bool, interactive: bool,
 ) -> PaintRowOut<T> {
     let (rect, _) = ui.allocate_at_least(vec2(content_w, control_height()), Sense::hover());
-    let resp = ui.interact(
-        rect,
-        row_id,
-        if interactive { Sense::click() } else { Sense::hover() },
-    );
+    let resp = ui.interact(rect, row_id, if interactive { Sense::click() } else { Sense::hover() });
 
     let pointer_over = interactive
         && ui
@@ -1396,19 +1387,9 @@ fn paint_one_row<T>(
 fn menu_frame(t: &Theme) -> Frame {
     let pad = menu_pad();
     let shadow = if t.light() {
-        egui::Shadow {
-            offset: [0, 2],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(26),
-        }
+        egui::Shadow { offset: [0, 2], blur: 24, spread: 0, color: Color32::from_black_alpha(26) }
     } else {
-        egui::Shadow {
-            offset: [0, 2],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(96),
-        }
+        egui::Shadow { offset: [0, 2], blur: 24, spread: 0, color: Color32::from_black_alpha(96) }
     };
     let inner_stroke = Stroke::new(
         STROKE_HAIRLINE,

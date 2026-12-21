@@ -2666,7 +2666,8 @@ impl WsPersistentStore {
                 if data.model_efforts.get(key).map(String::as_str) == Some(effort) {
                     false
                 } else {
-                    data.model_efforts.insert(key.to_string(), effort.to_string());
+                    data.model_efforts
+                        .insert(key.to_string(), effort.to_string());
                     true
                 }
             }

@@ -324,10 +324,9 @@ impl Thread {
         let notes_height = notes as f32 * WAITING_ROW;
         let turns = match self.embedded {
             true => full,
-            false => Rect::from_min_max(
-                full.min,
-                pos2(full.right(), approval_rect.top() - notes_height),
-            ),
+            false => {
+                Rect::from_min_max(full.min, pos2(full.right(), approval_rect.top() - notes_height))
+            }
         };
 
         self.show_turns(ui, &t, &lay, turns, now);
@@ -1136,9 +1135,7 @@ impl Thread {
             + APPROVAL_PAD
     }
 
-    fn show_approval_panel(
-        &mut self, ui: &mut Ui, t: &Theme, rect: Rect, approvals: &[Approval],
-    ) {
+    fn show_approval_panel(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, approvals: &[Approval]) {
         let idx_id = self.salt.with("approval_idx");
         let mut idx = self.active_approval_idx(ui.ctx(), approvals.len());
         let approval = approvals[idx].clone();
@@ -1146,12 +1143,8 @@ impl Thread {
         let agent = self.agent().title();
 
         // Rounded top corners (> prompt box), flat bottom flush onto the prompt box.
-        let corners = egui::CornerRadius {
-            nw: APPROVAL_TOP_RADIUS,
-            ne: APPROVAL_TOP_RADIUS,
-            sw: 0,
-            se: 0,
-        };
+        let corners =
+            egui::CornerRadius { nw: APPROVAL_TOP_RADIUS, ne: APPROVAL_TOP_RADIUS, sw: 0, se: 0 };
         ui.painter()
             .rect_filled(rect, corners, t.neutral_bg_secondary());
         ui.painter().hline(
@@ -1198,7 +1191,10 @@ impl Thread {
                 t.neutral_fg_secondary(),
             );
             let prev_rect = Rect::from_center_size(
-                pos2(counter_right - cg_w - Space::Xxs.pts() - arrow_size.x * 0.5, header_rect.center().y),
+                pos2(
+                    counter_right - cg_w - Space::Xxs.pts() - arrow_size.x * 0.5,
+                    header_rect.center().y,
+                ),
                 arrow_size,
             );
             let prev_resp = hand(ui, prev_rect, self.salt.with("approval_prev"));
@@ -1217,7 +1213,8 @@ impl Thread {
                 let g = ui
                     .painter()
                     .layout_no_wrap(glyph.into(), phosphor_font_id(11.0), ink);
-                ui.painter().galley(resp.rect.center() - g.size() * 0.5, g, ink);
+                ui.painter()
+                    .galley(resp.rect.center() - g.size() * 0.5, g, ink);
             }
             if prev_resp.clicked() && idx > 0 {
                 idx -= 1;
@@ -1232,11 +1229,11 @@ impl Thread {
 
         // Command rendered as a markdown fenced code block (scrollable only when taller than max)
         let md = Self::approval_code_md(&approval);
-        let full_code_h =
-            self.approval_code.height(&md, inner.width()) + APPROVAL_CODE_BOTTOM_PAD;
+        let full_code_h = self.approval_code.height(&md, inner.width()) + APPROVAL_CODE_BOTTOM_PAD;
         let needs_scroll = full_code_h > APPROVAL_CODE_MAX;
         let view_code_h = full_code_h.min(APPROVAL_CODE_MAX);
-        let code_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), view_code_h));
+        let code_rect =
+            Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), view_code_h));
         let salt = self.salt.with(("approval_code", &approval.id));
         if needs_scroll {
             let clip = code_rect.intersect(ui.clip_rect());
@@ -1248,10 +1245,8 @@ impl Thread {
                     .max_height(view_code_h)
                     .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
-                        let (slot, _) = ui.allocate_exact_size(
-                            vec2(inner.width(), full_code_h),
-                            Sense::hover(),
-                        );
+                        let (slot, _) = ui
+                            .allocate_exact_size(vec2(inner.width(), full_code_h), Sense::hover());
                         let (text, _) =
                             self.approval_code
                                 .paint_at(ui, salt, &md, slot.min, inner.width());
@@ -1799,17 +1794,11 @@ impl Thread {
                         |menu| {
                             menu.set_page(usize::from(show_agents));
                             if show_agents {
-                                let (installed, downloadable): (Vec<_>, Vec<_>) = harnesses
-                                    .iter()
-                                    .partition(|(_, v)| {
-                                        v.as_deref()
-                                            .is_none_or(|id| !id.starts_with(DOWNLOAD))
+                                let (installed, downloadable): (Vec<_>, Vec<_>) =
+                                    harnesses.iter().partition(|(_, v)| {
+                                        v.as_deref().is_none_or(|id| !id.starts_with(DOWNLOAD))
                                     });
-                                menu.header(if begun {
-                                    "Continue in new thread"
-                                } else {
-                                    "Agent"
-                                });
+                                menu.header(if begun { "Continue in new thread" } else { "Agent" });
                                 for (label, value) in installed {
                                     let choice = Pick::Harness(value.clone());
                                     let selected = value.as_deref() == agent.pref().as_deref();
@@ -1843,8 +1832,8 @@ impl Thread {
                                                 Harness::ALL.into_iter().find(|h| h.id() == id)
                                             })
                                             .map(Agent::Runs);
-                                        if let Some((tex, tint)) = dl_agent
-                                            .and_then(|a| harness_logo_texture(ui, t, a))
+                                        if let Some((tex, tint)) =
+                                            dl_agent.and_then(|a| harness_logo_texture(ui, t, a))
                                         {
                                             let size = match dl_agent {
                                                 Some(Agent::Runs(Harness::Codex)) => {
@@ -1866,8 +1855,7 @@ impl Thread {
                             if models.len() > 1
                                 || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
                             {
-                                let inline_count =
-                                    if models.len() <= 5 { models.len() } else { 4 };
+                                let inline_count = if models.len() <= 5 { models.len() } else { 4 };
                                 menu.header("Model");
                                 for (label, value) in models.iter().take(inline_count) {
                                     let choice = Pick::Model(value.clone());
@@ -1895,9 +1883,7 @@ impl Thread {
                                     .as_deref()
                                     .or(default_effort)
                                     .and_then(|cur| {
-                                        efforts
-                                            .iter()
-                                            .position(|(_, v)| v.as_deref() == Some(cur))
+                                        efforts.iter().position(|(_, v)| v.as_deref() == Some(cur))
                                     })
                                     .unwrap_or(0);
                                 let steps = efforts
@@ -1940,8 +1926,7 @@ impl Thread {
                                 let logos: Vec<context_menu::MenuLogo> = harnesses
                                     .iter()
                                     .filter(|(_, v)| {
-                                        v.as_deref()
-                                            .is_none_or(|id| !id.starts_with(DOWNLOAD))
+                                        v.as_deref().is_none_or(|id| !id.starts_with(DOWNLOAD))
                                     })
                                     .filter_map(|(_, value)| {
                                         let row_agent = value
@@ -2019,8 +2004,9 @@ impl Thread {
                 ui.ctx().request_repaint();
             }
             Some(Pick::CloseAgents) => {
-                ui.ctx()
-                    .data_mut(|d| d.remove::<bool>(self.salt.with("thread_model").with("agent_page")));
+                ui.ctx().data_mut(|d| {
+                    d.remove::<bool>(self.salt.with("thread_model").with("agent_page"))
+                });
                 ui.ctx().request_repaint();
             }
             Some(Pick::Harness(Some(value))) if fetch(&value).is_some() => {
@@ -2217,12 +2203,8 @@ fn harness_logo_texture(ui: &Ui, t: &Theme, agent: Agent) -> Option<(egui::Textu
 
 fn paint_harness_logo(ui: &Ui, t: &Theme, rect: Rect, agent: Agent) {
     if let Some((texture, tint)) = harness_logo_texture(ui, t, agent) {
-        ui.painter().image(
-            texture,
-            rect,
-            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            tint,
-        );
+        ui.painter()
+            .image(texture, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), tint);
     }
 }
 

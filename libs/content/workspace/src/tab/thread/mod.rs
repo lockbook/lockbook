@@ -1107,13 +1107,20 @@ impl Thread {
     }
 
     fn approvals(&self) -> Vec<Approval> {
-        let mut all = self.run.as_ref().map_or_else(Vec::new, |run| run.approvals.clone());
+        let mut all = self
+            .run
+            .as_ref()
+            .map_or_else(Vec::new, |run| run.approvals.clone());
         all.extend(self.preview_approvals.iter().cloned());
         all
     }
 
     fn approve(&mut self, approval: &str, answer: Answer) {
-        if self.preview_approvals.iter().any(|asked| asked.id == approval) {
+        if self
+            .preview_approvals
+            .iter()
+            .any(|asked| asked.id == approval)
+        {
             self.preview_approvals.retain(|asked| asked.id != approval);
             return;
         }
@@ -1166,13 +1173,15 @@ impl Thread {
             reason: Some("verify UI changes compile and pass".into()),
             wider: Some("run commands in this folder".into()),
         };
-        let demo_approval_long = || Approval {
+        let demo_approval_long = || {
+            Approval {
             id: "preview-approval-long".into(),
             call: "preview-call-long".into(),
             asks: "run `bash -c \"set -e\ncargo fmt --check\ncargo clippy -p workspace -- -D warnings\ncargo test -p workspace tab::thread::tests\"`".into(),
             command: Some("set -e\ncargo fmt --check\ncargo clippy -p workspace -- -D warnings\ncargo test -p workspace tab::thread::tests".into()),
             reason: Some("run full CI checks across the workspace before pushing".into()),
             wider: Some("run commands in this folder".into()),
+        }
         };
         let demo_task = || TaskView {
             id: "preview-task-1".into(),
@@ -1204,11 +1213,13 @@ impl Thread {
             }
             "access" => self.asking = Some(demo_asking()),
             "approval" => {
-                self.preview_approvals.retain(|a| a.id != "preview-approval-1");
+                self.preview_approvals
+                    .retain(|a| a.id != "preview-approval-1");
                 self.preview_approvals.push(demo_approval());
             }
             "approval-long" => {
-                self.preview_approvals.retain(|a| a.id != "preview-approval-long");
+                self.preview_approvals
+                    .retain(|a| a.id != "preview-approval-long");
                 self.preview_approvals.push(demo_approval_long());
             }
             "task" => {
