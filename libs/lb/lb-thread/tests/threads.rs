@@ -962,7 +962,7 @@ async fn a_read_the_user_refuses_is_refused() {
     .await;
 
     let buffer = read(&lb, id).await.unwrap();
-    let refused = "lockbook said: the user did not let you read /plans/q1.md";
+    let refused = "lockbook said: the user denied your request to read /plans/q1.md";
     assert_eq!(answers(&buffer), [refused]);
     assert!(
         !buffer
@@ -1036,7 +1036,7 @@ async fn a_read_the_user_takes_a_while_over_is_handed_to_request_access() {
     .await;
 
     let buffer = read(&lb, id).await.unwrap();
-    let told = "lockbook said: the user hasn't answered whether you can read /plans/q1.md. If you still need it, call request_access with path /plans/q1.md and a reason, then stop and wait for them.";
+    let told = "lockbook said: the user hasn't answered your request to read /plans/q1.md. If you still need it, call request_access with path /plans/q1.md and a reason. Then end your turn and wait for their answer.";
     assert_eq!(answers(&buffer), [told]);
     let last = events.iter().rev().find_map(|event| match event {
         Event::Approvals(approvals) => Some(approvals.clone()),

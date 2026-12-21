@@ -298,13 +298,13 @@ mod tests {
             assert!(ok && text.contains("zebra crossing"), "{text}");
             let edit = json!({"path": path, "old": "zebra", "new": "horse"});
             let (text, ok) = done(call(&mut tools, "edit", edit));
-            assert!(!ok && text.contains("whose contents you can only read"), "{text}");
+            assert!(!ok && text.contains("a thread's contents can't be edited"), "{text}");
             let unthreaded = json!({"path": path, "to": "/home/plain.md"});
             let (text, ok) = done(call(&mut tools, "move", unthreaded));
             assert!(!ok && text.contains("can't change a file's extension"), "{text}");
         }
         let (text, ok) = done(call(&mut tools, "create", json!({"path": "/home/new.thread"})));
-        assert!(!ok && text.contains("not yours to make"), "{text}");
+        assert!(!ok && text.contains("you can't create a thread"), "{text}");
         let onto = json!({"path": "/home/todo.md", "to": "/home/new.thread"});
         let (text, ok) = done(call(&mut tools, "move", onto));
         assert!(!ok && text.contains("can't change a file's extension"), "{text}");

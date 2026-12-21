@@ -485,9 +485,9 @@ fn threads_are_files_whose_contents_are_kept_from_agents() {
 
     let edit = json!({"path": "/home/talk.thread", "old": "a", "new": "b"});
     let (text, ok) = call(&mut tools, "edit", edit);
-    assert!(!ok && text.contains("whose contents you can only read"), "{text}");
+    assert!(!ok && text.contains("a thread's contents can't be edited"), "{text}");
     let (text, ok) = call(&mut tools, "create", json!({"path": "/home/new.thread"}));
-    assert!(!ok && text.contains("not yours to make"), "{text}");
+    assert!(!ok && text.contains("you can't create a thread"), "{text}");
 
     let renamed = json!({"path": "/home/talk.thread", "to": "/home/chat.thread"});
     assert!(call(&mut tools, "move", renamed).1);
@@ -507,10 +507,10 @@ fn moving_keeps_a_files_extension() {
     let mut tools = Tools::new(lb.clone(), Scope::new("/home/"));
 
     for (from, to, keep) in [
-        ("/home/talk.thread", "/home/talk.md", "keep .thread"),
-        ("/home/todo.md", "/home/todo.thread", "keep .md"),
-        ("/home/todo.md", "/home/todo", "keep .md"),
-        ("/home/README", "/home/README.md", "keep the name without one"),
+        ("/home/talk.thread", "/home/talk.md", "must end in .thread"),
+        ("/home/todo.md", "/home/todo.thread", "must end in .md"),
+        ("/home/todo.md", "/home/todo", "must end in .md"),
+        ("/home/README", "/home/README.md", "must not have an extension"),
     ] {
         let (text, ok) = call(&mut tools, "move", json!({"path": from, "to": to}));
         assert!(!ok && text.contains("can't change a file's extension") && text.contains(keep));

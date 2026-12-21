@@ -1354,7 +1354,7 @@ mod tests {
         let approval = asked(&hosted);
         hosted.tell(Command::Approve { approval: approval.id, answer: Answer::Deny });
         let (thread, _) = hosted.settle();
-        let refused = "the user did not let you read /plans/q1.md";
+        let refused = "the user denied your request to read /plans/q1.md";
         assert_eq!(results(&thread), [(refused, false)]);
         assert!(grants(&thread).is_empty());
     }

@@ -108,9 +108,9 @@ impl Mcp {
         let mut schemas = tools::schemas();
         schemas.push(schema(
             "request_access",
-            "Ask the user to let you into a folder or note outside the ones you can work in, or to let you write where you can only read. A call that reaches there asks them by itself; this asks ahead, with your reason. The user answers in their own time; stop and wait for them.",
+            "Request access to a folder or note outside the folders you can work in, or write access to one you can only read. You don't need this before every call: calling a tool on a path outside your folders prompts the user automatically. Use it to ask in advance and give your reason. The user may take a while to answer, so after calling it, end your turn and wait.",
             json!({
-                "path": { "type": "string", "description": "absolute path of the folder or note, or of a note you mean to create" },
+                "path": { "type": "string", "description": "absolute path of the folder or note you want access to; it can be a note that doesn't exist yet if you want to create it" },
                 "reason": { "type": "string", "description": "what you need it for, shown to the user" },
                 "write": { "type": "boolean", "description": "ask to write there as well as read" },
             }),
@@ -213,16 +213,18 @@ impl Mcp {
         let id = self.thread?;
         let path = self.tools.path_of(id)?;
         Some(format!(
-            "This conversation is the Lockbook thread {path}. Its link, lb://{id}, stays the same \
-             when the thread is moved or renamed: use the link to refer to the thread."
+            "This conversation is the Lockbook thread {path}. Its link is lb://{id}. The link \
+             keeps working when the thread is moved or renamed, so use it when you refer to this \
+             thread."
         ))
     }
 
     fn instructions(&self) -> String {
         let folders = self.scope().folders().join(", ");
         let mut out = format!(
-            "These tools work in the user's Lockbook, a vault of notes. You can work in {folders}; \
-             a call that reaches anywhere else asks the user, and waits for their answer."
+            "These tools work in the user's Lockbook, a vault of notes. You can work in {folders}. \
+             If you call a tool on a path anywhere else, the user is asked to allow it, and the \
+             call waits for their answer."
         );
         if let Some(whereabouts) = self.whereabouts() {
             out.push_str(&format!(" {whereabouts}"));

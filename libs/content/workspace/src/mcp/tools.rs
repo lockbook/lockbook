@@ -502,7 +502,9 @@ impl Tools {
             return Err(Outcome::err("old must not be empty; use create for a new note"));
         }
         if path.ends_with(THREAD) {
-            return Err(format!("{path} is a thread, whose contents you can only read").into());
+            return Err(
+                format!("{path} is a thread, and a thread's contents can't be edited").into()
+            );
         }
         let file = self.writable_file(&path)?;
         if file.is_folder() {
@@ -538,7 +540,9 @@ impl Tools {
         let text = str_arg(args, "text");
         let path = str_arg(args, "path");
         if normalize(&path).ends_with(THREAD) {
-            return Err(Outcome::err("a thread is not yours to make; choose another name"));
+            return Err(Outcome::err(
+                "you can't create a thread; choose a name that doesn't end in .thread",
+            ));
         }
         let (path, id) = self.put(&path, text.as_bytes())?;
         match self.lb.get_file_link_url(id) {
@@ -553,10 +557,10 @@ impl Tools {
         let to = self.free(&str_arg(args, "to"))?;
         if file.is_document() && extension(&path) != extension(&to) {
             let keep = match extension(&path) {
-                Some(ext) => format!("keep .{ext} at the end of the name"),
-                None => "keep the name without one".into(),
+                Some(ext) => format!("the new name must end in .{ext}"),
+                None => "the new name must not have an extension".into(),
             };
-            return Err(format!("moving can't change a file's extension; {keep}").into());
+            return Err(format!("a move can't change a file's extension; {keep}").into());
         }
         let (dir, name) = to.rsplit_once('/').unwrap_or_default();
         let dir = format!("{dir}/");

@@ -29,7 +29,7 @@ impl Wanted {
     }
 
     pub fn refused(&self) -> String {
-        format!("the user did not let you {}", self.asks)
+        format!("the user denied your request to {}", self.asks)
     }
 
     pub fn unanswered(&self) -> String {
@@ -37,15 +37,15 @@ impl Wanted {
             .grants
             .iter()
             .map(|access| match access.write {
-                true => format!("path {} and write true", access.path),
-                false => format!("path {}", access.path),
+                true => format!("path {}, write true and a reason", access.path),
+                false => format!("path {} and a reason", access.path),
             })
             .collect();
         format!(
-            "the user hasn't answered whether you can {}. If you still need it, call \
-             request_access with {} and a reason, then stop and wait for them.",
+            "the user hasn't answered your request to {}. If you still need it, call \
+             request_access with {}. Then end your turn and wait for their answer.",
             self.asks,
-            asks.join(", and again with ")
+            asks.join("; then call it again with ")
         )
     }
 }
@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(read.granted(Answer::Allow), [access("/plans/q1.md", false)]);
         assert_eq!(read.granted(Answer::AllowWider), [access("/plans/", false)]);
         assert!(read.granted(Answer::Deny).is_empty());
-        assert_eq!(read.refused(), "the user did not let you read /plans/q1.md");
+        assert_eq!(read.refused(), "the user denied your request to read /plans/q1.md");
 
         let list = Wanted {
             asks: "list /plans/".into(),
@@ -115,9 +115,10 @@ mod tests {
         assert_eq!(mv.wider().as_deref(), Some("read and write in /inbox/ and /taxes/"));
         assert_eq!(
             mv.unanswered(),
-            "the user hasn't answered whether you can move /inbox/a.pdf to /taxes/a.pdf. If you \
-             still need it, call request_access with path /inbox/a.pdf and write true, and again \
-             with path /taxes/a.pdf and write true and a reason, then stop and wait for them."
+            "the user hasn't answered your request to move /inbox/a.pdf to /taxes/a.pdf. If you \
+             still need it, call request_access with path /inbox/a.pdf, write true and a reason; \
+             then call it again with path /taxes/a.pdf, write true and a reason. Then end your \
+             turn and wait for their answer."
         );
     }
 }
