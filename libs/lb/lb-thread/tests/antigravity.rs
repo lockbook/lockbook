@@ -2,7 +2,8 @@ use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Line, Outcome};
 use lb_thread::render::{self, DECLINED, Step};
 use lb_thread::{
-    Approval, Command, Event, Harness, Options, Writing, antigravity_models, fork, host, read, send,
+    Answer, Approval, Command, Event, Harness, Options, Writing, antigravity_models, fork, host,
+    read, send,
 };
 use std::future::pending;
 use std::path::PathBuf;
@@ -370,7 +371,7 @@ async fn approvals_allow_deny_and_preserve_multiline_commands() {
         let first = asked(&mut events).await;
         assert_eq!(first[0].asks, "run `git status --short`");
         commands
-            .send(Command::Approve { approval: first[0].id.clone(), allow: true })
+            .send(Command::Approve { approval: first[0].id.clone(), answer: Answer::Allow })
             .unwrap();
         line(&mut events, "first ended", |b| matches!(b, Body::End { .. })).await;
 
@@ -378,7 +379,7 @@ async fn approvals_allow_deny_and_preserve_multiline_commands() {
         let second = asked(&mut events).await;
         assert_eq!(second[0].asks, "run `echo first\necho second`");
         commands
-            .send(Command::Approve { approval: second[0].id.clone(), allow: false })
+            .send(Command::Approve { approval: second[0].id.clone(), answer: Answer::Deny })
             .unwrap();
         line(&mut events, "second ended", |b| matches!(b, Body::End { .. })).await;
         commands.send(Command::Close).unwrap();

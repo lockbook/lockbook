@@ -4,13 +4,16 @@ use crate::harness::{
     Stream, TaskBegan, TaskEnded, Turned,
 };
 use crate::session::{Command, Lease, lost};
-use crate::{Error, Event, Me, Options, Writing, append, checkout, embeds, push, read, sync};
+use crate::{
+    Access, Answer, Error, Event, Me, Options, Wanted, Writing, append, checkout, embeds, push,
+    read, sync,
+};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::thread::{Body, Item, Origin, Outcome, TaskKind, TaskStatus};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
 use std::path::PathBuf;
@@ -67,6 +70,7 @@ pub async fn host<S: Server, D: LocalDocuments>(
             news: Vec::new(),
             news_due: None,
             approvals: Vec::new(),
+            held: Vec::new(),
             stopping: None,
             passing: None,
             rewind: None,
@@ -103,6 +107,13 @@ struct Tracked {
     title: String,
 }
 
+struct Held {
+    request: String,
+    message: Value,
+    wanted: Wanted,
+    since: Instant,
+}
+
 struct Stopping {
     since: Instant,
     turns: HashSet<Uuid>,
@@ -134,6 +145,7 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     news: Vec<String>,
     news_due: Option<Instant>,
     approvals: Vec<Approval>,
+    held: Vec<Held>,
 
     stopping: Option<Stopping>,
     passing: Option<Uuid>,
@@ -157,7 +169,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         let mut listening = true;
         loop {
             let idle = self.current.is_none() && self.waiting.is_empty();
-            let quiet = idle && self.tasks.is_empty();
+            let quiet = idle && self.tasks.is_empty() && self.held.is_empty();
             match (quiet, self.quiet_since) {
                 (true, None) => self.quiet_since = Some(Instant::now()),
                 (false, _) => self.quiet_since = None,
@@ -178,6 +190,12 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 (None, None, Some(since)) if self.running.is_some() => since + REST_AFTER,
                 _ => now + Duration::from_secs(60 * 60),
             };
+            let holding = self
+                .held
+                .iter()
+                .map(|held| held.since + self.opts.hold)
+                .min();
+            let deadline = holding.map_or(deadline, |until| until.min(deadline));
             tokio::select! {
                 command = commands.recv(), if listening => match command {
                     Some(command) => self.command(command).await?,
@@ -188,7 +206,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 },
                 frames = next(&mut self.running) => self.frames(frames).await?,
                 _ = tokio::time::sleep_until(deadline) => {
-                    if self.stopping.is_some() {
+                    if holding.is_some_and(|until| Instant::now() >= until) {
+                        self.expire().await?;
+                    } else if self.stopping.is_some() {
                         self.kill().await?;
                     } else if quiet && self.news_due.is_none() {
                         self.rest().await;
@@ -214,9 +234,12 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
             Command::Grant { path, write } => self.write(Body::Grant { path, write }).await,
             Command::StopTask(task) => self.stop_task(&task).await,
-            Command::Approve { approval, allow } => {
+            Command::Approve { approval, answer } => {
+                if self.release(&approval, answer).await? {
+                    return Ok(());
+                }
                 if let Some(running) = &mut self.running {
-                    running.approve(&approval, allow);
+                    running.approve(&approval, answer.allows());
                 }
                 self.resolved(&approval);
                 Ok(())
@@ -652,7 +675,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 Ok(())
             }
             Frame::Resolved(approval) => {
-                self.resolved(&approval);
+                match self.held.iter().position(|held| held.request == approval) {
+                    Some(at) => self.unhold(at),
+                    None => self.resolved(&approval),
+                }
                 Ok(())
             }
             Frame::Other => Ok(()),
@@ -676,6 +702,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     fn unasked(&mut self) {
+        self.held.clear();
         if !self.approvals.is_empty() {
             self.approvals.clear();
             (self.on_event)(Event::Approvals(Vec::new()));
@@ -683,6 +710,27 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn asks(&mut self, request: String, message: Value) -> Result<(), Error> {
+        let Some(serve) = self.opts.serve.clone() else { return self.reply(&request, None).await };
+        if message.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            self.cancelled(message.pointer("/params/requestId"));
+            return self.reply(&request, None).await;
+        }
+        let asked = message.clone();
+        let served = tokio::task::spawn_blocking(move || match serve.wants(&asked) {
+            Some(wanted) => Err(wanted),
+            None => Ok(serve.handle(asked)),
+        });
+        match served.await {
+            Ok(Ok(reply)) => self.reply(&request, reply).await,
+            Ok(Err(wanted)) => {
+                self.hold(request, message, wanted);
+                Ok(())
+            }
+            Err(_) => self.reply(&request, None).await,
+        }
+    }
+
+    async fn handle(&mut self, request: String, message: Value) -> Result<(), Error> {
         let reply = match self.opts.serve.clone() {
             Some(serve) => tokio::task::spawn_blocking(move || serve.handle(message))
                 .await
@@ -690,10 +738,106 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 .flatten(),
             None => None,
         };
+        self.reply(&request, reply).await
+    }
+
+    async fn reply(&mut self, request: &str, reply: Option<Value>) -> Result<(), Error> {
         if let Some(running) = &mut self.running {
-            let _ = running.answer(&request, reply).await;
+            let _ = running.answer(request, reply).await;
         }
         Ok(())
+    }
+
+    fn hold(&mut self, request: String, message: Value, wanted: Wanted) {
+        if !self.held.iter().any(|held| held.wanted == wanted) {
+            let approval = Approval {
+                id: request.clone(),
+                call: String::new(),
+                asks: wanted.asks.clone(),
+                reason: None,
+                wider: wanted.wider(),
+            };
+            self.approvals.push(approval);
+            (self.on_event)(Event::Approvals(self.approvals.clone()));
+        }
+        let since = Instant::now();
+        self.held.push(Held { request, message, wanted, since });
+    }
+
+    async fn release(&mut self, approval: &str, answer: Answer) -> Result<bool, Error> {
+        let Some(held) = self.held.iter().find(|held| held.request == approval) else {
+            return Ok(false);
+        };
+        let wanted = held.wanted.clone();
+        let (released, kept) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|held| held.wanted == wanted);
+        self.held = kept;
+        self.resolved(approval);
+        for Access { path, write } in wanted.granted(answer).to_vec() {
+            self.write(Body::Grant { path, write }).await?;
+        }
+        for held in released {
+            match answer.allows() {
+                true => self.handle(held.request, held.message).await?,
+                false => {
+                    let refused = refusal(&held.message, &wanted.refused());
+                    self.reply(&held.request, refused).await?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    async fn expire(&mut self) -> Result<(), Error> {
+        let now = Instant::now();
+        let due: Vec<Wanted> = self
+            .held
+            .iter()
+            .filter(|held| held.since + self.opts.hold <= now)
+            .map(|held| held.wanted.clone())
+            .collect();
+        let (due, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|held| due.contains(&held.wanted));
+        self.held = kept;
+        for held in due {
+            let told = refusal(&held.message, &held.wanted.unanswered());
+            self.reply(&held.request, told).await?;
+            self.resolved(&held.request);
+        }
+        Ok(())
+    }
+
+    fn cancelled(&mut self, call: Option<&Value>) {
+        let Some(call) = call else { return };
+        let gone = |held: &Held| held.message.get("id") == Some(call);
+        if let Some(at) = self.held.iter().position(gone) {
+            self.unhold(at);
+        }
+    }
+
+    fn unhold(&mut self, at: usize) {
+        let held = self.held.remove(at);
+        match self.held.iter().find(|left| left.wanted == held.wanted) {
+            Some(left) => {
+                let (from, to) = (held.request, left.request.clone());
+                for approval in self.approvals.iter_mut().filter(|a| a.id == from) {
+                    approval.id = to.clone();
+                }
+                (self.on_event)(Event::Approvals(self.approvals.clone()));
+            }
+            None => self.resolved(&held.request),
+        }
+    }
+
+    fn abandon(&mut self) {
+        if !self.open().is_empty() {
+            return;
+        }
+        for held in std::mem::take(&mut self.held) {
+            self.resolved(&held.request);
+        }
     }
 
     async fn keep(&mut self, shot: Shot) -> Result<(), Error> {
@@ -883,6 +1027,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 self.end(message, outcome, detail.clone()).await?;
             }
         }
+        self.abandon();
         Ok(())
     }
 
@@ -999,4 +1144,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         })
         .await
     }
+}
+
+fn refusal(message: &Value, text: &str) -> Option<Value> {
+    let id = message.get("id")?.clone();
+    let result = json!({"content": [{"type": "text", "text": text}], "isError": true});
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }

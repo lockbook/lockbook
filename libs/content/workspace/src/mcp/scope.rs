@@ -6,9 +6,8 @@ pub struct Grant {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scope {
-    folders: Vec<String>,
-    read_only: Vec<String>,
-    hidden: Vec<String>,
+    writable_paths: Vec<String>,
+    readable_paths: Vec<String>,
 }
 
 impl Scope {
@@ -17,50 +16,37 @@ impl Scope {
     }
 
     pub fn with_folder(mut self, path: &str) -> Self {
-        self.folders.push(folder(path));
+        self.writable_paths.push(folder(path));
         self
     }
 
     pub fn with_grant(mut self, grant: &Grant) -> Self {
         let dir = folder(&grant.path);
         match grant.write {
-            true => self.folders.push(dir),
-            false => self.read_only.push(dir),
+            true => self.writable_paths.push(dir),
+            false => self.readable_paths.push(dir),
         }
         self
     }
 
-    pub fn hiding(mut self, path: &str) -> Self {
-        self.hidden
-            .push(normalize(path).trim_end_matches('/').to_string());
-        self
-    }
-
-    pub fn folders(&self) -> &[String] {
-        &self.folders
+    pub fn writable_paths(&self) -> &[String] {
+        &self.writable_paths
     }
 
     pub fn working_dir(&self) -> Option<&str> {
-        self.folders.first().map(String::as_str)
+        self.writable_paths.first().map(String::as_str)
     }
 
     pub fn visible(&self, path: &str) -> bool {
-        self.allowed(path) && !self.walled(path) && !self.hidden(path)
-    }
-
-    pub fn hidden(&self, path: &str) -> bool {
-        let path = normalize(path);
-        self.hidden
-            .iter()
-            .any(|hidden| hidden == path.trim_end_matches('/'))
+        self.allowed(path) && !self.walled(path)
     }
 
     pub fn allowed(&self, path: &str) -> bool {
-        self.writable(path) || within(&self.read_only, path)
+        self.writable(path) || within(&self.readable_paths, path)
     }
 
     pub fn writable(&self, path: &str) -> bool {
-        within(&self.folders, path)
+        within(&self.writable_paths, path)
     }
 
     pub fn walled(&self, path: &str) -> bool {
@@ -72,9 +58,9 @@ impl Scope {
             "does not exist".into()
         } else {
             let folders: Vec<&str> = self
-                .folders
+                .writable_paths
                 .iter()
-                .chain(&self.read_only)
+                .chain(&self.readable_paths)
                 .map(String::as_str)
                 .collect();
             format!(
@@ -170,16 +156,6 @@ mod tests {
         assert!(!s.walled("/team/notes/public.md"));
         assert!(!s.visible("/team/.secret/keys.md"));
         assert_eq!(s.refusal("/team/.secret/keys.md"), "does not exist");
-    }
-
-    #[test]
-    fn a_hidden_path_is_out_and_its_neighbours_are_not() {
-        let s = scope().hiding("/team/talk.thread");
-        assert!(!s.visible("/team/talk.thread"));
-        assert!(!s.visible("/team//talk.thread/"));
-        assert!(!s.walled("/team/talk.thread"));
-        assert!(s.visible("/team/other.thread"));
-        assert!(s.visible("/team/deep/talk.thread"));
     }
 
     #[test]

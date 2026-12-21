@@ -3,7 +3,7 @@ use lb_rs::blocking::Lb;
 use serde_json::{Value, json};
 
 use super::tools::Tools;
-use super::{Ask, Grant, Mcp, Outcome, Scope};
+use super::{Ask, Grant, Mcp, Outcome, Scope, Wants};
 use crate::test_utils::ws::test_lb;
 
 fn write(lb: &Lb, path: &str, text: &str) -> Uuid {
@@ -106,7 +106,7 @@ fn cached_search_hits_follow_scope_changes_and_skip_moved_notes() {
     let mut tools = Tools::new(lb.clone(), Scope::new("/home"));
     let search = |tools: &mut Tools| call(tools, "search", json!({"query": "milk"})).0;
     assert!(search(&mut tools).contains("todo.md"));
-    tools.set_scope(Scope::new("/home").hiding("/home/todo.md"));
+    tools.set_scope(Scope::new("/home/notes"));
     assert_eq!(search(&mut tools), "no matches");
     tools.set_scope(Scope::new("/home"));
     assert!(search(&mut tools).contains("todo.md"));
@@ -219,25 +219,20 @@ fn a_file_is_named_by_its_link_or_id_as_well_as_its_path() {
 }
 
 #[test]
-fn a_scope_can_hold_more_folders_and_hide_a_path() {
+fn a_scope_can_hold_more_folders() {
     let lb = small_vault();
-    write(&lb, "/home/talk.thread", "{}");
-    let scope = Scope::new("/home/team").hiding("/home/team/public.md");
+    let scope = Scope::new("/home/team");
     let mut tools = Tools::new(lb.clone(), scope.clone());
 
-    assert_eq!(call(&mut tools, "list", json!({})).0, "(empty)");
-    let (text, ok) = call(&mut tools, "read", json!({"path": "/home/team/public.md"}));
-    assert!(!ok && text.contains("does not exist"), "{text}");
-    let (text, ok) = call(&mut tools, "create", json!({"path": "/home/team/public.md"}));
-    assert!(!ok && text.contains("is taken"), "{text}");
+    assert_eq!(call(&mut tools, "list", json!({})).0, "public.md");
     let (text, ok) = call(&mut tools, "read", json!({"path": "/elsewhere/x.md"}));
     assert!(!ok && text.contains("outside"), "{text}");
 
     tools.set_scope(scope.with_folder("/elsewhere"));
     assert_eq!(call(&mut tools, "read", json!({"path": "/elsewhere/x.md"})).0, "x marks the team");
-    let (hits, _) = call(&mut tools, "search", json!({"query": "team"}));
+    let (hits, _) = call(&mut tools, "search", json!({"query": "marks"}));
     assert_eq!(hits, "/elsewhere/x.md\n  x marks the team");
-    assert_eq!(call(&mut tools, "list", json!({})).0, "(empty)");
+    assert_eq!(call(&mut tools, "list", json!({})).0, "public.md");
 
     let mut nowhere = Tools::new(lb.clone(), Scope::default());
     let (text, ok) = call(&mut nowhere, "list", json!({}));
@@ -378,12 +373,18 @@ fn a_grant_to_read_is_not_a_grant_to_write() {
 #[test]
 fn walls_are_not_for_asking() {
     let lb = small_vault();
-    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/notes/").hiding("/home/talk.thread"));
-    write(&lb, "/home/talk.thread", "{}");
-    for path in ["/home/team/.secret", "/home/team/.agent", "/home/talk.thread", "/nowhere"] {
-        let (text, ok) = asked(&mut mcp, json!({"path": path, "reason": "curious", "write": true}));
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/notes/"));
+    for (path, write) in
+        [("/home/team/.secret", true), ("/home/team/.agent/new.md", true), ("/nowhere", false)]
+    {
+        let (text, ok) =
+            asked(&mut mcp, json!({"path": path, "reason": "curious", "write": write}));
         assert!(!ok && text == format!("{path} does not exist"), "{text}");
     }
+    let (text, ok) =
+        asked(&mut mcp, json!({"path": "/plans/new.md", "reason": "r", "write": true}));
+    assert!(ok && text.contains("read and write in /plans/new.md"), "{text}");
+    mcp.answer(false);
     let (text, ok) = asked(&mut mcp, json!({"path": "/elsewhere"}));
     assert!(!ok && text.contains("needs a reason"), "{text}");
     assert!(mcp.asked().is_none());
@@ -466,4 +467,158 @@ fn it_speaks_mcp() {
     assert_eq!(mcp.handle(&nameless).unwrap()["error"]["code"], -32602);
     let unknown = json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list"});
     assert_eq!(mcp.handle(&unknown).unwrap()["error"]["code"], -32601);
+}
+
+#[test]
+fn threads_are_files_whose_contents_are_kept_from_agents() {
+    let lb = small_vault();
+    write(&lb, "/home/talk.thread", "");
+    write(&lb, "/home/older.thread", "");
+    write(&lb, "/home/notes/talk.md", "milk talk");
+    let mut tools = Tools::new(lb.clone(), Scope::new("/home/"));
+
+    let listed = call(&mut tools, "list", json!({})).0;
+    assert_eq!(listed, "notes/\nteam/\nolder.thread\ntalk.thread\ntodo.md");
+    assert!(call(&mut tools, "read", json!({"path": "/home/talk.thread"})).1);
+    let (hits, _) = call(&mut tools, "search", json!({"query": "talk"}));
+    assert_eq!(hits, "/home/notes/talk.md\n  milk talk");
+
+    let edit = json!({"path": "/home/talk.thread", "old": "a", "new": "b"});
+    let (text, ok) = call(&mut tools, "edit", edit);
+    assert!(!ok && text.contains("a thread's contents can't be edited"), "{text}");
+    let (text, ok) = call(&mut tools, "create", json!({"path": "/home/new.thread"}));
+    assert!(!ok && text.contains("you can't create a thread"), "{text}");
+
+    let renamed = json!({"path": "/home/talk.thread", "to": "/home/chat.thread"});
+    assert!(call(&mut tools, "move", renamed).1);
+    let moved = json!({"path": "/home/chat.thread", "to": "/home/notes/chat.thread"});
+    assert!(call(&mut tools, "move", moved).1);
+    let notes = json!({"path": "/home/notes", "to": "/home/kept"});
+    assert!(call(&mut tools, "move", notes).1);
+    assert!(lb.get_by_path("/home/kept/chat.thread").is_ok());
+    assert!(call(&mut tools, "delete", json!({"path": "/home/older.thread"})).1);
+}
+
+#[test]
+fn moving_keeps_a_files_extension() {
+    let lb = small_vault();
+    write(&lb, "/home/talk.thread", "");
+    write(&lb, "/home/README", "read me");
+    let mut tools = Tools::new(lb.clone(), Scope::new("/home/"));
+
+    for (from, to, keep) in [
+        ("/home/talk.thread", "/home/talk.md", "must end in .thread"),
+        ("/home/todo.md", "/home/todo.thread", "must end in .md"),
+        ("/home/todo.md", "/home/todo", "must end in .md"),
+        ("/home/README", "/home/README.md", "must not have an extension"),
+    ] {
+        let (text, ok) = call(&mut tools, "move", json!({"path": from, "to": to}));
+        assert!(!ok && text.contains("can't change a file's extension") && text.contains(keep));
+        assert!(lb.get_by_path(from).is_ok(), "{from}");
+    }
+    assert!(call(&mut tools, "move", json!({"path": "/home/todo.md", "to": "/home/list.md"})).1);
+    assert!(call(&mut tools, "move", json!({"path": "/home/notes", "to": "/home/notes.v2"})).1);
+}
+
+fn wants(mcp: &Mcp, name: &str, args: Value) -> Option<Wants> {
+    let message =
+        json!({"id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    mcp.wants(&message)
+}
+
+fn grant(path: &str, write: bool) -> Grant {
+    Grant { path: path.into(), write }
+}
+
+fn wanted(mcp: &Mcp, name: &str, args: Value, asks: &str, grants: &[Grant], folders: &[Grant]) {
+    let want = Wants { asks: asks.into(), grants: grants.to_vec(), folders: folders.to_vec() };
+    assert_eq!(wants(mcp, name, args), Some(want), "{asks}");
+}
+
+#[test]
+fn a_call_beyond_reach_wants_what_it_touches_and_the_folders_around() {
+    let lb = small_vault();
+    let x = lb.get_by_path("/elsewhere/x.md").unwrap().id;
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"));
+
+    let x_read = [grant("/elsewhere/x.md", false)];
+    let around = [grant("/elsewhere/", false)];
+    wanted(
+        &mcp,
+        "read",
+        json!({"path": "/elsewhere/x.md"}),
+        "read /elsewhere/x.md",
+        &x_read,
+        &around,
+    );
+    wanted(
+        &mcp,
+        "read",
+        json!({"path": format!("lb://{x}")}),
+        "read /elsewhere/x.md",
+        &x_read,
+        &around,
+    );
+    wanted(&mcp, "list", json!({"path": "/elsewhere"}), "list /elsewhere/", &around, &around);
+    wanted(
+        &mcp,
+        "list",
+        json!({"path": "/"}),
+        "list /",
+        &[grant("/", false)],
+        &[grant("/", false)],
+    );
+
+    let x_write = [grant("/elsewhere/x.md", true)];
+    let around = [grant("/elsewhere/", true)];
+    let edit = json!({"path": "/elsewhere/x.md", "old": "x", "new": "y"});
+    wanted(&mcp, "edit", edit, "edit /elsewhere/x.md", &x_write, &around);
+    wanted(
+        &mcp,
+        "delete",
+        json!({"path": "/elsewhere/x.md"}),
+        "delete /elsewhere/x.md",
+        &x_write,
+        &around,
+    );
+    let new = json!({"path": "/elsewhere/deep/new.md"});
+    let made = [grant("/elsewhere/deep/new.md", true)];
+    wanted(&mcp, "create", new, "create /elsewhere/deep/new.md", &made, &around);
+
+    let out = json!({"path": "/home/todo.md", "to": "/elsewhere/todo.md"});
+    let there = [grant("/elsewhere/todo.md", true)];
+    wanted(&mcp, "move", out, "move /home/todo.md to /elsewhere/todo.md", &there, &around);
+    let both = json!({"path": "/elsewhere/x.md", "to": "/away/x.md"});
+    let grants = [grant("/elsewhere/x.md", true), grant("/away/x.md", true)];
+    let folders = [grant("/", true)];
+    wanted(&mcp, "move", both, "move /elsewhere/x.md to /away/x.md", &grants, &folders);
+
+    mcp.grant(grant("/elsewhere/", false));
+    let edit = json!({"path": "/elsewhere/x.md", "old": "x", "new": "y"});
+    wanted(&mcp, "edit", edit, "edit /elsewhere/x.md", &x_write, &around);
+
+    for (name, args) in [
+        ("read", json!({"path": "/home/notes/plan.md"})),
+        ("read", json!({"path": "/elsewhere/x.md"})),
+        ("read", json!({"path": "/home/team/.secret/keys.md"})),
+        ("read", json!({"path": "/away/missing.md"})),
+        ("read", json!({"path": "/elsewhere"})),
+        ("list", json!({"path": "/elsewhere/x.md"})),
+        ("list", json!({})),
+        ("search", json!({"query": "team"})),
+        ("edit", json!({"path": "/elsewhere/x.md", "old": "", "new": "y"})),
+        ("create", json!({"path": "/away/.secret/new.md"})),
+        ("create", json!({"path": "/away/new.thread"})),
+        ("create", json!({"path": "/elsewhere/x.md"})),
+        ("move", json!({"path": "/elsewhere/x.md", "to": "/away/x.txt"})),
+        ("move", json!({"path": "/elsewhere/x.md", "to": "/home/todo.md"})),
+        ("move", json!({"path": "/home/team", "to": "/away/team"})),
+        ("move", json!({"path": "/away/missing.md", "to": "/home/missing.md"})),
+        ("delete", json!({"path": "/home/team/.secret/keys.md"})),
+        ("delete", json!({"path": "/"})),
+        ("request_access", json!({"path": "/away/", "reason": "r"})),
+    ] {
+        assert_eq!(wants(&mcp, name, args.clone()), None, "{name} {args}");
+    }
+    assert_eq!(mcp.wants(&json!({"id": 1, "method": "tools/list"})), None);
 }

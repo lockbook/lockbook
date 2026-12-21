@@ -52,6 +52,7 @@ const BOX_PAD: f32 = 14.0;
 const BOX_TEXT_MAX: f32 = 220.0;
 const TOOLBAR: f32 = 28.0;
 const WAITING_ROW: f32 = 24.0;
+const ALLOW_FOLDER: &str = "Allow folder";
 const BARS: f32 = if cfg!(target_os = "android") { 60.0 } else { EDGE };
 
 const RAIL: f32 = 20.0;
@@ -663,8 +664,8 @@ impl Thread {
         if let Some(asking) = self.asking.clone() {
             let how = if asking.write { "read and write in" } else { "read" };
             let text = format!("Lockbook asks to {how} {}: {}", asking.path, asking.reason);
-            if let Some(allow) = self.ask(ui, t, row, &text, "access") {
-                self.answer(allow);
+            if let Some(answer) = self.ask(ui, t, row, &text, "access", None) {
+                self.answer(answer.allows());
             }
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
@@ -675,8 +676,9 @@ impl Thread {
                 Some(reason) => format!("{agent} asks to {}: {reason}", approval.asks),
                 None => format!("{agent} asks to {}", approval.asks),
             };
-            if let Some(allow) = self.ask(ui, t, row, &text, &approval.id) {
-                self.approve(&approval.id, allow);
+            let wider = approval.wider.as_deref();
+            if let Some(answer) = self.ask(ui, t, row, &text, &approval.id, wider) {
+                self.approve(&approval.id, answer);
             }
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
@@ -899,7 +901,9 @@ impl Thread {
         placed
     }
 
-    fn ask(&mut self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str) -> Option<bool> {
+    fn ask(
+        &mut self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str, wider: Option<&str>,
+    ) -> Option<Answer> {
         let button_text = |label: &str| {
             ui.painter().layout_no_wrap(
                 label.into(),
@@ -908,26 +912,37 @@ impl Thread {
             )
         };
         let button_width = |label: &str| button_text(label).size().x + 2.0 * Space::Sm.pts();
+        let widening = wider.map_or(0.0, |_| button_width(ALLOW_FOLDER) + Space::Xs.pts());
         let room = row.width()
             - button_width("Deny")
             - button_width("Review…").max(button_width("Allow"))
             - 2.0 * Space::Xs.pts()
             - Space::Sm.pts();
-        let label = GlyphonLabel::new(&text.replace(['\r', '\n'], " "), t.neutral_fg())
-            .font_size(TRACE_SIZE)
-            .max_width(room.max(1.0))
-            .text_overflow(TextOverflow::EndEllipsis)
-            .build(ui.ctx());
+        let layout = |room: f32| {
+            GlyphonLabel::new(&text.replace(['\r', '\n'], " "), t.neutral_fg())
+                .font_size(TRACE_SIZE)
+                .max_width(room.max(1.0))
+                .text_overflow(TextOverflow::EndEllipsis)
+                .build(ui.ctx())
+        };
+        let mut label = layout(room - widening);
         // Never allow a command directly from a shortened preview.
-        let review =
-            key != "access" && (label.elided || room <= 0.0 || text.contains(['\n', '\r']));
+        let review = key != "access"
+            && (label.elided || room - widening <= 0.0 || text.contains(['\n', '\r']));
+        if review && widening > 0.0 {
+            label = layout(room);
+        }
         let positive = if review { "Review…" } else { "Allow" };
+        let mut buttons = vec![("Deny", Answer::Deny), (positive, Answer::Allow)];
+        if wider.is_some() && !review {
+            buttons.push((ALLOW_FOLDER, Answer::AllowWider));
+        }
         let mut right = row.right();
         let mut answer = None;
-        for (label, allow) in [("Deny", false), (positive, true)] {
-            let (plate, ink) = match allow {
-                true => (t.neutral_fg(), t.neutral_bg()),
-                false => (t.neutral_bg_tertiary(), t.neutral_fg()),
+        for (label, chosen) in buttons {
+            let (plate, ink) = match chosen {
+                Answer::Allow => (t.neutral_fg(), t.neutral_bg()),
+                _ => (t.neutral_bg_tertiary(), t.neutral_fg()),
             };
             let said =
                 ui.painter()
@@ -939,11 +954,14 @@ impl Thread {
                 .rect_filled(button, Radius::Control.corner(), plate);
             ui.painter()
                 .galley(button.center() - said.size() / 2.0, said, ink);
+            if let (Answer::AllowWider, Some(wider)) = (chosen, wider) {
+                tip_text(ui.ctx(), &resp, format!("Allow it to {wider} from now on"));
+            }
             if resp.clicked() {
-                if review && allow {
+                if review && chosen == Answer::Allow {
                     self.reviewing = Some(key.to_owned());
                 } else {
-                    answer = Some(allow);
+                    answer = Some(chosen);
                 }
             }
             right = button.left() - Space::Xs.pts();
@@ -974,10 +992,18 @@ impl Thread {
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("Deny").clicked() {
-                            answer = Some(false);
+                            answer = Some(Answer::Deny);
                         }
                         if ui.button("Allow").clicked() {
-                            answer = Some(true);
+                            answer = Some(Answer::Allow);
+                        }
+                        if let Some(wider) = wider {
+                            let widen = ui.button(ALLOW_FOLDER);
+                            let widen =
+                                widen.on_hover_text(format!("Allow it to {wider} from now on"));
+                            if widen.clicked() {
+                                answer = Some(Answer::AllowWider);
+                            }
                         }
                     });
                 });

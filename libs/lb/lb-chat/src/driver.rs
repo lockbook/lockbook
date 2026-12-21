@@ -6,11 +6,12 @@
 //! store and the tools may block freely.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
 use lb_rs::model::thread::{Body, Detail, Item, Line, Outcome};
-use lb_thread::{Command, Event, Lease, Writing};
+use lb_thread::{Access, Answer, Approval, Command, Event, HOLD, Lease, Wanted, Writing};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -64,6 +65,7 @@ pub fn host(
         device: device.to_string(),
         working_dir: normalize(&format!("{folder}/")),
         provider: Box::new(|model, effort| Provider::resolve(lb, model, effort)),
+        hold: HOLD,
     };
     let store = LbStore::new(lb.clone(), thread, &rt);
     let mut worker = Worker::new(&rt, Box::new(store), tools, config, &mut on_event);
@@ -81,6 +83,7 @@ pub struct Config<'a> {
     pub device: String,
     pub working_dir: String,
     pub provider: Box<Resolve<'a>>,
+    pub hold: Duration,
 }
 
 struct Worker<'a> {
@@ -134,10 +137,7 @@ impl Made {
         self.0.clear();
     }
 
-    /// Runs `call` through `run`, unless it has answered the same twice.
-    pub(crate) fn call(
-        &mut self, call: &Call, run: impl FnOnce(&Call) -> ToolOutcome,
-    ) -> ToolOutcome {
+    pub(crate) fn begin(&mut self, call: &Call) -> Result<usize, ToolOutcome> {
         let same = |m: &MadeCall| m.name == call.name && m.args == call.args;
         let at = self.0.iter().position(same).unwrap_or_else(|| {
             let (name, args) = (call.name.clone(), call.args.clone());
@@ -146,15 +146,17 @@ impl Made {
             self.0.len() - 1
         });
         match self.0[at].repeats {
-            0 => {}
+            0 => Ok(at),
             1 => {
                 self.0[at].repeats = 2;
-                return ToolOutcome::err(REPEATED);
+                Err(ToolOutcome::err(REPEATED))
             }
-            _ => return ToolOutcome::Abort { text: format!("{} kept repeating", call.name) },
+            _ => Err(ToolOutcome::Abort { text: format!("{} kept repeating", call.name) }),
         }
-        let outcome = run(call);
-        if let ToolOutcome::Done { text, ok } = &outcome {
+    }
+
+    pub(crate) fn end(&mut self, at: usize, outcome: &ToolOutcome) {
+        if let ToolOutcome::Done { text, ok } = outcome {
             let answer = Some((text.clone(), *ok));
             if self.0[at].answer == answer {
                 self.0[at].repeats = 1;
@@ -164,7 +166,6 @@ impl Made {
                 self.0[at].answer = answer;
             }
         }
-        outcome
     }
 }
 
@@ -420,8 +421,7 @@ impl<'a> Worker<'a> {
             self.item(turn, item)?;
         }
         for call in calls {
-            let Worker { made, tools, .. } = self;
-            let (text, ok) = match made.call(&call, |call| tools.call(call)) {
+            let (text, ok) = match self.run_call(&call, commands)? {
                 ToolOutcome::Done { text, ok } => (text, ok),
                 ToolOutcome::Abort { text } => return Ok(Some(failed(format!("stopped: {text}")))),
             };
@@ -444,13 +444,79 @@ impl<'a> Worker<'a> {
         Ok(None)
     }
 
+    fn run_call(&mut self, call: &Call, commands: &mut Commands) -> Result<ToolOutcome, String> {
+        let at = match self.made.begin(call) {
+            Ok(at) => at,
+            Err(refused) => return Ok(refused),
+        };
+        let outcome = match self.tools.wants(call) {
+            Some(wanted) => self.allowed(call, &wanted, commands)?,
+            None => self.tools.call(call),
+        };
+        self.made.end(at, &outcome);
+        Ok(outcome)
+    }
+
+    fn allowed(
+        &mut self, call: &Call, wanted: &Wanted, commands: &mut Commands,
+    ) -> Result<ToolOutcome, String> {
+        let answer = match self.ask(&call.id, wanted, commands)? {
+            Some(answer) => answer,
+            None if self.cut.is_some() => {
+                return Ok(ToolOutcome::err("the turn ended before the user answered"));
+            }
+            None => return Ok(ToolOutcome::err(wanted.unanswered())),
+        };
+        if !answer.allows() {
+            return Ok(ToolOutcome::err(wanted.refused()));
+        }
+        for Access { path, write } in wanted.granted(answer).to_vec() {
+            self.write(Body::Grant { path, write })?;
+        }
+        self.tools.prepare(&self.config.working_dir);
+        Ok(self.tools.call(call))
+    }
+
+    fn ask(
+        &mut self, id: &str, wanted: &Wanted, commands: &mut Commands,
+    ) -> Result<Option<Answer>, String> {
+        let approval = Approval {
+            id: id.to_string(),
+            call: id.to_string(),
+            asks: wanted.asks.clone(),
+            reason: None,
+            wider: wanted.wider(),
+        };
+        (self.on_event)(Event::Approvals(vec![approval]));
+        let until = tokio::time::Instant::now() + self.config.hold;
+        let answer = loop {
+            if self.cut.is_some() {
+                break None;
+            }
+            let heard = self
+                .rt
+                .block_on(async { tokio::time::timeout_at(until, commands.recv()).await });
+            match heard {
+                Err(_) => break None,
+                Ok(Some(Command::Approve { approval, answer })) if approval == id => {
+                    break Some(answer);
+                }
+                Ok(Some(command)) => self.heed(command)?,
+                Ok(None) => self.close()?,
+            }
+        };
+        (self.on_event)(Event::Approvals(Vec::new()));
+        Ok(answer)
+    }
+
     /// The request for the next completion.
     fn prepare(&mut self, provider: &Provider) -> Result<Request, String> {
         let entries = context::entries(&self.store.load()?);
         let dir = &self.config.working_dir;
         self.tools.prepare(dir);
         let instructions = self.tools.instructions(dir);
-        let system = context::system_prompt(dir, &instructions);
+        let thread = self.tools.thread();
+        let system = context::system_prompt(dir, thread.as_deref(), &instructions);
         let tools = self.tools.schemas();
         // The conversation gets three quarters of the window, at four bytes
         // a token, less the prompt and the schemas; the rest is the reply's.
@@ -511,8 +577,7 @@ impl<'a> Worker<'a> {
                         echo: Value::Null,
                     };
                     self.item(turn, item)?;
-                    let Worker { made, tools, .. } = self;
-                    let (text, ok) = match made.call(&call, |call| tools.call(call)) {
+                    let (text, ok) = match self.run_call(&call, commands)? {
                         ToolOutcome::Done { text, ok } => (text, ok),
                         ToolOutcome::Abort { text } => {
                             return Ok((heard, Err(failed(format!("stopped: {text}")))));
@@ -670,6 +735,7 @@ mod tests {
                 device: "d".into(),
                 working_dir: "/".into(),
                 provider: Box::new(move |_, _| Ok(provider.clone())),
+                hold: Duration::from_millis(300),
             };
             let mut on_event = |event| {
                 let _ = said.send(event);
@@ -1203,5 +1269,117 @@ mod tests {
         hosted.send("hello");
         assert!(hosted.host.join().unwrap().is_err());
         assert_eq!(kinds(&hosted.store.buffer()), ["session"]);
+    }
+
+    struct Away;
+
+    impl Tools for Away {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            Vec::new()
+        }
+
+        fn call(&mut self, call: &Call) -> ToolOutcome {
+            ToolOutcome::ok(format!("read {}", call.args["path"].as_str().unwrap_or("")))
+        }
+
+        fn wants(&mut self, call: &Call) -> Option<Wanted> {
+            let path = call.args["path"].as_str()?;
+            let read = |path: &str| vec![Access { path: path.into(), write: false }];
+            let wanted = Wanted {
+                asks: format!("read {path}"),
+                grants: read(path),
+                folders: read("/plans/"),
+            };
+            (!path.starts_with("/home/")).then_some(wanted)
+        }
+    }
+
+    fn reading(path: &str) -> String {
+        sse_call("read", &json!({ "path": path }).to_string())
+    }
+
+    fn asked(hosted: &Hosted) -> Approval {
+        match hosted.until(|event| matches!(event, Event::Approvals(asked) if !asked.is_empty())) {
+            Event::Approvals(mut approvals) => approvals.remove(0),
+            _ => unreachable!(),
+        }
+    }
+
+    fn grants(thread: &Buffer) -> Vec<(&str, bool)> {
+        let grant = |line| match line {
+            &Line { body: Body::Grant { ref path, write }, .. } => Some((path.as_str(), write)),
+            _ => None,
+        };
+        thread.lines().filter_map(grant).collect()
+    }
+
+    #[test]
+    fn a_call_beyond_reach_waits_for_the_user_to_allow_it() {
+        for (answer, granted) in [(Answer::Allow, "/plans/q1.md"), (Answer::AllowWider, "/plans/")]
+        {
+            let (url, _) = mock::serve(vec![reading("/plans/q1.md"), sse_text("done")]);
+            let hosted = hosted(Away, Provider::at(&url, "m"));
+            hosted.send("go");
+            let approval = asked(&hosted);
+            assert_eq!(approval.asks, "read /plans/q1.md");
+            assert_eq!(approval.wider.as_deref(), Some("read /plans/"));
+            hosted.tell(Command::Approve { approval: approval.id, answer });
+            let (thread, events) = hosted.settle();
+            assert_eq!(results(&thread), [("read /plans/q1.md", true)]);
+            assert_eq!(grants(&thread), [(granted, false)]);
+            assert_eq!(kinds(&thread).last(), Some(&"done"));
+            assert!(events.contains(&Event::Approvals(Vec::new())), "the question is taken down");
+        }
+    }
+
+    #[test]
+    fn a_call_inside_reach_runs_without_asking() {
+        let (url, _) = mock::serve(vec![reading("/home/todo.md"), sse_text("done")]);
+        let hosted = hosted(Away, Provider::at(&url, "m"));
+        hosted.send("go");
+        let (thread, events) = hosted.settle();
+        assert_eq!(results(&thread), [("read /home/todo.md", true)]);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Approvals(_)))
+        );
+    }
+
+    #[test]
+    fn a_call_the_user_refuses_is_refused() {
+        let (url, _) = mock::serve(vec![reading("/plans/q1.md"), sse_text("done")]);
+        let hosted = hosted(Away, Provider::at(&url, "m"));
+        hosted.send("go");
+        let approval = asked(&hosted);
+        hosted.tell(Command::Approve { approval: approval.id, answer: Answer::Deny });
+        let (thread, _) = hosted.settle();
+        let refused = "the user denied your request to read /plans/q1.md";
+        assert_eq!(results(&thread), [(refused, false)]);
+        assert!(grants(&thread).is_empty());
+    }
+
+    #[test]
+    fn a_call_the_user_leaves_unanswered_is_handed_to_request_access() {
+        let (url, _) = mock::serve(vec![reading("/plans/q1.md"), sse_text("done")]);
+        let hosted = hosted(Away, Provider::at(&url, "m"));
+        hosted.send("go");
+        asked(&hosted);
+        let (thread, events) = hosted.settle();
+        let (told, ok) = results(&thread)[0];
+        assert!(!ok && told.contains("call request_access with path /plans/q1.md"), "{told}");
+        assert!(events.contains(&Event::Approvals(Vec::new())), "the question is taken down");
+    }
+
+    #[test]
+    fn stopping_while_the_user_is_asked_ends_the_turn() {
+        let (url, _) = mock::serve(vec![reading("/plans/q1.md"), sse_text("never")]);
+        let hosted = hosted(Away, Provider::at(&url, "m"));
+        hosted.send("go");
+        asked(&hosted);
+        hosted.tell(Command::Stop);
+        let (thread, _) = hosted.settle();
+        assert_eq!(results(&thread), [("the turn ended before the user answered", false)]);
+        assert_eq!(kinds(&thread).last(), Some(&"stopped"));
     }
 }
