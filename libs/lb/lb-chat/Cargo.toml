@@ -8,6 +8,7 @@ license = "BSD-3-Clause"
 
 [dependencies]
 chrono = "0.4"
+html2text = "0.17.4"
 lb-rs = { version = "26", path = "../lb-rs" }
 lb-thread = { version = "26", path = "../lb-thread" }
 reqwest = { version = "0.13", default-features = false, features = [
