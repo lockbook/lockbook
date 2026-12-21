@@ -23,6 +23,7 @@ use crate::style::typography::TypeRole;
 const MIN_W: f32 = 112.0;
 const MAX_W: f32 = 260.0;
 const SAFE_TRIANGLE_SECS: f64 = 0.30;
+const PAGE_ANIM_SECS: f64 = 0.20;
 
 fn pad_leading() -> f32 {
     Space::Xs.pts()
@@ -61,6 +62,12 @@ struct OpenState {
     submenu: Option<(usize, Rect)>,
     sub_rect: Option<Rect>,
     aim_anchor: Option<(Pos2, f64)>,
+    stable_width: f32,
+    last_height: f32,
+    from_height: Option<f32>,
+    page: usize,
+    swap_at: Option<f64>,
+    swap_dir: f32,
 }
 
 fn point_in_triangle(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> bool {
@@ -77,10 +84,21 @@ fn header_height() -> f32 {
     TypeRole::Body.size() + Space::Xs.pts()
 }
 
+fn slider_height() -> f32 {
+    64.0
+}
+
 #[derive(Clone, Copy)]
 enum RowIcon {
     Glyph(&'static str),
     Image { texture: egui::TextureId, size: Vec2, tint: Color32 },
+}
+
+#[derive(Clone, Copy)]
+pub struct MenuLogo {
+    pub texture: egui::TextureId,
+    pub size: Vec2,
+    pub tint: Color32,
 }
 
 enum Row<T> {
@@ -90,10 +108,17 @@ enum Row<T> {
         label: String,
         detail: Option<String>,
         info: Option<String>,
+        trailing_logos: Option<Vec<MenuLogo>>,
         submenu: bool,
         danger: bool,
         selected: bool,
         value: T,
+    },
+    Slider {
+        label: String,
+        steps: Vec<(String, T)>,
+        selected: usize,
+        flash: Option<(bool, String, T)>,
     },
     Sep,
 }
@@ -101,11 +126,17 @@ enum Row<T> {
 /// Declarative entry list (items and separators).
 pub struct Entries<T> {
     rows: Vec<Row<T>>,
+    page: usize,
 }
 
 impl<T> Entries<T> {
     pub fn new() -> Self {
-        Self { rows: Vec::new() }
+        Self { rows: Vec::new(), page: 0 }
+    }
+
+    /// Marks which page of an in-place menu is shown, enabling a smooth cross-slide transition.
+    pub fn set_page(&mut self, page: usize) {
+        self.page = page;
     }
 
     pub fn header(&mut self, label: impl Into<String>) {
@@ -118,6 +149,7 @@ impl<T> Entries<T> {
             label: label.into(),
             detail: None,
             info: None,
+            trailing_logos: None,
             submenu: false,
             danger: false,
             selected: false,
@@ -134,11 +166,35 @@ impl<T> Entries<T> {
             label: label.into(),
             detail: detail.map(Into::into).filter(|d| !d.is_empty()),
             info: None,
+            trailing_logos: None,
             submenu: true,
             danger: false,
             selected: false,
             value,
         });
+    }
+
+    /// A row with a row of small brand logos aligned to the right.
+    pub fn item_logos(&mut self, label: impl Into<String>, logos: Vec<MenuLogo>, value: T) {
+        self.rows.push(Row::Item {
+            icon: None,
+            label: label.into(),
+            detail: None,
+            info: None,
+            trailing_logos: Some(logos),
+            submenu: false,
+            danger: false,
+            selected: false,
+            value,
+        });
+    }
+
+    /// A discrete horizontal slider row with a live value label and an optional fast-mode toggle.
+    pub fn slider(
+        &mut self, label: impl Into<String>, steps: Vec<(String, T)>, selected: usize,
+        flash: Option<(bool, String, T)>,
+    ) {
+        self.rows.push(Row::Slider { label: label.into(), steps, selected, flash });
     }
 
     /// A row with no icon; a menu of only these drops the icon column.
@@ -148,6 +204,7 @@ impl<T> Entries<T> {
             label: label.into(),
             detail: None,
             info: None,
+            trailing_logos: None,
             submenu: false,
             danger: false,
             selected: false,
@@ -162,6 +219,7 @@ impl<T> Entries<T> {
             label: label.into(),
             detail: None,
             info: None,
+            trailing_logos: None,
             submenu: false,
             danger: false,
             selected: true,
@@ -178,6 +236,7 @@ impl<T> Entries<T> {
             label: label.into(),
             detail: None,
             info,
+            trailing_logos: None,
             submenu: false,
             danger: false,
             selected,
@@ -195,6 +254,7 @@ impl<T> Entries<T> {
             label: label.into(),
             detail: None,
             info: None,
+            trailing_logos: None,
             submenu: false,
             danger: false,
             selected,
@@ -208,6 +268,7 @@ impl<T> Entries<T> {
             label: label.into(),
             detail: None,
             info: None,
+            trailing_logos: None,
             submenu: false,
             danger: true,
             selected: false,
@@ -246,7 +307,10 @@ impl<T> Entries<T> {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.rows.iter().any(|r| matches!(r, Row::Item { .. }))
+        !self
+            .rows
+            .iter()
+            .any(|r| matches!(r, Row::Item { .. } | Row::Slider { .. }))
     }
 
     fn any_icon(&self) -> bool {
@@ -302,9 +366,11 @@ pub fn show_above<T: Clone>(
 
 /// Opens a picker above its button where trigger rows open a second menu to the right
 /// instead of replacing the root menu's contents.
+#[allow(clippy::too_many_arguments)]
 pub fn show_above_cascade<T: Clone>(
     resp: &Response, t: &Theme, background: Color32, build: impl FnOnce(&mut Entries<T>),
-    is_trigger: impl Fn(&T) -> bool, build_sub: impl FnOnce(&T, &mut Entries<T>),
+    is_trigger: impl Fn(&T) -> bool, keep_open: impl Fn(&T) -> bool,
+    build_sub: impl FnOnce(&T, &mut Entries<T>),
 ) -> Option<T> {
     let ctx = &resp.ctx;
     let open = resp.clicked() && !is_open(resp);
@@ -328,7 +394,19 @@ pub fn show_above_cascade<T: Clone>(
         ctx.memory_mut(|m| {
             m.data.insert_temp(
                 open_id(),
-                OpenState { host: resp.id, pos, submenu: None, sub_rect: None, aim_anchor: None },
+                OpenState {
+                    host: resp.id,
+                    pos,
+                    submenu: None,
+                    sub_rect: None,
+                    aim_anchor: None,
+                    stable_width: 0.0,
+                    last_height: 0.0,
+                    from_height: None,
+                    page: menu.page,
+                    swap_at: None,
+                    swap_dir: 1.0,
+                },
             );
         });
     }
@@ -352,6 +430,7 @@ pub fn show_above_cascade<T: Clone>(
         rows.iter()
             .map(|row| match row {
                 Row::Header(_) => header_height(),
+                Row::Slider { .. } => slider_height(),
                 Row::Item { .. } => control_height(),
                 Row::Sep => 2.0 * Space::Xxs.pts() + STROKE_HAIRLINE,
             })
@@ -364,6 +443,40 @@ pub fn show_above_cascade<T: Clone>(
     let scrollable = content_height > max_height;
     let active_sub_idx = state.submenu.map(|(idx, _)| idx);
 
+    let now = ctx.input(|i| i.time);
+    if !just_opened && menu.page != state.page {
+        state.swap_dir = if menu.page > state.page { 1.0 } else { -1.0 };
+        state.page = menu.page;
+        state.swap_at = Some(now);
+        state.from_height = (state.last_height > 0.0).then_some(state.last_height);
+        state.submenu = None;
+        state.sub_rect = None;
+        state.aim_anchor = None;
+    }
+    let page_t = match state.swap_at {
+        Some(started) => {
+            let raw = ((now - started) / PAGE_ANIM_SECS).clamp(0.0, 1.0) as f32;
+            if raw < 1.0 {
+                ctx.request_repaint();
+            } else {
+                state.swap_at = None;
+                state.from_height = None;
+            }
+            1.0 - (1.0 - raw).powi(3)
+        }
+        None => 1.0,
+    };
+    let target_height = content_height.min(max_height);
+    let animated_height = match state.from_height {
+        Some(from_h) if page_t < 1.0 => from_h + (target_height - from_h) * page_t,
+        _ => target_height,
+    };
+    state.last_height = animated_height;
+    let height_animating = state.from_height.is_some() && page_t < 1.0;
+    let slide_x = state.swap_dir * (1.0 - page_t) * 14.0;
+    let fade_t = page_t.powf(0.8);
+    let page_opacity = 0.15 + 0.85 * fade_t;
+
     let root_area = Area::new(area_id())
         .order(Order::Foreground)
         .fixed_pos(pos2(resp.rect.left(), bounds.bottom()))
@@ -375,35 +488,90 @@ pub fn show_above_cascade<T: Clone>(
             menu_frame(t).fill(background).show(ui, |ui| {
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    let content_w = measure_panel_width(ui, &menu.rows, with_icons)
+                    let measured_w = measure_panel_width(ui, &menu.rows, with_icons)
                         .max(185.0)
                         .min((bounds.width() - 2.0 * f32::from(menu_pad())).max(1.0));
+                    state.stable_width = state.stable_width.max(measured_w);
+                    let content_w = state.stable_width;
                     ui.set_min_width(content_w);
                     ui.set_max_width(content_w);
+                    if height_animating {
+                        ui.set_min_height(animated_height);
+                        ui.set_max_height(animated_height);
+                        let clip = Rect::from_min_size(
+                            ui.cursor().min,
+                            vec2(content_w, animated_height),
+                        );
+                        ui.set_clip_rect(ui.clip_rect().intersect(clip));
+                    }
 
                     let mut paint = |ui: &mut Ui| {
-                        let painted = paint_rows(
-                            ui,
-                            t,
-                            background,
-                            &menu.rows,
-                            Id::unique(("lb_ctx_root", state.host)),
-                            content_w,
-                            with_icons,
-                            active_sub_idx,
-                        );
+                        let animating = height_animating || slide_x.abs() > 0.1;
+                        let painted = if animating {
+                            let (outer_rect, _) = ui.allocate_exact_size(
+                                vec2(content_w, animated_height),
+                                Sense::hover(),
+                            );
+                            let clip = ui.clip_rect().intersect(outer_rect);
+                            let shifted = outer_rect.min + vec2(slide_x, 0.0);
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(Rect::from_min_size(shifted, vec2(content_w, max_height))),
+                            );
+                            child.set_clip_rect(clip);
+                            child.multiply_opacity(page_opacity);
+                            paint_rows(
+                                &mut child,
+                                t,
+                                background,
+                                &menu.rows,
+                                Id::unique(("lb_ctx_root", state.host, menu.page)),
+                                content_w,
+                                with_icons,
+                                active_sub_idx,
+                                false,
+                            )
+                        } else {
+                            paint_rows(
+                                ui,
+                                t,
+                                background,
+                                &menu.rows,
+                                Id::unique(("lb_ctx_root", state.host, menu.page)),
+                                content_w,
+                                with_icons,
+                                active_sub_idx,
+                                true,
+                            )
+                        };
 
-                        for ((idx, row), pr) in menu.rows.iter().enumerate().zip(painted.iter()) {
-                            if let Row::Item { value, .. } = row {
-                                if pr.hovered && !just_opened {
-                                    if is_trigger(value) {
-                                        hovered_trigger = Some((idx, pr.rect));
-                                    } else {
-                                        hovered_leaf = true;
+                        if !animating {
+                            for ((idx, row), pr) in menu.rows.iter().enumerate().zip(painted.iter())
+                            {
+                                match row {
+                                    Row::Item { value, .. } => {
+                                        if pr.hovered && !just_opened {
+                                            if is_trigger(value) {
+                                                hovered_trigger = Some((idx, pr.rect));
+                                            } else {
+                                                hovered_leaf = true;
+                                            }
+                                        }
+                                        if pr.clicked && !just_opened && !is_trigger(value) {
+                                            chosen = Some(value.clone());
+                                        }
                                     }
-                                }
-                                if pr.clicked && !just_opened && !is_trigger(value) {
-                                    chosen = Some(value.clone());
+                                    Row::Slider { .. } => {
+                                        if pr.hovered && !just_opened {
+                                            hovered_leaf = true;
+                                        }
+                                        if let Some(val) = pr.emitted.clone() {
+                                            if !just_opened {
+                                                chosen = Some(val);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -531,6 +699,7 @@ pub fn show_above_cascade<T: Clone>(
                                         content_w,
                                         sub_with_icons,
                                         None,
+                                        true,
                                     );
                                     for (row, pr) in sub_menu.rows.iter().zip(painted.iter()) {
                                         if pr.clicked && !sub_just_opened && !just_opened {
@@ -579,8 +748,11 @@ pub fn show_above_cascade<T: Clone>(
                 .iter()
                 .any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO))
         });
+    let stays_open = final_choice.as_ref().is_some_and(&keep_open);
+    let should_close =
+        (final_choice.is_some() && !stays_open) || escape || click_outside || scrolled;
 
-    if final_choice.is_some() || escape || click_outside || scrolled {
+    if should_close {
         ctx.memory_mut(|m| {
             m.data.remove::<OpenState>(open_id());
         });
@@ -645,7 +817,19 @@ fn show_open<T: Clone>(
         ctx.memory_mut(|m| {
             m.data.insert_temp(
                 open_id(),
-                OpenState { host: resp.id, pos, submenu: None, sub_rect: None, aim_anchor: None },
+                OpenState {
+                    host: resp.id,
+                    pos,
+                    submenu: None,
+                    sub_rect: None,
+                    aim_anchor: None,
+                    stable_width: 0.0,
+                    last_height: 0.0,
+                    from_height: None,
+                    page: menu.page,
+                    swap_at: None,
+                    swap_dir: 1.0,
+                },
             );
         });
     }
@@ -667,6 +851,7 @@ fn show_open<T: Clone>(
         .iter()
         .map(|row| match row {
             Row::Header(_) => header_height(),
+            Row::Slider { .. } => slider_height(),
             Row::Item { .. } => control_height(),
             Row::Sep => 2.0 * Space::Xxs.pts() + STROKE_HAIRLINE,
         })
@@ -710,6 +895,7 @@ fn show_open<T: Clone>(
                             content_w,
                             with_icons,
                             None,
+                            true,
                         );
 
                         for (row, pr) in menu.rows.iter().zip(painted.iter()) {
@@ -767,7 +953,7 @@ fn measure_panel_width<T>(ui: &Ui, rows: &[Row<T>], with_icons: bool) -> f32 {
     let gap = icon_text_gap();
     let slot = icon_slot();
     for row in rows {
-        let (icon, label, detail, has_info, has_caret) = match row {
+        let (icon, label, detail, has_info, logos_w, has_caret) = match row {
             Row::Header(label) => {
                 let g = ui.painter().layout_no_wrap(
                     label.clone(),
@@ -777,8 +963,21 @@ fn measure_panel_width<T>(ui: &Ui, rows: &[Row<T>], with_icons: bool) -> f32 {
                 content_w = content_w.max(lead + g.size().x + trail);
                 continue;
             }
-            Row::Item { icon, label, detail, info, submenu, .. } => {
-                (*icon, label.as_str(), detail.as_deref(), info.is_some(), *submenu)
+            Row::Slider { .. } => {
+                content_w = content_w.max(210.0);
+                continue;
+            }
+            Row::Item { icon, label, detail, info, trailing_logos, submenu, .. } => {
+                let lw = trailing_logos.as_ref().map_or(0.0, |logos| {
+                    if logos.is_empty() {
+                        0.0
+                    } else {
+                        let sum: f32 = logos.iter().map(|l| l.size.x).sum();
+                        let gaps = (logos.len().saturating_sub(1) as f32) * 3.0;
+                        Space::Sm.pts() + sum + gaps
+                    }
+                });
+                (*icon, label.as_str(), detail.as_deref(), info.is_some(), lw, *submenu)
             }
             Row::Sep => continue,
         };
@@ -797,26 +996,27 @@ fn measure_panel_width<T>(ui: &Ui, rows: &[Row<T>], with_icons: bool) -> f32 {
         });
         let trailing_w = if has_info || has_caret { gap + slot } else { 0.0 };
         let w = if with_icons || icon.is_some() {
-            lead + slot + gap + g.size().x + detail_w + trailing_w + trail
+            lead + slot + gap + g.size().x + detail_w + logos_w + trailing_w + trail
         } else {
-            lead + g.size().x + detail_w + trailing_w + trail
+            lead + g.size().x + detail_w + logos_w + trailing_w + trail
         };
         content_w = content_w.max(w);
     }
     content_w.clamp(MIN_W, MAX_W)
 }
 
-struct PaintRowOut {
+struct PaintRowOut<T> {
     clicked: bool,
     hovered: bool,
     rect: Rect,
+    emitted: Option<T>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_rows<T>(
+fn paint_rows<T: Clone>(
     ui: &mut Ui, t: &Theme, background: Color32, rows: &[Row<T>], id_salt: Id, content_w: f32,
-    with_icons: bool, active_idx: Option<usize>,
-) -> Vec<PaintRowOut> {
+    with_icons: bool, active_idx: Option<usize>, interactive: bool,
+) -> Vec<PaintRowOut<T>> {
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         match row {
@@ -831,7 +1031,7 @@ fn paint_rows<T>(
                 let x = rect.left() + pad_leading();
                 let y = rect.bottom() - g.size().y - Space::Xxs.pts();
                 ui.painter().galley(pos2(x, y), g, t.neutral_fg_secondary());
-                out.push(PaintRowOut { clicked: false, hovered: false, rect });
+                out.push(PaintRowOut { clicked: false, hovered: false, rect, emitted: None });
             }
             Row::Sep => {
                 let inset = Space::Xs.pts();
@@ -844,9 +1044,32 @@ fn paint_rows<T>(
                     Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
                 );
                 ui.add(Spacer::new(Space::Xxs));
-                out.push(PaintRowOut { clicked: false, hovered: false, rect });
+                out.push(PaintRowOut { clicked: false, hovered: false, rect, emitted: None });
             }
-            Row::Item { icon, label, detail, info, submenu, danger, selected, .. } => {
+            Row::Slider { label, steps, selected, flash } => {
+                out.push(paint_slider_row(
+                    ui,
+                    t,
+                    background,
+                    id_salt.with(i),
+                    content_w,
+                    label,
+                    steps,
+                    *selected,
+                    flash.as_ref(),
+                ));
+            }
+            Row::Item {
+                icon,
+                label,
+                detail,
+                info,
+                trailing_logos,
+                submenu,
+                danger,
+                selected,
+                ..
+            } => {
                 out.push(paint_one_row(
                     ui,
                     t,
@@ -858,10 +1081,12 @@ fn paint_rows<T>(
                     label,
                     detail.as_deref(),
                     info.as_deref(),
+                    trailing_logos.as_deref(),
                     *submenu,
                     *danger,
                     *selected,
                     active_idx == Some(i),
+                    interactive,
                 ));
             }
         }
@@ -870,20 +1095,181 @@ fn paint_rows<T>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_one_row(
-    ui: &mut Ui, t: &Theme, background: Color32, row_id: Id, content_w: f32, with_icons: bool,
-    icon: Option<RowIcon>, label: &str, detail: Option<&str>, info: Option<&str>, submenu: bool,
-    danger: bool, selected: bool, submenu_open: bool,
-) -> PaintRowOut {
-    let (rect, _) = ui.allocate_at_least(vec2(content_w, control_height()), Sense::hover());
-    let resp = ui.interact(rect, row_id, Sense::click());
+fn paint_slider_row<T: Clone>(
+    ui: &mut Ui, t: &Theme, background: Color32, row_id: Id, content_w: f32, label: &str,
+    steps: &[(String, T)], selected: usize, flash: Option<&(bool, String, T)>,
+) -> PaintRowOut<T> {
+    let (rect, _) = ui.allocate_at_least(vec2(content_w, slider_height()), Sense::hover());
+    let lead = pad_leading();
+    let trail = pad_trailing();
+    let left = rect.left() + lead;
+    let right = rect.right() - trail;
+    let mut emitted: Option<T> = None;
 
-    let pointer_over = ui
+    // Top line: muted "Thinking" label on left, active level label (+ optional flash icon) on right.
+    let top_cy = rect.top() + 18.0;
+    let lg = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(TypeRole::Body.size() - 1.5),
+        t.neutral_fg_secondary(),
+    );
+    ui.painter()
+        .galley(pos2(left, top_cy - lg.size().y * 0.5), lg, t.neutral_fg_secondary());
+
+    let active_text = steps.get(selected).map(|(s, _)| s.as_str()).unwrap_or("");
+    let vg = ui.painter().layout_no_wrap(
+        active_text.to_owned(),
+        FontId::proportional(TypeRole::Body.size() - 1.5),
+        t.neutral_fg(),
+    );
+    let vx = right - vg.size().x;
+    ui.painter()
+        .galley(pos2(vx, top_cy - vg.size().y * 0.5), vg, t.neutral_fg());
+
+    if let Some((active, tip, val)) = flash {
+        let btn_size = 18.0;
+        let btn = Rect::from_center_size(
+            pos2(vx - Space::Xxs.pts() - btn_size * 0.5, top_cy),
+            vec2(btn_size, btn_size),
+        );
+        let resp = ui
+            .interact(btn, row_id.with("flash"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let ink = if *active {
+            t.accent()
+        } else if resp.hovered() {
+            t.neutral_fg()
+        } else {
+            t.neutral_fg_secondary()
+        };
+        let c = btn.center();
+        let s = 13.0;
+        let pts = [
+            pos2(c.x + s * 0.10, c.y - s * 0.48),
+            pos2(c.x - s * 0.36, c.y + s * 0.05),
+            pos2(c.x - s * 0.02, c.y + s * 0.05),
+            pos2(c.x - s * 0.10, c.y + s * 0.48),
+            pos2(c.x + s * 0.36, c.y - s * 0.05),
+            pos2(c.x + s * 0.02, c.y - s * 0.05),
+        ];
+        if *active {
+            let mut mesh = egui::Mesh::default();
+            for p in pts {
+                mesh.colored_vertex(p, ink);
+            }
+            for [a, b, d] in [[0, 1, 5], [1, 2, 5], [5, 2, 4], [2, 3, 4]] {
+                mesh.add_triangle(a, b, d);
+            }
+            ui.painter().add(egui::Shape::mesh(mesh));
+        }
+        ui.painter()
+            .add(egui::Shape::closed_line(pts.to_vec(), Stroke::new(1.25, ink)));
+        crate::style::tip_text(ui.ctx(), &resp, tip.as_str());
+        if resp.clicked() {
+            emitted = Some(val.clone());
+        }
+    }
+
+    // Bottom line: full-width horizontal slider with generous bottom padding.
+    let control_cy = rect.bottom() - 18.0;
+    let slider_right = right;
+
+    let n = steps.len();
+    if n > 1 {
+        let thumb_r = 7.5;
+        let track_left = left + thumb_r;
+        let track_right = (slider_right - thumb_r).max(track_left + 1.0);
+        let hit_rect = Rect::from_min_max(
+            pos2(left, control_cy - 10.0),
+            pos2(slider_right, control_cy + 10.0),
+        );
+        let resp = ui
+            .interact(hit_rect, row_id.with("slider"), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
+
+        let max_idx = (n - 1) as f32;
+        let track_h = 7.0;
+        let dot_inset = track_h * 0.5 + 2.0;
+        let step_left = track_left + dot_inset;
+        let step_right = (track_right - dot_inset).max(step_left + 1.0);
+        let step_w = step_right - step_left;
+        let cur_t = selected.min(n - 1) as f32 / max_idx;
+        let cur_x = step_left + cur_t * step_w;
+
+        // Track background + filled portion
+        let track_rect = Rect::from_min_max(
+            pos2(track_left, control_cy - track_h * 0.5),
+            pos2(track_right, control_cy + track_h * 0.5),
+        );
+        ui.painter()
+            .rect_filled(track_rect, track_h * 0.5, t.neutral_bg_tertiary());
+        if cur_t > 0.0 {
+            let fill_rect = Rect::from_min_max(track_rect.min, pos2(cur_x, track_rect.max.y));
+            ui.painter()
+                .rect_filled(fill_rect, track_h * 0.5, t.accent());
+        }
+
+        // Step tick dots inset inside the rounded track ends
+        for idx in 0..n {
+            let x = step_left + (idx as f32 / max_idx) * step_w;
+            let dot_ink = if idx <= selected {
+                Color32::from_white_alpha(90)
+            } else {
+                t.neutral_fg_secondary()
+            };
+            ui.painter().circle_filled(pos2(x, control_cy), 1.5, dot_ink);
+        }
+
+        // Thumb
+        ui.painter()
+            .circle_filled(pos2(cur_x, control_cy), thumb_r, t.neutral_fg());
+        ui.painter().circle_stroke(
+            pos2(cur_x, control_cy),
+            thumb_r,
+            Stroke::new(1.0, background),
+        );
+
+        if resp.clicked() || resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let frac = ((pos.x - step_left) / step_w).clamp(0.0, 1.0);
+                let idx = (frac * max_idx).round() as usize;
+                if idx != selected {
+                    if let Some((_, val)) = steps.get(idx) {
+                        emitted = Some(val.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let hovered = ui
         .input(|i| i.pointer.interact_pos())
         .is_some_and(|p| rect.contains(p));
-    let hovered = pointer_over || resp.is_pointer_button_down_on() || resp.clicked();
+    PaintRowOut { clicked: false, hovered, rect, emitted }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_one_row<T>(
+    ui: &mut Ui, t: &Theme, background: Color32, row_id: Id, content_w: f32, with_icons: bool,
+    icon: Option<RowIcon>, label: &str, detail: Option<&str>, info: Option<&str>,
+    trailing_logos: Option<&[MenuLogo]>, submenu: bool, danger: bool, selected: bool,
+    submenu_open: bool, interactive: bool,
+) -> PaintRowOut<T> {
+    let (rect, _) = ui.allocate_at_least(vec2(content_w, control_height()), Sense::hover());
+    let resp = ui.interact(
+        rect,
+        row_id,
+        if interactive { Sense::click() } else { Sense::hover() },
+    );
+
+    let pointer_over = interactive
+        && ui
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|p| rect.contains(p));
+    let hovered =
+        interactive && (pointer_over || resp.is_pointer_button_down_on() || resp.clicked());
     let active = submenu_open || hovered;
-    let hover_t = ui.ctx().animate_bool(row_id.with("hov"), active);
+    let hover_t = if interactive { ui.ctx().animate_bool(row_id.with("hov"), active) } else { 0.0 };
 
     if selected {
         let base_fill = t.wash_toward_neutral_fg(background, 0.09);
@@ -960,6 +1346,22 @@ fn paint_one_row(
         right = cx - gap;
     }
 
+    if let Some(logos) = trailing_logos {
+        let mut x = right;
+        for logo in logos.iter().rev() {
+            let center = pos2(x - logo.size.x * 0.5, cy);
+            let img_rect = Rect::from_center_size(center, logo.size);
+            ui.painter().image(
+                logo.texture,
+                img_rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                logo.tint,
+            );
+            x -= logo.size.x + 3.0;
+        }
+        right = x - gap;
+    }
+
     if let Some(detail) = detail {
         let dg = ui.painter().layout_no_wrap(
             detail.to_owned(),
@@ -988,21 +1390,29 @@ fn paint_one_row(
         crate::style::tip_text(ui.ctx(), &info_resp, info_text);
     }
 
-    PaintRowOut { clicked: resp.clicked(), hovered: pointer_over, rect }
+    PaintRowOut { clicked: resp.clicked(), hovered: pointer_over, rect, emitted: None }
 }
 
 fn menu_frame(t: &Theme) -> Frame {
     let pad = menu_pad();
-    let shadow_alpha = if t.light() { 14 } else { 48 };
-    let shadow = egui::Shadow {
-        offset: [0, 4],
-        blur: 20,
-        spread: 0,
-        color: Color32::from_black_alpha(shadow_alpha),
+    let shadow = if t.light() {
+        egui::Shadow {
+            offset: [0, 2],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(26),
+        }
+    } else {
+        egui::Shadow {
+            offset: [0, 2],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(96),
+        }
     };
     let inner_stroke = Stroke::new(
         STROKE_HAIRLINE,
-        if t.light() { Color32::from_white_alpha(120) } else { Color32::from_white_alpha(18) },
+        if t.light() { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(24) },
     );
     crate::style::chrome::canvas_overlay_frame(t, Space::Xxs)
         .inner_margin(Margin::symmetric(pad, pad))

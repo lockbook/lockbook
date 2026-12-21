@@ -70,11 +70,11 @@ const MARK_CARD: f32 = 280.0;
 const DETENT: f32 = 60.0;
 
 const MODELS: [(&str, Option<&str>); 5] = [
-    ("Default", None),
     ("Fable", Some("fable")),
     ("Opus", Some("opus")),
     ("Sonnet", Some("sonnet")),
     ("Haiku", Some("haiku")),
+    ("Default", None),
 ];
 const ADD_KEY: &str = "anthropic-key";
 const EFFORTS: [(&str, Option<&str>); 6] = [
@@ -130,15 +130,14 @@ struct Lay {
 
 #[derive(Clone, Copy)]
 enum SettingsPage {
-    Agent,
     Model,
-    Thinking,
-    Speed,
 }
 
 #[derive(Clone)]
 enum Pick {
     Browse(SettingsPage),
+    OpenAgents,
+    CloseAgents,
     Harness(Option<String>),
     Folder,
     Permission(Option<String>),
@@ -1222,13 +1221,17 @@ impl Thread {
         let models: Options = match agent {
             Agent::Lockbook => self.models.iter().map(offered).chain(key).collect(),
             Agent::Runs(Harness::ClaudeCode) => options(&MODELS),
-            Agent::Runs(Harness::Codex) => [("Default".to_string(), None)]
-                .into_iter()
-                .chain(self.codex_models.iter().map(listed))
+            Agent::Runs(Harness::Codex) => self
+                .codex_models
+                .iter()
+                .map(listed)
+                .chain([("Default".to_string(), None)])
                 .collect(),
-            Agent::Runs(Harness::Antigravity) => [("Default".to_string(), None)]
-                .into_iter()
-                .chain(self.antigravity_models.iter().map(listed))
+            Agent::Runs(Harness::Antigravity) => self
+                .antigravity_models
+                .iter()
+                .map(listed)
+                .chain([("Default".to_string(), None)])
                 .collect(),
         };
         let own = self.models.first().filter(|_| lockbook);
@@ -1254,8 +1257,15 @@ impl Thread {
             }
             Agent::Runs(Harness::ClaudeCode) => &[],
         };
+        let default_effort = dynamic_model.and_then(|m| m.effort.as_deref());
+        let has_known_default_effort =
+            default_effort.is_some_and(|d| model_efforts.iter().any(|e| e == d));
         let efforts: Options = match agent {
             Agent::Runs(Harness::ClaudeCode) => options(&EFFORTS),
+            _ if has_known_default_effort => model_efforts
+                .iter()
+                .map(|effort| (effort_label(effort), Some(effort.clone())))
+                .collect(),
             _ => [("Default".to_string(), None)]
                 .into_iter()
                 .chain(
@@ -1335,27 +1345,38 @@ impl Thread {
                         _ => (18.0, 0.0),
                     };
                     let label_gap = Space::Xs.pts();
-                    let meter_gap = label_gap + Space::Xxs.pts();
-                    let meter_width = 4.0;
                     let model_name = painter.layout_no_wrap(
                         model_label.into(),
                         FontId::proportional(COMPOSER_TEXT_SIZE),
                         t.neutral_fg(),
                     );
-                    // Default hides the meter. Each explicit level adds one equal step.
-                    let level = prefs
+                    let effort_text = prefs
                         .effort
-                        .as_ref()
-                        .and_then(|selected| {
-                            efforts
-                                .iter()
-                                .position(|(_, value)| value.as_ref() == Some(selected))
+                        .as_deref()
+                        .filter(|cur| {
+                            if has_known_default_effort {
+                                Some(*cur) != default_effort
+                            } else {
+                                efforts
+                                    .iter()
+                                    .position(|(_, value)| value.as_deref() == Some(*cur))
+                                    .is_some_and(|idx| idx > 0)
+                            }
                         })
-                        .map_or(0.0, |index| index as f32 / (efforts.len() - 1) as f32);
-                    let show_meter = level > 0.0;
+                        .map(effort_label);
+                    let effort_galley = effort_text.map(|text| {
+                        painter.layout_no_wrap(
+                            text,
+                            FontId::proportional(COMPOSER_TEXT_SIZE),
+                            t.neutral_fg_secondary(),
+                        )
+                    });
+                    let effort_w = effort_galley
+                        .as_ref()
+                        .map_or(0.0, |g| label_gap + g.size().x);
                     let model_width = model_name.size().x
                         + (logo_size - 2.0 * logo_inset)
-                        + if show_meter { meter_width + meter_gap } else { 0.0 }
+                        + effort_w
                         + 2.0 * SETTINGS_PAD
                         + label_gap;
                     let authorization_label =
@@ -1399,30 +1420,21 @@ impl Thread {
                         vec2(logo_size, logo_size),
                     );
                     paint_harness_logo(ui, t, logo_rect, agent);
-                    if show_meter {
-                        let meter = Rect::from_center_size(
-                            pos2(
-                                model_rect.right() - SETTINGS_PAD - meter_width / 2.0,
-                                model_rect.center().y,
-                            ),
-                            vec2(meter_width, 15.0),
-                        );
-                        ui.painter().rect_filled(meter, 2, t.neutral_bg_tertiary());
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(
-                                pos2(meter.left(), meter.bottom() - meter.height() * level),
-                                meter.max,
-                            ),
-                            2,
-                            t.neutral_fg_secondary(),
-                        );
-                    }
                     let model_name_pos = pos2(
                         logo_rect.right() - logo_inset + label_gap,
                         model_rect.center().y - model_name.size().y / 2.0,
                     );
+                    let model_name_right = model_name_pos.x + model_name.size().x;
                     ui.painter()
                         .galley(model_name_pos, model_name, t.neutral_fg());
+                    if let Some(effort_galley) = effort_galley {
+                        let effort_pos = pos2(
+                            model_name_right + label_gap,
+                            model_rect.center().y - effort_galley.size().y / 2.0,
+                        );
+                        ui.painter()
+                            .galley(effort_pos, effort_galley, t.neutral_fg_secondary());
+                    }
                     let authorization_rect = authorization_rect.shrink2(vec2(SETTINGS_PAD, 0.0));
                     let folder_width = text_width(folder_label) + 19.0;
                     let folder_rect = Rect::from_min_max(
@@ -1507,82 +1519,38 @@ impl Thread {
                                 .unwrap_or_default()
                         ) + &authorization_help,
                     );
-                    let speed_options = || {
-                        let mut speeds =
-                            options(&[("Codex default", None), ("Standard", Some("default"))]);
-                        speeds.extend(codex.into_iter().flat_map(|model| {
-                            model
-                                .service_tiers
-                                .iter()
-                                .map(|tier| (tier.name.clone(), Some(tier.id.clone())))
-                        }));
-                        speeds
+                    let agent_page_id = model_resp.id.with("agent_page");
+                    let show_agents = if context_menu::is_open(&model_resp) {
+                        ui.ctx()
+                            .data_mut(|d| d.get_temp::<bool>(agent_page_id))
+                            .unwrap_or(false)
+                    } else {
+                        ui.ctx().data_mut(|d| d.remove::<bool>(agent_page_id));
+                        false
                     };
+                    let fast_tier = codex.and_then(|model| {
+                        model
+                            .service_tiers
+                            .iter()
+                            .find(|tier| {
+                                tier.id.eq_ignore_ascii_case("fast")
+                                    || tier.id.eq_ignore_ascii_case("priority")
+                            })
+                            .or_else(|| model.service_tiers.first())
+                    });
                     let model_pick = context_menu::show_above_cascade(
                         &model_resp,
                         t,
                         t.neutral_bg_secondary(),
                         |menu| {
-                            if models.len() > 1
-                                || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
-                            {
-                                menu.header("Model");
-                                for (label, value) in models.iter().take(4) {
-                                    let choice = Pick::Model(value.clone());
-                                    let selected = value.as_deref() == model.as_deref();
-                                    let info = model_description(value.as_deref());
-                                    menu.item_plain_info(label, selected, info, choice);
-                                }
-                                if models.len() > 4 {
-                                    let selected_overflow = models
-                                        .iter()
-                                        .skip(4)
-                                        .find(|(_, v)| v.as_deref() == model.as_deref())
-                                        .map(|(l, _)| l.as_str());
-                                    menu.item_submenu(
-                                        "More…",
-                                        selected_overflow,
-                                        Pick::Browse(SettingsPage::Model),
-                                    );
-                                }
-                            }
-                            let has_tuning = efforts.len() > 1
-                                || codex.is_some_and(|model| !model.service_tiers.is_empty());
-                            if has_tuning {
-                                menu.separator();
-                            }
-                            if efforts.len() > 1 {
-                                let effort_text = prefs
-                                    .effort
-                                    .as_deref()
-                                    .map_or("Default".to_string(), effort_label);
-                                menu.item_submenu(
-                                    "Thinking…",
-                                    Some(effort_text),
-                                    Pick::Browse(SettingsPage::Thinking),
-                                );
-                            }
-                            if codex.is_some_and(|model| !model.service_tiers.is_empty()) {
-                                let speeds = speed_options();
-                                let speed_text = speeds
-                                    .iter()
-                                    .find(|(_, v)| v.as_deref() == prefs.service_tier.as_deref())
-                                    .map(|(l, _)| l.as_str())
-                                    .unwrap_or("Codex default");
-                                menu.item_submenu(
-                                    "Speed…",
-                                    Some(speed_text),
-                                    Pick::Browse(SettingsPage::Speed),
-                                );
-                            }
-                            if choosing {
+                            menu.set_page(usize::from(show_agents));
+                            if show_agents {
                                 let (installed, downloadable): (Vec<_>, Vec<_>) = harnesses
                                     .iter()
                                     .partition(|(_, v)| {
                                         v.as_deref()
                                             .is_none_or(|id| !id.starts_with(DOWNLOAD))
                                     });
-                                menu.separator();
                                 menu.header(if begun {
                                     "Continue in new thread"
                                 } else {
@@ -1611,50 +1579,8 @@ impl Thread {
                                     }
                                 }
                                 if !downloadable.is_empty() {
-                                    menu.item_submenu(
-                                        "Download agent…",
-                                        None::<&str>,
-                                        Pick::Browse(SettingsPage::Agent),
-                                    );
-                                }
-                            }
-                        },
-                        |choice| matches!(choice, Pick::Browse(..)),
-                        |trigger, sub| {
-                            let Pick::Browse(page) = trigger else { return };
-                            match page {
-                                SettingsPage::Model => {
-                                    for (label, value) in models.iter().skip(4) {
-                                        let choice = Pick::Model(value.clone());
-                                        let selected = value.as_deref() == model.as_deref();
-                                        let info = model_description(value.as_deref());
-                                        sub.item_plain_info(label, selected, info, choice);
-                                    }
-                                }
-                                SettingsPage::Thinking => {
-                                    for (label, value) in &efforts {
-                                        let choice = Pick::Effort(value.clone());
-                                        if value.as_deref() == prefs.effort.as_deref() {
-                                            sub.item_plain_selected(label, choice);
-                                        } else {
-                                            sub.item_plain(label, choice);
-                                        }
-                                    }
-                                }
-                                SettingsPage::Speed => {
-                                    for (label, value) in speed_options() {
-                                        let choice = Pick::Speed(value.clone());
-                                        if value.as_deref() == prefs.service_tier.as_deref() {
-                                            sub.item_plain_selected(label, choice);
-                                        } else {
-                                            sub.item_plain(label, choice);
-                                        }
-                                    }
-                                }
-                                SettingsPage::Agent => {
-                                    for (label, value) in harnesses.iter().filter(|(_, v)| {
-                                        v.as_deref().is_some_and(|id| id.starts_with(DOWNLOAD))
-                                    }) {
+                                    menu.separator();
+                                    for (label, value) in downloadable {
                                         let choice = Pick::Harness(value.clone());
                                         let dl_agent = value
                                             .as_deref()
@@ -1672,12 +1598,129 @@ impl Thread {
                                                 }
                                                 _ => vec2(15.0, 15.0),
                                             };
-                                            sub.item_image(tex, size, tint, label, false, choice);
+                                            menu.item_image(tex, size, tint, label, false, choice);
                                         } else {
-                                            sub.item_plain(label, choice);
+                                            menu.item_plain(label, choice);
                                         }
                                     }
                                 }
+                                menu.separator();
+                                menu.item(phosphor::ARROW_LEFT, "Back", Pick::CloseAgents);
+                                return;
+                            }
+
+                            if models.len() > 1
+                                || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
+                            {
+                                menu.header("Model");
+                                for (label, value) in models.iter().take(4) {
+                                    let choice = Pick::Model(value.clone());
+                                    let selected = value.as_deref() == model.as_deref();
+                                    let info = model_description(value.as_deref());
+                                    menu.item_plain_info(label, selected, info, choice);
+                                }
+                                if models.len() > 4 {
+                                    let selected_overflow = models
+                                        .iter()
+                                        .skip(4)
+                                        .find(|(_, v)| v.as_deref() == model.as_deref())
+                                        .map(|(l, _)| l.as_str());
+                                    menu.item_submenu(
+                                        "More…",
+                                        selected_overflow,
+                                        Pick::Browse(SettingsPage::Model),
+                                    );
+                                }
+                            }
+                            if efforts.len() > 1 {
+                                menu.separator();
+                                let selected_effort = prefs
+                                    .effort
+                                    .as_deref()
+                                    .or(default_effort)
+                                    .and_then(|cur| {
+                                        efforts
+                                            .iter()
+                                            .position(|(_, v)| v.as_deref() == Some(cur))
+                                    })
+                                    .unwrap_or(0);
+                                let steps = efforts
+                                    .iter()
+                                    .map(|(label, value)| {
+                                        (label.clone(), Pick::Effort(value.clone()))
+                                    })
+                                    .collect();
+                                let flash = fast_tier.map(|tier| {
+                                    let active =
+                                        prefs.service_tier.as_deref() == Some(tier.id.as_str());
+                                    let next = if active { None } else { Some(tier.id.clone()) };
+                                    let tip = if active {
+                                        format!("{} mode on (click to turn off)", tier.name)
+                                    } else {
+                                        format!("Turn on {} mode", tier.name)
+                                    };
+                                    (active, tip, Pick::Speed(next))
+                                });
+                                menu.slider("Thinking", steps, selected_effort, flash);
+                            } else if let Some(tier) = fast_tier {
+                                menu.separator();
+                                let active =
+                                    prefs.service_tier.as_deref() == Some(tier.id.as_str());
+                                let next = if active { None } else { Some(tier.id.clone()) };
+                                if active {
+                                    menu.item_plain_selected(
+                                        format!("{} mode", tier.name),
+                                        Pick::Speed(next),
+                                    );
+                                } else {
+                                    menu.item_plain(
+                                        format!("{} mode", tier.name),
+                                        Pick::Speed(next),
+                                    );
+                                }
+                            }
+                            if choosing {
+                                menu.separator();
+                                let logos: Vec<context_menu::MenuLogo> = harnesses
+                                    .iter()
+                                    .filter(|(_, v)| {
+                                        v.as_deref()
+                                            .is_none_or(|id| !id.starts_with(DOWNLOAD))
+                                    })
+                                    .filter_map(|(_, value)| {
+                                        let row_agent = value
+                                            .as_deref()
+                                            .and_then(Agent::named)
+                                            .unwrap_or(Agent::Runs(Harness::ClaudeCode));
+                                        let (texture, tint) =
+                                            harness_logo_texture(ui, t, row_agent)?;
+                                        let size = match row_agent {
+                                            Agent::Runs(Harness::Codex) => vec2(16.0, 16.0),
+                                            _ => vec2(14.0, 14.0),
+                                        };
+                                        Some(context_menu::MenuLogo { texture, size, tint })
+                                    })
+                                    .collect();
+                                menu.item_logos("Continue with", logos, Pick::OpenAgents);
+                            }
+                        },
+                        |choice| matches!(choice, Pick::Browse(..)),
+                        |choice| {
+                            matches!(
+                                choice,
+                                Pick::OpenAgents
+                                    | Pick::CloseAgents
+                                    | Pick::Effort(..)
+                                    | Pick::Speed(..)
+                            )
+                        },
+                        |trigger, sub| {
+                            let Pick::Browse(SettingsPage::Model) = trigger else { return };
+                            for (label, value) in models.iter().skip(4) {
+                                let choice = Pick::Model(value.clone());
+                                let selected = value.as_deref() == model.as_deref();
+                                let info = model_description(value.as_deref());
+                                sub.item_plain_info(label, selected, info, choice);
                             }
                         },
                     );
@@ -1713,6 +1756,17 @@ impl Thread {
             Harness::ALL.into_iter().find(|harness| harness.id() == id)
         };
         match picked {
+            Some(Pick::OpenAgents) => {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(self.salt.with("thread_model").with("agent_page"), true)
+                });
+                ui.ctx().request_repaint();
+            }
+            Some(Pick::CloseAgents) => {
+                ui.ctx()
+                    .data_mut(|d| d.remove::<bool>(self.salt.with("thread_model").with("agent_page")));
+                ui.ctx().request_repaint();
+            }
             Some(Pick::Harness(Some(value))) if fetch(&value).is_some() => {
                 let harness = fetch(&value).unwrap_or_default();
                 let wanted = Some(harness.id().to_string());
