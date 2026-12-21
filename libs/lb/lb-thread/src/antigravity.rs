@@ -741,6 +741,17 @@ impl Machine {
         }
 
         let asks = self.import.permission_asks(tool_call);
+        let is_execute = tool_call.get("kind").and_then(Value::as_str) == Some("execute")
+            || raw_name == "run_command";
+        let command = is_execute
+            .then(|| {
+                input
+                    .get("CommandLine")
+                    .or_else(|| input.get("command"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .flatten();
         let key = id.to_string();
         self.requests
             .insert(key.clone(), PendingApproval { id, allow_id, deny_id, call: call_id.clone() });
@@ -748,6 +759,7 @@ impl Machine {
             id: key,
             call: call_id,
             asks,
+            command,
             reason: None,
             wider: None,
         }));

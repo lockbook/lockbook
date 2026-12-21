@@ -484,6 +484,7 @@ impl<'a> Worker<'a> {
             id: id.to_string(),
             call: id.to_string(),
             asks: wanted.asks.clone(),
+            command: None,
             reason: None,
             wider: wanted.wider(),
         };

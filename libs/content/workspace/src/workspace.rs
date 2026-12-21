@@ -2299,6 +2299,9 @@ pub struct WsPresistentData {
     unseen_threads: Vec<Uuid>,
     #[serde(default)]
     thread_bookmarks: HashMap<Uuid, Vec<Uuid>>,
+    /// Last chosen thinking effort per `agent:model` key.
+    #[serde(default)]
+    model_efforts: HashMap<String, String>,
     #[serde(default)]
     device: Option<String>,
 }
@@ -2375,6 +2378,7 @@ impl Default for WsPresistentData {
             threads: HashMap::default(),
             unseen_threads: Vec::new(),
             thread_bookmarks: HashMap::new(),
+            model_efforts: HashMap::new(),
             device: None,
         }
     }
@@ -2648,6 +2652,30 @@ impl WsPersistentStore {
         let data = self.data.read().unwrap();
         let prefs = data.threads.get(&thread).or(data.threads.get(&Uuid::nil()));
         prefs.cloned().unwrap_or_default()
+    }
+
+    pub fn get_model_effort(&self, key: &str) -> Option<String> {
+        let data = self.data.read().unwrap();
+        data.model_efforts.get(key).cloned()
+    }
+
+    pub fn set_model_effort(&mut self, key: &str, effort: Option<&str>) {
+        let mut data = self.data.write().unwrap();
+        let changed = match effort {
+            Some(effort) => {
+                if data.model_efforts.get(key).map(String::as_str) == Some(effort) {
+                    false
+                } else {
+                    data.model_efforts.insert(key.to_string(), effort.to_string());
+                    true
+                }
+            }
+            None => data.model_efforts.remove(key).is_some(),
+        };
+        drop(data);
+        if changed {
+            self.write_to_file();
+        }
     }
 
     pub fn set_thread_prefs(&mut self, thread: Uuid, prefs: &ThreadPrefs) {

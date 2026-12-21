@@ -88,6 +88,9 @@ pub struct Thread {
     tasks: Vec<TaskView>,
     asking: Option<Asking>,
     reviewing: Option<String>,
+    approval_code: MdLabel,
+    // TEMP: /note preview approvals
+    preview_approvals: Vec<Approval>,
     pub composer: MdEdit,
     text_rect: Rect,
     reported: (egui::Id, usize, u64),
@@ -340,6 +343,9 @@ impl Thread {
             tasks: Vec::new(),
             asking: None,
             reviewing: None,
+            approval_code: MdLabel::new(res.ctx.clone()),
+            // TEMP: /note preview approvals
+            preview_approvals: Vec::new(),
             composer,
             text_rect: Rect::NOTHING,
             reported: (Id::NULL, 0, 0),
@@ -520,10 +526,21 @@ impl Thread {
     }
 
     fn send_replacing(&mut self, text: String, replaced: Option<Uuid>) {
-        self.error = None;
-        if !self.lockbook() && self.dir().is_none() {
-            self.error = Some("Choose a folder for turns to run in.".into());
+        // TEMP: /note preview commands
+        if self.try_note_preview(&text) {
             return;
+        }
+        self.error = None;
+        if !self.lockbook() {
+            if self.prefs.dir.is_none() && self.buffer.session().is_none() {
+                if let Some(dir) = scratch_dir_path() {
+                    let _ = std::fs::create_dir_all(&dir);
+                }
+            }
+            if self.dir().is_none() {
+                self.error = Some("Choose a folder for turns to run in.".into());
+                return;
+            }
         }
         let prefs = self.settings();
         let now = chrono::Local::now().timestamp_millis();
@@ -1020,7 +1037,11 @@ impl Thread {
     fn dir(&self) -> Option<PathBuf> {
         match self.buffer.session() {
             Some(session) => Some(PathBuf::from(session.cwd)),
-            None => self.prefs.dir.clone(),
+            None => self
+                .prefs
+                .dir
+                .clone()
+                .or_else(|| (!self.lockbook()).then(scratch_dir_path).flatten()),
         }
     }
 
@@ -1085,15 +1106,142 @@ impl Thread {
         }
     }
 
-    fn approvals(&self) -> &[Approval] {
-        self.run.as_ref().map_or(&[], |run| &run.approvals)
+    fn approvals(&self) -> Vec<Approval> {
+        let mut all = self.run.as_ref().map_or_else(Vec::new, |run| run.approvals.clone());
+        all.extend(self.preview_approvals.iter().cloned());
+        all
     }
 
     fn approve(&mut self, approval: &str, answer: Answer) {
+        if self.preview_approvals.iter().any(|asked| asked.id == approval) {
+            self.preview_approvals.retain(|asked| asked.id != approval);
+            return;
+        }
         let Some(run) = &mut self.run else { return };
         run.approvals.retain(|asked| asked.id != approval);
         self.tell(Command::Approve { approval: approval.to_string(), answer });
     }
+
+    // === TEMP: /note preview commands (remove after UI testing) ===
+    pub(super) fn try_note_preview(&mut self, raw: &str) -> bool {
+        let cmd = raw.trim();
+        let Some(arg) = cmd.strip_prefix("/note").map(str::trim) else {
+            return false;
+        };
+        let harness = match self.agent() {
+            Agent::Runs(h) => h,
+            Agent::Lockbook => Harness::ClaudeCode,
+        };
+        let now = chrono::Local::now().timestamp_millis();
+        let demo_error = || {
+            "Couldn't start session: failed to connect to the agent process after 3 retries."
+                .to_string()
+        };
+        let demo_methods = || {
+            vec![
+                Method {
+                    id: "browser".into(),
+                    name: "Sign in with browser".into(),
+                    detail: "Recommended".into(),
+                    key: None,
+                },
+                Method {
+                    id: "api-key".into(),
+                    name: "API key".into(),
+                    detail: String::new(),
+                    key: Some("API key".into()),
+                },
+            ]
+        };
+        let demo_asking = || Asking {
+            path: "/projects/roadmap/".into(),
+            reason: "to compare the Q1 plan against your notes".into(),
+            write: true,
+        };
+        let demo_approval = || Approval {
+            id: "preview-approval-1".into(),
+            call: "preview-call-1".into(),
+            asks: "run `cargo test -p workspace`".into(),
+            command: Some("cargo test -p workspace".into()),
+            reason: Some("verify UI changes compile and pass".into()),
+            wider: Some("run commands in this folder".into()),
+        };
+        let demo_approval_long = || Approval {
+            id: "preview-approval-long".into(),
+            call: "preview-call-long".into(),
+            asks: "run `bash -c \"set -e\ncargo fmt --check\ncargo clippy -p workspace -- -D warnings\ncargo test -p workspace tab::thread::tests\"`".into(),
+            command: Some("set -e\ncargo fmt --check\ncargo clippy -p workspace -- -D warnings\ncargo test -p workspace tab::thread::tests".into()),
+            reason: Some("run full CI checks across the workspace before pushing".into()),
+            wider: Some("run commands in this folder".into()),
+        };
+        let demo_task = || TaskView {
+            id: "preview-task-1".into(),
+            runs: lb_rs::model::thread::TaskKind::Command,
+            title: "cargo watch -x test".into(),
+            status: TaskStatus::Running,
+            summary: None,
+            started: now,
+            updated: now,
+        };
+
+        match arg {
+            "error" => self.error = Some(demo_error()),
+            "signin" => self.account = Some((harness, Signed::Out(demo_methods()))),
+            "signing" => {
+                let (codes, _) = channel();
+                let signing = SigningIn {
+                    method: demo_methods().remove(0),
+                    methods: demo_methods(),
+                    now: Arc::new(Mutex::new(Signing::Code {
+                        url: "https://auth.example.com/device".into(),
+                        code: "ABCD-1234".into(),
+                    })),
+                    opened: false,
+                    pasting: false,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    codes,
+                    done: None,
+                };
+                self.account = Some((harness, Signed::Signing(Box::new(signing))));
+            }
+            "access" => self.asking = Some(demo_asking()),
+            "approval" => {
+                self.preview_approvals.retain(|a| a.id != "preview-approval-1");
+                self.preview_approvals.push(demo_approval());
+            }
+            "approval-long" => {
+                self.preview_approvals.retain(|a| a.id != "preview-approval-long");
+                self.preview_approvals.push(demo_approval_long());
+            }
+            "task" => {
+                self.tasks.retain(|t| t.id != "preview-task-1");
+                self.tasks.push(demo_task());
+            }
+            "all" => {
+                self.error = Some(demo_error());
+                self.account = Some((harness, Signed::Out(demo_methods())));
+                self.asking = Some(demo_asking());
+                self.preview_approvals = vec![demo_approval()];
+                self.tasks.retain(|t| t.id != "preview-task-1");
+                self.tasks.push(demo_task());
+            }
+            "clear" => {
+                self.error = None;
+                self.asking = None;
+                self.preview_approvals.clear();
+                self.tasks.retain(|t| t.id != "preview-task-1");
+                self.account = Some((harness, Signed::In));
+            }
+            _ => {
+                self.error = Some(
+                    "Usage: /note error | signin | signing | access | approval | approval-long | task | all | clear"
+                        .into(),
+                );
+            }
+        }
+        true
+    }
+    // === END TEMP ===
 
     pub fn working(&self) -> bool {
         let running = |task: &TaskView| task.status == TaskStatus::Running;
@@ -1342,6 +1490,11 @@ enum Host {
         by: String,
         device: String,
     },
+}
+
+fn scratch_dir_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".lockbook").join("scratch"))
 }
 
 fn message(text: &str) -> String {

@@ -54,10 +54,19 @@ const BOX_PAD: f32 = 20.0;
 const BOX_TOOLBAR_BOTTOM_PAD: f32 = Space::Xs.pts();
 const BOX_TOOLBAR_GAP: f32 = 8.0;
 const BOX_TEXT_MAX: f32 = 220.0;
+/// Extra clearance below the last line so descenders (g, y, p, q, j) and spellcheck squiggles aren't clipped.
+const TEXT_DESCENDER_PAD: f32 = 6.0;
 const TOOLBAR: f32 = 28.0;
 const SETTINGS_HEIGHT: f32 = 34.0;
 const SETTINGS_PAD: f32 = Space::Sm.pts();
 const WAITING_ROW: f32 = 24.0;
+const APPROVAL_TOP_RADIUS: u8 = 16;
+const APPROVAL_SIDE_INSET: f32 = 16.0;
+const APPROVAL_PAD: f32 = 16.0;
+const APPROVAL_CODE_MAX: f32 = 160.0;
+/// Extra vertical clearance below a fenced code block so bottom borders/descenders never clip.
+const APPROVAL_CODE_BOTTOM_PAD: f32 = 14.0;
+const APPROVAL_GAP: f32 = 10.0;
 const ALLOW_FOLDER: &str = "Allow folder";
 const BARS: f32 = if cfg!(target_os = "android") { 60.0 } else { EDGE };
 
@@ -278,10 +287,8 @@ impl Thread {
         self.initialized = true;
 
         let text_width = lay.width - 2.0 * BOX_PAD;
-        let text_height = self
-            .composer
-            .measure_height(text_width)
-            .clamp(2.0 * self.composer.row_height(), BOX_TEXT_MAX);
+        let text_height = (self.composer.measure_height(text_width) + TEXT_DESCENDER_PAD)
+            .clamp(2.0 * self.composer.row_height() + TEXT_DESCENDER_PAD, BOX_TEXT_MAX);
         let box_height = match elsewhere {
             true => Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
             false => {
@@ -294,6 +301,18 @@ impl Thread {
             pos2(lay.left, full.bottom() - below - box_height),
             vec2(lay.width, box_height),
         );
+        let approvals = self.approvals();
+        let has_approval_panel = !self.embedded && !elsewhere && !approvals.is_empty();
+        let approval_width = (lay.width - 2.0 * APPROVAL_SIDE_INSET).max(120.0);
+        let approval_height = if has_approval_panel {
+            self.measure_approval_panel(ui, approval_width, &approvals)
+        } else {
+            0.0
+        };
+        let approval_rect = Rect::from_min_size(
+            pos2(lay.left + APPROVAL_SIDE_INSET, box_rect.top() - approval_height),
+            vec2(approval_width, approval_height),
+        );
         let behind = self
             .tasks
             .iter()
@@ -301,14 +320,14 @@ impl Thread {
         let notes = usize::from(behind)
             + usize::from(self.error.is_some())
             + usize::from(self.signing_row())
-            + usize::from(self.asking.is_some())
-            + self.approvals().len();
+            + usize::from(self.asking.is_some());
         let notes_height = notes as f32 * WAITING_ROW;
         let turns = match self.embedded {
             true => full,
-            false => {
-                Rect::from_min_max(full.min, pos2(full.right(), box_rect.top() - notes_height))
-            }
+            false => Rect::from_min_max(
+                full.min,
+                pos2(full.right(), approval_rect.top() - notes_height),
+            ),
         };
 
         self.show_turns(ui, &t, &lay, turns, now);
@@ -317,6 +336,9 @@ impl Thread {
             let notes =
                 Rect::from_min_size(pos2(lay.left, turns.bottom()), vec2(lay.width, notes_height));
             self.show_notes(ui, &t, notes);
+            if has_approval_panel {
+                self.show_approval_panel(ui, &t, approval_rect, &approvals);
+            }
             match host {
                 Host::Elsewhere { by, device } => self.show_fork(ui, &t, box_rect, &by, &device),
                 _ => {
@@ -739,19 +761,6 @@ impl Thread {
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
 
-        let agent = self.agent().title();
-        for approval in self.approvals().to_vec() {
-            let text = match &approval.reason {
-                Some(reason) => format!("{agent} asks to {}: {reason}", approval.asks),
-                None => format!("{agent} asks to {}", approval.asks),
-            };
-            let wider = approval.wider.as_deref();
-            if let Some(answer) = self.ask(ui, t, row, &text, &approval.id, wider) {
-                self.approve(&approval.id, answer);
-            }
-            row = row.translate(vec2(0.0, WAITING_ROW));
-        }
-
         let running: Vec<&TaskView> = self
             .tasks
             .iter()
@@ -1074,6 +1083,249 @@ impl Thread {
         answer
     }
 
+    fn active_approval_idx(&self, ctx: &egui::Context, len: usize) -> usize {
+        let id = self.salt.with("approval_idx");
+        let idx = ctx.data_mut(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+        idx.min(len.saturating_sub(1))
+    }
+
+    fn approval_code_md(approval: &Approval) -> String {
+        let (lang, body) = match approval.command.as_deref() {
+            Some(cmd) => ("bash", cmd),
+            None => ("", approval.asks.as_str()),
+        };
+        let mut longest = 0;
+        let mut run = 0;
+        for ch in body.chars() {
+            if ch == '`' {
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        let fence = "`".repeat(longest.max(2) + 1);
+        format!("{fence}{lang}\n{body}\n{fence}")
+    }
+
+    fn measure_approval_panel(&mut self, ui: &Ui, width: f32, approvals: &[Approval]) -> f32 {
+        let idx = self.active_approval_idx(ui.ctx(), approvals.len());
+        let approval = &approvals[idx];
+        let inner_w = (width - 2.0 * APPROVAL_PAD).max(40.0);
+
+        let header_h = 20.0;
+        let md = Self::approval_code_md(approval);
+        let code_h = (self.approval_code.height(&md, inner_w) + APPROVAL_CODE_BOTTOM_PAD)
+            .min(APPROVAL_CODE_MAX);
+        let reason_h = approval.reason.as_ref().map_or(0.0, |reason| {
+            let rg = ui.painter().layout(
+                reason.clone(),
+                FontId::proportional(TRACE_SIZE),
+                Color32::PLACEHOLDER,
+                inner_w,
+            );
+            APPROVAL_GAP * 0.7 + rg.size().y
+        });
+        APPROVAL_PAD
+            + header_h
+            + APPROVAL_GAP
+            + code_h
+            + reason_h
+            + APPROVAL_GAP
+            + TOOLBAR
+            + APPROVAL_PAD
+    }
+
+    fn show_approval_panel(
+        &mut self, ui: &mut Ui, t: &Theme, rect: Rect, approvals: &[Approval],
+    ) {
+        let idx_id = self.salt.with("approval_idx");
+        let mut idx = self.active_approval_idx(ui.ctx(), approvals.len());
+        let approval = approvals[idx].clone();
+        let count = approvals.len();
+        let agent = self.agent().title();
+
+        // Rounded top corners (> prompt box), flat bottom flush onto the prompt box.
+        let corners = egui::CornerRadius {
+            nw: APPROVAL_TOP_RADIUS,
+            ne: APPROVAL_TOP_RADIUS,
+            sw: 0,
+            se: 0,
+        };
+        ui.painter()
+            .rect_filled(rect, corners, t.neutral_bg_secondary());
+        ui.painter().hline(
+            rect.left()..=rect.right(),
+            rect.bottom(),
+            Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
+        );
+
+        let inner = rect.shrink(APPROVAL_PAD);
+        let mut y = inner.top();
+
+        // Header row: "{agent} asks for permission" + optional pager when N > 1
+        let header_h = 20.0;
+        let header_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), header_h));
+        let header_text = format!("{agent} asks for permission");
+        let header_g = ui.painter().layout_no_wrap(
+            header_text,
+            FontId::proportional(TRACE_SIZE),
+            t.neutral_fg(),
+        );
+        ui.painter().galley(
+            pos2(header_rect.left(), header_rect.center().y - header_g.size().y * 0.5),
+            header_g,
+            t.neutral_fg(),
+        );
+        if count > 1 {
+            let pager_right = header_rect.right();
+            let arrow_size = vec2(20.0, 20.0);
+            let next_rect = Rect::from_center_size(
+                pos2(pager_right - arrow_size.x * 0.5, header_rect.center().y),
+                arrow_size,
+            );
+            let counter = format!("{} / {count}", idx + 1);
+            let cg = ui.painter().layout_no_wrap(
+                counter,
+                FontId::proportional(STAMP_SIZE),
+                t.neutral_fg_secondary(),
+            );
+            let cg_w = cg.size().x;
+            let counter_right = next_rect.left() - Space::Xxs.pts();
+            ui.painter().galley(
+                pos2(counter_right - cg_w, header_rect.center().y - cg.size().y * 0.5),
+                cg,
+                t.neutral_fg_secondary(),
+            );
+            let prev_rect = Rect::from_center_size(
+                pos2(counter_right - cg_w - Space::Xxs.pts() - arrow_size.x * 0.5, header_rect.center().y),
+                arrow_size,
+            );
+            let prev_resp = hand(ui, prev_rect, self.salt.with("approval_prev"));
+            let next_resp = hand(ui, next_rect, self.salt.with("approval_next"));
+            for (resp, glyph, enabled) in [
+                (&prev_resp, phosphor::CARET_LEFT, idx > 0),
+                (&next_resp, phosphor::CARET_RIGHT, idx + 1 < count),
+            ] {
+                let ink = if !enabled {
+                    t.neutral()
+                } else if resp.hovered() {
+                    t.neutral_fg()
+                } else {
+                    t.neutral_fg_secondary()
+                };
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(glyph.into(), phosphor_font_id(11.0), ink);
+                ui.painter().galley(resp.rect.center() - g.size() * 0.5, g, ink);
+            }
+            if prev_resp.clicked() && idx > 0 {
+                idx -= 1;
+                ui.ctx().data_mut(|d| d.insert_temp(idx_id, idx));
+            }
+            if next_resp.clicked() && idx + 1 < count {
+                idx += 1;
+                ui.ctx().data_mut(|d| d.insert_temp(idx_id, idx));
+            }
+        }
+        y += header_h + APPROVAL_GAP;
+
+        // Command rendered as a markdown fenced code block (scrollable only when taller than max)
+        let md = Self::approval_code_md(&approval);
+        let full_code_h =
+            self.approval_code.height(&md, inner.width()) + APPROVAL_CODE_BOTTOM_PAD;
+        let needs_scroll = full_code_h > APPROVAL_CODE_MAX;
+        let view_code_h = full_code_h.min(APPROVAL_CODE_MAX);
+        let code_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), view_code_h));
+        let salt = self.salt.with(("approval_code", &approval.id));
+        if needs_scroll {
+            let clip = code_rect.intersect(ui.clip_rect());
+            ui.scope_builder(UiBuilder::new().max_rect(code_rect), |ui| {
+                ui.set_clip_rect(clip);
+                ScrollArea::vertical()
+                    .id_salt(self.salt.with(("approval_scroll", &approval.id)))
+                    .auto_shrink([false, false])
+                    .max_height(view_code_h)
+                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        let (slot, _) = ui.allocate_exact_size(
+                            vec2(inner.width(), full_code_h),
+                            Sense::hover(),
+                        );
+                        let (text, _) =
+                            self.approval_code
+                                .paint_at(ui, salt, &md, slot.min, inner.width());
+                        crate::paint_text(ui.painter(), clip, text);
+                        self.approval_code.paint_over(ui);
+                    });
+            });
+        } else {
+            let (text, _) =
+                self.approval_code
+                    .paint_at(ui, salt, &md, code_rect.min, inner.width());
+            crate::paint_text(ui.painter(), ui.clip_rect(), text);
+            self.approval_code.paint_over(ui);
+        }
+        y = code_rect.bottom();
+
+        // Optional reason
+        if let Some(reason) = &approval.reason {
+            y += APPROVAL_GAP * 0.7;
+            let rg = ui.painter().layout(
+                reason.clone(),
+                FontId::proportional(TRACE_SIZE),
+                t.neutral_fg_secondary(),
+                inner.width(),
+            );
+            let rh = rg.size().y;
+            ui.painter()
+                .galley(pos2(inner.left(), y), rg, t.neutral_fg_secondary());
+            y += rh;
+        }
+        y += APPROVAL_GAP;
+
+        // Action row (right-aligned: Deny, optional Allow folder, Allow)
+        let mut buttons = vec![("Allow", Answer::Allow)];
+        if approval.wider.is_some() {
+            buttons.push((ALLOW_FOLDER, Answer::AllowWider));
+        }
+        buttons.push(("Deny", Answer::Deny));
+
+        let mut right = inner.right();
+        let mut answer = None;
+        for (label, chosen) in buttons {
+            let (plate, ink) = match chosen {
+                Answer::Allow => (t.neutral_fg(), t.neutral_bg()),
+                _ => (t.neutral_bg_tertiary(), t.neutral_fg()),
+            };
+            let said =
+                ui.painter()
+                    .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
+            let size = vec2(said.size().x + 2.0 * Space::Md.pts(), TOOLBAR);
+            let button = Rect::from_min_size(pos2(right - size.x, y), size);
+            let resp = hand(ui, button, self.salt.with(("approval_btn", &approval.id, label)));
+            let fill = if resp.hovered() && chosen != Answer::Allow {
+                t.wash_toward_neutral_fg(plate, Theme::HOVER_WASH)
+            } else {
+                plate
+            };
+            ui.painter()
+                .rect_filled(button, Radius::Control.corner(), fill);
+            ui.painter()
+                .galley(button.center() - said.size() / 2.0, said, ink);
+            if let (Answer::AllowWider, Some(wider)) = (chosen, approval.wider.as_deref()) {
+                tip_text(ui.ctx(), &resp, format!("Allow it to {wider} from now on"));
+            }
+            if resp.clicked() {
+                answer = Some(chosen);
+            }
+            right = button.left() - Space::Xs.pts();
+        }
+        if let Some(chosen) = answer {
+            self.approve(&approval.id, chosen);
+        }
+    }
+
     fn show_box(
         &mut self, ui: &mut Ui, t: &Theme, rect: Rect, text_height: f32, composer_id: Id,
         send_key: bool,
@@ -1127,7 +1379,9 @@ impl Thread {
         let dir = self.dir();
         let begun = self.buffer.session().is_some();
         let signing = self.signing_hint().is_some();
-        let can_send = typed && self.editing.is_none() && (lockbook || signing || dir.is_some());
+        let can_send = typed
+            && self.editing.is_none()
+            && (lockbook || signing || dir.is_some() || self.draft().trim().starts_with("/note"));
 
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
@@ -1612,17 +1866,19 @@ impl Thread {
                             if models.len() > 1
                                 || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
                             {
+                                let inline_count =
+                                    if models.len() <= 5 { models.len() } else { 4 };
                                 menu.header("Model");
-                                for (label, value) in models.iter().take(4) {
+                                for (label, value) in models.iter().take(inline_count) {
                                     let choice = Pick::Model(value.clone());
                                     let selected = value.as_deref() == model.as_deref();
                                     let info = model_description(value.as_deref());
                                     menu.item_plain_info(label, selected, info, choice);
                                 }
-                                if models.len() > 4 {
+                                if models.len() > inline_count {
                                     let selected_overflow = models
                                         .iter()
-                                        .skip(4)
+                                        .skip(inline_count)
                                         .find(|(_, v)| v.as_deref() == model.as_deref())
                                         .map(|(l, _)| l.as_str());
                                     menu.item_submenu(
@@ -1712,7 +1968,7 @@ impl Thread {
                                     | Pick::CloseAgents
                                     | Pick::Effort(..)
                                     | Pick::Speed(..)
-                            )
+                            ) || matches!(choice, Pick::Model(m) if m.as_deref() != Some(ADD_KEY))
                         },
                         |trigger, sub| {
                             let Pick::Browse(SettingsPage::Model) = trigger else { return };
@@ -1799,14 +2055,27 @@ impl Thread {
                     }
                     _ => None,
                 };
-                let takes = |m: &Model| prefs.effort.as_ref().is_none_or(|e| m.efforts.contains(e));
-                let effort = match listed {
-                    Some(listed) if !takes(listed) => None,
-                    _ => prefs.effort.clone(),
-                };
-                self.set_prefs(ThreadPrefs { model, effort, ..prefs })
+                let key = format!(
+                    "{}:{}",
+                    agent.pref().as_deref().unwrap_or("claude_code"),
+                    model.as_deref().unwrap_or("default"),
+                );
+                let remembered = self
+                    .persistence
+                    .get_model_effort(&key)
+                    .filter(|e| listed.is_none_or(|m| m.efforts.contains(e)));
+                self.set_prefs(ThreadPrefs { model, effort: remembered, ..prefs });
+                ui.ctx().request_repaint();
             }
-            Some(Pick::Effort(effort)) => self.set_prefs(ThreadPrefs { effort, ..prefs }),
+            Some(Pick::Effort(effort)) => {
+                let key = format!(
+                    "{}:{}",
+                    agent.pref().as_deref().unwrap_or("claude_code"),
+                    prefs.model.as_deref().unwrap_or("default"),
+                );
+                self.persistence.set_model_effort(&key, effort.as_deref());
+                self.set_prefs(ThreadPrefs { effort, ..prefs });
+            }
             Some(Pick::Speed(service_tier)) => {
                 self.set_prefs(ThreadPrefs { service_tier, ..prefs })
             }
@@ -2471,10 +2740,8 @@ impl Turn<'_> {
 
     fn edit_bubble(&self, ui: &mut Ui, edit: &mut InlineEdit, origin: Pos2, width: f32) -> f32 {
         let inner = width - 2.0 * PLATE_PAD.x;
-        let height = edit
-            .field
-            .measure_height(inner)
-            .clamp(edit.field.row_height(), BOX_TEXT_MAX);
+        let height = (edit.field.measure_height(inner) + TEXT_DESCENDER_PAD)
+            .clamp(edit.field.row_height() + TEXT_DESCENDER_PAD, BOX_TEXT_MAX);
         edit.rect = Rect::from_min_size(origin + PLATE_PAD, vec2(inner, height));
         let plate = Rect::from_min_size(origin, vec2(width, height + 2.0 * PLATE_PAD.y));
         ui.painter().rect(
