@@ -67,6 +67,8 @@ const APPROVAL_CODE_MAX: f32 = 160.0;
 /// Extra vertical clearance below a fenced code block so bottom borders/descenders never clip.
 const APPROVAL_CODE_BOTTOM_PAD: f32 = 14.0;
 const APPROVAL_GAP: f32 = 10.0;
+const APPROVAL_OPEN_SECS: f32 = 0.20;
+const APPROVAL_SWAP_SECS: f64 = 0.18;
 const ALLOW_FOLDER: &str = "Allow folder";
 const BARS: f32 = if cfg!(target_os = "android") { 60.0 } else { EDGE };
 
@@ -188,10 +190,8 @@ impl Thread {
         let now = Local::now().timestamp_millis();
         let full = ui.available_rect_before_wrap();
         let narrow = full.width() < NARROW;
-        let margin = if narrow { 0.0 } else { GUTTER + GAP };
-        let width = (full.width() - 2.0 * EDGE - margin).clamp(120.0, COLUMN);
-        // centered where the margin fits beside it, otherwise hard against the margin
-        let left = full.left() + ((full.width() - width) / 2.0).max(EDGE + margin);
+        let width = (full.width() - 2.0 * EDGE).clamp(120.0, COLUMN);
+        let left = full.left() + ((full.width() - width) / 2.0).max(EDGE);
         let lay = Lay { left, width, narrow };
 
         // the message box takes its keys before anything is laid out, so it grows this frame
@@ -302,16 +302,86 @@ impl Thread {
             vec2(lay.width, box_height),
         );
         let approvals = self.approvals();
-        let has_approval_panel = !self.embedded && !elsewhere && !approvals.is_empty();
+        let approval_open = !self.embedded && !elsewhere && !approvals.is_empty();
+        let open_t = ui.ctx().animate_bool_with_time(
+            self.salt.with("approval_open"),
+            approval_open,
+            APPROVAL_OPEN_SECS,
+        );
+        let open_eased = 1.0 - (1.0 - open_t).powi(3);
+        let has_approval_panel = open_t > 0.001
+            && (approval_open || self.last_approval.is_some());
         let approval_width = (lay.width - 2.0 * APPROVAL_SIDE_INSET).max(120.0);
-        let approval_height = if has_approval_panel {
-            self.measure_approval_panel(ui, approval_width, &approvals)
+
+        let swap_id = self.salt.with("approval_swap");
+        let now_secs = ui.input(|i| i.time);
+        let active_idx = if approvals.is_empty() {
+            0
+        } else {
+            self.active_approval_idx(ui.ctx(), approvals.len())
+        };
+        if approval_open {
+            self.last_approval = Some(approvals[active_idx].clone());
+        }
+        let shown_approval = if approval_open {
+            approvals.get(active_idx).cloned()
+        } else {
+            self.last_approval.clone()
+        };
+        let (prev_idx, mut swap_at, mut swap_dir, mut from_h, last_h) = ui
+            .ctx()
+            .data_mut(|d| {
+                d.get_temp::<(usize, Option<f64>, f32, Option<f32>, f32)>(swap_id)
+            })
+            .unwrap_or((active_idx, None, 1.0, None, 0.0));
+        if approval_open && active_idx != prev_idx {
+            swap_dir = if active_idx > prev_idx { 1.0 } else { -1.0 };
+            swap_at = Some(now_secs);
+            from_h = (last_h > 0.0).then_some(last_h);
+        }
+        let page_t = match swap_at {
+            Some(started) => {
+                let raw = ((now_secs - started) / APPROVAL_SWAP_SECS).clamp(0.0, 1.0) as f32;
+                if raw < 1.0 {
+                    ui.ctx().request_repaint();
+                } else {
+                    swap_at = None;
+                    from_h = None;
+                }
+                1.0 - (1.0 - raw).powi(3)
+            }
+            None => 1.0,
+        };
+        let target_approval_h = match shown_approval.as_ref() {
+            Some(approval) if has_approval_panel => {
+                self.measure_one_approval(ui, approval_width, approval)
+            }
+            _ => 0.0,
+        };
+        let animated_approval_h = match from_h {
+            Some(fh) if page_t < 1.0 => fh + (target_approval_h - fh) * page_t,
+            _ => target_approval_h,
+        };
+        let visible_approval_h = if has_approval_panel {
+            animated_approval_h * open_eased
         } else {
             0.0
         };
+        if has_approval_panel {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    swap_id,
+                    (active_idx, swap_at, swap_dir, from_h, animated_approval_h),
+                );
+            });
+        } else {
+            self.last_approval = None;
+            ui.ctx()
+                .data_mut(|d| d.remove::<(usize, Option<f64>, f32, Option<f32>, f32)>(swap_id));
+        }
         let approval_rect = Rect::from_min_size(
-            pos2(lay.left + APPROVAL_SIDE_INSET, box_rect.top() - approval_height),
-            vec2(approval_width, approval_height),
+            pos2(lay.left + APPROVAL_SIDE_INSET, box_rect.top() - visible_approval_h),
+            vec2(approval_width, visible_approval_h),
         );
         let behind = self
             .tasks
@@ -336,7 +406,29 @@ impl Thread {
                 Rect::from_min_size(pos2(lay.left, turns.bottom()), vec2(lay.width, notes_height));
             self.show_notes(ui, &t, notes);
             if has_approval_panel {
-                self.show_approval_panel(ui, &t, approval_rect, &approvals);
+                if let Some(approval) = shown_approval {
+                    let slide_x = swap_dir * (1.0 - page_t) * 16.0;
+                    let page_opacity = page_t.powf(1.4);
+                    let open_opacity = open_eased.powf(1.3);
+                    let content_opacity = open_opacity * page_opacity;
+                    let full_panel = Rect::from_min_size(
+                        pos2(approval_rect.left(), box_rect.top() - animated_approval_h),
+                        vec2(approval_width, animated_approval_h),
+                    );
+                    self.show_approval_panel(
+                        ui,
+                        &t,
+                        approval_rect,
+                        full_panel,
+                        &approval,
+                        active_idx,
+                        approvals.len().max(1),
+                        approval_open && page_t >= 0.99,
+                        slide_x,
+                        open_opacity,
+                        content_opacity,
+                    );
+                }
             }
             match host {
                 Host::Elsewhere { by, device } => self.show_fork(ui, &t, box_rect, &by, &device),
@@ -1107,9 +1199,7 @@ impl Thread {
         format!("{fence}{lang}\n{body}\n{fence}")
     }
 
-    fn measure_approval_panel(&mut self, ui: &Ui, width: f32, approvals: &[Approval]) -> f32 {
-        let idx = self.active_approval_idx(ui.ctx(), approvals.len());
-        let approval = &approvals[idx];
+    fn measure_one_approval(&mut self, ui: &Ui, width: f32, approval: &Approval) -> f32 {
         let inner_w = (width - 2.0 * APPROVAL_PAD).max(40.0);
 
         let header_h = 20.0;
@@ -1135,28 +1225,35 @@ impl Thread {
             + APPROVAL_PAD
     }
 
-    fn show_approval_panel(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, approvals: &[Approval]) {
+    #[allow(clippy::too_many_arguments)]
+    fn show_approval_panel(
+        &mut self, ui: &mut Ui, t: &Theme, rect: Rect, full_panel: Rect, approval: &Approval,
+        idx: usize, count: usize, interactive: bool, slide_x: f32, panel_opacity: f32,
+        content_opacity: f32,
+    ) {
         let idx_id = self.salt.with("approval_idx");
-        let mut idx = self.active_approval_idx(ui.ctx(), approvals.len());
-        let approval = approvals[idx].clone();
-        let count = approvals.len();
         let agent = self.agent().title();
+        self.approval_code.renderer.code_block_fill = Some(t.neutral_bg());
 
         // Rounded top corners (> prompt box), flat bottom flush onto the prompt box.
         let corners =
             egui::CornerRadius { nw: APPROVAL_TOP_RADIUS, ne: APPROVAL_TOP_RADIUS, sw: 0, se: 0 };
-        ui.painter()
-            .rect_filled(rect, corners, t.neutral_bg_secondary());
-        ui.painter().hline(
-            rect.left()..=rect.right(),
-            rect.bottom(),
-            Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
+        ui.painter().rect_filled(
+            rect,
+            corners,
+            t.neutral_bg_secondary().gamma_multiply(panel_opacity),
         );
 
-        let inner = rect.shrink(APPROVAL_PAD);
+        let clip = rect.intersect(ui.clip_rect());
+        let mut panel_child = ui.new_child(UiBuilder::new().max_rect(full_panel));
+        panel_child.set_clip_rect(clip);
+        panel_child.multiply_opacity(panel_opacity);
+        let ui = &mut panel_child;
+
+        let inner = full_panel.shrink(APPROVAL_PAD);
         let mut y = inner.top();
 
-        // Header row: "{agent} asks for permission" + optional pager when N > 1
+        // Header row: "{agent} asks for permission" + optional pager when N > 1 (stationary on switch)
         let header_h = 20.0;
         let header_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), header_h));
         let header_text = format!("{agent} asks for permission");
@@ -1216,70 +1313,93 @@ impl Thread {
                 ui.painter()
                     .galley(resp.rect.center() - g.size() * 0.5, g, ink);
             }
-            if prev_resp.clicked() && idx > 0 {
-                idx -= 1;
-                ui.ctx().data_mut(|d| d.insert_temp(idx_id, idx));
+            if interactive && prev_resp.clicked() && idx > 0 {
+                ui.ctx().data_mut(|d| d.insert_temp(idx_id, idx - 1));
+                ui.ctx().request_repaint();
             }
-            if next_resp.clicked() && idx + 1 < count {
-                idx += 1;
-                ui.ctx().data_mut(|d| d.insert_temp(idx_id, idx));
+            if interactive && next_resp.clicked() && idx + 1 < count {
+                ui.ctx().data_mut(|d| d.insert_temp(idx_id, idx + 1));
+                ui.ctx().request_repaint();
             }
         }
         y += header_h + APPROVAL_GAP;
 
+        // Sliding + fading body: only the command code block and optional reason animate on switch.
+        let body_bottom = (inner.bottom() - TOOLBAR - APPROVAL_GAP).max(y);
+        let body_rect = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), body_bottom));
+        let body_clip = body_rect.intersect(clip);
+        let body_shifted = body_rect.translate(vec2(slide_x, 0.0));
+        let mut body_child = ui.new_child(UiBuilder::new().max_rect(body_shifted));
+        body_child.set_clip_rect(body_clip);
+        if panel_opacity > 0.001 {
+            body_child.multiply_opacity((content_opacity / panel_opacity).clamp(0.0, 1.0));
+        }
+
         // Command rendered as a markdown fenced code block (scrollable only when taller than max)
-        let md = Self::approval_code_md(&approval);
-        let full_code_h = self.approval_code.height(&md, inner.width()) + APPROVAL_CODE_BOTTOM_PAD;
+        let md = Self::approval_code_md(approval);
+        let full_code_h =
+            self.approval_code.height(&md, body_shifted.width()) + APPROVAL_CODE_BOTTOM_PAD;
         let needs_scroll = full_code_h > APPROVAL_CODE_MAX;
         let view_code_h = full_code_h.min(APPROVAL_CODE_MAX);
-        let code_rect =
-            Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), view_code_h));
+        let code_rect = Rect::from_min_size(
+            pos2(body_shifted.left(), body_shifted.top()),
+            vec2(body_shifted.width(), view_code_h),
+        );
         let salt = self.salt.with(("approval_code", &approval.id));
         if needs_scroll {
-            let clip = code_rect.intersect(ui.clip_rect());
-            ui.scope_builder(UiBuilder::new().max_rect(code_rect), |ui| {
-                ui.set_clip_rect(clip);
+            let code_clip = code_rect.intersect(body_clip);
+            body_child.scope_builder(UiBuilder::new().max_rect(code_rect), |ui| {
+                ui.set_clip_rect(code_clip);
                 ScrollArea::vertical()
                     .id_salt(self.salt.with(("approval_scroll", &approval.id)))
                     .auto_shrink([false, false])
                     .max_height(view_code_h)
                     .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
-                        let (slot, _) = ui
-                            .allocate_exact_size(vec2(inner.width(), full_code_h), Sense::hover());
-                        let (text, _) =
-                            self.approval_code
-                                .paint_at(ui, salt, &md, slot.min, inner.width());
-                        crate::paint_text(ui.painter(), clip, text);
+                        let (slot, _) = ui.allocate_exact_size(
+                            vec2(body_shifted.width(), full_code_h),
+                            Sense::hover(),
+                        );
+                        let (text, _) = self.approval_code.paint_at(
+                            ui,
+                            salt,
+                            &md,
+                            slot.min,
+                            body_shifted.width(),
+                        );
+                        crate::paint_text(ui.painter(), code_clip, text);
                         self.approval_code.paint_over(ui);
                     });
             });
         } else {
-            let (text, _) =
-                self.approval_code
-                    .paint_at(ui, salt, &md, code_rect.min, inner.width());
-            crate::paint_text(ui.painter(), ui.clip_rect(), text);
-            self.approval_code.paint_over(ui);
+            let (text, _) = self.approval_code.paint_at(
+                &mut body_child,
+                salt,
+                &md,
+                code_rect.min,
+                body_shifted.width(),
+            );
+            crate::paint_text(body_child.painter(), body_clip, text);
+            self.approval_code.paint_over(&mut body_child);
         }
-        y = code_rect.bottom();
+        let mut by = code_rect.bottom();
 
         // Optional reason
         if let Some(reason) = &approval.reason {
-            y += APPROVAL_GAP * 0.7;
-            let rg = ui.painter().layout(
+            by += APPROVAL_GAP * 0.7;
+            let rg = body_child.painter().layout(
                 reason.clone(),
                 FontId::proportional(TRACE_SIZE),
                 t.neutral_fg_secondary(),
-                inner.width(),
+                body_shifted.width(),
             );
-            let rh = rg.size().y;
-            ui.painter()
-                .galley(pos2(inner.left(), y), rg, t.neutral_fg_secondary());
-            y += rh;
+            body_child
+                .painter()
+                .galley(pos2(body_shifted.left(), by), rg, t.neutral_fg_secondary());
         }
-        y += APPROVAL_GAP;
 
-        // Action row (right-aligned: Deny, optional Allow folder, Allow)
+        // Action row (stationary across switches, right-aligned: Deny, optional Allow folder, Allow)
+        y = inner.bottom() - TOOLBAR;
         let mut buttons = vec![("Allow", Answer::Allow)];
         if approval.wider.is_some() {
             buttons.push((ALLOW_FOLDER, Answer::AllowWider));
@@ -1311,7 +1431,7 @@ impl Thread {
             if let (Answer::AllowWider, Some(wider)) = (chosen, approval.wider.as_deref()) {
                 tip_text(ui.ctx(), &resp, format!("Allow it to {wider} from now on"));
             }
-            if resp.clicked() {
+            if interactive && resp.clicked() {
                 answer = Some(chosen);
             }
             right = button.left() - Space::Xs.pts();

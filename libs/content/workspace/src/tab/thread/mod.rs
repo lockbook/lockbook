@@ -89,6 +89,7 @@ pub struct Thread {
     asking: Option<Asking>,
     reviewing: Option<String>,
     approval_code: MdLabel,
+    last_approval: Option<Approval>,
     // TEMP: /note preview approvals
     preview_approvals: Vec<Approval>,
     pub composer: MdEdit,
@@ -344,6 +345,7 @@ impl Thread {
             asking: None,
             reviewing: None,
             approval_code: MdLabel::new(res.ctx.clone()),
+            last_approval: None,
             // TEMP: /note preview approvals
             preview_approvals: Vec::new(),
             composer,
