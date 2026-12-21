@@ -33,11 +33,23 @@ pub struct Ask {
     pub write: bool,
 }
 
+/// Lockbook's MCP server for one agent: the note tools, the folders the agent
+/// can reach, and what it has asked the user for. `handle` answers one
+/// JSON-RPC message from a harness; `call` runs one tool directly, for
+/// Lockbook's own agent.
 pub struct Mcp {
+    /// The note tools (search, read, list, edit, create, move, delete) and the
+    /// scope they enforce.
     tools: Tools,
+    /// The thread this server works for, so the agent can be told which
+    /// conversation it is in. `None` when it serves no thread.
     thread: Option<Uuid>,
+    /// Access given through `grant`, kept so `rescope` can add it back when
+    /// the scope is rebuilt.
     grants: Vec<Grant>,
+    /// The latest `request_access` call the user hasn't answered.
     asked: Option<Ask>,
+    /// Why the last tool call stopped the turn, until `aborted` takes it.
     aborted: Option<String>,
 }
 
