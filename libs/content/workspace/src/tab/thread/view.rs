@@ -1439,15 +1439,10 @@ impl Thread {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
-        let _fetching = self.fetching();
-        let downloads = Harness::ALL.into_iter().filter(|harness| {
-            !self.installed(*harness)
-                && harness.downloadable()
-                && self
-                    .downloading
-                    .as_ref()
-                    .is_none_or(|d| d.harness != *harness)
-        });
+        let fetching = self.downloading.as_ref().map(|d| d.harness);
+        let downloads = Harness::ALL
+            .into_iter()
+            .filter(|harness| !self.installed(*harness) && harness.downloadable());
         let harnesses: Options = Harness::ALL
             .into_iter()
             .filter(|harness| self.installed(*harness))
@@ -1455,10 +1450,11 @@ impl Thread {
             .chain([Agent::Lockbook])
             .map(|agent| (agent.title().to_string(), agent.pref()))
             .chain(downloads.map(|harness| {
-                (
-                    format!("Download {}", harness.title()),
-                    Some(format!("{DOWNLOAD}{}", harness.id())),
-                )
+                let label = self
+                    .fetching()
+                    .filter(|_| fetching == Some(harness))
+                    .unwrap_or_else(|| format!("Download {}", harness.title()));
+                (label, Some(format!("{DOWNLOAD}{}", harness.id())))
             }))
             .collect();
         let choosing =
@@ -1954,6 +1950,7 @@ impl Thread {
                                     | Pick::Effort(..)
                                     | Pick::Speed(..)
                             ) || matches!(choice, Pick::Model(m) if m.as_deref() != Some(ADD_KEY))
+|| matches!(choice, Pick::Harness(Some(h)) if h.starts_with(DOWNLOAD))
                         },
                         |trigger, sub| {
                             let Pick::Browse(SettingsPage::Model) = trigger else { return };
@@ -2009,6 +2006,8 @@ impl Thread {
                 });
                 ui.ctx().request_repaint();
             }
+            Some(Pick::Harness(Some(value)))
+                if fetch(&value).is_some() && self.downloading.is_some() => {}
             Some(Pick::Harness(Some(value))) if fetch(&value).is_some() => {
                 let harness = fetch(&value).unwrap_or_default();
                 let wanted = Some(harness.id().to_string());
