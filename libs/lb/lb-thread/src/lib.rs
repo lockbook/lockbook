@@ -9,12 +9,14 @@
 mod antigravity;
 mod claude;
 mod codex;
+mod download;
 mod fork;
 mod harness;
 mod host;
 mod process;
 pub mod render;
 mod session;
+mod signin;
 
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
@@ -25,11 +27,15 @@ use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 pub use antigravity::{find as find_antigravity, models as antigravity_models};
 pub use claude::find as find_claude;
 pub use codex::{find as find_codex, models as codex_models};
+pub use download::{Fetch, download};
 pub use fork::{fork, seed};
 pub use harness::{Approval, Harness, Model, ServiceTier};
 pub use host::host;
 use serde_json::Value;
 pub use session::{Command, Lease, lost, recover};
+pub use signin::{
+    Account, Method, OPENS_TERMINAL, Signing, account, open_terminal, sign_in, terminal,
+};
 use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
@@ -48,6 +54,8 @@ pub enum Error {
     Claude(String),
     Codex(String),
     Antigravity(String),
+    Download(String),
+    SignIn(String),
     /// The thread can't be used as it is.
     Thread(String),
 }
@@ -60,6 +68,8 @@ impl fmt::Display for Error {
             Error::Claude(msg)
             | Error::Codex(msg)
             | Error::Antigravity(msg)
+            | Error::Download(msg)
+            | Error::SignIn(msg)
             | Error::Thread(msg) => write!(f, "{msg}"),
         }
     }

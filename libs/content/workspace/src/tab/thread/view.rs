@@ -133,6 +133,8 @@ enum Pick {
 
 type Options = Vec<(String, Option<String>)>;
 
+const DOWNLOAD: &str = "download:";
+
 fn options(options: &[(&str, Option<&str>)]) -> Options {
     let owned =
         |(label, value): &(&str, Option<&str>)| (label.to_string(), value.map(str::to_string));
@@ -141,8 +143,8 @@ fn options(options: &[(&str, Option<&str>)]) -> Options {
 
 impl Thread {
     pub fn show(&mut self, ui: &mut Ui) -> (Rect, bool, bool) {
-        self.pump();
-        self.pump_offer();
+        self.poll_run();
+        self.poll_offer();
         if !self.embedded {
             self.persistence.set_thread_unseen(self.id, false);
         }
@@ -152,7 +154,7 @@ impl Thread {
         if let Some(dir) = arrived(&mut self.picking).flatten() {
             self.set_prefs(ThreadPrefs { dir: Some(dir), ..self.prefs.clone() });
         }
-        if let Some(forked) = self.pump_fork() {
+        if let Some(forked) = self.poll_fork() {
             ui.ctx().open_file(forked, true);
         }
         let host = self.host();
@@ -201,6 +203,9 @@ impl Thread {
                 let mut took = None;
                 if pressed(Key::Escape) && self.keying {
                     self.keying = false;
+                    took = Some(Key::Escape);
+                } else if pressed(Key::Escape) && self.signing_hint().is_some() {
+                    self.stop_signing();
                     took = Some(Key::Escape);
                 } else if pressed(Key::Escape) && (self.editing.is_some() || running) {
                     match self.editing {
@@ -252,6 +257,7 @@ impl Thread {
             .any(|task| task.status == TaskStatus::Running);
         let notes = usize::from(behind)
             + usize::from(self.error.is_some())
+            + usize::from(self.signing_row())
             + usize::from(self.asking.is_some())
             + self.approvals().len()
             + usize::from(self.editing.is_some());
@@ -649,6 +655,11 @@ impl Thread {
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
 
+        if self.signing_row() {
+            self.show_signing(ui, t, row);
+            row = row.translate(vec2(0.0, WAITING_ROW));
+        }
+
         if let Some(asking) = self.asking.clone() {
             let how = if asking.write { "read and write in" } else { "read" };
             let text = format!("Lockbook asks to {how} {}: {}", asking.path, asking.reason);
@@ -758,6 +769,136 @@ impl Thread {
         resp.clicked()
     }
 
+    fn signing_row(&self) -> bool {
+        !matches!(self.account, None | Some((_, Signed::Checking(_) | Signed::In)))
+    }
+
+    fn show_signing(&mut self, ui: &Ui, t: &Theme, row: Rect) {
+        let Some((harness, signed)) = &self.account else { return };
+        let (harness, title) = (*harness, harness.title());
+        let now = match signed {
+            Signed::Signing(signing) => signing.now(),
+            _ => Signing::Waiting,
+        };
+        let (page, copied) = match (signed, &now) {
+            (Signed::Terminal(command), _) => (None, Some(command.clone())),
+            (_, Signing::Code { url, code }) => (Some(url.clone()), Some(code.clone())),
+            (_, Signing::Open(url)) => (Some(url.clone()), None),
+            (_, Signing::Asks { page, .. }) => (page.clone(), None),
+            (_, Signing::Waiting) => (None, None),
+        };
+        let (text, buttons): (String, Vec<&str>) = match signed {
+            Signed::Out(_) => (format!("{title} isn't signed in on this device"), vec!["Sign in…"]),
+            Signed::Keying(method, _) => (
+                format!("Paste your {} below and send it", method.key.as_deref().unwrap_or("key")),
+                vec!["Cancel"],
+            ),
+            Signed::Terminal(command) => {
+                (format!("Sign in from a terminal: {command}"), vec!["Copy command", "Done"])
+            }
+            Signed::Signing(signing) => {
+                let said = match &now {
+                    Signing::Code { url, code } => format!("Enter {code} at {url}"),
+                    Signing::Asks { about, .. } if !about.is_empty() => about.clone(),
+                    _ if page.is_some() => format!("Finish signing in to {title} in your browser"),
+                    _ => format!("Signing in to {title} with {}…", signing.method.name),
+                };
+                let buttons = match (&copied, &page) {
+                    (Some(_), _) => vec!["Cancel", "Copy code", "Open page"],
+                    (None, Some(_)) => vec!["Cancel", "Open page"],
+                    (None, None) => vec!["Cancel"],
+                };
+                (said, buttons)
+            }
+            _ => return,
+        };
+        let clicked = self.buttons(ui, t, row, &text, "signing", &buttons);
+        let methods = match signed {
+            Signed::Out(methods) => methods.clone(),
+            _ => Vec::new(),
+        };
+        for (resp, label) in clicked.iter().zip(&buttons) {
+            match *label {
+                "Sign in…" => {
+                    let chose = context_menu::show_click(resp, t, |entries| {
+                        for method in &methods {
+                            let label = match method.detail.is_empty() {
+                                true => method.name.clone(),
+                                false => format!("{} · {}", method.name, method.detail),
+                            };
+                            entries.item_plain(label, Way::With(method.clone()));
+                        }
+                        entries.separator();
+                        if lb_thread::OPENS_TERMINAL {
+                            entries.item_plain("In a terminal", Way::Terminal { open: true });
+                        }
+                        entries.item_plain("Copy terminal command", Way::Terminal { open: false });
+                    });
+                    match chose {
+                        Some(Way::With(method)) => self.sign_in(method, None),
+                        Some(Way::Terminal { open }) => self.sign_in_terminal(open),
+                        None => {}
+                    }
+                }
+                "Cancel" if resp.clicked() => self.stop_signing(),
+                "Done" if resp.clicked() => self.check_account(harness),
+                "Open page" if resp.clicked() => {
+                    if let Some(url) = page.clone() {
+                        ui.ctx().open_url(egui::OpenUrl { url, new_tab: true });
+                    }
+                }
+                "Copy code" | "Copy command" if resp.clicked() => {
+                    if let Some(copied) = copied.clone() {
+                        ui.ctx().copy_text(copied);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn buttons(
+        &self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str, labels: &[&str],
+    ) -> Vec<Response> {
+        let mut right = row.right();
+        let mut placed = Vec::new();
+        for (at, label) in labels.iter().enumerate().rev() {
+            let primary = at + 1 == labels.len();
+            let (plate, ink) = match primary {
+                true => (t.neutral_fg(), t.neutral_bg()),
+                false => (t.neutral_bg_tertiary(), t.neutral_fg()),
+            };
+            let said =
+                ui.painter()
+                    .layout_no_wrap((*label).into(), FontId::proportional(TRACE_SIZE), ink);
+            let size = vec2(said.size().x + 2.0 * Space::Sm.pts(), WAITING_ROW - Space::Xs.pts());
+            let button = Rect::from_center_size(pos2(right - size.x / 2.0, row.center().y), size);
+            let resp = hand(ui, button, self.salt.with(("thread_buttons", key, *label)));
+            ui.painter()
+                .rect_filled(button, Radius::Control.corner(), plate);
+            ui.painter()
+                .galley(button.center() - said.size() / 2.0, said, ink);
+            placed.push(resp);
+            right = button.left() - Space::Xs.pts();
+        }
+        placed.reverse();
+        let room = right - row.left() - Space::Sm.pts();
+        let label = GlyphonLabel::new(&text.replace(['\r', '\n'], " "), t.neutral_fg())
+            .font_size(TRACE_SIZE)
+            .max_width(room.max(1.0))
+            .text_overflow(TextOverflow::EndEllipsis)
+            .build(ui.ctx());
+        let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
+        let whole = ui.interact(
+            Rect::from_min_size(at, label.size),
+            self.salt.with(("thread_buttons_said", key)),
+            Sense::hover(),
+        );
+        tip_text(ui.ctx(), &whole, text);
+        label.paint(ui.painter(), at);
+        placed
+    }
+
     fn ask(&mut self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str) -> Option<bool> {
         let button_text = |label: &str| {
             ui.painter().layout_no_wrap(
@@ -865,10 +1006,13 @@ impl Thread {
         let typed = !self.draft().trim().is_empty();
         if self.draft().is_empty() {
             let row = self.composer.row_height();
+            let signing = self
+                .signing_hint()
+                .map(|hint| format!("{hint} (Esc to go back)"));
             let hint = match (keying, self.keyless) {
                 (true, true) => "Paste your Anthropic API key",
                 (true, false) => "Paste your Anthropic API key (Esc to go back)",
-                (false, _) => "Message this thread",
+                (false, _) => signing.as_deref().unwrap_or("Message this thread"),
             };
             let hint = ui.painter().layout_no_wrap(
                 hint.into(),
@@ -895,7 +1039,8 @@ impl Thread {
         let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
         let dir = self.dir();
         let begun = self.buffer.session().is_some();
-        let can_send = typed && (lockbook || dir.is_some());
+        let signing = self.signing_hint().is_some();
+        let can_send = typed && (lockbook || signing || dir.is_some());
 
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
@@ -946,12 +1091,27 @@ impl Thread {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
+        let fetching = self.fetching();
+        let downloads = Harness::ALL.into_iter().filter(|harness| {
+            !self.installed(*harness)
+                && harness.downloadable()
+                && self
+                    .downloading
+                    .as_ref()
+                    .is_none_or(|d| d.harness != *harness)
+        });
         let harnesses: Options = Harness::ALL
             .into_iter()
             .filter(|harness| self.installed(*harness))
             .map(Agent::Runs)
             .chain([Agent::Lockbook])
             .map(|agent| (agent.title().to_string(), agent.pref()))
+            .chain(downloads.map(|harness| {
+                (
+                    format!("Download {}", harness.title()),
+                    Some(format!("{DOWNLOAD}{}", harness.id())),
+                )
+            }))
             .collect();
         let choosing = !begun && harnesses.len() > 1;
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
@@ -1016,6 +1176,12 @@ impl Thread {
                 let (resp, choice) = choose(ui, t, "Claude Code", &harnesses, now);
                 tip_text(ui.ctx(), &resp, "The agent that answers in this thread");
                 picked = picked.or(choice.map(Pick::Harness));
+            }
+
+            if let Some(fetching) = &fetching {
+                let ink = t.neutral_fg_secondary();
+                let resp = chip(ui, t, Some(phosphor::DOWNLOAD_SIMPLE), fetching, ink);
+                tip_text(ui.ctx(), &resp, "It's installed where its own installer puts it");
             }
 
             if !lockbook {
@@ -1085,7 +1251,21 @@ impl Thread {
                 .show(ui, controls)
                 .inner
         });
+        let fetch = |value: &str| {
+            let id = value.strip_prefix(DOWNLOAD)?;
+            Harness::ALL.into_iter().find(|harness| harness.id() == id)
+        };
         match picked {
+            Some(Pick::Harness(Some(value))) if fetch(&value).is_some() => {
+                let harness = fetch(&value).unwrap_or_default();
+                let wanted = Some(harness.id().to_string());
+                self.set_prefs(ThreadPrefs {
+                    harness: wanted,
+                    dir: prefs.dir,
+                    ..Default::default()
+                });
+                self.download(harness);
+            }
             Some(Pick::Harness(harness)) => {
                 let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
                 self.set_prefs(fresh);
@@ -1116,7 +1296,11 @@ impl Thread {
             None => {}
         }
 
-        if send_key || send_resp.clicked() {
+        if (send_key || send_resp.clicked()) && can_send && signing {
+            let text = self.draft().trim().to_string();
+            self.composer.set_text("");
+            self.signing_text(text);
+        } else if send_key || send_resp.clicked() {
             if can_send {
                 self.error = None;
                 let text = message(self.draft());

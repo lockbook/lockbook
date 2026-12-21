@@ -509,8 +509,8 @@ impl Workspace {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn pump_threads(&mut self) {
-        let finished = Supervisor::of(&self.ctx).lock().unwrap().pump();
+    pub(crate) fn poll_threads(&mut self) {
+        let finished = Supervisor::of(&self.ctx).lock().unwrap().poll_runs();
         for id in finished {
             self.cfg.set_thread_unseen(id, true);
         }

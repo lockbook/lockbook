@@ -32,7 +32,7 @@ impl Supervisor {
         self.parked.get(&id).is_some_and(running)
     }
 
-    pub fn pump(&mut self) -> Vec<Uuid> {
+    pub fn poll_runs(&mut self) -> Vec<Uuid> {
         let finished = |(id, run): (&Uuid, &mut Run)| run.listen().then_some(*id);
         self.parked.iter_mut().filter_map(finished).collect()
     }
