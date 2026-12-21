@@ -1191,13 +1191,11 @@ impl Thread {
                 let (codes, _) = channel();
                 let signing = SigningIn {
                     method: demo_methods().remove(0),
-                    methods: demo_methods(),
                     now: Arc::new(Mutex::new(Signing::Code {
                         url: "https://auth.example.com/device".into(),
                         code: "ABCD-1234".into(),
                     })),
                     opened: false,
-                    pasting: false,
                     stop: Arc::new(AtomicBool::new(false)),
                     codes,
                     done: None,
