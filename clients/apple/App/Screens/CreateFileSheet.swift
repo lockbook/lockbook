@@ -23,6 +23,7 @@ struct CreateFileSheet: View {
         case let .create(location):
             renameTarget = nil
             _location = State(initialValue: location)
+            _type = State(initialValue: .lastCreated)
         case let .rename(file):
             renameTarget = file
 
@@ -331,6 +332,7 @@ struct CreateFileSheet: View {
 
         switch AppState.lb.createFile(name: fullName, parent: parent.id, fileType: fileType) {
         case let .success(file):
+            NewFileType.lastCreated = type
             filesModel.loadFiles()
 
             if !file.isFolder {
@@ -355,7 +357,7 @@ enum LocationChoice: Equatable {
     }
 }
 
-enum NewFileType: CaseIterable, Identifiable {
+enum NewFileType: String, CaseIterable, Identifiable {
     case markdown
     case drawing
     case thread
@@ -364,6 +366,23 @@ enum NewFileType: CaseIterable, Identifiable {
 
     static func available(isBeta: Bool) -> [Self] {
         allCases.filter { isBeta || $0 != .thread }
+    }
+
+    private static let lastCreatedKey = "lastNewFileType"
+
+    static var lastCreated: Self {
+        get {
+            guard let saved = UserDefaults.standard.string(forKey: lastCreatedKey).flatMap(Self.init),
+                  available(isBeta: AppState.lb.isBeta).contains(saved)
+            else {
+                return .markdown
+            }
+
+            return saved
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: lastCreatedKey)
+        }
     }
 
     var id: Self {

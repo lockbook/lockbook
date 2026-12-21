@@ -778,7 +778,7 @@ struct HomeView: View {
             #endif
         }
         .sheet(isPresented: $showCreateFile) {
-            CreateFileSheet(fileTreeModel: fileTreeModel)
+            CreateFileSheet(fileTreeModel: fileTreeModel, mode: .create(location: defaultCreateLocation))
         }
         #if os(iOS)
             .sheet(isPresented: $showSettings) {
@@ -862,6 +862,18 @@ struct HomeView: View {
         }
 
         return filesModel.idsToFiles[id]
+    }
+
+    private var defaultCreateLocation: LocationChoice {
+        guard let doc = openDocFile, filesModel.idsToFiles[doc.parent] != nil else {
+            return .root
+        }
+
+        #if os(iOS)
+            return horizontalSizeClass == .regular ? .alongside : .root
+        #else
+            return .alongside
+        #endif
     }
 
     private func titlePill(for file: File) -> some View {
