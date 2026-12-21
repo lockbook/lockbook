@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+pub mod http;
 mod scope;
 mod text;
 mod tools;
@@ -18,6 +20,10 @@ pub use tools::{INSTRUCTIONS, Outcome, ToolSchema};
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+
+// A read-only connection supplies its allowlist per request. The same workspace
+// can also serve a writable connection without changing either one's policy.
+type ReadOnly = Option<fn(&str, &Value) -> bool>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wants {
@@ -190,13 +196,17 @@ impl Mcp {
     }
 
     pub fn handle(&mut self, message: &Value) -> Option<Value> {
+        self.handle_with(message, None)
+    }
+
+    pub(crate) fn handle_with(&mut self, message: &Value, read_only: ReadOnly) -> Option<Value> {
         let id = message.get("id").filter(|id| !id.is_null())?.clone();
         let method = message.get("method").and_then(Value::as_str)?;
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
-            "initialize" => Ok(self.initialize(&params)),
+            "initialize" => Ok(self.initialize(&params, read_only.is_some())),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": self.listed() })),
+            "tools/list" => Ok(json!({ "tools": self.listed(read_only) })),
             "tools/call" => self.called(&params),
             other => Err((METHOD_NOT_FOUND, format!("no method named {other}"))),
         };
@@ -208,7 +218,7 @@ impl Mcp {
         })
     }
 
-    fn initialize(&self, params: &Value) -> Value {
+    fn initialize(&self, params: &Value, read_only: bool) -> Value {
         let asked = params.get("protocolVersion").and_then(Value::as_str);
         let protocol = asked
             .filter(|v| PROTOCOLS.contains(v))
@@ -217,7 +227,7 @@ impl Mcp {
             "protocolVersion": protocol,
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "lockbook", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": self.instructions(),
+            "instructions": self.instructions(read_only),
         })
     }
 
@@ -231,13 +241,18 @@ impl Mcp {
         ))
     }
 
-    fn instructions(&self) -> String {
+    fn instructions(&self, read_only: bool) -> String {
         let folders = self.scope().writable_paths().join(", ");
         let mut out = format!(
             "These tools work in the user's Lockbook, a vault of notes. You can work in {folders}. \
              If you call a tool on a path anywhere else, the user is asked to allow it, and the \
              call waits for their answer."
         );
+        if read_only {
+            out.push_str(
+                " Lockbook is read only. You can list, search, read and request read access.",
+            );
+        }
         if let Some(whereabouts) = self.whereabouts() {
             out.push_str(&format!(" {whereabouts}"));
         }
@@ -247,10 +262,19 @@ impl Mcp {
         out
     }
 
-    fn listed(&self) -> Vec<Value> {
+    fn listed(&self, read_only: ReadOnly) -> Vec<Value> {
         self.schemas()
             .into_iter()
-            .map(|s| json!({ "name": s.name, "description": s.description, "inputSchema": s.parameters }))
+            .filter(|s| read_only.is_none_or(|allowed| allowed(&s.name, &Value::Null)))
+            .map(|mut s| {
+                if read_only.is_some() && s.name == "request_access" {
+                    s.description =
+                        "Ask the user for read access to another folder or note.".into();
+                    s.parameters["properties"]["write"] =
+                        json!({"type": "boolean", "const": false});
+                }
+                json!({ "name": s.name, "description": s.description, "inputSchema": s.parameters })
+            })
             .collect()
     }
 
@@ -260,7 +284,12 @@ impl Mcp {
         };
         let none = json!({});
         let args = params.get("arguments").unwrap_or(&none);
-        let (text, ok) = match self.call(name, args) {
+        let result = if self.scope() == &Scope::default() {
+            Outcome::err("The Lockbook workspace no longer has access to this folder.")
+        } else {
+            self.call(name, args)
+        };
+        let (text, ok) = match result {
             Outcome::Done { text, ok } => (text, ok),
             Outcome::Abort { text } => (text, false),
         };

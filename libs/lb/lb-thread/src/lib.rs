@@ -118,6 +118,22 @@ pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
     }
 }
 
+pub type Asked = (Value, tokio::sync::oneshot::Sender<Option<Value>>);
+
+/// An authenticated endpoint for one harness process. Dropping it revokes access.
+pub struct HttpMcp {
+    pub url: String,
+    pub bearer: String,
+    pub asked: tokio::sync::mpsc::UnboundedReceiver<Asked>,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HttpMcp {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 pub trait Serving: Send + Sync {
     fn handle(&self, message: Value) -> Option<Value>;
 
@@ -135,7 +151,10 @@ impl<H: Fn(Value) -> Option<Value> + Send + Sync> Serving for Handler<H> {
 }
 
 #[derive(Clone)]
-pub struct Serve(Arc<dyn Serving>);
+pub struct Serve {
+    serving: Arc<dyn Serving>,
+    http: Option<Arc<dyn Fn(bool) -> std::io::Result<HttpMcp> + Send + Sync>>,
+}
 
 impl Serve {
     pub fn new(handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) -> Self {
@@ -143,15 +162,23 @@ impl Serve {
     }
 
     pub fn with(serving: impl Serving + 'static) -> Self {
-        Self(Arc::new(serving))
+        Self { serving: Arc::new(serving), http: None }
+    }
+
+    /// Start a fresh listener only for harnesses that require a separate MCP transport.
+    pub fn with_http(
+        mut self, listen: impl Fn(bool) -> std::io::Result<HttpMcp> + Send + Sync + 'static,
+    ) -> Self {
+        self.http = Some(Arc::new(listen));
+        self
     }
 
     pub(crate) fn handle(&self, message: Value) -> Option<Value> {
-        self.0.handle(message)
+        self.serving.handle(message)
     }
 
     pub(crate) fn wants(&self, message: &Value) -> Option<Wanted> {
-        self.0.wants(message)
+        self.serving.wants(message)
     }
 }
 

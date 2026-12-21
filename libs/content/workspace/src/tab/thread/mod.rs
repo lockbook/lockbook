@@ -17,8 +17,8 @@ use lb_rs::Uuid;
 use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
 use lb_thread::{
-    Account, Answer, Approval, Command, Event, Fetch, Harness, Me, Method, Model, Options, Serve,
-    Signing, Writing,
+    Account, Answer, Approval, Command, Event, Fetch, Harness, Me, Method, Model, Options, Signing,
+    Writing,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -1012,7 +1012,7 @@ impl Thread {
                     }
                     opts.device = device;
                     let tools = tools::ThreadTools::new(lb.clone(), id);
-                    opts.serve = Some(Serve::with(tools));
+                    opts.serve = Some(tools.into_serve());
                     block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event))
                 }
             };

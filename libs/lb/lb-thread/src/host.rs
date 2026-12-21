@@ -1146,7 +1146,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 }
 
-fn refusal(message: &Value, text: &str) -> Option<Value> {
+pub(crate) fn refusal(message: &Value, text: &str) -> Option<Value> {
     let id = message.get("id")?.clone();
     let result = json!({"content": [{"type": "text", "text": text}], "isError": true});
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
