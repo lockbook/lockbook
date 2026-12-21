@@ -147,10 +147,12 @@ struct CreateFileSheet: View {
                     .font(.title3)
                     .fontWeight(.semibold)
 
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
 
             Spacer(minLength: 0)
@@ -169,12 +171,12 @@ struct CreateFileSheet: View {
         return picking ? "New File" : type.title
     }
 
-    private var subtitle: String {
+    private var subtitle: String? {
         if let renameTarget {
             return renameTarget.name
         }
 
-        return picking ? "Choose a document type" : type.summary
+        return picking ? nil : type.summary
     }
 
     private var typePicker: some View {
@@ -363,7 +365,7 @@ struct CreateFileSheet: View {
     @ViewBuilder
     private var footer: some View {
         if picking {
-            Button("Other file type…") {
+            Button("Other…") {
                 choose(.other)
             }
             .buttonStyle(.plain)
