@@ -289,7 +289,10 @@ impl Running {
         match self {
             Running::Claude(running) => running.answer(request, reply).await,
             Running::Codex(running) => running.answer(request, reply),
-            Running::Antigravity(_) => Ok(()),
+            Running::Antigravity(running) => {
+                running.answer(request, reply);
+                Ok(())
+            }
         }
     }
 

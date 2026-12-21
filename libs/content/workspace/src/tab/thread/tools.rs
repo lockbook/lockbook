@@ -283,10 +283,9 @@ mod tests {
     }
 
     #[test]
-    fn read_only_mcp_limits_advertised_tools_and_checks_direct_calls() {
+    fn read_only_mcp_limits_advertised_tools() {
         let lb = test_lb();
         let thread = lb.create_at_path("/home/talk.thread").unwrap();
-        write(&lb, "/other/file.md", "private");
         let tools = ThreadTools::new(lb.clone(), thread.id);
         let rpc = |method: &str, params: Value, read_only: bool| {
             let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
@@ -307,20 +306,6 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["search", "read", "list", "request_access"]);
-
-        let create = json!({"name": "create", "arguments": {"path": "/home/n.md", "text": "n"}});
-        assert_eq!(rpc("tools/call", create.clone(), true)["isError"], true);
-        assert!(lb.get_by_path("/home/n.md").is_err());
-        assert_eq!(rpc("tools/call", create, false)["isError"], false);
-        let request = |write| {
-            json!({"name": "request_access", "arguments": {
-                "path": "/other/", "reason": "test", "write": write,
-            }})
-        };
-        assert_eq!(rpc("tools/call", request(true), true)["isError"], true);
-        assert!(tools.mcp().asked().is_none());
-        assert_eq!(rpc("tools/call", request(false), true)["isError"], false);
-        assert!(!tools.mcp().asked().unwrap().write);
     }
 
     #[test]

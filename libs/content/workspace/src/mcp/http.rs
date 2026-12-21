@@ -15,11 +15,12 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use lb_thread::HttpMcp;
+use lb_thread::{Asked, HttpMcp};
 use rand::RngCore;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -30,6 +31,7 @@ struct Endpoint<F> {
     host: String,
     authorization: String,
     handle: Arc<Mutex<F>>,
+    calls: UnboundedSender<Asked>,
 }
 
 /// Start in the thread host's Tokio runtime. The endpoint is never published to other
@@ -45,10 +47,12 @@ pub fn listen(handle: impl FnMut(&Value) -> Option<Value> + Send + 'static) -> i
         .try_fill_bytes(&mut secret)
         .map_err(io::Error::other)?;
     let bearer = URL_SAFE_NO_PAD.encode(secret);
+    let (calls, asked) = unbounded_channel();
     let endpoint = Arc::new(Endpoint {
         host,
         authorization: format!("Bearer {bearer}"),
         handle: Arc::new(Mutex::new(handle)),
+        calls,
     });
 
     let task = tokio::spawn(async move {
@@ -75,7 +79,7 @@ pub fn listen(handle: impl FnMut(&Value) -> Option<Value> + Send + 'static) -> i
             }
         }
     });
-    Ok(HttpMcp { url, bearer, task })
+    Ok(HttpMcp { url, bearer, asked, task })
 }
 
 fn empty(status: StatusCode) -> Response<Full<Bytes>> {
@@ -139,15 +143,27 @@ impl<F: FnMut(&Value) -> Option<Value> + Send + 'static> Endpoint<F> {
             Some(Value::Number(_) | Value::String(_)) => {}
             _ => return empty(StatusCode::BAD_REQUEST),
         }
-        // Wait for this session's previous tool call before scheduling blocking vault work.
-        // Closing the listener cancels requests waiting here, including pending writes.
-        let mut handle = self.handle.clone().lock_owned().await;
-        match tokio::task::spawn_blocking(move || handle(&message)).await {
-            Ok(Some(value)) => Response::builder()
+        let answered = if message["method"] == "tools/call" {
+            let (reply, answer) = oneshot::channel();
+            match self.calls.send((message, reply)) {
+                Ok(()) => answer.await.ok().flatten(),
+                Err(_) => None,
+            }
+        } else {
+            // Wait for this session's previous tool call before scheduling blocking vault work.
+            // Closing the listener cancels requests waiting here, including pending writes.
+            let mut handle = self.handle.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || handle(&message))
+                .await
+                .ok()
+                .flatten()
+        };
+        match answered {
+            Some(value) => Response::builder()
                 .header(CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from(value.to_string())))
                 .unwrap(),
-            _ => empty(StatusCode::INTERNAL_SERVER_ERROR),
+            None => empty(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
 }
@@ -205,5 +221,24 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(reuse.send().await.is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn tool_calls_wait_for_the_session_to_answer() {
+        let mut server = listen(|_| panic!("answered a tool call itself")).unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let call = json!({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"read"}});
+        let request = client
+            .post(&server.url)
+            .bearer_auth(&server.bearer)
+            .json(&call);
+        let sent = tokio::spawn(request.send());
+        let (message, reply) = server.asked.recv().await.unwrap();
+        assert_eq!(message, call);
+        reply
+            .send(Some(json!({"jsonrpc":"2.0","id":7,"result":{}})))
+            .unwrap();
+        let answered = sent.await.unwrap().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(answered["id"], 7);
     }
 }

@@ -118,10 +118,13 @@ pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
     }
 }
 
+pub type Asked = (Value, tokio::sync::oneshot::Sender<Option<Value>>);
+
 /// An authenticated endpoint for one harness process. Dropping it revokes access.
 pub struct HttpMcp {
     pub url: String,
     pub bearer: String,
+    pub asked: tokio::sync::mpsc::UnboundedReceiver<Asked>,
     pub task: tokio::task::JoinHandle<()>,
 }
 

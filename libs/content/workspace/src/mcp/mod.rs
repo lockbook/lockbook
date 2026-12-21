@@ -207,7 +207,7 @@ impl Mcp {
             "initialize" => Ok(self.initialize(&params, read_only.is_some())),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.listed(read_only) })),
-            "tools/call" => self.called(&params, read_only),
+            "tools/call" => self.called(&params),
             other => Err((METHOD_NOT_FOUND, format!("no method named {other}"))),
         };
         Some(match result {
@@ -278,7 +278,7 @@ impl Mcp {
             .collect()
     }
 
-    fn called(&mut self, params: &Value, read_only: ReadOnly) -> Result<Value, (i64, String)> {
+    fn called(&mut self, params: &Value) -> Result<Value, (i64, String)> {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return Err((INVALID_PARAMS, "tools/call needs a name".into()));
         };
@@ -286,10 +286,6 @@ impl Mcp {
         let args = params.get("arguments").unwrap_or(&none);
         let result = if self.scope() == &Scope::default() {
             Outcome::err("The Lockbook workspace no longer has access to this folder.")
-        } else if read_only.is_some_and(|allowed| !allowed(name, args)) {
-            Outcome::err(
-                "Lockbook is read only. Ask the user to change permissions before writing.",
-            )
         } else {
             self.call(name, args)
         };
