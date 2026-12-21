@@ -41,6 +41,7 @@ impl Harness {
 pub struct Model {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
     pub efforts: Vec<String>,
     pub effort: Option<String>,
     pub service_tiers: Vec<ServiceTier>,

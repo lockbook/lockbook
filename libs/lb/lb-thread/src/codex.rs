@@ -184,6 +184,7 @@ fn model(listed: &Value) -> Option<Model> {
     Some(Model {
         id: text("id").or(text("model"))?,
         name: text("displayName").or(text("id"))?,
+        description: text("description").filter(|d| !d.trim().is_empty()),
         efforts: efforts.into_iter().flatten().filter_map(effort).collect(),
         effort: text("defaultReasoningEffort"),
         service_tiers,
@@ -1927,6 +1928,7 @@ mod tests {
             Some(Model {
                 id: "gpt-6".into(),
                 name: "GPT-6".into(),
+                description: None,
                 efforts: vec!["low".into(), "high".into()],
                 effort: Some("medium".into()),
                 service_tiers: vec![],

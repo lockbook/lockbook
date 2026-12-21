@@ -130,17 +130,15 @@ struct Lay {
 
 #[derive(Clone, Copy)]
 enum SettingsPage {
-    Overview,
     Agent,
     Model,
     Thinking,
     Speed,
-    Permissions,
 }
 
 #[derive(Clone)]
 enum Pick {
-    Browse(SettingsPage, usize),
+    Browse(SettingsPage),
     Harness(Option<String>),
     Folder,
     Permission(Option<String>),
@@ -414,7 +412,6 @@ impl Thread {
                             hint.paint(ui.painter(), pos2(lay.left, top));
                         }
                         let mut running = self.working();
-                        let latest = self.rows.iter().rposition(|row| !row.view.from_task);
                         let sending = self.sending.iter().map(|_| State::Sending);
                         let states: Vec<State> = self
                             .rows
@@ -465,7 +462,6 @@ impl Thread {
                                 now,
                                 salt: self.salt.with(id),
                                 agent,
-                                latest: latest == Some(at),
                                 show_sender: multiple_authors && row.view.by != self.me,
                                 queued,
                                 next_up: queued && first_queued == Some(id),
@@ -1083,12 +1079,7 @@ impl Thread {
         &mut self, ui: &mut Ui, t: &Theme, rect: Rect, text_height: f32, composer_id: Id,
         send_key: bool,
     ) {
-        let base = t.neutral_bg_secondary();
-        let composer_fill = if t.light() {
-            base.lerp_to_gamma(t.neutral_bg(), 0.4)
-        } else {
-            t.wash_toward_neutral_fg(base, 0.055)
-        };
+        let composer_fill = composer_fill(t);
         ui.painter()
             .rect_filled(rect, Radius::Surface.corner(), composer_fill);
 
@@ -1295,6 +1286,22 @@ impl Thread {
             format!("\n{detail}{pending}")
         };
         let mut picked = None;
+        let model_description = |value: Option<&str>| -> Option<String> {
+            let id = value?;
+            match agent {
+                Agent::Runs(Harness::Codex) => self
+                    .codex_models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(|m| m.description.clone()),
+                Agent::Runs(Harness::Antigravity) => self
+                    .antigravity_models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(|m| m.description.clone()),
+                _ => None,
+            }
+        };
         let model_label = models
             .iter()
             .find(|(_, value)| value.as_deref() == model.as_deref())
@@ -1335,12 +1342,22 @@ impl Thread {
                         FontId::proportional(COMPOSER_TEXT_SIZE),
                         t.neutral_fg(),
                     );
+                    // Default hides the meter. Each explicit level adds one equal step.
+                    let level = prefs
+                        .effort
+                        .as_ref()
+                        .and_then(|selected| {
+                            efforts
+                                .iter()
+                                .position(|(_, value)| value.as_ref() == Some(selected))
+                        })
+                        .map_or(0.0, |index| index as f32 / (efforts.len() - 1) as f32);
+                    let show_meter = level > 0.0;
                     let model_width = model_name.size().x
                         + (logo_size - 2.0 * logo_inset)
-                        + meter_width
+                        + if show_meter { meter_width + meter_gap } else { 0.0 }
                         + 2.0 * SETTINGS_PAD
-                        + label_gap
-                        + meter_gap;
+                        + label_gap;
                     let authorization_label =
                         if lockbook { "Lockbook permissions" } else { permission_label };
                     let folder_label = folder.as_deref().unwrap_or("Choose folder");
@@ -1382,32 +1399,24 @@ impl Thread {
                         vec2(logo_size, logo_size),
                     );
                     paint_harness_logo(ui, t, logo_rect, agent);
-                    // Default is the empty track. Each explicit level adds one equal step.
-                    let level = prefs
-                        .effort
-                        .as_ref()
-                        .and_then(|selected| {
-                            efforts
-                                .iter()
-                                .position(|(_, value)| value.as_ref() == Some(selected))
-                        })
-                        .map_or(0.0, |index| index as f32 / (efforts.len() - 1) as f32);
-                    let meter = Rect::from_center_size(
-                        pos2(
-                            model_rect.right() - SETTINGS_PAD - meter_width / 2.0,
-                            model_rect.center().y,
-                        ),
-                        vec2(meter_width, 15.0),
-                    );
-                    ui.painter().rect_filled(meter, 2, t.neutral_bg_tertiary());
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(
-                            pos2(meter.left(), meter.bottom() - meter.height() * level),
-                            meter.max,
-                        ),
-                        2,
-                        t.neutral_fg_secondary(),
-                    );
+                    if show_meter {
+                        let meter = Rect::from_center_size(
+                            pos2(
+                                model_rect.right() - SETTINGS_PAD - meter_width / 2.0,
+                                model_rect.center().y,
+                            ),
+                            vec2(meter_width, 15.0),
+                        );
+                        ui.painter().rect_filled(meter, 2, t.neutral_bg_tertiary());
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(
+                                pos2(meter.left(), meter.bottom() - meter.height() * level),
+                                meter.max,
+                            ),
+                            2,
+                            t.neutral_fg_secondary(),
+                        );
+                    }
                     let model_name_pos = pos2(
                         logo_rect.right() - logo_inset + label_gap,
                         model_rect.center().y - model_name.size().y / 2.0,
@@ -1509,112 +1518,193 @@ impl Thread {
                         }));
                         speeds
                     };
-                    let model_pick =
-                        settings_menu(&model_resp, t, |menu, page, offset| match page {
-                            SettingsPage::Overview => {
-                                if choosing {
-                                    let label = if begun {
-                                        "Continue in a new thread…"
-                                    } else {
-                                        "Agent…"
-                                    };
-                                    menu.item(
-                                        phosphor::CARET_RIGHT,
-                                        label,
-                                        Pick::Browse(SettingsPage::Agent, 0),
-                                    );
+                    let model_pick = context_menu::show_above_cascade(
+                        &model_resp,
+                        t,
+                        t.neutral_bg_secondary(),
+                        |menu| {
+                            if models.len() > 1
+                                || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
+                            {
+                                menu.header("Model");
+                                for (label, value) in models.iter().take(4) {
+                                    let choice = Pick::Model(value.clone());
+                                    let selected = value.as_deref() == model.as_deref();
+                                    let info = model_description(value.as_deref());
+                                    menu.item_plain_info(label, selected, info, choice);
                                 }
-                                if models.len() > 1
-                                    || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
-                                {
-                                    menu.item(
-                                        phosphor::CARET_RIGHT,
-                                        "Model…",
-                                        Pick::Browse(SettingsPage::Model, 0),
-                                    );
-                                }
-                                if efforts.len() > 1 {
-                                    menu.item(
-                                        phosphor::CARET_RIGHT,
-                                        "Thinking…",
-                                        Pick::Browse(SettingsPage::Thinking, 0),
-                                    );
-                                }
-                                if codex.is_some_and(|model| !model.service_tiers.is_empty()) {
-                                    menu.item(
-                                        phosphor::CARET_RIGHT,
-                                        "Speed…",
-                                        Pick::Browse(SettingsPage::Speed, 0),
+                                if models.len() > 4 {
+                                    let selected_overflow = models
+                                        .iter()
+                                        .skip(4)
+                                        .find(|(_, v)| v.as_deref() == model.as_deref())
+                                        .map(|(l, _)| l.as_str());
+                                    menu.item_submenu(
+                                        "More…",
+                                        selected_overflow,
+                                        Pick::Browse(SettingsPage::Model),
                                     );
                                 }
                             }
-                            SettingsPage::Agent => {
-                                let mut agents = harnesses.clone();
-                                if begun {
-                                    agents.retain(|(_, value)| *value != agent.pref());
-                                    for (label, _) in &mut agents {
-                                        *label = format!("Continue with {label}");
-                                    }
-                                }
-                                setting_options(
-                                    menu,
-                                    page,
-                                    offset,
-                                    &agents,
-                                    agent.pref().as_deref(),
-                                    Pick::Harness,
+                            let has_tuning = efforts.len() > 1
+                                || codex.is_some_and(|model| !model.service_tiers.is_empty());
+                            if has_tuning {
+                                menu.separator();
+                            }
+                            if efforts.len() > 1 {
+                                let effort_text = prefs
+                                    .effort
+                                    .as_deref()
+                                    .map_or("Default".to_string(), effort_label);
+                                menu.item_submenu(
+                                    "Thinking…",
+                                    Some(effort_text),
+                                    Pick::Browse(SettingsPage::Thinking),
                                 );
                             }
-                            SettingsPage::Model => setting_options(
-                                menu,
-                                page,
-                                offset,
-                                &models,
-                                model.as_deref(),
-                                Pick::Model,
-                            ),
-                            SettingsPage::Thinking => setting_options(
-                                menu,
-                                page,
-                                offset,
-                                &efforts,
-                                prefs.effort.as_deref(),
-                                Pick::Effort,
-                            ),
-                            SettingsPage::Speed => setting_options(
-                                menu,
-                                page,
-                                offset,
-                                &speed_options(),
-                                prefs.service_tier.as_deref(),
-                                Pick::Speed,
-                            ),
-                            SettingsPage::Permissions => {}
-                        });
-                    let authorization_pick = settings_menu(&auth_resp, t, |menu, page, offset| {
-                        if lockbook {
-                            return;
-                        }
-                        if matches!(page, SettingsPage::Permissions) {
-                            setting_options(
-                                menu,
-                                page,
-                                offset,
-                                &options(permissions.0),
-                                prefs.permission.as_deref(),
-                                Pick::Permission,
-                            );
-                        } else {
-                            menu.item(
-                                phosphor::CARET_RIGHT,
-                                "Permissions…",
-                                Pick::Browse(SettingsPage::Permissions, 0),
-                            );
+                            if codex.is_some_and(|model| !model.service_tiers.is_empty()) {
+                                let speeds = speed_options();
+                                let speed_text = speeds
+                                    .iter()
+                                    .find(|(_, v)| v.as_deref() == prefs.service_tier.as_deref())
+                                    .map(|(l, _)| l.as_str())
+                                    .unwrap_or("Codex default");
+                                menu.item_submenu(
+                                    "Speed…",
+                                    Some(speed_text),
+                                    Pick::Browse(SettingsPage::Speed),
+                                );
+                            }
+                            if choosing {
+                                let (installed, downloadable): (Vec<_>, Vec<_>) = harnesses
+                                    .iter()
+                                    .partition(|(_, v)| {
+                                        v.as_deref()
+                                            .is_none_or(|id| !id.starts_with(DOWNLOAD))
+                                    });
+                                menu.separator();
+                                menu.header(if begun {
+                                    "Continue in new thread"
+                                } else {
+                                    "Agent"
+                                });
+                                for (label, value) in installed {
+                                    let choice = Pick::Harness(value.clone());
+                                    let selected = value.as_deref() == agent.pref().as_deref();
+                                    // Claude Code uses `None` as its persisted pref value.
+                                    let row_agent = value
+                                        .as_deref()
+                                        .and_then(Agent::named)
+                                        .unwrap_or(Agent::Runs(Harness::ClaudeCode));
+                                    if let Some((tex, tint)) =
+                                        harness_logo_texture(ui, t, row_agent)
+                                    {
+                                        let size = match row_agent {
+                                            Agent::Runs(Harness::Codex) => vec2(18.0, 18.0),
+                                            _ => vec2(15.0, 15.0),
+                                        };
+                                        menu.item_image(tex, size, tint, label, selected, choice);
+                                    } else if selected {
+                                        menu.item_plain_selected(label, choice);
+                                    } else {
+                                        menu.item_plain(label, choice);
+                                    }
+                                }
+                                if !downloadable.is_empty() {
+                                    menu.item_submenu(
+                                        "Download agent…",
+                                        None::<&str>,
+                                        Pick::Browse(SettingsPage::Agent),
+                                    );
+                                }
+                            }
+                        },
+                        |choice| matches!(choice, Pick::Browse(..)),
+                        |trigger, sub| {
+                            let Pick::Browse(page) = trigger else { return };
+                            match page {
+                                SettingsPage::Model => {
+                                    for (label, value) in models.iter().skip(4) {
+                                        let choice = Pick::Model(value.clone());
+                                        let selected = value.as_deref() == model.as_deref();
+                                        let info = model_description(value.as_deref());
+                                        sub.item_plain_info(label, selected, info, choice);
+                                    }
+                                }
+                                SettingsPage::Thinking => {
+                                    for (label, value) in &efforts {
+                                        let choice = Pick::Effort(value.clone());
+                                        if value.as_deref() == prefs.effort.as_deref() {
+                                            sub.item_plain_selected(label, choice);
+                                        } else {
+                                            sub.item_plain(label, choice);
+                                        }
+                                    }
+                                }
+                                SettingsPage::Speed => {
+                                    for (label, value) in speed_options() {
+                                        let choice = Pick::Speed(value.clone());
+                                        if value.as_deref() == prefs.service_tier.as_deref() {
+                                            sub.item_plain_selected(label, choice);
+                                        } else {
+                                            sub.item_plain(label, choice);
+                                        }
+                                    }
+                                }
+                                SettingsPage::Agent => {
+                                    for (label, value) in harnesses.iter().filter(|(_, v)| {
+                                        v.as_deref().is_some_and(|id| id.starts_with(DOWNLOAD))
+                                    }) {
+                                        let choice = Pick::Harness(value.clone());
+                                        let dl_agent = value
+                                            .as_deref()
+                                            .and_then(|v| v.strip_prefix(DOWNLOAD))
+                                            .and_then(|id| {
+                                                Harness::ALL.into_iter().find(|h| h.id() == id)
+                                            })
+                                            .map(Agent::Runs);
+                                        if let Some((tex, tint)) = dl_agent
+                                            .and_then(|a| harness_logo_texture(ui, t, a))
+                                        {
+                                            let size = match dl_agent {
+                                                Some(Agent::Runs(Harness::Codex)) => {
+                                                    vec2(18.0, 18.0)
+                                                }
+                                                _ => vec2(15.0, 15.0),
+                                            };
+                                            sub.item_image(tex, size, tint, label, false, choice);
+                                        } else {
+                                            sub.item_plain(label, choice);
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    let authorization_pick = context_menu::show_above(
+                        &auth_resp,
+                        t,
+                        t.neutral_bg_secondary(),
+                        |menu| {
+                            if lockbook {
+                                return;
+                            }
+                            menu.header("Permissions");
+                            for (label, value) in permissions.0 {
+                                let choice = Pick::Permission(value.map(str::to_string));
+                                if *value == prefs.permission.as_deref() {
+                                    menu.item_plain_selected(*label, choice);
+                                } else {
+                                    menu.item_plain(*label, choice);
+                                }
+                            }
                             if !begun {
+                                menu.separator();
                                 menu.item(phosphor::FOLDER, "Choose folder…", Pick::Folder);
                             }
-                        }
-                    });
+                        },
+                        |_| false,
+                    );
                     picked = model_pick.or(authorization_pick);
                 });
         });
@@ -1636,7 +1726,9 @@ impl Thread {
             Some(Pick::Harness(harness)) => {
                 let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
                 if begun {
-                    self.fork(Some(fresh));
+                    if fresh.harness != agent.pref() {
+                        self.fork(Some(fresh));
+                    }
                 } else if fresh.harness != agent.pref() {
                     self.set_prefs(fresh);
                 }
@@ -1740,21 +1832,27 @@ fn toolbar_label(ui: &Ui, text: &str, color: Color32, rect: Rect, right_aligned:
     ui.painter().galley(pos2(x, y), label, color);
 }
 
-fn paint_harness_logo(ui: &Ui, t: &Theme, rect: Rect, agent: Agent) {
-    let (name, svg): (&str, &[u8]) = match agent {
+fn harness_logo_texture(ui: &Ui, t: &Theme, agent: Agent) -> Option<(egui::TextureId, Color32)> {
+    let (name, svg, tinted): (&str, &[u8], bool) = match agent {
         Agent::Runs(Harness::ClaudeCode) => (
             "claude",
             include_bytes!("../../../../../../public-site/static/android/brands/claude-code.svg"),
+            false,
         ),
+        // The OpenAI mark is monochrome black, so tint it with the theme foreground.
         Agent::Runs(Harness::Codex) => (
             "openai",
             include_bytes!("../../../../../../public-site/static/android/brands/openai.svg"),
+            true,
         ),
         Agent::Runs(Harness::Antigravity) => (
             "antigravity",
             include_bytes!("../../../../../../public-site/static/android/brands/antigravity.svg"),
+            false,
         ),
-        Agent::Lockbook => ("lockbook", include_bytes!("../../../../../../docs/graphics/logo.svg")),
+        Agent::Lockbook => {
+            ("lockbook", include_bytes!("../../../../../../docs/graphics/logo.svg"), false)
+        }
     };
     let id = Id::unique(("thread_harness_logo", name));
     let texture = ui
@@ -1770,11 +1868,16 @@ fn paint_harness_logo(ui: &Ui, t: &Theme, rect: Rect, agent: Agent) {
         )
         .pre_scale(scale, scale);
         resvg::render(&tree, transform, &mut pixmap.as_mut());
-        // Use the SVG's silhouette so every harness follows the active theme.
         let pixels = pixmap
             .data()
             .chunks_exact(4)
-            .map(|pixel| Color32::from_white_alpha(pixel[3]))
+            .map(|pixel| {
+                if tinted {
+                    Color32::from_white_alpha(pixel[3])
+                } else {
+                    Color32::from_rgba_premultiplied(pixel[0], pixel[1], pixel[2], pixel[3])
+                }
+            })
             .collect();
         let texture = ui.ctx().load_texture(
             name,
@@ -1784,79 +1887,33 @@ fn paint_harness_logo(ui: &Ui, t: &Theme, rect: Rect, agent: Agent) {
         ui.ctx()
             .data_mut(|data| data.insert_temp(id, texture.clone()));
         Some(texture)
-    });
-    if let Some(texture) = texture {
+    })?;
+    let tint = if tinted { t.neutral_fg() } else { Color32::WHITE };
+    Some((texture.id(), tint))
+}
+
+fn paint_harness_logo(ui: &Ui, t: &Theme, rect: Rect, agent: Agent) {
+    if let Some((texture, tint)) = harness_logo_texture(ui, t, agent) {
         ui.painter().image(
-            texture.id(),
+            texture,
             rect,
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            t.neutral_fg(),
+            tint,
         );
+    }
+}
+
+fn composer_fill(t: &Theme) -> Color32 {
+    let base = t.neutral_bg_secondary();
+    if t.light() {
+        base.lerp_to_gamma(t.neutral_bg(), 0.4)
+    } else {
+        t.wash_toward_neutral_fg(base, 0.055)
     }
 }
 
 fn message_fill(t: &Theme) -> Color32 {
     t.neutral_bg_secondary().lerp_to_gamma(t.accent_bg(), 0.24)
-}
-
-fn settings_menu(
-    response: &Response, theme: &Theme,
-    build: impl FnOnce(&mut context_menu::Entries<Pick>, SettingsPage, usize),
-) -> Option<Pick> {
-    let id = response.id.with("settings_page");
-    let (page, offset) = if context_menu::is_open(response) {
-        response
-            .ctx
-            .data_mut(|data| data.get_temp(id))
-            .unwrap_or((SettingsPage::Overview, 0))
-    } else {
-        response
-            .ctx
-            .data_mut(|data| data.remove::<(SettingsPage, usize)>(id));
-        (SettingsPage::Overview, 0)
-    };
-    let choice = context_menu::show_above(
-        response,
-        theme,
-        theme.neutral_bg_secondary(),
-        |menu| build(menu, page, offset),
-        |choice| matches!(choice, Pick::Browse(..)),
-    );
-    if let Some(Pick::Browse(page, offset)) = choice {
-        response
-            .ctx
-            .data_mut(|data| data.insert_temp(id, (page, offset)));
-        return None;
-    }
-    choice
-}
-
-fn setting_options(
-    menu: &mut context_menu::Entries<Pick>, page: SettingsPage, offset: usize, options: &Options,
-    selected: Option<&str>, pick: impl Fn(Option<String>) -> Pick,
-) {
-    // Leave room for Back and both pagination controls on a middle page.
-    let page_size = if options.len() <= 6 { 6 } else { 4 };
-    menu.item(phosphor::ARROW_LEFT, "Back", Pick::Browse(SettingsPage::Overview, 0));
-    menu.separator();
-    for (label, value) in options.iter().skip(offset).take(page_size) {
-        let choice = pick(value.clone());
-        if value.as_deref() == selected {
-            menu.item(phosphor::CHECK, label, choice);
-        } else {
-            menu.item_plain(label, choice);
-        }
-    }
-    if offset > 0 {
-        menu.item(
-            phosphor::ARROW_LEFT,
-            "Previous choices",
-            Pick::Browse(page, offset.saturating_sub(page_size)),
-        );
-    }
-    if offset + page_size < options.len() {
-        menu.item(phosphor::ARROW_RIGHT, "More choices", Pick::Browse(page, offset + page_size));
-    }
 }
 
 fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
@@ -1907,7 +1964,6 @@ struct Turn<'a> {
     now: i64,
     salt: Id,
     agent: Agent,
-    latest: bool,
     show_sender: bool,
     queued: bool,
     next_up: bool,
@@ -2210,7 +2266,7 @@ impl Turn<'_> {
 
         let inner = max_width - 2.0 * PLATE_PAD.x;
         if let Some(edit) = edit {
-            return self.edit_bubble(ui, edit, pos2(right - max_width, y), max_width);
+            return self.edit_bubble(ui, edit, pos2(lay.left, y), lay.width);
         }
         let (size, plain) = match marked(&view.prompt) {
             true => {
@@ -2230,8 +2286,7 @@ impl Turn<'_> {
                 (prompt.size, Some(prompt))
             }
         };
-        let action_width = MESSAGE_ACTION_SIZE
-            * (1 + usize::from(self.forkable) + usize::from(self.editable)) as f32;
+        let action_width = MESSAGE_ACTION_SIZE * (1 + usize::from(self.editable)) as f32;
         let plate_size = vec2(
             (size.x + 2.0 * PLATE_PAD.x)
                 .max(action_width)
@@ -2257,24 +2312,19 @@ impl Turn<'_> {
 
         let untouched = view.steps.is_empty() && view.answer.is_empty();
         let status = match (self.state, view.delivered) {
-            (State::Sending, _) => Some("Sending"),
             (State::Sent, _) if self.queued => Some("Queued"),
-            (State::Sent, _) => Some("Sent"),
             (State::Ended(Outcome::Failed | Outcome::Stopped | Outcome::Lost), None)
                 if untouched =>
             {
                 Some("Not delivered")
             }
-            (_, Some(_)) if self.latest => Some("Delivered"),
             _ => None,
         };
         let copy = Rect::from_min_size(
             pos2(plate.left(), y + MESSAGE_ACTION_GAP),
             egui::Vec2::splat(MESSAGE_ACTION_SIZE),
         );
-        let fork = copy.translate(vec2(MESSAGE_ACTION_SIZE, 0.0));
-        let pencil =
-            fork.translate(vec2(if self.forkable { MESSAGE_ACTION_SIZE } else { 0.0 }, 0.0));
+        let pencil = copy.translate(vec2(MESSAGE_ACTION_SIZE, 0.0));
         let actions = Rect::from_min_size(copy.min, vec2(action_width, MESSAGE_ACTION_SIZE));
         let mut hover = plate.union(actions);
         let mut footer_bottom = copy.bottom();
@@ -2344,25 +2394,14 @@ impl Turn<'_> {
                 x = rect.right();
             }
         }
-        if ui.rect_contains_pointer(hover) {
-            if self.forkable {
-                self.message_action(
-                    ui,
-                    fork,
-                    phosphor::FLOW_ARROW,
-                    "Fork through this message",
-                    Ask::Fork(view.id, false),
-                );
-            }
-            if self.editable {
-                self.message_action(
-                    ui,
-                    pencil,
-                    phosphor::PENCIL,
-                    "Edit this message",
-                    Ask::Edit(view.id),
-                );
-            }
+        if ui.rect_contains_pointer(hover) && self.editable {
+            self.message_action(
+                ui,
+                pencil,
+                phosphor::PENCIL,
+                "Edit this message",
+                Ask::Edit(view.id),
+            );
         }
         copy_message(
             ui,
@@ -2387,7 +2426,7 @@ impl Turn<'_> {
         ui.painter().rect(
             plate,
             Radius::Surface.corner(),
-            message_fill(self.t),
+            composer_fill(self.t),
             Stroke::new(1.0, self.t.accent()),
             egui::StrokeKind::Inside,
         );
