@@ -300,7 +300,11 @@ impl<'ast> MdRender {
         &mut self, ui: &mut Ui, node: &'ast AstNode<'ast>, rect: Rect, rows: Vec<CodeRow>,
     ) {
         let theme = self.ctx.get_lb_theme();
-        crate::style::paint_doc_border(ui.painter(), rect, 2, &theme);
+        let fill = self
+            .code_block_fill
+            .unwrap_or_else(|| theme.neutral_bg_secondary());
+        ui.painter()
+            .rect_filled(rect, Radius::Control.corner(), fill);
 
         let padding = self.layout.block_padding;
         let row_height = self.layout.row_height;
@@ -378,7 +382,7 @@ impl<'ast> MdRender {
         }
 
         // the fill composited: what the fades and the button cover code with
-        let ground = theme.neutral_bg();
+        let ground = fill;
         if scrolls {
             // edge to edge, but a revealed fence stays put, unfaded
             let half_spacing = self.layout.row_spacing / 2.;

@@ -538,6 +538,8 @@ pub mod phosphor {
     pub const FLOW_ARROW: &str = "\u{e6ec}";
     /// Space inspector tab (share of disk).
     pub const CHART_PIE_SLICE: &str = "\u{e15a}";
+    /// Fast mode toggle (`ph-lightning`).
+    pub const LIGHTNING: &str = "\u{e2de}";
 }
 
 /// Phosphor glyph for a workspace [`DocType`].

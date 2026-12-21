@@ -9,9 +9,8 @@ use chrono::{DateTime, Local};
 use egui::scroll_area::ScrollBarVisibility;
 use egui::style::ScrollAnimation;
 use egui::{
-    Align, Align2, Color32, FontId, Key, Layout, Modifiers, MouseWheelSource, MouseWheelUnit,
-    Order, Pos2, Response, RichText, ScrollArea, Sense, Shape, Stroke, TouchPhase, Ui, UiBuilder,
-    pos2, vec2,
+    Align, Align2, Color32, FontId, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Order, Pos2,
+    Response, RichText, ScrollArea, Sense, Shape, Stroke, TouchPhase, Ui, UiBuilder, pos2, vec2,
 };
 use lb_chat::ModelInfo;
 use lb_rs::model::thread::TaskKind;
@@ -22,16 +21,14 @@ use crate::TextBufferArea;
 use crate::show::InputStateExt as _;
 use crate::style::{
     HOVER_ANIM_SECS, Radius, STROKE_HAIRLINE, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole,
-    canvas_overlay_frame, context_menu, paint_plate, phosphor, phosphor_font_id, place_at,
-    sense_click, tip_card_placed, tip_text,
+    canvas_overlay_frame, context_menu, paint_plate, phosphor, phosphor_font_id, sense_click,
+    tip_card_placed, tip_text,
 };
 use crate::tab::ExtendedOutput as _;
 use crate::theme::palette_v2::Palette;
 use crate::widgets::GlyphonLabel;
 use crate::widgets::glyphon_label::TextOverflow;
 
-/// The margin the sender's name sits in, and its gap to the column.
-const GUTTER: f32 = 96.0;
 const GAP: f32 = 16.0;
 /// The widest the column of messages gets.
 const COLUMN: f32 = 680.0;
@@ -41,17 +38,35 @@ const EDGE: f32 = 16.0;
 /// How far the work under a fold sits in from the column.
 const INDENT: f32 = 20.0;
 const TURN_GAP: f32 = 28.0;
+const CONVERSATION_BOTTOM_PAD: f32 = 30.0;
 
 const PROMPT_SIZE: f32 = 15.0;
 const TRACE_SIZE: f32 = 13.0;
 const MORE_LINES: usize = 10;
 const STAMP_SIZE: f32 = 11.0;
+const MESSAGE_ACTION_SIZE: f32 = 22.0;
+const MESSAGE_ACTION_GAP: f32 = Space::Sm.pts();
 const PLATE_PAD: egui::Vec2 = vec2(14.0, 9.0);
 
-const BOX_PAD: f32 = 14.0;
+const BOX_PAD: f32 = 20.0;
+const BOX_TOOLBAR_BOTTOM_PAD: f32 = Space::Xs.pts();
+const BOX_TOOLBAR_GAP: f32 = 8.0;
 const BOX_TEXT_MAX: f32 = 220.0;
+/// Extra clearance below the last line so descenders (g, y, p, q, j) and spellcheck squiggles aren't clipped.
+const TEXT_DESCENDER_PAD: f32 = 6.0;
 const TOOLBAR: f32 = 28.0;
+const SETTINGS_HEIGHT: f32 = 34.0;
+const SETTINGS_PAD: f32 = Space::Sm.pts();
 const WAITING_ROW: f32 = 24.0;
+const APPROVAL_TOP_RADIUS: u8 = 16;
+const APPROVAL_SIDE_INSET: f32 = 16.0;
+const APPROVAL_PAD: f32 = 16.0;
+const APPROVAL_CODE_MAX: f32 = 160.0;
+/// Extra vertical clearance below a fenced code block so bottom borders/descenders never clip.
+const APPROVAL_CODE_BOTTOM_PAD: f32 = 14.0;
+const APPROVAL_GAP: f32 = 10.0;
+const APPROVAL_OPEN_SECS: f32 = 0.20;
+const APPROVAL_SWAP_SECS: f64 = 0.18;
 const ALLOW_FOLDER: &str = "Allow folder";
 const BARS: f32 = if cfg!(target_os = "android") { 60.0 } else { EDGE };
 
@@ -64,11 +79,11 @@ const MARK_CARD: f32 = 280.0;
 const DETENT: f32 = 60.0;
 
 const MODELS: [(&str, Option<&str>); 5] = [
-    ("Default", None),
     ("Fable", Some("fable")),
     ("Opus", Some("opus")),
     ("Sonnet", Some("sonnet")),
     ("Haiku", Some("haiku")),
+    ("Default", None),
 ];
 const ADD_KEY: &str = "anthropic-key";
 const EFFORTS: [(&str, Option<&str>); 6] = [
@@ -122,8 +137,16 @@ struct Lay {
     narrow: bool,
 }
 
+#[derive(Clone, Copy)]
+enum SettingsPage {
+    Model,
+}
+
 #[derive(Clone)]
 enum Pick {
+    Browse(SettingsPage),
+    OpenAgents,
+    CloseAgents,
     Harness(Option<String>),
     Folder,
     Permission(Option<String>),
@@ -165,10 +188,8 @@ impl Thread {
         let now = Local::now().timestamp_millis();
         let full = ui.available_rect_before_wrap();
         let narrow = full.width() < NARROW;
-        let margin = if narrow { 0.0 } else { GUTTER + GAP };
-        let width = (full.width() - 2.0 * EDGE - margin).clamp(120.0, COLUMN);
-        // centered where the margin fits beside it, otherwise hard against the margin
-        let left = full.left() + ((full.width() - width) / 2.0).max(EDGE + margin);
+        let width = (full.width() - 2.0 * EDGE).clamp(120.0, COLUMN);
+        let left = full.left() + ((full.width() - width) / 2.0).max(EDGE);
         let lay = Lay { left, width, narrow };
 
         // the message box takes its keys before anything is laid out, so it grows this frame
@@ -181,7 +202,35 @@ impl Thread {
         {
             self.reviewing = None;
         }
-        if !self.embedded && !elsewhere && self.reviewing.is_none() {
+        let settings_open = ["thread_model", "thread_authorization"]
+            .into_iter()
+            .any(|name| context_menu::is_open_id(ui.ctx(), self.salt.with(name)));
+        if let Some(edit) = &mut self.editing {
+            edit.rect = Rect::NOTHING;
+            let id = self.salt.with(edit.turn).with("edit_prompt");
+            if !self.embedded && !elsewhere && !settings_open && ui.memory(|m| m.has_focus(id)) {
+                let composing = edit.field.renderer.ime_marked.is_some();
+                let completing = edit.field.emoji_completions.active
+                    || edit.field.link_completions.active
+                    || edit.field.language_completions.active;
+                if !composing && ui.input_mut(|i| i.consume_key_exact(Modifiers::NONE, Key::Escape))
+                {
+                    self.keep();
+                } else if !composing
+                    && ui.input_mut(|i| {
+                        i.consume_key(Modifiers::COMMAND, Key::Enter)
+                            || (!completing && i.consume_key_exact(Modifiers::NONE, Key::Enter))
+                    })
+                {
+                    self.save_edit();
+                } else {
+                    let events = edit.field.drain_workspace_events(ui.ctx());
+                    edit.field.event.internal_events.extend(events);
+                    let _ = edit.field.handle_input(ui.ctx(), id);
+                }
+            }
+        }
+        if !self.embedded && !elsewhere && self.reviewing.is_none() && !settings_open {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
@@ -192,6 +241,7 @@ impl Thread {
             let focused = ui.memory(|m| m.has_focus(composer_id));
             let composing = self.composer.renderer.ime_marked.is_some();
             send = focused
+                && self.editing.is_none()
                 && !composing
                 && ui.ctx().input_mut(|i| {
                     i.consume_key(Modifiers::COMMAND, Key::Enter)
@@ -208,11 +258,8 @@ impl Thread {
                 } else if pressed(Key::Escape) && self.signing_hint().is_some() {
                     self.stop_signing();
                     took = Some(Key::Escape);
-                } else if pressed(Key::Escape) && (self.editing.is_some() || running) {
-                    match self.editing {
-                        Some(_) => self.keep(),
-                        None => self.tell(Command::Stop),
-                    }
+                } else if pressed(Key::Escape) && running {
+                    self.tell(Command::Stop);
                     took = Some(Key::Escape);
                 } else if pressed(Key::ArrowUp) && self.recall(true) {
                     took = Some(Key::ArrowUp);
@@ -238,19 +285,95 @@ impl Thread {
         self.initialized = true;
 
         let text_width = lay.width - 2.0 * BOX_PAD;
-        let text_height = self
-            .composer
-            .measure_height(text_width)
-            .clamp(self.composer.row_height(), BOX_TEXT_MAX);
+        let text_height = (self.composer.measure_height(text_width) + TEXT_DESCENDER_PAD)
+            .clamp(2.0 * self.composer.row_height() + TEXT_DESCENDER_PAD, BOX_TEXT_MAX);
         let box_height = match elsewhere {
             true => Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
-            false => BOX_PAD + text_height + Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
+            false => {
+                BOX_PAD + text_height + BOX_TOOLBAR_GAP + SETTINGS_HEIGHT + BOX_TOOLBAR_BOTTOM_PAD
+            }
         };
         let keyboard = ui.memory(|m| m.data.get_temp::<f32>(Id::unique("ws_keyboard_height")));
         let below = if keyboard.unwrap_or(0.0) > 0.0 { EDGE } else { BARS };
         let box_rect = Rect::from_min_size(
             pos2(lay.left, full.bottom() - below - box_height),
             vec2(lay.width, box_height),
+        );
+        let approvals = self.approvals();
+        let approval_open = !self.embedded && !elsewhere && !approvals.is_empty();
+        let open_t = ui.ctx().animate_bool_with_time(
+            self.salt.with("approval_open"),
+            approval_open,
+            APPROVAL_OPEN_SECS,
+        );
+        let open_eased = 1.0 - (1.0 - open_t).powi(3);
+        let has_approval_panel = open_t > 0.001 && (approval_open || self.last_approval.is_some());
+        let approval_width = (lay.width - 2.0 * APPROVAL_SIDE_INSET).max(120.0);
+
+        let swap_id = self.salt.with("approval_swap");
+        let now_secs = ui.input(|i| i.time);
+        let active_idx = if approvals.is_empty() {
+            0
+        } else {
+            self.active_approval_idx(ui.ctx(), approvals.len())
+        };
+        if approval_open {
+            self.last_approval = Some(approvals[active_idx].clone());
+        }
+        let shown_approval = if approval_open {
+            approvals.get(active_idx).cloned()
+        } else {
+            self.last_approval.clone()
+        };
+        let (prev_idx, mut swap_at, mut swap_dir, mut from_h, last_h) = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<(usize, Option<f64>, f32, Option<f32>, f32)>(swap_id))
+            .unwrap_or((active_idx, None, 1.0, None, 0.0));
+        if approval_open && active_idx != prev_idx {
+            swap_dir = if active_idx > prev_idx { 1.0 } else { -1.0 };
+            swap_at = Some(now_secs);
+            from_h = (last_h > 0.0).then_some(last_h);
+        }
+        let page_t = match swap_at {
+            Some(started) => {
+                let raw = ((now_secs - started) / APPROVAL_SWAP_SECS).clamp(0.0, 1.0) as f32;
+                if raw < 1.0 {
+                    ui.ctx().request_repaint();
+                } else {
+                    swap_at = None;
+                    from_h = None;
+                }
+                1.0 - (1.0 - raw).powi(3)
+            }
+            None => 1.0,
+        };
+        let target_approval_h = match shown_approval.as_ref() {
+            Some(approval) if has_approval_panel => {
+                self.measure_one_approval(ui, approval_width, approval)
+            }
+            _ => 0.0,
+        };
+        let animated_approval_h = match from_h {
+            Some(fh) if page_t < 1.0 => fh + (target_approval_h - fh) * page_t,
+            _ => target_approval_h,
+        };
+        let visible_approval_h =
+            if has_approval_panel { animated_approval_h * open_eased } else { 0.0 };
+        if has_approval_panel {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    swap_id,
+                    (active_idx, swap_at, swap_dir, from_h, animated_approval_h),
+                );
+            });
+        } else {
+            self.last_approval = None;
+            ui.ctx()
+                .data_mut(|d| d.remove::<(usize, Option<f64>, f32, Option<f32>, f32)>(swap_id));
+        }
+        let approval_rect = Rect::from_min_size(
+            pos2(lay.left + APPROVAL_SIDE_INSET, box_rect.top() - visible_approval_h),
+            vec2(approval_width, visible_approval_h),
         );
         let behind = self
             .tasks
@@ -259,16 +382,13 @@ impl Thread {
         let notes = usize::from(behind)
             + usize::from(self.error.is_some())
             + usize::from(self.signing_row())
-            + usize::from(self.asking.is_some())
-            + self.approvals().len()
-            + usize::from(self.editing.is_some());
+            + usize::from(self.asking.is_some());
         let notes_height = notes as f32 * WAITING_ROW;
         let turns = match self.embedded {
             true => full,
-            false => Rect::from_min_max(
-                full.min,
-                pos2(full.right(), box_rect.top() - Space::Sm.pts() - notes_height),
-            ),
+            false => {
+                Rect::from_min_max(full.min, pos2(full.right(), approval_rect.top() - notes_height))
+            }
         };
 
         self.show_turns(ui, &t, &lay, turns, now);
@@ -277,6 +397,31 @@ impl Thread {
             let notes =
                 Rect::from_min_size(pos2(lay.left, turns.bottom()), vec2(lay.width, notes_height));
             self.show_notes(ui, &t, notes);
+            if has_approval_panel {
+                if let Some(approval) = shown_approval {
+                    let slide_x = swap_dir * (1.0 - page_t) * 16.0;
+                    let page_opacity = page_t.powf(1.4);
+                    let open_opacity = open_eased.powf(1.3);
+                    let content_opacity = open_opacity * page_opacity;
+                    let full_panel = Rect::from_min_size(
+                        pos2(approval_rect.left(), box_rect.top() - animated_approval_h),
+                        vec2(approval_width, animated_approval_h),
+                    );
+                    self.show_approval_panel(
+                        ui,
+                        &t,
+                        approval_rect,
+                        full_panel,
+                        &approval,
+                        active_idx,
+                        approvals.len().max(1),
+                        approval_open && page_t >= 0.99,
+                        slide_x,
+                        open_opacity,
+                        content_opacity,
+                    );
+                }
+            }
             match host {
                 Host::Elsewhere { by, device } => self.show_fork(ui, &t, box_rect, &by, &device),
                 _ => {
@@ -285,9 +430,24 @@ impl Thread {
                 }
             }
         }
-        let seqs = (self.composer.renderer.buffer.current.seq, self.composer.renderer.text_seq);
+        let mut field = &self.composer;
+        let mut field_id = composer_id;
+        if let Some(edit) = &self.editing {
+            let id = self.salt.with(edit.turn).with("edit_prompt");
+            if edit.rect.is_finite() && ui.memory(|m| m.has_focus(id)) {
+                self.text_rect = edit.rect;
+                field = &edit.field;
+                field_id = id;
+            }
+        }
+        let seqs = (field_id, field.renderer.buffer.current.seq, field.renderer.text_seq);
         let reported = std::mem::replace(&mut self.reported, seqs);
-        (self.text_rect, seqs.0 != reported.0, seqs.1 != reported.1)
+        let field_changed = seqs.0 != reported.0;
+        (
+            self.text_rect,
+            field_changed || seqs.1 != reported.1,
+            field_changed || seqs.2 != reported.2,
+        )
     }
 
     fn show_turns(&mut self, ui: &mut Ui, t: &Theme, lay: &Lay, rect: Rect, now: i64) {
@@ -356,7 +516,6 @@ impl Thread {
                             hint.paint(ui.painter(), pos2(lay.left, top));
                         }
                         let mut running = self.working();
-                        let latest = self.rows.iter().rposition(|row| !row.view.from_task);
                         let sending = self.sending.iter().map(|_| State::Sending);
                         let states: Vec<State> = self
                             .rows
@@ -367,10 +526,7 @@ impl Thread {
                         let busy = states.contains(&State::Running);
                         let asked = Cell::new(None);
                         let agent = self.agent();
-                        let settled = !busy
-                            && self.sending.is_empty()
-                            && !matches!(self.host(), Host::Elsewhere { .. })
-                            && states.iter().all(|state| matches!(state, State::Ended(_)));
+                        let settled = self.can_edit_messages(now);
                         let first_queued = states.iter().enumerate().find_map(|(at, state)| {
                             let id = match at.checked_sub(self.rows.len()) {
                                 Some(at) => self.sending[at].view.id,
@@ -381,6 +537,15 @@ impl Thread {
                                 && self.run.as_ref().is_some_and(|run| run.open.contains(&id)))
                             .then_some(id)
                         });
+                        let mut authors = self
+                            .rows
+                            .iter()
+                            .chain(&self.sending)
+                            .filter(|row| !row.view.from_task)
+                            .map(|row| row.view.by.as_str());
+                        let multiple_authors = authors
+                            .next()
+                            .is_some_and(|first| authors.any(|author| author != first));
                         for (at, state) in states.into_iter().enumerate() {
                             running |= !matches!(state, State::Quiet | State::Ended(_));
                             let row = match at.checked_sub(self.rows.len()) {
@@ -401,13 +566,16 @@ impl Thread {
                                 now,
                                 salt: self.salt.with(id),
                                 agent,
-                                latest: latest == Some(at),
+                                show_sender: multiple_authors && row.view.by != self.me,
                                 queued,
                                 next_up: queued && first_queued == Some(id),
                                 editable: settled
                                     && mine
+                                    && !self.embedded
                                     && agent != Agent::Runs(Harness::Antigravity),
-                                editing: self.editing == Some(id),
+                                forkable: !self.embedded
+                                    && self.forking.is_none()
+                                    && state != State::Sending,
                                 asked: &asked,
                             };
                             if !row.view.from_task {
@@ -422,12 +590,18 @@ impl Thread {
                                     ScrollAnimation::none(),
                                 );
                             }
-                            y = cx.show(ui, row, y, &mut areas) + TURN_GAP;
+                            let edit = self.editing.as_mut().filter(|edit| edit.turn == id);
+                            y = cx.show(ui, row, y, &mut areas, edit) + TURN_GAP;
+                        }
+                        if !self.embedded && (!self.rows.is_empty() || !self.sending.is_empty()) {
+                            // This padding scrolls with the conversation.
+                            y = y - TURN_GAP + CONVERSATION_BOTTOM_PAD;
                         }
                         match asked.get() {
                             Some(Ask::SendNow) => self.tell(Command::SendNow),
                             Some(Ask::Unsend(turn)) => self.tell(Command::Unsend(turn)),
                             Some(Ask::Edit(turn)) => self.edit(turn),
+                            Some(Ask::Fork(turn, reply)) => self.fork_message(turn, reply),
                             None => {}
                         }
                         crate::paint_text(ui.painter(), ui.clip_rect(), areas);
@@ -666,28 +840,6 @@ impl Thread {
             let text = format!("Lockbook asks to {how} {}: {}", asking.path, asking.reason);
             if let Some(answer) = self.ask(ui, t, row, &text, "access", None) {
                 self.answer(answer.allows());
-            }
-            row = row.translate(vec2(0.0, WAITING_ROW));
-        }
-
-        let agent = self.agent().title();
-        for approval in self.approvals().to_vec() {
-            let text = match &approval.reason {
-                Some(reason) => format!("{agent} asks to {}: {reason}", approval.asks),
-                None => format!("{agent} asks to {}", approval.asks),
-            };
-            let wider = approval.wider.as_deref();
-            if let Some(answer) = self.ask(ui, t, row, &text, &approval.id, wider) {
-                self.approve(&approval.id, answer);
-            }
-            row = row.translate(vec2(0.0, WAITING_ROW));
-        }
-
-        if self.editing.is_some() {
-            let text = "Editing an earlier message: sending replaces it and everything after it";
-            let keep = "Keep the thread as it is (Esc)";
-            if self.note(ui, t, row, text, t.neutral_fg_secondary(), keep) {
-                self.keep();
             }
             row = row.translate(vec2(0.0, WAITING_ROW));
         }
@@ -1014,11 +1166,282 @@ impl Thread {
         answer
     }
 
+    fn active_approval_idx(&self, ctx: &egui::Context, len: usize) -> usize {
+        let id = self.salt.with("approval_idx");
+        let idx = ctx.data_mut(|d| d.get_temp::<usize>(id)).unwrap_or(0);
+        idx.min(len.saturating_sub(1))
+    }
+
+    fn approval_code_md(approval: &Approval) -> String {
+        let (lang, body) = match approval.command.as_deref() {
+            Some(cmd) => ("bash", cmd),
+            None => ("", approval.asks.as_str()),
+        };
+        let mut longest = 0;
+        let mut run = 0;
+        for ch in body.chars() {
+            if ch == '`' {
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        let fence = "`".repeat(longest.max(2) + 1);
+        format!("{fence}{lang}\n{body}\n{fence}")
+    }
+
+    fn measure_one_approval(&mut self, ui: &Ui, width: f32, approval: &Approval) -> f32 {
+        let inner_w = (width - 2.0 * APPROVAL_PAD).max(40.0);
+
+        let header_h = 20.0;
+        let md = Self::approval_code_md(approval);
+        let code_h = (self.approval_code.height(&md, inner_w) + APPROVAL_CODE_BOTTOM_PAD)
+            .min(APPROVAL_CODE_MAX);
+        let reason_h = approval.reason.as_ref().map_or(0.0, |reason| {
+            let rg = ui.painter().layout(
+                reason.clone(),
+                FontId::proportional(TRACE_SIZE),
+                Color32::PLACEHOLDER,
+                inner_w,
+            );
+            APPROVAL_GAP * 0.7 + rg.size().y
+        });
+        APPROVAL_PAD
+            + header_h
+            + APPROVAL_GAP
+            + code_h
+            + reason_h
+            + APPROVAL_GAP
+            + TOOLBAR
+            + APPROVAL_PAD
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_approval_panel(
+        &mut self, ui: &mut Ui, t: &Theme, rect: Rect, full_panel: Rect, approval: &Approval,
+        idx: usize, count: usize, interactive: bool, slide_x: f32, panel_opacity: f32,
+        content_opacity: f32,
+    ) {
+        let idx_id = self.salt.with("approval_idx");
+        let agent = self.agent().title();
+        self.approval_code.renderer.code_block_fill = Some(t.neutral_bg());
+
+        // Rounded top corners (> prompt box), flat bottom flush onto the prompt box.
+        let corners =
+            egui::CornerRadius { nw: APPROVAL_TOP_RADIUS, ne: APPROVAL_TOP_RADIUS, sw: 0, se: 0 };
+        ui.painter().rect_filled(
+            rect,
+            corners,
+            t.neutral_bg_secondary().gamma_multiply(panel_opacity),
+        );
+
+        let clip = rect.intersect(ui.clip_rect());
+        let mut panel_child = ui.new_child(UiBuilder::new().max_rect(full_panel));
+        panel_child.set_clip_rect(clip);
+        panel_child.multiply_opacity(panel_opacity);
+        let ui = &mut panel_child;
+
+        let inner = full_panel.shrink(APPROVAL_PAD);
+        let mut y = inner.top();
+
+        // Header row: "{agent} asks for permission" + optional pager when N > 1 (stationary on switch)
+        let header_h = 20.0;
+        let header_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), header_h));
+        let header_text = format!("{agent} asks for permission");
+        let header_g = ui.painter().layout_no_wrap(
+            header_text,
+            FontId::proportional(TRACE_SIZE),
+            t.neutral_fg(),
+        );
+        ui.painter().galley(
+            pos2(header_rect.left(), header_rect.center().y - header_g.size().y * 0.5),
+            header_g,
+            t.neutral_fg(),
+        );
+        if count > 1 {
+            let pager_right = header_rect.right();
+            let arrow_size = vec2(20.0, 20.0);
+            let next_rect = Rect::from_center_size(
+                pos2(pager_right - arrow_size.x * 0.5, header_rect.center().y),
+                arrow_size,
+            );
+            let counter = format!("{} / {count}", idx + 1);
+            let cg = ui.painter().layout_no_wrap(
+                counter,
+                FontId::proportional(STAMP_SIZE),
+                t.neutral_fg_secondary(),
+            );
+            let cg_w = cg.size().x;
+            let counter_right = next_rect.left() - Space::Xxs.pts();
+            ui.painter().galley(
+                pos2(counter_right - cg_w, header_rect.center().y - cg.size().y * 0.5),
+                cg,
+                t.neutral_fg_secondary(),
+            );
+            let prev_rect = Rect::from_center_size(
+                pos2(
+                    counter_right - cg_w - Space::Xxs.pts() - arrow_size.x * 0.5,
+                    header_rect.center().y,
+                ),
+                arrow_size,
+            );
+            let prev_resp = hand(ui, prev_rect, self.salt.with("approval_prev"));
+            let next_resp = hand(ui, next_rect, self.salt.with("approval_next"));
+            for (resp, glyph, enabled) in [
+                (&prev_resp, phosphor::CARET_LEFT, idx > 0),
+                (&next_resp, phosphor::CARET_RIGHT, idx + 1 < count),
+            ] {
+                let ink = if !enabled {
+                    t.neutral()
+                } else if resp.hovered() {
+                    t.neutral_fg()
+                } else {
+                    t.neutral_fg_secondary()
+                };
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(glyph.into(), phosphor_font_id(11.0), ink);
+                ui.painter()
+                    .galley(resp.rect.center() - g.size() * 0.5, g, ink);
+            }
+            if interactive && prev_resp.clicked() && idx > 0 {
+                ui.ctx().data_mut(|d| d.insert_temp(idx_id, idx - 1));
+                ui.ctx().request_repaint();
+            }
+            if interactive && next_resp.clicked() && idx + 1 < count {
+                ui.ctx().data_mut(|d| d.insert_temp(idx_id, idx + 1));
+                ui.ctx().request_repaint();
+            }
+        }
+        y += header_h + APPROVAL_GAP;
+
+        // Sliding + fading body: only the command code block and optional reason animate on switch.
+        let body_bottom = (inner.bottom() - TOOLBAR - APPROVAL_GAP).max(y);
+        let body_rect = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), body_bottom));
+        let body_clip = body_rect.intersect(clip);
+        let body_shifted = body_rect.translate(vec2(slide_x, 0.0));
+        let mut body_child = ui.new_child(UiBuilder::new().max_rect(body_shifted));
+        body_child.set_clip_rect(body_clip);
+        if panel_opacity > 0.001 {
+            body_child.multiply_opacity((content_opacity / panel_opacity).clamp(0.0, 1.0));
+        }
+
+        // Command rendered as a markdown fenced code block (scrollable only when taller than max)
+        let md = Self::approval_code_md(approval);
+        let full_code_h =
+            self.approval_code.height(&md, body_shifted.width()) + APPROVAL_CODE_BOTTOM_PAD;
+        let needs_scroll = full_code_h > APPROVAL_CODE_MAX;
+        let view_code_h = full_code_h.min(APPROVAL_CODE_MAX);
+        let code_rect = Rect::from_min_size(
+            pos2(body_shifted.left(), body_shifted.top()),
+            vec2(body_shifted.width(), view_code_h),
+        );
+        let salt = self.salt.with(("approval_code", &approval.id));
+        if needs_scroll {
+            let code_clip = code_rect.intersect(body_clip);
+            body_child.scope_builder(UiBuilder::new().max_rect(code_rect), |ui| {
+                ui.set_clip_rect(code_clip);
+                ScrollArea::vertical()
+                    .id_salt(self.salt.with(("approval_scroll", &approval.id)))
+                    .auto_shrink([false, false])
+                    .max_height(view_code_h)
+                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        let (slot, _) = ui.allocate_exact_size(
+                            vec2(body_shifted.width(), full_code_h),
+                            Sense::hover(),
+                        );
+                        let (text, _) = self.approval_code.paint_at(
+                            ui,
+                            salt,
+                            &md,
+                            slot.min,
+                            body_shifted.width(),
+                        );
+                        crate::paint_text(ui.painter(), code_clip, text);
+                        self.approval_code.paint_over(ui);
+                    });
+            });
+        } else {
+            let (text, _) = self.approval_code.paint_at(
+                &mut body_child,
+                salt,
+                &md,
+                code_rect.min,
+                body_shifted.width(),
+            );
+            crate::paint_text(body_child.painter(), body_clip, text);
+            self.approval_code.paint_over(&body_child);
+        }
+        let mut by = code_rect.bottom();
+
+        // Optional reason
+        if let Some(reason) = &approval.reason {
+            by += APPROVAL_GAP * 0.7;
+            let rg = body_child.painter().layout(
+                reason.clone(),
+                FontId::proportional(TRACE_SIZE),
+                t.neutral_fg_secondary(),
+                body_shifted.width(),
+            );
+            body_child.painter().galley(
+                pos2(body_shifted.left(), by),
+                rg,
+                t.neutral_fg_secondary(),
+            );
+        }
+
+        // Action row (stationary across switches, right-aligned: Deny, optional Allow folder, Allow)
+        y = inner.bottom() - TOOLBAR;
+        let mut buttons = vec![("Allow", Answer::Allow)];
+        if approval.wider.is_some() {
+            buttons.push((ALLOW_FOLDER, Answer::AllowWider));
+        }
+        buttons.push(("Deny", Answer::Deny));
+
+        let mut right = inner.right();
+        let mut answer = None;
+        for (label, chosen) in buttons {
+            let (plate, ink) = match chosen {
+                Answer::Allow => (t.neutral_fg(), t.neutral_bg()),
+                _ => (t.neutral_bg_tertiary(), t.neutral_fg()),
+            };
+            let said =
+                ui.painter()
+                    .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
+            let size = vec2(said.size().x + 2.0 * Space::Md.pts(), TOOLBAR);
+            let button = Rect::from_min_size(pos2(right - size.x, y), size);
+            let resp = hand(ui, button, self.salt.with(("approval_btn", &approval.id, label)));
+            let fill = if resp.hovered() && chosen != Answer::Allow {
+                t.wash_toward_neutral_fg(plate, Theme::HOVER_WASH)
+            } else {
+                plate
+            };
+            ui.painter()
+                .rect_filled(button, Radius::Control.corner(), fill);
+            ui.painter()
+                .galley(button.center() - said.size() / 2.0, said, ink);
+            if let (Answer::AllowWider, Some(wider)) = (chosen, approval.wider.as_deref()) {
+                tip_text(ui.ctx(), &resp, format!("Allow it to {wider} from now on"));
+            }
+            if interactive && resp.clicked() {
+                answer = Some(chosen);
+            }
+            right = button.left() - Space::Xs.pts();
+        }
+        if let Some(chosen) = answer {
+            self.approve(&approval.id, chosen);
+        }
+    }
+
     fn show_box(
         &mut self, ui: &mut Ui, t: &Theme, rect: Rect, text_height: f32, composer_id: Id,
         send_key: bool,
     ) {
-        paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
+        let composer_fill = composer_fill(t);
+        ui.painter()
+            .rect_filled(rect, Radius::Surface.corner(), composer_fill);
 
         let text_rect = Rect::from_min_size(
             rect.min + vec2(BOX_PAD, BOX_PAD),
@@ -1042,7 +1465,7 @@ impl Thread {
             };
             let hint = ui.painter().layout_no_wrap(
                 hint.into(),
-                FontId::proportional(row * 0.85),
+                FontId::proportional(COMPOSER_TEXT_SIZE),
                 t.neutral(),
             );
             let top = text_rect.top() + (row - hint.size().y) / 2.0;
@@ -1050,23 +1473,24 @@ impl Thread {
                 .galley(pos2(text_rect.left(), top), hint, t.neutral());
         }
 
+        let bar_bottom = rect.bottom() - BOX_TOOLBAR_BOTTOM_PAD;
         let bar = Rect::from_min_max(
-            pos2(
-                rect.left() + BOX_PAD - Space::Sm.pts(),
-                rect.bottom() - Space::Sm.pts() - TOOLBAR,
-            ),
-            pos2(rect.right() - Space::Sm.pts(), rect.bottom() - Space::Sm.pts()),
+            pos2(rect.left() + BOX_PAD - Space::Sm.pts(), bar_bottom - SETTINGS_HEIGHT),
+            pos2(rect.right() - Space::Md.pts(), bar_bottom),
         );
 
         // send, and stop beside it while a turn of mine runs
         let side = vec2(TOOLBAR, TOOLBAR);
-        let send_rect = Rect::from_min_size(pos2(bar.right() - TOOLBAR, bar.top()), side);
+        let send_rect =
+            Rect::from_min_size(pos2(bar.right() - TOOLBAR, bar.center().y - TOOLBAR / 2.0), side);
         let stop_rect = send_rect.translate(vec2(-TOOLBAR - Space::Xs.pts(), 0.0));
         let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
         let dir = self.dir();
         let begun = self.buffer.session().is_some();
         let signing = self.signing_hint().is_some();
-        let can_send = typed && (lockbook || signing || dir.is_some());
+        let can_send = typed
+            && self.editing.is_none()
+            && (lockbook || signing || dir.is_some() || self.draft().trim().starts_with("/note"));
 
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
@@ -1075,28 +1499,35 @@ impl Thread {
         };
         ui.painter()
             .rect_filled(send_rect, Radius::Control.corner(), plate);
-        let arrow =
+        if running && !typed {
+            paint_spinner(ui, send_rect.center(), plate.lerp_to_gamma(ink, 0.25), ink);
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+        } else {
+            let arrow =
+                ui.painter()
+                    .layout_no_wrap(phosphor::ARROW_UP.into(), phosphor_font_id(15.0), ink);
             ui.painter()
-                .layout_no_wrap(phosphor::ARROW_UP.into(), phosphor_font_id(15.0), ink);
-        ui.painter()
-            .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
-        let tip = match (lockbook || dir.is_some(), running) {
-            (false, _) => "Choose a folder for turns to run in first".to_string(),
-            (true, true) if lockbook || agent == Agent::Runs(Harness::Antigravity) => {
+                .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
+        }
+        let tip = match (self.editing.is_some(), lockbook || dir.is_some(), running) {
+            (true, _, _) => "Finish editing the message first".to_string(),
+            (false, false, _) => "Choose a folder for turns to run in first".to_string(),
+            (false, true, true) if lockbook || agent == Agent::Runs(Harness::Antigravity) => {
                 "Queue this: it's taken up when this turn ends".to_string()
             }
-            (true, true) => {
+            (false, true, true) => {
                 format!("Queue this: {} reads it after its current step", agent.title())
             }
-            (true, false) => "Send".to_string(),
+            (false, true, false) => "Send".to_string(),
         };
         tip_text(ui.ctx(), &send_resp, tip);
 
         if running {
             let stop = ui.interact(stop_rect, self.salt.with("thread_stop"), sense_click());
+            let rest = t.neutral_bg_tertiary();
             let plate = match stop.hovered() {
-                true => t.neutral_bg_tertiary(),
-                false => t.neutral_bg_secondary(),
+                true => t.wash_toward_neutral_fg(rest, Theme::HOVER_WASH),
+                false => rest,
             };
             ui.painter()
                 .rect_filled(stop_rect, Radius::Control.corner(), plate);
@@ -1109,23 +1540,23 @@ impl Thread {
         }
 
         // where turns run and with what, at the left
-        let pickers =
-            Rect::from_min_max(bar.min, pos2(stop_rect.left() - Space::Sm.pts(), bar.max.y));
+        let pickers = Rect::from_min_max(
+            bar.min,
+            pos2(
+                if running { stop_rect.left() } else { send_rect.left() } - Space::Xs.pts(),
+                bar.max.y,
+            ),
+        );
         let prefs = self.settings();
         let waits = self.working();
         let folder = dir.as_ref().map(|dir| {
             let name = dir.file_name().unwrap_or(dir.as_os_str());
             name.to_string_lossy().to_string()
         });
-        let fetching = self.fetching();
-        let downloads = Harness::ALL.into_iter().filter(|harness| {
-            !self.installed(*harness)
-                && harness.downloadable()
-                && self
-                    .downloading
-                    .as_ref()
-                    .is_none_or(|d| d.harness != *harness)
-        });
+        let fetching = self.downloading.as_ref().map(|d| d.harness);
+        let downloads = Harness::ALL
+            .into_iter()
+            .filter(|harness| !self.installed(*harness) && harness.downloadable());
         let harnesses: Options = Harness::ALL
             .into_iter()
             .filter(|harness| self.installed(*harness))
@@ -1133,13 +1564,15 @@ impl Thread {
             .chain([Agent::Lockbook])
             .map(|agent| (agent.title().to_string(), agent.pref()))
             .chain(downloads.map(|harness| {
-                (
-                    format!("Download {}", harness.title()),
-                    Some(format!("{DOWNLOAD}{}", harness.id())),
-                )
+                let label = self
+                    .fetching()
+                    .filter(|_| fetching == Some(harness))
+                    .unwrap_or_else(|| format!("Download {}", harness.title()));
+                (label, Some(format!("{DOWNLOAD}{}", harness.id())))
             }))
             .collect();
-        let choosing = !begun && harnesses.len() > 1;
+        let choosing =
+            self.forking.is_none() && harnesses.iter().any(|(_, value)| *value != agent.pref());
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
         let key =
             (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
@@ -1147,22 +1580,21 @@ impl Thread {
         let models: Options = match agent {
             Agent::Lockbook => self.models.iter().map(offered).chain(key).collect(),
             Agent::Runs(Harness::ClaudeCode) => options(&MODELS),
-            Agent::Runs(Harness::Codex) => [("Default".to_string(), None)]
-                .into_iter()
-                .chain(self.codex_models.iter().map(listed))
+            Agent::Runs(Harness::Codex) => self
+                .codex_models
+                .iter()
+                .map(listed)
+                .chain([("Default".to_string(), None)])
                 .collect(),
-            Agent::Runs(Harness::Antigravity) => [("Default".to_string(), None)]
-                .into_iter()
-                .chain(self.antigravity_models.iter().map(listed))
+            Agent::Runs(Harness::Antigravity) => self
+                .antigravity_models
+                .iter()
+                .map(listed)
+                .chain([("Default".to_string(), None)])
                 .collect(),
         };
         let own = self.models.first().filter(|_| lockbook);
         let model = prefs.model.clone().or(own.map(|own| own.id.clone()));
-        let takes = |(_, effort): &&(&str, Option<&str>)| {
-            let running = self.models.iter().find(|m| Some(&m.id) == model.as_ref());
-            let taken = |m: &ModelInfo| m.efforts.iter().any(|e| Some(e.as_str()) == *effort);
-            !lockbook || effort.is_none() || running.is_some_and(taken)
-        };
         let codex = match agent {
             Agent::Runs(Harness::Codex) => self.codex_model(model.as_deref()),
             _ => None,
@@ -1173,19 +1605,34 @@ impl Thread {
             }
             _ => None,
         };
-        let efforts = match agent {
+        let model_efforts: &[String] = match agent {
+            Agent::Lockbook => self
+                .models
+                .iter()
+                .find(|m| Some(&m.id) == model.as_ref())
+                .map_or(&[], |m| m.efforts.as_slice()),
             Agent::Runs(Harness::Codex | Harness::Antigravity) => {
-                let effort = |effort: &String| (effort_label(effort), Some(effort.clone()));
-                [("Default".to_string(), None)]
-                    .into_iter()
-                    .chain(
-                        dynamic_model
-                            .into_iter()
-                            .flat_map(|m| m.efforts.iter().map(effort)),
-                    )
-                    .collect()
+                dynamic_model.map_or(&[], |m| m.efforts.as_slice())
             }
-            _ => options(&EFFORTS.iter().filter(takes).copied().collect::<Vec<_>>()),
+            Agent::Runs(Harness::ClaudeCode) => &[],
+        };
+        let default_effort = dynamic_model.and_then(|m| m.effort.as_deref());
+        let has_known_default_effort =
+            default_effort.is_some_and(|d| model_efforts.iter().any(|e| e == d));
+        let efforts: Options = match agent {
+            Agent::Runs(Harness::ClaudeCode) => options(&EFFORTS),
+            _ if has_known_default_effort => model_efforts
+                .iter()
+                .map(|effort| (effort_label(effort), Some(effort.clone())))
+                .collect(),
+            _ => [("Default".to_string(), None)]
+                .into_iter()
+                .chain(
+                    model_efforts
+                        .iter()
+                        .map(|effort| (effort_label(effort), Some(effort.clone()))),
+                )
+                .collect(),
         };
         let (perm_choices, perm_tips): (&[_], &[_]) = match agent {
             Agent::Runs(Harness::Codex) => (&CODEX_PERMISSIONS, &CODEX_PERMISSION_TIPS),
@@ -1194,94 +1641,487 @@ impl Thread {
             }
             _ => (&PERMISSIONS, &PERMISSION_TIPS),
         };
-        let controls = |ui: &mut Ui| {
-            let mut picked = None;
-
-            if choosing {
-                let now = prefs.harness.as_deref();
-                let (resp, choice) = choose(ui, t, "Claude Code", &harnesses, now);
-                tip_text(ui.ctx(), &resp, "The agent that answers in this thread");
-                picked = picked.or(choice.map(Pick::Harness));
-            }
-
-            if let Some(fetching) = &fetching {
-                let ink = t.neutral_fg_secondary();
-                let resp = chip(ui, t, Some(phosphor::DOWNLOAD_SIMPLE), fetching, ink);
-                tip_text(ui.ctx(), &resp, "It's installed where its own installer puts it");
-            }
-
-            if !lockbook {
-                let ink = if folder.is_some() { t.neutral_fg_secondary() } else { t.accent() };
-                let label = folder.as_deref().unwrap_or("Choose folder");
-                let resp = chip(ui, t, Some(phosphor::FOLDER), label, ink);
-                let tip = match &dir {
-                    Some(dir) if begun => {
-                        format!("This thread's session works in {}", dir.display())
-                    }
-                    Some(dir) => format!("The session will work in {}", dir.display()),
-                    None => "The folder on this device that the session works in".to_string(),
-                };
-                tip_text(ui.ctx(), &resp, tip);
-                // a session stays in the folder it began in
-                if !begun && resp.clicked() {
-                    picked = Some(Pick::Folder);
-                }
-            }
-
-            if models.len() > 1 {
-                let (_, choice) = choose(ui, t, "Model", &models, model.as_deref());
-                picked = picked.or(choice.map(Pick::Model));
-            }
-            if efforts.len() > 1 {
-                let (_, choice) = choose(ui, t, "Thinking", &efforts, prefs.effort.as_deref());
-                picked = picked.or(choice.map(Pick::Effort));
-            }
-            if let Some(model) = codex.filter(|m| !m.service_tiers.is_empty()) {
-                let mut speeds = options(&[("Codex default", None), ("Standard", Some("default"))]);
-                speeds.extend(
-                    model
-                        .service_tiers
-                        .iter()
-                        .map(|t| (t.name.clone(), Some(t.id.clone()))),
-                );
-                let (resp, choice) = choose(ui, t, "Speed", &speeds, prefs.service_tier.as_deref());
-                tip_text(
-                    ui.ctx(),
-                    &resp,
-                    "Saved for future turns and new threads. Faster speeds can use more credits.",
-                );
-                picked = picked.or(choice.map(Pick::Speed));
-            }
-            if !lockbook {
-                let now = prefs.permission.as_deref();
-                let (resp, choice) = choose(ui, t, "Permissions", &options(perm_choices), now);
-                let tip = perm_tips
-                    .iter()
-                    .find(|(value, _)| *value == now)
-                    .map_or("", |(_, tip)| *tip);
-                let tip = match waits {
-                    true => format!("{tip}. A change takes hold once nothing is running"),
-                    false => tip.to_string(),
-                };
-                tip_text(ui.ctx(), &resp, tip);
-                picked = picked.or(choice.map(Pick::Permission));
-            }
-            picked
+        let permissions = (perm_choices, perm_tips);
+        let authorization_help = if lockbook {
+            "\nLockbook asks for access when it needs permission to work with your notes.".into()
+        } else {
+            let detail = permissions
+                .1
+                .iter()
+                .find(|(value, _)| *value == prefs.permission.as_deref())
+                .map_or("", |(_, tip)| *tip);
+            let pending =
+                if waits { "\nChanges take effect when current work finishes." } else { "" };
+            format!("\n{detail}{pending}")
         };
-        // Long folder and model names must not push the pickers over Stop or Send.
-        let (picked, _) = place_at(ui, pickers, Layout::left_to_right(Align::Center), |ui| {
+        let mut picked = None;
+        let model_description = |value: Option<&str>| -> Option<String> {
+            let id = value?;
+            match agent {
+                Agent::Runs(Harness::Codex) => self
+                    .codex_models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(|m| m.description.clone()),
+                Agent::Runs(Harness::Antigravity) => self
+                    .antigravity_models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(|m| m.description.clone()),
+                _ => None,
+            }
+        };
+        let model_label = models
+            .iter()
+            .find(|(_, value)| value.as_deref() == model.as_deref())
+            .map(|(name, _)| name.as_str())
+            .unwrap_or("Default");
+        let permission_label = permissions
+            .0
+            .iter()
+            .find(|(_, value)| *value == prefs.permission.as_deref())
+            .map_or("Default permissions", |(label, _)| *label);
+        ui.scope_builder(UiBuilder::new().max_rect(pickers), |ui| {
             ScrollArea::horizontal()
-                .id_salt(self.salt.with("thread_pickers"))
+                .id_salt(self.salt.with("thread_settings_bar"))
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                .max_height(TOOLBAR)
-                .show(ui, controls)
-                .inner
+                .max_height(SETTINGS_HEIGHT)
+                .show(ui, |ui| {
+                    let painter = ui.painter().clone();
+                    let text_width = |text: &str| {
+                        painter
+                            .layout_no_wrap(
+                                text.into(),
+                                FontId::proportional(COMPOSER_TEXT_SIZE),
+                                t.neutral_fg(),
+                            )
+                            .size()
+                            .x
+                    };
+                    // The OpenAI SVG includes clear space around the visible mark.
+                    let (logo_size, logo_inset) = match agent {
+                        Agent::Runs(Harness::Codex) => (22.0, 6.0),
+                        _ => (18.0, 0.0),
+                    };
+                    let label_gap = Space::Xs.pts();
+                    let model_name = painter.layout_no_wrap(
+                        model_label.into(),
+                        FontId::proportional(COMPOSER_TEXT_SIZE),
+                        t.neutral_fg(),
+                    );
+                    let effort_text = prefs
+                        .effort
+                        .as_deref()
+                        .filter(|cur| {
+                            if has_known_default_effort {
+                                Some(*cur) != default_effort
+                            } else {
+                                efforts
+                                    .iter()
+                                    .position(|(_, value)| value.as_deref() == Some(*cur))
+                                    .is_some_and(|idx| idx > 0)
+                            }
+                        })
+                        .map(effort_label);
+                    let effort_galley = effort_text.map(|text| {
+                        painter.layout_no_wrap(
+                            text,
+                            FontId::proportional(COMPOSER_TEXT_SIZE),
+                            t.neutral_fg_secondary(),
+                        )
+                    });
+                    let effort_w = effort_galley
+                        .as_ref()
+                        .map_or(0.0, |g| label_gap + g.size().x);
+                    let model_width = model_name.size().x
+                        + (logo_size - 2.0 * logo_inset)
+                        + effort_w
+                        + 2.0 * SETTINGS_PAD
+                        + label_gap;
+                    let authorization_label =
+                        if lockbook { "Lockbook permissions" } else { permission_label };
+                    let folder_label = folder.as_deref().unwrap_or("Choose folder");
+                    let authorization_width = text_width(authorization_label)
+                        + if lockbook { 0.0 } else { text_width(folder_label) + 46.0 }
+                        + 2.0 * SETTINGS_PAD;
+                    let content_width = model_width + Space::Sm.pts() + authorization_width;
+                    let (pickers, _) = ui.allocate_exact_size(
+                        vec2(content_width.max(ui.available_width()), SETTINGS_HEIGHT),
+                        Sense::hover(),
+                    );
+                    let model_rect =
+                        Rect::from_min_size(pickers.min, vec2(model_width, SETTINGS_HEIGHT));
+                    let authorization_rect = Rect::from_min_max(
+                        pos2(pickers.right() - authorization_width, pickers.top()),
+                        pickers.max,
+                    );
+                    let model_resp =
+                        ui.interact(model_rect, self.salt.with("thread_model"), sense_click());
+                    let auth_resp = ui.interact(
+                        authorization_rect,
+                        self.salt.with("thread_authorization"),
+                        sense_click(),
+                    );
+                    for resp in [&model_resp, &auth_resp] {
+                        if resp.hovered() || context_menu::is_open(resp) {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                Radius::Control.corner(),
+                                t.wash_toward_neutral_fg(composer_fill, 0.035),
+                            );
+                        }
+                    }
+                    let logo_rect = Rect::from_center_size(
+                        pos2(
+                            model_rect.left() + SETTINGS_PAD + logo_size / 2.0 - logo_inset,
+                            model_rect.center().y,
+                        ),
+                        vec2(logo_size, logo_size),
+                    );
+                    paint_harness_logo(ui, t, logo_rect, agent);
+                    let model_name_pos = pos2(
+                        logo_rect.right() - logo_inset + label_gap,
+                        model_rect.center().y - model_name.size().y / 2.0,
+                    );
+                    let model_name_right = model_name_pos.x + model_name.size().x;
+                    ui.painter()
+                        .galley(model_name_pos, model_name, t.neutral_fg());
+                    if let Some(effort_galley) = effort_galley {
+                        let effort_pos = pos2(
+                            model_name_right + label_gap,
+                            model_rect.center().y - effort_galley.size().y / 2.0,
+                        );
+                        ui.painter()
+                            .galley(effort_pos, effort_galley, t.neutral_fg_secondary());
+                    }
+                    let authorization_rect = authorization_rect.shrink2(vec2(SETTINGS_PAD, 0.0));
+                    let folder_width = text_width(folder_label) + 19.0;
+                    let folder_rect = Rect::from_min_max(
+                        pos2(authorization_rect.right() - folder_width, authorization_rect.top()),
+                        authorization_rect.max,
+                    );
+                    let folder_icon = ui.painter().layout_no_wrap(
+                        phosphor::FOLDER.into(),
+                        phosphor_font_id(14.0),
+                        t.neutral_fg_secondary(),
+                    );
+                    if !lockbook {
+                        ui.painter().galley(
+                            pos2(
+                                folder_rect.left(),
+                                folder_rect.center().y - folder_icon.size().y / 2.0,
+                            ),
+                            folder_icon,
+                            t.neutral_fg_secondary(),
+                        );
+                        toolbar_label(
+                            ui,
+                            folder_label,
+                            t.neutral_fg_secondary(),
+                            Rect::from_min_max(
+                                pos2(folder_rect.left() + 19.0, folder_rect.top()),
+                                folder_rect.max,
+                            ),
+                            false,
+                        );
+                    }
+                    let approval_rect = Rect::from_min_max(
+                        authorization_rect.min,
+                        pos2(
+                            if lockbook {
+                                authorization_rect.right()
+                            } else {
+                                folder_rect.left() - 19.0
+                            },
+                            authorization_rect.bottom(),
+                        ),
+                    );
+                    toolbar_label(
+                        ui,
+                        authorization_label,
+                        t.neutral_fg_secondary(),
+                        approval_rect,
+                        true,
+                    );
+                    if !lockbook {
+                        toolbar_label(
+                            ui,
+                            "in",
+                            t.neutral_fg_secondary(),
+                            Rect::from_min_max(
+                                pos2(folder_rect.left() - 17.0, folder_rect.top()),
+                                pos2(folder_rect.left() - Space::Xs.pts(), folder_rect.bottom()),
+                            ),
+                            false,
+                        );
+                    }
+                    tip_text(
+                        ui.ctx(),
+                        &model_resp,
+                        format!(
+                            "{} · {model_label} · Thinking: {}",
+                            agent.title(),
+                            prefs
+                                .effort
+                                .as_deref()
+                                .map(effort_label)
+                                .unwrap_or("Default".into())
+                        ),
+                    );
+                    tip_text(
+                        ui.ctx(),
+                        &auth_resp,
+                        format!(
+                            "{authorization_label}{}",
+                            dir.as_ref()
+                                .map(|dir| format!(" in {}", dir.display()))
+                                .unwrap_or_default()
+                        ) + &authorization_help,
+                    );
+                    let agent_page_id = model_resp.id.with("agent_page");
+                    let show_agents = if context_menu::is_open(&model_resp) {
+                        ui.ctx()
+                            .data_mut(|d| d.get_temp::<bool>(agent_page_id))
+                            .unwrap_or(false)
+                    } else {
+                        ui.ctx().data_mut(|d| d.remove::<bool>(agent_page_id));
+                        false
+                    };
+                    let fast_tier = codex.and_then(|model| {
+                        model
+                            .service_tiers
+                            .iter()
+                            .find(|tier| {
+                                tier.id.eq_ignore_ascii_case("fast")
+                                    || tier.id.eq_ignore_ascii_case("priority")
+                            })
+                            .or_else(|| model.service_tiers.first())
+                    });
+                    let model_pick = context_menu::show_above_cascade(
+                        &model_resp,
+                        t,
+                        t.neutral_bg_secondary(),
+                        |menu| {
+                            menu.set_page(usize::from(show_agents));
+                            if show_agents {
+                                let (installed, downloadable): (Vec<_>, Vec<_>) =
+                                    harnesses.iter().partition(|(_, v)| {
+                                        v.as_deref().is_none_or(|id| !id.starts_with(DOWNLOAD))
+                                    });
+                                menu.header(if begun { "Continue in new thread" } else { "Agent" });
+                                for (label, value) in installed {
+                                    let choice = Pick::Harness(value.clone());
+                                    let selected = value.as_deref() == agent.pref().as_deref();
+                                    // Claude Code uses `None` as its persisted pref value.
+                                    let row_agent = value
+                                        .as_deref()
+                                        .and_then(Agent::named)
+                                        .unwrap_or(Agent::Runs(Harness::ClaudeCode));
+                                    if let Some((tex, tint)) =
+                                        harness_logo_texture(ui, t, row_agent)
+                                    {
+                                        let size = match row_agent {
+                                            Agent::Runs(Harness::Codex) => vec2(18.0, 18.0),
+                                            _ => vec2(15.0, 15.0),
+                                        };
+                                        menu.item_image(tex, size, tint, label, selected, choice);
+                                    } else if selected {
+                                        menu.item_plain_selected(label, choice);
+                                    } else {
+                                        menu.item_plain(label, choice);
+                                    }
+                                }
+                                if !downloadable.is_empty() {
+                                    menu.separator();
+                                    for (label, value) in downloadable {
+                                        let choice = Pick::Harness(value.clone());
+                                        let dl_agent = value
+                                            .as_deref()
+                                            .and_then(|v| v.strip_prefix(DOWNLOAD))
+                                            .and_then(|id| {
+                                                Harness::ALL.into_iter().find(|h| h.id() == id)
+                                            })
+                                            .map(Agent::Runs);
+                                        if let Some((tex, tint)) =
+                                            dl_agent.and_then(|a| harness_logo_texture(ui, t, a))
+                                        {
+                                            let size = match dl_agent {
+                                                Some(Agent::Runs(Harness::Codex)) => {
+                                                    vec2(18.0, 18.0)
+                                                }
+                                                _ => vec2(15.0, 15.0),
+                                            };
+                                            menu.item_image(tex, size, tint, label, false, choice);
+                                        } else {
+                                            menu.item_plain(label, choice);
+                                        }
+                                    }
+                                }
+                                menu.separator();
+                                menu.item(phosphor::ARROW_LEFT, "Back", Pick::CloseAgents);
+                                return;
+                            }
+
+                            if models.len() > 1
+                                || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
+                            {
+                                let inline_count = if models.len() <= 5 { models.len() } else { 4 };
+                                menu.header("Model");
+                                for (label, value) in models.iter().take(inline_count) {
+                                    let choice = Pick::Model(value.clone());
+                                    let selected = value.as_deref() == model.as_deref();
+                                    let info = model_description(value.as_deref());
+                                    menu.item_plain_info(label, selected, info, choice);
+                                }
+                                if models.len() > inline_count {
+                                    let selected_overflow = models
+                                        .iter()
+                                        .skip(inline_count)
+                                        .find(|(_, v)| v.as_deref() == model.as_deref())
+                                        .map(|(l, _)| l.as_str());
+                                    menu.item_submenu(
+                                        "More…",
+                                        selected_overflow,
+                                        Pick::Browse(SettingsPage::Model),
+                                    );
+                                }
+                            }
+                            if efforts.len() > 1 {
+                                menu.separator();
+                                let selected_effort = prefs
+                                    .effort
+                                    .as_deref()
+                                    .or(default_effort)
+                                    .and_then(|cur| {
+                                        efforts.iter().position(|(_, v)| v.as_deref() == Some(cur))
+                                    })
+                                    .unwrap_or(0);
+                                let steps = efforts
+                                    .iter()
+                                    .map(|(label, value)| {
+                                        (label.clone(), Pick::Effort(value.clone()))
+                                    })
+                                    .collect();
+                                let flash = fast_tier.map(|tier| {
+                                    let active =
+                                        prefs.service_tier.as_deref() == Some(tier.id.as_str());
+                                    let next = if active { None } else { Some(tier.id.clone()) };
+                                    let tip = if active {
+                                        format!("{} mode on (click to turn off)", tier.name)
+                                    } else {
+                                        format!("Turn on {} mode", tier.name)
+                                    };
+                                    (active, tip, Pick::Speed(next))
+                                });
+                                menu.slider("Thinking", steps, selected_effort, flash);
+                            } else if let Some(tier) = fast_tier {
+                                menu.separator();
+                                let active =
+                                    prefs.service_tier.as_deref() == Some(tier.id.as_str());
+                                let next = if active { None } else { Some(tier.id.clone()) };
+                                if active {
+                                    menu.item_plain_selected(
+                                        format!("{} mode", tier.name),
+                                        Pick::Speed(next),
+                                    );
+                                } else {
+                                    menu.item_plain(
+                                        format!("{} mode", tier.name),
+                                        Pick::Speed(next),
+                                    );
+                                }
+                            }
+                            if choosing {
+                                menu.separator();
+                                let logos: Vec<context_menu::MenuLogo> = harnesses
+                                    .iter()
+                                    .filter(|(_, v)| {
+                                        v.as_deref().is_none_or(|id| !id.starts_with(DOWNLOAD))
+                                    })
+                                    .filter_map(|(_, value)| {
+                                        let row_agent = value
+                                            .as_deref()
+                                            .and_then(Agent::named)
+                                            .unwrap_or(Agent::Runs(Harness::ClaudeCode));
+                                        let (texture, tint) =
+                                            harness_logo_texture(ui, t, row_agent)?;
+                                        let size = match row_agent {
+                                            Agent::Runs(Harness::Codex) => vec2(16.0, 16.0),
+                                            _ => vec2(14.0, 14.0),
+                                        };
+                                        Some(context_menu::MenuLogo { texture, size, tint })
+                                    })
+                                    .collect();
+                                menu.item_logos("Continue with", logos, Pick::OpenAgents);
+                            }
+                        },
+                        |choice| matches!(choice, Pick::Browse(..)),
+                        |choice| {
+                            matches!(
+                                choice,
+                                Pick::OpenAgents
+                                    | Pick::CloseAgents
+                                    | Pick::Effort(..)
+                                    | Pick::Speed(..)
+                            ) || matches!(choice, Pick::Model(m) if m.as_deref() != Some(ADD_KEY))
+|| matches!(choice, Pick::Harness(Some(h)) if h.starts_with(DOWNLOAD))
+                        },
+                        |trigger, sub| {
+                            let Pick::Browse(SettingsPage::Model) = trigger else { return };
+                            for (label, value) in models.iter().skip(4) {
+                                let choice = Pick::Model(value.clone());
+                                let selected = value.as_deref() == model.as_deref();
+                                let info = model_description(value.as_deref());
+                                sub.item_plain_info(label, selected, info, choice);
+                            }
+                        },
+                    );
+                    let authorization_pick = context_menu::show_above(
+                        &auth_resp,
+                        t,
+                        t.neutral_bg_secondary(),
+                        |menu| {
+                            if lockbook {
+                                return;
+                            }
+                            menu.header("Permissions");
+                            for (label, value) in permissions.0 {
+                                let choice = Pick::Permission(value.map(str::to_string));
+                                if *value == prefs.permission.as_deref() {
+                                    menu.item_plain_selected(*label, choice);
+                                } else {
+                                    menu.item_plain(*label, choice);
+                                }
+                            }
+                            if !begun {
+                                menu.separator();
+                                menu.item(phosphor::FOLDER, "Choose folder…", Pick::Folder);
+                            }
+                        },
+                        |_| false,
+                    );
+                    picked = model_pick.or(authorization_pick);
+                });
         });
         let fetch = |value: &str| {
             let id = value.strip_prefix(DOWNLOAD)?;
             Harness::ALL.into_iter().find(|harness| harness.id() == id)
         };
         match picked {
+            Some(Pick::OpenAgents) => {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(self.salt.with("thread_model").with("agent_page"), true)
+                });
+                ui.ctx().request_repaint();
+            }
+            Some(Pick::CloseAgents) => {
+                ui.ctx().data_mut(|d| {
+                    d.remove::<bool>(self.salt.with("thread_model").with("agent_page"))
+                });
+                ui.ctx().request_repaint();
+            }
+            Some(Pick::Harness(Some(value)))
+                if fetch(&value).is_some() && self.downloading.is_some() => {}
             Some(Pick::Harness(Some(value))) if fetch(&value).is_some() => {
                 let harness = fetch(&value).unwrap_or_default();
                 let wanted = Some(harness.id().to_string());
@@ -1294,7 +2134,13 @@ impl Thread {
             }
             Some(Pick::Harness(harness)) => {
                 let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
-                self.set_prefs(fresh);
+                if begun {
+                    if fresh.harness != agent.pref() {
+                        self.fork(Some(fresh));
+                    }
+                } else if fresh.harness != agent.pref() {
+                    self.set_prefs(fresh);
+                }
             }
             Some(Pick::Folder) => self.pick_folder(),
             Some(Pick::Permission(permission)) => {
@@ -1308,18 +2154,31 @@ impl Thread {
                     }
                     _ => None,
                 };
-                let takes = |m: &Model| prefs.effort.as_ref().is_none_or(|e| m.efforts.contains(e));
-                let effort = match listed {
-                    Some(listed) if !takes(listed) => None,
-                    _ => prefs.effort.clone(),
-                };
-                self.set_prefs(ThreadPrefs { model, effort, ..prefs })
+                let key = format!(
+                    "{}:{}",
+                    agent.pref().as_deref().unwrap_or("claude_code"),
+                    model.as_deref().unwrap_or("default"),
+                );
+                let remembered = self
+                    .persistence
+                    .get_model_effort(&key)
+                    .filter(|e| listed.is_none_or(|m| m.efforts.contains(e)));
+                self.set_prefs(ThreadPrefs { model, effort: remembered, ..prefs });
+                ui.ctx().request_repaint();
             }
-            Some(Pick::Effort(effort)) => self.set_prefs(ThreadPrefs { effort, ..prefs }),
+            Some(Pick::Effort(effort)) => {
+                let key = format!(
+                    "{}:{}",
+                    agent.pref().as_deref().unwrap_or("claude_code"),
+                    prefs.model.as_deref().unwrap_or("default"),
+                );
+                self.persistence.set_model_effort(&key, effort.as_deref());
+                self.set_prefs(ThreadPrefs { effort, ..prefs });
+            }
             Some(Pick::Speed(service_tier)) => {
                 self.set_prefs(ThreadPrefs { service_tier, ..prefs })
             }
-            None => {}
+            Some(Pick::Browse(..)) | None => {}
         }
 
         if (send_key || send_resp.clicked()) && can_send && signing {
@@ -1330,9 +2189,7 @@ impl Thread {
             if can_send {
                 self.error = None;
                 let text = message(self.draft());
-                if keying || self.editing.is_none() {
-                    self.composer.set_text("");
-                }
+                self.composer.set_text("");
                 match keying {
                     true => {
                         self.keyless = false;
@@ -1341,7 +2198,7 @@ impl Thread {
                     }
                     false => self.send(text),
                 }
-            } else if typed {
+            } else if typed && self.editing.is_none() {
                 self.error = Some("Choose a folder for turns to run in.".into());
             }
         }
@@ -1353,7 +2210,7 @@ impl Thread {
     /// and the way to continue from here.
     fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
         paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
-        let inner = rect.shrink2(vec2(BOX_PAD, Space::Sm.pts()));
+        let inner = rect.shrink2(vec2(14.0, Space::Sm.pts()));
 
         let label = if self.forking.is_some() { "Forking…" } else { "Fork to continue here" };
         let ink = t.neutral_bg();
@@ -1374,7 +2231,7 @@ impl Thread {
             "Begins a new thread on this device, whose agent starts from a record of this one",
         );
         if resp.clicked() {
-            self.fork();
+            self.fork(None);
         }
 
         let whose = format!("This session is on {by}'s {device}.");
@@ -1388,22 +2245,95 @@ impl Thread {
     }
 }
 
-fn choose(
-    ui: &mut Ui, t: &Theme, title: &str, options: &Options, now: Option<&str>,
-) -> (Response, Option<Option<String>>) {
-    let chosen = options.iter().find(|(_, value)| value.as_deref() == now);
-    let chosen = chosen.filter(|(_, value)| value.is_some());
-    let label = chosen.map_or(title, |(label, _)| label);
-    let resp = chip(ui, t, None, label, t.neutral_fg_secondary());
-    let choice = context_menu::show_click(&resp, t, |entries| {
-        for (label, value) in options {
-            match value.as_deref() == now {
-                true => entries.item(phosphor::CHECK, label, value.clone()),
-                false => entries.item_plain(label, value.clone()),
-            }
+fn toolbar_label(ui: &Ui, text: &str, color: Color32, rect: Rect, right_aligned: bool) {
+    let label =
+        ui.painter()
+            .layout_no_wrap(text.into(), FontId::proportional(COMPOSER_TEXT_SIZE), color);
+    let x = if right_aligned { rect.right() - label.size().x } else { rect.left() };
+    let y = rect.center().y - label.size().y / 2.0;
+    ui.painter().galley(pos2(x, y), label, color);
+}
+
+fn harness_logo_texture(ui: &Ui, t: &Theme, agent: Agent) -> Option<(egui::TextureId, Color32)> {
+    let (name, svg, tinted): (&str, &[u8], bool) = match agent {
+        Agent::Runs(Harness::ClaudeCode) => (
+            "claude",
+            include_bytes!("../../../../../../public-site/static/android/brands/claude-code.svg"),
+            false,
+        ),
+        // The OpenAI mark is monochrome black, so tint it with the theme foreground.
+        Agent::Runs(Harness::Codex) => (
+            "openai",
+            include_bytes!("../../../../../../public-site/static/android/brands/openai.svg"),
+            true,
+        ),
+        Agent::Runs(Harness::Antigravity) => (
+            "antigravity",
+            include_bytes!("../../../../../../public-site/static/android/brands/antigravity.svg"),
+            false,
+        ),
+        Agent::Lockbook => {
+            ("lockbook", include_bytes!("../../../../../../docs/graphics/logo.svg"), false)
         }
-    });
-    (resp, choice)
+    };
+    let id = Id::unique(("thread_harness_logo", name));
+    let texture = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<egui::TextureHandle>(id));
+    let texture = texture.or_else(|| {
+        let tree = resvg::usvg::Tree::from_data(svg, &Default::default()).ok()?;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(64, 64)?;
+        let scale = 64.0 / tree.size().width().max(tree.size().height());
+        let transform = resvg::usvg::Transform::from_translate(
+            (64.0 - tree.size().width() * scale) / 2.0,
+            (64.0 - tree.size().height() * scale) / 2.0,
+        )
+        .pre_scale(scale, scale);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        let pixels = pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| {
+                if tinted {
+                    Color32::from_white_alpha(pixel[3])
+                } else {
+                    Color32::from_rgba_premultiplied(pixel[0], pixel[1], pixel[2], pixel[3])
+                }
+            })
+            .collect();
+        let texture = ui.ctx().load_texture(
+            name,
+            egui::ColorImage::new([64, 64], pixels),
+            Default::default(),
+        );
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, texture.clone()));
+        Some(texture)
+    })?;
+    let tint = if tinted { t.neutral_fg() } else { Color32::WHITE };
+    Some((texture.id(), tint))
+}
+
+fn paint_harness_logo(ui: &Ui, t: &Theme, rect: Rect, agent: Agent) {
+    if let Some((texture, tint)) = harness_logo_texture(ui, t, agent) {
+        ui.painter()
+            .image(texture, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), tint);
+    }
+}
+
+fn composer_fill(t: &Theme) -> Color32 {
+    let base = t.neutral_bg_secondary();
+    if t.light() {
+        base.lerp_to_gamma(t.neutral_bg(), 0.4)
+    } else {
+        t.wash_toward_neutral_fg(base, 0.055)
+    }
+}
+
+fn message_fill(t: &Theme) -> Color32 {
+    t.neutral_bg_secondary().lerp_to_gamma(t.accent_bg(), 0.24)
 }
 
 fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
@@ -1411,38 +2341,35 @@ fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A picker in the message box: what's chosen, and a caret.
-fn chip(ui: &mut Ui, t: &Theme, icon: Option<&'static str>, label: &str, ink: Color32) -> Response {
-    let pad = Space::Sm.pts();
-    let gap = Space::Xs.pts();
-    let label: String = match label.chars().count() > 28 {
-        true => label.chars().take(27).chain(['…']).collect(),
-        false => label.to_string(),
-    };
-    let painter = ui.painter().clone();
-    let icon = icon.map(|icon| painter.layout_no_wrap(icon.into(), phosphor_font_id(14.0), ink));
-    let text = painter.layout_no_wrap(label, FontId::proportional(TRACE_SIZE), ink);
-    let caret = painter.layout_no_wrap(phosphor::CARET_DOWN.into(), phosphor_font_id(10.0), ink);
-    let lead = icon.as_ref().map_or(0.0, |icon| icon.size().x + gap);
-    let width = pad + lead + text.size().x + gap + caret.size().x + pad;
+fn copy_message(
+    ui: &Ui, t: &Theme, id: Id, button: Rect, message: Rect, text: &str, tooltip: &str,
+) {
+    use crate::style::button::COPY_FEEDBACK_SECS;
 
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, TOOLBAR), sense_click());
-    if resp.hovered() || context_menu::is_open(&resp) {
-        painter.rect_filled(rect, Radius::Control.corner(), t.neutral_bg_secondary());
+    let now = ui.input(|i| i.time);
+    let copied = ui
+        .ctx()
+        .data(|data| data.get_temp::<f64>(id))
+        .is_some_and(|until| now < until);
+    if !copied && !ui.rect_contains_pointer(message.union(button)) {
+        return;
     }
-    let mut x = rect.left() + pad;
-    let mut put = |galley: std::sync::Arc<egui::Galley>, after: f32| {
-        let top = rect.center().y - galley.size().y / 2.0;
-        let width = galley.size().x;
-        painter.galley(pos2(x, top), galley, ink);
-        x += width + after;
-    };
-    if let Some(icon) = icon {
-        put(icon, gap);
+    let resp = hand(ui, button, id);
+    let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
+    let glyph = if copied { phosphor::CHECK } else { phosphor::COPY };
+    let glyph = ui
+        .painter()
+        .layout_no_wrap(glyph.into(), phosphor_font_id(14.0), ink);
+    ui.painter()
+        .galley(pos2(button.left(), button.center().y - glyph.size().y / 2.0), glyph, ink);
+    tip_text(ui.ctx(), &resp, if copied { "Copied" } else { tooltip });
+    if resp.clicked() {
+        ui.ctx().copy_text(text.to_owned());
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, now + COPY_FEEDBACK_SECS));
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(COPY_FEEDBACK_SECS));
     }
-    put(text, gap);
-    put(caret, 0.0);
-    resp
 }
 
 /// What drawing one turn takes besides the turn.
@@ -1457,11 +2384,11 @@ struct Turn<'a> {
     now: i64,
     salt: Id,
     agent: Agent,
-    latest: bool,
+    show_sender: bool,
     queued: bool,
     next_up: bool,
     editable: bool,
-    editing: bool,
+    forkable: bool,
     asked: &'a Cell<Option<Ask>>,
 }
 
@@ -1488,11 +2415,15 @@ enum Ask {
     SendNow,
     Unsend(Uuid),
     Edit(Uuid),
+    Fork(Uuid, bool),
 }
 
 impl Turn<'_> {
     /// Draws the turn from `top` down and returns where it ends.
-    fn show(&self, ui: &mut Ui, row: &mut Row, top: f32, areas: &mut Vec<TextBufferArea>) -> f32 {
+    fn show(
+        &self, ui: &mut Ui, row: &mut Row, top: f32, areas: &mut Vec<TextBufferArea>,
+        edit: Option<&mut InlineEdit>,
+    ) -> f32 {
         let (t, lay) = (self.t, self.lay);
         let view = &row.view;
         let dim = t.neutral_fg_secondary();
@@ -1501,7 +2432,7 @@ impl Turn<'_> {
 
         y = match view.from_task {
             true => self.notice(ui, view, y),
-            false => self.message(ui, view, &mut row.prompt, y, areas),
+            false => self.message(ui, view, &mut row.prompt, y, areas, edit),
         };
         if matches!(self.state, State::Sent | State::Sending) {
             return y - Space::Sm.pts();
@@ -1575,28 +2506,6 @@ impl Turn<'_> {
             ui.painter().galley(at, caret, dim);
         }
         header.paint(ui.painter(), header_at);
-        if view.ended.is_some() && !view.answer.trim().is_empty() {
-            let center = pos2(lay.left + lay.width - 11.0, header_rect.center().y);
-            let button = Rect::from_center_size(center, vec2(22.0, 22.0));
-            let resp = hand(ui, button, self.salt.with("copy"));
-            let at = ui.input(|i| i.time);
-            let copied = at < row.copied;
-            if copied || ui.rect_contains_pointer(row.area) {
-                let ink = if resp.hovered() { t.neutral_fg() } else { dim };
-                let glyph = if copied { phosphor::CHECK } else { phosphor::COPY };
-                let glyph = ui
-                    .painter()
-                    .layout_no_wrap(glyph.into(), phosphor_font_id(14.0), ink);
-                ui.painter()
-                    .galley(button.center() - glyph.size() / 2.0, glyph, ink);
-            }
-            tip_text(ui.ctx(), &resp, if copied { "Copied" } else { "Copy the answer" });
-            if resp.clicked() {
-                ui.ctx().copy_text(view.answer.clone());
-                row.copied = at + 1.2;
-                ui.ctx().request_repaint_after_secs(1.2);
-            }
-        }
         y = header_rect.bottom() + Space::Sm.pts();
 
         row.trace = Rect::NOTHING;
@@ -1694,6 +2603,33 @@ impl Turn<'_> {
                 reader.show(ui, rect, id);
             }
             y = rect.bottom();
+            if view.ended.is_some() {
+                let copy = Rect::from_min_size(
+                    pos2(rect.left(), y + MESSAGE_ACTION_GAP),
+                    egui::Vec2::splat(MESSAGE_ACTION_SIZE),
+                );
+                let fork = copy.translate(vec2(MESSAGE_ACTION_SIZE, 0.0));
+                let hover = rect.union(fork);
+                copy_message(
+                    ui,
+                    t,
+                    self.salt.with("copy_answer"),
+                    copy,
+                    hover,
+                    answer,
+                    "Copy the answer",
+                );
+                if self.forkable && ui.rect_contains_pointer(hover) {
+                    self.message_action(
+                        ui,
+                        fork,
+                        phosphor::FLOW_ARROW,
+                        "Fork through this reply",
+                        Ask::Fork(view.id, true),
+                    );
+                }
+                y = copy.bottom();
+            }
         }
 
         let detail = view.ended.as_ref().and_then(|end| end.detail.as_deref());
@@ -1710,45 +2646,48 @@ impl Turn<'_> {
         y
     }
 
+    fn message_action(&self, ui: &Ui, button: Rect, icon: &'static str, tip: &str, ask: Ask) {
+        let resp = hand(ui, button, self.salt.with(tip));
+        let ink = if resp.hovered() { self.t.neutral_fg() } else { self.t.neutral_fg_secondary() };
+        let glyph = ui
+            .painter()
+            .layout_no_wrap(icon.into(), phosphor_font_id(14.0), ink);
+        ui.painter().galley(
+            pos2(button.left(), button.center().y - glyph.size().y / 2.0),
+            glyph,
+            ink,
+        );
+        tip_text(ui.ctx(), &resp, tip);
+        if resp.clicked() {
+            self.asked.set(Some(ask));
+        }
+    }
+
     fn message(
         &self, ui: &mut Ui, view: &TurnView, rich: &mut MdLabel, top: f32,
-        areas: &mut Vec<TextBufferArea>,
+        areas: &mut Vec<TextBufferArea>, edit: Option<&mut InlineEdit>,
     ) -> f32 {
         let (t, lay) = (self.t, self.lay);
         let (ink, dim) = (t.neutral_fg(), t.neutral_fg_secondary());
         let mut y = top;
 
-        let name = GlyphonLabel::new_rich(vec![(view.by.as_str(), true)], ink)
-            .font_size(TRACE_SIZE)
-            .max_width(if lay.narrow { lay.width * 0.6 } else { GUTTER })
-            .text_overflow(TextOverflow::EndEllipsis)
-            .build(ui.ctx());
-        let stamp = GlyphonLabel::new(&clock(view.started), dim)
-            .font_size(STAMP_SIZE)
-            .build(ui.ctx());
-        let (name_size, stamp_size) = (name.size, stamp.size);
-        let line = PROMPT_SIZE * 1.4;
-        let (name_at, stamp_at) = match lay.narrow {
-            true => (
-                pos2(lay.left, y),
-                pos2(
-                    lay.left + name_size.x + Space::Sm.pts(),
-                    y + name_size.y - stamp_size.y - 1.0,
-                ),
-            ),
-            false => {
-                let name_top = y + PLATE_PAD.y + (line - name_size.y) / 2.0;
-                (
-                    pos2(lay.left - GAP - name_size.x, name_top),
-                    pos2(lay.left - GAP - stamp_size.x, name_top + name_size.y + 1.0),
-                )
-            }
-        };
-        if lay.narrow {
-            y += name_size.y + Space::Xs.pts();
+        let right = lay.left + lay.width;
+        let max_width = lay.width * 0.6;
+        if self.show_sender {
+            let name = GlyphonLabel::new_rich(vec![(view.by.as_str(), true)], ink)
+                .font_size(TRACE_SIZE)
+                .max_width(max_width)
+                .text_overflow(TextOverflow::EndEllipsis)
+                .build(ui.ctx());
+            let at = pos2(right - name.size.x, y);
+            y += name.size.y + Space::Xs.pts();
+            name.paint(ui.painter(), at);
         }
 
-        let inner = lay.width - 2.0 * PLATE_PAD.x;
+        let inner = max_width - 2.0 * PLATE_PAD.x;
+        if let Some(edit) = edit {
+            return self.edit_bubble(ui, edit, pos2(lay.left, y), lay.width);
+        }
         let (size, plain) = match marked(&view.prompt) {
             true => {
                 let height = rich.height(&view.prompt, inner);
@@ -1767,41 +2706,17 @@ impl Turn<'_> {
                 (prompt.size, Some(prompt))
             }
         };
-        let plate = Rect::from_min_size(pos2(lay.left, y), size + 2.0 * PLATE_PAD);
-        let name_rect = Rect::from_min_size(name_at, name_size);
-        let hit = ui.interact(plate.union(name_rect), self.salt.with("message"), Sense::hover());
-        ui.painter()
-            .rect_filled(plate, Radius::Surface.corner(), t.neutral_bg_secondary());
-        if self.editing {
-            ui.painter().rect_stroke(
-                plate,
-                Radius::Surface.corner(),
-                egui::Stroke::new(1.0, t.accent()),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let pencil = Rect::from_center_size(
-            pos2(plate.right() + Space::Sm.pts() + 10.0, plate.center().y),
-            vec2(22.0, 22.0),
+        let action_width = MESSAGE_ACTION_SIZE * (1 + usize::from(self.editable)) as f32;
+        let plate_size = vec2(
+            (size.x + 2.0 * PLATE_PAD.x)
+                .max(action_width)
+                .min(max_width),
+            size.y + 2.0 * PLATE_PAD.y,
         );
-        let near = plate.union(name_rect).union(pencil);
-        if self.editable && plate.right() + 36.0 < lay.left + lay.width + 40.0 {
-            let resp = hand(ui, pencil, self.salt.with("edit"));
-            if ui.rect_contains_pointer(near) {
-                let ink = if resp.hovered() { t.neutral_fg() } else { dim };
-                let glyph = ui.painter().layout_no_wrap(
-                    phosphor::PENCIL.into(),
-                    phosphor_font_id(14.0),
-                    ink,
-                );
-                ui.painter()
-                    .galley(pencil.center() - glyph.size() / 2.0, glyph, ink);
-            }
-            tip_text(ui.ctx(), &resp, "Edit this message and go on from here");
-            if resp.clicked() {
-                self.asked.set(Some(Ask::Edit(view.id)));
-            }
-        }
+        let plate = Rect::from_min_size(pos2(right - plate_size.x, y), plate_size);
+        let hit = ui.interact(plate, self.salt.with("message"), Sense::hover());
+        ui.painter()
+            .rect_filled(plate, Radius::Surface.corner(), message_fill(t));
         match plain {
             Some(prompt) => prompt.paint(ui.painter(), plate.min + PLATE_PAD),
             None if ui.is_rect_visible(plate) => {
@@ -1812,40 +2727,32 @@ impl Turn<'_> {
             }
             None => {}
         }
-        name.paint(ui.painter(), name_at);
-        stamp.paint(ui.painter(), stamp_at);
-        if self.state == State::Running {
-            let center = match lay.narrow {
-                true => {
-                    pos2(stamp_at.x + stamp_size.x + Space::Sm.pts() + 6.0, name_rect.center().y)
-                }
-                false => pos2(name_rect.left() - Space::Sm.pts() - 6.0, name_rect.center().y),
-            };
-            spinner(ui, t, center);
-        }
         self.card(ui, &hit, plate, view);
         y = plate.bottom();
 
         let untouched = view.steps.is_empty() && view.answer.is_empty();
         let status = match (self.state, view.delivered) {
-            (State::Sending, _) => Some("Sending"),
             (State::Sent, _) if self.queued => Some("Queued"),
-            (State::Sent, _) => Some("Sent"),
             (State::Ended(Outcome::Failed | Outcome::Stopped | Outcome::Lost), None)
                 if untouched =>
             {
                 Some("Not delivered")
             }
-            (_, Some(_)) if self.latest => Some("Delivered"),
             _ => None,
         };
+        let copy = Rect::from_min_size(
+            pos2(plate.left(), y + MESSAGE_ACTION_GAP),
+            egui::Vec2::splat(MESSAGE_ACTION_SIZE),
+        );
+        let pencil = copy.translate(vec2(MESSAGE_ACTION_SIZE, 0.0));
+        let actions = Rect::from_min_size(copy.min, vec2(action_width, MESSAGE_ACTION_SIZE));
+        let mut hover = plate.union(actions);
+        let mut footer_bottom = copy.bottom();
         if let Some(status) = status {
             let label = GlyphonLabel::new(status, dim)
                 .font_size(STAMP_SIZE)
                 .build(ui.ctx());
             let height = label.size.y;
-            let mut x = lay.left + PLATE_PAD.x + label.size.x;
-            label.paint(ui.painter(), pos2(lay.left + PLATE_PAD.x, y + Space::Xxs.pts()));
             let asks = [
                 (
                     self.next_up,
@@ -1856,6 +2763,29 @@ impl Turn<'_> {
                 (true, "Remove", "Take this message back", Ask::Unsend(view.id)),
             ];
             let held = self.queued && self.agent != Agent::Runs(Harness::Codex);
+            let actions_width: f32 = asks
+                .iter()
+                .filter(|(show, ..)| held && *show)
+                .map(|(_, text, _, _)| {
+                    GlyphonLabel::new(&format!(" · {text}"), dim)
+                        .font_size(STAMP_SIZE)
+                        .build(ui.ctx())
+                        .size
+                        .x
+                })
+                .sum();
+            let status_width = label.size.x + actions_width;
+            let beside = actions.right() + Space::Xs.pts();
+            let (left, footer_y) = if beside + status_width <= right {
+                (beside, copy.center().y - height / 2.0)
+            } else {
+                (plate.left().min((right - status_width).max(lay.left)), copy.bottom())
+            };
+            let status_rect = Rect::from_min_size(pos2(left, footer_y), vec2(status_width, height));
+            hover = hover.union(status_rect);
+            footer_bottom = footer_bottom.max(status_rect.bottom());
+            let mut x = left + label.size.x;
+            label.paint(ui.painter(), pos2(left, footer_y));
             for (at, (_, text, tip, ask)) in asks
                 .into_iter()
                 .enumerate()
@@ -1865,12 +2795,12 @@ impl Turn<'_> {
                     .font_size(STAMP_SIZE)
                     .build(ui.ctx());
                 let dot_wide = dot.size.x;
-                dot.paint(ui.painter(), pos2(x, y + Space::Xxs.pts()));
+                dot.paint(ui.painter(), pos2(x, footer_y));
                 x += dot_wide;
                 let measure = GlyphonLabel::new(text, dim)
                     .font_size(STAMP_SIZE)
                     .build(ui.ctx());
-                let rect = Rect::from_min_size(pos2(x, y + Space::Xxs.pts()), measure.size);
+                let rect = Rect::from_min_size(pos2(x, footer_y), measure.size);
                 let resp = hand(ui, rect, self.salt.with(("ask", at)));
                 let ink = if resp.hovered() { t.neutral_fg() } else { t.accent() };
                 GlyphonLabel::new(text, ink)
@@ -1883,9 +2813,46 @@ impl Turn<'_> {
                 }
                 x = rect.right();
             }
-            y += Space::Xxs.pts() + height;
         }
-        y + Space::Sm.pts()
+        if ui.rect_contains_pointer(hover) && self.editable {
+            self.message_action(
+                ui,
+                pencil,
+                phosphor::PENCIL,
+                "Edit this message",
+                Ask::Edit(view.id),
+            );
+        }
+        copy_message(
+            ui,
+            t,
+            self.salt.with("copy_prompt"),
+            copy,
+            hover,
+            &view.prompt,
+            "Copy the message",
+        );
+        footer_bottom + Space::Sm.pts()
+    }
+
+    fn edit_bubble(&self, ui: &mut Ui, edit: &mut InlineEdit, origin: Pos2, width: f32) -> f32 {
+        let inner = width - 2.0 * PLATE_PAD.x;
+        let height = (edit.field.measure_height(inner) + TEXT_DESCENDER_PAD)
+            .clamp(edit.field.row_height() + TEXT_DESCENDER_PAD, BOX_TEXT_MAX);
+        edit.rect = Rect::from_min_size(origin + PLATE_PAD, vec2(inner, height));
+        let plate = Rect::from_min_size(origin, vec2(width, height + 2.0 * PLATE_PAD.y));
+        ui.painter().rect(
+            plate,
+            Radius::Surface.corner(),
+            composer_fill(self.t),
+            Stroke::new(1.0, self.t.accent()),
+            egui::StrokeKind::Inside,
+        );
+        let editor = self.salt.with("edit_prompt");
+        edit.field.show(ui, edit.rect, editor);
+        edit.field.show_completions(ui);
+
+        plate.bottom() + Space::Sm.pts()
     }
 
     fn notice(&self, ui: &mut Ui, view: &TurnView, top: f32) -> f32 {
@@ -2110,17 +3077,20 @@ fn effort_label(effort: &str) -> String {
 
 /// A ring with a quarter of it turning.
 fn spinner(ui: &Ui, t: &Theme, center: Pos2) {
+    paint_spinner(ui, center, t.neutral_bg_tertiary(), t.fg().get_color(Palette::Yellow));
+}
+
+fn paint_spinner(ui: &Ui, center: Pos2, track: Color32, ink: Color32) {
     const RADIUS: f32 = 5.5;
     let turn = ui.input(|i| i.time).fract() as f32 * TAU;
     ui.painter()
-        .circle_stroke(center, RADIUS, Stroke::new(1.5, t.neutral_bg_tertiary()));
+        .circle_stroke(center, RADIUS, Stroke::new(1.5, track));
     let arc = (0..=8).map(|step| {
         let angle = turn + step as f32 / 8.0 * FRAC_PI_2;
         center + RADIUS * vec2(angle.cos(), angle.sin())
     });
-    let hue = t.fg().get_color(Palette::Yellow);
     ui.painter()
-        .add(Shape::line(arc.collect(), Stroke::new(1.5, hue)));
+        .add(Shape::line(arc.collect(), Stroke::new(1.5, ink)));
 }
 
 /// A moment as a clock shows it, with the day where that isn't today.

@@ -41,6 +41,7 @@ impl Harness {
 pub struct Model {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
     pub efforts: Vec<String>,
     pub effort: Option<String>,
     pub service_tiers: Vec<ServiceTier>,
@@ -58,6 +59,8 @@ pub struct Approval {
     pub id: String,
     pub call: String,
     pub asks: String,
+    /// Raw shell command when the approval is for executing one, for syntax highlighting.
+    pub command: Option<String>,
     pub reason: Option<String>,
     pub wider: Option<String>,
 }

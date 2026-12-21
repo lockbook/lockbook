@@ -754,6 +754,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 id: request.clone(),
                 call: String::new(),
                 asks: wanted.asks.clone(),
+                command: None,
                 reason: None,
                 wider: wanted.wider(),
             };

@@ -326,6 +326,7 @@ pub struct MdRender {
 
     pub viewport_height: f32,
     pub image_cap: Option<f32>,
+    pub code_block_fill: Option<egui::Color32>,
 
     // debug
     pub debug: bool,
@@ -939,6 +940,7 @@ impl MdRender {
             width_seq: 0,
             viewport_height: Default::default(),
             image_cap: None,
+            code_block_fill: None,
             debug: false,
             frame_times: [Instant::now(); 100],
             frame_times_idx: 0,
@@ -1065,6 +1067,7 @@ impl MdRender {
             width_seq: 0,
             viewport_height: Default::default(),
             image_cap: None,
+            code_block_fill: None,
             reveal_seq: 0,
             text_seq: 0,
             tree: None,
@@ -1338,6 +1341,7 @@ impl Editor {
             width_seq: 0,
             viewport_height: Default::default(),
             image_cap: None,
+            code_block_fill: None,
             reveal_seq: 0,
             text_seq: 0,
             tree: None,

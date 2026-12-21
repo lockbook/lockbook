@@ -397,12 +397,34 @@ fn editing_a_message_replaces_it_and_what_followed() {
     let second = thread(&mut t).rows[1].view.id;
     thread(&mut t).composer.set_text("half a thought");
     thread(&mut t).edit(second);
-    assert_eq!(thread(&mut t).draft(), "second");
-    thread(&mut t).keep();
-    assert_eq!(thread(&mut t).draft(), "half a thought", "leaving the edit brings the draft back");
-    thread(&mut t).edit(second);
-    thread(&mut t).send("second, again".into());
-    assert_eq!(thread(&mut t).draft(), "half a thought", "and so does sending it");
+    assert_eq!(thread(&mut t).draft(), "half a thought");
+    t.frame();
+    let chat = thread(&mut t);
+    let edit = chat.editing.as_ref().unwrap();
+    assert!(chat.rows[1].area.contains_rect(edit.rect));
+    assert_eq!(chat.text_rect, edit.rect);
+    assert_eq!(edit.field.renderer.buffer.current.text, "second");
+    act(&mut t, vec![key(egui::Key::Escape)]);
+    let chat = thread(&mut t);
+    assert!(chat.editing.is_none());
+    assert_eq!(chat.draft(), "half a thought", "cancel keeps the composer draft");
+    chat.edit(second);
+    t.frame();
+    act(&mut t, vec![egui::Event::Text(", again".into())]);
+    let chat = thread(&mut t);
+    assert_eq!(
+        chat.editing
+            .as_ref()
+            .unwrap()
+            .field
+            .renderer
+            .buffer
+            .current
+            .text,
+        "second, again"
+    );
+    act(&mut t, vec![key(egui::Key::Enter)]);
+    assert_eq!(thread(&mut t).draft(), "half a thought", "saving keeps the composer draft");
     until(&mut t, "the edit is answered", |thread| {
         all_ended(thread, 2) && thread.rows[1].view.id != second
     });
@@ -564,8 +586,10 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
     );
     assert_eq!(thread(&mut t).rows.len(), 2);
 
-    thread(&mut t).fork();
+    let prefs = ThreadPrefs { harness: Some("codex".into()), ..Default::default() };
+    thread(&mut t).fork(Some(prefs.clone()));
     until(&mut t, "the fork opens", |thread| thread.id != id);
+    assert_eq!(thread(&mut t).prefs.harness, prefs.harness);
     let forked = thread(&mut t);
     assert_eq!(forked.host(), Host::Nobody);
     assert_eq!(forked.forked_from, Some((id, Some("pairing".into()))));
@@ -1210,7 +1234,11 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
     let a = thread(&mut t);
     a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
     std::fs::create_dir_all(a.prefs.dir.as_ref().unwrap()).unwrap();
-    for name in ["Thinking", "Persistent", "Speed", "Fast"] {
+    let model_button = label(&mut t, "Default").expect("model button");
+    click(&mut t, model_button);
+    let thinking = label(&mut t, "Thinking…").expect("thinking category");
+    assert!(thinking.y < model_button.y);
+    for name in ["Thinking…", "Persistent", "Default", "Speed…", "Fast"] {
         let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
         click(&mut t, at);
     }
@@ -1221,15 +1249,16 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
     until(&mut t, "the turn ends", |a| all_ended(a, 1));
     assert_eq!(thread(&mut t).rows[0].view.answer, "priority persistent");
 
-    for name in ["Model", "GPT-Fake-2"] {
+    for name in ["Default", "Model…", "GPT-Fake-2"] {
         let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
         click(&mut t, at);
     }
     let saved = thread(&mut t).persistence.get_thread_prefs(id);
     assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
     assert_eq!(saved.service_tier, None);
-    assert!(label(&mut t, "Speed").is_none());
-    assert!(label(&mut t, "Fast").is_none());
+    let model = label(&mut t, "GPT-Fake-2").expect("selected model button");
+    click(&mut t, model);
+    assert!(label(&mut t, "Speed…").is_none());
 }
 
 #[test]

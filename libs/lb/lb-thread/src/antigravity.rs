@@ -741,6 +741,17 @@ impl Machine {
         }
 
         let asks = self.import.permission_asks(tool_call);
+        let is_execute = tool_call.get("kind").and_then(Value::as_str) == Some("execute")
+            || raw_name == "run_command";
+        let command = is_execute
+            .then(|| {
+                input
+                    .get("CommandLine")
+                    .or_else(|| input.get("command"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .flatten();
         let key = id.to_string();
         self.requests
             .insert(key.clone(), PendingApproval { id, allow_id, deny_id, call: call_id.clone() });
@@ -748,6 +759,7 @@ impl Machine {
             id: key,
             call: call_id,
             asks,
+            command,
             reason: None,
             wider: None,
         }));
@@ -810,6 +822,12 @@ fn parse_models(session: &Value) -> Vec<Model> {
                 .and_then(Value::as_str)
                 .unwrap_or(id)
                 .to_string();
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_string);
             let prefix = format!("{id}-");
             let mut efforts: Vec<String> = EFFORT_ORDER
                 .iter()
@@ -828,6 +846,7 @@ fn parse_models(session: &Value) -> Vec<Model> {
             models.push(Model {
                 id: id.to_string(),
                 name,
+                description,
                 efforts,
                 effort: is_default.then(|| default_effort.clone()).flatten(),
                 service_tiers: Vec::new(),
@@ -850,9 +869,16 @@ fn parse_models(session: &Value) -> Vec<Model> {
         .filter_map(|entry| {
             let id = entry.get("modelId").and_then(Value::as_str)?;
             let name = entry.get("name").and_then(Value::as_str).unwrap_or(id);
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_string);
             Some(Model {
                 id: id.to_string(),
                 name: name.to_string(),
+                description,
                 efforts: Vec::new(),
                 effort: None,
                 service_tiers: Vec::new(),

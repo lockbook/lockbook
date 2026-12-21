@@ -146,6 +146,54 @@ async fn a_fork_begins_its_own_session_from_the_record() {
 }
 
 #[tokio::test]
+async fn a_message_fork_includes_only_context_through_the_selected_line() {
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    let me = lb_thread::Me { by: lb.get_account().unwrap().username.clone(), device: "mac".into() };
+    let start = |turn, prompt: &str| {
+        me.line(Body::Start {
+            turn,
+            prompt: prompt.into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        })
+    };
+    let turn = Uuid::new_v4();
+    let prompt = start(turn, "First prompt");
+    let reply = me.line(Body::Item {
+        turn,
+        agent: None,
+        item: Item::Said { text: "First response".into(), model: "fake".into() },
+    });
+    let end = me.line(Body::End { turn, outcome: Outcome::Done, detail: None });
+    let (prompt_id, end_id) = (prompt.id, end.id);
+    let mut source = Buffer::default();
+    for line in [prompt, reply, end, start(Uuid::new_v4(), "Later prompt")] {
+        source.push(line);
+    }
+    lb.write_document(id, &source.serialize()).await.unwrap();
+
+    for (through, include_reply) in [(prompt_id, false), (end_id, true)] {
+        let branch = lb_thread::fork_through(&lb, id, "mac", Some(through))
+            .await
+            .unwrap();
+        let buffer = read(&lb, branch).await.unwrap();
+        let fork = buffer.fork().unwrap();
+        assert!(matches!(
+            buffer.lines().next().map(|line| &line.body),
+            Some(Body::Fork { through: Some(line), .. }) if *line == through
+        ));
+        assert!(fork.seed.contains("First prompt"));
+        assert_eq!(fork.seed.contains("First response"), include_reply);
+        assert!(!fork.seed.contains("Later prompt"));
+    }
+    assert_eq!(read(&lb, id).await.unwrap(), source);
+}
+
+#[tokio::test]
 async fn a_turn_that_never_reaches_claude_code_leaves_the_thread_without_a_host() {
     let (Some(mut broken), Some(other)) = (device("mac"), device("laptop")) else { return };
     broken.claude = "/nowhere/claude".into();
