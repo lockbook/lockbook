@@ -1,11 +1,15 @@
 //! Provider configuration lives in the vault as `/.agent/providers/<name>.json`,
-//! encrypted and synced like any note. Anthropic is the one provider kept there;
-//! Apple's models need no file, only a device that has them.
+//! encrypted and synced like any note (Anthropic), locally per device as
+//! `<writeable_path>/chatgpt.json` (Sign in with ChatGPT OAuth), or directly on
+//! device (Apple models).
+
+use std::path::Path;
 
 use lb_rs::blocking::Lb;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::chatgpt;
 use crate::models::{self, ModelInfo};
 use crate::wire::apple;
 
@@ -46,31 +50,74 @@ struct ProviderFile {
 }
 
 impl Provider {
-    /// The provider a turn runs against: the vault's, with the model the
-    /// turn asked for in place of the file's own, and its effort where the
-    /// model takes it. Asks the listing once a process; call from a plain
-    /// thread.
+    /// Constructs a ChatGPT OAuth provider backed by credentials stored in
+    /// `data_dir` (`<data_dir>/chatgpt.json`).
+    pub fn for_chatgpt(
+        data_dir: &Path, model: impl Into<String>, effort: Option<String>,
+        listed: Option<ModelInfo>,
+    ) -> Result<Provider, String> {
+        let creds = chatgpt::load_credentials(data_dir)
+            .ok_or_else(|| "sign in with ChatGPT to use this model".to_string())?;
+        Ok(Provider {
+            name: chatgpt::PROVIDER_NAME.into(),
+            base_url: creds.endpoints().api_base,
+            api_key: Some(chatgpt::store_locator(data_dir)),
+            model: model.into(),
+            effort,
+            listed,
+        })
+    }
+
+    /// Current local ChatGPT sign-in status for this device.
+    pub fn chatgpt_status(lb: &Lb) -> chatgpt::Status {
+        let cfg = lb.get_config();
+        chatgpt::status(Path::new(&cfg.writeable_path))
+    }
+
+    /// Models available through the device's local ChatGPT OAuth sign-in, if signed in.
+    pub fn chatgpt_models(lb: &Lb) -> Option<Vec<ModelInfo>> {
+        let cfg = lb.get_config();
+        let dir = Path::new(&cfg.writeable_path);
+        let creds = chatgpt::load_credentials(dir)?;
+        if creds.access_token.is_empty() {
+            return None;
+        }
+        let probe = Provider {
+            name: chatgpt::PROVIDER_NAME.into(),
+            base_url: creds.endpoints().api_base,
+            api_key: Some(chatgpt::store_locator(dir)),
+            model: chatgpt::DEFAULT_MODEL.into(),
+            effort: None,
+            listed: None,
+        };
+        let listed = match models::listed(&probe) {
+            Err(refused) if refused.starts_with("401") => return None,
+            Ok(list) if !list.is_empty() => list,
+            _ => chatgpt::fallback_models(),
+        };
+        Some(listed)
+    }
+
+    /// The provider a turn runs against: the vault's Anthropic file, the
+    /// device's ChatGPT sign-in, or Apple's on-device models, with the model
+    /// the turn asked for and its effort where the model takes it. Asks the
+    /// listing once a process; call from a plain thread.
     pub fn resolve(lb: &Lb, model: Option<&str>, effort: Option<&str>) -> Result<Provider, String> {
         let keyed = Self::load(lb).filter(|p| p.api_key.is_some());
+        let data_dir = Path::new(&lb.get_config().writeable_path).to_path_buf();
+        let chatgpt_signed_in = chatgpt::is_signed_in(&data_dir);
         let apples = apple::models();
-        let asked = model.filter(|model| apple::is(model));
-        let apple = match (asked, &keyed) {
-            (Some(asked), _) => {
-                let unavailable = || match apple::unavailable().iter().find(|(id, _)| id == asked) {
-                    Some((_, why)) => format!("{asked} can't answer: {why}"),
-                    None => format!("{asked} isn't on this device"),
-                };
-                Some(
-                    apples
-                        .into_iter()
-                        .find(|m| m.id == asked)
-                        .ok_or_else(unavailable)?,
-                )
-            }
-            (None, None) => apples.into_iter().next(),
-            (None, Some(_)) => None,
-        };
-        if let Some(listed) = apple {
+
+        // 1. Explicit Apple model.
+        if let Some(asked) = model.filter(|m| apple::is(m)) {
+            let unavailable = || match apple::unavailable().iter().find(|(id, _)| id == asked) {
+                Some((_, why)) => format!("{asked} can't answer: {why}"),
+                None => format!("{asked} isn't on this device"),
+            };
+            let listed = apples
+                .into_iter()
+                .find(|m| m.id == asked)
+                .ok_or_else(unavailable)?;
             let effort = effort.filter(|effort| listed.efforts.iter().any(|e| e == effort));
             return Ok(Provider {
                 name: "apple".into(),
@@ -81,7 +128,56 @@ impl Provider {
                 listed: Some(listed),
             });
         }
-        let mut provider = keyed.ok_or("Lockbook's agent needs an Anthropic API key")?;
+
+        // 2. ChatGPT OAuth provider: explicit ChatGPT model, or default when
+        //    Anthropic is not configured and ChatGPT is signed in.
+        let chatgpt_listed = if chatgpt_signed_in {
+            Self::chatgpt_models(lb).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let wants_chatgpt = match model {
+            Some(asked) => {
+                chatgpt::is_chatgpt_model(asked)
+                    || chatgpt_listed.iter().any(|m| m.id == asked)
+                    || (keyed.is_none() && chatgpt_signed_in)
+            }
+            None => keyed.is_none() && chatgpt_signed_in,
+        };
+        if wants_chatgpt {
+            let chosen = model
+                .map(str::to_string)
+                .or_else(|| chatgpt_listed.first().map(|m| m.id.clone()))
+                .unwrap_or_else(|| chatgpt::DEFAULT_MODEL.to_string());
+            let listed = chatgpt_listed.into_iter().find(|m| m.id == chosen);
+            let matched_effort = effort
+                .filter(|e| {
+                    listed
+                        .as_ref()
+                        .is_some_and(|m| m.efforts.iter().any(|x| x == e))
+                })
+                .map(str::to_string);
+            return Self::for_chatgpt(&data_dir, chosen, matched_effort, listed);
+        }
+
+        // 3. Fallback to Apple when neither Anthropic nor ChatGPT is configured.
+        if model.is_none() && keyed.is_none() {
+            if let Some(listed) = apples.into_iter().next() {
+                let effort = effort.filter(|effort| listed.efforts.iter().any(|e| e == effort));
+                return Ok(Provider {
+                    name: "apple".into(),
+                    base_url: String::new(),
+                    api_key: None,
+                    model: listed.id.clone(),
+                    effort: effort.map(str::to_string),
+                    listed: Some(listed),
+                });
+            }
+        }
+
+        // 4. Anthropic API key in vault.
+        let mut provider =
+            keyed.ok_or("Lockbook's agent needs an Anthropic API key or ChatGPT sign-in")?;
         if let Some(model) = model {
             provider.model = model.to_string();
         }
@@ -99,6 +195,7 @@ impl Provider {
         let offered: Vec<ModelInfo> = Self::keyed(lb)
             .into_iter()
             .flatten()
+            .chain(Self::chatgpt_models(lb).into_iter().flatten())
             .chain(apple::models())
             .collect();
         (!offered.is_empty()).then_some(offered)
@@ -189,7 +286,7 @@ impl Provider {
     }
 
     pub fn fetches(&self) -> bool {
-        apple::is(&self.model)
+        apple::is(&self.model) || self.name == chatgpt::PROVIDER_NAME
     }
 
     /// The model's context window in tokens.

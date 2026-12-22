@@ -1,8 +1,10 @@
 //! Request and completion types, and the wires that carry them: Anthropic
-//! messages, and Apple's models on the device and in Private Cloud Compute.
+//! messages, OpenAI Responses (ChatGPT OAuth), and Apple's models on the
+//! device and in Private Cloud Compute.
 
 pub mod anthropic;
 pub mod apple;
+pub mod openai;
 
 use std::time::Duration;
 
@@ -17,9 +19,12 @@ pub async fn complete(
     client: &reqwest::Client, provider: &Provider, req: &Request, deltas: &UnboundedSender<Piece>,
     asking: &UnboundedSender<apple::Asked>,
 ) -> Result<Completion, String> {
-    match apple::is(&provider.model) {
-        true => apple::complete(provider, req, deltas, asking).await,
-        false => anthropic::complete(client, provider, req, deltas).await,
+    if apple::is(&provider.model) {
+        apple::complete(provider, req, deltas, asking).await
+    } else if openai::is(provider) {
+        openai::complete(client, provider, req, deltas).await
+    } else {
+        anthropic::complete(client, provider, req, deltas).await
     }
 }
 
@@ -139,12 +144,35 @@ pub fn parse_args(text: &str) -> Value {
     }
 }
 
+pub(crate) enum SendError {
+    Status { status: reqwest::StatusCode, message: String },
+    Other(String),
+}
+
+impl SendError {
+    pub(crate) fn into_string(self) -> String {
+        match self {
+            Self::Status { message, .. } | Self::Other(message) => message,
+        }
+    }
+}
+
 /// Sends `body`, retrying rate limits, server errors, and a connection that
 /// failed before any answer a few times before the stream starts; a failed
 /// connection is not reused. Non-success responses surface their body.
 pub(crate) async fn send(
     client: &reqwest::Client, url: &str, headers: &[(&str, String)], body: &Value,
 ) -> Result<reqwest::Response, String> {
+    send_checked(client, url, headers, body)
+        .await
+        .map_err(SendError::into_string)
+}
+
+/// Like [`send`], preserving the HTTP status code on non-success responses so
+/// OAuth wires can detect `401 Unauthorized` cleanly and refresh once.
+pub(crate) async fn send_checked(
+    client: &reqwest::Client, url: &str, headers: &[(&str, String)], body: &Value,
+) -> Result<reqwest::Response, SendError> {
     let mut attempts = 0;
     loop {
         attempts += 1;
@@ -168,7 +196,7 @@ pub(crate) async fn send(
                     tokio::time::sleep(Duration::from_millis(500 * attempts as u64)).await;
                     continue;
                 }
-                return Err(unsent(err));
+                return Err(SendError::Other(unsent(err)));
             }
         };
         let status = resp.status();
@@ -186,7 +214,8 @@ pub(crate) async fn send(
             tokio::time::sleep(Duration::from_secs(wait)).await;
             continue;
         }
-        return Err(explain(status, &resp.text().await.unwrap_or_default()));
+        let message = explain(status, &resp.text().await.unwrap_or_default());
+        return Err(SendError::Status { status, message });
     }
 }
 

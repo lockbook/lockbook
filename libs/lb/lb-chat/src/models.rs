@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::chatgpt;
 use crate::provider::Provider;
 use crate::wire::{explain, unsent};
 
@@ -30,6 +31,19 @@ type Listed = (String, Option<String>, Vec<ModelInfo>);
 /// What each `(base_url, key)` asked about listed.
 static LISTED: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
 
+/// Drops cached model listings for a specific key/locator (e.g. on ChatGPT sign-in/out).
+pub fn clear_cache_for_key(key: &str) {
+    LISTED
+        .lock()
+        .unwrap()
+        .retain(|(_, cached_key, _)| cached_key.as_deref() != Some(key));
+}
+
+/// Drops cached model listings for a specific base URL.
+pub fn clear_cache_for_url(base_url: &str) {
+    LISTED.lock().unwrap().retain(|(url, _, _)| url != base_url);
+}
+
 /// Every model the provider lists, newest first. Asks the listing once a
 /// process; call from a plain thread.
 pub fn listed(provider: &Provider) -> Result<Vec<ModelInfo>, String> {
@@ -41,10 +55,40 @@ pub fn listed(provider: &Provider) -> Result<Vec<ModelInfo>, String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let models = rt.block_on(list(provider))?;
+    let models = if provider.name == chatgpt::PROVIDER_NAME {
+        rt.block_on(list_chatgpt(provider))?
+    } else {
+        rt.block_on(list(provider))?
+    };
     let listed = (provider.base_url.clone(), provider.api_key.clone(), models.clone());
     LISTED.lock().unwrap().push(listed);
     Ok(models)
+}
+
+async fn list_chatgpt(provider: &Provider) -> Result<Vec<ModelInfo>, String> {
+    let client = client()?;
+    if let Some(dir) = provider
+        .api_key
+        .as_deref()
+        .and_then(chatgpt::parse_store_locator)
+    {
+        return chatgpt::list_models(&client, &dir, None).await;
+    }
+    let token = provider
+        .api_key
+        .as_deref()
+        .ok_or_else(|| "sign in with ChatGPT to list models".to_string())?;
+    let resp = client
+        .get(format!("{}/models", provider.base_url.trim_end_matches('/')))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(unsent)?;
+    if !resp.status().is_success() {
+        return Err(explain(resp.status(), &resp.text().await.unwrap_or_default()));
+    }
+    let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(chatgpt::parse_models_response(&body))
 }
 
 fn client() -> Result<reqwest::Client, String> {
