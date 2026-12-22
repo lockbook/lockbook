@@ -39,11 +39,12 @@ pub struct ImageViewer {
     menu_open: bool,
 }
 
-/// What the viewer shows: an image file, or a note's diagram or formula,
-/// drawn from its source at the size it's shown so it stays sharp as it's
-/// zoomed.
+/// What the viewer shows: an image file, a local filesystem image, or a note's
+/// diagram or formula, drawn from its source at the size it's shown so it
+/// stays sharp as it's zoomed.
 enum Picture {
     File(Uuid),
+    LocalFile(std::path::PathBuf),
     Diagram(String),
     Formula(Formula),
 }
@@ -62,6 +63,10 @@ enum ImageCmd {
 impl ImageViewer {
     pub fn new(id: Uuid, images: ImageCache) -> Self {
         Self::of(Picture::File(id), images)
+    }
+
+    pub fn local_file(path: std::path::PathBuf, images: ImageCache) -> Self {
+        Self::of(Picture::LocalFile(path), images)
     }
 
     pub fn diagram(source: String, images: ImageCache) -> Self {
@@ -86,18 +91,19 @@ impl ImageViewer {
         }
     }
 
-    /// The image file shown, if it's a file.
+    /// The image file shown, if it's a vault file.
     pub fn file(&self) -> Option<Uuid> {
         match self.picture {
             Picture::File(id) => Some(id),
-            Picture::Diagram(_) | Picture::Formula(_) => None,
+            Picture::LocalFile(_) | Picture::Diagram(_) | Picture::Formula(_) => None,
         }
     }
 
-    /// The tab's name for a picture that isn't a file.
+    /// The tab's name for a picture that isn't a vault file.
     pub fn title(&self) -> &'static str {
         match self.picture {
             Picture::Formula(_) => "Formula",
+            Picture::LocalFile(_) => "Image",
             Picture::File(_) | Picture::Diagram(_) => "Diagram",
         }
     }
@@ -136,7 +142,7 @@ impl ImageViewer {
                         }
                         _ => None,
                     },
-                    Picture::File(_) => Some(texture_id),
+                    Picture::File(_) | Picture::LocalFile(_) => Some(texture_id),
                 };
                 if let Some(texture_id) = texture_id {
                     painter.add(RectShape::filled(rect, 0.0, Color32::WHITE).with_texture(
@@ -152,7 +158,7 @@ impl ImageViewer {
             }
             ImageState::Failed(ref msg) => {
                 let what = match self.picture {
-                    Picture::File(_) => "image",
+                    Picture::File(_) | Picture::LocalFile(_) => "image",
                     Picture::Diagram(_) => "diagram",
                     Picture::Formula(_) => "formula",
                 };
@@ -171,8 +177,12 @@ impl ImageViewer {
 
     /// Height over width, once the image has loaded.
     pub fn aspect(&self) -> Option<f32> {
-        let Picture::File(id) = &self.picture else { return None };
-        let state = self.images.get_or_load(&ImageKey::File(*id));
+        let key = match &self.picture {
+            Picture::File(id) => ImageKey::File(*id),
+            Picture::LocalFile(path) => ImageKey::LocalFile(path.clone()),
+            _ => return None,
+        };
+        let state = self.images.get_or_load(&key);
         let ImageState::Loaded(texture) = *state.lock().unwrap() else { return None };
         let [w, h] = self.images.texture_size(texture)?;
         Some(h as f32 / (w as f32).max(1.0))
@@ -180,8 +190,12 @@ impl ImageViewer {
 
     /// The image has loaded or failed to.
     pub fn settled(&self) -> bool {
-        let Picture::File(id) = &self.picture else { return true };
-        let state = self.images.get_or_load(&ImageKey::File(*id));
+        let key = match &self.picture {
+            Picture::File(id) => ImageKey::File(*id),
+            Picture::LocalFile(path) => ImageKey::LocalFile(path.clone()),
+            _ => return true,
+        };
+        let state = self.images.get_or_load(&key);
         let loading = matches!(*state.lock().unwrap(), ImageState::Loading);
         !loading
     }
@@ -193,6 +207,11 @@ impl ImageViewer {
         match &self.picture {
             Picture::File(id) => {
                 let state = self.images.get_or_load(&ImageKey::File(*id));
+                let state = state.lock().unwrap().deref().clone();
+                state
+            }
+            Picture::LocalFile(path) => {
+                let state = self.images.get_or_load(&ImageKey::LocalFile(path.clone()));
                 let state = state.lock().unwrap().deref().clone();
                 state
             }
@@ -213,7 +232,7 @@ impl ImageViewer {
     /// a diagram's points.
     fn natural_size(&self, ui: &egui::Ui, texture_id: egui::TextureId) -> Vec2 {
         match &self.picture {
-            Picture::File(_) => {
+            Picture::File(_) | Picture::LocalFile(_) => {
                 let [w, h] = ui.ctx().tex_manager().read().meta(texture_id).unwrap().size;
                 Vec2::new(w as f32, h as f32)
             }
@@ -230,7 +249,7 @@ impl ImageViewer {
 
     fn back_label(&self) -> &'static str {
         match self.picture {
-            Picture::File(_) => "Back to image",
+            Picture::File(_) | Picture::LocalFile(_) => "Back to image",
             Picture::Diagram(_) => "Back to diagram",
             Picture::Formula(_) => "Back to formula",
         }
@@ -254,7 +273,7 @@ impl ImageViewer {
     fn image_rect(&self, available: Rect, image_size: Vec2) -> Rect {
         let (room, cap) = match self.picture {
             Picture::Formula(_) => (available.shrink(Space::Xl.pts()), f32::INFINITY),
-            Picture::File(_) | Picture::Diagram(_) => (available, 1.0),
+            Picture::File(_) | Picture::LocalFile(_) | Picture::Diagram(_) => (available, 1.0),
         };
         let scale = (room.width() / image_size.x)
             .min(room.height() / image_size.y)
@@ -423,6 +442,10 @@ impl ImageViewer {
     pub fn copy_image(&self, ctx: &egui::Context) {
         let id = match &self.picture {
             Picture::File(id) => *id,
+            Picture::LocalFile(path) => {
+                self.images.copy_image(&ImageKey::LocalFile(path.clone()));
+                return;
+            }
             Picture::Diagram(source) => {
                 if let Some(image) = DiagramCache::of(ctx).image(source) {
                     ctx.copy_image(image);

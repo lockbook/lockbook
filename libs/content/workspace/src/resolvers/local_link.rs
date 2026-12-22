@@ -60,6 +60,12 @@ impl LineRange {
             _ => format!("#L{}", self.start),
         }
     }
+
+    /// Converts to a 1-based half-open range suitable for [`crate::tab::Fragment::Lines`].
+    pub fn to_line_range(self) -> std::ops::Range<usize> {
+        let end_inclusive = self.end.unwrap_or(self.start);
+        self.start..end_inclusive.saturating_add(1)
+    }
 }
 
 /// A resolved host-filesystem link target.
@@ -105,6 +111,31 @@ pub struct LocalFileSheet {
 
 const PENDING_SHEETS_KEY: &str = "pending_local_file_sheets";
 const ACTIVE_SHEETS_KEY: &str = "active_local_file_sheets";
+const PENDING_OPEN_LOCAL_KEY: &str = "pending_open_local_files";
+
+/// Enqueue a local-file open request for `Workspace::show_open_tab` to route
+/// (in-app Lockbook tab when enabled and supported, else OS handoff / calm sheet).
+pub fn push_open_local_file(ctx: &egui::Context, target: LocalFileTarget) {
+    ctx.memory_mut(|m| {
+        let mut reqs: Vec<LocalFileTarget> = m
+            .data
+            .get_temp(egui::Id::unique(PENDING_OPEN_LOCAL_KEY))
+            .unwrap_or_default();
+        reqs.push(target);
+        m.data
+            .insert_temp(egui::Id::unique(PENDING_OPEN_LOCAL_KEY), reqs);
+    });
+    ctx.request_repaint();
+}
+
+/// Drain newly requested local-file opens for the workspace.
+pub(crate) fn pop_pending_open_local_files(ctx: &egui::Context) -> Vec<LocalFileTarget> {
+    ctx.memory_mut(|m| {
+        m.data
+            .remove_temp::<Vec<LocalFileTarget>>(egui::Id::unique(PENDING_OPEN_LOCAL_KEY))
+            .unwrap_or_default()
+    })
+}
 
 /// Enqueue a local-file sheet to be picked up by `Workspace::show_open_tab`.
 pub fn push_local_file_sheet(ctx: &egui::Context, sheet: LocalFileSheet) {
@@ -390,6 +421,219 @@ impl LinkResolver for ThreadLinkResolver {
     fn wikilink_placement(&self, title: &str) -> Option<(Uuid, Vec<String>)> {
         self.base().wikilink_placement(title)
     }
+}
+
+/// Link resolver for an external local markdown file opened directly in a Lockbook tab.
+///
+/// Resolves relative links (e.g. `./spec.md`, `../README.md#L10-L20`, `docs/guide.md`)
+/// against `parent_dir`, while still letting `lb://` / vault links open inside Lockbook
+/// and `https://` links open externally.
+#[derive(Clone)]
+pub struct LocalFileLinkResolver {
+    parent_dir: PathBuf,
+    files: Option<Arc<RwLock<FileCache>>>,
+}
+
+impl LocalFileLinkResolver {
+    pub fn new(parent_dir: impl Into<PathBuf>) -> Self {
+        Self { parent_dir: parent_dir.into(), files: None }
+    }
+
+    pub fn with_files(parent_dir: impl Into<PathBuf>, files: Arc<RwLock<FileCache>>) -> Self {
+        Self { parent_dir: parent_dir.into(), files: Some(files) }
+    }
+
+    pub fn parent_dir(&self) -> &Path {
+        &self.parent_dir
+    }
+
+    fn resolve_relative_local(&self, url: &str) -> Option<LocalFileTarget> {
+        let url = url.trim();
+        if url.is_empty() || url.starts_with('#') || is_non_file_scheme(url) {
+            return None;
+        }
+        let parent_str = normalize_host_path(&self.parent_dir.to_string_lossy());
+        let ctx = ThreadLinkContext {
+            cwd: is_valid_host_cwd(&parent_str).then_some(parent_str.clone()),
+            is_host_here: IS_DESKTOP_PLATFORM,
+            ..Default::default()
+        };
+
+        // `file://` URLs and host absolute paths use the standard parser.
+        if strip_file_scheme(url).is_some() || starts_like_absolute_or_home(url) {
+            let parsed = parse_local_ref(url, &ctx)?;
+            return Some(build_local_target(parsed, &ctx));
+        }
+
+        // Relative path inside a local markdown document: join directly onto `parent_dir`.
+        let (raw_path, fragment) = split_hash(url);
+        let mut line_range = fragment.and_then(parse_hash_line_range);
+        let decoded = decode_lossy(raw_path);
+        let path = if line_range.is_none() {
+            let (stripped, lr) = strip_colon_line_range(&decoded);
+            line_range = lr;
+            stripped.to_string()
+        } else {
+            decoded
+        };
+        if path.is_empty() {
+            return None;
+        }
+        let is_dir = path.ends_with('/') || path.ends_with('\\');
+        let host_path = if parent_str.is_empty() {
+            normalize_host_path(&path)
+        } else {
+            join_and_normalize(&parent_str, &path)
+        };
+        let rel_path = path_under_prefix(&host_path, &parent_str).map(str::to_string);
+        let display_path = rel_path.clone().unwrap_or_else(|| host_path.clone());
+        Some(LocalFileTarget {
+            display_path,
+            host_path,
+            rel_path,
+            line_range,
+            is_host_here: IS_DESKTOP_PLATFORM,
+            host_device: None,
+            github_url: None,
+            repo_root: None,
+            is_dir,
+        })
+    }
+}
+
+impl LinkResolver for LocalFileLinkResolver {
+    fn resolve_link(&self, url: &str) -> Option<ResolvedLink> {
+        let url = url.trim();
+        if url.is_empty() || url.starts_with('#') {
+            return None;
+        }
+        if let Some(files_arc) = &self.files {
+            let files = files_arc.read().unwrap();
+            if let Some(id) = crate::file_cache::link_id(url) {
+                if files.get_by_id(id).is_some_and(|f| f.is_document()) {
+                    return Some(ResolvedLink::File(id));
+                }
+            }
+            if let Some((id, _)) = recover_vault_file_url(&files, url, Uuid::nil()) {
+                return Some(ResolvedLink::File(id));
+            }
+        }
+        if web_link(url) {
+            return Some(ResolvedLink::External(url.to_string()));
+        }
+        self.resolve_relative_local(url)
+            .map(ResolvedLink::LocalFile)
+    }
+
+    fn resolve_wikilink(&self, _title: &str) -> Option<Uuid> {
+        None
+    }
+
+    fn link_state(&self, url: &str) -> LinkState {
+        let url = url.trim();
+        if url.starts_with('#') || self.resolve_link(url).is_some() {
+            LinkState::Normal
+        } else {
+            LinkState::Broken { message: format!("Cannot resolve link: {url}") }
+        }
+    }
+
+    fn wikilink_state(&self, _title: &str) -> LinkState {
+        LinkState::Normal
+    }
+}
+
+/// Pure extension check for local image files opened in Lockbook's [`crate::tab::image_viewer::ImageViewer`].
+pub fn is_local_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    lower == "svg" || crate::tab::image_viewer::is_supported_image_fmt(&lower)
+}
+
+/// Pure extension check for local PDF files opened in Lockbook's [`crate::tab::pdf_viewer::PdfViewer`].
+pub fn is_local_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// Pure extension check for local Markdown files.
+pub fn is_local_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
+/// Pure path classification for code, config, and plain-text files that render cleanly in
+/// Lockbook's read-only text/code editor without mangling source syntax.
+pub fn is_local_text_or_code_path(path: &Path) -> bool {
+    if is_local_markdown_path(path) {
+        return true;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if crate::syntax::Lang::from_extension(&lower).is_some() {
+            return true;
+        }
+        const TEXT_AND_CODE_EXTS: &[&str] = &[
+            "rs", "swift", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "c", "h", "cc",
+            "cpp", "cxx", "hpp", "m", "mm", "java", "kt", "kts", "rb", "php", "cs", "zig", "lua",
+            "r", "scala", "ex", "exs", "erl", "hs", "ml", "mli", "clj", "el", "vim", "toml",
+            "yaml", "yml", "json", "jsonc", "jsonl", "xml", "plist", "ini", "cfg", "conf", "env",
+            "properties", "patch", "diff", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd",
+            "txt", "text", "log", "csv", "tsv", "sql", "graphql", "gql", "proto", "css", "scss",
+            "sass", "less", "html", "htm", "xhtml", "vue", "svelte", "astro", "tex", "rst",
+            "adoc", "org", "nix", "tf", "hcl", "cmake", "gradle", "lock",
+        ];
+        return TEXT_AND_CODE_EXTS.contains(&lower.as_str());
+    }
+    // Dotfiles (`.gitignore`, `.env`, `.zshrc`) and known extensionless files (`Makefile`, `README`).
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    const KNOWN_DOTFILES: &[&str] = &[
+        ".gitignore",
+        ".gitattributes",
+        ".gitmodules",
+        ".editorconfig",
+        ".env",
+        ".npmrc",
+        ".prettierrc",
+        ".eslintrc",
+        ".bashrc",
+        ".zshrc",
+        ".profile",
+        ".dockerignore",
+    ];
+    if KNOWN_DOTFILES
+        .iter()
+        .any(|d| name.eq_ignore_ascii_case(d))
+    {
+        return true;
+    }
+    KNOWN_EXTENSIONLESS_FILES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Returns `true` when `path` can open directly in a read-only Lockbook tab (Markdown, code,
+/// plain text, image/SVG, or PDF), and `false` for directories and unsupported binaries (e.g.
+/// `.mp4`, `.zip`, `.dmg`).
+///
+/// Pure classification (performs no filesystem IO) so it is safe to call on the UI thread.
+pub fn can_open_in_lockbook_tab(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.ends_with('/') || raw.ends_with('\\') {
+        return false;
+    }
+    is_local_image_path(path) || is_local_pdf_path(path) || is_local_text_or_code_path(path)
+}
+
+/// Whether `target` can open directly in a Lockbook tab (not a directory and a supported type).
+pub fn can_open_target_in_lockbook_tab(target: &LocalFileTarget) -> bool {
+    !target.is_dir && can_open_in_lockbook_tab(Path::new(&target.host_path))
 }
 
 /// Result of parsing a local-file reference before wrapping into [`LocalFileTarget`].
@@ -887,12 +1131,12 @@ fn spawn_os_open(path: &Path, is_dir: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Entry point called when the user clicks a `ResolvedLink::LocalFile`.
+/// Hands off `target` to the OS / configured external editor off the UI thread.
 ///
-/// Never performs filesystem IO on the UI thread: on host desktop, hands off on a background
-/// thread and shows the calm fallback sheet if the file no longer exists on disk; on non-host
-/// devices and mobile, immediately opens the calm fallback sheet.
-pub fn open_local_file(target: LocalFileTarget, ctx: &egui::Context) {
+/// On host desktop, opens existing files/dirs on a background thread and shows the calm fallback
+/// sheet if missing on disk; on non-host devices and mobile, immediately opens the calm fallback
+/// sheet.
+pub fn handoff_local_file_to_os(target: LocalFileTarget, ctx: &egui::Context) {
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     if target.is_host_here {
         let ctx = ctx.clone();
@@ -905,6 +1149,16 @@ pub fn open_local_file(target: LocalFileTarget, ctx: &egui::Context) {
     }
 
     push_local_file_sheet(ctx, LocalFileSheet { target, missing_on_host: false });
+}
+
+/// Entry point called when the user clicks a `ResolvedLink::LocalFile`.
+///
+/// Enqueues the target for `Workspace::show_open_tab`, which either opens it directly inside a
+/// read-only Lockbook tab (when `Workspace::prefer_in_app_local_files` is enabled and the file
+/// type is supported) or hands off cleanly to the OS via [`handoff_local_file_to_os`]. Never
+/// performs filesystem IO on the UI thread.
+pub fn open_local_file(target: LocalFileTarget, ctx: &egui::Context) {
+    push_open_local_file(ctx, target);
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,6 +1375,23 @@ fn looks_like_host_absolute_path(
     false
 }
 
+const KNOWN_EXTENSIONLESS_FILES: &[&str] = &[
+    "Makefile",
+    "Dockerfile",
+    "Justfile",
+    "Gemfile",
+    "Rakefile",
+    "Procfile",
+    "Vagrantfile",
+    "Brewfile",
+    "LICENSE",
+    "README",
+    "CHANGELOG",
+    "AUTHORS",
+    "NOTICE",
+    "CODEOWNERS",
+];
+
 fn looks_like_repo_relative_path(path: &str, has_line_anchor: bool) -> bool {
     if has_line_anchor {
         return true;
@@ -1140,23 +1411,7 @@ fn looks_like_repo_relative_path(path: &str, has_line_anchor: bool) -> bool {
             return true;
         }
     }
-    const KNOWN_EXTENSIONLESS: &[&str] = &[
-        "Makefile",
-        "Dockerfile",
-        "Justfile",
-        "Gemfile",
-        "Rakefile",
-        "Procfile",
-        "Vagrantfile",
-        "Brewfile",
-        "LICENSE",
-        "README",
-        "CHANGELOG",
-        "AUTHORS",
-        "NOTICE",
-        "CODEOWNERS",
-    ];
-    KNOWN_EXTENSIONLESS
+    KNOWN_EXTENSIONLESS_FILES
         .iter()
         .any(|name| path.eq_ignore_ascii_case(name))
 }
@@ -1298,8 +1553,8 @@ fn compute_rel_path(host_path: &str, ctx: &ThreadLinkContext) -> Option<String> 
     None
 }
 
-#[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
-fn expand_tilde(path: &str) -> PathBuf {
+pub(crate) fn expand_tilde(path: &str) -> PathBuf {
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     if let Some(rest) = path.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             return PathBuf::from(home).join(rest);
@@ -1742,5 +1997,89 @@ mod tests {
             resolver.link_state("file:///Users/travis/Desktop/demo.mp4"),
             LinkState::Normal
         ));
+    }
+
+    #[test]
+    fn local_file_link_resolver_resolves_relative_vault_and_web_links() {
+        let files = cache(tree("travis", &["/notes/index.md"]));
+        let note_id = at(&files, "/notes/index.md");
+        let resolver = LocalFileLinkResolver::with_files(
+            "/Users/travis/Code/foundry/docs",
+            Arc::new(RwLock::new(files)),
+        );
+
+        // Relative sibling file
+        let Some(ResolvedLink::LocalFile(spec)) = resolver.resolve_link("./spec.md") else {
+            panic!("expected LocalFile for ./spec.md");
+        };
+        assert_eq!(spec.host_path, "/Users/travis/Code/foundry/docs/spec.md");
+        assert_eq!(spec.display_path, "spec.md");
+        assert_eq!(spec.line_range, None);
+        assert!(matches!(resolver.link_state("./spec.md"), LinkState::Normal));
+
+        // Parent-relative file with `#L10-L20`
+        let Some(ResolvedLink::LocalFile(readme)) = resolver.resolve_link("../README.md#L10-L20")
+        else {
+            panic!("expected LocalFile for ../README.md#L10-L20");
+        };
+        assert_eq!(readme.host_path, "/Users/travis/Code/foundry/README.md");
+        assert_eq!(readme.line_range, Some(LineRange { start: 10, end: Some(20) }));
+
+        // Percent-encoded relative filename with `:line`
+        let Some(ResolvedLink::LocalFile(spaced)) = resolver.resolve_link("My%20Guide.md:42")
+        else {
+            panic!("expected LocalFile for My%20Guide.md:42");
+        };
+        assert_eq!(spaced.host_path, "/Users/travis/Code/foundry/docs/My Guide.md");
+        assert_eq!(spaced.line_range, Some(LineRange { start: 42, end: None }));
+
+        // Lockbook vault link still opens in Lockbook
+        assert_eq!(
+            resolver.resolve_link(&format!("lb://{note_id}")),
+            Some(ResolvedLink::File(note_id))
+        );
+
+        // Web link opens externally
+        assert_eq!(
+            resolver.resolve_link("https://lockbook.net"),
+            Some(ResolvedLink::External("https://lockbook.net".into()))
+        );
+
+        // Same-document heading anchors are not flagged broken
+        assert!(matches!(resolver.link_state("#overview"), LinkState::Normal));
+    }
+
+    #[test]
+    fn can_open_in_lockbook_tab_classifies_files_and_dirs() {
+        for supported in [
+            "/Users/travis/Code/foundry/src/button.rs",
+            "/Users/travis/Code/foundry/AGENTS.md",
+            "/Users/travis/Code/foundry/notes.markdown",
+            "/Users/travis/Code/foundry/App.swift",
+            "/Users/travis/Code/foundry/Cargo.toml",
+            "/Users/travis/Code/foundry/package.json",
+            "/Users/travis/Code/foundry/fix.patch",
+            "/Users/travis/Desktop/shot.png",
+            "/Users/travis/Desktop/logo.svg",
+            "/Users/travis/Desktop/paper.pdf",
+            "/Users/travis/Code/foundry/Makefile",
+            "/Users/travis/Code/foundry/.gitignore",
+        ] {
+            assert!(can_open_in_lockbook_tab(Path::new(supported)), "expected true: {supported}");
+        }
+
+        for handoff_only in [
+            "/Users/travis/Desktop/design-language.mp4",
+            "/Users/travis/Downloads/archive.zip",
+            "/Users/travis/Downloads/Lockbook.dmg",
+            "/Users/travis/Code/foundry/",
+            "/Users/travis/Code/foundry",
+            "",
+        ] {
+            assert!(
+                !can_open_in_lockbook_tab(Path::new(handoff_only)),
+                "expected false: {handoff_only}"
+            );
+        }
     }
 }

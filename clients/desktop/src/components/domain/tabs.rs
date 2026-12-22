@@ -559,6 +559,11 @@ pub fn tab_label(files: &FileCache, dest: &Destination) -> String {
         }
         Destination::Diagram(_) => "Diagram".into(),
         Destination::Formula(_) => "Formula".into(),
+        Destination::LocalFile(path) => path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.to_string_lossy().into_owned()),
     }
 }
 
@@ -718,6 +723,7 @@ fn tab_tooltip(files: &FileCache, dest: &Destination, title: &str) -> String {
             }
             title.to_string()
         }
+        Destination::LocalFile(path) => format!("{title}\n{}", path.display()),
         _ => title.to_string(),
     }
 }

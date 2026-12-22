@@ -1,6 +1,7 @@
 //! A tab's content, built from a bundle of resources rather than the
 //! workspace, so a tab can exist without one.
 
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use egui::{Context, Id};
@@ -16,6 +17,9 @@ use crate::mind_map::show::MindMap;
 use crate::open_guard::OpenGuard;
 use crate::resolvers::FileCacheLinkResolver;
 use crate::resolvers::image_embed::ImageEmbedResolver;
+use crate::resolvers::local_link::{
+    LocalFileLinkResolver, is_local_image_path, is_local_markdown_path, is_local_pdf_path,
+};
 use crate::search::Search;
 use crate::show::DocType;
 use crate::space_inspector::show::SpaceInspector;
@@ -111,6 +115,48 @@ impl TabResources {
         Ok(Doc { name, hmac, bytes })
     }
 
+    /// Reads an external local file from disk off the vault.
+    pub fn load_local(&self, path: &Path) -> Result<Doc, TabFailure> {
+        Self::load_local_file(path)
+    }
+
+    /// Reads an external local file from the host filesystem into a [`Doc`],
+    /// returning a calm [`TabFailure`] when missing, unreadable, or a directory.
+    pub fn load_local_file(path: &Path) -> Result<Doc, TabFailure> {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = path;
+            Err(TabFailure::SimpleMisc("Local files are unavailable on this platform".into()))
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let meta = std::fs::metadata(path).map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => {
+                    TabFailure::SimpleMisc(format!("File not found: {}", path.display()))
+                }
+                std::io::ErrorKind::PermissionDenied => {
+                    TabFailure::SimpleMisc(format!("Permission denied: {}", path.display()))
+                }
+                _ => TabFailure::SimpleMisc(format!("Could not read {}: {err}", path.display())),
+            })?;
+            if meta.is_dir() {
+                return Err(TabFailure::SimpleMisc(format!(
+                    "Cannot open directory in a tab: {}",
+                    path.display()
+                )));
+            }
+            let bytes = std::fs::read(path).map_err(|err| {
+                TabFailure::SimpleMisc(format!("Could not read {}: {err}", path.display()))
+            })?;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            Ok(Doc { name, hmac: None, bytes })
+        }
+    }
+
     /// Whether `id` opens without its bytes.
     pub fn is_image(&self, id: Uuid) -> bool {
         let files = self.files.read().unwrap();
@@ -157,6 +203,9 @@ impl TabContent {
                     formula.clone(),
                     res.images.clone(),
                 )));
+            }
+            Destination::LocalFile(path) => {
+                return Self::open_local_file(path, doc, res, salt);
             }
         };
         if doc.is_none() && res.is_image(id) {
@@ -241,6 +290,68 @@ impl TabContent {
         content
     }
 
+    /// Opens an external local file read-only inside Lockbook's image, PDF, or
+    /// markdown/code viewer without writing anything into vault sync.
+    fn open_local_file(
+        path: &Path, doc: Option<Doc>, res: &TabResources, salt: Id,
+    ) -> Result<TabContent, TabFailure> {
+        if is_local_image_path(path) {
+            return Ok(TabContent::Image(ImageViewer::local_file(
+                path.to_path_buf(),
+                res.images.clone(),
+            )));
+        }
+
+        let doc = match doc {
+            Some(doc) => doc,
+            None => res.load_local(path)?,
+        };
+
+        if is_local_pdf_path(path) {
+            let mut pdf = PdfViewer::new(Uuid::nil(), doc.bytes, &res.ctx);
+            pdf.salt = salt;
+            return Ok(TabContent::Pdf(pdf));
+        }
+
+        if !is_text(&doc.bytes) {
+            return Err(TabFailure::SimpleMisc(format!(
+                "Cannot open binary file in Lockbook: {}",
+                doc.name
+            )));
+        }
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let parent_dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let resolver = LocalFileLinkResolver::with_files(parent_dir, Arc::clone(&res.files));
+        let mut md = Markdown::new(
+            &String::from_utf8_lossy(&doc.bytes),
+            Uuid::nil(),
+            None,
+            MdResources {
+                ctx: res.ctx.clone(),
+                previews: res.previews.clone(),
+                core: res.core.clone(),
+                persistence: res.persistence.clone(),
+                link_resolver: Box::new(resolver),
+                files: Arc::clone(&res.files),
+                embeds: Box::new(()),
+            },
+            MdConfig { readonly: true, ext },
+        );
+        md.set_salt(salt);
+        if is_local_markdown_path(path) {
+            md.edit.renderer.tab_embeds.res = Some(res.clone());
+        }
+        Ok(TabContent::Markdown(md))
+    }
+
     /// Takes a newer version of the document in place, keeping what's open
     /// and its unsaved edits; false when the content has to be rebuilt.
     pub fn reload(&mut self, hmac: Option<DocumentHmac>, bytes: &[u8]) -> bool {
@@ -260,5 +371,144 @@ impl TabContent {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod local_file_tab_tests {
+    use super::*;
+    use crate::file_cache::ResolvedLink;
+    use crate::resolvers::local_link::LineRange;
+    use crate::tab::markdown_editor::{Syntax, View, line_range_to_bytes};
+    use crate::tab::{ContentState, Reveal, Tab, TabBacking};
+    use crate::task_manager::TaskManager;
+    use lb_rs::model::account::Account;
+
+    fn test_resources() -> TabResources {
+        let ctx = egui::Context::default();
+        let core = crate::test_utils::in_memory_core();
+        let files = Arc::new(RwLock::new(FileCache::empty()));
+        let persistence = WsPersistentStore::new(false, std::path::PathBuf::new(), false);
+        let http = crate::egress::http_client();
+        let previews = LinkPreviews::new(ctx.clone(), http.clone(), persistence.clone());
+        let images =
+            ImageCache::new(ctx.clone(), http, core.clone(), Arc::clone(&files), persistence.clone());
+        let guard = Arc::new(OpenGuard::new(Path::new("/tmp"), false, None));
+        let account = Account::new("tester".into(), "http://localhost".into());
+        TabResources {
+            ctx,
+            core,
+            files,
+            images,
+            previews,
+            persistence,
+            account,
+            guard,
+            watched: false,
+        }
+    }
+
+    #[test]
+    fn opens_local_rs_and_md_files_into_tabs() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lb_local_file_tabs_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rs_path = dir.join("button.rs");
+        let mut rs_src = String::new();
+        for i in 1..=25 {
+            rs_src.push_str(&format!("// line {i}: # not a heading, *ptr not italic\n"));
+        }
+        std::fs::write(&rs_path, &rs_src).unwrap();
+
+        let md_path = dir.join("AGENTS.md");
+        let spec_path = dir.join("spec.md");
+        std::fs::write(&md_path, "# Foundry\n\nSee [spec](./spec.md#L3-L5).\n").unwrap();
+        std::fs::write(&spec_path, "# Spec\n").unwrap();
+
+        let bin_path = dir.join("video.mp4");
+        std::fs::write(&bin_path, [0u8, 0, 0, 24, b'f', b't', b'y', b'p', 0, 0]).unwrap();
+
+        let res = test_resources();
+        let tasks = TaskManager::new(res.core.clone(), res.ctx.clone());
+
+        // 1. Open `.rs` file -> read-only source/code view (never parsed as markdown).
+        let rs_dest = Destination::LocalFile(rs_path.clone());
+        let rs_content = TabContent::open(&rs_dest, None, &res, Id::unique("rs"), false).unwrap();
+        let mut rs_tab = Tab::new(rs_dest, ContentState::Open(rs_content), Id::unique("rs"), false);
+        assert_eq!(rs_tab.id(), None);
+        assert!(rs_tab.read_only);
+        assert!(!rs_tab.is_dirty(&tasks));
+        assert_eq!(
+            rs_tab.backing,
+            TabBacking::LocalFile { path: rs_path.clone(), writable: false }
+        );
+        {
+            let md = rs_tab.markdown_mut().expect("rs opens in text/code editor");
+            assert!(md.edit.renderer.readonly);
+            assert_eq!(md.edit.renderer.view, View::Source);
+            assert!(matches!(md.edit.renderer.kind, Syntax::Code(_)));
+            assert!(md.edit.renderer.buffer.current.text.contains("# not a heading, *ptr"));
+
+            // Verify Fragment::Lines(10..21) byte conversion and reveal.
+            let bytes = line_range_to_bytes(&rs_src, 10..21).unwrap();
+            let slice = &rs_src[bytes];
+            assert!(slice.starts_with("// line 10:"));
+            assert!(slice.contains("// line 20:"));
+            assert!(!slice.contains("// line 21:"));
+
+            md.initialized = true;
+        }
+        let reveal = Reveal { fragment: Some(Fragment::Lines(10..21)), flash: true };
+        match &mut rs_tab.content {
+            ContentState::Open(c) => assert!(c.reveal(&reveal)),
+            _ => panic!("expected open rs tab"),
+        }
+
+        // 2. Open `.md` file -> read-only markdown view with LocalFileLinkResolver.
+        let md_dest = Destination::LocalFile(md_path.clone());
+        let md_content = TabContent::open(&md_dest, None, &res, Id::unique("md"), false).unwrap();
+        let md_tab = Tab::new(md_dest, ContentState::Open(md_content), Id::unique("md"), false);
+        let md = md_tab.markdown().expect("md opens in markdown editor");
+        assert!(md.edit.renderer.readonly);
+        assert_eq!(md.edit.renderer.kind, Syntax::Markdown);
+        assert_eq!(md.edit.renderer.view, View::Rendered);
+        let Some(ResolvedLink::LocalFile(target)) = md.edit.renderer.resolve_link("./spec.md#L3-L5")
+        else {
+            panic!("expected relative link inside local md to resolve as LocalFile");
+        };
+        assert_eq!(
+            Path::new(&target.host_path),
+            dir.join("spec.md").as_path()
+        );
+        assert_eq!(target.line_range, Some(LineRange { start: 3, end: Some(5) }));
+
+        // 3. Open image path -> ImageViewer (asynchronous via ImageCache).
+        let img_dest = Destination::LocalFile(dir.join("diagram.png"));
+        let img_content =
+            TabContent::open(&img_dest, None, &res, Id::unique("img"), false).unwrap();
+        assert!(matches!(img_content, TabContent::Image(_)));
+
+        // 4. Missing file, directory, and unsupported binary fail calmly without panicking.
+        let missing = Destination::LocalFile(dir.join("does-not-exist.rs"));
+        assert!(matches!(
+            TabContent::open(&missing, None, &res, Id::unique("missing"), false),
+            Err(TabFailure::SimpleMisc(_))
+        ));
+        let dir_dest = Destination::LocalFile(dir.clone());
+        assert!(matches!(
+            TabContent::open(&dir_dest, None, &res, Id::unique("dir"), false),
+            Err(TabFailure::SimpleMisc(_))
+        ));
+        let bin_dest = Destination::LocalFile(bin_path);
+        assert!(matches!(
+            TabContent::open(&bin_dest, None, &res, Id::unique("bin"), false),
+            Err(TabFailure::SimpleMisc(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

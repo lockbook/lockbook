@@ -1987,8 +1987,8 @@ impl Editor {
                 self.edit.renderer.front_matter_collapsed =
                     self.persistence.get_markdown().front_matter_collapsed;
             }
-            // persistence: read on first frame; an embed keeps none
-            if !self.initialized && !self.embedded {
+            // persistence: read on first frame; an embed or non-vault doc keeps none
+            if !self.initialized && !self.embedded && !self.edit.file_id.is_nil() {
                 let persisted = self
                     .persistence
                     .get_markdown()
@@ -2147,7 +2147,7 @@ impl Editor {
         // against stored state rather than a within-frame change.
         let mut persistence_updated = false;
         let current_selection = self.edit.renderer.buffer.current.selection;
-        if !self.embedded {
+        if !self.embedded && !self.edit.file_id.is_nil() {
             let mut persistence = self.persistence.data.write().unwrap();
             let entry = persistence
                 .markdown
@@ -2170,6 +2170,7 @@ impl Editor {
             if unprocessed_scroll.elapsed() > Duration::from_millis(100)
                 && editor_shown
                 && !self.embedded
+                && !self.edit.file_id.is_nil()
             {
                 let arena = Arena::new();
                 let root = self.edit.renderer.reparse(&arena);
@@ -3057,6 +3058,18 @@ impl Editor {
         self.heading_flash = Some((range, web_time::Instant::now()));
     }
 
+    /// Lands on the 1-based half-open line range `lines` (e.g. `10..21` for
+    /// lines 10 through 20 inclusive), scrolling to the first line and
+    /// flashing the full range.
+    pub fn open_at_lines(&mut self, lines: std::ops::Range<usize>) {
+        let Some(byte_range) = line_range_to_bytes(&self.edit.renderer.buffer.current.text, lines)
+        else {
+            self.open_at_top();
+            return;
+        };
+        self.open_at_text(byte_range);
+    }
+
     /// The software keyboard is on screen: editing on touch, with no
     /// hardware keyboard keeping it away.
     fn keyboard_shown(&self) -> bool {
@@ -3608,6 +3621,54 @@ impl Editor {
     }
 }
 
+/// Converts a 1-based half-open line range (`10..21` = lines 10 through 20
+/// inclusive; degenerate `10..10` treats line 10 as a single line) into a
+/// byte range within `text`. Returns `None` for empty text.
+pub(crate) fn line_range_to_bytes(
+    text: &str, lines: std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    if text.is_empty() {
+        return None;
+    }
+    let start_line = lines.start.max(1);
+    let end_line_inclusive = lines.end.saturating_sub(1).max(start_line);
+
+    let mut line_num = 1usize;
+    let mut line_start = 0usize;
+    let mut range_start = None;
+    let mut range_end = None;
+
+    for (idx, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            let content_end =
+                if idx > line_start && text.as_bytes()[idx - 1] == b'\r' { idx - 1 } else { idx };
+            if line_num == start_line {
+                range_start = Some(line_start);
+            }
+            if line_num == end_line_inclusive {
+                range_end = Some(content_end);
+                break;
+            }
+            line_num += 1;
+            line_start = idx + 1;
+        }
+    }
+
+    // Handle the final line (or a document without a trailing newline).
+    let last_content_end = if text.len() > line_start && text.as_bytes()[text.len() - 1] == b'\r' {
+        text.len() - 1
+    } else {
+        text.len()
+    };
+    if range_start.is_none() {
+        // Requested start line is past EOF — clamp to the final line.
+        range_start = Some(line_start.min(text.len()));
+    }
+    let start = range_start?;
+    let end = range_end.unwrap_or(last_content_end).max(start);
+    Some(start..end)
+}
+
 /// How long a heading landed on stays washed.
 const HEADING_FLASH_SECS: f32 = 0.9;
 
@@ -3621,7 +3682,7 @@ pub enum Syntax {
 
 impl Syntax {
     pub fn from_ext(ext: &str) -> Self {
-        if ext.eq_ignore_ascii_case("md") {
+        if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
             Self::Markdown
         } else {
             crate::syntax::Lang::from_extension(ext).map_or(Self::Plain, Self::Code)

@@ -45,21 +45,25 @@ pub enum Destination {
     Diagram(String),
     /// A note's formula, in the image viewer.
     Formula(crate::widgets::math::Formula),
+    /// An external local file on the host filesystem, opened read-only in a tab.
+    LocalFile(PathBuf),
 }
 
 impl Destination {
     pub fn id(&self) -> Uuid {
         match self {
             Self::File(id) | Self::MindMap(id) | Self::SpaceInspector(id) => *id,
-            Self::Search(_) | Self::Diagram(_) | Self::Formula(_) => Uuid::nil(),
+            Self::Search(_) | Self::Diagram(_) | Self::Formula(_) | Self::LocalFile(_) => {
+                Uuid::nil()
+            }
         }
     }
 
-    /// Underlying file id, if any (e.g. `None` for search).
+    /// Underlying file id, if any (e.g. `None` for search or local files).
     pub fn backing_file(&self) -> Option<Uuid> {
         match self {
             Self::File(id) | Self::MindMap(id) | Self::SpaceInspector(id) => Some(*id),
-            Self::Search(_) | Self::Diagram(_) | Self::Formula(_) => None,
+            Self::Search(_) | Self::Diagram(_) | Self::Formula(_) | Self::LocalFile(_) => None,
         }
     }
 
@@ -72,6 +76,7 @@ impl Destination {
             Self::SpaceInspector(_) => 3,
             Self::Diagram(_) => 4,
             Self::Formula(_) => 5,
+            Self::LocalFile(_) => 6,
         }
     }
 }
@@ -119,11 +124,14 @@ pub enum Fragment {
     Text(std::ops::Range<usize>),
     /// Text selected: a search hit, a placeholder to type over.
     Selection(std::ops::Range<usize>),
+    /// 1-based half-open line range (`10..11` for `#L10`, `10..21` for `#L10-L20`).
+    Lines(std::ops::Range<usize>),
 }
 
 impl Fragment {
-    /// A fragment as a URL writes it: `page=3` names a pdf's third page, a
-    /// uuid a chat's entry, anything else a heading. Empty names nothing.
+    /// A fragment as a URL writes it: `page=3` names a pdf's third page,
+    /// `L10` / `L10-20` / `L10-L20` names a 1-based line range, a uuid a
+    /// chat's entry, anything else a heading. Empty names nothing.
     pub fn from_url(fragment: &str) -> Option<Self> {
         let fragment = fragment.trim_start_matches('#');
         if fragment.is_empty() {
@@ -135,16 +143,68 @@ impl Fragment {
         {
             return Some(Self::Page(page.saturating_sub(1)));
         }
+        if let Some(lines) = parse_lines_fragment(fragment) {
+            return Some(Self::Lines(lines));
+        }
         if let Ok(id) = Uuid::parse_str(fragment) {
             return Some(Self::Entry(id));
         }
         Some(Self::Heading(fragment.into()))
     }
 
+    /// Constructs a [`Self::Lines`] fragment from 1-based inclusive line numbers.
+    pub fn lines_inclusive(start: usize, end: Option<usize>) -> Option<Self> {
+        if start == 0 {
+            return None;
+        }
+        let end_inclusive = end.unwrap_or(start);
+        if end_inclusive < start {
+            return None;
+        }
+        Some(Self::Lines(start..end_inclusive.checked_add(1)?))
+    }
+
     /// A place outlives the app; a text range is a moment and is never
     /// written down.
     pub fn persists(&self) -> bool {
-        matches!(self, Self::Heading(_) | Self::Page(_) | Self::Entry(_))
+        matches!(self, Self::Heading(_) | Self::Page(_) | Self::Entry(_) | Self::Lines(_))
+    }
+}
+
+/// Parses `#L10`, `#L10-20`, `#L10-L20`, `#l10-l20`, `#L10C5-L20C10` into a
+/// 1-based half-open line range (`10..11`, `10..21`).
+fn parse_lines_fragment(fragment: &str) -> Option<std::ops::Range<usize>> {
+    let parse_token = |token: &str, require_prefix: bool| -> Option<usize> {
+        let rest = match token.strip_prefix('L').or_else(|| token.strip_prefix('l')) {
+            Some(r) => r,
+            None if !require_prefix => token,
+            None => return None,
+        };
+        let digits = rest
+            .split_once(['C', 'c'])
+            .map_or(rest, |(line, col)| {
+                if !col.is_empty() && col.chars().all(|c| c.is_ascii_digit()) {
+                    line
+                } else {
+                    rest
+                }
+            });
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<usize>().ok().filter(|&n| n > 0)
+    };
+
+    if let Some((left, right)) = fragment.split_once('-') {
+        let start = parse_token(left, true)?;
+        let end_inclusive = parse_token(right, false)?;
+        if end_inclusive < start {
+            return None;
+        }
+        Some(start..end_inclusive.checked_add(1)?)
+    } else {
+        let start = parse_token(fragment, true)?;
+        Some(start..start.checked_add(1)?)
     }
 }
 
@@ -215,6 +275,14 @@ impl Place {
                     }
                     Some(Fragment::Page(page)) => format!("#page={}", page.saturating_add(1)),
                     Some(Fragment::Entry(entry)) => format!("#{entry}"),
+                    Some(Fragment::Lines(lines)) if lines.start > 0 && lines.end > lines.start => {
+                        let end_inclusive = lines.end - 1;
+                        if end_inclusive == lines.start {
+                            format!("#L{}", lines.start)
+                        } else {
+                            format!("#L{}-L{end_inclusive}", lines.start)
+                        }
+                    }
                     _ => String::new(),
                 };
                 Some(format!("{}{fragment}", file_url(*id)?))
@@ -237,7 +305,8 @@ impl Place {
             Destination::MindMap(_)
             | Destination::SpaceInspector(_)
             | Destination::Diagram(_)
-            | Destination::Formula(_) => None,
+            | Destination::Formula(_)
+            | Destination::LocalFile(_) => None,
         }
     }
 }
@@ -451,8 +520,62 @@ pub fn index_of_dest_to_activate(
 
 pub use open::{Doc, TabResources};
 
+/// Where a tab's content lives and how its persistence/sync lifecycle is backed.
+///
+/// Forms the clean ownership seam for tab-owned sync, file watching, and
+/// presence handles: vault documents sync through `lb_rs`, local files read
+/// from the host filesystem without entering vault sync, and virtual tabs
+/// (search, mind map, space inspector, diagrams, formulas) have no direct file
+/// backing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabBacking {
+    Vault(Uuid),
+    LocalFile { path: PathBuf, writable: bool },
+    Virtual,
+}
+
+impl TabBacking {
+    /// Derives a tab's backing from its [`Destination`].
+    pub fn from_destination(dest: &Destination) -> Self {
+        match dest {
+            Destination::File(id) => Self::Vault(*id),
+            Destination::LocalFile(path) => {
+                Self::LocalFile { path: path.clone(), writable: false }
+            }
+            Destination::MindMap(_)
+            | Destination::SpaceInspector(_)
+            | Destination::Search(_)
+            | Destination::Diagram(_)
+            | Destination::Formula(_) => Self::Virtual,
+        }
+    }
+
+    pub fn vault_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Vault(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub fn local_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::LocalFile { path, .. } => Some(path.as_path()),
+            _ => None,
+        }
+    }
+
+    pub fn is_vault(&self) -> bool {
+        matches!(self, Self::Vault(_))
+    }
+
+    pub fn is_local_file(&self) -> bool {
+        matches!(self, Self::LocalFile { .. })
+    }
+}
+
 pub struct Tab {
     pub destination: Destination,
+    pub backing: TabBacking,
     pub content: ContentState,
     /// Every widget id inside the tab derives from this: the session id for
     /// a tab in the strip, a fresh id for an embed or a preview.
@@ -509,8 +632,12 @@ pub struct Reveal {
 impl Tab {
     pub fn new(destination: Destination, content: ContentState, salt: Id, read_only: bool) -> Self {
         let now = Instant::now();
+        let backing = TabBacking::from_destination(&destination);
+        let read_only =
+            read_only || matches!(backing, TabBacking::LocalFile { writable: false, .. });
         Self {
             destination,
+            backing,
             content,
             salt,
             presentation: Presentation::Full,
@@ -526,7 +653,10 @@ impl Tab {
 
     pub fn id(&self) -> Option<Uuid> {
         match self.destination {
-            Destination::Search(_) | Destination::Diagram(_) | Destination::Formula(_) => None,
+            Destination::Search(_)
+            | Destination::Diagram(_)
+            | Destination::Formula(_)
+            | Destination::LocalFile(_) => None,
             _ => Some(self.destination.id()),
         }
     }
@@ -842,6 +972,9 @@ impl Tab {
     }
 
     pub fn is_dirty(&self, tasks: &TaskManager) -> bool {
+        if !self.backing.is_vault() {
+            return false;
+        }
         if let Some(queued_at) = self.id().and_then(|id| tasks.save_queued_at(id)) {
             self.last_changed > queued_at
         } else {
@@ -893,10 +1026,10 @@ impl TabContent {
         match self {
             #[cfg(not(target_family = "wasm"))]
             TabContent::Thread(thread) => Some(thread.id),
-            TabContent::Markdown(md) => Some(md.edit.file_id),
+            TabContent::Markdown(md) => (!md.edit.file_id.is_nil()).then_some(md.edit.file_id),
             TabContent::Svg(svg) => Some(svg.open_file),
             TabContent::Image(image_viewer) => image_viewer.file(),
-            TabContent::Pdf(pdf_viewer) => Some(pdf_viewer.id),
+            TabContent::Pdf(pdf_viewer) => (!pdf_viewer.id.is_nil()).then_some(pdf_viewer.id),
             #[cfg(not(target_family = "wasm"))]
             TabContent::MindMap(_) => None,
             TabContent::SpaceInspector(_) => None,
@@ -976,6 +1109,7 @@ impl TabContent {
                     Some(Fragment::Heading(slug)) => md.open_at_heading(slug),
                     Some(Fragment::Text(range)) => md.open_at_text(range.clone()),
                     Some(Fragment::Selection(range)) => md.open_navigate(range.clone()),
+                    Some(Fragment::Lines(lines)) => md.open_at_lines(lines.clone()),
                     Some(Fragment::Page(_) | Fragment::Entry(_)) => {}
                     None => md.open_at_top(),
                 }
@@ -1109,6 +1243,13 @@ pub enum ClipContent {
 
 impl Workspace {
     pub fn tab_title(&self, tab: &Tab) -> String {
+        if let Destination::LocalFile(path) = &tab.destination {
+            return path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        }
         let files_arc = std::sync::Arc::clone(&self.files);
         let files_guard = files_arc.read().unwrap();
         match tab.id() {
@@ -1842,6 +1983,63 @@ mod nav_tests {
         assert_eq!(search("").kind_code(), 1);
         assert_eq!(Destination::MindMap(Uuid::nil()).kind_code(), 2);
         assert_eq!(Destination::SpaceInspector(Uuid::nil()).kind_code(), 3);
+        assert_eq!(Destination::Diagram("graph TD; A-->B".into()).kind_code(), 4);
+        assert_eq!(Destination::LocalFile(PathBuf::from("/tmp/a.rs")).kind_code(), 6);
+    }
+
+    #[test]
+    fn local_file_destination_roundtrip_and_backing() {
+        let path = PathBuf::from("/Users/travis/Code/foundry/src/button.rs");
+        let dest = Destination::LocalFile(path.clone());
+        assert_eq!(dest.id(), Uuid::nil());
+        assert_eq!(dest.backing_file(), None);
+        assert_eq!(dest.kind_code(), 6);
+
+        assert_eq!(
+            TabBacking::from_destination(&dest),
+            TabBacking::LocalFile { path: path.clone(), writable: false }
+        );
+        let vault_id = Uuid::from_u128(42);
+        assert_eq!(
+            TabBacking::from_destination(&Destination::File(vault_id)),
+            TabBacking::Vault(vault_id)
+        );
+        assert_eq!(TabBacking::from_destination(&search("")), TabBacking::Virtual);
+
+        let place = Place::at(dest.clone(), Some(Fragment::Lines(10..21)));
+        let session = Session::at(place.clone());
+        let json = serde_json::to_string(&session).unwrap();
+        let restored: Session = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.place, place);
+        assert_eq!(restored.place.dest, dest);
+        assert_eq!(Place::new(dest).to_url(), None);
+    }
+
+    #[test]
+    fn fragment_lines_parsing_and_url_roundtrip() {
+        assert_eq!(Fragment::from_url("#L10"), Some(Fragment::Lines(10..11)));
+        assert_eq!(Fragment::from_url("L10"), Some(Fragment::Lines(10..11)));
+        assert_eq!(Fragment::from_url("#L10-20"), Some(Fragment::Lines(10..21)));
+        assert_eq!(Fragment::from_url("#L10-L20"), Some(Fragment::Lines(10..21)));
+        assert_eq!(Fragment::from_url("#l10-l20"), Some(Fragment::Lines(10..21)));
+        assert_eq!(Fragment::from_url("#L10C5-L20C10"), Some(Fragment::Lines(10..21)));
+        assert_eq!(Fragment::from_url("#L10-L10"), Some(Fragment::Lines(10..11)));
+        assert!(Fragment::Lines(10..21).persists());
+
+        // Invalid line anchors fall back cleanly to headings rather than panicking.
+        assert_eq!(Fragment::from_url("#L0"), Some(Fragment::Heading("L0".into())));
+        assert_eq!(Fragment::from_url("#L20-L10"), Some(Fragment::Heading("L20-L10".into())));
+
+        let id = Uuid::from_u128(9);
+        let range = Place::at(Destination::File(id), Some(Fragment::Lines(10..21)));
+        let url = range.to_url().unwrap();
+        assert_eq!(url, format!("lb://{id}#L10-L20"));
+        assert_eq!(Place::from_url(&url), Some(range));
+
+        let single = Place::at(Destination::File(id), Some(Fragment::Lines(10..11)));
+        let single_url = single.to_url().unwrap();
+        assert_eq!(single_url, format!("lb://{id}#L10"));
+        assert_eq!(Place::from_url(&single_url), Some(single));
     }
 
     #[test]

@@ -178,6 +178,19 @@ impl Workspace {
                 for (parent, names) in ui.ctx().pop_create_notes() {
                     self.create_note_at(parent, &names);
                 }
+                for target in crate::resolvers::local_link::pop_pending_open_local_files(ui.ctx()) {
+                    if self.prefer_in_app_local_files
+                        && target.is_host_here
+                        && crate::resolvers::local_link::can_open_target_in_lockbook_tab(&target)
+                    {
+                        let path =
+                            crate::resolvers::local_link::expand_tilde(&target.host_path);
+                        let lines = target.line_range.map(|lr| lr.to_line_range());
+                        self.open_local_file(path, lines, false);
+                    } else {
+                        crate::resolvers::local_link::handoff_local_file_to_os(target, ui.ctx());
+                    }
+                }
                 let sheets = ui.ctx().pop_link_sheets();
                 let local_sheets =
                     crate::resolvers::local_link::pop_pending_local_file_sheets(ui.ctx());
@@ -244,7 +257,8 @@ impl Workspace {
     }
 
     /// Explains a local-file link on a remote/mobile device (or when missing on the host),
-    /// offering Copy path and optional Open on GitHub.
+    /// offering Open in Lockbook / Open in Editor (when available on host), Copy path, and
+    /// optional Open on GitHub.
     fn show_local_file_sheet(&mut self, ctx: &egui::Context) {
         let Some(sheet) = crate::resolvers::local_link::front_local_file_sheet(ctx) else {
             return;
@@ -252,6 +266,14 @@ impl Workspace {
         let (action, close) = local_file_sheet_modal(ctx, &sheet, self.link_sheet_keys);
         match action {
             LocalFileSheetAction::None => {}
+            LocalFileSheetAction::OpenInLockbook => {
+                let path = crate::resolvers::local_link::expand_tilde(&sheet.target.host_path);
+                let lines = sheet.target.line_range.map(|lr| lr.to_line_range());
+                self.open_local_file(path, lines, false);
+            }
+            LocalFileSheetAction::OpenInEditor => {
+                crate::resolvers::local_link::handoff_local_file_to_os(sheet.target.clone(), ctx);
+            }
             LocalFileSheetAction::CopyPath => {
                 ctx.copy_text(sheet.target.display_with_lines());
             }
@@ -694,7 +716,7 @@ impl DocType {
             .to_lowercase();
         match ext.as_str() {
             "draw" | "svg" => Self::SVG,
-            "md" => Self::Markdown,
+            "md" | "markdown" => Self::Markdown,
             "txt" => Self::PlainText,
             "cr2" => Self::ImageUnsupported,
             "pdf" => Self::PDF,
@@ -863,11 +885,13 @@ pub(crate) fn link_sheet_modal(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalFileSheetAction {
     None,
+    OpenInLockbook,
+    OpenInEditor,
     CopyPath,
     OpenGitHub,
 }
 
-/// Calm modal sheet for a local-file link on a remote/mobile device (or missing on the host).
+/// Calm modal sheet for a local-file link (host actions, remote/mobile device, or missing on host).
 fn local_file_sheet_modal(
     ctx: &egui::Context, sheet: &crate::resolvers::LocalFileSheet,
     (open_key, cancel_key): (bool, bool),
@@ -880,7 +904,7 @@ fn local_file_sheet_modal(
     let touch = matches!(ctx.os(), OperatingSystem::Android | OperatingSystem::IOS);
     let compact = touch || screen.width() < 520.0;
     let pad = Space::Md.pts();
-    let width = if compact { (screen.width() - pad * 4.0).min(480.0) } else { 360.0 };
+    let width = if compact { (screen.width() - pad * 4.0).min(480.0) } else { 380.0 };
     let button_h = if touch { control_height() * 1.4 } else { control_height() };
     let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("local_file_sheet"));
 
@@ -901,9 +925,16 @@ fn local_file_sheet_modal(
             dismissed = resp.clicked() && !on_sheet();
         });
 
+    let can_open_in_editor = sheet.target.is_host_here && !sheet.missing_on_host;
+    let can_open_in_lockbook = can_open_in_editor
+        && crate::resolvers::local_link::can_open_target_in_lockbook_tab(&sheet.target);
     let has_github = sheet.target.github_url.is_some();
     let mut action = if open_key {
-        if has_github {
+        if can_open_in_lockbook {
+            LocalFileSheetAction::OpenInLockbook
+        } else if can_open_in_editor {
+            LocalFileSheetAction::OpenInEditor
+        } else if has_github {
             LocalFileSheetAction::OpenGitHub
         } else {
             LocalFileSheetAction::CopyPath
@@ -915,6 +946,8 @@ fn local_file_sheet_modal(
 
     let title = if sheet.missing_on_host {
         "Local file not found".to_string()
+    } else if sheet.target.is_host_here {
+        "Local file".to_string()
     } else if let Some(device) = &sheet.target.host_device {
         format!("Local file on {device}")
     } else {
@@ -922,6 +955,8 @@ fn local_file_sheet_modal(
     };
     let explanation = if sheet.missing_on_host {
         "This path no longer exists on this device.".to_string()
+    } else if sheet.target.is_host_here {
+        "This file lives on your computer outside your Lockbook.".to_string()
     } else if let Some(device) = &sheet.target.host_device {
         format!("This file lives on {device} and isn't in your Lockbook.")
     } else {
@@ -973,7 +1008,38 @@ fn local_file_sheet_modal(
                             let layout = egui::Layout::right_to_left(egui::Align::Center);
                             ui.with_layout(layout, |ui| {
                                 ui.spacing_mut().item_spacing.x = Space::Xs.pts();
-                                if has_github {
+                                if can_open_in_lockbook {
+                                    let mut in_app =
+                                        Button::primary(&t, "Open in Lockbook").height(button_h);
+                                    if !touch {
+                                        in_app = in_app.shortcut(shortcut_return());
+                                    }
+                                    if in_app.show(ui).clicked() {
+                                        action = LocalFileSheetAction::OpenInLockbook;
+                                    }
+                                    let editor =
+                                        Button::secondary(&t, "Open in Editor").height(button_h);
+                                    if editor.show(ui).clicked() {
+                                        action = LocalFileSheetAction::OpenInEditor;
+                                    }
+                                    let copy = Button::secondary(&t, "Copy path").height(button_h);
+                                    if copy.show(ui).clicked() {
+                                        action = LocalFileSheetAction::CopyPath;
+                                    }
+                                } else if can_open_in_editor {
+                                    let mut editor =
+                                        Button::primary(&t, "Open in Editor").height(button_h);
+                                    if !touch {
+                                        editor = editor.shortcut(shortcut_return());
+                                    }
+                                    if editor.show(ui).clicked() {
+                                        action = LocalFileSheetAction::OpenInEditor;
+                                    }
+                                    let copy = Button::secondary(&t, "Copy path").height(button_h);
+                                    if copy.show(ui).clicked() {
+                                        action = LocalFileSheetAction::CopyPath;
+                                    }
+                                } else if has_github {
                                     let mut gh =
                                         Button::primary(&t, "Open on GitHub").height(button_h);
                                     if !touch {
