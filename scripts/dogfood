@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+MODE="desktop"
+DATA_MODE="isolated"
+PROFILE="debug"
+EXTRA_ARGS=()
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripts/dogfood [OPTIONS] [-- <app-args>...]
+
+Build and launch Lockbook Desktop (or the lb-ui Brand Guide) from this checkout.
+By default, Lockbook Desktop launches against an isolated vault at
+~/.lockbook-dogfood so it never collides with your daily Lockbook app.
+
+Options:
+  --live        Run Lockbook Desktop against your live ~/.lockbook vault
+  --guide       Build and launch the lb-ui Brand Guide (brand-guide)
+  --release     Build with --release optimizations
+  -h, --help    Show this help message and exit
+
+Environment:
+  LOCKBOOK_DOGFOOD_PATH   Override the default ~/.lockbook-dogfood directory
+  CARGO_TARGET_DIR        Honored when locating the built binary
+
+Notes:
+  When `lab` is in PATH, builds automatically run via `lab run --on macbook`
+  so heavy compiles coordinate with other threads, then the binary launches
+  directly in your local GUI session without holding a lab build slot.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --live)
+            DATA_MODE="live"
+            shift
+            ;;
+        --guide)
+            MODE="guide"
+            shift
+            ;;
+        --release)
+            PROFILE="release"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            EXTRA_ARGS+=("$@")
+            break
+            ;;
+        -*)
+            echo "error: unknown option: $1" >&2
+            echo "Run './scripts/dogfood --help' for usage." >&2
+            exit 2
+            ;;
+        *)
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+BUILD_FLAGS=()
+if [[ "$PROFILE" == "release" ]]; then
+    BUILD_FLAGS+=(--release)
+fi
+
+if [[ "$MODE" == "guide" ]]; then
+    PKG="lb-ui"
+    BIN_NAME="brand-guide"
+    BUILD_CMD=(cargo build -p "$PKG" --bin "$BIN_NAME")
+else
+    PKG="lockbook-desktop"
+    BIN_NAME="lockbook-desktop"
+    BUILD_CMD=(cargo build -p "$PKG")
+fi
+
+if [[ ${#BUILD_FLAGS[@]} -gt 0 ]]; then
+    BUILD_CMD+=("${BUILD_FLAGS[@]}")
+fi
+
+cd "$REPO_ROOT"
+
+if command -v lab >/dev/null 2>&1; then
+    echo "Building ${BIN_NAME} (${PROFILE}) via lab run --on macbook..."
+    lab run --on macbook -- "${BUILD_CMD[@]}"
+else
+    echo "Building ${BIN_NAME} (${PROFILE})..."
+    "${BUILD_CMD[@]}"
+fi
+
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+BIN_PATH="$TARGET_DIR/$PROFILE/$BIN_NAME"
+
+if [[ ! -x "$BIN_PATH" ]]; then
+    echo "error: expected binary not found at $BIN_PATH" >&2
+    exit 1
+fi
+
+if [[ "$MODE" == "guide" ]]; then
+    echo "Launching lb-ui Brand Guide: $BIN_PATH"
+    exec "$BIN_PATH" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+fi
+
+if [[ "$DATA_MODE" == "live" ]]; then
+    TARGET_LOCKBOOK_PATH="$HOME/.lockbook"
+    echo "Launching Lockbook Desktop against LIVE vault: $TARGET_LOCKBOOK_PATH"
+else
+    TARGET_LOCKBOOK_PATH="${LOCKBOOK_DOGFOOD_PATH:-$HOME/.lockbook-dogfood}"
+    mkdir -p "$TARGET_LOCKBOOK_PATH"
+    echo "Launching Lockbook Desktop against ISOLATED dogfood vault: $TARGET_LOCKBOOK_PATH"
+fi
+
+exec env LOCKBOOK_PATH="$TARGET_LOCKBOOK_PATH" "$BIN_PATH" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
