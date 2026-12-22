@@ -51,6 +51,12 @@ pub struct TabResources {
     pub watched: bool,
 }
 
+/// Hard size cap for local text/code files loaded into a tab (32 MiB).
+pub const MAX_LOCAL_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Hard size cap for local PDF files loaded into a tab (64 MiB).
+pub const MAX_LOCAL_PDF_BYTES: u64 = 64 * 1024 * 1024;
+
 /// A document as loaded: what it's called, its version, and its bytes.
 pub struct Doc {
     pub name: String,
@@ -121,7 +127,8 @@ impl TabResources {
     }
 
     /// Reads an external local file from the host filesystem into a [`Doc`],
-    /// returning a calm [`TabFailure`] when missing, unreadable, or a directory.
+    /// returning a calm [`TabFailure`] when missing, unreadable, non-regular
+    /// (directory/FIFO/device), or larger than the hard size cap.
     pub fn load_local_file(path: &Path) -> Result<Doc, TabFailure> {
         #[cfg(target_family = "wasm")]
         {
@@ -130,6 +137,10 @@ impl TabResources {
         }
         #[cfg(not(target_family = "wasm"))]
         {
+            use std::io::Read as _;
+
+            let max_bytes =
+                if is_local_pdf_path(path) { MAX_LOCAL_PDF_BYTES } else { MAX_LOCAL_FILE_BYTES };
             let meta = std::fs::metadata(path).map_err(|err| match err.kind() {
                 std::io::ErrorKind::NotFound => {
                     TabFailure::SimpleMisc(format!("File not found: {}", path.display()))
@@ -145,9 +156,45 @@ impl TabResources {
                     path.display()
                 )));
             }
-            let bytes = std::fs::read(path).map_err(|err| {
+            if !meta.is_file() {
+                return Err(TabFailure::SimpleMisc(format!(
+                    "Cannot open non-regular file: {}",
+                    path.display()
+                )));
+            }
+            if meta.len() > max_bytes {
+                return Err(TabFailure::SimpleMisc(format!(
+                    "File is too large to open ({} exceeds {} MiB limit): {}",
+                    lb_rs::model::usage::bytes_to_human(meta.len()),
+                    max_bytes / (1024 * 1024),
+                    path.display(),
+                )));
+            }
+            let file = std::fs::File::open(path).map_err(|err| {
                 TabFailure::SimpleMisc(format!("Could not read {}: {err}", path.display()))
             })?;
+            let fmeta = file.metadata().map_err(|err| {
+                TabFailure::SimpleMisc(format!("Could not read {}: {err}", path.display()))
+            })?;
+            if !fmeta.is_file() {
+                return Err(TabFailure::SimpleMisc(format!(
+                    "Cannot open non-regular file: {}",
+                    path.display()
+                )));
+            }
+            let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+            file.take(max_bytes + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|err| {
+                    TabFailure::SimpleMisc(format!("Could not read {}: {err}", path.display()))
+                })?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(TabFailure::SimpleMisc(format!(
+                    "File is too large to open (exceeds {} MiB limit): {}",
+                    max_bytes / (1024 * 1024),
+                    path.display(),
+                )));
+            }
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -318,6 +365,13 @@ impl TabContent {
                 "Cannot open binary file in Lockbook: {}",
                 doc.name
             )));
+        }
+
+        if let Some(refusal) =
+            crate::open_guard::text_refusal(&doc.bytes, is_local_markdown_path(path))
+        {
+            tracing::warn!(path = %path.display(), ?refusal, "refusing to open local text file");
+            return Err(TabFailure::SimpleMisc(format!("{}: {}", refusal.title, refusal.detail)));
         }
 
         let ext = path
@@ -508,6 +562,62 @@ mod local_file_tab_tests {
             TabContent::open(&bin_dest, None, &res, Id::unique("bin"), false),
             Err(TabFailure::SimpleMisc(_))
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_local_file_rejects_oversized_non_regular_and_open_guard_refuses_huge_text() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lb_local_file_caps_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Oversized text/code file (> 32 MiB sparse file) is rejected before reading.
+        let huge_txt = dir.join("huge.txt");
+        let f = std::fs::File::create(&huge_txt).unwrap();
+        f.set_len(MAX_LOCAL_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let err = TabResources::load_local_file(&huge_txt)
+            .err()
+            .expect("oversized text file should be rejected");
+        assert!(matches!(err, TabFailure::SimpleMisc(ref msg) if msg.contains("too large")), "{err:?}");
+
+        // 2. Oversized PDF (> 64 MiB sparse file) is rejected before reading.
+        let huge_pdf = dir.join("huge.pdf");
+        let f = std::fs::File::create(&huge_pdf).unwrap();
+        f.set_len(MAX_LOCAL_PDF_BYTES + 1).unwrap();
+        drop(f);
+        let err = TabResources::load_local_file(&huge_pdf)
+            .err()
+            .expect("oversized pdf should be rejected");
+        assert!(matches!(err, TabFailure::SimpleMisc(ref msg) if msg.contains("too large")), "{err:?}");
+
+        // 3. Non-regular file (/dev/zero on Unix) is rejected immediately without hanging.
+        #[cfg(unix)]
+        {
+            let err = TabResources::load_local_file(Path::new("/dev/zero"))
+                .err()
+                .expect("/dev/zero must be rejected");
+            assert!(
+                matches!(err, TabFailure::SimpleMisc(ref msg) if msg.contains("non-regular")),
+                "{err:?}"
+            );
+        }
+
+        // 4. Text file over OpenGuard's 1 MB editor threshold is refused before `Markdown::new`.
+        let big_rs = dir.join("big.rs");
+        std::fs::write(&big_rs, vec![b'a'; 1_200_000]).unwrap();
+        let res = test_resources();
+        let dest = Destination::LocalFile(big_rs);
+        let err = TabContent::open(&dest, None, &res, Id::unique("big"), true)
+            .expect_err("OpenGuard must refuse >1MB text file");
+        assert!(
+            matches!(err, TabFailure::SimpleMisc(ref msg) if msg.contains("Too large")),
+            "{err:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,7 @@
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use lb_rs::Uuid;
@@ -99,10 +101,46 @@ fn path_parts(path: &str) -> (String, usize) {
     (path_lower, name_start)
 }
 
+#[derive(Default)]
 struct SearchIndex {
-    built: Instant,
-    scope: Scope,
+    /// Last refresh timestamp per scope, so concurrent snapshots with the same
+    /// scope reuse the warm index without re-scanning metadatas or decrypting files.
+    built_scopes: HashMap<Scope, Instant>,
     docs: HashMap<Uuid, IndexedDoc>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VaultCacheKey {
+    writeable_path: String,
+    root_id: Option<Uuid>,
+}
+
+fn shared_search_index(lb: &Lb) -> Arc<Mutex<SearchIndex>> {
+    static CACHE: OnceLock<Mutex<HashMap<VaultCacheKey, Arc<Mutex<SearchIndex>>>>> =
+        OnceLock::new();
+    let key = VaultCacheKey {
+        writeable_path: lb.get_config().writeable_path,
+        root_id: lb.get_root().ok().map(|f| f.id),
+    };
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(SearchIndex::default())))
+        .clone()
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct HitKey<'a> {
+    tier: u8,
+    filename_exact: Reverse<usize>,
+    content_exact: Reverse<usize>,
+    filename_partial: Reverse<usize>,
+    path_matches: Reverse<usize>,
+    content_matches: Reverse<usize>,
+    path_lower: &'a str,
 }
 
 enum Resolved {
@@ -128,16 +166,34 @@ pub struct Tools {
     lb: Lb,
     scope: Scope,
     thread: Option<Uuid>,
-    index: Option<SearchIndex>,
+    host_roots: Vec<PathBuf>,
+    index: Arc<Mutex<SearchIndex>>,
 }
 
 impl Tools {
     pub fn new(lb: Lb, scope: Scope) -> Self {
-        Self { lb, scope, thread: None, index: None }
+        let index = shared_search_index(&lb);
+        Self { lb, scope, thread: None, host_roots: Vec::new(), index }
     }
 
     pub(super) fn set_thread(&mut self, thread: Option<Uuid>) {
         self.thread = thread;
+    }
+
+    pub fn set_host_roots(&mut self, roots: Vec<PathBuf>) {
+        self.host_roots = roots;
+    }
+
+    pub fn attach_enabled(&self) -> bool {
+        !self.host_roots.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn search_index_rebuilds(&self) -> usize {
+        self.index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rebuilds
     }
 
     pub fn scope(&self) -> &Scope {
@@ -203,7 +259,6 @@ impl Tools {
     }
 
     fn index_upsert(&mut self, id: Uuid, path: &str, text: String) {
-        let Some(idx) = &mut self.index else { return };
         if !path.ends_with(".md") || path.ends_with(THREAD) || !self.scope.visible(path) {
             return;
         }
@@ -212,18 +267,18 @@ impl Tools {
             .get_file_by_id(id)
             .map(|f| (f.last_modified, f.size_bytes))
             .unwrap_or((0, 0));
+        let mut idx = self.index.lock().unwrap_or_else(|p| p.into_inner());
         idx.docs
             .insert(id, IndexedDoc::new(id, path.to_string(), text, stamp));
     }
 
     fn index_remove(&mut self, id: Uuid) {
-        if let Some(idx) = &mut self.index {
-            idx.docs.remove(&id);
-        }
+        let mut idx = self.index.lock().unwrap_or_else(|p| p.into_inner());
+        idx.docs.remove(&id);
     }
 
     fn index_move(&mut self, id: Uuid, is_folder: bool, from: &str, to: &str) {
-        let Some(idx) = &mut self.index else { return };
+        let mut idx = self.index.lock().unwrap_or_else(|p| p.into_inner());
         if !is_folder {
             if let Some(doc) = idx.docs.get_mut(&id) {
                 doc.set_path(to.to_string());
@@ -287,6 +342,9 @@ impl Tools {
 
     pub(super) fn wants(&self, name: &str, args: &Value) -> Option<Wants> {
         if !matches!(name, "read" | "list" | "edit" | "create" | "move" | "delete" | "attach") {
+            return None;
+        }
+        if name == "attach" && !self.attach_enabled() {
             return None;
         }
         let path = match name {
@@ -516,18 +574,21 @@ impl Tools {
         }
     }
 
-    /// Ensures the scope-restricted Markdown search index is populated and up to
-    /// date. Only visible `.md` files inside `self.scope` are ever decrypted or
-    /// read; untouched files are reused incrementally across TTL expirations and
-    /// scope changes.
+    /// Ensures the shared, scope-restricted Markdown search index is populated
+    /// and up to date. Only visible `.md` files inside `self.scope` are ever
+    /// decrypted or read; untouched files are reused incrementally across TTL
+    /// expirations, scope changes, and concurrent `Mcp::new` snapshots.
     fn ensure_index(&mut self) -> Result<HashMap<Uuid, String>, Outcome> {
         let paths: HashMap<Uuid, String> = self.lb.list_paths_with_ids(None)?.into_iter().collect();
-        if self
-            .index
-            .as_ref()
-            .is_some_and(|idx| idx.scope == self.scope && idx.built.elapsed() < INDEX_TTL)
         {
-            return Ok(paths);
+            let idx = self.index.lock().unwrap_or_else(|p| p.into_inner());
+            if idx
+                .built_scopes
+                .get(&self.scope)
+                .is_some_and(|built| built.elapsed() < INDEX_TTL)
+            {
+                return Ok(paths);
+            }
         }
 
         let md_stamps: HashMap<Uuid, (u64, u64)> = self
@@ -549,24 +610,24 @@ impl Tools {
             })
             .collect();
 
-        let visible_ids: HashSet<Uuid> = visible.iter().map(|(id, _, _)| *id).collect();
-        let idx = self.index.get_or_insert_with(|| SearchIndex {
-            built: Instant::now(),
-            scope: self.scope.clone(),
-            docs: HashMap::with_capacity(visible.len()),
-        });
-        idx.docs.retain(|id, _| visible_ids.contains(id));
+        let to_read: Vec<(Uuid, String, (u64, u64))> = {
+            let mut idx = self.index.lock().unwrap_or_else(|p| p.into_inner());
+            // Remove documents that no longer exist in the vault while preserving
+            // warm entries for other scopes in the same vault.
+            idx.docs.retain(|id, _| paths.contains_key(id));
 
-        let mut to_read = Vec::new();
-        for (id, path, stamp) in visible {
-            if let Some(existing) = idx.docs.get_mut(&id) {
-                if existing.stamp == stamp {
-                    existing.set_path(path);
-                    continue;
+            let mut missing_or_stale = Vec::new();
+            for (id, path, stamp) in visible {
+                if let Some(existing) = idx.docs.get_mut(&id) {
+                    if existing.stamp == stamp {
+                        existing.set_path(path);
+                        continue;
+                    }
                 }
+                missing_or_stale.push((id, path, stamp));
             }
-            to_read.push((id, path, stamp));
-        }
+            missing_or_stale
+        };
 
         let lb = &self.lb;
         let read_one = |(id, path, stamp): (Uuid, String, (u64, u64))| {
@@ -586,11 +647,18 @@ impl Tools {
         #[cfg(target_family = "wasm")]
         let loaded: Vec<IndexedDoc> = to_read.into_iter().filter_map(read_one).collect();
 
+        let mut idx = self.index.lock().unwrap_or_else(|p| p.into_inner());
         for doc in loaded {
             idx.docs.insert(doc.id, doc);
         }
-        idx.built = Instant::now();
-        idx.scope = self.scope.clone();
+        if idx.built_scopes.len() > 64 {
+            idx.built_scopes.retain(|_, built| built.elapsed() < INDEX_TTL);
+        }
+        idx.built_scopes.insert(self.scope.clone(), Instant::now());
+        #[cfg(test)]
+        {
+            idx.rebuilds += 1;
+        }
         Ok(paths)
     }
 
@@ -610,11 +678,11 @@ impl Tools {
         }
 
         let paths = self.ensure_index()?;
-        let idx = self.index.as_ref().expect("built");
+        let idx = self.index.lock().unwrap_or_else(|p| p.into_inner());
         let words: Vec<&str> = normalized_query.split_whitespace().collect();
 
         struct ScoredHit<'a> {
-            key: (u8, Reverse<usize>, Reverse<usize>, Reverse<usize>, Reverse<usize>, Reverse<usize>, &'a str),
+            key: HitKey<'a>,
             doc: &'a IndexedDoc,
             snippet_at: Option<usize>,
         }
@@ -673,15 +741,15 @@ impl Tools {
                 .map(|m| m.start);
 
             scored.push(ScoredHit {
-                key: (
+                key: HitKey {
                     tier,
-                    Reverse(filename_exact),
-                    Reverse(content_exact),
-                    Reverse(filename_partial),
-                    Reverse(path_matches.len()),
-                    Reverse(content_matches.len()),
-                    doc.path_lower.as_str(),
-                ),
+                    filename_exact: Reverse(filename_exact),
+                    content_exact: Reverse(content_exact),
+                    filename_partial: Reverse(filename_partial),
+                    path_matches: Reverse(path_matches.len()),
+                    content_matches: Reverse(content_matches.len()),
+                    path_lower: doc.path_lower.as_str(),
+                },
                 doc,
                 snippet_at: hit,
             });
@@ -956,8 +1024,11 @@ impl Tools {
     }
 
     fn attach_dest_for_wants(&self, args: &Value) -> Option<String> {
+        if !self.attach_enabled() {
+            return None;
+        }
         let raw_local = str_arg(args, "local_path");
-        let local_path = strip_local_file_scheme(raw_local.trim());
+        let local_path = strip_local_file_scheme(raw_local.trim())?;
         if local_path.is_empty() {
             return None;
         }
@@ -975,11 +1046,15 @@ impl Tools {
     }
 
     fn attach(&mut self, args: &Value) -> Answer {
-        let raw_local = str_arg(args, "local_path");
-        let local_path = strip_local_file_scheme(raw_local.trim());
-        if local_path.is_empty() {
-            return Err(Outcome::err("attach needs a local_path"));
+        if self.host_roots.is_empty() {
+            return Err(Outcome::err(
+                "attach is not enabled for this session (no allowed host roots configured)",
+            ));
         }
+        let raw_local = str_arg(args, "local_path");
+        let local_path = strip_local_file_scheme(raw_local.trim())
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| Outcome::err("attach needs a valid local_path"))?;
         let name = Self::attach_name(&local_path, &str_arg(args, "name"))?;
 
         let raw_folder = str_arg(args, "folder");
@@ -1016,7 +1091,33 @@ impl Tools {
 
         #[cfg(not(target_family = "wasm"))]
         {
-            let meta = std::fs::metadata(&local_path).map_err(|err| {
+            use std::io::Read as _;
+
+            let canon_roots: Vec<PathBuf> = self
+                .host_roots
+                .iter()
+                .filter_map(|r| std::fs::canonicalize(r).ok())
+                .collect();
+            if canon_roots.is_empty() {
+                return Err(Outcome::err("attach has no accessible host roots configured"));
+            }
+
+            let requested = Path::new(&local_path);
+            let candidate = if requested.is_absolute() {
+                requested.to_path_buf()
+            } else {
+                self.host_roots[0].join(requested)
+            };
+            let canon_path = std::fs::canonicalize(&candidate).map_err(|err| {
+                Outcome::err(format!("could not read local file {local_path}: {err}"))
+            })?;
+            if !canon_roots.iter().any(|root| canon_path.starts_with(root)) {
+                return Err(Outcome::err(format!(
+                    "refused to attach {local_path}: path is outside the allowed host roots"
+                )));
+            }
+
+            let meta = std::fs::metadata(&canon_path).map_err(|err| {
                 Outcome::err(format!("could not read local file {local_path}: {err}"))
             })?;
             if !meta.is_file() {
@@ -1029,9 +1130,21 @@ impl Tools {
                     ATTACH_MAX_BYTES / (1024 * 1024),
                 )));
             }
-            let bytes = std::fs::read(&local_path).map_err(|err| {
+            let file = std::fs::File::open(&canon_path).map_err(|err| {
                 Outcome::err(format!("could not read local file {local_path}: {err}"))
             })?;
+            let fmeta = file.metadata().map_err(|err| {
+                Outcome::err(format!("could not read local file {local_path}: {err}"))
+            })?;
+            if !fmeta.is_file() {
+                return Err(Outcome::err(format!("{local_path} is not a regular file")));
+            }
+            let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+            file.take(ATTACH_MAX_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|err| {
+                    Outcome::err(format!("could not read local file {local_path}: {err}"))
+                })?;
             if bytes.len() as u64 > ATTACH_MAX_BYTES {
                 return Err(Outcome::err(format!(
                     "{local_path} is {} bytes, which exceeds the {} MiB attachment limit",
@@ -1068,18 +1181,93 @@ impl Tools {
     }
 }
 
-fn strip_local_file_scheme(raw: &str) -> String {
-    if let Some(rest) = raw
-        .strip_prefix("file://localhost/")
-        .map(|r| format!("/{r}"))
-        .or_else(|| raw.strip_prefix("file://").map(str::to_string))
-    {
-        urlencoding::decode(&rest)
-            .map(|d| d.into_owned())
-            .unwrap_or(rest)
-    } else {
-        raw.to_string()
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn strip_windows_file_slash(s: &str) -> &str {
+    match s.strip_prefix('/') {
+        Some(rest) if is_windows_drive_path(rest) => rest,
+        _ => s,
     }
+}
+
+fn strip_colon_line_suffix(path: &str) -> &str {
+    fn try_strip_digits(s: &str) -> Option<&str> {
+        let seg_start = s.rfind(['/', '\\']).map_or(0, |i| i + 1);
+        let tail_seg = &s[seg_start..];
+        let (seg_head, tail) = tail_seg.rsplit_once(':')?;
+        if seg_head.is_empty() || tail.is_empty() {
+            return None;
+        }
+        // Protect bare Windows drive prefixes like `C:foo`.
+        let head_len = seg_start + seg_head.len();
+        if head_len <= 1 {
+            return None;
+        }
+        let valid_tail = if let Some((a, b)) = tail.split_once('-') {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+        } else {
+            tail.bytes().all(|c| c.is_ascii_digit())
+        };
+        valid_tail.then_some(&s[..head_len])
+    }
+
+    if let Some(once) = try_strip_digits(path) {
+        if let Some(twice) = try_strip_digits(once) {
+            return twice;
+        }
+        return once;
+    }
+    path
+}
+
+pub(super) fn strip_local_file_scheme(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("file://"))
+    {
+        let rest = &raw[7..];
+        let after_authority = if rest
+            .get(..10)
+            .is_some_and(|h| h.eq_ignore_ascii_case("localhost/"))
+        {
+            &rest[9..]
+        } else if rest.starts_with('/') || is_windows_drive_path(rest) {
+            rest
+        } else {
+            return None;
+        };
+        let without_frag = after_authority
+            .split_once('#')
+            .map_or(after_authority, |(before, _)| before);
+        if without_frag.is_empty() {
+            return None;
+        }
+        let decoded = urlencoding::decode(without_frag)
+            .map(|d| d.into_owned())
+            .unwrap_or_else(|_| without_frag.to_string());
+        let without_line = strip_colon_line_suffix(&decoded);
+        let path = strip_windows_file_slash(without_line);
+        return (!path.is_empty()).then(|| path.to_string());
+    }
+
+    let without_frag = raw.split_once('#').map_or(raw, |(before, _)| before);
+    if without_frag.is_empty() {
+        return None;
+    }
+    let without_line = strip_colon_line_suffix(without_frag);
+    (!without_line.is_empty()).then(|| without_line.to_string())
 }
 
 struct MatchSpan {

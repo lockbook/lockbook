@@ -536,7 +536,7 @@ impl<'ast> MdRender {
                 ctx.open_url(egui::OpenUrl { url: target, new_tab: true })
             }
             Some(ResolvedLink::LocalFile(target)) => {
-                crate::resolvers::local_link::open_local_file(target, ctx);
+                crate::resolvers::local_link::open_local_file_in_tab(target, ctx, new_tab);
             }
             None => self.explain_unopenable(url, self.link_state_for_url(url), ctx),
         }
@@ -755,7 +755,7 @@ impl<'ast> MdRender {
             ctx.open_url(url);
         }
         for target in local_files {
-            crate::resolvers::local_link::open_local_file(target, ctx);
+            crate::resolvers::local_link::open_local_file_in_tab(target, ctx, new_tab);
         }
     }
 

@@ -238,44 +238,9 @@ async fn import_dedupes_identical_sha256_and_updates_in_place_on_same_file_id() 
     };
     assert_eq!(lb.read_document(file_id).await.unwrap(), v1_bytes);
 
-    // Turn 2: identical bytes (even from a copied path!) reuse the exact same `file_id` with zero
-    // duplicate storage, appending a lightweight binding for `t2`.
-    let chart_copy = tmp.path().join("chart_copy.png");
-    std::fs::write(&chart_copy, v1_bytes).unwrap();
-    let reused = import_artifact(
-        &lb,
-        thread,
-        &chart_copy,
-        Some("out/chart_copy.png"),
-        Some(t2),
-        ConflictPolicy::ReturnConflict,
-    )
-    .await
-    .unwrap();
-    match reused {
-        ImportOutcome::Reused { file_id: reused_id, binding_appended, sha256, .. } => {
-            assert_eq!(reused_id, file_id);
-            assert!(binding_appended);
-            assert_eq!(sha256, sha256_hex(v1_bytes));
-        }
-        other => panic!("expected Reused, got {other:?}"),
-    }
-
-    // Re-importing the exact same `(path, turn, sha256)` does not even append a duplicate line.
-    let noop = import_artifact(
-        &lb,
-        thread,
-        &chart_copy,
-        Some("out/chart_copy.png"),
-        Some(t2),
-        ConflictPolicy::ReturnConflict,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(noop, ImportOutcome::Reused { file_id: id, binding_appended: false, .. } if id == file_id));
-
-    // Turn 3: edit `chart.png` in place on disk. Because Lockbook still has `v1_bytes`, CAS
-    // succeeds and overwrites the SAME `file_id` in place!
+    // Turn 2: edit `chart.png` in place on disk while its `file_id` is NOT shared with any other
+    // distinct path. Because Lockbook still has `v1_bytes`, CAS succeeds and overwrites the SAME
+    // `file_id` in place!
     let v2_bytes = b"\x89PNG\r\n\x1a\nchart-version-2-updated";
     std::fs::write(&chart, v2_bytes).unwrap();
     let updated = import_artifact(
@@ -283,7 +248,7 @@ async fn import_dedupes_identical_sha256_and_updates_in_place_on_same_file_id() 
         thread,
         &chart,
         Some("out/chart.png"),
-        Some(t3),
+        Some(t2),
         ConflictPolicy::ReturnConflict,
     )
     .await
@@ -303,6 +268,44 @@ async fn import_dedupes_identical_sha256_and_updates_in_place_on_same_file_id() 
     }
     assert_eq!(lb.read_document(file_id).await.unwrap(), v2_bytes);
 
+    // Turn 3: identical bytes from a DIFFERENT path (`chart_copy.png`) reuse the exact same
+    // `file_id` with zero duplicate storage, appending a lightweight binding for `t3`.
+    let chart_copy = tmp.path().join("chart_copy.png");
+    std::fs::write(&chart_copy, v2_bytes).unwrap();
+    let reused = import_artifact(
+        &lb,
+        thread,
+        &chart_copy,
+        Some("out/chart_copy.png"),
+        Some(t3),
+        ConflictPolicy::ReturnConflict,
+    )
+    .await
+    .unwrap();
+    match reused {
+        ImportOutcome::Reused { file_id: reused_id, binding_appended, sha256, .. } => {
+            assert_eq!(reused_id, file_id);
+            assert!(binding_appended);
+            assert_eq!(sha256, sha256_hex(v2_bytes));
+        }
+        other => panic!("expected Reused, got {other:?}"),
+    }
+
+    // Re-importing the exact same `(path, turn, sha256)` does not even append a duplicate line.
+    let noop = import_artifact(
+        &lb,
+        thread,
+        &chart_copy,
+        Some("out/chart_copy.png"),
+        Some(t3),
+        ConflictPolicy::ReturnConflict,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(noop, ImportOutcome::Reused { file_id: id, binding_appended: false, .. } if id == file_id)
+    );
+
     // Verify the thread recorded bindings for t1, t2, and t3 all pointing to `file_id`.
     let buf = read(&lb, thread).await.unwrap();
     let arts = buf.artifacts();
@@ -310,8 +313,148 @@ async fn import_dedupes_identical_sha256_and_updates_in_place_on_same_file_id() 
     assert!(arts.iter().all(|a| a.file_id == file_id));
     assert_eq!(arts[0].turn, Some(t1));
     assert_eq!(arts[0].sha256, Some(sha256_hex(v1_bytes).as_str()));
+    assert_eq!(arts[1].turn, Some(t2));
+    assert_eq!(arts[1].sha256, Some(sha256_hex(v2_bytes).as_str()));
     assert_eq!(arts[2].turn, Some(t3));
     assert_eq!(arts[2].sha256, Some(sha256_hex(v2_bytes).as_str()));
+}
+
+#[tokio::test]
+async fn shared_deduplicated_file_id_is_never_overwritten_in_place() {
+    let tmp = TempDir::new("shared-dedup-no-corrupt");
+    let lb = test_core_with_account().await;
+    let thread = lb.create_at_path("shared.thread").await.unwrap().id;
+    let me = Me { by: lb.get_account().unwrap().username.clone(), device: "mac".into() };
+
+    let t1 = Uuid::new_v4();
+    let t2 = Uuid::new_v4();
+    let t3 = Uuid::new_v4();
+    write_lines(&lb, thread, &make_turn_lines(&me, t1, "turn 1")).await;
+    write_lines(&lb, thread, &make_turn_lines(&me, t2, "turn 2")).await;
+    write_lines(&lb, thread, &make_turn_lines(&me, t3, "turn 3")).await;
+
+    let path_a = tmp.path().join("a.png");
+    let path_b = tmp.path().join("b.png");
+    let v1 = b"\x89PNG\r\n\x1a\nshared-v1";
+    std::fs::write(&path_a, v1).unwrap();
+    std::fs::write(&path_b, v1).unwrap();
+
+    // Import `a.png` -> creates `shared_id`.
+    let res_a = import_artifact(
+        &lb,
+        thread,
+        &path_a,
+        Some("a.png"),
+        Some(t1),
+        ConflictPolicy::ReturnConflict,
+    )
+    .await
+    .unwrap();
+    let shared_id = res_a.file_id();
+
+    // Import `b.png` with identical bytes -> deduplicates onto `shared_id`.
+    let res_b = import_artifact(
+        &lb,
+        thread,
+        &path_b,
+        Some("b.png"),
+        Some(t2),
+        ConflictPolicy::ReturnConflict,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(res_b, ImportOutcome::Reused { file_id, .. } if file_id == shared_id));
+
+    // Now edit `a.png` to v2 and re-import. Because `b.png`'s latest active binding still points
+    // to `shared_id`, `a.png` MUST create a new file rather than overwriting `shared_id` in place!
+    let v2 = b"\x89PNG\r\n\x1a\na-only-v2";
+    std::fs::write(&path_a, v2).unwrap();
+    let res_a2 = import_artifact(
+        &lb,
+        thread,
+        &path_a,
+        Some("a.png"),
+        Some(t3),
+        ConflictPolicy::ReturnConflict,
+    )
+    .await
+    .unwrap();
+    match res_a2 {
+        ImportOutcome::Created { file_id: new_id, sha256, .. } => {
+            assert_ne!(new_id, shared_id);
+            assert_eq!(sha256, sha256_hex(v2));
+            assert_eq!(lb.read_document(new_id).await.unwrap(), v2);
+        }
+        other => panic!("expected Created for diverged shared artifact, got {other:?}"),
+    }
+    // `b.png`'s backing document (`shared_id`) is completely intact with `v1`!
+    assert_eq!(lb.read_document(shared_id).await.unwrap(), v1);
+}
+
+#[tokio::test]
+async fn scan_deduplicates_across_turns_and_uses_latest_artifact_and_latest_session() {
+    let tmp = TempDir::new("scan-multiturn");
+    let old_dir = tmp.path().join("old_ws");
+    let new_dir = tmp.path().join("new_ws");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::create_dir_all(&new_dir).unwrap();
+
+    let plot = new_dir.join("plot.png");
+    let v1 = b"\x89PNG\r\n\x1a\nplot-v1";
+    std::fs::write(&plot, v1).unwrap();
+
+    let lb = test_core_with_account().await;
+    let thread = lb.create_at_path("multiturn.thread").await.unwrap().id;
+    let me = Me { by: lb.get_account().unwrap().username.clone(), device: "mac".into() };
+
+    let t1 = Uuid::new_v4();
+    let t2 = Uuid::new_v4();
+    // Write an older Session followed by a handed-off newer Session (`latest_session()`).
+    write_lines(
+        &lb,
+        thread,
+        &[
+            me.line(Body::Session {
+                harness: "claude_code".into(),
+                native: "s1".into(),
+                cwd: old_dir.to_string_lossy().into_owned(),
+            }),
+            me.line(Body::Session {
+                harness: "claude_code".into(),
+                native: "s2".into(),
+                cwd: new_dir.to_string_lossy().into_owned(),
+            }),
+        ],
+    )
+    .await;
+    write_lines(&lb, thread, &make_turn_lines(&me, t1, "Turn 1 ![plot](./plot.png)")).await;
+    // Import Turn 1 version (v1).
+    import_artifact(&lb, thread, &plot, Some("plot.png"), Some(t1), ConflictPolicy::NewSnapshot)
+        .await
+        .unwrap();
+
+    // Update `plot.png` to v2, mention it in Turn 2, and import Turn 2 version (v2).
+    let v2 = b"\x89PNG\r\n\x1a\nplot-v2";
+    std::fs::write(&plot, v2).unwrap();
+    write_lines(&lb, thread, &make_turn_lines(&me, t2, "Turn 2 [plot](./plot.png)")).await;
+    import_artifact(&lb, thread, &plot, Some("plot.png"), Some(t2), ConflictPolicy::NewSnapshot)
+        .await
+        .unwrap();
+
+    // Pass `cwd = None` so `scan_thread_artifacts` must use `buffer.latest_session()`.
+    let buf = read(&lb, thread).await.unwrap();
+    let candidates = scan_thread_artifacts(&buf, None);
+    assert_eq!(candidates.len(), 1, "{candidates:#?}");
+    let c = &candidates[0];
+    assert_eq!(c.local_path, plot);
+    assert_eq!(c.turn, t2, "should keep the most recent turn");
+    assert!(c.is_embed, "should preserve embed flag from earlier turn");
+    assert!(c.already_imported);
+    assert!(
+        !c.updated_since_import,
+        "already imported v2 in turn 2 must NOT be flagged updated_since_import"
+    );
+    assert!(!c.recommended());
 }
 
 #[tokio::test]
