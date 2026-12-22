@@ -535,6 +535,9 @@ impl<'ast> MdRender {
             Some(ResolvedLink::External(target)) => {
                 ctx.open_url(egui::OpenUrl { url: target, new_tab: true })
             }
+            Some(ResolvedLink::LocalFile(target)) => {
+                crate::resolvers::local_link::open_local_file(target, ctx);
+            }
             None => self.explain_unopenable(url, self.link_state_for_url(url), ctx),
         }
     }
@@ -626,6 +629,7 @@ impl<'ast> MdRender {
         } else {
             match self.resolve_link(url) {
                 Some(ResolvedLink::File(id)) => Some(id),
+                Some(ResolvedLink::LocalFile(target)) => return target.display_with_lines(),
                 _ => None,
             }
         };
@@ -687,6 +691,7 @@ impl<'ast> MdRender {
         let mut wikilinks = vec![];
         let mut linked = vec![];
         let mut urls = vec![];
+        let mut local_files = vec![];
         let mut broken = vec![];
 
         for node in root.descendants() {
@@ -719,11 +724,12 @@ impl<'ast> MdRender {
                 Some(ResolvedLink::External(url)) => {
                     urls.push(egui::OpenUrl { url, new_tab: false });
                 }
+                Some(ResolvedLink::LocalFile(target)) => local_files.push(target),
                 None => broken.push((url, false)),
             }
         }
 
-        let opening = wikilinks.len() + linked.len() + urls.len();
+        let opening = wikilinks.len() + linked.len() + urls.len() + local_files.len();
         if opening == 0 {
             // nothing opens: say why the first link doesn't
             match broken.first() {
@@ -747,6 +753,9 @@ impl<'ast> MdRender {
         }
         for url in urls {
             ctx.open_url(url);
+        }
+        for target in local_files {
+            crate::resolvers::local_link::open_local_file(target, ctx);
         }
     }
 
@@ -858,7 +867,9 @@ impl<'ast> MdRender {
             {
                 url
             }
-            ResolvedLink::External(_) => return LinkMetaLookup::Unavailable,
+            ResolvedLink::External(_) | ResolvedLink::LocalFile(_) => {
+                return LinkMetaLookup::Unavailable;
+            }
         };
 
         match self.previews.get(&resolved_url) {

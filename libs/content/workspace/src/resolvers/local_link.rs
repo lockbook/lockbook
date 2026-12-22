@@ -1,0 +1,1746 @@
+//! Unified local-file link resolution for threads and notes:
+//!
+//! 1. **Vault recovery**: `file://` URLs that point to a Lockbook document (e.g.
+//!    `file:///lockbook/threads/%F0%9F%93%88GTM/threads-GTM.md`) are percent-decoded and
+//!    recovered into `ResolvedLink::File(uuid)` on every device.
+//! 2. **Artifact table lookup**: local paths captured by a thread's `Body::Artifact` lines
+//!    resolve to `ResolvedLink::File(file_id)` on every device (turn-scoped first, then latest).
+//! 3. **Unified `LocalRef` parsing**: parses `file://`, host absolute paths, and `cwd`-relative
+//!    repo paths (with `#L10`, `#L10-20`, `#L10-L20`, `:10`, `:10-20`, `:10:5` line anchors)
+//!    into `ResolvedLink::LocalFile(LocalFileTarget)` so local files never render as red broken
+//!    vault errors and never choke OS `open`.
+//! 4. **Clean OS handoff + calm fallback**: on the host desktop, opens existing files/dirs off
+//!    the UI thread (with deleted-worktree re-basing and line-aware editor dispatch); on remote
+//!    devices, mobile, or missing host files, opens a calm sheet with Copy path and optional
+//!    Open on GitHub.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use lb_rs::Uuid;
+use lb_rs::model::thread::{Body, Buffer, Checkout};
+use urlencoding::decode;
+
+use crate::file_cache::{FileCache, FilesExt, Reach, ResolvedLink, split_fragment, web_link};
+use crate::resolvers::link::{FileCacheLinkResolver, LinkResolver, LinkState};
+
+/// A 1-based line or inclusive line range attached to a local file link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LineRange {
+    pub start: usize,
+    pub end: Option<usize>,
+}
+
+impl LineRange {
+    pub fn new(start: usize, end: Option<usize>) -> Option<Self> {
+        if start == 0 {
+            return None;
+        }
+        let end = match end {
+            Some(e) if e < start => return None,
+            Some(e) if e == start => None,
+            other => other,
+        };
+        Some(Self { start, end })
+    }
+
+    /// Format as `10` or `10-20` for display and clipboard paths.
+    pub fn format_colon(self) -> String {
+        match self.end {
+            Some(end) if end != self.start => format!("{}-{end}", self.start),
+            _ => self.start.to_string(),
+        }
+    }
+
+    /// Format as `#L10` or `#L10-L20` for GitHub blob URLs.
+    pub fn format_github_fragment(self) -> String {
+        match self.end {
+            Some(end) if end != self.start => format!("#L{}-L{end}", self.start),
+            _ => format!("#L{}", self.start),
+        }
+    }
+}
+
+/// A resolved host-filesystem link target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFileTarget {
+    /// Human-readable path (repo-relative when inside the checkout, else full host path).
+    pub display_path: String,
+    /// Full path on the host filesystem (with `#L` / `:line` stripped).
+    pub host_path: String,
+    /// Path relative to the repo/checkout root, if inside one.
+    pub rel_path: Option<String>,
+    /// Optional line or line range.
+    pub line_range: Option<LineRange>,
+    /// Whether this device is the thread's host desktop.
+    pub is_host_here: bool,
+    /// Host device name (e.g. `"travis-mac"`), when known.
+    pub host_device: Option<String>,
+    /// Synthesized GitHub URL when `remote_url`, `full_commit`, `!dirty`, and `rel_path` exist.
+    pub github_url: Option<String>,
+    /// Active repo root on the host, used to re-base deleted worktree paths.
+    pub repo_root: Option<String>,
+    /// True when the link explicitly names a directory (trailing `/`).
+    pub is_dir: bool,
+}
+
+impl LocalFileTarget {
+    /// Display path with `:line` / `:start-end` appended when present.
+    pub fn display_with_lines(&self) -> String {
+        match self.line_range {
+            Some(lr) => format!("{}:{}", self.display_path, lr.format_colon()),
+            None => self.display_path.clone(),
+        }
+    }
+}
+
+/// A calm modal sheet shown when a local-file link can't open directly (non-host, mobile, or
+/// deleted from disk).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalFileSheet {
+    pub target: LocalFileTarget,
+    pub missing_on_host: bool,
+}
+
+const PENDING_SHEETS_KEY: &str = "pending_local_file_sheets";
+const ACTIVE_SHEETS_KEY: &str = "active_local_file_sheets";
+
+/// Enqueue a local-file sheet to be picked up by `Workspace::show_open_tab`.
+pub fn push_local_file_sheet(ctx: &egui::Context, sheet: LocalFileSheet) {
+    ctx.memory_mut(|m| {
+        let mut sheets: Vec<LocalFileSheet> = m
+            .data
+            .get_temp(egui::Id::unique(PENDING_SHEETS_KEY))
+            .unwrap_or_default();
+        sheets.push(sheet);
+        m.data
+            .insert_temp(egui::Id::unique(PENDING_SHEETS_KEY), sheets);
+    });
+    ctx.request_repaint();
+}
+
+/// Drain newly requested local-file sheets for the workspace.
+pub(crate) fn pop_pending_local_file_sheets(ctx: &egui::Context) -> Vec<LocalFileSheet> {
+    ctx.memory_mut(|m| {
+        m.data
+            .remove_temp::<Vec<LocalFileSheet>>(egui::Id::unique(PENDING_SHEETS_KEY))
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn enqueue_active_local_file_sheets(
+    ctx: &egui::Context, sheets: Vec<LocalFileSheet>,
+) {
+    if sheets.is_empty() {
+        return;
+    }
+    ctx.memory_mut(|m| {
+        let mut queue: VecDeque<LocalFileSheet> = m
+            .data
+            .get_temp(egui::Id::unique(ACTIVE_SHEETS_KEY))
+            .unwrap_or_default();
+        queue.extend(sheets);
+        m.data
+            .insert_temp(egui::Id::unique(ACTIVE_SHEETS_KEY), queue);
+    });
+}
+
+pub(crate) fn front_local_file_sheet(ctx: &egui::Context) -> Option<LocalFileSheet> {
+    ctx.memory(|m| {
+        m.data
+            .get_temp::<VecDeque<LocalFileSheet>>(egui::Id::unique(ACTIVE_SHEETS_KEY))
+            .and_then(|q| q.front().cloned())
+    })
+}
+
+pub(crate) fn has_local_file_sheet(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| {
+        m.data
+            .get_temp::<VecDeque<LocalFileSheet>>(egui::Id::unique(ACTIVE_SHEETS_KEY))
+            .is_some_and(|q| !q.is_empty())
+    })
+}
+
+pub(crate) fn pop_front_local_file_sheet(ctx: &egui::Context) {
+    ctx.memory_mut(|m| {
+        if let Some(mut queue) = m
+            .data
+            .get_temp::<VecDeque<LocalFileSheet>>(egui::Id::unique(ACTIVE_SHEETS_KEY))
+        {
+            queue.pop_front();
+            if queue.is_empty() {
+                m.data
+                    .remove_temp::<VecDeque<LocalFileSheet>>(egui::Id::unique(ACTIVE_SHEETS_KEY));
+            } else {
+                m.data
+                    .insert_temp(egui::Id::unique(ACTIVE_SHEETS_KEY), queue);
+            }
+        }
+    });
+}
+
+pub(crate) fn clear_local_file_sheets(ctx: &egui::Context) {
+    ctx.memory_mut(|m| {
+        m.data
+            .remove_temp::<VecDeque<LocalFileSheet>>(egui::Id::unique(ACTIVE_SHEETS_KEY));
+    });
+}
+
+/// An artifact binding captured from a thread's `Body::Artifact` line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactBinding {
+    pub path: String,
+    pub rel_path: Option<String>,
+    pub file_id: Uuid,
+    pub turn: Option<Uuid>,
+    pub sha256: Option<String>,
+    pub version: Option<u64>,
+}
+
+/// Context extracted from a thread document for resolving local links, artifacts, and GitHub
+/// fallback URLs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadLinkContext {
+    /// Working directory of the thread's coding harness session (None for Lockbook-native chat).
+    pub cwd: Option<String>,
+    /// Host device name from the session line.
+    pub host_device: Option<String>,
+    /// Whether this device is the session's host desktop.
+    pub is_host_here: bool,
+    /// Checkout metadata for the scoped turn (or latest turn in the thread).
+    pub checkout: Option<Checkout>,
+    /// Active repo root on the host (from latest checkout), used for deleted-worktree re-basing.
+    pub repo_root: Option<String>,
+    /// Turn id for turn-scoped `Body::Artifact` and checkout lookup.
+    pub turn: Option<Uuid>,
+    /// Active `Body::Artifact` bindings in line order.
+    pub artifacts: Vec<ArtifactBinding>,
+}
+
+const IS_DESKTOP_PLATFORM: bool =
+    cfg!(not(any(target_family = "wasm", target_os = "ios", target_os = "android")));
+
+impl ThreadLinkContext {
+    /// Builds link context from a thread `Buffer`, current account `me`, current `device`, and
+    /// optional `turn` id.
+    pub fn from_buffer(buffer: &Buffer, me: &str, device: &str, turn: Option<Uuid>) -> Self {
+        let session = buffer.session();
+        let coding_session = session
+            .as_ref()
+            .filter(|s| s.harness != "lockbook" && is_valid_host_cwd(s.cwd));
+
+        let cwd = coding_session.map(|s| normalize_host_path(s.cwd));
+        let host_device = coding_session
+            .or(session.as_ref())
+            .filter(|s| !s.device.is_empty())
+            .map(|s| s.device.to_string());
+        let is_host_here = IS_DESKTOP_PLATFORM
+            && coding_session.is_some_and(|s| s.by == me && s.device == device);
+
+        let turns = buffer.turns();
+        let active_turns: HashSet<Uuid> = turns.iter().map(|t| t.id).collect();
+
+        let repo_root = turns
+            .iter()
+            .rev()
+            .find_map(|t| t.checkout.and_then(|c| c.repo_root.as_deref()))
+            .filter(|r| is_valid_host_cwd(r))
+            .map(normalize_host_path);
+
+        let checkout = match turn {
+            Some(target_turn) => {
+                // Prefer this turn's checkout, else the latest checkout at or before this turn,
+                // else the latest checkout anywhere in the thread.
+                let pos = turns.iter().position(|t| t.id == target_turn);
+                let up_to = match pos {
+                    Some(idx) => turns[..=idx]
+                        .iter()
+                        .rev()
+                        .find_map(|t| t.checkout.cloned()),
+                    None => None,
+                };
+                up_to.or_else(|| turns.iter().rev().find_map(|t| t.checkout.cloned()))
+            }
+            None => turns.iter().rev().find_map(|t| t.checkout.cloned()),
+        };
+
+        let artifacts = buffer
+            .lines()
+            .filter_map(|line| match &line.body {
+                Body::Artifact { path, rel_path, file_id, turn: art_turn, sha256, version } => {
+                    if let Some(t) = art_turn {
+                        if !active_turns.contains(t) {
+                            return None;
+                        }
+                    }
+                    Some(ArtifactBinding {
+                        path: path.clone(),
+                        rel_path: rel_path.clone(),
+                        file_id: *file_id,
+                        turn: *art_turn,
+                        sha256: sha256.clone(),
+                        version: *version,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+
+        Self { cwd, host_device, is_host_here, checkout, repo_root, turn, artifacts }
+    }
+}
+
+/// Thread-aware `LinkResolver`: checks Lockbook vault files, vault-recovers `file://` vault URLs,
+/// looks up captured `Body::Artifact` bindings, and resolves host/repo local references cleanly.
+#[derive(Clone)]
+pub struct ThreadLinkResolver {
+    files: Arc<RwLock<FileCache>>,
+    file_id: Uuid,
+    context: ThreadLinkContext,
+}
+
+impl ThreadLinkResolver {
+    pub fn new(files: Arc<RwLock<FileCache>>, file_id: Uuid, context: ThreadLinkContext) -> Self {
+        Self { files, file_id, context }
+    }
+
+    /// Convenience constructor directly from a thread `Buffer` + identity + optional turn id.
+    pub fn from_buffer(
+        files: Arc<RwLock<FileCache>>, file_id: Uuid, buffer: &Buffer, me: &str, device: &str,
+        turn: Option<Uuid>,
+    ) -> Self {
+        let context = ThreadLinkContext::from_buffer(buffer, me, device, turn);
+        Self::new(files, file_id, context)
+    }
+
+    pub fn context(&self) -> &ThreadLinkContext {
+        &self.context
+    }
+
+    fn base(&self) -> FileCacheLinkResolver {
+        FileCacheLinkResolver::new(Arc::clone(&self.files), self.file_id)
+    }
+}
+
+impl LinkResolver for ThreadLinkResolver {
+    fn resolve_link(&self, url: &str) -> Option<ResolvedLink> {
+        let files = self.files.read().unwrap();
+        // 1. Standard Lockbook link (`lb://`, relative/absolute vault paths, attachments, `#heading`).
+        if let Some((id, _)) = files.locate_link(url, self.file_id) {
+            return Some(ResolvedLink::File(id));
+        }
+        // 2. Vault recovery for `file://` URLs pointing into Lockbook.
+        if let Some((id, _)) = recover_vault_file_url(&files, url, self.file_id) {
+            return Some(ResolvedLink::File(id));
+        }
+        // 3. Regular web URLs (`file://` is excluded from `web_link`).
+        if web_link(url) {
+            return Some(ResolvedLink::External(url.to_string()));
+        }
+        // 4. Unified `LocalRef` parsing + `Body::Artifact` lookup + GitHub fallback synthesis.
+        let parsed = parse_local_ref(url, &self.context)?;
+        if let Some(file_id) = lookup_artifact(
+            &files,
+            &self.context.artifacts,
+            &parsed.host_path,
+            parsed.rel_path.as_deref(),
+            self.context.turn,
+        ) {
+            return Some(ResolvedLink::File(file_id));
+        }
+        Some(ResolvedLink::LocalFile(build_local_target(parsed, &self.context)))
+    }
+
+    fn resolve_wikilink(&self, title: &str) -> Option<Uuid> {
+        self.base().resolve_wikilink(title)
+    }
+
+    fn link_state(&self, url: &str) -> LinkState {
+        let files = self.files.read().unwrap();
+        if let Some((_, Reach::Scope)) = files.locate_link(url, self.file_id) {
+            return LinkState::Normal;
+        }
+        if files.locate_link(url, self.file_id).is_some() {
+            drop(files);
+            return self.base().link_state(url);
+        }
+        drop(files);
+
+        match self.resolve_link(url) {
+            Some(ResolvedLink::File(_) | ResolvedLink::External(_) | ResolvedLink::LocalFile(_)) => {
+                LinkState::Normal
+            }
+            None => self.base().link_state(url),
+        }
+    }
+
+    fn wikilink_state(&self, title: &str) -> LinkState {
+        self.base().wikilink_state(title)
+    }
+
+    fn confirmation(&self, url: &str) -> Option<String> {
+        self.base().confirmation(url)
+    }
+
+    fn wikilink_confirmation(&self, title: &str) -> Option<String> {
+        self.base().wikilink_confirmation(title)
+    }
+
+    fn wikilink_placement(&self, title: &str) -> Option<(Uuid, Vec<String>)> {
+        self.base().wikilink_placement(title)
+    }
+}
+
+/// Result of parsing a local-file reference before wrapping into [`LocalFileTarget`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLocalRef {
+    pub host_path: String,
+    pub display_path: String,
+    pub rel_path: Option<String>,
+    pub line_range: Option<LineRange>,
+    pub is_dir: bool,
+}
+
+/// Recovers a `file://` URL that actually points to a Lockbook document in `files`.
+///
+/// Handles Antigravity links such as `file:///lockbook/threads/%F0%9F%93%88GTM/threads-GTM.md`
+/// whether the vault has a top-level `/lockbook/` folder or `/threads/` directly at root.
+pub fn recover_vault_file_url(files: &FileCache, url: &str, note: Uuid) -> Option<(Uuid, Reach)> {
+    let rest = strip_file_scheme(url)?;
+    let (raw_path, fragment) = split_fragment(rest);
+    if raw_path.is_empty() {
+        return None;
+    }
+
+    let try_locate = |candidate: &str| -> Option<(Uuid, Reach)> {
+        let with_frag = match fragment {
+            Some(f) => format!("{candidate}#{f}"),
+            None => candidate.to_string(),
+        };
+        if let Some(found) = files.locate_link(&with_frag, note) {
+            return Some(found);
+        }
+        // Also try with trailing `:line` / `:line-end` stripped in case a harness appended it.
+        let decoded = decode_lossy(candidate);
+        let (stripped, lr) = strip_colon_line_range(&decoded);
+        if lr.is_some() {
+            return files.locate_link(stripped, note);
+        }
+        None
+    };
+
+    if let Some(found) = try_locate(raw_path) {
+        return Some(found);
+    }
+
+    // Some harnesses mount the vault under a virtual `/lockbook/` prefix.
+    if let Some(under_lockbook) = raw_path.strip_prefix("/lockbook/") {
+        let trimmed = format!("/{under_lockbook}");
+        if let Some(found) = try_locate(&trimmed) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+/// Parses a `file://` URL into a standalone [`LocalFileTarget`] for regular markdown notes
+/// (outside threads, where no session/checkout metadata exists).
+pub fn parse_standalone_file_url(url: &str) -> Option<LocalFileTarget> {
+    if strip_file_scheme(url).is_none() {
+        return None;
+    }
+    let ctx = ThreadLinkContext { is_host_here: IS_DESKTOP_PLATFORM, ..Default::default() };
+    let parsed = parse_local_ref(url, &ctx)?;
+    Some(build_local_target(parsed, &ctx))
+}
+
+/// Parses any supported local-file reference (`file://`, host absolute path, or `cwd`-relative
+/// repo path) into a normalized [`ParsedLocalRef`].
+pub fn parse_local_ref(url: &str, ctx: &ThreadLinkContext) -> Option<ParsedLocalRef> {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('#') {
+        return None;
+    }
+
+    let (host_path, line_range, is_dir) = if let Some(after_file) = strip_file_scheme(url) {
+        let (raw_path, fragment) = split_hash(after_file);
+        let mut line_range = fragment.and_then(parse_hash_line_range);
+        let decoded = decode_lossy(raw_path);
+        let path = if line_range.is_none() {
+            let (stripped, lr) = strip_colon_line_range(&decoded);
+            line_range = lr;
+            stripped.to_string()
+        } else {
+            decoded
+        };
+        // RFC 8089 Windows `file:///C:/foo` -> `C:/foo`.
+        let path = strip_windows_file_url_slash(&path);
+        if path.is_empty() {
+            return None;
+        }
+        let is_dir = path.ends_with('/') || path.ends_with('\\');
+        let normalized = normalize_host_path(path);
+        (normalized, line_range, is_dir)
+    } else if is_non_file_scheme(url) {
+        return None;
+    } else if starts_like_absolute_or_home(url) {
+        let (raw_path, fragment) = split_hash(url);
+        let mut line_range = fragment.and_then(parse_hash_line_range);
+        let decoded = decode_lossy(raw_path);
+        let path = if line_range.is_none() {
+            let (stripped, lr) = strip_colon_line_range(&decoded);
+            line_range = lr;
+            stripped.to_string()
+        } else {
+            decoded
+        };
+        if path.is_empty() {
+            return None;
+        }
+        let is_dir = path.ends_with('/') || path.ends_with('\\');
+        let normalized = normalize_host_path(&path);
+        if !looks_like_host_absolute_path(&normalized, ctx, line_range.is_some()) {
+            return None;
+        }
+        (normalized, line_range, is_dir)
+    } else {
+        // `cwd`-relative path (only when the thread has a valid coding-session `cwd`).
+        let cwd = ctx.cwd.as_deref().filter(|c| is_valid_host_cwd(c))?;
+        let (raw_path, fragment) = split_hash(url);
+        let mut line_range = fragment.and_then(parse_hash_line_range);
+        let decoded = decode_lossy(raw_path);
+        let path = if line_range.is_none() {
+            let (stripped, lr) = strip_colon_line_range(&decoded);
+            line_range = lr;
+            stripped.to_string()
+        } else {
+            decoded
+        };
+        if path.is_empty() || !looks_like_repo_relative_path(&path, line_range.is_some()) {
+            return None;
+        }
+        let is_dir = path.ends_with('/') || path.ends_with('\\');
+        let joined = join_and_normalize(cwd, &path);
+        (joined, line_range, is_dir)
+    };
+
+    let rel_path = compute_rel_path(&host_path, ctx);
+    let display_path = rel_path.clone().unwrap_or_else(|| host_path.clone());
+
+    Some(ParsedLocalRef { host_path, display_path, rel_path, line_range, is_dir })
+}
+
+fn build_local_target(parsed: ParsedLocalRef, ctx: &ThreadLinkContext) -> LocalFileTarget {
+    let github_url = match (ctx.checkout.as_ref(), parsed.rel_path.as_deref()) {
+        (Some(checkout), Some(rel)) => {
+            synthesize_github_url(checkout, rel, parsed.line_range, parsed.is_dir)
+        }
+        _ => None,
+    };
+    let repo_root = ctx.repo_root.clone().or_else(|| {
+        ctx.checkout
+            .as_ref()
+            .and_then(|c| c.repo_root.as_deref())
+            .filter(|r| is_valid_host_cwd(r))
+            .map(normalize_host_path)
+    });
+    LocalFileTarget {
+        display_path: parsed.display_path,
+        host_path: parsed.host_path,
+        rel_path: parsed.rel_path,
+        line_range: parsed.line_range,
+        is_host_here: ctx.is_host_here,
+        host_device: ctx.host_device.clone(),
+        github_url,
+        repo_root,
+        is_dir: parsed.is_dir,
+    }
+}
+
+/// Looks up a captured `Body::Artifact` binding for `(host_path, rel_path, turn)` whose target
+/// document still exists in `files`.
+pub fn lookup_artifact(
+    files: &FileCache, artifacts: &[ArtifactBinding], host_path: &str, rel_path: Option<&str>,
+    turn: Option<Uuid>,
+) -> Option<Uuid> {
+    if artifacts.is_empty() {
+        return None;
+    }
+    let norm_host = normalize_for_compare(host_path);
+    let norm_rel = rel_path.map(normalize_for_compare);
+
+    let matches_binding = |b: &ArtifactBinding| -> bool {
+        let b_path = normalize_for_compare(&b.path);
+        if b_path == norm_host {
+            return true;
+        }
+        if let Some(ref nr) = norm_rel {
+            if b_path == *nr {
+                return true;
+            }
+            if let Some(ref br) = b.rel_path {
+                if normalize_for_compare(br) == *nr {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let valid_doc = |id: Uuid| files.get_by_id(id).is_some_and(|f| f.is_document());
+
+    // Pass 1: exact turn-scoped match (latest line for this turn wins).
+    if let Some(t) = turn {
+        if let Some(found) = artifacts
+            .iter()
+            .rev()
+            .find(|b| b.turn == Some(t) && matches_binding(b) && valid_doc(b.file_id))
+        {
+            return Some(found.file_id);
+        }
+    }
+
+    // Pass 2: latest matching artifact anywhere in the thread.
+    artifacts
+        .iter()
+        .rev()
+        .find(|b| matches_binding(b) && valid_doc(b.file_id))
+        .map(|b| b.file_id)
+}
+
+/// Normalizes a GitHub remote URL (SSH SCP-style, `ssh://`, `git://`, or `http(s)://`) to
+/// `https://github.com/{owner}/{repo}`. Returns `None` for non-GitHub remotes.
+pub fn normalize_github_remote(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (host, path) = if let Some(rest) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .or_else(|| raw.strip_prefix("ssh://"))
+        .or_else(|| raw.strip_prefix("git://"))
+    {
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = host_port.strip_suffix(":22").unwrap_or(host_port);
+        (host, path)
+    } else if !raw.contains("://") && !raw.starts_with('/') && !raw.starts_with('.') {
+        let (user_host, path) = raw.split_once(':')?;
+        let host = user_host.rsplit_once('@').map_or(user_host, |(_, h)| h);
+        (host, path)
+    } else {
+        return None;
+    };
+
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let path = path
+        .trim_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or(path.trim_matches('/'))
+        .trim_end_matches('/');
+    let mut parts = path.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(format!("https://github.com/{owner}/{repo}"))
+}
+
+/// Synthesizes a permalink GitHub URL (`.../blob/<full_commit>/<rel_path>#L10-L20` or
+/// `.../tree/<full_commit>/<rel_path>`) when the checkout is clean and has a full commit SHA and
+/// GitHub remote URL.
+pub fn synthesize_github_url(
+    checkout: &Checkout, rel_path: &str, line_range: Option<LineRange>, is_dir: bool,
+) -> Option<String> {
+    if checkout.dirty {
+        return None;
+    }
+    let full_commit = checkout.full_commit.as_deref()?.trim();
+    if full_commit.len() < 7 || !full_commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let base = normalize_github_remote(checkout.remote_url.as_deref()?)?;
+
+    let rel = rel_path.replace('\\', "/");
+    let rel = rel.trim_matches('/');
+    let rel = match strip_worktree_prefix(rel) {
+        WorktreeStrip::Inner(inner) => inner,
+        WorktreeStrip::WorktreeRootOnly => return None,
+        WorktreeStrip::NotWorktree => rel,
+    };
+    if rel.is_empty() {
+        return None;
+    }
+    let mut encoded_segments = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        encoded_segments.push(urlencoding::encode(seg).into_owned());
+    }
+    if encoded_segments.is_empty() {
+        return None;
+    }
+    let encoded_rel = encoded_segments.join("/");
+    if is_dir {
+        Some(format!("{base}/tree/{full_commit}/{encoded_rel}"))
+    } else {
+        let frag = line_range
+            .map(LineRange::format_github_fragment)
+            .unwrap_or_default();
+        Some(format!("{base}/blob/{full_commit}/{encoded_rel}{frag}"))
+    }
+}
+
+/// Resolves the actual on-disk path for `target` on the host desktop, re-basing deleted worktree
+/// paths onto the active `repo_root` when possible.
+pub fn resolve_existing_host_path(target: &LocalFileTarget) -> Option<PathBuf> {
+    #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
+    {
+        let _ = target;
+        None
+    }
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    {
+        if !target.is_host_here {
+            return None;
+        }
+        let direct = expand_tilde(&target.host_path);
+        if direct.exists() {
+            return Some(direct);
+        }
+        // Worktree re-basing: if `host_path` was in a deleted worktree, check `repo_root/rel_path`.
+        if let (Some(repo_root), Some(rel_path)) =
+            (target.repo_root.as_deref(), target.rel_path.as_deref())
+        {
+            let root = expand_tilde(repo_root);
+            let candidate = root.join(rel_path);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+            if let WorktreeStrip::Inner(inner) = strip_worktree_prefix(rel_path) {
+                let candidate = root.join(inner);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Builds a line-aware GUI editor command from an editor environment variable (`LOCKBOOK_EDITOR`,
+/// `VISUAL`, `EDITOR`). Returns `None` for terminal-only editors (like `vim`/`nano`) unless
+/// `allow_custom` is true (`LOCKBOOK_EDITOR`).
+pub fn build_editor_command(
+    editor_env: &str, path: &Path, line: usize, allow_custom: bool,
+) -> Option<(String, Vec<String>)> {
+    let mut parts = editor_env.split_whitespace();
+    let program = parts.next()?.to_string();
+    let extra: Vec<String> = parts.map(str::to_string).collect();
+    let bin = Path::new(&program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&program)
+        .to_ascii_lowercase();
+    let bin = bin
+        .strip_suffix(".exe")
+        .or_else(|| bin.strip_suffix(".cmd"))
+        .unwrap_or(&bin);
+
+    let path_str = path.to_string_lossy().into_owned();
+    let path_line = format!("{path_str}:{line}");
+
+    match bin {
+        "code" | "code-insiders" | "codium" | "cursor" | "windsurf" | "agy" | "antigravity" => {
+            let mut args = extra;
+            args.push("-g".into());
+            args.push(path_line);
+            Some((program, args))
+        }
+        "zed" | "zed-preview" | "subl" | "sublime_text" | "mate" | "bbedit" => {
+            let mut args = extra;
+            args.push(path_line);
+            Some((program, args))
+        }
+        "idea" | "goland" | "rustrover" | "clion" | "pycharm" | "webstorm" | "rubymine"
+        | "fleet" => {
+            let mut args = extra;
+            args.push("--line".into());
+            args.push(line.to_string());
+            args.push(path_str);
+            Some((program, args))
+        }
+        _ if allow_custom => {
+            let has_placeholder = extra
+                .iter()
+                .any(|a| a.contains("{path}") || a.contains("{line}"));
+            let args = if has_placeholder {
+                extra
+                    .into_iter()
+                    .map(|a| {
+                        a.replace("{path}", &path_str)
+                            .replace("{line}", &line.to_string())
+                    })
+                    .collect()
+            } else {
+                let mut args = extra;
+                args.push(path_line);
+                args
+            };
+            Some((program, args))
+        }
+        _ => None,
+    }
+}
+
+/// Opens `target` on the host desktop via a line-aware editor (when configured and `line_range`
+/// is present) or cleanly via the OS file opener (with `#L` / `:line` stripped).
+pub fn open_local_file_on_host(target: &LocalFileTarget) -> Result<PathBuf, String> {
+    #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
+    {
+        let _ = target;
+        Err("local file handoff is unavailable on this platform".into())
+    }
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    {
+        use std::process::{Command, Stdio};
+
+        let path = resolve_existing_host_path(target)
+            .ok_or_else(|| format!("path does not exist on host: {}", target.host_path))?;
+        let is_dir = path.is_dir();
+
+        if !is_dir {
+            if let Some(lr) = target.line_range {
+                for (var, allow_custom) in
+                    [("LOCKBOOK_EDITOR", true), ("VISUAL", false), ("EDITOR", false)]
+                {
+                    if let Ok(val) = std::env::var(var) {
+                        if let Some((prog, args)) =
+                            build_editor_command(&val, &path, lr.start, allow_custom)
+                        {
+                            if Command::new(&prog)
+                                .args(&args)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn()
+                                .is_ok()
+                            {
+                                return Ok(path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        spawn_os_open(&path, is_dir).map_err(|err| err.to_string())?;
+        Ok(path)
+    }
+}
+
+#[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+fn spawn_os_open(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let _ = is_dir;
+        let mut c = Command::new("open");
+        c.arg(path);
+        c
+    };
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let mut cmd = {
+        let _ = is_dir;
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        if is_dir {
+            let mut c = Command::new("explorer");
+            c.arg(path);
+            c
+        } else {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "start", ""]).arg(path);
+            c
+        }
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+/// Entry point called when the user clicks a `ResolvedLink::LocalFile`.
+///
+/// Never performs filesystem IO on the UI thread: on host desktop, hands off on a background
+/// thread and shows the calm fallback sheet if the file no longer exists on disk; on non-host
+/// devices and mobile, immediately opens the calm fallback sheet.
+pub fn open_local_file(target: LocalFileTarget, ctx: &egui::Context) {
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    if target.is_host_here {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if open_local_file_on_host(&target).is_err() {
+                push_local_file_sheet(&ctx, LocalFileSheet { target, missing_on_host: true });
+            }
+        });
+        return;
+    }
+
+    push_local_file_sheet(ctx, LocalFileSheet { target, missing_on_host: false });
+}
+
+// ---------------------------------------------------------------------------
+// Internal parsing & path helpers
+// ---------------------------------------------------------------------------
+
+fn strip_file_scheme(url: &str) -> Option<&str> {
+    let head = url.get(..7)?;
+    if !head.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &url[7..];
+    if let Some(after_local) = rest
+        .get(..10)
+        .filter(|h| h.eq_ignore_ascii_case("localhost/"))
+        .map(|_| &rest[9..])
+    {
+        return Some(after_local);
+    }
+    Some(rest)
+}
+
+fn split_hash(s: &str) -> (&str, Option<&str>) {
+    match s.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (s, None),
+    }
+}
+
+fn decode_lossy(s: &str) -> String {
+    decode(s).map(|c| c.into_owned()).unwrap_or_else(|_| s.to_string())
+}
+
+fn is_non_file_scheme(url: &str) -> bool {
+    if let Some((scheme, rest)) = url.split_once(':') {
+        let valid_scheme = scheme.len() >= 2
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if !valid_scheme {
+            return false;
+        }
+        if rest.starts_with("//") {
+            return !scheme.eq_ignore_ascii_case("file");
+        }
+        let opaque = ["mailto", "tel", "sms", "data", "javascript", "about", "blob"];
+        if opaque.iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn strip_windows_file_url_slash(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix('/') {
+        if is_windows_drive_path(rest) {
+            return rest;
+        }
+    }
+    path
+}
+
+fn starts_like_absolute_or_home(url: &str) -> bool {
+    url.starts_with('/') || url.starts_with("~/") || is_windows_drive_path(url)
+}
+
+fn is_valid_host_cwd(cwd: &str) -> bool {
+    let t = cwd.trim();
+    !t.is_empty() && t != "/" && t != "\\"
+}
+
+/// Parses `#L10`, `#L10-20`, `#L10-L20`, `#L10C5-L20C10`, `#l10-l20`, `#10`, `#10-20`.
+fn parse_hash_line_range(fragment: &str) -> Option<LineRange> {
+    let f = fragment.trim();
+    if f.is_empty() {
+        return None;
+    }
+    let parse_one = |token: &str| -> Option<usize> {
+        let token = token
+            .strip_prefix('L')
+            .or_else(|| token.strip_prefix('l'))
+            .unwrap_or(token);
+        // Strip optional column suffix `C5` / `c5`.
+        let digits = token
+            .split_once(['C', 'c'])
+            .map_or(token, |(line, col)| {
+                if !col.is_empty() && col.chars().all(|c| c.is_ascii_digit()) {
+                    line
+                } else {
+                    token
+                }
+            });
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<usize>().ok().filter(|&n| n > 0)
+    };
+
+    if let Some((left, right)) = f.split_once('-') {
+        let start = parse_one(left)?;
+        let end = parse_one(right)?;
+        LineRange::new(start, Some(end))
+    } else {
+        let start = parse_one(f)?;
+        LineRange::new(start, None)
+    }
+}
+
+/// Strips trailing `:line`, `:line-end`, `:line:col`, or `:line:col-end:col` from a path.
+fn strip_colon_line_range(path: &str) -> (&str, Option<LineRange>) {
+    // Only consider colons in the final path segment (protects Windows `C:\...` and dirs).
+    let seg_start = path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let tail = &path[seg_start..];
+    let Some(first_colon_rel) = tail.find(':') else {
+        return (path, None);
+    };
+
+    // Try from the earliest colon in the final segment, then later colons (handles `foo:bar:10`).
+    for (colon_rel, _) in tail.match_indices(':') {
+        let prefix_len = seg_start + colon_rel;
+        if prefix_len == 0 || prefix_len == seg_start {
+            continue;
+        }
+        let suffix = &tail[colon_rel + 1..];
+        if let Some(lr) = parse_colon_suffix(suffix) {
+            return (&path[..prefix_len], Some(lr));
+        }
+    }
+    let _ = first_colon_rel;
+    (path, None)
+}
+
+fn parse_colon_suffix(suffix: &str) -> Option<LineRange> {
+    if suffix.is_empty() {
+        return None;
+    }
+    let parse_line_opt_col = |s: &str| -> Option<usize> {
+        let (line, col) = match s.split_once(':') {
+            Some((l, c)) => (l, Some(c)),
+            None => (s, None),
+        };
+        if line.is_empty() || !line.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        if let Some(c) = col {
+            if c.is_empty() || !c.chars().all(|ch| ch.is_ascii_digit()) {
+                return None;
+            }
+        }
+        line.parse::<usize>().ok().filter(|&n| n > 0)
+    };
+
+    if let Some((left, right)) = suffix.split_once('-') {
+        let start = parse_line_opt_col(left)?;
+        let end = parse_line_opt_col(right)?;
+        LineRange::new(start, Some(end))
+    } else {
+        let start = parse_line_opt_col(suffix)?;
+        LineRange::new(start, None)
+    }
+}
+
+fn looks_like_host_absolute_path(
+    path: &str, ctx: &ThreadLinkContext, has_line_anchor: bool,
+) -> bool {
+    if is_windows_drive_path(path) || path.starts_with("~/") {
+        return true;
+    }
+    const HOST_PREFIXES: &[&str] = &[
+        "/Users/",
+        "/home/",
+        "/tmp/",
+        "/private/tmp/",
+        "/private/var/",
+        "/var/",
+        "/opt/",
+        "/Volumes/",
+        "/Applications/",
+        "/Library/",
+        "/System/",
+        "/usr/",
+        "/etc/",
+        "/mnt/",
+        "/srv/",
+        "/root/",
+        "/nix/",
+        "/run/",
+    ];
+    if HOST_PREFIXES.iter().any(|p| path.starts_with(p)) {
+        return true;
+    }
+    if let Some(cwd) = ctx.cwd.as_deref() {
+        if path_under_prefix(path, cwd).is_some() || normalize_for_compare(path) == normalize_for_compare(cwd) {
+            return true;
+        }
+    }
+    if let Some(root) = ctx.repo_root.as_deref() {
+        if path_under_prefix(path, root).is_some() || normalize_for_compare(path) == normalize_for_compare(root) {
+            return true;
+        }
+    }
+    if has_line_anchor && path.starts_with('/') && path.len() > 1 {
+        return true;
+    }
+    false
+}
+
+fn looks_like_repo_relative_path(path: &str, has_line_anchor: bool) -> bool {
+    if has_line_anchor {
+        return true;
+    }
+    if path.starts_with("./") || path.starts_with("../") || path.contains('/') || path.contains('\\')
+    {
+        return true;
+    }
+    // Single filename with a plausible extension (e.g. `AGENTS.md`, `Cargo.toml`, `foo.rs`).
+    if let Some((stem, ext)) = path.rsplit_once('.') {
+        if !stem.is_empty()
+            && !stem.contains(' ')
+            && !ext.is_empty()
+            && ext.len() <= 10
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    const KNOWN_EXTENSIONLESS: &[&str] = &[
+        "Makefile",
+        "Dockerfile",
+        "Justfile",
+        "Gemfile",
+        "Rakefile",
+        "Procfile",
+        "Vagrantfile",
+        "Brewfile",
+        "LICENSE",
+        "README",
+        "CHANGELOG",
+        "AUTHORS",
+        "NOTICE",
+        "CODEOWNERS",
+    ];
+    KNOWN_EXTENSIONLESS
+        .iter()
+        .any(|name| path.eq_ignore_ascii_case(name))
+}
+
+fn normalize_host_path(path: &str) -> String {
+    if is_windows_drive_path(path) {
+        let drive = &path[..2];
+        let rest = &path[2..];
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in rest.split(['\\', '/']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+        return if parts.is_empty() {
+            format!("{drive}/")
+        } else {
+            format!("{drive}/{}", parts.join("/"))
+        };
+    }
+
+    let leading_tilde = path.starts_with("~/");
+    let leading_slash = path.starts_with('/');
+    let body = if leading_tilde { &path[2..] } else { path };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in body.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !leading_slash && !leading_tilde {
+                    parts.push("..");
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    if leading_tilde {
+        if parts.is_empty() { "~".into() } else { format!("~/{}", parts.join("/")) }
+    } else if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn join_and_normalize(base: &str, rel: &str) -> String {
+    let joined = format!("{}/{}", base.trim_end_matches(['/', '\\']), rel);
+    normalize_host_path(&joined)
+}
+
+fn normalize_for_compare(path: &str) -> String {
+    normalize_host_path(&path.replace('\\', "/"))
+}
+
+/// If `path` lies strictly underneath `prefix` on a segment boundary, returns the relative suffix.
+fn path_under_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let prefix = prefix.trim_end_matches(['/', '\\']);
+    if prefix.is_empty() {
+        return None;
+    }
+    let rest = path.strip_prefix(prefix)?;
+    let rest = rest.strip_prefix('/')?;
+    (!rest.is_empty()).then_some(rest)
+}
+
+enum WorktreeStrip<'a> {
+    NotWorktree,
+    WorktreeRootOnly,
+    Inner(&'a str),
+}
+
+/// Recognizes worktree path prefixes like `.claude/worktrees/<name>/<inner>`,
+/// `.worktree/<name>/<inner>`, `.worktrees/<name>/<inner>`, and `worktrees/<name>/<inner>`.
+fn strip_worktree_prefix(rel: &str) -> WorktreeStrip<'_> {
+    let rel = rel.trim_start_matches('/');
+    for marker in [".claude/worktrees/", ".worktrees/", ".worktree/", "worktrees/"] {
+        if let Some(after_marker) = rel.strip_prefix(marker) {
+            return match after_marker.split_once('/') {
+                Some((name, inner)) if !name.is_empty() && !inner.is_empty() => {
+                    WorktreeStrip::Inner(inner)
+                }
+                _ => WorktreeStrip::WorktreeRootOnly,
+            };
+        }
+    }
+    WorktreeStrip::NotWorktree
+}
+
+fn compute_rel_path(host_path: &str, ctx: &ThreadLinkContext) -> Option<String> {
+    let norm = normalize_for_compare(host_path);
+
+    let extract = |raw_rel: &str| -> Option<String> {
+        match strip_worktree_prefix(raw_rel) {
+            WorktreeStrip::Inner(inner) => Some(inner.to_string()),
+            WorktreeStrip::WorktreeRootOnly => None,
+            WorktreeStrip::NotWorktree => Some(raw_rel.to_string()),
+        }
+    };
+
+    // Prefer `repo_root` so paths under a subdirectory `cwd` still get the true repo-relative path.
+    let active_root = ctx.repo_root.as_deref().or_else(|| {
+        ctx.checkout
+            .as_ref()
+            .and_then(|c| c.repo_root.as_deref())
+    });
+    if let Some(root) = active_root {
+        let norm_root = normalize_for_compare(root);
+        if let Some(raw_rel) = path_under_prefix(&norm, &norm_root) {
+            return extract(raw_rel);
+        }
+    }
+
+    if let Some(cwd) = ctx.cwd.as_deref() {
+        let norm_cwd = normalize_for_compare(cwd);
+        if let Some(raw_rel) = path_under_prefix(&norm, &norm_cwd) {
+            return extract(raw_rel);
+        }
+    }
+
+    // Even if `host_path` points into a sibling worktree outside `repo_root`/`cwd`, extract the
+    // inner repo-relative path after a worktree marker.
+    for marker in ["/.claude/worktrees/", "/.worktrees/", "/.worktree/", "/worktrees/"] {
+        if let Some((_, after_marker)) = norm.split_once(marker) {
+            if let Some((name, inner)) = after_marker.split_once('/') {
+                if !name.is_empty() && !inner.is_empty() {
+                    return Some(inner.to_string());
+                }
+            }
+            return None;
+        }
+    }
+
+    None
+}
+
+#[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::files::{at, cache, tree};
+    use lb_rs::model::thread::Line;
+
+    fn mk_line(by: &str, device: &str, body: Body) -> Line {
+        Line { id: Uuid::new_v4(), ts: 1, by: by.into(), device: device.into(), body }
+    }
+
+    fn clean_checkout(repo_root: &str) -> Checkout {
+        Checkout {
+            branch: "main".into(),
+            commit: "0123456".into(),
+            dirty: false,
+            full_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            remote_url: Some("git@github.com:lockbook/lockbook.git".into()),
+            repo_root: Some(repo_root.into()),
+        }
+    }
+
+    fn coding_ctx(is_host_here: bool) -> ThreadLinkContext {
+        let root = "/Users/travis/Code/lockbook/lockbook";
+        ThreadLinkContext {
+            cwd: Some(root.into()),
+            host_device: Some("travis-mac".into()),
+            is_host_here,
+            checkout: Some(clean_checkout(root)),
+            repo_root: Some(root.into()),
+            turn: None,
+            artifacts: vec![],
+        }
+    }
+
+    #[test]
+    fn vault_recovery_handles_antigravity_file_url_with_emoji() {
+        let files = cache(tree(
+            "travis",
+            &[
+                "/lockbook/threads/📈GTM/threads-GTM.md",
+                "/lockbook/threads/session.thread",
+            ],
+        ));
+        let thread_id = at(&files, "/lockbook/threads/session.thread");
+        let gtm_id = at(&files, "/lockbook/threads/📈GTM/threads-GTM.md");
+        let resolver = ThreadLinkResolver::new(
+            Arc::new(RwLock::new(files)),
+            thread_id,
+            coding_ctx(false),
+        );
+
+        let url = "file:///lockbook/threads/%F0%9F%93%88GTM/threads-GTM.md";
+        assert_eq!(resolver.resolve_link(url), Some(ResolvedLink::File(gtm_id)));
+        assert!(matches!(resolver.link_state(url), LinkState::Normal));
+
+        // Also recovers when the vault doesn't have the virtual `/lockbook` prefix folder.
+        let files_no_prefix = cache(tree(
+            "travis",
+            &["/threads/📈GTM/threads-GTM.md", "/threads/session.thread"],
+        ));
+        let thread_id2 = at(&files_no_prefix, "/threads/session.thread");
+        let gtm_id2 = at(&files_no_prefix, "/threads/📈GTM/threads-GTM.md");
+        let resolver2 = ThreadLinkResolver::new(
+            Arc::new(RwLock::new(files_no_prefix)),
+            thread_id2,
+            coding_ctx(false),
+        );
+        assert_eq!(resolver2.resolve_link(url), Some(ResolvedLink::File(gtm_id2)));
+    }
+
+    #[test]
+    fn parses_real_harness_link_formats() {
+        let files = cache(tree("travis", &["/session.thread"]));
+        let thread_id = at(&files, "/session.thread");
+        let resolver = ThreadLinkResolver::new(
+            Arc::new(RwLock::new(files)),
+            thread_id,
+            coding_ctx(true),
+        );
+
+        // 1. file:// with #L88-89 range
+        let url1 =
+            "file:///Users/travis/Code/lockbook/lockbook/libs/content/workspace/src/tab/thread/mod.rs#L88-89";
+        let Some(ResolvedLink::LocalFile(t1)) = resolver.resolve_link(url1) else {
+            panic!("expected LocalFile for {url1}");
+        };
+        assert_eq!(
+            t1.host_path,
+            "/Users/travis/Code/lockbook/lockbook/libs/content/workspace/src/tab/thread/mod.rs"
+        );
+        assert_eq!(t1.rel_path.as_deref(), Some("libs/content/workspace/src/tab/thread/mod.rs"));
+        assert_eq!(t1.display_path, "libs/content/workspace/src/tab/thread/mod.rs");
+        assert_eq!(t1.line_range, Some(LineRange { start: 88, end: Some(89) }));
+        assert_eq!(
+            t1.github_url.as_deref(),
+            Some(
+                "https://github.com/lockbook/lockbook/blob/0123456789abcdef0123456789abcdef01234567/libs/content/workspace/src/tab/thread/mod.rs#L88-L89"
+            )
+        );
+        assert!(matches!(resolver.link_state(url1), LinkState::Normal));
+
+        // 2. Host absolute path with :335
+        let url2 = "/Users/travis/Code/lockbook/lockbook/libs/content/workspace/src/theme/palette_v2.rs:335";
+        let Some(ResolvedLink::LocalFile(t2)) = resolver.resolve_link(url2) else {
+            panic!("expected LocalFile for {url2}");
+        };
+        assert_eq!(t2.display_with_lines(), "libs/content/workspace/src/theme/palette_v2.rs:335");
+        assert_eq!(t2.line_range, Some(LineRange { start: 335, end: None }));
+
+        // 3. Worktree-relative path with #L49
+        let url3 = ".worktree/wave1-foo/tools.rs#L49";
+        let Some(ResolvedLink::LocalFile(t3)) = resolver.resolve_link(url3) else {
+            panic!("expected LocalFile for {url3}");
+        };
+        assert_eq!(
+            t3.host_path,
+            "/Users/travis/Code/lockbook/lockbook/.worktree/wave1-foo/tools.rs"
+        );
+        assert_eq!(t3.rel_path.as_deref(), Some("tools.rs"));
+        assert_eq!(t3.line_range, Some(LineRange { start: 49, end: None }));
+
+        // 4. Media file outside repo
+        let url4 = "/Users/travis/Desktop/design-language.mp4";
+        let Some(ResolvedLink::LocalFile(t4)) = resolver.resolve_link(url4) else {
+            panic!("expected LocalFile for {url4}");
+        };
+        assert_eq!(t4.host_path, "/Users/travis/Desktop/design-language.mp4");
+        assert_eq!(t4.rel_path, None);
+        assert_eq!(t4.github_url, None);
+
+        // 5. Worktree directory link
+        let url5 = "file:///Users/travis/Code/lockbook/lockbook/.claude/worktrees/threads-agy";
+        let Some(ResolvedLink::LocalFile(t5)) = resolver.resolve_link(url5) else {
+            panic!("expected LocalFile for {url5}");
+        };
+        assert_eq!(
+            t5.host_path,
+            "/Users/travis/Code/lockbook/lockbook/.claude/worktrees/threads-agy"
+        );
+        // Worktree root itself must not synthesize a bogus GitHub URL.
+        assert_eq!(t5.rel_path, None);
+        assert_eq!(t5.github_url, None);
+
+        // 6. cwd-relative `./AGENTS.md` and `libs/lb/lb-rs/src/service/cache.rs` and `src/main.rs:42`
+        for (url, expected_rel, expected_line) in [
+            ("./AGENTS.md", "AGENTS.md", None),
+            ("libs/lb/lb-rs/src/service/cache.rs", "libs/lb/lb-rs/src/service/cache.rs", None),
+            ("src/main.rs:42", "src/main.rs", Some(LineRange { start: 42, end: None })),
+            ("src/main.rs:42:7", "src/main.rs", Some(LineRange { start: 42, end: None })),
+            ("file:///Users/travis/Code/lockbook/lockbook/src/lib.rs#L10-L20", "src/lib.rs", Some(LineRange { start: 10, end: Some(20) })),
+            ("file:///Users/travis/Code/lockbook/lockbook/src/lib.rs:10-20", "src/lib.rs", Some(LineRange { start: 10, end: Some(20) })),
+        ] {
+            let Some(ResolvedLink::LocalFile(t)) = resolver.resolve_link(url) else {
+                panic!("expected LocalFile for {url}");
+            };
+            assert_eq!(t.rel_path.as_deref(), Some(expected_rel), "{url}");
+            assert_eq!(t.line_range, expected_line, "{url}");
+        }
+    }
+
+    #[test]
+    fn non_host_and_mobile_never_show_broken_for_local_files() {
+        let files = cache(tree("travis", &["/session.thread"]));
+        let thread_id = at(&files, "/session.thread");
+        let resolver = ThreadLinkResolver::new(
+            Arc::new(RwLock::new(files)),
+            thread_id,
+            coding_ctx(false),
+        );
+
+        let url = "file:///Users/travis/Code/lockbook/lockbook/README.md#L12";
+        let Some(ResolvedLink::LocalFile(target)) = resolver.resolve_link(url) else {
+            panic!("expected LocalFile");
+        };
+        assert!(!target.is_host_here);
+        assert_eq!(target.host_device.as_deref(), Some("travis-mac"));
+        assert!(target.github_url.is_some());
+        assert!(matches!(resolver.link_state(url), LinkState::Normal));
+        assert_eq!(resolve_existing_host_path(&target), None);
+    }
+
+    #[test]
+    fn deleted_worktree_rebases_to_active_repo_root() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("lb_local_link_rebase_{stamp}"));
+        let repo_root = temp.join("repo");
+        let target_file = repo_root.join("libs/foo.rs");
+        std::fs::create_dir_all(target_file.parent().unwrap()).unwrap();
+        std::fs::write(&target_file, "fn main() {}\n").unwrap();
+
+        let deleted_worktree_path = temp.join("worktrees/deleted-wt/libs/foo.rs");
+        let target = LocalFileTarget {
+            display_path: "libs/foo.rs".into(),
+            host_path: deleted_worktree_path.to_string_lossy().into_owned(),
+            rel_path: Some("libs/foo.rs".into()),
+            line_range: Some(LineRange { start: 1, end: None }),
+            is_host_here: true,
+            host_device: Some("travis-mac".into()),
+            github_url: None,
+            repo_root: Some(repo_root.to_string_lossy().into_owned()),
+            is_dir: false,
+        };
+
+        let resolved = resolve_existing_host_path(&target);
+        assert_eq!(resolved.as_deref(), Some(target_file.as_path()));
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn artifact_table_resolves_turn_scoped_on_every_device() {
+        let files = cache(tree(
+            "travis",
+            &["/session.thread", "/artifacts/plan-v1.md", "/artifacts/plan-v2.md"],
+        ));
+        let thread_id = at(&files, "/session.thread");
+        let v1_id = at(&files, "/artifacts/plan-v1.md");
+        let v2_id = at(&files, "/artifacts/plan-v2.md");
+
+        let t1 = Uuid::new_v4();
+        let t2 = Uuid::new_v4();
+        let t3 = Uuid::new_v4();
+
+        let mut buf = Buffer::default();
+        buf.push(mk_line(
+            "travis",
+            "travis-mac",
+            Body::Session {
+                harness: "claude_code".into(),
+                native: "s1".into(),
+                cwd: "/Users/travis/Code/lockbook/lockbook".into(),
+            },
+        ));
+        for turn in [t1, t2, t3] {
+            buf.push(mk_line(
+                "travis",
+                "travis-mac",
+                Body::Start {
+                    turn,
+                    prompt: "go".into(),
+                    checkout: None,
+                    model: None,
+                    effort: None,
+                    permission: None,
+                    from: None,
+                },
+            ));
+        }
+        buf.push(mk_line(
+            "travis",
+            "travis-mac",
+            Body::Artifact {
+                path: "/Users/travis/Code/lockbook/lockbook/plan.md".into(),
+                rel_path: Some("plan.md".into()),
+                file_id: v1_id,
+                turn: Some(t1),
+                sha256: Some("aaa".into()),
+                version: Some(1),
+            },
+        ));
+        buf.push(mk_line(
+            "travis",
+            "travis-mac",
+            Body::Artifact {
+                path: "/Users/travis/Code/lockbook/lockbook/plan.md".into(),
+                rel_path: Some("plan.md".into()),
+                file_id: v2_id,
+                turn: Some(t2),
+                sha256: Some("bbb".into()),
+                version: Some(2),
+            },
+        ));
+
+        let files = Arc::new(RwLock::new(files));
+        // Even on a different device (`travis-iphone`), artifacts resolve to Lockbook File(id)!
+        let r1 = ThreadLinkResolver::from_buffer(
+            Arc::clone(&files),
+            thread_id,
+            &buf,
+            "travis",
+            "travis-iphone",
+            Some(t1),
+        );
+        let r2 = ThreadLinkResolver::from_buffer(
+            Arc::clone(&files),
+            thread_id,
+            &buf,
+            "travis",
+            "travis-iphone",
+            Some(t2),
+        );
+        let r3 = ThreadLinkResolver::from_buffer(
+            Arc::clone(&files),
+            thread_id,
+            &buf,
+            "travis",
+            "travis-iphone",
+            Some(t3),
+        );
+
+        assert_eq!(
+            r1.resolve_link("file:///Users/travis/Code/lockbook/lockbook/plan.md"),
+            Some(ResolvedLink::File(v1_id))
+        );
+        assert_eq!(r2.resolve_link("plan.md"), Some(ResolvedLink::File(v2_id)));
+        // Turn 3 falls back to latest binding (v2).
+        assert_eq!(r3.resolve_link("./plan.md#L5"), Some(ResolvedLink::File(v2_id)));
+    }
+
+    #[test]
+    fn github_url_synthesis_clean_vs_dirty_and_ssh_normalization() {
+        let mut co = clean_checkout("/repo");
+        assert_eq!(
+            synthesize_github_url(
+                &co,
+                "libs/lb/lb-rs/src/model/thread.rs",
+                Some(LineRange { start: 10, end: Some(20) }),
+                false,
+            )
+            .as_deref(),
+            Some(
+                "https://github.com/lockbook/lockbook/blob/0123456789abcdef0123456789abcdef01234567/libs/lb/lb-rs/src/model/thread.rs#L10-L20"
+            )
+        );
+        // Directory -> /tree/
+        assert_eq!(
+            synthesize_github_url(&co, "libs/lb", None, true).as_deref(),
+            Some(
+                "https://github.com/lockbook/lockbook/tree/0123456789abcdef0123456789abcdef01234567/libs/lb"
+            )
+        );
+        // Dirty checkout -> None
+        co.dirty = true;
+        assert_eq!(synthesize_github_url(&co, "libs/lb/lib.rs", None, false), None);
+
+        // SSH variants normalize cleanly
+        assert_eq!(
+            normalize_github_remote("git@github.com:org/repo.git").as_deref(),
+            Some("https://github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_github_remote("ssh://git@github.com:22/org/repo.git").as_deref(),
+            Some("https://github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_github_remote("https://token@github.com/org/repo.git/").as_deref(),
+            Some("https://github.com/org/repo")
+        );
+        assert_eq!(normalize_github_remote("git@gitlab.com:org/repo.git"), None);
+    }
+
+    #[test]
+    fn lockbook_native_chat_does_not_treat_missing_relative_links_as_local_files() {
+        let files = cache(tree("travis", &["/chat.thread"]));
+        let thread_id = at(&files, "/chat.thread");
+        let mut buf = Buffer::default();
+        buf.push(mk_line(
+            "travis",
+            "travis-mac",
+            Body::Session { harness: "lockbook".into(), native: "".into(), cwd: "/".into() },
+        ));
+        let resolver = ThreadLinkResolver::from_buffer(
+            Arc::new(RwLock::new(files)),
+            thread_id,
+            &buf,
+            "travis",
+            "travis-mac",
+            None,
+        );
+        assert_eq!(resolver.resolve_link("missing.md"), None);
+        assert!(matches!(resolver.link_state("missing.md"), LinkState::Broken { .. }));
+    }
+
+    #[test]
+    fn editor_command_dispatch_formats_line_args() {
+        let p = Path::new("/Users/travis/Code/foo.rs");
+        assert_eq!(
+            build_editor_command("code", p, 42, false),
+            Some(("code".into(), vec!["-g".into(), "/Users/travis/Code/foo.rs:42".into()]))
+        );
+        assert_eq!(
+            build_editor_command("cursor --reuse-window", p, 42, false),
+            Some((
+                "cursor".into(),
+                vec!["--reuse-window".into(), "-g".into(), "/Users/travis/Code/foo.rs:42".into()]
+            ))
+        );
+        assert_eq!(
+            build_editor_command("zed", p, 42, false),
+            Some(("zed".into(), vec!["/Users/travis/Code/foo.rs:42".into()]))
+        );
+        // Terminal editors fall back to OS open when read from VISUAL/EDITOR.
+        assert_eq!(build_editor_command("nvim", p, 42, false), None);
+        // Custom LOCKBOOK_EDITOR with placeholders works.
+        assert_eq!(
+            build_editor_command("my-ide --line {line} {path}", p, 42, true),
+            Some((
+                "my-ide".into(),
+                vec!["--line".into(), "42".into(), "/Users/travis/Code/foo.rs".into()]
+            ))
+        );
+    }
+
+    #[test]
+    fn windows_and_standalone_file_urls_resolve_cleanly() {
+        let ctx = coding_ctx(false);
+        let parsed = parse_local_ref(r"C:\Users\alice\repo\src\main.rs:42-50", &ctx).unwrap();
+        assert_eq!(parsed.host_path, "C:/Users/alice/repo/src/main.rs");
+        assert_eq!(parsed.line_range, Some(LineRange { start: 42, end: Some(50) }));
+
+        let parsed_url = parse_local_ref("file:///C:/Users/alice/repo/src/main.rs#L7", &ctx).unwrap();
+        assert_eq!(parsed_url.host_path, "C:/Users/alice/repo/src/main.rs");
+        assert_eq!(parsed_url.line_range, Some(LineRange { start: 7, end: None }));
+
+        // Standalone FileCacheLinkResolver also recovers vault `file://` links and parses host `file://`.
+        let files = cache(tree("travis", &["/threads/📈GTM/threads-GTM.md", "/notes.md"]));
+        let note = at(&files, "/notes.md");
+        let gtm = at(&files, "/threads/📈GTM/threads-GTM.md");
+        let resolver = FileCacheLinkResolver::new(Arc::new(RwLock::new(files)), note);
+        assert_eq!(
+            resolver.resolve_link("file:///lockbook/threads/%F0%9F%93%88GTM/threads-GTM.md"),
+            Some(ResolvedLink::File(gtm))
+        );
+        assert!(matches!(
+            resolver.resolve_link("file:///Users/travis/Desktop/demo.mp4"),
+            Some(ResolvedLink::LocalFile(_))
+        ));
+        assert!(matches!(
+            resolver.link_state("file:///Users/travis/Desktop/demo.mp4"),
+            LinkState::Normal
+        ));
+    }
+}

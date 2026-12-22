@@ -99,7 +99,16 @@ impl FileCacheLinkResolver {
 
 impl LinkResolver for FileCacheLinkResolver {
     fn resolve_link(&self, url: &str) -> Option<ResolvedLink> {
-        self.files.read().unwrap().resolve_link(url, self.file_id)
+        let files = self.files.read().unwrap();
+        if let Some(resolved) = files.resolve_link(url, self.file_id) {
+            return Some(resolved);
+        }
+        if let Some((id, _)) =
+            crate::resolvers::local_link::recover_vault_file_url(&files, url, self.file_id)
+        {
+            return Some(ResolvedLink::File(id));
+        }
+        crate::resolvers::local_link::parse_standalone_file_url(url).map(ResolvedLink::LocalFile)
     }
 
     fn resolve_wikilink(&self, title: &str) -> Option<Uuid> {
@@ -117,7 +126,12 @@ impl LinkResolver for FileCacheLinkResolver {
             Some(_) => LinkState::Warning {
                 message: tooltip(&*files, note, yellow(&*files, note, Form::of(url))),
             },
-            None if files.resolve_link(url, note).is_some() => LinkState::Normal,
+            None if files.resolve_link(url, note).is_some()
+                || crate::resolvers::local_link::recover_vault_file_url(&files, url, note).is_some()
+                || crate::resolvers::local_link::parse_standalone_file_url(url).is_some() =>
+            {
+                LinkState::Normal
+            }
             None => {
                 let why = if link_id(url).is_some() {
                     Why::new(
