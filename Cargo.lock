@@ -4787,6 +4787,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lb-ui"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-winit",
+ "egui_wgpu_renderer",
+ "env_logger",
+ "image 0.25.10",
+ "resvg",
+ "serde",
+ "serde_json",
+ "wgpu",
+ "winit",
+ "workspace",
+]
+
+[[package]]
 name = "lbdev"
 version = "26.12.15"
 dependencies = [

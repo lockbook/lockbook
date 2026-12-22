@@ -10,6 +10,7 @@ members = [
     "libs/lb/lb-thread",
     "libs/content/workspace",
     "libs/content/workspace-ffi",
+    "libs/content/lb-ui",
     "libs/lb-fs",
     "server",
     "clients/cli",

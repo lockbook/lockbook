@@ -105,6 +105,12 @@ impl ShapedLabel {
         self.hint.as_ref().map(|h| h.size)
     }
 
+    /// Re-tint the already-shaped label without re-shaping glyphs.
+    pub fn with_color(mut self, color: egui::Color32) -> Self {
+        self.main.color = glyphon_color(color);
+        self
+    }
+
     /// Creates [`TextBufferArea`]s positioned within `rect`.
     /// Main text is left-aligned, hint (if any) is right-aligned.
     /// Extra width beyond `self.size.x` goes between the two.

@@ -1,0 +1,25 @@
+[package]
+name = "lb-ui"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "lb_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "brand-guide"
+path = "src/bin/brand_guide/main.rs"
+
+[dependencies]
+egui = "0.37.0"
+egui-winit = { version = "0.37.0", default-features = false, features = ["links", "wayland", "x11"] }
+egui_wgpu_renderer = { path = "../egui_wgpu_renderer" }
+env_logger = "0.10"
+image = { version = "0.25.9", default-features = false, features = ["png"] }
+resvg = "0.47.0"
+serde = { version = "1.0.171", features = ["derive"] }
+serde_json = "1.0.82"
+wgpu = "30.0.1"
+winit = "0.30"
+workspace = { path = "../workspace" }

@@ -1,0 +1,1126 @@
+//! Organic 2D dependency-shaped pan & zoom spatial canvas where implemented
+//! nodes render live miniatures of the actual `lb_ui` components.
+//!
+//! Layout is computed deterministically from the transitive-reduced dependency
+//! graph (no artificial tier bands). Opening or closing the floating Index
+//! overlay never resizes this viewport, so the graph stays rock-steady.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use egui::{
+    Color32, CursorIcon, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
+    epaint::CubicBezierShape, pos2, vec2,
+};
+use workspace_rs::style::phosphor;
+
+use lb_ui::core::{AnimChannel, FrameEffects, FrameInput, MeasureCtx, MotionToken, PaintCtx};
+use lb_ui::primitives::{
+    badge, button,
+    status::{self, paint_progress_bar, paint_status_dot},
+};
+use lb_ui::registry::{
+    CATALOG, ComponentId, ComponentStatus, reduced_edges, transitive_dependents,
+    transitive_ingredients,
+};
+use lb_ui::tokens::{
+    ColorSystem, FileIcon, FileIconTone, Hue, IconVariant, Ink, Radii, ShapedText, Space, TextRole,
+    Weight, hairline, lerp_color, paint_card, paint_file_icon, paint_focus_halo,
+    paint_icon_centered, shape_role, shape_role_scaled,
+};
+
+const IMPL_TILE_W: f32 = 144.0;
+const IMPL_TILE_H: f32 = Space::S64.pts();
+const IMPL_LABEL_H: f32 = Space::S24.pts();
+const PLANNED_H: f32 = Space::S32.pts();
+const MIN_ZOOM: f32 = 0.45;
+const MAX_ZOOM: f32 = 2.40;
+
+fn node_world_size(id: ComponentId) -> Vec2 {
+    if id.spec().status.is_built() {
+        vec2(IMPL_TILE_W, IMPL_TILE_H + IMPL_LABEL_H)
+    } else {
+        let chars = id.spec().name.chars().count() as f32;
+        vec2((chars * 7.5 + Space::S32.pts()).clamp(96.0, 192.0), PLANNED_H)
+    }
+}
+
+/// Precomputed organic 2D world-space constellation for every component.
+#[derive(Clone, Debug)]
+pub struct GraphGeometry {
+    pub positions: BTreeMap<ComponentId, Pos2>,
+    pub sizes: BTreeMap<ComponentId, Vec2>,
+    pub edges: Vec<(ComponentId, ComponentId)>,
+    pub bounds: Rect,
+}
+
+impl GraphGeometry {
+    pub fn compute() -> Self {
+        let edges = reduced_edges();
+        let sizes: BTreeMap<ComponentId, Vec2> = ComponentId::ALL
+            .iter()
+            .map(|&id| (id, node_world_size(id)))
+            .collect();
+
+        // 1. Longest-path depth from atomic roots.
+        let mut depth: BTreeMap<ComponentId, usize> =
+            ComponentId::ALL.iter().map(|&id| (id, 0)).collect();
+        for _ in 0..ComponentId::ALL.len() {
+            let mut changed = false;
+            for &(u, v) in &edges {
+                let d = depth[&u] + 1;
+                if d > depth[&v] {
+                    depth.insert(v, d);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let max_depth = depth.values().copied().max().unwrap_or(1);
+
+        // 2. Barycenter sweeps to minimize edge crossings.
+        let mut cols: Vec<Vec<ComponentId>> = vec![Vec::new(); max_depth + 1];
+        for spec in CATALOG {
+            cols[depth[&spec.id]].push(spec.id);
+        }
+        let mut incoming: BTreeMap<ComponentId, Vec<ComponentId>> = BTreeMap::new();
+        let mut outgoing: BTreeMap<ComponentId, Vec<ComponentId>> = BTreeMap::new();
+        for &(u, v) in &edges {
+            incoming.entry(v).or_default().push(u);
+            outgoing.entry(u).or_default().push(v);
+        }
+
+        let mut y_rank: BTreeMap<ComponentId, f32> = BTreeMap::new();
+        let sync_ranks = |cols: &[Vec<ComponentId>], y_rank: &mut BTreeMap<ComponentId, f32>| {
+            for col in cols {
+                let n = col.len() as f32;
+                for (i, &id) in col.iter().enumerate() {
+                    y_rank.insert(id, i as f32 - (n - 1.0) * 0.5);
+                }
+            }
+        };
+        sync_ranks(&cols, &mut y_rank);
+        for _ in 0..6 {
+            for c in 1..=max_depth {
+                cols[c].sort_by(|&a, &b| {
+                    let avg = |id: ComponentId| -> f32 {
+                        incoming
+                            .get(&id)
+                            .filter(|l| !l.is_empty())
+                            .map(|l| l.iter().map(|d| y_rank[d]).sum::<f32>() / l.len() as f32)
+                            .unwrap_or(y_rank[&id])
+                    };
+                    avg(a).total_cmp(&avg(b)).then_with(|| a.cmp(&b))
+                });
+                sync_ranks(&cols, &mut y_rank);
+            }
+            for c in (0..max_depth).rev() {
+                cols[c].sort_by(|&a, &b| {
+                    let avg = |id: ComponentId| -> f32 {
+                        outgoing
+                            .get(&id)
+                            .filter(|l| !l.is_empty())
+                            .map(|l| l.iter().map(|d| y_rank[d]).sum::<f32>() / l.len() as f32)
+                            .unwrap_or(y_rank[&id])
+                    };
+                    avg(a).total_cmp(&avg(b)).then_with(|| a.cmp(&b))
+                });
+                sync_ranks(&cols, &mut y_rank);
+            }
+        }
+
+        let mut pos: BTreeMap<ComponentId, Pos2> = BTreeMap::new();
+        for (c, col) in cols.iter().enumerate() {
+            let n = col.len() as f32;
+            let x = (c as f32 - max_depth as f32 * 0.5) * 205.0;
+            for (i, &id) in col.iter().enumerate() {
+                let y = (i as f32 - (n - 1.0) * 0.5) * 136.0;
+                pos.insert(id, pos2(x, y));
+            }
+        }
+
+        // 3. 2D spring relaxation shaped by dependencies + strict zero-overlap separation.
+        let ideal_edge_len = 215.0_f32;
+        let pad_x = 38.0_f32;
+        let pad_y = 34.0_f32;
+
+        for iter in 0..160 {
+            let cooling = 1.0 - (iter as f32 / 180.0);
+            let mut force: BTreeMap<ComponentId, Vec2> =
+                ComponentId::ALL.iter().map(|&id| (id, Vec2::ZERO)).collect();
+
+            for &(u, v) in &edges {
+                let pu = pos[&u];
+                let pv = pos[&v];
+                let delta = pv - pu;
+                let dist = delta.length().max(1.0);
+                let dir = delta / dist;
+                let stretch = dist - ideal_edge_len;
+                let spring = dir * (stretch * 0.045);
+                *force.get_mut(&u).unwrap() += spring;
+                *force.get_mut(&v).unwrap() -= spring;
+
+                let desired_min_dx = (sizes[&u].x + sizes[&v].x) * 0.5 + 42.0;
+                if delta.x < desired_min_dx {
+                    let push = (desired_min_dx - delta.x) * 0.08;
+                    force.get_mut(&u).unwrap().x -= push * 0.45;
+                    force.get_mut(&v).unwrap().x += push * 0.55;
+                }
+            }
+
+            for i in 0..ComponentId::ALL.len() {
+                let a = ComponentId::ALL[i];
+                for &b in &ComponentId::ALL[i + 1..] {
+                    let delta = pos[&b] - pos[&a];
+                    let dist = delta.length_sq().max(400.0).sqrt();
+                    if dist < 360.0 {
+                        let rep = (360.0 - dist) * 0.04;
+                        let dir = if dist > 1.0 { delta / dist } else { vec2(0.0, 1.0) };
+                        *force.get_mut(&a).unwrap() -= dir * rep;
+                        *force.get_mut(&b).unwrap() += dir * rep;
+                    }
+                }
+            }
+
+            for &id in ComponentId::ALL {
+                let p = pos[&id];
+                let f = force.get_mut(&id).unwrap();
+                f.x -= p.x * 0.008;
+                f.y -= p.y * 0.003;
+            }
+
+            let max_step = 14.0 * cooling + 1.5;
+            for &id in ComponentId::ALL {
+                let f = force[&id];
+                let len = f.length();
+                let step = if len > max_step { f * (max_step / len) } else { f };
+                *pos.get_mut(&id).unwrap() += step;
+            }
+
+            resolve_box_overlaps(&mut pos, &sizes, pad_x, pad_y, 0.45);
+        }
+
+        for _ in 0..36 {
+            resolve_box_overlaps(&mut pos, &sizes, pad_x, pad_y, 0.55);
+        }
+
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &id in ComponentId::ALL {
+            let p = pos[&id];
+            let s = sizes[&id];
+            min_x = min_x.min(p.x - s.x * 0.5);
+            max_x = max_x.max(p.x + s.x * 0.5);
+            min_y = min_y.min(p.y - s.y * 0.5);
+            max_y = max_y.max(p.y + s.y * 0.5);
+        }
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+        for p in pos.values_mut() {
+            p.x -= cx;
+            p.y -= cy;
+        }
+        let bounds = Rect::from_min_max(
+            pos2(min_x - cx, min_y - cy),
+            pos2(max_x - cx, max_y - cy),
+        );
+
+        Self { positions: pos, sizes, edges, bounds }
+    }
+}
+
+fn resolve_box_overlaps(
+    pos: &mut BTreeMap<ComponentId, Pos2>,
+    sizes: &BTreeMap<ComponentId, Vec2>,
+    pad_x: f32,
+    pad_y: f32,
+    strength: f32,
+) {
+    for i in 0..ComponentId::ALL.len() {
+        let a = ComponentId::ALL[i];
+        for &b in &ComponentId::ALL[i + 1..] {
+            let pa = pos[&a];
+            let pb = pos[&b];
+            let sa = sizes[&a];
+            let sb = sizes[&b];
+            let need_x = (sa.x + sb.x) * 0.5 + pad_x;
+            let need_y = (sa.y + sb.y) * 0.5 + pad_y;
+            let dx = pb.x - pa.x;
+            let dy = pb.y - pa.y;
+            let ov_x = need_x - dx.abs();
+            let ov_y = need_y - dy.abs();
+            if ov_x > 0.0 && ov_y > 0.0 {
+                if ov_y <= ov_x * 1.35 {
+                    let sign = if dy.abs() < 0.5 {
+                        if a < b { 1.0 } else { -1.0 }
+                    } else {
+                        dy.signum()
+                    };
+                    let shift = sign * ov_y * strength;
+                    pos.get_mut(&a).unwrap().y -= shift;
+                    pos.get_mut(&b).unwrap().y += shift;
+                } else {
+                    let sign = if dx.abs() < 0.5 {
+                        if a < b { 1.0 } else { -1.0 }
+                    } else {
+                        dx.signum()
+                    };
+                    let shift = sign * ov_x * strength;
+                    pos.get_mut(&a).unwrap().x -= shift;
+                    pos.get_mut(&b).unwrap().x += shift;
+                }
+            }
+        }
+    }
+}
+
+/// Interactive camera & pointer state for the spatial dependency canvas.
+#[derive(Clone, Debug)]
+pub struct State {
+    pub graph: GraphGeometry,
+    pub cam_x: AnimChannel,
+    pub cam_y: AnimChannel,
+    pub cam_zoom: AnimChannel,
+    pub initialized_fit: bool,
+    pub hovered: Option<ComponentId>,
+    pub pressed_node: Option<ComponentId>,
+    pub dragging_canvas: bool,
+    pub drag_moved: f32,
+    pub last_click_time: f64,
+    /// Real button::State for the live Button specimen right on the map!
+    pub map_button_state: button::State,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            graph: GraphGeometry::compute(),
+            cam_x: AnimChannel::settled(0.0),
+            cam_y: AnimChannel::settled(0.0),
+            cam_zoom: AnimChannel::settled(0.78),
+            initialized_fit: false,
+            hovered: None,
+            pressed_node: None,
+            dragging_canvas: false,
+            drag_moved: 0.0,
+            last_click_time: -10.0,
+            map_button_state: button::State::new(),
+        }
+    }
+}
+
+impl State {
+    pub fn fit_params(&self, viewport: Rect) -> (Pos2, f32) {
+        let pad_x = 76.0;
+        let pad_y = 84.0;
+        let avail_w = (viewport.width() - pad_x).max(160.0);
+        let avail_h = (viewport.height() - pad_y).max(160.0);
+        let bw = self.graph.bounds.width().max(1.0);
+        let bh = self.graph.bounds.height().max(1.0);
+        let z = (avail_w / bw).min(avail_h / bh).clamp(MIN_ZOOM, 1.02);
+        (self.graph.bounds.center(), z)
+    }
+
+    pub fn fit_to_viewport(&mut self, viewport: Rect, now: f64, instant: bool) {
+        let (center, z) = self.fit_params(viewport);
+        if instant {
+            self.cam_x.snap(center.x);
+            self.cam_y.snap(center.y);
+            self.cam_zoom.snap(z);
+        } else {
+            self.cam_x.set_target(center.x, now, MotionToken::Gentle);
+            self.cam_y.set_target(center.y, now, MotionToken::Gentle);
+            self.cam_zoom.set_target(z, now, MotionToken::Gentle);
+        }
+        self.initialized_fit = true;
+    }
+
+    /// Gently glide camera so `id` sits centered in the open portion of the
+    /// canvas (shifted left by `overlay_w / 2` so it never hides behind the
+    /// floating Index overlay).
+    pub fn focus_node(&mut self, id: ComponentId, overlay_w: f32, now: f64) {
+        if let Some(&world_pos) = self.graph.positions.get(&id) {
+            let z = self.cam_zoom.target().max(0.85);
+            self.cam_zoom.set_target(z, now, MotionToken::Gentle);
+            // Offset camera rightward in world space so `world_pos` lands to the
+            // left of the right-docked overlay.
+            self.cam_x.set_target(world_pos.x + (overlay_w * 0.5) / z, now, MotionToken::Gentle);
+            self.cam_y.set_target(world_pos.y, now, MotionToken::Gentle);
+            self.initialized_fit = true;
+        }
+    }
+
+    #[inline]
+    pub fn camera_at(&self, now: f64) -> (Pos2, f32) {
+        (pos2(self.cam_x.sample(now), self.cam_y.sample(now)), self.cam_zoom.sample(now))
+    }
+
+    #[inline]
+    pub fn world_to_screen(viewport: Rect, camera: Pos2, zoom: f32, world: Pos2) -> Pos2 {
+        viewport.center() + (world - camera) * zoom
+    }
+
+    #[inline]
+    pub fn screen_to_world(viewport: Rect, camera: Pos2, zoom: f32, screen: Pos2) -> Pos2 {
+        camera + (screen - viewport.center()) / zoom
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Output {
+    pub select_component: Option<ComponentId>,
+    pub effects: FrameEffects,
+}
+
+/// Optional live miniature specimen measured during Phase 2 for implemented nodes.
+pub enum NodeMiniature {
+    None,
+    Button {
+        props: button::Props<'static>,
+        layout: button::Layout,
+    },
+    Status {
+        badge_props: badge::Props<'static>,
+        badge_layout: badge::Layout,
+    },
+    Typography {
+        aa: ShapedText,
+        sub: ShapedText,
+    },
+    Layout {
+        boxes: [Rect; 3],
+    },
+    Interact {
+        label: ShapedText,
+    },
+    FocusActions {
+        path: ShapedText,
+        chord: ShapedText,
+    },
+}
+
+pub struct MapNodeLayout {
+    pub id: ComponentId,
+    /// Full hit-test footprint (tile + caption for implemented; pill for planned).
+    pub rect: Rect,
+    /// Visual tile rect (equals `rect` for planned nodes; upper specimen area for implemented).
+    pub tile_rect: Rect,
+    pub name: ShapedText,
+    pub miniature: NodeMiniature,
+}
+
+pub struct Layout {
+    pub viewport: Rect,
+    pub camera: Pos2,
+    pub zoom: f32,
+    pub nodes: Vec<MapNodeLayout>,
+    pub node_rects: BTreeMap<ComponentId, Rect>,
+    pub hud_label: ShapedText,
+    pub hud_pos: Pos2,
+}
+
+    /// **Phase 1 — Input (`&mut State`)**.
+    pub fn handle_input(
+        state: &mut State,
+        layout: Option<&Layout>,
+        input: &FrameInput,
+    ) -> Output {
+        let mut out = Output::default();
+        let Some(lay) = layout else {
+            return out;
+        };
+
+        if !state.initialized_fit && lay.viewport.width() > 60.0 {
+            state.fit_to_viewport(lay.viewport, input.time, true);
+        }
+
+        let pointer_in_map = input.pointer.pos.is_some_and(|p| lay.viewport.contains(p));
+        let (cur_cam, cur_zoom) = state.camera_at(input.time);
+
+        // 1. Trackpad pinch-to-zoom (anchored at pointer) — 1:1 immediate.
+        if pointer_in_map && (input.pointer.zoom_delta - 1.0).abs() > 0.0005 {
+            let anchor = input.pointer.pos.unwrap_or_else(|| lay.viewport.center());
+            let world_before = State::screen_to_world(lay.viewport, cur_cam, cur_zoom, anchor);
+            let next_zoom = (cur_zoom * input.pointer.zoom_delta).clamp(MIN_ZOOM, MAX_ZOOM);
+            let next_cam = world_before - (anchor - lay.viewport.center()) / next_zoom;
+            state.cam_x.snap(next_cam.x);
+            state.cam_y.snap(next_cam.y);
+            state.cam_zoom.snap(next_zoom);
+            out.effects.request_repaint();
+        }
+        // 2. Trackpad 2D two-finger scroll pan — 1:1 immediate.
+        else if pointer_in_map && input.pointer.wheel_delta.length_sq() > 0.001 {
+            let next_cam = cur_cam - input.pointer.wheel_delta / cur_zoom;
+            state.cam_x.snap(next_cam.x);
+            state.cam_y.snap(next_cam.y);
+            state.cam_zoom.snap(cur_zoom);
+            out.effects.request_repaint();
+        }
+
+        // 3. Keyboard zoom & Fit (`0`, `+`, `-`).
+        if input.key_pressed(egui::Key::Num0) {
+            state.fit_to_viewport(lay.viewport, input.time, false);
+            out.effects.request_repaint();
+        } else if input.key_pressed(egui::Key::Plus) || input.key_pressed(egui::Key::Equals) {
+            let next = (state.cam_zoom.target() * 1.2).clamp(MIN_ZOOM, MAX_ZOOM);
+            state.cam_zoom.set_target(next, input.time, MotionToken::Smooth);
+            out.effects.request_repaint();
+        } else if input.key_pressed(egui::Key::Minus) {
+            let next = (state.cam_zoom.target() / 1.2).clamp(MIN_ZOOM, MAX_ZOOM);
+            state.cam_zoom.set_target(next, input.time, MotionToken::Smooth);
+            out.effects.request_repaint();
+        }
+
+        // 4. Hover hit-test.
+        let prev_hover = state.hovered;
+        state.hovered = if state.dragging_canvas {
+            None
+        } else {
+            input.pointer.pos.and_then(|pos| {
+                if !lay.viewport.contains(pos) {
+                    return None;
+                }
+                lay.nodes.iter().find(|n| n.rect.contains(pos)).map(|n| n.id)
+            })
+        };
+        if state.hovered != prev_hover {
+            out.effects.request_repaint();
+        }
+
+        // Forward pointer events to the live Button specimen right on the map node!
+        if let Some(btn_node) = lay.nodes.iter().find(|n| n.id == ComponentId::Button) {
+            if let NodeMiniature::Button { props, layout: blay } = &btn_node.miniature {
+                let res = button::handle_input(&mut state.map_button_state, props, Some(blay), input);
+                out.effects.merge(res.effects);
+            }
+        }
+
+        // 5. Click-drag canvas pan vs node click.
+        if input.pointer.primary_pressed && pointer_in_map {
+            state.drag_moved = 0.0;
+            if let Some(h) = state.hovered {
+                state.pressed_node = Some(h);
+                state.dragging_canvas = false;
+            } else {
+                state.pressed_node = None;
+                state.dragging_canvas = true;
+            }
+        }
+
+        if state.dragging_canvas && input.pointer.primary_down {
+            if input.pointer.delta.length_sq() > 0.0 {
+                state.drag_moved += input.pointer.delta.length();
+                let next_cam = cur_cam - input.pointer.delta / cur_zoom;
+                state.cam_x.snap(next_cam.x);
+                state.cam_y.snap(next_cam.y);
+                state.cam_zoom.snap(cur_zoom);
+                out.effects.request_repaint();
+            }
+            out.effects.set_cursor(CursorIcon::Grabbing);
+        } else if state.hovered.is_some() {
+            out.effects.set_cursor(CursorIcon::PointingHand);
+        } else if pointer_in_map {
+            out.effects.set_cursor(CursorIcon::Grab);
+        }
+
+        if input.pointer.primary_released {
+            if let (Some(p), Some(h)) = (state.pressed_node, state.hovered) {
+                if p == h && state.drag_moved < 6.0 {
+                    out.select_component = Some(h);
+                    out.effects.request_repaint();
+                }
+            } else if state.dragging_canvas && state.drag_moved < 4.0 && pointer_in_map {
+                if input.time - state.last_click_time < 0.32 {
+                    state.fit_to_viewport(lay.viewport, input.time, false);
+                    state.last_click_time = -10.0;
+                    out.effects.request_repaint();
+                } else {
+                    state.last_click_time = input.time;
+                }
+            }
+            state.pressed_node = None;
+            state.dragging_canvas = false;
+        } else if !input.pointer.primary_down {
+            state.pressed_node = None;
+            state.dragging_canvas = false;
+        }
+
+        out
+    }
+
+    /// **Phase 2 — Measure & Layout (`&State`, pure)**.
+    pub fn layout(
+        state: &State,
+        selected: Option<ComponentId>,
+        viewport: Rect,
+        m: &MeasureCtx<'_>,
+    ) -> Layout {
+        let (camera, z) = if state.initialized_fit {
+            (
+                pos2(m.sample(&state.cam_x), m.sample(&state.cam_y)),
+                m.sample(&state.cam_zoom),
+            )
+        } else {
+            state.fit_params(viewport)
+        };
+
+        let mut nodes = Vec::with_capacity(CATALOG.len());
+        let mut node_rects = BTreeMap::new();
+
+        for spec in CATALOG {
+            let world = state.graph.positions[&spec.id];
+            let sz = state.graph.sizes[&spec.id] * z;
+            let center = State::world_to_screen(viewport, camera, z, world);
+            let full_rect = Rect::from_center_size(center, sz);
+
+            if spec.status.is_built() {
+                let tile_h = IMPL_TILE_H * z;
+                let tile_rect = Rect::from_min_size(full_rect.min, vec2(full_rect.width(), tile_h));
+                let name = shape_role_scaled(
+                    m,
+                    TextRole::Caption,
+                    Some(Weight::Strong),
+                    spec.name,
+                    full_rect.width(),
+                    1,
+                    z,
+                );
+                let miniature = layout_node_miniature(spec.id, tile_rect, z, m);
+                // Edges attach to the visual tile rect for clean alignment.
+                node_rects.insert(spec.id, tile_rect);
+                nodes.push(MapNodeLayout { id: spec.id, rect: full_rect, tile_rect, name, miniature });
+            } else {
+                let name = shape_role_scaled(
+                    m,
+                    TextRole::Caption,
+                    Some(Weight::Regular),
+                    spec.name,
+                    (full_rect.width() - Space::S24.pts() * z).max(28.0),
+                    1,
+                    z,
+                );
+                node_rects.insert(spec.id, full_rect);
+                nodes.push(MapNodeLayout {
+                    id: spec.id,
+                    rect: full_rect,
+                    tile_rect: full_rect,
+                    name,
+                    miniature: NodeMiniature::None,
+                });
+            }
+        }
+
+        let hud_txt = if let Some(h) = state.hovered {
+            let up = transitive_ingredients(h).len();
+            let down = transitive_dependents(h).len();
+            format!(
+                "{} · {}  ·  {} ingredients · {} uses  ·  {:.0}%",
+                h.spec().name,
+                h.spec().status.label(),
+                up,
+                down,
+                z * 100.0
+            )
+        } else if let Some(s) = selected {
+            format!(
+                "{}  ·  Trackpad pan & pinch zoom · Esc closes Index · 0 to fit  ·  {:.0}%",
+                s.spec().name,
+                z * 100.0
+            )
+        } else {
+            format!(
+                "Trackpad pan & pinch zoom · Click any component to inspect · 0 to fit  ·  {:.0}%",
+                z * 100.0
+            )
+        };
+        let hud_label = shape_role(
+            m,
+            TextRole::Caption,
+            Some(Weight::Regular),
+            &hud_txt,
+            (viewport.width() - Space::S32.pts()).max(120.0),
+            1,
+        );
+        let hud_pos = pos2(
+            viewport.left() + Space::S16.pts(),
+            viewport.bottom() - Space::S16.pts() - hud_label.height(),
+        );
+
+        Layout { viewport, camera, zoom: z, nodes, node_rects, hud_label, hud_pos }
+    }
+
+    /// **Phase 3 — Paint (`&State`, `&Layout`, pure)**.
+    pub fn paint(
+        state: &State,
+        selected: Option<ComponentId>,
+        external_highlight: Option<ComponentId>,
+        layout: &Layout,
+        cs: &ColorSystem,
+        p: &mut PaintCtx<'_>,
+    ) {
+        let focus_id = state.hovered.or(external_highlight).or(selected);
+        let hovering = state.hovered.is_some() || external_highlight.is_some();
+        let upstream: BTreeSet<ComponentId> =
+            focus_id.map(transitive_ingredients).unwrap_or_default();
+        let downstream: BTreeSet<ComponentId> =
+            focus_id.map(transitive_dependents).unwrap_or_default();
+
+        let cyan_line = cs.hue(Hue::Cyan).solid;
+        let accent_line = cs.accent().solid;
+        let quiet_edge = cs.neutral.border;
+
+        p.with_clip(layout.viewport, |p| {
+            let z = layout.zoom;
+            paint_dot_grid(layout.camera, z, layout.viewport, cs, p);
+
+            // 1. Transitive-reduced dependency curves with crisp arrowheads.
+            for pass_hot in [false, true] {
+                for &(src, dst) in &state.graph.edges {
+                    let (Some(&r_src), Some(&r_dst)) =
+                        (layout.node_rects.get(&src), layout.node_rects.get(&dst))
+                    else {
+                        continue;
+                    };
+
+                    let is_up = focus_id.is_some_and(|f| {
+                        (dst == f && upstream.contains(&src))
+                            || (upstream.contains(&dst) && upstream.contains(&src))
+                    });
+                    let is_down = focus_id.is_some_and(|f| {
+                        (src == f && downstream.contains(&dst))
+                            || (downstream.contains(&src) && downstream.contains(&dst))
+                    });
+                    let is_hot = is_up || is_down;
+                    if is_hot != pass_hot {
+                        continue;
+                    }
+
+                    let (width, color) = if is_up {
+                        let direct = focus_id == Some(dst);
+                        (
+                            if direct { 1.8 } else { 1.2 },
+                            cyan_line.gamma_multiply(if direct { 0.92 } else { 0.55 }),
+                        )
+                    } else if is_down {
+                        let direct = focus_id == Some(src);
+                        (
+                            if direct { 1.8 } else { 1.2 },
+                            accent_line.gamma_multiply(if direct { 0.92 } else { 0.55 }),
+                        )
+                    } else if hovering {
+                        (1.0, quiet_edge.gamma_multiply(0.18))
+                    } else if focus_id.is_some() {
+                        (1.0, quiet_edge.gamma_multiply(0.30))
+                    } else {
+                        (1.1, quiet_edge.gamma_multiply(0.55))
+                    };
+
+                    let (p0, p3, tangent) = edge_endpoints(r_src, r_dst, 2.0 * z);
+                    let span = (p3 - p0).length().max(16.0);
+                    let ctrl = (span * 0.36).clamp(18.0 * z, 90.0 * z);
+                    let dir = (p3 - p0) / span;
+                    let p1 = p0 + vec2(dir.x.abs().max(0.45) * dir.x.signum() * ctrl, dir.y * ctrl * 0.35);
+                    let p2 = p3 - tangent * ctrl;
+
+                    p.add_shape(Shape::CubicBezier(CubicBezierShape::from_points_stroke(
+                        [p0, p1, p2, p3],
+                        false,
+                        Color32::TRANSPARENT,
+                        Stroke::new(width, color),
+                    )));
+
+                    let ah = (5.0 * z).clamp(2.8, 7.0);
+                    let perp = vec2(-tangent.y, tangent.x);
+                    let back = p3 - tangent * ah;
+                    p.line_segment([back + perp * (ah * 0.55), p3], Stroke::new(width, color));
+                    p.line_segment([back - perp * (ah * 0.55), p3], Stroke::new(width, color));
+                }
+            }
+
+            // 2. Component nodes (real miniature specimens for Implemented, quiet pills for Planned).
+            for node in &layout.nodes {
+                let spec = node.id.spec();
+                let is_hovered = state.hovered == Some(node.id) || external_highlight == Some(node.id);
+                let is_selected = selected == Some(node.id);
+                let is_up = upstream.contains(&node.id);
+                let is_down = downstream.contains(&node.id);
+                let dimmed = hovering && !is_hovered && !is_up && !is_down;
+                let alpha = if dimmed { 0.35 } else { 1.0 };
+
+                if spec.status.is_built() {
+                    let tile = node.tile_rect;
+                    let radius = (Radii::SURFACE * z).clamp(6.0, 18.0);
+                    let tile_bg = if is_hovered || is_selected {
+                        lerp_color(cs.neutral.canvas, cs.accent().tint_bg, 0.55)
+                    } else if is_up {
+                        lerp_color(cs.neutral.canvas, cs.hue(Hue::Cyan).tint_bg, 0.50)
+                    } else if is_down {
+                        lerp_color(cs.neutral.canvas, cs.accent().tint_bg, 0.35)
+                    } else {
+                        cs.neutral.canvas
+                    };
+
+                    if !dimmed {
+                        paint_card(p, tile, radius, tile_bg, false, cs);
+                    } else {
+                        p.rect_filled(tile, radius, lerp_color(cs.neutral.canvas, cs.neutral.subtle, 0.5));
+                    }
+
+                    // Render the actual miniature component inside the tile!
+                    p.with_clip(tile.shrink(Space::Micro.pts()), |p| {
+                        paint_node_miniature(state, node, z, alpha, cs, p);
+                    });
+
+                    let border = if is_hovered || is_selected {
+                        Stroke::new(1.5, cs.accent().border_strong)
+                    } else if is_up {
+                        Stroke::new(1.2, cyan_line.gamma_multiply(0.80))
+                    } else if is_down {
+                        Stroke::new(1.2, accent_line.gamma_multiply(0.75))
+                    } else if dimmed {
+                        Stroke::new(1.0, cs.neutral.border_subtle.gamma_multiply(0.4))
+                    } else {
+                        hairline(cs)
+                    };
+                    p.rect_stroke(tile, radius, border, StrokeKind::Inside);
+
+                    // Quiet caption + review status dot (green = Reviewed, amber = Unreviewed),
+                    // sharing an exact optical centerline.
+                    let cap_cy = tile.bottom() + Space::S4.pts() * z + node.name.height() * 0.5;
+                    let dot_r = (3.0 * z).clamp(2.0, 4.0);
+                    let dot_gap = Space::S4.pts() * z;
+                    let total_w = dot_r * 2.0 + dot_gap + node.name.width();
+                    let start_x = tile.center().x - total_w * 0.5;
+                    let status_tone = match spec.status {
+                        ComponentStatus::Reviewed => status::Tone::Success,
+                        ComponentStatus::Unreviewed => status::Tone::Warning,
+                        ComponentStatus::Planned => status::Tone::Neutral,
+                    };
+                    if dimmed {
+                        p.circle_filled(pos2(start_x + dot_r, cap_cy), dot_r, cs.neutral.text_muted.gamma_multiply(0.35));
+                    } else {
+                        paint_status_dot(p, pos2(start_x + dot_r, cap_cy), dot_r, status_tone, cs);
+                    }
+                    let text_ink = if is_hovered || is_selected {
+                        Ink::Primary.resolve(cs)
+                    } else {
+                        Ink::Secondary.resolve(cs)
+                    }
+                    .gamma_multiply(alpha);
+                    let cap_top = node.name.metrics.box_top_for_optical_center(cap_cy);
+                    node.name.paint_at(p, pos2(start_x + dot_r * 2.0 + dot_gap, cap_top), text_ink);
+                } else {
+                    // Quiet planned node pill
+                    let r = (Radii::control(PLANNED_H) * z).clamp(4.0, 14.0);
+                    let fill = if is_hovered || is_selected {
+                        cs.accent().tint_fill
+                    } else if is_up {
+                        lerp_color(cs.neutral.subtle, cs.hue(Hue::Cyan).tint_fill, 0.4)
+                    } else if is_down {
+                        lerp_color(cs.neutral.subtle, cs.accent().tint_fill, 0.3)
+                    } else if dimmed {
+                        lerp_color(cs.neutral.canvas, cs.neutral.subtle, 0.45)
+                    } else {
+                        cs.neutral.subtle
+                    };
+                    p.rect_filled(node.rect, r, fill);
+                    let border = if is_hovered || is_selected {
+                        Stroke::new(1.5, cs.accent().border_strong)
+                    } else if is_up {
+                        Stroke::new(1.1, cyan_line.gamma_multiply(0.75))
+                    } else if is_down {
+                        Stroke::new(1.1, accent_line.gamma_multiply(0.70))
+                    } else {
+                        Stroke::new(1.0, cs.neutral.border_subtle.gamma_multiply(if dimmed { 0.4 } else { 0.9 }))
+                    };
+                    p.rect_stroke(node.rect, r, border, StrokeKind::Inside);
+
+                    let dot_r = (3.0 * z).clamp(2.0, 4.0);
+                    let dot_pos = pos2(node.rect.left() + Space::S12.pts() * z, node.rect.center().y);
+                    p.circle_stroke(dot_pos, dot_r, Stroke::new(1.0, cs.neutral.text_muted.gamma_multiply(0.55 * alpha)));
+
+                    let ink = if is_hovered || is_selected {
+                        Ink::Primary.resolve(cs)
+                    } else {
+                        Ink::Secondary.resolve(cs)
+                    }
+                    .gamma_multiply(alpha);
+                    let text_x = dot_pos.x + dot_r + Space::S8.pts() * z;
+                    let text_y = node.name.metrics.box_top_for_optical_center(node.rect.center().y);
+                    node.name.paint_at(p, pos2(text_x, text_y), ink);
+                }
+            }
+
+            layout.hud_label.paint_at(p, layout.hud_pos, Ink::Tertiary.resolve(cs));
+        });
+    }
+
+fn layout_node_miniature(id: ComponentId, tile: Rect, z: f32, m: &MeasureCtx<'_>) -> NodeMiniature {
+    match id {
+        ComponentId::Button => {
+            let props = button::Props::primary_accent("Save").compact();
+            let measured = button::measure_max_width(&props, (tile.width() - Space::S16.pts() * z).max(32.0), m);
+            let origin = pos2(
+                tile.center().x - measured.rect.width() * 0.5,
+                tile.center().y - measured.rect.height() * 0.5,
+            );
+            NodeMiniature::Button { props, layout: measured.at(origin) }
+        }
+        ComponentId::Status => {
+            let badge_props = badge::Props::new("Synced", status::Tone::Success).with_dot();
+            let bm = badge::measure(&badge_props, m);
+            let pos = pos2(tile.center().x - bm.rect.width() * 0.5, tile.top() + Space::S8.pts() * z);
+            NodeMiniature::Status { badge_props, badge_layout: bm.at(pos) }
+        }
+        ComponentId::Typography => {
+            let aa = shape_role_scaled(m, TextRole::Title, Some(Weight::Strong), "Aa", 72.0 * z, 1, z);
+            let sub = shape_role_scaled(m, TextRole::Mono, Some(Weight::Regular), "14/20", 72.0 * z, 1, z);
+            NodeMiniature::Typography { aa, sub }
+        }
+        ComponentId::Layout => {
+            let inner = tile.shrink(Space::S8.pts() * z);
+            let gap = Space::S4.pts() * z;
+            let top_h = (inner.height() - gap) * 0.45;
+            let bot_h = inner.height() - gap - top_h;
+            let left_w = (inner.width() - gap) * 0.35;
+            let b0 = Rect::from_min_size(inner.min, vec2(inner.width(), top_h));
+            let b1 = Rect::from_min_size(pos2(inner.left(), inner.top() + top_h + gap), vec2(left_w, bot_h));
+            let b2 = Rect::from_min_size(pos2(inner.left() + left_w + gap, inner.top() + top_h + gap), vec2(inner.width() - left_w - gap, bot_h));
+            NodeMiniature::Layout { boxes: [b0, b1, b2] }
+        }
+        ComponentId::Interact => {
+            let label = shape_role_scaled(
+                m,
+                TextRole::Mono,
+                Some(Weight::Regular),
+                "hover · press",
+                tile.width() - Space::S16.pts() * z,
+                1,
+                z,
+            );
+            NodeMiniature::Interact { label }
+        }
+        ComponentId::FocusActions => {
+            let path = shape_role_scaled(
+                m,
+                TextRole::Mono,
+                Some(Weight::Regular),
+                "App › Tree",
+                tile.width() - Space::S16.pts() * z,
+                1,
+                z,
+            );
+            let chord = shape_role_scaled(
+                m,
+                TextRole::Mono,
+                Some(Weight::Strong),
+                "⌘K",
+                40.0 * z,
+                1,
+                z,
+            );
+            NodeMiniature::FocusActions { path, chord }
+        }
+        _ => NodeMiniature::None,
+    }
+}
+
+fn paint_node_miniature(
+    state: &State,
+    node: &MapNodeLayout,
+    z: f32,
+    alpha: f32,
+    cs: &ColorSystem,
+    p: &mut PaintCtx<'_>,
+) {
+    let tile = node.tile_rect;
+    match (node.id, &node.miniature) {
+        (ComponentId::Button, NodeMiniature::Button { props, layout }) => {
+            button::paint(&state.map_button_state, props, layout, cs, p);
+        }
+        (ComponentId::Status, NodeMiniature::Status { badge_props, badge_layout }) => {
+            badge::paint(badge_props, badge_layout, cs, p);
+            let bar = Rect::from_min_size(
+                pos2(tile.left() + Space::S16.pts() * z, tile.bottom() - Space::S16.pts() * z),
+                vec2((tile.width() - Space::S32.pts() * z).max(20.0), (Space::S4.pts() * z).max(3.0)),
+            );
+            paint_progress_bar(p, bar, 0.68, status::Tone::Accent, cs);
+        }
+        (ComponentId::Color, _) => {
+            let inner = tile.shrink(Space::S12.pts() * z);
+            let hues = [Hue::Red, Hue::Yellow, Hue::Green, Hue::Cyan, Hue::Blue, Hue::Magenta];
+            let neutral_samples = [
+                cs.neutral.subtle,
+                cs.neutral.fill,
+                cs.neutral.border,
+                cs.neutral.text_muted,
+                cs.neutral.text_secondary,
+                cs.neutral.text_primary,
+            ];
+            let gap = Space::S4.pts() * z;
+            let sw = ((inner.width() - gap * 5.0) / 6.0).max(4.0);
+            let sh = ((inner.height() - gap) * 0.5).max(6.0);
+            let rad = (Space::S4.pts() * z).max(2.0);
+            for (i, h) in hues.into_iter().enumerate() {
+                let x = inner.left() + i as f32 * (sw + gap);
+                p.rect_filled(Rect::from_min_size(pos2(x, inner.top()), vec2(sw, sh)), rad, cs.hue(h).solid.gamma_multiply(alpha));
+                p.rect_filled(Rect::from_min_size(pos2(x, inner.top() + sh + gap), vec2(sw, sh)), rad, neutral_samples[i].gamma_multiply(alpha));
+            }
+        }
+        (ComponentId::Space, _) => {
+            let inner = tile.shrink2(vec2(Space::S16.pts() * z, Space::S12.pts() * z));
+            let widths = [0.22, 0.42, 0.68, 1.0];
+            let row_h = inner.height() / 4.0;
+            for (i, frac) in widths.into_iter().enumerate() {
+                let r = Rect::from_min_size(
+                    pos2(inner.left(), inner.top() + i as f32 * row_h + Space::Micro.pts() * z),
+                    vec2((inner.width() * frac).max(6.0), (row_h - Space::S4.pts() * z).max(3.0)),
+                );
+                p.rect_filled(r, Space::Micro.pts() * z, cs.accent().solid.gamma_multiply(alpha * (0.45 + 0.18 * i as f32)));
+            }
+        }
+        (ComponentId::Typography, NodeMiniature::Typography { aa, sub }) => {
+            let gap = Space::S8.pts() * z;
+            let total_w = aa.width() + gap + sub.width();
+            let x = tile.center().x - total_w * 0.5;
+            let ay = aa.metrics.box_top_for_optical_center(tile.center().y);
+            let sy = sub.metrics.box_top_for_optical_center(tile.center().y + Space::Micro.pts() * z);
+            aa.paint_at(p, pos2(x, ay), Ink::Primary.resolve(cs).gamma_multiply(alpha));
+            sub.paint_at(p, pos2(x + aa.width() + gap, sy), Ink::Tertiary.resolve(cs).gamma_multiply(alpha));
+        }
+        (ComponentId::Icon, _) => {
+            let cy = tile.center().y;
+            let sz = (16.0 * z).clamp(11.0, 26.0);
+            let dx = (Space::S24.pts() + Space::S4.pts()) * z;
+            p.with_opacity(alpha, |p| {
+                paint_file_icon(p, pos2(tile.center().x - dx, cy), sz, FileIcon::Folder, FileIconTone::Color, None, cs);
+                paint_icon_centered(p, tile.center(), phosphor::PUSH_PIN, sz, IconVariant::Duotone, Ink::Accent.resolve(cs));
+                paint_file_icon(p, pos2(tile.center().x + dx, cy), sz, FileIcon::Note, FileIconTone::Color, None, cs);
+            });
+        }
+        (ComponentId::Surface, _) => {
+            let card = Rect::from_center_size(tile.center(), vec2(tile.width() * 0.56, tile.height() * 0.52));
+            let rad = (Radii::CHIP * z).max(3.0);
+            p.with_opacity(alpha, |p| {
+                paint_card(p, card, rad, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), false, cs);
+                if alpha > 0.5 {
+                    paint_focus_halo(p, card, rad, cs);
+                }
+            });
+        }
+        (ComponentId::Motion, _) => {
+            let inner = tile.shrink(Space::S16.pts() * z);
+            let p0 = pos2(inner.left(), inner.bottom());
+            let p1 = pos2(inner.left() + inner.width() * 0.14, inner.top());
+            let p2 = pos2(inner.left() + inner.width() * 0.45, inner.top());
+            let p3 = pos2(inner.right(), inner.top());
+            p.add_shape(Shape::CubicBezier(CubicBezierShape::from_points_stroke(
+                [p0, p1, p2, p3],
+                false,
+                Color32::TRANSPARENT,
+                Stroke::new((1.8 * z).max(1.2), cs.accent().solid.gamma_multiply(alpha)),
+            )));
+            p.circle_filled(p0, (3.0 * z).max(2.0), cs.neutral.text_muted.gamma_multiply(alpha));
+            p.circle_filled(p3, (3.5 * z).max(2.2), cs.accent().solid.gamma_multiply(alpha));
+        }
+        (ComponentId::Layout, NodeMiniature::Layout { boxes }) => {
+            let rad = (Radii::inner(Radii::SURFACE, Space::S8.pts()) * z).max(2.0);
+            for (i, r) in boxes.iter().enumerate() {
+                let fill = if i == 0 { cs.accent().tint_fill } else { cs.neutral.fill }.gamma_multiply(alpha);
+                let bdr = if i == 0 { cs.accent().border } else { cs.neutral.border }.gamma_multiply(alpha);
+                p.rect_filled(*r, rad, fill);
+                p.rect_stroke(*r, rad, Stroke::new(1.0, bdr), StrokeKind::Inside);
+            }
+        }
+        (ComponentId::Interact, NodeMiniature::Interact { label }) => {
+            let pill = Rect::from_center_size(tile.center(), vec2(tile.width() * 0.78, tile.height() * 0.50));
+            let hov = state.hovered == Some(ComponentId::Interact);
+            let fill = if hov { cs.accent().tint_fill } else { cs.neutral.fill }.gamma_multiply(alpha);
+            let bdr = if hov { cs.accent().border_strong } else { cs.neutral.border }.gamma_multiply(alpha);
+            p.rect_filled(pill, Radii::pill(pill.height()), fill);
+            p.rect_stroke(pill, Radii::pill(pill.height()), Stroke::new(1.0, bdr), StrokeKind::Inside);
+            label.paint_centered(p, pill, Ink::Secondary.resolve(cs).gamma_multiply(alpha));
+        }
+        (ComponentId::FocusActions, NodeMiniature::FocusActions { path, chord }) => {
+            let inner = tile.shrink(Space::S12.pts() * z);
+            let gap = Space::S4.pts() * z;
+            let kbd_w = (chord.width() + Space::S12.pts() * z).max(24.0 * z);
+            let row_h = (inner.height() * 0.62).max(16.0 * z);
+            let row_y = inner.center().y - row_h * 0.5;
+            let focus_box = Rect::from_min_size(
+                pos2(inner.left(), row_y),
+                vec2((inner.width() - kbd_w - gap).max(24.0 * z), row_h),
+            );
+            let kbd_box = Rect::from_min_size(
+                pos2(focus_box.right() + gap, row_y),
+                vec2(kbd_w, row_h),
+            );
+            let rad = (Radii::CHIP * z).max(3.0);
+            p.with_opacity(alpha, |p| {
+                p.rect_filled(focus_box, rad, cs.accent().tint_bg);
+                if alpha > 0.5 {
+                    paint_focus_halo(p, focus_box, rad, cs);
+                }
+                path.paint_centered(p, focus_box, cs.accent().ink);
+                p.rect_filled(kbd_box, rad, cs.neutral.fill);
+                p.rect_stroke(kbd_box, rad, Stroke::new(1.0, cs.neutral.border), StrokeKind::Inside);
+                chord.paint_centered(p, kbd_box, Ink::Primary.resolve(cs));
+            });
+        }
+        _ => {}
+    }
+}
+
+fn edge_endpoints(src: Rect, dst: Rect, gap: f32) -> (Pos2, Pos2, Vec2) {
+    let sc = src.center();
+    let dc = dst.center();
+    let v = dc - sc;
+    let len = v.length().max(1.0);
+    let dir = v / len;
+
+    let clip_box = |rect: Rect, d: Vec2| -> Pos2 {
+        let hx = (rect.width() * 0.5).max(1.0);
+        let hy = (rect.height() * 0.5).max(1.0);
+        let tx = if d.x.abs() > 1e-4 { hx / d.x.abs() } else { f32::INFINITY };
+        let ty = if d.y.abs() > 1e-4 { hy / d.y.abs() } else { f32::INFINITY };
+        rect.center() + d * tx.min(ty)
+    };
+
+    let p0 = clip_box(src, dir);
+    let p3 = clip_box(dst, -dir) - dir * gap;
+    (p0, p3, dir)
+}
+
+fn paint_dot_grid(camera: Pos2, zoom: f32, viewport: Rect, cs: &ColorSystem, p: &mut PaintCtx<'_>) {
+    let spacing_world = Space::S48.pts();
+    let step_px = spacing_world * zoom;
+    if step_px < 16.0 {
+        return;
+    }
+    let tl_world = State::screen_to_world(viewport, camera, zoom, viewport.min);
+    let br_world = State::screen_to_world(viewport, camera, zoom, viewport.max);
+    let start_x = (tl_world.x / spacing_world).floor() as i32;
+    let end_x = (br_world.x / spacing_world).ceil() as i32;
+    let start_y = (tl_world.y / spacing_world).floor() as i32;
+    let end_y = (br_world.y / spacing_world).ceil() as i32;
+
+    if (end_x - start_x) * (end_y - start_y) > 2800 {
+        return;
+    }
+
+    let dot_col = cs.neutral.border_subtle.gamma_multiply(0.45);
+    for gx in start_x..=end_x {
+        for gy in start_y..=end_y {
+            let s = State::world_to_screen(
+                viewport,
+                camera,
+                zoom,
+                pos2(gx as f32 * spacing_world, gy as f32 * spacing_world),
+            );
+            p.circle_filled(s, 1.0, dot_col);
+        }
+    }
+}
