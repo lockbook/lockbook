@@ -1,8 +1,20 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{fs, io, path::PathBuf};
 
 use crate::components::{ModePreference, ThemeFamily};
+use crate::shell::commands::{CommandId, KeyChord};
 use crate::util::data_dir;
 use workspace_rs::theme::palette_v2::Palette;
+
+/// Resting chrome when the sidebar is collapsed (`⌘\`). Both modes reveal the
+/// real sidebar flush-left on hover.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollapsedSidebarStyle {
+    #[default]
+    IconRail,
+    Hidden,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -13,6 +25,21 @@ pub struct Settings {
     /// Overrides the theme's accent; cleared when the theme changes.
     pub theme_accent: Option<Palette>,
     pub sidebar_usage: bool,
+    pub collapsed_sidebar: CollapsedSidebarStyle,
+    /// Persisted `Aa` formatting bar toggle (off by default for quiet prose canvas).
+    pub show_formatting_bar: bool,
+    /// Desktop-pinned folder ids (merged with `lb-rs`'s document pins in the sidebar).
+    pub pinned_folders: Vec<lb::Uuid>,
+    /// Local archive fallback for legacy v1/v2 metas (v3 metas persist `is_archived` natively).
+    pub local_archived: BTreeSet<lb::Uuid>,
+    /// Local color fallback for legacy v1/v2 metas (v3 metas persist `color` natively).
+    pub local_file_colors: BTreeMap<lb::Uuid, lb::model::meta::FileColor>,
+    /// Companion attachment folder map (`folder_id -> owner_doc_id`), synced with `dev_sidecar`
+    /// while `lb-rs` keeps `ATTACHMENTS_FOLDERS = false` against `api.prod.lockbook.net`.
+    #[serde(default)]
+    pub local_attachment_folders: HashMap<lb::Uuid, lb::Uuid>,
+    /// User keyboard shortcut overrides (`None` unbinds a default).
+    pub keymap: BTreeMap<CommandId, Option<KeyChord>>,
     pub zen_mode: bool, // hide side panel and maximize the content workspace
     /// installed family names; unset draws in the platform's
     pub text_font: Option<String>,
@@ -82,6 +109,13 @@ impl Default for Settings {
             theme_family: ThemeFamily::default(),
             theme_accent: None,
             sidebar_usage: true,
+            collapsed_sidebar: CollapsedSidebarStyle::default(),
+            show_formatting_bar: false,
+            pinned_folders: Vec::new(),
+            local_archived: BTreeSet::new(),
+            local_file_colors: BTreeMap::new(),
+            local_attachment_folders: HashMap::new(),
+            keymap: BTreeMap::new(),
             path: "".to_string(),
             zen_mode: false,
             text_font: None,
@@ -109,5 +143,81 @@ mod tests {
         assert_eq!(old.theme_family, ThemeFamily::default());
         let resaved = serde_json::to_string(&old).unwrap();
         assert!(resaved.contains(r#""theme_name":"mnemonic""#), "{resaved}");
+    }
+
+    #[test]
+    fn collapsed_sidebar_style_defaults_to_icon_rail_and_round_trips() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.collapsed_sidebar, CollapsedSidebarStyle::IconRail);
+
+        let hidden = Settings {
+            collapsed_sidebar: CollapsedSidebarStyle::Hidden,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&hidden).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.collapsed_sidebar, CollapsedSidebarStyle::Hidden);
+    }
+
+    #[test]
+    fn formatting_bar_pinned_folders_and_keymap_default_and_round_trip() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.show_formatting_bar);
+        assert!(legacy.pinned_folders.is_empty());
+        assert!(legacy.keymap.is_empty());
+
+        let folder_id = lb::Uuid::new_v4();
+        let mut keymap = BTreeMap::new();
+        keymap.insert(CommandId::NavCommandPalette, Some(KeyChord::cmd_shift("P")));
+        keymap.insert(CommandId::ViewToggleOutline, None);
+
+        let saved = Settings {
+            show_formatting_bar: true,
+            pinned_folders: vec![folder_id],
+            keymap: keymap.clone(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert!(loaded.show_formatting_bar);
+        assert_eq!(loaded.pinned_folders, vec![folder_id]);
+        assert_eq!(loaded.keymap, keymap);
+    }
+
+    #[test]
+    fn local_file_colors_default_empty_and_round_trip() {
+        use lb::model::meta::FileColor;
+
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.local_file_colors.is_empty());
+
+        let eng = lb::Uuid::new_v4();
+        let secrets = lb::Uuid::new_v4();
+        let mono = lb::Uuid::new_v4();
+        let mut colors = BTreeMap::new();
+        colors.insert(eng, FileColor::Cyan);
+        colors.insert(secrets, FileColor::Red);
+        colors.insert(mono, FileColor::Foreground);
+
+        let saved = Settings { local_file_colors: colors.clone(), ..Default::default() };
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.local_file_colors, colors);
+    }
+
+    #[test]
+    fn local_attachment_folders_default_empty_and_round_trip() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.local_attachment_folders.is_empty());
+
+        let folder = lb::Uuid::new_v4();
+        let doc = lb::Uuid::new_v4();
+        let mut map = HashMap::new();
+        map.insert(folder, doc);
+
+        let saved = Settings { local_attachment_folders: map.clone(), ..Default::default() };
+        let json = serde_json::to_string(&saved).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.local_attachment_folders, map);
     }
 }

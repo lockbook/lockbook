@@ -1,6 +1,7 @@
 //! Titleband geometry shared by the toolbar, tab strip, and sidebar min width.
 
-use crate::components::{Space, control_height};
+use crate::components::Space;
+use crate::components::ds::kit::button::ButtonSize;
 
 /// y-center of the title row (macOS traffic lights are aligned to this).
 pub const HEADER_CENTER: f32 = 20.0;
@@ -34,20 +35,15 @@ pub const LINUX_HIT_W: f32 = 36.0;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const LINUX_GAP: f32 = 2.0;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub const LINUX_WASH: f32 = 28.0;
+pub const LINUX_WASH: f32 = 30.0;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub const LINUX_GLYPH: f32 = 12.0;
+pub const LINUX_GLYPH: f32 = 13.5;
 /// Optical drop so the minimize dash sits low in the box (Adwaita / COSMIC).
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const LINUX_MIN_SHIFT: f32 = 3.0;
 
-const TOOLBAR_ICONS: usize = 3;
+const TOOLBAR_ICONS: usize = 1;
 const NAV_ICONS: usize = 2;
-const TITLEBAR_GLYPH: f32 = 18.0;
-
-pub fn titlebar_glyph() -> f32 {
-    TITLEBAR_GLYPH
-}
 
 pub fn toolbar_gap() -> f32 {
     TOOLBAR_GAP
@@ -56,7 +52,7 @@ pub fn toolbar_gap() -> f32 {
 /// Hit / hover-wash size for titleband icons.
 pub fn icon_hit_size() -> f32 {
     let air = Space::Xs.pts() * 2.0;
-    (HEADER_H - air).min(control_height()).max(1.0)
+    (HEADER_H - air).min(ButtonSize::Compact.height()).max(1.0)
 }
 
 pub fn icon_size() -> f32 {
@@ -74,7 +70,7 @@ pub fn nav_cluster_w() -> f32 {
 }
 
 pub fn group_gap() -> f32 {
-    Space::Md.pts()
+    Space::Sm.pts()
 }
 
 pub fn left_chrome_w() -> f32 {
@@ -85,8 +81,18 @@ fn tab_gap_after_toolbar() -> f32 {
     Space::Md.pts()
 }
 
-/// Window-x of the first tab when the sidebar is closed. Sidebar min width
-/// matches this so a min-width split is the same x — tabs do not move.
+/// Window-x of the seam-pinned toolbar (`◧  ← →`): sits right beside the
+/// sidebar seam when docked, and parks at [`TOGGLE_X`] past traffic lights
+/// when collapsed.
+pub fn toolbar_origin_x(sidebar_w: f32) -> f32 {
+    if sidebar_w > 0.5 {
+        (sidebar_w + Space::Sm.pts()).max(TOGGLE_X)
+    } else {
+        TOGGLE_X
+    }
+}
+
+/// Window-x of the first tab when the sidebar is closed.
 pub fn controls_right() -> f32 {
     TOGGLE_X + left_chrome_w() + tab_gap_after_toolbar()
 }
@@ -95,8 +101,12 @@ pub fn tab_drag_gap() -> f32 {
     CAPTION_CELL_W
 }
 
+/// Left inset inside the workspace tab bar so tabs start cleanly after the
+/// seam-mounted `[ ◧  ← → ]` cluster with breathing room.
 pub fn tab_left_inset(sidebar_w: f32) -> f32 {
-    (controls_right() - sidebar_w.max(0.0)).max(0.0)
+    let sidebar_w = sidebar_w.max(0.0);
+    let cluster_x = toolbar_origin_x(sidebar_w);
+    (cluster_x + left_chrome_w() + tab_gap_after_toolbar() - sidebar_w).max(0.0)
 }
 
 /// Room the window controls take at the right edge: a margin on macOS,
@@ -112,14 +122,9 @@ pub fn window_controls_inset() -> f32 {
     }
 }
 
-/// Window-x distance from the right edge to the sidecar toggle's right edge.
-pub fn sidecar_toggle_inset() -> f32 {
-    window_controls_inset() + TOOLBAR_GAP
-}
-
-/// Tabs end before the source and sidecar toggles and the window controls.
+/// Tabs end before the window controls (Source & Outline live on the Universal Object Bar).
 pub fn tab_right_inset() -> f32 {
-    sidecar_toggle_inset() + 2.0 * icon_size() + group_gap()
+    window_controls_inset() + TOOLBAR_GAP
 }
 
 #[cfg(target_os = "windows")]
@@ -140,5 +145,18 @@ mod tests {
     fn header_is_forty() {
         assert!((HEADER_H - 40.0).abs() < 0.01);
         assert!((HEADER_CENTER * 2.0 - HEADER_H).abs() < 0.01);
+    }
+
+    #[test]
+    fn seam_toolbar_clears_traffic_lights_and_tracks_docked_edge() {
+        assert!((toolbar_origin_x(0.0) - TOGGLE_X).abs() < 0.01);
+        // Mid-slide near the left edge must never overlap macOS traffic lights.
+        assert!(toolbar_origin_x(20.0) >= TOGGLE_X);
+        // Docked at 252pt: sits right after the sidebar seam.
+        let docked = toolbar_origin_x(252.0);
+        assert!((docked - (252.0 + Space::Sm.pts())).abs() < 0.01);
+        // Tabs always start after the toolbar cluster in both collapsed and docked states.
+        assert!(tab_left_inset(0.0) >= controls_right() - 0.01);
+        assert!(tab_left_inset(252.0) >= Space::Sm.pts() + left_chrome_w());
     }
 }

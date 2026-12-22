@@ -1,13 +1,30 @@
 //! Theme, layout, interact, chrome metrics — no product surfaces.
 //!
 //! Tokens and layout live in [`workspace_rs::style`]; this module re-exports
-//! them and keeps desktop-only install ([`style`]).
+//! them and keeps desktop-only install ([`style`]) and the Design System bridge
+//! ([`ds`]).
 
 pub use workspace_rs::style::{chrome, color, interact, layout, space, spacer, typography};
 #[allow(unused_imports)]
 pub use workspace_rs::style::{overlay, tree_metrics};
 
+pub mod ds;
 pub mod style;
+
+/// Phosphor icon codepoints — re-exports `workspace_rs::style::phosphor` plus
+/// desktop-only shell glyphs.
+pub mod phosphor {
+    pub use workspace_rs::style::phosphor::*;
+
+    /// `ph-paperclip` (regular) — Note attachments trigger & drop cue.
+    pub const PAPERCLIP: &str = "\u{e39a}";
+    /// Folder files grid (`ph-squares-four`).
+    pub const SQUARES_FOUR: &str = "\u{e464}";
+    /// Archive box (`ph-archive`, IcoMoon 2.1).
+    pub const ARCHIVE: &str = "\u{e00c}";
+    /// Plus glyph (`ph-plus`).
+    pub const PLUS: &str = "\u{e3d4}";
+}
 
 pub use style::{
     ModePreference, ThemeFamily, install, set_mode_preference, set_theme_accent, set_theme_family,
@@ -21,13 +38,10 @@ pub use workspace_rs::style::handle_toggle_shortcut;
 pub use workspace_rs::style::sense_click;
 pub use workspace_rs::style::{FG_HOVER, FG_PRESS, Theme, ThemeExt};
 pub use workspace_rs::style::{
-    FixedPadContent, claim, origin, place_at, remaining_height, ui_width, with_h_pad,
-    with_h_pad_in, with_pad_fit,
+    FixedPadContent, claim, place_at, remaining_height, ui_width, with_h_pad, with_pad_fit,
 };
 pub use workspace_rs::style::{
     Radius, STROKE_HAIRLINE, control_height, display_file_name, file_row_icon, overlay_shadow,
-    paint_plate_shadow, phosphor, phosphor_font_id, phosphor_ui_font_id, pin_shadow,
-    plate_content_shadow, shortcut_enter, shortcut_esc, shortcut_return, shortcut_s, tab_icon,
+    paint_plate_shadow, phosphor_ui_font_id, pin_shadow, plate_content_shadow, shortcut_enter,
+    shortcut_esc, shortcut_return, shortcut_s, tab_icon,
 };
-#[cfg(test)]
-pub use workspace_rs::style::{begin_spacer_record, take_spacer_record};

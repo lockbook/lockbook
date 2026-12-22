@@ -28,7 +28,9 @@ use lb::model::api::SubscriptionInfo;
 use lb::model::core_config::Config;
 use lb::model::errors::LbErrKind;
 use lb::subscribers::status::Status;
-use workspace_rs::file_cache::FileCache;
+use workspace_rs::file_cache::{FileCache, FilesExt};
+use crate::shell::ws_compat::BrowseMode;
+use workspace_rs::tab::Destination;
 use workspace_rs::workspace::Workspace;
 
 pub enum CoreLoad {
@@ -102,7 +104,7 @@ impl Ready {
         let status = core.status();
         let pinned = core.list_pinned().unwrap_or_default();
         let known_usernames = core.known_usernames().unwrap_or_default();
-        Self {
+        let mut ready = Self {
             workspace,
             expanded: [root].into_iter().collect(),
             cursor: None,
@@ -118,7 +120,9 @@ impl Ready {
             files_epoch: 1,
             tree_scroll: None,
             known_usernames,
-        }
+        };
+        ready.sync_selection_to_current_tab(false);
+        ready
     }
 
     /// Request an animated center-scroll once `id` is visible in the flat walk.
@@ -165,11 +169,64 @@ impl Ready {
                 } else if self.status.offline {
                     "Offline".into()
                 } else if !self.status.dirty_locally.is_empty() {
-                    format!("{} changes unsynced", self.status.dirty_locally.len())
+                    let n = self.status.dirty_locally.len();
+                    format!("{n} change{} unsynced", if n == 1 { "" } else { "s" })
                 } else {
                     "Up to date".into()
                 }
             });
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.cursor = None;
+        self.anchor = None;
+        self.selected.clear();
+    }
+
+    /// Resolve the file/folder id represented by the currently active tab:
+    /// - Document/thread tab -> its file id
+    /// - Folder browse tab -> that folder's id (or root id for Home)
+    /// - Recents / Shared / no tab -> `None`
+    pub fn active_tree_target_id(&self) -> Option<Uuid> {
+        let dest = self
+            .workspace
+            .current_dest()
+            .cloned()
+            .or_else(|| {
+                let idx = self.workspace.current_slot_index()?;
+                self.workspace.tab_strip.get(idx).map(|s| s.place.dest.clone())
+            })?;
+        match dest {
+            Destination::File(id)
+            | Destination::MindMap(id)
+            | Destination::SpaceInspector(id) => Some(id),
+            Destination::Search(st)
+                if super::ws_compat::browse_mode_of(&st) == BrowseMode::Folder =>
+            {
+                let files = self.workspace.files.read().unwrap();
+                let scope = super::ws_compat::folder_scope_of(&st);
+                if scope.is_empty() {
+                    Some(files.root().id)
+                } else {
+                    files.by_path(scope).map(|f| f.id)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Keep tree selection/cursor synchronized with the active tab destination
+    /// without leaving ghost selections when switching to Recents, Shared, or empty canvas.
+    pub fn sync_selection_to_current_tab(&mut self, reveal: bool) {
+        if let Some(id) = self.active_tree_target_id() {
+            let root_id = self.workspace.files.read().unwrap().root().id;
+            self.select_only(id);
+            if reveal && id != root_id {
+                super::reveal_and_scroll(self, id);
+            }
+        } else {
+            self.clear_selection();
+        }
     }
 
     pub fn select_only(&mut self, id: Uuid) {
@@ -180,10 +237,19 @@ impl Ready {
     }
 
     pub fn toggle_select(&mut self, id: Uuid) {
+        let root_id = self.workspace.files.read().unwrap().root().id;
+        if id == root_id {
+            self.select_only(id);
+            return;
+        }
+        self.selected.remove(&root_id);
         if self.selected.contains(&id) {
             self.selected.remove(&id);
             if self.cursor == Some(id) {
                 self.cursor = self.selected.iter().next().copied();
+            }
+            if self.selected.is_empty() {
+                self.anchor = None;
             }
         } else {
             self.selected.insert(id);
@@ -193,10 +259,12 @@ impl Ready {
     }
 
     /// Select contiguous visible range from anchor to `id` (using `nav_order`).
+    /// Never includes the vault root inside a multi-item batch selection.
     pub fn select_range_to(&mut self, id: Uuid) {
+        let root_id = self.workspace.files.read().unwrap().root().id;
         let anchor = self.anchor.or(self.cursor).unwrap_or(id);
         self.cursor = Some(id);
-        if self.nav_order.is_empty() {
+        if self.nav_order.is_empty() || id == root_id {
             self.select_only(id);
             return;
         }
@@ -205,7 +273,11 @@ impl Ready {
         match (a, b) {
             (Some(i), Some(j)) => {
                 let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
-                self.selected = self.nav_order[lo..=hi].iter().copied().collect();
+                self.selected = self.nav_order[lo..=hi]
+                    .iter()
+                    .copied()
+                    .filter(|&x| lo == hi || x != root_id)
+                    .collect();
             }
             _ => self.select_only(id),
         }

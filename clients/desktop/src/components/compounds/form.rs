@@ -1,72 +1,45 @@
-//! Settings-style form primitives: toggle, group, labeled rows.
-//!
-//! [`form_group`] is a **canvas plate** (canvas fill + hairline) — the form
-//! itself, not a surface card nested on another plate.
-//! Stack: [`section_label`] → [`form_group`] of [`form_row`]s → optional
-//! group [`footnote`].
-//!
-//! Spacing hierarchy (less space ⇒ more connected; one token per gap, never
-//! stacked smaller tokens to fake a larger one):
-//!
-//! - label ↔ detail: [`metrics::DETAIL_GAP`] (`Xs`)
-//! - row ↔ row: `Space::Xs` (only *between* rows — not after the last)
-//! - group plate edge: [`metrics::PAD_GROUP_Y`] (`Sm`)
-//! - section ↔ section: `Space::Lg` at call sites
-//!
-//! Some rows need a **detail** line under the label (privacy, restart); most
-//! don’t — pass detail only when the control can’t stand alone.
+//! Settings-style form primitives backed by Lockbook's Design System (`DesktopDs`
+//! + `kit::controls::{switch, checkbox}`, `kit::surface`, and `kit::text`).
 
 use egui::text::{LayoutJob, TextWrapping};
-use egui::{Align, FontId, Id, Layout, Rect, Response, Stroke, TextFormat, Ui, pos2, vec2};
-
-use crate::components::foundation::chrome::{
-    Radius, STROKE_HAIRLINE, TOGGLE_ANIM_SECS, control_height, phosphor, phosphor_ui_font_id,
+use egui::{
+    Align, Color32, CornerRadius, FontId, Id, Layout, Rect, Response, Shape, Stroke, StrokeKind,
+    TextFormat, Ui, pos2, vec2,
 };
-use crate::components::foundation::color::{FG_HOVER, Theme};
-use crate::components::foundation::interact::sense_click;
+
+use crate::components::ds::{
+    DesktopDs,
+    kit::button::SurfaceGround,
+    kit::controls::{CheckState, Ctl, checkbox, switch},
+    kit::text::{Ink, TextRole, Weight, paint_on_baseline, paint_role, prepare_custom},
+};
+use crate::components::foundation::chrome::control_height;
+use crate::components::foundation::color::Theme;
 use crate::components::foundation::layout::{claim, origin, place_at, ui_width};
 use crate::components::foundation::space::Space;
 use crate::components::foundation::spacer::Spacer;
 use crate::components::foundation::typography::TypeRole;
 
-/// Form row metrics — derived from control height + space tokens.
-///
-/// Vertical rhythm is **only** Spacers (F2-visible).
 pub mod metrics {
     use super::*;
 
-    /// Minimum band for a form label / detail line (`size × 1`).
-    ///
-    /// Vertical stack uses **shaped galley height** (see [`form_row_inner`]),
-    /// not this alone. `1.0` is fine on macOS/SF; Linux/Noto galleys often run
-    /// taller than `size`, so centering in a `size`-tall box used to collide
-    /// title/subtitle. Prefer galley metrics over bumping this mult.
     pub fn line_box(role: TypeRole) -> f32 {
         role.size()
     }
 
-    /// Leading inset inside a form group (row L).
     pub const PAD_L: Space = Space::Md;
-    /// Trailing inset inside a form group (row R).
     pub const PAD_R: Space = Space::Sm;
-    /// Top/bottom inset of the form-group plate (around the row stack).
     pub const PAD_GROUP_Y: Space = Space::Sm;
-    /// Gap between label and detail line (same field).
     pub const DETAIL_GAP: Space = Space::Xs;
-
-    /// Switch track height (intentionally under control height).
+    /// Switch track dimensions matching `kit::controls::switch`.
     pub const TOGGLE_H: f32 = 22.0;
-    /// Switch width (≈ track height × golden-ish ratio, stable hit target).
     pub const TOGGLE_W: f32 = 38.0;
 }
 
 fn form_row_seq_id(ui: &Ui) -> Id {
-    // Shared with [`form_group`] so the counter resets per plate.
     ui.scope_id().with("form_row_seq")
 }
 
-/// One [`Space::Xs`] between rows (F2-visible). Skipped for the first row so
-/// it doesn’t stack with [`metrics::PAD_GROUP_Y`].
 fn form_row_before(ui: &mut Ui) {
     let id = form_row_seq_id(ui);
     let n = ui.ctx().data_mut(|d| {
@@ -79,65 +52,38 @@ fn form_row_before(ui: &mut Ui) {
     }
 }
 
-// ── Toggle ──────────────────────────────────────────────────────────────────
+// ── Toggle (delegated to `kit::controls::switch`) ───────────────────────────
 
-/// Soft switch. Writes `*on` on click; returns the response (`.changed()` if toggled).
-pub fn toggle(ui: &mut Ui, t: &Theme, on: &mut bool) -> Response {
-    let (rect, mut resp) =
-        ui.allocate_exact_size(vec2(metrics::TOGGLE_W, metrics::TOGGLE_H), sense_click());
-    if resp.clicked() {
-        *on = !*on;
+/// Design System toggle switch. Writes `*on` on click; returns response (`.changed()`).
+pub fn toggle(ui: &mut Ui, _t: &Theme, on: &mut bool) -> Response {
+    let ds = DesktopDs::resolve(ui.ctx());
+    let ctl = Ctl::new(&ds.cs, ds.btn, ds.input, ds.controls).on_card();
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    let mut changed = false;
+    let inner = ui.scope(|ui| {
+        changed = switch(ui, &ctl, id, on);
+    });
+    let mut resp = inner.response;
+    if changed {
         resp.mark_changed();
     }
-
-    let anim = ui.ctx().animate_bool_with_time_and_easing(
-        resp.id.with("on"),
-        *on,
-        TOGGLE_ANIM_SECS,
-        egui::emath::easing::cubic_out,
-    );
-
-    let off_track = t.neutral();
-    let on_track = t.accent();
-    let track = off_track.lerp_to_gamma(on_track, anim);
-
-    let radius = rect.height() / 2.0;
-    ui.painter().rect_filled(rect, radius, track);
-
-    let kn = metrics::TOGGLE_H - Space::Xxs.pts() * 2.0;
-    let inset = Space::Xxs.pts();
-    let x = rect.left() + inset + (rect.width() - kn - inset * 2.0) * anim;
-    let knob = Rect::from_min_size(pos2(x, rect.top() + inset), vec2(kn, kn));
-    ui.painter()
-        .circle_filled(knob.center(), kn / 2.0, t.neutral_bg());
-    ui.painter().circle_stroke(
-        knob.center(),
-        kn / 2.0,
-        Stroke::new(STROKE_HAIRLINE * 0.5, t.neutral()),
-    );
-
     resp
 }
 
 // ── Group / section ─────────────────────────────────────────────────────────
 
-/// Canvas plate holding form rows — canvas fill + Outside hairline.
-///
-/// Stack (all Spacers, F2-visible):
-/// ```text
-/// PAD_GROUP_Y (Sm)
-///   form_row
-///   Xs                  ← only between rows
-///   form_row
-/// PAD_GROUP_Y (Sm)
-/// ```
-pub fn form_group(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui)) -> Response {
-    crate::components::foundation::chrome::plate_content_shadow(
-        ui,
-        t.neutral_bg(),
-        egui::Shadow::NONE,
-        Radius::Control.corner(),
-        |ui| {
+/// Design System settings group card (`el.surface.card_fill` + subtle hairline).
+pub fn form_group(ui: &mut Ui, _t: &Theme, add: impl FnOnce(&mut Ui)) -> Response {
+    let ds = DesktopDs::resolve(ui.ctx());
+    let el = ds.el();
+    let radius = el.corner.surface_radius();
+    let corners = CornerRadius::same(radius.round() as u8);
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let resp = egui::Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.set_width(crate::components::ui_width(ui));
             ui.ctx()
@@ -145,51 +91,78 @@ pub fn form_group(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui)) -> Response
             ui.add(Spacer::new(metrics::PAD_GROUP_Y));
             add(ui);
             ui.add(Spacer::new(metrics::PAD_GROUP_Y));
-        },
-    )
+        })
+        .response;
+    let rect = resp.rect;
+    let card_fill = el.surface.card_fill(&ds.cs);
+    let stroke = el.surface.stroke(ds.cs.neutral.border_subtle());
+    let mut shapes = vec![
+        el.surface.shadow_shape(rect, radius, &ds.cs),
+        Shape::rect_filled(rect, corners, card_fill),
+    ];
+    if stroke != Stroke::NONE {
+        shapes.push(Shape::rect_stroke(rect, corners, stroke, StrokeKind::Inside));
+    }
+    ui.painter().set(bg_idx, Shape::Vec(shapes));
+    resp
 }
 
-/// Small caps-ish section eyebrow above a group.
-pub fn section_label(ui: &mut Ui, t: &Theme, title: &str) {
-    ui.label(
-        TypeRole::Mono
-            .rich(title.to_uppercase())
-            .strong()
-            .color(t.neutral_fg_secondary()),
+/// DS tracked uppercase section kicker above a settings group.
+pub fn section_label(ui: &mut Ui, _t: &Theme, title: &str) {
+    let ds = DesktopDs::resolve(ui.ctx());
+    let upper = title.to_ascii_uppercase();
+    let max_w = ui_width(ui).max(40.0);
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &upper,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
+        Weight::Strong,
+        ds.cs.muted_text,
+        max_w,
+        1,
+        false,
+        false,
     );
+    let (rect, _) = ui.allocate_exact_size(vec2(max_w, 16.0), egui::Sense::hover());
+    paint_on_baseline(ui.painter(), sh, m, rect.left(), rect.center().y + m.ascender_h * 0.5);
     ui.add(Spacer::new(Space::Xs));
 }
 
-/// Muted footnote under a group (privacy copy, restart notes).
-pub fn footnote(ui: &mut Ui, t: &Theme, text: &str) {
+/// Muted DS footnote under a group (privacy copy, restart notes).
+pub fn footnote(ui: &mut Ui, _t: &Theme, text: &str) {
+    let ds = DesktopDs::resolve(ui.ctx());
     ui.add(Spacer::new(Space::Xs));
-    ui.label(TypeRole::Mono.rich(text).color(t.neutral_fg_secondary()));
+    paint_role(
+        ui,
+        &ds.cs,
+        TextRole::Caption,
+        Ink::Tertiary,
+        None,
+        text,
+        ui_width(ui).max(40.0),
+        4,
+    );
 }
 
 // ── Rows ────────────────────────────────────────────────────────────────────
 
-/// Label left, trailing control right — fixed form row height.
 pub fn form_row(ui: &mut Ui, t: &Theme, label: &str, trailing: impl FnOnce(&mut Ui)) {
     form_row_inner(ui, t, label, None, trailing);
 }
 
-/// Like [`form_row`], with a muted detail line under the label.
 pub fn form_row_detail(
     ui: &mut Ui, t: &Theme, label: &str, detail: &str, trailing: impl FnOnce(&mut Ui),
 ) {
     form_row_inner(ui, t, label, Some(detail), trailing);
 }
 
-/// Height of the trailing control column (buttons / toggle / picker).
 fn measure_trail_col() -> f32 {
     control_height()
 }
 
-/// Wrap text to `max_w` (form label / detail). Width is the slot left of trailing
-/// controls — never paint past that into the switch / buttons. `**…**` in a
-/// proportional label is bold.
 fn layout_form_text(
-    ui: &Ui, text: &str, font_id: FontId, color: egui::Color32, max_w: f32,
+    ui: &Ui, text: &str, font_id: FontId, color: Color32, max_w: f32,
 ) -> std::sync::Arc<egui::Galley> {
     let max_w = max_w.max(1.0);
     let mut job = LayoutJob {
@@ -214,8 +187,9 @@ fn layout_form_text(
 }
 
 fn form_row_inner(
-    ui: &mut Ui, t: &Theme, label: &str, detail: Option<&str>, trailing: impl FnOnce(&mut Ui),
+    ui: &mut Ui, _t: &Theme, label: &str, detail: Option<&str>, trailing: impl FnOnce(&mut Ui),
 ) {
+    let ds = DesktopDs::resolve(ui.ctx());
     form_row_before(ui);
 
     let pad_l = metrics::PAD_L;
@@ -225,9 +199,6 @@ fn form_row_inner(
     let mid_left = top_left.x + pad_l.pts();
     let mid_w = (row_w - pad_l.pts() - pad_r.pts()).max(1.0);
 
-    // Place trailing first (control-height band) so we know how much width the
-    // label column may use. Then wrap left text to that width and claim the
-    // taller of the two columns.
     let trail_band =
         Rect::from_min_size(pos2(mid_left, top_left.y), vec2(mid_w, measure_trail_col()));
     let (_, trail_used) = place_at(ui, trail_band, Layout::right_to_left(Align::Center), |ui| {
@@ -237,14 +208,22 @@ fn form_row_inner(
     let trail_left = if trail_used.width() > 0.0 { trail_used.left() } else { mid_left + mid_w };
     let label_w = (trail_left - mid_left - Space::Xs.pts()).max(Space::Xl.pts() * 2.0);
 
-    let label_g = layout_form_text(ui, label, TypeRole::Body.font_id(), t.neutral_fg(), label_w);
+    let label_ink = ds.cs.neutral.text_high();
+    let detail_ink = ds.cs.muted_text;
+    let label_g = layout_form_text(ui, label, TypeRole::Body.font_id(), label_ink, label_w);
     let detail_g = detail.map(|d| {
-        layout_form_text(ui, d, TypeRole::Mono.font_id(), t.neutral_fg_secondary(), label_w)
+        layout_form_text(
+            ui,
+            d,
+            FontId::proportional(11.5),
+            detail_ink,
+            label_w,
+        )
     });
 
     let mut left_h = label_g.size().y.max(metrics::line_box(TypeRole::Body));
     if let Some(ref dg) = detail_g {
-        left_h += metrics::DETAIL_GAP.pts() + dg.size().y.max(metrics::line_box(TypeRole::Mono));
+        left_h += metrics::DETAIL_GAP.pts() + dg.size().y.max(14.0);
     }
     let h = left_h.max(measure_trail_col());
 
@@ -256,13 +235,10 @@ fn form_row_inner(
         Rect::from_min_size(pos2(outer.right() - pad_r.pts(), outer.top()), vec2(pad_r.pts(), h)),
     );
 
-    // Left column: vertically centered in the row. Trailing stays in the top
-    // control band (already placed) — fine when detail wraps taller than the
-    // switch; single-line rows keep both sides in control height.
     let x = mid_left;
     let mut y = top_left.y + (h - left_h) / 2.0;
     let label_h = label_g.size().y.max(metrics::line_box(TypeRole::Body));
-    ui.painter().galley(pos2(x, y), label_g, t.neutral_fg());
+    ui.painter().galley(pos2(x, y), label_g, label_ink);
     y += label_h;
     if let Some(dg) = detail_g {
         Spacer::paint_at(
@@ -271,21 +247,20 @@ fn form_row_inner(
             Rect::from_min_size(pos2(x, y), vec2(label_w, metrics::DETAIL_GAP.pts())),
         );
         y += metrics::DETAIL_GAP.pts();
-        ui.painter()
-            .galley(pos2(x, y), dg, t.neutral_fg_secondary());
+        ui.painter().galley(pos2(x, y), dg, detail_ink);
     }
 
     claim(ui, outer);
 }
 
-/// Read-only value on the trailing edge (debug / plan status).
+/// Read-only DS value on the trailing edge (debug / plan status).
 pub fn form_value(ui: &mut Ui, t: &Theme, label: &str, value: &str) {
+    let ds = DesktopDs::resolve(ui.ctx());
     form_row(ui, t, label, |ui| {
-        ui.label(TypeRole::Body.rich(value).color(t.neutral_fg_secondary()));
+        paint_role(ui, &ds.cs, TextRole::Ui, Ink::Secondary, None, value, 320.0, 1);
     });
 }
 
-/// Label + [`toggle`] in a form row. Returns the toggle response.
 pub fn form_toggle(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) -> Response {
     let mut out = None;
     form_row(ui, t, label, |ui| {
@@ -294,7 +269,6 @@ pub fn form_toggle(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) -> Respon
     out.expect("form_row always runs trailing")
 }
 
-/// Toggle row with a muted detail under the label (privacy, restart, etc.).
 pub fn form_toggle_detail(
     ui: &mut Ui, t: &Theme, label: &str, detail: &str, on: &mut bool,
 ) -> Response {
@@ -305,7 +279,6 @@ pub fn form_toggle_detail(
     out.expect("form_row_detail always runs trailing")
 }
 
-/// Label + exclusive [`super::segmented`] in the trailing slot.
 pub fn form_segmented(
     ui: &mut Ui, t: &Theme, label: &str, options: &[&str], selected: &mut usize,
 ) -> Response {
@@ -316,7 +289,6 @@ pub fn form_segmented(
     out.expect("form_row always runs trailing")
 }
 
-/// Label + [`super::picker`] in the trailing slot (single value, menu of options).
 pub fn form_picker(
     ui: &mut Ui, t: &Theme, label: &str, options: &[&str], selected: &mut usize,
 ) -> egui::InnerResponse<Option<usize>> {
@@ -327,55 +299,38 @@ pub fn form_picker(
     out.expect("form_row always runs trailing")
 }
 
-/// Checkbox + wrapping copy; the whole row toggles (logout / key-backup ack).
-pub fn ack_row(ui: &mut Ui, t: &Theme, label: &str, on: &mut bool) {
-    let box_s = TypeRole::Body.line_height().min(control_height() * 0.85);
+/// DS checkbox + wrapping copy; the whole row toggles (logout / key-backup ack).
+pub fn ack_row(ui: &mut Ui, _t: &Theme, label: &str, on: &mut bool) {
+    let ds = DesktopDs::resolve(ui.ctx());
+    let ctl = Ctl::new(&ds.cs, ds.btn, ds.input, ds.controls).on(SurfaceGround::Canvas);
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    let max_w = ui_width(ui).max(40.0);
     let gap = Space::Sm.pts();
-    let max_w = ui_width(ui).max(1.0);
-    let text_w = (max_w - box_s - gap).max(1.0);
-    let galley =
-        ui.painter()
-            .layout(label.to_owned(), TypeRole::Body.font_id(), t.neutral_fg(), text_w);
-    let row_h = galley.size().y.max(box_s);
-    let (row, resp) = ui.allocate_exact_size(egui::vec2(max_w, row_h), sense_click());
-    if resp.clicked() {
+    let text_w = (max_w - 20.0 - gap).max(40.0);
+    let state = if *on { CheckState::Checked } else { CheckState::Unchecked };
+    let mut toggled = false;
+    let resp = ui
+        .horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, 0.0);
+            if checkbox(ui, &ctl, id, state, "") {
+                toggled = true;
+            }
+            let r = ui
+                .scope(|ui| {
+                    paint_role(ui, &ds.cs, TextRole::Ui, Ink::Primary, None, label, text_w, 4);
+                })
+                .response;
+            if ui
+                .interact(r.rect, id.with("lbl"), crate::components::sense_click())
+                .clicked()
+            {
+                toggled = true;
+            }
+        })
+        .response;
+    let _ = resp;
+    if toggled {
         *on = !*on;
     }
-    let over = ui.ctx().rect_contains_pointer(ui.layer_id(), row);
-    let box_rect = egui::Rect::from_min_size(
-        egui::pos2(row.left(), row.center().y - box_s / 2.0),
-        egui::vec2(box_s, box_s),
-    );
-    let ground = t.neutral_bg();
-    let fill = if *on {
-        t.accent()
-    } else if over {
-        t.wash_toward_neutral_fg(ground, FG_HOVER)
-    } else {
-        ground
-    };
-    ui.painter().rect(
-        box_rect,
-        Radius::Sm.corner(),
-        fill,
-        Stroke::new(STROKE_HAIRLINE, if *on { t.accent() } else { t.neutral() }),
-        egui::StrokeKind::Inside,
-    );
-    if *on {
-        let ig = ui.painter().layout_no_wrap(
-            phosphor::CHECK.into(),
-            phosphor_ui_font_id(),
-            t.neutral_bg(),
-        );
-        ui.painter().galley(
-            egui::pos2(
-                box_rect.center().x - ig.size().x / 2.0,
-                box_rect.center().y - ig.size().y / 2.0,
-            ),
-            ig,
-            t.neutral_bg(),
-        );
-    }
-    ui.painter()
-        .galley(egui::pos2(row.left() + box_s + gap, row.top()), galley, t.neutral_fg());
 }

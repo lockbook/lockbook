@@ -1,25 +1,51 @@
-//! Transient bottom-of-window toasts for errors and short status.
+//! Transient bottom-of-window toasts backed by Lockbook's Design System
+//! (`DesktopDs` + `kit::overlays` + `kit::feedback::StatusTone`).
 //!
-//! ## Design
-//! - **Product chrome**, not a design-system atom — one host on [`super::ShellApp`].
 //! - **Non-focusable** (no sticky-field fights).
-//! - **Auto-dismiss** after a short lifetime; capped stack so failures cannot pile up.
+//! - **Auto-dismiss** after a short lifetime with a quiet bottom countdown hairline.
 //! - **Workers** push via [`ToastInbox`] (`Arc`) and are drained each frame before paint.
-//!
-//! Prefer the sync footer for ongoing work. Use toasts for **completed failures**
-//! (or rare one-shot info) the user would otherwise miss.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Area, Frame, Id, Order, Sense, vec2};
+use egui::{Align2, Area, Color32, CornerRadius, Id, Order, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
 
-use crate::components::{Radius, Space, Theme, TypeRole, overlay_shadow};
+use crate::components::Theme;
+use crate::components::ds::{
+    DesktopDs,
+    kit::button::{Button as DsButton, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::elements::paint_icon_centered,
+    kit::feedback::StatusTone,
+    kit::space::Space as DsSpace,
+    kit::text::{Ink, TextRole, paint_role},
+};
+use crate::components::domain::attachments::DeletedAttachmentBackup;
+use super::action::Action;
 
 const LIFETIME: Duration = Duration::from_secs(4);
+const ACTION_LIFETIME: Duration = Duration::from_secs(6);
 const MAX_VISIBLE: usize = 3;
 const MAX_QUEUE: usize = 8;
+
+fn toast_hit_rects_id() -> Id {
+    Id::unique("shell_toast_hit_rects")
+}
+
+fn set_hit_rects(ctx: &egui::Context, rects: Vec<Rect>) {
+    ctx.data_mut(|d| d.insert_temp(toast_hit_rects_id(), rects));
+}
+
+/// Screen-space bounding rects of all toasts rendered on the latest frame.
+pub fn hit_rects(ctx: &egui::Context) -> Vec<Rect> {
+    ctx.data(|d| d.get_temp::<Vec<Rect>>(toast_hit_rects_id())).unwrap_or_default()
+}
+
+/// Returns `true` when `pos` lands inside a currently visible toast (`N19`),
+/// so popovers (e.g. Attachments) do not dismiss when clicking toast actions like `Undo`.
+pub fn point_in_toast(ctx: &egui::Context, pos: egui::Pos2) -> bool {
+    hit_rects(ctx).iter().any(|r| r.contains(pos))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastKind {
@@ -27,11 +53,25 @@ pub enum ToastKind {
     Info,
 }
 
+enum ToastCallback {
+    Action(Action),
+    RestoreAttachments(Vec<DeletedAttachmentBackup>),
+}
+
+struct ToastAction {
+    label: String,
+    callback: ToastCallback,
+}
+
 struct ToastItem {
     id: u64,
     kind: ToastKind,
     message: String,
-    born: Instant,
+    action: Option<ToastAction>,
+    elapsed: Duration,
+    last_tick: Instant,
+    hovered: bool,
+    lifetime: Duration,
 }
 
 /// Thread-safe queue for background workers (import, etc.).
@@ -79,14 +119,38 @@ impl Default for ToastHost {
 
 impl ToastHost {
     pub fn error(&mut self, message: impl Into<String>) {
-        self.push(ToastKind::Error, message.into());
+        self.push(ToastKind::Error, message.into(), None);
     }
 
     pub fn info(&mut self, message: impl Into<String>) {
-        self.push(ToastKind::Info, message.into());
+        self.push(ToastKind::Info, message.into(), None);
     }
 
-    fn push(&mut self, kind: ToastKind, message: String) {
+    pub fn info_action(
+        &mut self, message: impl Into<String>, label: impl Into<String>, action: Action,
+    ) {
+        self.push(
+            ToastKind::Info,
+            message.into(),
+            Some(ToastAction { label: label.into(), callback: ToastCallback::Action(action) }),
+        );
+    }
+
+    pub fn info_restore_attachments(
+        &mut self, message: impl Into<String>, label: impl Into<String>,
+        backups: Vec<DeletedAttachmentBackup>,
+    ) {
+        self.push(
+            ToastKind::Info,
+            message.into(),
+            Some(ToastAction {
+                label: label.into(),
+                callback: ToastCallback::RestoreAttachments(backups),
+            }),
+        );
+    }
+
+    fn push(&mut self, kind: ToastKind, message: String, action: Option<ToastAction>) {
         let message = message.trim();
         if message.is_empty() {
             return;
@@ -96,83 +160,308 @@ impl ToastHost {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
+        let lifetime = if action.is_some() { ACTION_LIFETIME } else { LIFETIME };
+        let now = Instant::now();
         self.items.push_back(ToastItem {
             id,
             kind,
             message: message.to_owned(),
-            born: Instant::now(),
+            action,
+            elapsed: Duration::ZERO,
+            last_tick: now,
+            hovered: false,
+            lifetime,
         });
     }
 
-    /// Drain worker inbox, expire old toasts, paint stack at bottom-center.
-    pub fn show(&mut self, ctx: &egui::Context, t: &Theme) {
+    /// Drain worker inbox, expire old toasts, paint DS toast stack at bottom-center.
+    ///
+    /// `bottom_clearance` lifts the stack cleanly above bottom docks (such as a
+    /// `.thread` composer dock) so toasts never obscure dock chips (`L20`).
+    pub fn show(
+        &mut self, ctx: &egui::Context, _t: &Theme, bottom_clearance: f32, queue: &mut Vec<Action>,
+    ) -> Vec<Vec<DeletedAttachmentBackup>> {
+        let mut restores = Vec::new();
         for (kind, message) in self.inbox.drain() {
-            self.push(kind, message);
+            self.push(kind, message, None);
         }
 
         let now = Instant::now();
-        self.items
-            .retain(|it| now.duration_since(it.born) < LIFETIME);
+        for it in &mut self.items {
+            let dt = now.saturating_duration_since(it.last_tick);
+            it.last_tick = now;
+            if !it.hovered {
+                it.elapsed = it.elapsed.saturating_add(dt);
+            }
+        }
+        self.items.retain(|it| it.elapsed < it.lifetime);
         if self.items.is_empty() {
-            return;
+            set_hit_rects(ctx, Vec::new());
+            return restores;
         }
 
-        ctx.request_repaint_after(Duration::from_millis(200));
+        ctx.request_repaint_after(Duration::from_millis(60));
 
+        let ds = DesktopDs::resolve(ctx);
+        let el = ds.el();
         let screen = ctx.content_rect();
-        let max_w = (screen.width() - Space::Xl.pts() * 2.0).clamp(200.0, 420.0);
-        let pad = Space::Md.pts();
-        let gap = Space::Sm.pts();
-        let mut bottom_y = screen.bottom() - Space::Lg.pts();
+        let max_w = (screen.width() - DsSpace::S24.pts() * 2.0).clamp(220.0, 440.0);
+        let pad_x = 12.0;
+        let pad_y = 10.0;
+        let gap = 8.0;
+        let radius = el.corner.surface_radius().min(10.0);
+        let corners = CornerRadius::same(radius.round() as u8);
+        let travel = ds.overlays.motion.toast_offset_pts();
+        let base_bottom_pad = DsSpace::S24
+            .pts()
+            .max(if bottom_clearance > 0.0 { bottom_clearance + DsSpace::S12.pts() } else { 0.0 });
+        let mut bottom_y = screen.bottom() - base_bottom_pad;
+        let mut dismiss_ids: Vec<u64> = Vec::new();
+        let mut rendered_rects: Vec<Rect> = Vec::with_capacity(self.items.len());
+        let pointer_pos = ctx.pointer_latest_pos();
 
-        let items: Vec<_> = self.items.iter().collect();
-        for it in items.iter().rev() {
-            let age = now.duration_since(it.born);
-            let fade_in = (age.as_secs_f32() / 0.12).min(1.0);
-            let fade_out = {
-                let left = LIFETIME.saturating_sub(age).as_secs_f32();
-                (left / 0.35).clamp(0.0, 1.0)
+        for it in self.items.iter_mut().rev() {
+            let age = it.elapsed;
+            let age_s = age.as_secs_f32();
+            let life_s = it.lifetime.as_secs_f32();
+            let rem_frac = (1.0 - age_s / life_s).clamp(0.0, 1.0);
+
+            let enter_dur = ds.overlays.motion.duration_secs(el).max(0.001);
+            let exit_dur = ds.overlays.motion.exit_secs(el).max(0.001);
+            let left_s = (life_s - age_s).max(0.0);
+            let (alpha, dy) = if age_s < enter_dur {
+                ds.overlays.motion.enter_sample(age_s / enter_dur, travel)
+            } else if left_s < exit_dur {
+                ds.overlays.motion.exit_sample(1.0 - left_s / exit_dur, travel)
+            } else {
+                (1.0, 0.0)
             };
-            let a = (fade_in * fade_out).clamp(0.0, 1.0);
 
-            let text_color = match it.kind {
-                ToastKind::Error => t.danger(),
-                ToastKind::Info => t.neutral_fg(),
+            let tone = match it.kind {
+                ToastKind::Error => StatusTone::Danger,
+                ToastKind::Info => StatusTone::Info,
             };
-            let fill = t.neutral_bg_secondary();
-
-            let galley = ctx.fonts_mut(|f| {
-                f.layout(
-                    it.message.clone(),
-                    TypeRole::Body.font_id(),
-                    text_color,
-                    max_w - pad * 2.0,
-                )
-            });
-            let body_h = galley.size().y.max(TypeRole::Body.line_height());
-            let plate_h = body_h + pad * 2.0;
-            let plate_w = (galley.size().x + pad * 2.0).clamp(120.0, max_w);
+            let text_ink = match it.kind {
+                ToastKind::Error => Ink::Danger,
+                ToastKind::Info => Ink::Primary,
+            };
+            let card_fill = el.surface.card_fill(&ds.cs);
+            let card_stroke = match it.kind {
+                ToastKind::Error => Stroke::new(1.0, tone.border_subtle(&ds.cs)),
+                ToastKind::Info => el.overlay_stroke(&ds.cs),
+            };
+            let has_action = it.action.is_some();
 
             let id = Id::unique(("shell_toast", it.id));
-            Area::new(id)
+            let resp = Area::new(id)
                 .order(Order::Foreground)
-                .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -(screen.bottom() - bottom_y)))
-                .interactable(false)
+                .anchor(
+                    Align2::CENTER_BOTTOM,
+                    vec2(0.0, -(screen.bottom() - bottom_y) + dy),
+                )
+                .interactable(has_action)
                 .sense(Sense::hover())
                 .show(ctx, |ui| {
-                    ui.set_opacity(a);
-                    Frame::new()
-                        .fill(fill)
-                        .shadow(overlay_shadow(t))
-                        .corner_radius(Radius::Control.corner())
-                        .inner_margin(pad)
+                    ui.set_opacity(alpha);
+                    let bg_idx = ui.painter().add(Shape::Noop);
+                    let inner = egui::Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8))
                         .show(ui, |ui| {
-                            ui.set_max_width(plate_w - pad * 2.0);
-                            ui.label(TypeRole::Body.rich(&it.message).color(text_color));
-                        });
+                            let content_w = (max_w - pad_x * 2.0).max(160.0);
+                            let act_reserve = if has_action { 78.0 } else { 0.0 };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                                let (ic_r, _) =
+                                    ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                                paint_icon_centered(
+                                    ui.painter(),
+                                    ic_r.center(),
+                                    tone.icon(),
+                                    14.5,
+                                    el.icon_style,
+                                    tone.ink(&ds.cs),
+                                );
+                                paint_role(
+                                    ui,
+                                    &ds.cs,
+                                    TextRole::Ui,
+                                    text_ink,
+                                    None,
+                                    &it.message,
+                                    (content_w - 24.0 - act_reserve).max(80.0),
+                                    3,
+                                );
+                                if let Some(act) = &it.action {
+                                    let btn = DsButton::new(&ds.cs, Emphasis::Secondary)
+                                        .label(&act.label)
+                                        .style(ds.btn)
+                                        .size(ButtonSize::Compact)
+                                        .ground(SurfaceGround::Chrome)
+                                        .id(ui.make_persistent_id(("toast_act", it.id)))
+                                        .show(ui);
+                                    if activated(&btn) {
+                                        match &act.callback {
+                                            ToastCallback::Action(a) => queue.push(a.clone()),
+                                            ToastCallback::RestoreAttachments(backups) => {
+                                                restores.push(backups.clone());
+                                            }
+                                        }
+                                        dismiss_ids.push(it.id);
+                                    }
+                                }
+                            });
+                        })
+                        .response;
+
+                    let r = inner.rect;
+                    let mut shapes = vec![
+                        el.surface.overlay_shadow_shape(r, radius, &ds.cs),
+                        Shape::rect_filled(r, corners, card_fill),
+                    ];
+                    if card_stroke != Stroke::NONE {
+                        shapes.push(Shape::rect_stroke(r, corners, card_stroke, StrokeKind::Inside));
+                    }
+                    // Quiet 2pt countdown hairline clipped along the bottom edge.
+                    let bar_w = (r.width() - radius * 2.0).max(0.0) * rem_frac;
+                    if bar_w > 1.0 {
+                        let bar_r = Rect::from_min_size(
+                            pos2(r.left() + radius, r.bottom() - 2.0),
+                            vec2(bar_w, 2.0),
+                        );
+                        shapes.push(Shape::rect_filled(
+                            bar_r,
+                            CornerRadius::same(1),
+                            tone.solid(&ds.cs).gamma_multiply(0.55),
+                        ));
+                    }
+                    ui.painter().set(bg_idx, Shape::Vec(shapes));
                 });
 
-            bottom_y -= plate_h + gap;
+            it.hovered = pointer_pos.is_some_and(|p| resp.response.rect.contains(p));
+            rendered_rects.push(resp.response.rect);
+            bottom_y -= resp.response.rect.height().max(38.0) + gap;
         }
+        if !dismiss_ids.is_empty() {
+            self.items.retain(|it| !dismiss_ids.contains(&it.id));
+        }
+        set_hit_rects(ctx, rendered_rects);
+        restores
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::install;
+    use egui::{Context, Pos2, RawInput, Vec2};
+
+    #[test]
+    fn toast_hit_rects_cover_rendered_toast_and_clear_when_empty() {
+        let ctx = Context::default();
+        let _ = workspace_rs::register_font_system(&ctx);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+            ..Default::default()
+        };
+        let mut host = ToastHost::default();
+        host.info_action("Removed attachment", "Undo", Action::CloseModal);
+        let theme = Theme::default(workspace_rs::theme::palette_v2::Mode::Dark);
+
+        ctx.run_pass(input.clone(), |ctx| {
+            install(ctx);
+            let mut q = Vec::new();
+            let _ = host.show(ctx, &theme, 0.0, &mut q);
+        })
+        .textures_delta
+        .clear();
+
+        let rects = hit_rects(&ctx);
+        assert_eq!(rects.len(), 1);
+        assert!(point_in_toast(&ctx, rects[0].center()));
+        assert!(!point_in_toast(&ctx, pos2(10.0, 10.0)));
+
+        // Clearing items empties stored hit rects on the next frame.
+        host.items.clear();
+        ctx.run_pass(input, |ctx| {
+            install(ctx);
+            let mut q = Vec::new();
+            let _ = host.show(ctx, &theme, 0.0, &mut q);
+        })
+        .textures_delta
+        .clear();
+        assert!(hit_rects(&ctx).is_empty());
+        assert!(!point_in_toast(&ctx, rects[0].center()));
+    }
+
+    #[test]
+    fn hovered_toast_pauses_countdown_and_resumes_when_unhovered() {
+        let ctx = Context::default();
+        let _ = workspace_rs::register_font_system(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let mut host = ToastHost::default();
+        host.info_action("Archived note", "Undo", Action::CloseModal);
+        let theme = Theme::default(workspace_rs::theme::palette_v2::Mode::Dark);
+
+        // Two warmup passes let egui's anchored Area settle its measured rect.
+        let mut input = RawInput { screen_rect: Some(screen), ..Default::default() };
+        for _ in 0..2 {
+            ctx.run_pass(input.clone(), |ctx| {
+                install(ctx);
+                let mut q = Vec::new();
+                let _ = host.show(ctx, &theme, 0.0, &mut q);
+            })
+            .textures_delta
+            .clear();
+        }
+        let toast_center = hit_rects(&ctx)[0].center();
+
+        // Hover over the toast, then simulate a 10s jump in `last_tick`.
+        input.events.push(egui::Event::PointerMoved(toast_center));
+        ctx.run_pass(input.clone(), |ctx| {
+            install(ctx);
+            let mut q = Vec::new();
+            let _ = host.show(ctx, &theme, 0.0, &mut q);
+        })
+        .textures_delta
+        .clear();
+        assert!(host.items[0].hovered);
+        let elapsed_before = host.items[0].elapsed;
+        host.items[0].last_tick = Instant::now() - Duration::from_secs(10);
+
+        // While hovered, the 10s tick must NOT advance elapsed or expire the toast.
+        ctx.run_pass(input, |ctx| {
+            install(ctx);
+            let mut q = Vec::new();
+            let _ = host.show(ctx, &theme, 0.0, &mut q);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(host.items.len(), 1);
+        assert_eq!(host.items[0].elapsed, elapsed_before);
+
+        // Move pointer away -> hovered clears, then a 10s tick expires the toast.
+        let away = RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(pos2(10.0, 10.0))],
+            ..Default::default()
+        };
+        ctx.run_pass(away.clone(), |ctx| {
+            install(ctx);
+            let mut q = Vec::new();
+            let _ = host.show(ctx, &theme, 0.0, &mut q);
+        })
+        .textures_delta
+        .clear();
+        assert!(!host.items[0].hovered);
+        host.items[0].last_tick = Instant::now() - Duration::from_secs(10);
+        ctx.run_pass(away, |ctx| {
+            install(ctx);
+            let mut q = Vec::new();
+            let _ = host.show(ctx, &theme, 0.0, &mut q);
+        })
+        .textures_delta
+        .clear();
+        assert!(host.items.is_empty());
     }
 }

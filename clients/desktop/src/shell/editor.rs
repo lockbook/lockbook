@@ -1,37 +1,303 @@
-//! Shell tab strip + Workspace content (desktop tab policy).
+//! Shell attached tab strip + collapsed `44pt` Mirror Rail + Universal Object Bar
+//! + Unified Folder / Recents / Shared / Archive / Search Tab or live Document Workspace.
 
-use egui::{Align, Layout, Ui};
+use egui::{Align, Layout, Rect, Stroke, Ui, pos2, vec2};
+use lb::Uuid;
+use lb::model::access_info::UserAccessMode;
+use workspace_rs::file_cache::FilesExt;
+use workspace_rs::tab::Destination;
 
-use crate::components::{Theme, claim, place_at};
+use crate::components::domain::{folder_view, object_bar};
+use crate::components::ds::{
+    self, DesktopDs,
+    kit::button::{Button, ButtonSize, SurfaceGround, activated},
+    kit::elements::paint_icon_centered,
+    kit::text::{Weight, paint_on_baseline, prepare_custom},
+};
+use crate::components::{STROKE_HAIRLINE, Theme, ThemeExt, claim, phosphor, place_at};
+use crate::settings::CollapsedSidebarStyle;
 
 use super::ShellApp;
-use super::action::Action;
-use super::tabs;
+use super::action::{Action, Action as A};
+use super::ws_compat::{self, BrowseMode};
+use super::{sidebar, tabs};
 
-pub fn show(app: &mut ShellApp, ui: &mut Ui, _t: &Theme, queue: &mut Vec<Action>) {
-    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+pub fn show(
+    app: &mut ShellApp, ui: &mut Ui, _t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>,
+) {
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-    tabs::show(app, ui, _t, queue);
+    tabs::show(app, ui, ds, queue);
 
-    // Workspace (and the empty landing page) must not paint `max_rect` under
-    // the titleband — that fill would cover traffic lights / pane cluster.
-    let rest = ui.available_rect_before_wrap();
+    // Workspace must not paint `max_rect` under the titleband — that fill would
+    // cover traffic lights / seam controls.
+    let mut rest = ui.available_rect_before_wrap();
+
+    // Collapsed 44pt Mirror Icon Rail sits flush-left below HEADER_H so macOS
+    // traffic lights span cleanly above it without a vertical seam slicing them.
+    let show_rail = !app.sidebar_open
+        && app.docked_sidebar_w <= 0.5
+        && app.settings.collapsed_sidebar == CollapsedSidebarStyle::IconRail
+        && rest.width() > sidebar::RAIL_WIDTH + 64.0;
+    if show_rail {
+        let rail_rect =
+            Rect::from_min_max(rest.min, pos2(rest.left() + sidebar::RAIL_WIDTH, rest.bottom()));
+        rest.min.x = rail_rect.right();
+        sidebar::show_collapsed_rail(app, ui, ds, rail_rect, queue);
+    }
+
+    // Clicking into the workspace canvas relaxes sidebar focus → NeutralWash
+    // (ignore presses over hover drawer / popups on higher egui layers).
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            let occluded = ui
+                .ctx()
+                .layer_id_at(pos)
+                .is_some_and(|top| top != ui.layer_id());
+            if rest.contains(pos) && !occluded {
+                app.blur_sidebar(ui.ctx());
+            }
+        }
+    }
+
+    // Inspect the current first-class tab destination and resolve its effective
+    // hierarchical file/folder color (nearest colored ancestor wins; uncolored
+    // and Recents/Shared smart views stay on the user's global theme accent).
+    let active_dest = app
+        .session
+        .ready()
+        .and_then(|r| r.workspace.current_dest().cloned());
+    let active_target_id = app.session.ready().and_then(|r| {
+        let files = r.workspace.files.read().unwrap();
+        match active_dest.as_ref()? {
+            Destination::File(id) | Destination::MindMap(id) => Some(*id),
+            Destination::Search(st) if ws_compat::browse_mode_of(st) == BrowseMode::Folder => {
+                let scope = ws_compat::folder_scope_of(st);
+                if scope.is_empty() {
+                    Some(files.root().id)
+                } else {
+                    files.by_path(scope).map(|f| f.id)
+                }
+            }
+            _ => None,
+        }
+    });
+    // If an inline Object Bar rename was open on a file/folder that is no longer
+    // the active tab destination (e.g. user switched/closed tabs mid-rename),
+    // commit and release focus immediately so it can never orphan and block input.
+    if let Some(ren) = app.inline_rename.as_mut().filter(|r| !r.closing) {
+        if active_target_id != Some(ren.id) {
+            ui.memory_mut(|m| m.surrender_focus(super::InlineRenameState::edit_id(ren.id)));
+            ren.closing = true;
+            queue.push(A::CommitInlineRename);
+        }
+    }
+    let active_color = app.session.ready().and_then(|r| {
+        let files = r.workspace.files.read().unwrap();
+        let id = active_target_id?;
+        ds::effective_file_color(&*files, &app.settings.local_file_colors, id)
+    });
+    let content_ds = ds.with_file_color(active_color);
+    app.command_palette.anchored_color = active_color;
+
+    // Evaluated AFTER `object_bar::show` so clicking away from an active inline
+    // rename directly into the workspace unlocks keys on the same frame.
+    let should_withhold_workspace_keys = |app: &ShellApp| {
+        app.modal.is_some()
+            || app.command_palette.open
+            || app.inline_rename_active()
+            || app.sidebar_focused
+    };
+
+    // ── Case 1: Unified First-Class Folder / Recents / Shared / Archive / Mixed Search Tab ──
+    if let Some(Destination::Search(search_state)) = active_dest {
+        if let Some(ready) = app.session.ready_mut() {
+            ready.workspace.sidebar_open = app.sidebar_open;
+            ws_compat::begin_host_frame(&mut ready.workspace, ui.ctx());
+        }
+
+        let (browse, scope) = ws_compat::decode_browse_scope(&search_state.scope_path);
+        let folder_id = app
+            .session
+            .ready()
+            .map(|r| {
+                let files = r.workspace.files.read().unwrap();
+                let root_id = files.root().id;
+                if scope.is_empty() {
+                    root_id
+                } else {
+                    files.by_path(scope).map(|f| f.id).unwrap_or(root_id)
+                }
+            })
+            .unwrap_or_default();
+
+        let (target, archived_folder_banner_id) = match browse {
+            BrowseMode::Recents => (object_bar::ObjectBarTarget::Recents, None),
+            BrowseMode::Shared => (
+                object_bar::ObjectBarTarget::Shared {
+                    by_me: app.folder_view.shared_dir == folder_view::SharedDirection::ByMe,
+                },
+                None,
+            ),
+            BrowseMode::Archive => {
+                if scope.is_empty() {
+                    (object_bar::ObjectBarTarget::Archive, None)
+                } else {
+                    let fid = app.session.ready().and_then(|r| {
+                        let files = r.workspace.files.read().unwrap();
+                        files.by_path(scope).map(|f| f.id)
+                    });
+                    match fid {
+                        Some(id) => (object_bar::ObjectBarTarget::ArchiveFolder(id), Some(id)),
+                        None => (object_bar::ObjectBarTarget::Archive, None),
+                    }
+                }
+            }
+            BrowseMode::Folder => (object_bar::ObjectBarTarget::File(folder_id), None),
+        };
+
+        let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
+        let mut body_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+        if let object_bar::ObjectBarTarget::File(fid) = target {
+            app.last_folder_canvas_rect = Some((fid, body_rect));
+        }
+
+        let mut scopes = std::mem::take(&mut app.command_scopes);
+        object_bar::show(app, ui, ds, &content_ds, bar_rect, target, &mut scopes, queue);
+        app.command_scopes = scopes;
+
+        if let Some(afid) = archived_folder_banner_id {
+            if let Some(banner_h) =
+                maybe_paint_archived_banner(app, ui, &content_ds, body_rect, afid, true, queue)
+            {
+                body_rect = Rect::from_min_max(
+                    pos2(body_rect.left(), body_rect.top() + banner_h),
+                    body_rect.max,
+                );
+            }
+        }
+
+        let saved_events =
+            withhold_keyboard_events(ui.ctx(), should_withhold_workspace_keys(app));
+        folder_view::show(app, ui, ds, &content_ds, body_rect, search_state, queue);
+        restore_keyboard_events(ui.ctx(), saved_events);
+
+        let failures = if let Some(ready) = app.session.ready_mut() {
+            let out = ws_compat::end_host_frame(&mut ready.workspace, ui.ctx());
+            if out.file_cache_updated {
+                super::ops::note_files_changed(ready);
+            }
+            out.failure_messages
+        } else {
+            Vec::new()
+        };
+        for msg in failures {
+            app.toasts.error(msg);
+        }
+
+        claim(ui, rest);
+        return;
+    }
+
+    // ── Case 2: Document, Thread (Pretty Threads), Mind Map, or Empty Welcome ──
+    let mut workspace_rect = rest;
+    let mut force_read_only: Option<bool> = None;
+    if let Some(Destination::File(file_id) | Destination::MindMap(file_id)) = active_dest {
+        let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
+        workspace_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+        let is_doc = app
+            .session
+            .ready()
+            .and_then(|r| {
+                r.workspace
+                    .files
+                    .read()
+                    .unwrap()
+                    .get_by_id(file_id)
+                    .map(|f| f.is_document())
+            })
+            .unwrap_or(false);
+        if is_doc {
+            app.last_doc_canvas_rect = Some((file_id, workspace_rect));
+        }
+        let mut scopes = std::mem::take(&mut app.command_scopes);
+        object_bar::show(
+            app,
+            ui,
+            ds,
+            &content_ds,
+            bar_rect,
+            object_bar::ObjectBarTarget::File(file_id),
+            &mut scopes,
+            queue,
+        );
+        app.command_scopes = scopes;
+
+        if let Some(banner_h) = maybe_paint_archived_banner(
+            app,
+            ui,
+            &content_ds,
+            workspace_rect,
+            file_id,
+            false,
+            queue,
+        ) {
+            workspace_rect = Rect::from_min_max(
+                pos2(workspace_rect.left(), workspace_rect.top() + banner_h),
+                workspace_rect.max,
+            );
+            force_read_only = Some(true);
+        } else if let Some(ready) = app.session.ready() {
+            let files = ready.workspace.files.read().unwrap();
+            let ro = files.get_by_id(file_id).is_some()
+                && files.access(file_id, &ready.workspace.account) == UserAccessMode::Read;
+            force_read_only = Some(ro);
+        }
+    }
+
     let sidebar_open = app.sidebar_open;
+    let sidebar_focused = app.sidebar_focused;
+    let withhold_doc_keys = should_withhold_workspace_keys(app);
     let failures = {
         let Some(ready) = app.session.ready_mut() else {
             return;
         };
 
+        if let Some(ro) = force_read_only {
+            ws_compat::set_current_tab_read_only(&mut ready.workspace, ro);
+        }
+
         ready.workspace.desktop_tab_policy = true;
         ready.workspace.empty_vault_welcome = true;
         ready.workspace.sidebar_open = sidebar_open;
         ready.workspace.trackpad_history_swipe = trackpad_history_swipe();
-        // Workspace create-dest follows the open tab. Tree `cursor` is selection
-        // only — a folder right-click must not retarget ⌘N / landing create.
         ready.workspace.focused_parent = ready.workspace.current_tab_id();
 
-        let (out, _) =
-            place_at(ui, rest, Layout::top_down(Align::Min), |ui| ready.workspace.show(ui));
+        let saved_events = withhold_keyboard_events(ui.ctx(), withhold_doc_keys);
+
+        // Temporarily override workspace theme accent to match `content_ds`
+        // (folder accent + DesktopDs readable `text_low()` ink), restoring the
+        // user's global theme immediately after so global chrome stays on the
+        // global accent.
+        let saved_theme = push_editor_accent_theme(ui.ctx(), active_color, &content_ds);
+        let (out, _) = place_at(ui, workspace_rect, Layout::top_down(Align::Min), |ui| {
+            ready.workspace.show(ui)
+        });
+        ui.ctx().set_lb_theme(saved_theme);
+
+        // If the sidebar still owns focus (e.g. a document was just opened by
+        // clicking a tree row and initialized on this frame), prevent the editor's
+        // first-frame `self.focus()` from stealing keyboard focus away from the tree.
+        if sidebar_focused {
+            if let Some(md) = ready.workspace.current_tab_markdown_mut() {
+                md.surrender_focus(ui.ctx());
+            }
+            ui.ctx()
+                .memory_mut(|m| m.request_focus(ShellApp::sidebar_focus_id()));
+        }
+
+        restore_keyboard_events(ui.ctx(), saved_events);
+
         claim(ui, rest);
 
         if out.file_cache_updated {
@@ -41,12 +307,10 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, _t: &Theme, queue: &mut Vec<Action>
         if let Some(Ok(file)) = out.file_created {
             if file.is_document() {
                 ready.select_only(file.id);
-                // Workspace already opened the doc; expand + reveal in the Files tree.
                 super::reveal_and_scroll(ready, file.id);
             }
         }
 
-        // Tab focus / persistence restore: workspace says which file is current;
         if let Some(id) = out.selected_file {
             ready.select_only(id);
             super::reveal_and_scroll(ready, id);
@@ -63,6 +327,61 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, _t: &Theme, queue: &mut Vec<Action>
     }
 }
 
+/// Temporarily override the workspace editor theme so its active accent ink
+/// matches `content_ds.cs.accent().text_low()` (for both colored folders and
+/// uncolored files using the global accent).
+fn push_editor_accent_theme(
+    ctx: &egui::Context, active_color: Option<lb::model::meta::FileColor>, content_ds: &DesktopDs,
+) -> Theme {
+    use workspace_rs::theme::palette_v2::{Mode, Palette};
+
+    let saved = ctx.get_lb_theme();
+    let mut themed = match active_color {
+        Some(c) => saved.with_accent(ds::palette_from_file_color(c)),
+        None => saved,
+    };
+    if content_ds.cs.seed.accent != ds::kit::color::Accent::Ink
+        && !matches!(themed.accent_hue, Palette::Black | Palette::White)
+    {
+        let unified = content_ds.cs.accent().text_low();
+        match themed.current {
+            Mode::Light => *themed.dim.get_color_mut(themed.accent_hue) = unified,
+            Mode::Dark => *themed.bright.get_color_mut(themed.accent_hue) = unified,
+        }
+    }
+    ctx.set_lb_theme(themed);
+    saved
+}
+
+fn withhold_keyboard_events(ctx: &egui::Context, active: bool) -> Vec<egui::Event> {
+    if !active {
+        return Vec::new();
+    }
+    ctx.input_mut(|i| {
+        let mut kept = Vec::with_capacity(i.events.len());
+        let mut withheld = Vec::new();
+        for ev in i.events.drain(..) {
+            match ev {
+                egui::Event::Key { .. }
+                | egui::Event::Text(_)
+                | egui::Event::Paste(_)
+                | egui::Event::Cut
+                | egui::Event::Copy
+                | egui::Event::Ime(_) => withheld.push(ev),
+                other => kept.push(other),
+            }
+        }
+        i.events = kept;
+        withheld
+    })
+}
+
+fn restore_keyboard_events(ctx: &egui::Context, saved: Vec<egui::Event>) {
+    if !saved.is_empty() {
+        ctx.input_mut(|i| i.events.extend(saved));
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn trackpad_history_swipe() -> bool {
     unsafe { objc2_app_kit::NSEvent::isSwipeTrackingFromScrollEventsEnabled() }
@@ -71,4 +390,199 @@ fn trackpad_history_swipe() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn trackpad_history_swipe() -> bool {
     true
+}
+
+/// Calm top banner painted directly below the Object Bar when inspecting an
+/// archived document or archived folder. Returns the height consumed (`None`
+/// when `file_id` is not archived).
+fn maybe_paint_archived_banner(
+    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, bounds: Rect, file_id: Uuid, is_folder: bool,
+    queue: &mut Vec<Action>,
+) -> Option<f32> {
+    let info = app.session.ready().and_then(|r| {
+        let files = r.workspace.files.read().unwrap();
+        if !app.is_effectively_archived(&*files, file_id) {
+            return None;
+        }
+        let f = files.get_by_id(file_id)?;
+        let root_id = files.root().id;
+        let parent_path = folder_view::home_prefixed_parent_path(&*files, f.parent, root_id);
+        let archived_anc = app
+            .archived_ancestor(&*files, file_id)
+            .and_then(|aid| files.get_by_id(aid).map(|a| (aid, a.name.clone())));
+        Some((parent_path, archived_anc))
+    })?;
+
+    let (parent_path, archived_anc) = info;
+    let banner_h = 40.0;
+    let rect = Rect::from_min_size(bounds.min, vec2(bounds.width(), banner_h));
+    let cy = rect.center().y;
+    let pad_x = 14.0;
+    let has_archived_anc = archived_anc.is_some();
+
+    let (bg, border, icon_glyph, icon_ink) = if has_archived_anc {
+        (
+            ds.cs.warning().subtle_bg(),
+            ds.cs.warning().border_subtle(),
+            phosphor::WARNING,
+            ds.cs.warning().text_low(),
+        )
+    } else {
+        (
+            ds.cs.neutral.subtle_bg(),
+            ds.cs.neutral.border_subtle(),
+            phosphor::ARCHIVE,
+            ds.cs.neutral.text_low(),
+        )
+    };
+    let ground = if has_archived_anc { SurfaceGround::Tinted } else { SurfaceGround::Chrome };
+
+    ui.painter().rect_filled(rect, 0.0, bg);
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.bottom() - 0.5,
+        Stroke::new(STROKE_HAIRLINE, border),
+    );
+
+    // Right-aligned action cluster laid out right-to-left so buttons never collide with text.
+    let mut right_x = rect.right() - pad_x;
+    let gap = 6.0;
+    let btn_h = ButtonSize::Compact.height();
+
+    let del_btn = Button::ghost(&ds.cs, "Delete permanently")
+        .style(ds.btn)
+        .size(ButtonSize::Compact)
+        .ground(ground)
+        .id(ui.make_persistent_id(("arch_banner_del", file_id)));
+    let del_sz = del_btn.measure_size(ui);
+    let del_r = Rect::from_center_size(pos2(right_x - del_sz.x * 0.5, cy), vec2(del_sz.x, btn_h));
+    let del_resp = del_btn.show_in(ui, del_r);
+    if activated(&del_resp) {
+        queue.push(A::OpenDelete(vec![file_id]));
+    }
+    right_x = del_r.left() - gap;
+
+    if let Some((anc_id, anc_name)) = archived_anc.as_ref() {
+        let short_parent = if anc_name.chars().count() > 22 {
+            let cut: String = anc_name.chars().take(21).collect();
+            format!("Restore \"{cut}…\"")
+        } else {
+            format!("Restore \"{anc_name}\"")
+        };
+        let parent_btn = Button::secondary(&ds.cs, &short_parent)
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(ground)
+            .id(ui.make_persistent_id(("arch_banner_restore_parent", file_id)));
+        let p_sz = parent_btn.measure_size(ui);
+        let p_r = Rect::from_center_size(pos2(right_x - p_sz.x * 0.5, cy), vec2(p_sz.x, btn_h));
+        let p_resp = parent_btn.show_in(ui, p_r);
+        if activated(&p_resp) {
+            queue.push(A::UnarchiveFiles(vec![*anc_id, file_id]));
+        }
+        right_x = p_r.left() - gap;
+
+        let home_btn = Button::secondary(&ds.cs, "Restore to Home")
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(ground)
+            .icon(phosphor::ARROW_COUNTER_CLOCKWISE)
+            .id(ui.make_persistent_id(("arch_banner_restore_home", file_id)));
+        let h_sz = home_btn.measure_size(ui);
+        let h_r = Rect::from_center_size(pos2(right_x - h_sz.x * 0.5, cy), vec2(h_sz.x, btn_h));
+        let h_resp = home_btn.show_in(ui, h_r);
+        if activated(&h_resp) {
+            queue.push(A::RestoreToHome(vec![file_id]));
+        }
+        right_x = h_r.left() - gap;
+    } else {
+        let lbl = if is_folder { "Restore folder" } else { "Restore" };
+        let res_btn = Button::secondary(&ds.cs, lbl)
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(ground)
+            .icon(phosphor::ARROW_COUNTER_CLOCKWISE)
+            .id(ui.make_persistent_id(("arch_banner_restore", file_id)));
+        let r_sz = res_btn.measure_size(ui);
+        let r_r = Rect::from_center_size(pos2(right_x - r_sz.x * 0.5, cy), vec2(r_sz.x, btn_h));
+        let r_resp = res_btn.show_in(ui, r_r);
+        if activated(&r_resp) {
+            queue.push(A::UnarchiveFiles(vec![file_id]));
+        }
+        right_x = r_r.left() - gap;
+    }
+
+    right_x -= 6.0;
+
+    // Left icon + calm explanation copy.
+    let icon_x = rect.left() + pad_x + 7.0;
+    paint_icon_centered(
+        ui.painter(),
+        pos2(icon_x, cy),
+        icon_glyph,
+        14.0,
+        ds.el().icon_style,
+        icon_ink,
+    );
+    let text_x = rect.left() + pad_x + 22.0;
+    let text_w = (right_x - text_x).max(40.0);
+    let msg = if let Some((_, anc_name)) = &archived_anc {
+        format!("Parent folder \"{anc_name}\" is archived · Read-only")
+    } else if is_folder {
+        format!("Archived folder · Restores to {parent_path}")
+    } else {
+        format!("Archived · Restores to {parent_path}")
+    };
+    let text_ink = if has_archived_anc {
+        ds.cs.warning().text_high()
+    } else {
+        ds.cs.neutral.text_low()
+    };
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        &msg,
+        12.0,
+        16.0,
+        Weight::Regular,
+        text_ink,
+        text_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), sh, m, text_x, cy + m.ascender_h * 0.5);
+
+    Some(banner_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lb::model::meta::FileColor;
+    use workspace_rs::theme::palette_v2::Mode;
+
+    #[test]
+    fn editor_accent_theme_unifies_with_desktop_ds_text_low() {
+        for (label, mode) in [("light", Mode::Light), ("dark", Mode::Dark)] {
+            let ctx = egui::Context::default();
+            ctx.set_lb_theme(Theme::default(mode));
+            let base_ds = DesktopDs::resolve(&ctx);
+            for color in ds::ALL_FILE_COLORS {
+                let content_ds = base_ds.with_file_color(Some(color));
+                let saved = push_editor_accent_theme(&ctx, Some(color), &content_ds);
+                let active = ctx.get_lb_theme();
+                if color == FileColor::Foreground {
+                    assert_eq!(active.accent_hue, workspace_rs::theme::palette_v2::Palette::Black);
+                } else {
+                    assert_eq!(
+                        active.accent(),
+                        content_ds.cs.accent().text_low(),
+                        "{label} {color:?} editor accent must match DesktopDs text_low()"
+                    );
+                }
+                ctx.set_lb_theme(saved);
+                assert_eq!(ctx.get_lb_theme().accent_hue, saved.accent_hue);
+            }
+        }
+    }
 }

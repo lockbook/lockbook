@@ -1,16 +1,20 @@
 //! App-shaped surfaces that still belong in the component library
 //! (multi-caller product chrome — sticky trees, pins, tabs, sync footer, …).
 
-pub mod chips;
+pub mod attachments;
+pub mod command_palette;
+pub mod folder_view;
 pub mod footer;
 pub mod import_card;
 pub mod nudge_card;
+pub mod object_bar;
 pub mod pins;
 pub mod settings_plate;
 pub mod sidebar_resize;
 pub mod sync_dots;
 pub mod tabs;
 pub mod tree;
+pub mod view_switcher;
 
 pub use footer::show as show_sync_footer;
-pub use tree::{show_recents, show_shared, show_tree};
+pub use tree::show_tree;

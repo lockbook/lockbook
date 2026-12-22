@@ -22,6 +22,12 @@ pub fn is_pinned(r: &Ready, id: Uuid) -> bool {
     r.pinned.contains(&id)
 }
 
+/// Checks both `lb-rs` document pins and desktop-persisted folder pins.
+pub fn is_pinned_item(app: &super::ShellApp, id: Uuid) -> bool {
+    app.settings.pinned_folders.contains(&id)
+        || app.session.ready().is_some_and(|r| r.pinned.contains(&id))
+}
+
 /// Unowned file whose tree parent is owned by `me` (accepted link after parent rewrite).
 pub fn is_saved_share(f: &File, parent: Option<&File>, me: &str) -> bool {
     !f.owner.eq_ignore_ascii_case(me) && parent.is_some_and(|p| p.owner.eq_ignore_ascii_case(me))

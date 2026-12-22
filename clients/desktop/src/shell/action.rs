@@ -3,48 +3,52 @@
 use lb::Uuid;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum SidebarPane {
-    #[default]
-    Files,
+/// Smart destination opened in the unified Folder/Search tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceSmartView {
     Recents,
     Shared,
+    Archive,
 }
 
-impl SidebarPane {
-    pub const ALL: [Self; 3] = [Self::Files, Self::Recents, Self::Shared];
-
+impl WorkspaceSmartView {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Files => "Files",
             Self::Recents => "Recents",
-            // Titlebar tip + chrome: inbound pending shares only.
             Self::Shared => "Shared with me",
+            Self::Archive => "Archive",
         }
     }
 
-    pub fn icon(self) -> &'static str {
-        use crate::components::phosphor;
+    pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Files => phosphor::FOLDER,
-            Self::Recents => phosphor::CLOCK,
-            Self::Shared => phosphor::USERS,
+            Self::Recents => "Recently edited documents across your vault",
+            Self::Shared => "Files and folders shared with you",
+            Self::Archive => "Archived files and folders",
         }
     }
 }
 
-/// Settings rail — Account · Storage · App · Editor · Debug.
+/// Settings rail — Account · Storage · App · Editor · Shortcuts · Debug.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsCat {
     Account,
     Storage,
     App,
     Editor,
+    Shortcuts,
     Debug,
 }
 
 impl SettingsCat {
-    pub const ALL: [Self; 5] = [Self::Account, Self::Storage, Self::App, Self::Editor, Self::Debug];
+    pub const ALL: [Self; 6] = [
+        Self::Account,
+        Self::Storage,
+        Self::App,
+        Self::Editor,
+        Self::Shortcuts,
+        Self::Debug,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -52,6 +56,7 @@ impl SettingsCat {
             Self::Storage => "Storage",
             Self::App => "App",
             Self::Editor => "Editor",
+            Self::Shortcuts => "Shortcuts",
             Self::Debug => "Debug",
         }
     }
@@ -63,6 +68,7 @@ impl SettingsCat {
             Self::Storage => phosphor::CHART_PIE_SLICE,
             Self::App => phosphor::GEAR,
             Self::Editor => phosphor::MARKDOWN_LOGO,
+            Self::Shortcuts => phosphor::COMMAND,
             Self::Debug => phosphor::CODE,
         }
     }
@@ -179,7 +185,6 @@ pub enum Modal {
         planning:
             Option<std::sync::mpsc::Receiver<Result<workspace_rs::import::ImportPlan, String>>>,
     },
-    Help,
     /// Unified secret-key backup sheet (QR code | 24 words).
     BackupKey(BackupKeyState),
 }
@@ -237,8 +242,8 @@ pub enum UpgradeStage {
 pub enum CreateKind {
     #[default]
     Note,
-    Drawing,
     Thread,
+    Drawing,
     Folder,
     Other,
 }
@@ -246,7 +251,7 @@ pub enum CreateKind {
 impl CreateKind {
     pub fn available(is_beta: bool) -> &'static [Self] {
         if is_beta {
-            &[Self::Note, Self::Drawing, Self::Thread, Self::Folder, Self::Other]
+            &[Self::Note, Self::Thread, Self::Drawing, Self::Folder, Self::Other]
         } else {
             &[Self::Note, Self::Drawing, Self::Folder, Self::Other]
         }
@@ -255,8 +260,8 @@ impl CreateKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Note => "Note",
-            Self::Drawing => "Drawing",
             Self::Thread => "Thread",
+            Self::Drawing => "Drawing",
             Self::Folder => "Folder",
             Self::Other => "Other",
         }
@@ -265,8 +270,8 @@ impl CreateKind {
     pub fn ext(self) -> Option<&'static str> {
         match self {
             Self::Note => Some(".md"),
-            Self::Drawing => Some(".svg"),
             Self::Thread => Some(".thread"),
+            Self::Drawing => Some(".svg"),
             Self::Folder | Self::Other => None,
         }
     }
@@ -284,7 +289,6 @@ pub enum CreateLoc {
 /// App-level intents. Widgets only enqueue; `apply` mutates.
 #[derive(Clone, Debug)]
 pub enum Action {
-    SelectPane(SidebarPane),
     ToggleSidebar,
     SelectFile(Uuid),
     /// Replace selection with ids (multi-select).
@@ -298,6 +302,22 @@ pub enum Action {
     OpenFile(Uuid),
     /// Open document in a new tab.
     OpenFileNewTab(Uuid),
+    /// Open document scrolled/selected to a search hit byte range.
+    OpenFileAtRange {
+        id: Uuid,
+        range: std::ops::Range<usize>,
+        new_tab: bool,
+    },
+    /// Follow a vault link inside content (preserves `#heading` fragment; in-place unless `new_tab`).
+    FollowVaultLink {
+        id: Uuid,
+        heading: Option<String>,
+        new_tab: bool,
+    },
+    /// Open a folder in a new first-class Folder Tab.
+    OpenFolderNewTab(Uuid),
+    /// Open a new first-class Folder Tab (at vault root / active folder).
+    NewFolderTab,
     /// Open the file an `lb://` link from outside the app names, once the
     /// account loads, syncing first if this device hasn't seen it.
     OpenLink(String),
@@ -335,6 +355,16 @@ pub enum Action {
     SetSettingsCat(SettingsCat),
     OpenDelete(Vec<Uuid>),
     ConfirmDelete,
+    /// Archive files/folders immediately with Undo toast (`D1`).
+    ArchiveFiles(Vec<Uuid>),
+    /// Restore archived files/folders back to their original location.
+    UnarchiveFiles(Vec<Uuid>),
+    /// Move archived file(s)/folder(s) to Home (vault root) and unarchive them.
+    RestoreToHome(Vec<Uuid>),
+    /// Inspect an archived folder inside Archive browse mode.
+    OpenArchivedFolder(Uuid),
+    /// Set (`Some`) or clear/inherit (`None`) explicit file/folder color.
+    SetFileColor(Vec<Uuid>, Option<lb::model::meta::FileColor>),
     OpenShare(Uuid),
     /// Field text already on `Modal::Share.query`; stage commas + local-known stamp.
     ShareQuery,
@@ -357,6 +387,11 @@ pub enum Action {
         alongside: Option<Uuid>,
         is_folder: bool,
     },
+    CreateAt {
+        folder: Option<Uuid>,
+        alongside: Option<Uuid>,
+        kind: CreateKind,
+    },
     CreateSetKind(CreateKind),
     CreateSetLoc(CreateLoc),
     /// Expand/collapse the full folder browser under Location.
@@ -366,8 +401,20 @@ pub enum Action {
     OpenMove(Vec<Uuid>),
     MoveSelect(Uuid),
     ConfirmMove,
+    /// Create a new subfolder under `parent` and move `ids` directly into it (`M1`).
+    MoveToNewFolder {
+        ids: Vec<Uuid>,
+        parent: Uuid,
+        name: String,
+    },
     OpenRename(Uuid),
     ConfirmRename,
+    /// Commit active Object Bar inline rename (`R1`).
+    CommitInlineRename,
+    /// Cancel active Object Bar inline rename (`R1`).
+    CancelInlineRename,
+    /// Undo the most recent rename and restore any rewritten backlinks via v3 version history (`R1`).
+    UndoLastRename,
     OpenAcceptShare {
         id: Uuid,
         name: String,
@@ -376,6 +423,13 @@ pub enum Action {
     /// Shared with me is on screen: clears the titlebar dot.
     MarkSharesSeen,
     ConfirmAcceptShare,
+    /// Create a new subfolder under `parent` and file an incoming share into it (`M1`).
+    AcceptShareToNewFolder {
+        id: Uuid,
+        share_name: String,
+        parent: Uuid,
+        folder_name: String,
+    },
     /// Open decline confirm sheet.
     OpenDeclineShare {
         id: Uuid,
@@ -384,6 +438,12 @@ pub enum Action {
     /// Confirmed decline (delete pending share link only).
     ConfirmDeclineShare(Uuid),
     OpenHelp,
+    /// Customize or unbind a command shortcut (`None` unbinds).
+    SetShortcut(super::commands::CommandId, Option<super::commands::KeyChord>),
+    /// Restore a single command shortcut to its default.
+    ResetShortcut(super::commands::CommandId),
+    /// Restore all customized keyboard shortcuts to defaults.
+    ResetAllShortcuts,
     OnboardSetStep(OnboardStep),
     /// Toggle between 24-word grid and single-field compact key mode on Sign in.
     OnboardToggleCompact(bool),
@@ -447,6 +507,15 @@ pub enum Action {
     /// Reveal the folder an import made.
     ImportShow(Uuid),
     ImportDismiss,
+    /// Toggle Replace vs Keep for a colliding file in the non-blocking `I2` Transfer Tray.
+    ImportTraySetReplace {
+        path: PathBuf,
+        replace: bool,
+    },
+    /// Commit the resolved `I2` Transfer Tray import plan.
+    ImportTrayConfirm,
+    /// Cancel a pending `I2` Transfer Tray plan or conflict resolution.
+    ImportTrayCancel,
     /// `None` keeps the last search's mode.
     OpenSearch(Option<workspace_rs::search::SearchType>),
     /// Open cancel-subscription confirm.
@@ -473,6 +542,7 @@ pub enum Action {
     SetPrefUpdateLinks(bool),
     SetPrefOpenInNewTab(bool),
     SetPrefSidebarUsage(bool),
+    SetPrefCollapsedSidebar(crate::settings::CollapsedSidebarStyle),
 
     /// Linux only — persisted; takes effect after restart.
     SetPrefAllowWayland(bool),
@@ -509,6 +579,54 @@ pub enum Action {
     ConfirmDeleteAccount,
     /// Sidebar Create chip / ⌘N — open create sheet (default Note).
     Create,
+    /// Sidebar `+` menu — open create sheet pre-selected to a specific file kind.
+    OpenCreateKind(CreateKind),
+    /// Open Recents / Shared / Folder in the workspace while keeping the sidebar tree anchored.
+    OpenWorkspaceView(WorkspaceSmartView),
+    /// Open a folder directly in the workspace Folder View.
+    OpenFolder(Uuid),
+    /// Open a folder's Mind Map view in-place from the `SW2` switcher.
+    OpenFolderMindMap(Uuid),
+    /// Jump up to the active document or folder's enclosing parent folder.
+    OpenParentFolder,
+    /// Open or close the `⌘K` contextual command palette (centered).
+    ToggleCommandPalette,
+    /// Open or close the unified searchable Actions panel anchored under `•••`.
+    ToggleActionsMenu(egui::Rect),
+    /// Return from Recents / Shared / Folder workspace view back to open tabs.
+    CloseWorkspaceView,
+    /// Open native file picker off-thread to attach file(s) to `doc_id`.
+    AttachFilePick(Uuid),
+    /// Attach local disk file paths to `doc_id` off-thread (optionally inserting markdown links).
+    AttachPaths {
+        doc_id: Uuid,
+        paths: Vec<PathBuf>,
+        insert_link: bool,
+    },
+    /// Attach in-memory bytes (e.g. clipboard image paste) to `doc_id` off-thread.
+    AttachBytes {
+        doc_id: Uuid,
+        name: Option<String>,
+        bytes: Vec<u8>,
+        insert_link: bool,
+    },
+    /// Insert an existing attachment's markdown link into `doc_id` at the current selection.
+    InsertAttachmentLink {
+        doc_id: Uuid,
+        attachment_id: Uuid,
+    },
+    /// Delete a single attachment file from `doc_id`'s attachments folder.
+    DeleteAttachment {
+        doc_id: Uuid,
+        attachment_id: Uuid,
+    },
+    /// Delete all unreferenced attachment files for `doc_id`.
+    RemoveUnusedAttachments {
+        doc_id: Uuid,
+        ids: Vec<Uuid>,
+    },
+    /// Toggle the `AT1` Attachments popover for `doc_id`.
+    ToggleAttachmentsPopover(Uuid),
     SaveAll,
 }
 
@@ -516,7 +634,6 @@ impl Action {
     /// Variant name only — safe for traces (no paths, secrets, or ids).
     pub fn name(&self) -> &'static str {
         match self {
-            Self::SelectPane(_) => "SelectPane",
             Self::ToggleSidebar => "ToggleSidebar",
             Self::SelectFile(_) => "SelectFile",
             Self::SetSelection(_) => "SetSelection",
@@ -527,6 +644,10 @@ impl Action {
             Self::CollapseSubtree(_) => "CollapseSubtree",
             Self::OpenFile(_) => "OpenFile",
             Self::OpenFileNewTab(_) => "OpenFileNewTab",
+            Self::OpenFileAtRange { .. } => "OpenFileAtRange",
+            Self::FollowVaultLink { .. } => "FollowVaultLink",
+            Self::OpenFolderNewTab(_) => "OpenFolderNewTab",
+            Self::NewFolderTab => "NewFolderTab",
             Self::OpenLink(_) => "OpenLink",
             Self::NavBack => "NavBack",
             Self::NavForward => "NavForward",
@@ -546,6 +667,11 @@ impl Action {
             Self::SetSettingsCat(_) => "SetSettingsCat",
             Self::OpenDelete(_) => "OpenDelete",
             Self::ConfirmDelete => "ConfirmDelete",
+            Self::ArchiveFiles(_) => "ArchiveFiles",
+            Self::UnarchiveFiles(_) => "UnarchiveFiles",
+            Self::RestoreToHome(_) => "RestoreToHome",
+            Self::OpenArchivedFolder(_) => "OpenArchivedFolder",
+            Self::SetFileColor(_, _) => "SetFileColor",
             Self::OpenShare(_) => "OpenShare",
             Self::ShareQuery => "ShareQuery",
             Self::ShareMode(_) => "ShareMode",
@@ -555,6 +681,7 @@ impl Action {
             Self::ShareUnstage(_) => "ShareUnstage",
             Self::ShareRemove(_) => "ShareRemove",
             Self::OpenCreate { .. } => "OpenCreate",
+            Self::CreateAt { .. } => "CreateAt",
             Self::CreateSetKind(_) => "CreateSetKind",
             Self::CreateSetLoc(_) => "CreateSetLoc",
             Self::CreateSetPicking(_) => "CreateSetPicking",
@@ -563,15 +690,23 @@ impl Action {
             Self::OpenMove(_) => "OpenMove",
             Self::MoveSelect(_) => "MoveSelect",
             Self::ConfirmMove => "ConfirmMove",
+            Self::MoveToNewFolder { .. } => "MoveToNewFolder",
             Self::OpenRename(_) => "OpenRename",
             Self::ConfirmRename => "ConfirmRename",
+            Self::CommitInlineRename => "CommitInlineRename",
+            Self::CancelInlineRename => "CancelInlineRename",
+            Self::UndoLastRename => "UndoLastRename",
             Self::OpenAcceptShare { .. } => "OpenAcceptShare",
             Self::AcceptShareDest(_) => "AcceptShareDest",
             Self::MarkSharesSeen => "MarkSharesSeen",
             Self::ConfirmAcceptShare => "ConfirmAcceptShare",
+            Self::AcceptShareToNewFolder { .. } => "AcceptShareToNewFolder",
             Self::OpenDeclineShare { .. } => "OpenDeclineShare",
             Self::ConfirmDeclineShare(_) => "ConfirmDeclineShare",
             Self::OpenHelp => "OpenHelp",
+            Self::SetShortcut(_, _) => "SetShortcut",
+            Self::ResetShortcut(_) => "ResetShortcut",
+            Self::ResetAllShortcuts => "ResetAllShortcuts",
             Self::OnboardSetStep(_) => "OnboardSetStep",
             Self::OnboardToggleCompact(_) => "OnboardToggleCompact",
             Self::OnboardVerifyUname => "OnboardVerifyUname",
@@ -607,6 +742,9 @@ impl Action {
             Self::ImportResume => "ImportResume",
             Self::ImportShow(_) => "ImportShow",
             Self::ImportDismiss => "ImportDismiss",
+            Self::ImportTraySetReplace { .. } => "ImportTraySetReplace",
+            Self::ImportTrayConfirm => "ImportTrayConfirm",
+            Self::ImportTrayCancel => "ImportTrayCancel",
             Self::OpenSearch(_) => "OpenSearch",
             Self::CancelSubscription => "CancelSubscription",
             Self::ConfirmCancelSub => "ConfirmCancelSub",
@@ -624,6 +762,7 @@ impl Action {
             Self::SetPrefUpdateLinks(_) => "SetPrefUpdateLinks",
             Self::SetPrefOpenInNewTab(_) => "SetPrefOpenInNewTab",
             Self::SetPrefSidebarUsage(_) => "SetPrefSidebarUsage",
+            Self::SetPrefCollapsedSidebar(_) => "SetPrefCollapsedSidebar",
             Self::SetPrefAllowWayland(_) => "SetPrefAllowWayland",
             Self::NudgeAccept => "NudgeAccept",
             Self::RevealPhrase => "RevealPhrase",
@@ -647,6 +786,21 @@ impl Action {
             Self::OpenDeleteAccount => "OpenDeleteAccount",
             Self::ConfirmDeleteAccount => "ConfirmDeleteAccount",
             Self::Create => "Create",
+            Self::OpenCreateKind(_) => "OpenCreateKind",
+            Self::OpenWorkspaceView(_) => "OpenWorkspaceView",
+            Self::OpenFolder(_) => "OpenFolder",
+            Self::OpenFolderMindMap(_) => "OpenFolderMindMap",
+            Self::OpenParentFolder => "OpenParentFolder",
+            Self::ToggleCommandPalette => "ToggleCommandPalette",
+            Self::ToggleActionsMenu(_) => "ToggleActionsMenu",
+            Self::CloseWorkspaceView => "CloseWorkspaceView",
+            Self::AttachFilePick(_) => "AttachFilePick",
+            Self::AttachPaths { .. } => "AttachPaths",
+            Self::AttachBytes { .. } => "AttachBytes",
+            Self::InsertAttachmentLink { .. } => "InsertAttachmentLink",
+            Self::DeleteAttachment { .. } => "DeleteAttachment",
+            Self::RemoveUnusedAttachments { .. } => "RemoveUnusedAttachments",
+            Self::ToggleAttachmentsPopover(_) => "ToggleAttachmentsPopover",
             Self::SaveAll => "SaveAll",
         }
     }
