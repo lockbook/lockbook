@@ -14,6 +14,11 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const RESULTS: usize = 8;
 const SNIPPET_MAX: usize = 300;
 
+/// Shared pooled HTTP client (connection pooling + TLS session reuse).
+pub fn client() -> &'static Client {
+    fetch::client()
+}
+
 pub fn schema() -> ToolSchema {
     ToolSchema {
         name: NAME.into(),
@@ -113,8 +118,15 @@ fn after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
 
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let tag = &tag[..tag.find('>')?];
-    let value = after(tag, &format!("{name}=\""))?;
-    Some(&value[..value.find('"')?])
+    let mut rest = tag;
+    while let Some(at) = rest.find(name) {
+        let after_name = &rest[at + name.len()..];
+        if let Some(value) = after_name.strip_prefix("=\"") {
+            return Some(&value[..value.find('"')?]);
+        }
+        rest = after_name;
+    }
+    None
 }
 
 fn inner(tag: &str) -> Option<&str> {

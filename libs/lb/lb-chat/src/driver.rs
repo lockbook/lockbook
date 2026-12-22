@@ -20,7 +20,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use crate::context::{self, truncate};
 use crate::provider::Provider;
 use crate::store::{LbStore, Store};
-use crate::tools::{ToolOutcome, Tools, normalize, shown};
+use crate::tools::{ToolFuture, ToolOutcome, Tools, normalize, shown};
 use crate::wire::apple::Asked;
 use crate::wire::{self, Call, Completion, Piece, Request};
 use crate::{fetch, search};
@@ -41,7 +41,7 @@ pub fn host(
     mut on_event: impl FnMut(Event),
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
@@ -139,6 +139,14 @@ impl Made {
         self.0.clear();
     }
 
+    /// How many times `call` has already repeated with the same answer (0, 1, or 2).
+    pub(crate) fn repeats(&self, call: &Call) -> usize {
+        self.0
+            .iter()
+            .find(|m| m.name == call.name && m.args == call.args)
+            .map_or(0, |m| m.repeats)
+    }
+
     pub(crate) fn begin(&mut self, call: &Call) -> Result<usize, ToolOutcome> {
         let same = |m: &MadeCall| m.name == call.name && m.args == call.args;
         let at = self.0.iter().position(same).unwrap_or_else(|| {
@@ -176,11 +184,7 @@ impl<'a> Worker<'a> {
         rt: &'a Runtime, store: Box<dyn Store + 'a>, tools: Box<dyn Tools + 'a>,
         config: Config<'a>, on_event: &'a mut dyn FnMut(Event),
     ) -> Self {
-        let client = rt.block_on(async {
-            lb_rs::io::network::client_builder()
-                .build()
-                .unwrap_or_default()
-        });
+        let client = rt.block_on(async { fetch::client().clone() });
         Self {
             store,
             tools,
@@ -410,8 +414,23 @@ impl<'a> Worker<'a> {
             .collect()
     }
 
-    /// Writes the calls, then runs them in order. Says how the turn ended,
-    /// where one of them or a command ended it.
+    fn drain_commands(&mut self, commands: &mut Commands) -> Result<(), String> {
+        loop {
+            match commands.try_recv() {
+                Ok(command) => self.heed(command)?,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    self.close()?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Writes the calls, then executes contiguous batches of concurrent-safe
+    /// calls in parallel while running mutating or approval-gated calls
+    /// sequentially at their exact barrier point. Preserves exact call order in
+    /// emitted events and results, and cancels in-flight batches on stop.
     fn run_tools(
         &mut self, turn: Uuid, calls: Vec<Call>, commands: &mut Commands,
     ) -> Result<Option<Ended>, String> {
@@ -426,23 +445,181 @@ impl<'a> Worker<'a> {
             };
             self.item(turn, item)?;
         }
-        for call in calls {
-            let (text, ok) = match self.run_call(&call, commands)? {
-                ToolOutcome::Done { text, ok } => (text, ok),
-                ToolOutcome::Abort { text } => return Ok(Some(failed(format!("stopped: {text}")))),
-            };
-            self.item(turn, Item::Result { call: call.id, ok, detail: kept(&text) })?;
-            // Told to stop, or nothing holds the host any more.
-            loop {
-                match commands.try_recv() {
-                    Ok(command) => self.heed(command)?,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        self.close()?;
+
+        enum Prepared {
+            Ready(ToolOutcome),
+            Async(ToolFuture),
+        }
+
+        struct BatchItem {
+            call_id: String,
+            made_at: Option<usize>,
+            work: Prepared,
+        }
+
+        let mut idx = 0;
+        while idx < calls.len() {
+            let mut batch: Vec<BatchItem> = Vec::new();
+            let mut seen_in_batch: Vec<(&str, &Value)> = Vec::new();
+            let mut cached_entries: Option<Vec<context::Entry>> = None;
+
+            while idx < calls.len() {
+                let call = &calls[idx];
+                // Identical calls in the same turn serialize so repeat detection
+                // sees the first call's outcome before the second runs.
+                if seen_in_batch
+                    .iter()
+                    .any(|(name, args)| *name == call.name.as_str() && *args == &call.args)
+                {
+                    break;
+                }
+
+                let is_web_fetch = self.web.is_some() && call.name == fetch::NAME;
+                let is_web_search = self.web.is_some() && call.name == search::NAME;
+                let is_custom_concurrent = !is_web_fetch
+                    && !is_web_search
+                    && self.tools.is_concurrent_safe(call)
+                    && self.tools.wants(call).is_none();
+
+                if !is_web_fetch && !is_web_search && !is_custom_concurrent {
+                    break;
+                }
+
+                // Already repeated twice: flush earlier items first, then abort at
+                // this exact barrier position.
+                let repeats = self.made.repeats(call);
+                if repeats >= 2 {
+                    break;
+                }
+
+                let prepared = if repeats == 1 {
+                    let Err(refused) = self.made.begin(call) else { unreachable!() };
+                    BatchItem {
+                        call_id: call.id.clone(),
+                        made_at: None,
+                        work: Prepared::Ready(refused),
+                    }
+                } else if is_web_fetch {
+                    let most = self.web.unwrap();
+                    let url = call.args["url"].as_str().unwrap_or_default().trim().to_string();
+                    if cached_entries.is_none() {
+                        cached_entries = Some(context::entries(&self.store.load()?));
+                    }
+                    let allowed = fetch::allowed(&url, cached_entries.as_deref().unwrap());
+                    let at = self.made.begin(call).expect("repeats == 0");
+                    let work = if !allowed {
+                        Prepared::Ready(ToolOutcome::err(
+                            "that address isn't one the user gave or a note or page shows; ask the user for it",
+                        ))
+                    } else {
+                        let client = fetch::client();
+                        Prepared::Async(Box::pin(async move {
+                            fetch::fetch(client, &url, most).await
+                        }))
+                    };
+                    BatchItem { call_id: call.id.clone(), made_at: Some(at), work }
+                } else if is_web_search {
+                    let query = call.args["query"].as_str().unwrap_or_default().to_string();
+                    let at = self.made.begin(call).expect("repeats == 0");
+                    let client = search::client();
+                    let work = Prepared::Async(Box::pin(async move {
+                        search::search(client, &query).await
+                    }));
+                    BatchItem { call_id: call.id.clone(), made_at: Some(at), work }
+                } else {
+                    let Some(fut) = self.tools.call_async(call) else {
+                        // Marked concurrent-safe without an async path; fall back
+                        // to sequential execution at this point.
                         break;
+                    };
+                    let at = self.made.begin(call).expect("repeats == 0");
+                    BatchItem {
+                        call_id: call.id.clone(),
+                        made_at: Some(at),
+                        work: Prepared::Async(fut),
+                    }
+                };
+
+                seen_in_batch.push((call.name.as_str(), &call.args));
+                batch.push(prepared);
+                idx += 1;
+            }
+
+            if batch.is_empty() {
+                let call = &calls[idx];
+                idx += 1;
+                let (text, ok) = match self.run_call(call, commands)? {
+                    ToolOutcome::Done { text, ok } => (text, ok),
+                    ToolOutcome::Abort { text } => {
+                        return Ok(Some(failed(format!("stopped: {text}"))));
+                    }
+                };
+                self.item(turn, Item::Result { call: call.id.clone(), ok, detail: kept(&text) })?;
+                self.drain_commands(commands)?;
+                if let Some(outcome) = self.cut {
+                    return Ok(Some((outcome, None)));
+                }
+                continue;
+            }
+
+            let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; batch.len()];
+            let mut set = tokio::task::JoinSet::new();
+            {
+                let _guard = self.rt.enter();
+                for (slot, item) in batch.iter_mut().enumerate() {
+                    match std::mem::replace(&mut item.work, Prepared::Ready(ToolOutcome::err(""))) {
+                        Prepared::Ready(outcome) => outcomes[slot] = Some(outcome),
+                        Prepared::Async(fut) => {
+                            set.spawn(async move { (slot, fut.await) });
+                        }
                     }
                 }
             }
+
+            let rt = self.rt;
+            while !set.is_empty() {
+                enum Step {
+                    Joined(Result<(usize, ToolOutcome), tokio::task::JoinError>),
+                    Command(Option<Command>),
+                }
+                let step = rt.block_on(async {
+                    tokio::select! {
+                        biased;
+                        Some(joined) = set.join_next() => Step::Joined(joined),
+                        command = commands.recv() => Step::Command(command),
+                    }
+                });
+                match step {
+                    Step::Joined(Ok((slot, outcome))) => outcomes[slot] = Some(outcome),
+                    Step::Joined(Err(err)) => {
+                        set.abort_all();
+                        return Err(format!("tool task failed: {err}"));
+                    }
+                    Step::Command(Some(command)) => self.heed(command)?,
+                    Step::Command(None) => self.close()?,
+                }
+                if let Some(outcome) = self.cut {
+                    set.abort_all();
+                    return Ok(Some((outcome, None)));
+                }
+            }
+
+            for (item, outcome) in batch.into_iter().zip(outcomes) {
+                let outcome = outcome.expect("every batch item resolved");
+                if let Some(at) = item.made_at {
+                    self.made.end(at, &outcome);
+                }
+                let (text, ok) = match outcome {
+                    ToolOutcome::Done { text, ok } => (text, ok),
+                    ToolOutcome::Abort { text } => {
+                        return Ok(Some(failed(format!("stopped: {text}"))));
+                    }
+                };
+                self.item(turn, Item::Result { call: item.call_id, ok, detail: kept(&text) })?;
+            }
+
+            // Told to stop, or nothing holds the host any more.
+            self.drain_commands(commands)?;
             if let Some(outcome) = self.cut {
                 return Ok(Some((outcome, None)));
             }
@@ -459,7 +636,7 @@ impl<'a> Worker<'a> {
             (Some(most), _) if call.name == fetch::NAME => self.fetch(call, most)?,
             (Some(_), _) if call.name == search::NAME => {
                 let query = call.args["query"].as_str().unwrap_or_default();
-                self.rt.block_on(search::search(&self.client, query))
+                self.rt.block_on(search::search(search::client(), query))
             }
             (_, Some(wanted)) => self.allowed(call, &wanted, commands)?,
             (_, None) => self.tools.call(call),
@@ -475,7 +652,7 @@ impl<'a> Worker<'a> {
                 "that address isn't one the user gave or a note or page shows; ask the user for it",
             ));
         }
-        Ok(self.rt.block_on(fetch::fetch(&self.client, url, most)))
+        Ok(self.rt.block_on(fetch::fetch(fetch::client(), url, most)))
     }
 
     fn allowed(
@@ -1407,5 +1584,76 @@ mod tests {
         let (thread, _) = hosted.settle();
         assert_eq!(results(&thread), [("the turn ended before the user answered", false)]);
         assert_eq!(kinds(&thread).last(), Some(&"stopped"));
+    }
+
+    #[test]
+    fn approval_gated_call_acts_as_barrier_in_concurrent_batch() {
+        struct MixedAway {
+            order: Arc<Mutex<Vec<String>>>,
+        }
+        impl Tools for MixedAway {
+            fn schemas(&self) -> Vec<ToolSchema> {
+                Vec::new()
+            }
+            fn is_concurrent_safe(&self, call: &Call) -> bool {
+                call.name == "read"
+            }
+            fn call_async(&mut self, call: &Call) -> Option<ToolFuture> {
+                let path = call.args["path"].as_str().unwrap_or("").to_string();
+                let order = self.order.clone();
+                Some(Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    order.lock().unwrap().push(format!("async:{path}"));
+                    ToolOutcome::ok(format!("read {path}"))
+                }))
+            }
+            fn call(&mut self, call: &Call) -> ToolOutcome {
+                let path = call.args["path"].as_str().unwrap_or("").to_string();
+                self.order.lock().unwrap().push(format!("sync:{path}"));
+                ToolOutcome::ok(format!("read {path}"))
+            }
+            fn wants(&mut self, call: &Call) -> Option<Wanted> {
+                let path = call.args["path"].as_str()?;
+                let read = |path: &str| vec![Access { path: path.into(), write: false }];
+                let wanted = Wanted {
+                    asks: format!("read {path}"),
+                    grants: read(path),
+                    folders: read("/plans/"),
+                };
+                (!path.starts_with("/home/")).then_some(wanted)
+            }
+        }
+
+        let calls = sse_calls(
+            "",
+            &[
+                ("read", r#"{"path":"/home/a.md"}"#),
+                ("read", r#"{"path":"/plans/secret.md"}"#),
+                ("read", r#"{"path":"/home/b.md"}"#),
+            ],
+        );
+        let (url, _) = mock::serve(vec![calls, sse_text("done")]);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let hosted = hosted(MixedAway { order: order.clone() }, Provider::at(&url, "m"));
+        hosted.send("go");
+        let approval = asked(&hosted);
+        assert_eq!(approval.asks, "read /plans/secret.md");
+        // First in-scope call already completed before approval was requested,
+        // and the call after the approval-gated call has NOT started yet.
+        assert_eq!(order.lock().unwrap().as_slice(), ["async:/home/a.md"]);
+        hosted.tell(Command::Approve { approval: approval.id, answer: Answer::Allow });
+        let (thread, _) = hosted.settle();
+        assert_eq!(
+            results(&thread),
+            [
+                ("read /home/a.md", true),
+                ("read /plans/secret.md", true),
+                ("read /home/b.md", true),
+            ]
+        );
+        assert_eq!(
+            order.lock().unwrap().as_slice(),
+            ["async:/home/a.md", "sync:/plans/secret.md", "async:/home/b.md"]
+        );
     }
 }

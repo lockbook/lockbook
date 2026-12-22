@@ -116,19 +116,16 @@ struct Round {
 
 pub fn entries(thread: &Buffer) -> Vec<Entry> {
     let turns = thread.turns();
+    let turn_map: HashMap<_, _> = turns.iter().map(|t| (t.id, t)).collect();
     let mut taken = HashSet::new();
     let mut calls = HashMap::new();
     let mut rounds: HashMap<_, Round> = HashMap::new();
     let mut entries = Vec::new();
     for line in thread.lines() {
-        let from = line.by.clone();
-        let turn = line
-            .body
-            .turn()
-            .and_then(|id| turns.iter().find(|t| t.id == id));
+        let turn = line.body.turn().and_then(|id| turn_map.get(&id).copied());
         let (item, turn) = match (&line.body, turn) {
             (Body::Fork { seed, .. }, _) => {
-                entries.push(Entry { from, what: What::Asked(seed.clone()) });
+                entries.push(Entry { from: line.by.clone(), what: What::Asked(seed.clone()) });
                 continue;
             }
             (Body::Delivered { .. }, Some(turn)) if taken.insert(turn.id) => {
@@ -144,7 +141,7 @@ pub fn entries(thread: &Buffer) -> Vec<Entry> {
         match item {
             Item::Said { text, .. } => {
                 (round.said, round.calling) = (true, true);
-                entries.push(Entry { from, what: What::Said(text.clone()) })
+                entries.push(Entry { from: line.by.clone(), what: What::Said(text.clone()) })
             }
             Item::Call { call, served, .. } => {
                 round.said &= calling || *served;
@@ -158,7 +155,8 @@ pub fn entries(thread: &Buffer) -> Vec<Entry> {
                     continue;
                 };
                 if !*served && !std::mem::replace(&mut round.said, true) {
-                    entries.push(Entry { from: from.clone(), what: What::Said(String::new()) });
+                    entries
+                        .push(Entry { from: line.by.clone(), what: What::Said(String::new()) });
                 }
                 let result = match detail {
                     Detail::Text { text, .. } => text.clone(),
@@ -167,7 +165,7 @@ pub fn entries(thread: &Buffer) -> Vec<Entry> {
                 let (id, name, args, echo) =
                     (call.clone(), name.clone(), args.clone(), echo.clone());
                 let what = What::Did { id, name, args, result, ok: *ok, served: *served, echo };
-                entries.push(Entry { from, what })
+                entries.push(Entry { from: line.by.clone(), what })
             }
             _ => {}
         }

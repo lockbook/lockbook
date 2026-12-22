@@ -1,9 +1,15 @@
 //! What the model may call. The driver advertises `schemas()` and dispatches
 //! each call through `call()`; whoever hosts the driver brings the toolset.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use lb_thread::Wanted;
 
 use crate::wire::{Call, Media, ToolSchema};
+
+/// Boxed `Send` future returned by [`Tools::call_async`] for concurrent tool execution.
+pub type ToolFuture = Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'static>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolOutcome {
@@ -32,6 +38,20 @@ pub trait Tools {
     /// Called before each completion with the folder the thread works in.
     fn prepare(&mut self, _working_dir: &str) {}
     fn call(&mut self, call: &Call) -> ToolOutcome;
+    /// Whether `call` is read-only / independent and safe to execute
+    /// concurrently with other concurrent-safe calls in the same assistant turn.
+    /// Defaults to `false` (conservative sequential execution).
+    fn is_concurrent_safe(&self, _call: &Call) -> bool {
+        false
+    }
+    /// Optional async execution path for concurrent-safe calls. When
+    /// [`Self::is_concurrent_safe`] returns `true` and this returns `Some`, the
+    /// driver runs the returned future concurrently alongside other
+    /// concurrent-safe calls in the same contiguous batch. Returning `None`
+    /// falls back to [`Self::call`].
+    fn call_async(&mut self, _call: &Call) -> Option<ToolFuture> {
+        None
+    }
     fn wants(&mut self, _call: &Call) -> Option<Wanted> {
         None
     }

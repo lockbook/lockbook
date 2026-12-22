@@ -4,7 +4,48 @@ use serde_json::{Value, json};
 
 use super::tools::Tools;
 use super::{Ask, Grant, Mcp, Outcome, Scope, Wants};
-use crate::test_utils::ws::test_lb;
+
+/// Offline in-memory vault with a locally seeded account & root folder so MCP
+/// tests run deterministically with no external server required.
+fn test_lb() -> Lb {
+    let lb = crate::test_utils::in_memory_core();
+    let core = lb.async_lb().clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        use lb_rs::model::file_like::FileLike;
+        let mut tx = core.begin_tx().await;
+        let db = tx.db();
+        let account = lb_rs::model::account::Account {
+            username: format!("ws{}", Uuid::new_v4().simple())
+                .chars()
+                .take(24)
+                .collect(),
+            api_url: "http://127.0.0.1:1".into(),
+            private_key: lb_rs::model::pubkey::generate_key(),
+        };
+        let root = lb_rs::model::meta::Meta::create_root(&account, &core.entropy)
+            .unwrap()
+            .sign_with(&account)
+            .unwrap();
+        let root_id = *root.id();
+        db.account.replace(account.clone()).unwrap();
+        db.base_metadata.insert(root_id, root).unwrap();
+        db.last_synced.replace(0).unwrap();
+        db.root.replace(root_id).unwrap();
+        db.pub_key_lookup
+            .insert(
+                lb_rs::model::file_metadata::Owner(account.public_key()),
+                account.username.clone(),
+            )
+            .unwrap();
+        core.keychain.cache_account(account).await.unwrap();
+        tx.end();
+    });
+    lb
+}
 
 fn write(lb: &Lb, path: &str, text: &str) -> Uuid {
     let file = lb.create_at_path(path).unwrap();
@@ -621,4 +662,52 @@ fn a_call_beyond_reach_wants_what_it_touches_and_the_folders_around() {
         assert_eq!(wants(&mcp, name, args.clone()), None, "{name} {args}");
     }
     assert_eq!(mcp.wants(&json!({"id": 1, "method": "tools/list"})), None);
+}
+
+#[test]
+fn search_index_updates_incrementally_across_create_edit_move_delete() {
+    let lb = small_vault();
+    // Populate many files outside scope so a full-vault rebuild would have to
+    // decrypt them all; our scope-aware index skips them entirely.
+    for i in 0..30 {
+        write(&lb, &format!("/elsewhere/bulk-{i}.md"), "unrelated bulk text");
+    }
+    let mut tools = Tools::new(lb.clone(), Scope::new("/home/"));
+
+    // Prime the index.
+    let (hits, ok) = call(&mut tools, "search", json!({"query": "milk"}));
+    assert!(ok && hits.contains("/home/todo.md"), "{hits}");
+
+    // Create updates the index in place.
+    assert!(
+        call(&mut tools, "create", json!({"path": "/home/fresh.md", "text": "quantum pineapple"}))
+            .1
+    );
+    let (hits, ok) = call(&mut tools, "search", json!({"query": "quantum"}));
+    assert!(ok && hits == "/home/fresh.md\n  quantum pineapple", "{hits}");
+
+    // Edit updates the index in place.
+    assert!(
+        call(
+            &mut tools,
+            "edit",
+            json!({"path": "/home/fresh.md", "old": "pineapple", "new": "mango"})
+        )
+        .1
+    );
+    assert_eq!(call(&mut tools, "search", json!({"query": "pineapple"})).0, "no matches");
+    let (hits, ok) = call(&mut tools, "search", json!({"query": "mango"}));
+    assert!(ok && hits == "/home/fresh.md\n  quantum mango", "{hits}");
+
+    // Move updates the index in place.
+    assert!(
+        call(&mut tools, "move", json!({"path": "/home/fresh.md", "to": "/home/notes/fruit.md"}))
+            .1
+    );
+    let (hits, ok) = call(&mut tools, "search", json!({"query": "mango"}));
+    assert!(ok && hits == "/home/notes/fruit.md\n  quantum mango", "{hits}");
+
+    // Delete removes from the index in place.
+    assert!(call(&mut tools, "delete", json!({"path": "/home/notes/fruit.md"})).1);
+    assert_eq!(call(&mut tools, "search", json!({"query": "mango"})).0, "no matches");
 }
