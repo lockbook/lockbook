@@ -1,4 +1,5 @@
 use crate::claude::{OUTPUT_MAX, PATCH_MAX, REPORT_MAX, TEXT_MAX, head, one_line, tail, title};
+use crate::cli::Cli;
 use crate::harness::{
     Approval, Frame, Lifecycle, Model, Picture, ServiceTier, Session, Shot, Spawn, Stream, Turned,
 };
@@ -1578,28 +1579,18 @@ fn word(text: &str) -> Option<String> {
 }
 
 pub fn find() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let installed = [".local/bin/codex", ".npm-global/bin/codex", ".cargo/bin/codex"]
-        .iter()
-        .filter_map(|at| Some(home.as_ref()?.join(at)));
-    let shared = [
-        "/opt/homebrew/bin/codex",
-        "/usr/local/bin/codex",
-        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-        "/Applications/Codex.app/Contents/Resources/codex",
-    ]
-    .iter()
-    .map(PathBuf::from);
-    let on_path = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|dir| dir.join("codex"));
-    on_path
-        .chain(installed)
-        .chain(shared)
-        .find(|at| at.is_file())
-        .unwrap_or_else(|| "codex".into())
+    Cli {
+        name: "codex",
+        home: &[".local/bin", ".npm-global/bin", ".cargo/bin"],
+        shared: &[
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
+            "/Applications/Codex.app/Contents/Resources",
+        ],
+        windows: &[("APPDATA", "npm")],
+    }
+    .find()
 }
 
 #[cfg(test)]

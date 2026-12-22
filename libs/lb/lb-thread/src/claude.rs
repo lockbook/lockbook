@@ -11,6 +11,7 @@
 //! leaves out. That flag isn't in `--help`; the rest are. `claude 2.1.341` is the version this
 //! was last checked against.
 
+use crate::cli::{Cli, home};
 use crate::harness::{
     Frame, Lifecycle, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded, Turned,
 };
@@ -40,7 +41,7 @@ pub(crate) const REPORT_MAX: usize = 4_000;
 pub(crate) fn sessions() -> PathBuf {
     let home = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
+        .or_else(|| home().map(|home| home.join(".claude")))
         .unwrap_or_default();
     home.join("projects")
 }
@@ -692,23 +693,13 @@ fn stream(frame: &Value) -> Option<Stream> {
 /// The Claude Code on this device: on the `PATH`, or where its installers put it. An app opened
 /// from a desktop doesn't get the `PATH` a shell would.
 pub fn find() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let installed = [".local/bin/claude", ".claude/local/claude", ".npm-global/bin/claude"]
-        .iter()
-        .filter_map(|at| Some(home.as_ref()?.join(at)));
-    let shared = ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
-        .iter()
-        .map(PathBuf::from);
-    let on_path = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|dir| dir.join("claude"));
-    on_path
-        .chain(installed)
-        .chain(shared)
-        .find(|at| at.is_file())
-        .unwrap_or_else(|| "claude".into())
+    Cli {
+        name: "claude",
+        home: &[".local/bin", ".claude/local", ".npm-global/bin"],
+        shared: &["/opt/homebrew/bin", "/usr/local/bin"],
+        windows: &[("APPDATA", "npm")],
+    }
+    .find()
 }
 
 #[cfg(test)]

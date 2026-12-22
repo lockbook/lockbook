@@ -21,6 +21,14 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking"] 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 test_utils = { path = "../test_utils" }
 tokio = { version = "1.35.1", features = ["full"] }

@@ -1,4 +1,5 @@
 use crate::claude::{OUTPUT_MAX, PATCH_MAX, REPORT_MAX, TEXT_MAX, head, one_line, tail, title};
+use crate::cli::Cli;
 use crate::harness::{
     Approval, Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, Turned,
 };
@@ -1487,23 +1488,13 @@ fn pictured(call: &str, media: &str, data: &str) -> Option<Shot> {
 }
 
 pub fn find() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let installed = [".local/bin/agy", ".antigravity/bin/agy"]
-        .iter()
-        .filter_map(|at| Some(home.as_ref()?.join(at)));
-    let shared = ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
-        .iter()
-        .map(PathBuf::from);
-    let on_path = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|dir| dir.join("agy"));
-    on_path
-        .chain(installed)
-        .chain(shared)
-        .find(|at| at.is_file())
-        .unwrap_or_else(|| "agy".into())
+    Cli {
+        name: "agy",
+        home: &[".local/bin", ".antigravity/bin"],
+        shared: &["/opt/homebrew/bin", "/usr/local/bin"],
+        windows: &[("LOCALAPPDATA", r"agy\bin")],
+    }
+    .find()
 }
 
 #[cfg(test)]
