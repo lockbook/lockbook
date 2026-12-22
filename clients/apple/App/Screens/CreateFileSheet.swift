@@ -9,6 +9,7 @@ struct CreateFileSheet: View {
     @Environment(WorkspaceOutputState.self) private var workspaceOutput
     #if os(iOS)
         @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+        @Environment(\.verticalSizeClass) private var verticalSizeClass
     #endif
 
     enum Mode {
@@ -51,7 +52,11 @@ struct CreateFileSheet: View {
     @State private var showFolderPicker = false
     @State private var error = ""
     #if os(iOS)
-        @State private var sheetHeight: CGFloat = 380
+        @State private var headerHeight: CGFloat = 0
+        @State private var stageHeight: CGFloat = 0
+        @State private var footerHeight: CGFloat = 0
+        @State private var sheetWidth: CGFloat? = nil
+        @State private var clearOfBars = false
     #endif
     @FocusState private var nameFocused: Bool
 
@@ -63,21 +68,37 @@ struct CreateFileSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            gap(Self.barGap)
+
             header
+            #if os(iOS)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerHeight = $0 }
+            #endif
 
-            Divider()
+            gap(Self.barGap)
 
-            if picking {
-                typePicker
-            } else {
-                form
-            }
+            gap(Self.stageGap)
+                .overlay(alignment: .top) { edgeDivider }
 
-            Divider()
+            scrollingStage
+
+            gap(Self.stageGap)
+                .overlay(alignment: .bottom) { edgeDivider }
+
+            gap(Self.barGap)
 
             footer
+            #if os(iOS)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0 }
+            #endif
+
+            gap(Self.barGap)
         }
-        .fixedSize(horizontal: false, vertical: true)
+        #if os(iOS)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sheetWidth = $0 }
+            .background { barProbe }
+            .ignoresSafeArea(.container, edges: bleeds ? .horizontal : [])
+        #endif
         .onAppear {
             if let renameTarget, let parent = filesModel.idsToFiles[renameTarget.parent] {
                 location = parent.isRoot ? .root : .custom(parent)
@@ -109,24 +130,87 @@ struct CreateFileSheet: View {
             }
         }
         #if os(iOS)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sheetHeight = $0 }
-            .frame(width: wide ? Self.wideWidth : nil)
-            .presentationDetents([.height(sheetHeight)])
+            .frame(idealWidth: Self.wideWidth, maxWidth: Self.wideWidth)
+            .presentationDetents([.height(headerHeight + stageHeight + footerHeight + Self.gaps)])
             .presentationSizing(.fitted)
         #else
+            .fixedSize(horizontal: false, vertical: true)
             .frame(width: Self.wideWidth)
         #endif
     }
 
+    private static let barGap: CGFloat = 14
+    private static let stageGap: CGFloat = 20
+    private static let gaps = 4 * barGap + 2 * stageGap
+
+    private func gap(_ height: CGFloat) -> some View {
+        Color.clear
+            .frame(minHeight: height / 2, idealHeight: height, maxHeight: height)
+    }
+
+    private var edgeDivider: some View {
+        Divider()
+            .ignoresSafeArea(.container, edges: .horizontal)
+    }
+
+    @ViewBuilder
+    private var stage: some View {
+        if picking {
+            typePicker
+        } else {
+            form
+        }
+    }
+
+    @ViewBuilder
+    private var scrollingStage: some View {
+        #if os(iOS)
+            ScrollView {
+                stage
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stageHeight = $0 }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(idealHeight: stageHeight, maxHeight: stageHeight)
+            .layoutPriority(1)
+        #else
+            stage
+        #endif
+    }
+
     private static let wideWidth: CGFloat = 620
+    private static let wideThreshold: CGFloat = 500
 
     private var wide: Bool {
         #if os(iOS)
-            horizontalSizeClass == .regular
+            if let sheetWidth {
+                sheetWidth >= Self.wideThreshold
+            } else {
+                horizontalSizeClass == .regular
+            }
         #else
             true
         #endif
     }
+
+    #if os(iOS)
+        private var bleeds: Bool {
+            picking && clearOfBars && verticalSizeClass == .regular
+        }
+
+        private var barProbe: some View {
+            Color.clear
+                .onGeometryChange(for: Bool.self) { proxy in
+                    guard #available(iOS 27.1, *) else { return false }
+
+                    let bounds = CGRect(origin: .zero, size: proxy.size)
+
+                    return !proxy.reservedRegions(kind: .occlusion).contains {
+                        $0.isActive && $0.frame.intersects(bounds)
+                    }
+                } action: { clearOfBars = $0 }
+                .ignoresSafeArea(.container, edges: .horizontal)
+        }
+    #endif
 
     private var header: some View {
         HStack(spacing: 10) {
@@ -160,7 +244,6 @@ struct CreateFileSheet: View {
             SheetCloseButton()
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 14)
     }
 
     private var title: String {
@@ -187,7 +270,7 @@ struct CreateFileSheet: View {
                 HStack(spacing: 12) {
                     ForEach(types) { cardType in
                         typeCard(cardType)
-                            .frame(width: 136)
+                            .frame(maxWidth: 136)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -205,7 +288,7 @@ struct CreateFileSheet: View {
                 }
             }
         }
-        .padding(20)
+        .padding(.horizontal, 20)
     }
 
     private func typeCard(_ cardType: NewFileType) -> some View {
@@ -236,7 +319,7 @@ struct CreateFileSheet: View {
 
             locationRow
         }
-        .padding(20)
+        .padding(.horizontal, 20)
         .onAppear(perform: focusName)
     }
 
@@ -371,7 +454,6 @@ struct CreateFileSheet: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
         } else {
             HStack(spacing: 10) {
                 if wide {
@@ -395,7 +477,6 @@ struct CreateFileSheet: View {
             }
             .controlSize(.large)
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
         }
     }
 
@@ -542,7 +623,9 @@ struct CreateFileSheet: View {
 
         switch AppState.lb.createFile(name: fullName, parent: parent.id, fileType: fileType) {
         case let .success(file):
-            NewFileType.lastCreated = type
+            if type != .folder {
+                NewFileType.lastCreated = type
+            }
             filesModel.loadFiles()
 
             if !file.isFolder {
@@ -642,6 +725,7 @@ enum NewFileType: String, CaseIterable, Identifiable {
     static var lastCreated: Self? {
         get {
             guard let saved = UserDefaults.standard.string(forKey: lastCreatedKey).flatMap(Self.init),
+                  saved != .folder,
                   saved != .thread || AppState.lb.isBeta
             else {
                 return nil
