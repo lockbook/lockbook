@@ -1213,7 +1213,7 @@ fn a_saved_speed_applies_even_before_the_codex_model_list_arrives() {
 
 #[test]
 fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
-    fn label(t: &mut TestWs, name: &str) -> Option<egui::Pos2> {
+    fn labels(t: &mut TestWs, name: &str) -> Vec<egui::Pos2> {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, t.size)),
             ..Default::default()
@@ -1222,26 +1222,34 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
             ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| t.ws.show(ui)));
         });
         frame.textures_delta.clear();
-        frame.shapes.iter().find_map(|s| {
-            let egui::Shape::Text(text) = &s.shape else { return None };
-            let center = text.pos + text.galley.size() / 2.0;
-            (text.galley.text() == name && s.clip_rect.contains(center)).then_some(center)
-        })
+        frame
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let egui::Shape::Text(text) = &s.shape else { return None };
+                let center = text.pos + text.galley.size() / 2.0;
+                (text.galley.text() == name && s.clip_rect.contains(center)).then_some(center)
+            })
+            .collect()
     }
 
+    let label = |t: &mut TestWs, name| labels(t, name).first().copied();
+    let menu_width = |t: &TestWs| {
+        t.ctx
+            .memory(|m| m.area_rect(egui::Id::unique("lb_design_context_menu_area")))
+            .expect("model menu is open")
+            .width()
+    };
     let Some((mut t, id)) = open_codex() else { return };
     until(&mut t, "codex's models are listed", |a| !a.codex_models.is_empty());
     let a = thread(&mut t);
     a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
     std::fs::create_dir_all(a.prefs.dir.as_ref().unwrap()).unwrap();
-    let model_button = label(&mut t, "Default").expect("model button");
-    click(&mut t, model_button);
-    let thinking = label(&mut t, "Thinking…").expect("thinking category");
-    assert!(thinking.y < model_button.y);
-    for name in ["Thinking…", "Persistent", "Default", "Speed…", "Fast"] {
-        let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
-        click(&mut t, at);
-    }
+    a.set_prefs(ThreadPrefs {
+        service_tier: Some("priority".into()),
+        effort: Some("persistent".into()),
+        ..a.settings()
+    });
     let saved = thread(&mut t).persistence.get_thread_prefs(id);
     assert_eq!(saved.service_tier.as_deref(), Some("priority"));
     assert_eq!(saved.effort.as_deref(), Some("persistent"));
@@ -1249,16 +1257,62 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
     until(&mut t, "the turn ends", |a| all_ended(a, 1));
     assert_eq!(thread(&mut t).rows[0].view.answer, "priority persistent");
 
-    for name in ["Default", "Model…", "GPT-Fake-2"] {
-        let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
-        click(&mut t, at);
+    let model = label(&mut t, "Default").expect("model picker");
+    click(&mut t, model);
+    let width = menu_width(&t);
+    use crate::style::phosphor::{LIGHTNING, ROCKET_LAUNCH};
+
+    for event in [
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 2.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Default::default(),
+        },
+        egui::Event::WindowFocused(false),
+        egui::Event::PointerGone,
+        egui::Event::WindowFocused(true),
+    ] {
+        t.frame_with(vec![event]);
     }
+    let fast = label(&mut t, LIGHTNING).expect("Fast stays visible");
+    let ultrafast = label(&mut t, ROCKET_LAUNCH).expect("Ultrafast stays visible");
+    for (at, speed) in [
+        (ultrafast, "ultrafast"),
+        (ultrafast, "default"),
+        (fast, "priority"),
+        (ultrafast, "ultrafast"),
+    ] {
+        click(&mut t, at);
+        assert_eq!(
+            thread(&mut t)
+                .persistence
+                .get_thread_prefs(id)
+                .service_tier
+                .as_deref(),
+            Some(speed)
+        );
+    }
+    thread(&mut t).send("settings".into());
+    until(&mut t, "the Ultrafast turn ends", |a| all_ended(a, 2));
+    assert_eq!(thread(&mut t).rows[1].view.answer, "ultrafast persistent");
+
+    let other = label(&mut t, "GPT-Fake-2").expect("second model");
+    click(&mut t, other);
     let saved = thread(&mut t).persistence.get_thread_prefs(id);
     assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
     assert_eq!(saved.service_tier, None);
-    let model = label(&mut t, "GPT-Fake-2").expect("selected model button");
+    assert!(label(&mut t, LIGHTNING).is_some());
+    assert!(label(&mut t, ROCKET_LAUNCH).is_none());
+    let model = label(&mut t, "GPT-Fake-2").expect("selected model");
+    t.frame_with(vec![key(egui::Key::Escape)]);
     click(&mut t, model);
-    assert!(label(&mut t, "Speed…").is_none());
+    assert_eq!(menu_width(&t), width);
+    let first = label(&mut t, "GPT-Fake-1").expect("model with Ultrafast");
+    click(&mut t, first);
+    assert!(label(&mut t, ROCKET_LAUNCH).is_some());
+    assert_eq!(menu_width(&t), width);
 }
 
 #[test]
