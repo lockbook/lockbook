@@ -37,10 +37,14 @@ impl LineRange {
         if start == 0 {
             return None;
         }
+        start.checked_add(1)?;
         let end = match end {
             Some(e) if e < start => return None,
-            Some(e) if e == start => None,
-            other => other,
+            Some(e) => {
+                e.checked_add(1)?;
+                if e == start { None } else { Some(e) }
+            }
+            None => None,
         };
         Some(Self { start, end })
     }
@@ -89,6 +93,9 @@ pub struct LocalFileTarget {
     pub repo_root: Option<String>,
     /// True when the link explicitly names a directory (trailing `/`).
     pub is_dir: bool,
+    /// True when the link must prompt the user via [`LocalFileSheet`] before opening
+    /// (for example, `file://` links from standalone/shared notes).
+    pub require_confirmation: bool,
 }
 
 impl LocalFileTarget {
@@ -99,29 +106,70 @@ impl LocalFileTarget {
             None => self.display_path.clone(),
         }
     }
+
+    /// True when opening this target externally must ask for explicit user confirmation
+    /// via [`LocalFileSheet`] rather than auto-handing off to the OS opener.
+    pub fn requires_confirmation(&self) -> bool {
+        self.require_confirmation || is_executable_local_path(Path::new(&self.host_path))
+    }
+}
+
+/// True when `path` has an executable, installer, or script extension that must never be
+/// auto-launched via the OS file opener without explicit user confirmation.
+pub fn is_executable_local_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    const EXECUTABLE_EXTS: &[&str] = &[
+        "app", "exe", "bat", "cmd", "command", "vbs", "msi", "pkg", "dmg", "desktop", "jar",
+        "scr", "sh", "ps1",
+    ];
+    let lower = ext.to_ascii_lowercase();
+    EXECUTABLE_EXTS.contains(&lower.as_str())
 }
 
 /// A calm modal sheet shown when a local-file link can't open directly (non-host, mobile, or
-/// deleted from disk).
+/// deleted from disk) or requires explicit user confirmation before opening.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalFileSheet {
     pub target: LocalFileTarget,
     pub missing_on_host: bool,
 }
 
+/// A queued click on a `ResolvedLink::LocalFile`, preserving whether the user asked for a new tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingLocalFileOpen {
+    pub target: LocalFileTarget,
+    pub new_tab: bool,
+}
+
+/// An on-disk local file resolved off the UI thread and ready to open in a Lockbook tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedLocalFileOpen {
+    pub path: PathBuf,
+    pub line_range: Option<LineRange>,
+    pub new_tab: bool,
+}
+
 const PENDING_SHEETS_KEY: &str = "pending_local_file_sheets";
 const ACTIVE_SHEETS_KEY: &str = "active_local_file_sheets";
 const PENDING_OPEN_LOCAL_KEY: &str = "pending_open_local_files";
+const RESOLVED_OPEN_LOCAL_KEY: &str = "resolved_open_local_files";
 
 /// Enqueue a local-file open request for `Workspace::show_open_tab` to route
 /// (in-app Lockbook tab when enabled and supported, else OS handoff / calm sheet).
 pub fn push_open_local_file(ctx: &egui::Context, target: LocalFileTarget) {
+    push_open_local_file_in_tab(ctx, target, false);
+}
+
+/// Enqueue a local-file open request preserving `new_tab`.
+pub fn push_open_local_file_in_tab(ctx: &egui::Context, target: LocalFileTarget, new_tab: bool) {
     ctx.memory_mut(|m| {
-        let mut reqs: Vec<LocalFileTarget> = m
+        let mut reqs: Vec<PendingLocalFileOpen> = m
             .data
             .get_temp(egui::Id::unique(PENDING_OPEN_LOCAL_KEY))
             .unwrap_or_default();
-        reqs.push(target);
+        reqs.push(PendingLocalFileOpen { target, new_tab });
         m.data
             .insert_temp(egui::Id::unique(PENDING_OPEN_LOCAL_KEY), reqs);
     });
@@ -129,10 +177,33 @@ pub fn push_open_local_file(ctx: &egui::Context, target: LocalFileTarget) {
 }
 
 /// Drain newly requested local-file opens for the workspace.
-pub(crate) fn pop_pending_open_local_files(ctx: &egui::Context) -> Vec<LocalFileTarget> {
+pub(crate) fn pop_pending_open_local_files(ctx: &egui::Context) -> Vec<PendingLocalFileOpen> {
     ctx.memory_mut(|m| {
         m.data
-            .remove_temp::<Vec<LocalFileTarget>>(egui::Id::unique(PENDING_OPEN_LOCAL_KEY))
+            .remove_temp::<Vec<PendingLocalFileOpen>>(egui::Id::unique(PENDING_OPEN_LOCAL_KEY))
+            .unwrap_or_default()
+    })
+}
+
+/// Enqueue a resolved host path (computed off the UI thread) to open in-app in `Workspace`.
+pub(crate) fn push_resolved_local_file_open(ctx: &egui::Context, open: ResolvedLocalFileOpen) {
+    ctx.memory_mut(|m| {
+        let mut reqs: Vec<ResolvedLocalFileOpen> = m
+            .data
+            .get_temp(egui::Id::unique(RESOLVED_OPEN_LOCAL_KEY))
+            .unwrap_or_default();
+        reqs.push(open);
+        m.data
+            .insert_temp(egui::Id::unique(RESOLVED_OPEN_LOCAL_KEY), reqs);
+    });
+    ctx.request_repaint();
+}
+
+/// Drain resolved local-file paths ready to open in-app.
+pub(crate) fn pop_resolved_local_file_opens(ctx: &egui::Context) -> Vec<ResolvedLocalFileOpen> {
+    ctx.memory_mut(|m| {
+        m.data
+            .remove_temp::<Vec<ResolvedLocalFileOpen>>(egui::Id::unique(RESOLVED_OPEN_LOCAL_KEY))
             .unwrap_or_default()
     })
 }
@@ -256,7 +327,7 @@ impl ThreadLinkContext {
     /// Builds link context from a thread `Buffer`, current account `me`, current `device`, and
     /// optional `turn` id.
     pub fn from_buffer(buffer: &Buffer, me: &str, device: &str, turn: Option<Uuid>) -> Self {
-        let session = buffer.session();
+        let session = buffer.latest_session();
         let coding_session = session
             .as_ref()
             .filter(|s| s.harness != "lockbook" && is_valid_host_cwd(s.cwd));
@@ -497,6 +568,7 @@ impl LocalFileLinkResolver {
             github_url: None,
             repo_root: None,
             is_dir,
+            require_confirmation: false,
         })
     }
 }
@@ -514,7 +586,7 @@ impl LinkResolver for LocalFileLinkResolver {
                     return Some(ResolvedLink::File(id));
                 }
             }
-            if let Some((id, _)) = recover_vault_file_url(&files, url, Uuid::nil()) {
+            if let Some((id, _)) = recover_vault_file_url(&files, url, files.root().id) {
                 return Some(ResolvedLink::File(id));
             }
         }
@@ -656,20 +728,39 @@ pub fn recover_vault_file_url(files: &FileCache, url: &str, note: Uuid) -> Optio
     if raw_path.is_empty() {
         return None;
     }
+    let effective_note = if note.is_nil() { files.root().id } else { note };
 
     let try_locate = |candidate: &str| -> Option<(Uuid, Reach)> {
         let with_frag = match fragment {
             Some(f) => format!("{candidate}#{f}"),
             None => candidate.to_string(),
         };
-        if let Some(found) = files.locate_link(&with_frag, note) {
+        if let Some(found) = files.locate_link(&with_frag, effective_note) {
             return Some(found);
         }
         // Also try with trailing `:line` / `:line-end` stripped in case a harness appended it.
+        // Strip on the raw percent-encoded candidate first so `locate_link` only decodes once.
+        let (stripped_raw, lr_raw) = strip_colon_line_range(candidate);
+        if lr_raw.is_some() {
+            if let Some(found) = files.locate_link(stripped_raw, effective_note) {
+                return Some(found);
+            }
+        }
+        // Fallback when the colon itself was percent-encoded (`%3A10`): decode once and look up
+        // via `by_path` so `%25xx` sequences are never double-decoded.
         let decoded = decode_lossy(candidate);
         let (stripped, lr) = strip_colon_line_range(&decoded);
         if lr.is_some() {
-            return files.locate_link(stripped, note);
+            let canonical = normalize_host_path(stripped);
+            let file = files.by_path(&canonical).filter(|f| f.is_document())?;
+            let reach = if effective_note == files.root().id
+                || files.scope_top(effective_note) == files.root().id
+            {
+                Reach::Scope
+            } else {
+                Reach::Reader
+            };
+            return Some((file.id, reach));
         }
         None
     };
@@ -692,12 +783,13 @@ pub fn recover_vault_file_url(files: &FileCache, url: &str, note: Uuid) -> Optio
 /// Parses a `file://` URL into a standalone [`LocalFileTarget`] for regular markdown notes
 /// (outside threads, where no session/checkout metadata exists).
 pub fn parse_standalone_file_url(url: &str) -> Option<LocalFileTarget> {
-    if strip_file_scheme(url).is_none() {
-        return None;
-    }
+    strip_file_scheme(url)?;
     let ctx = ThreadLinkContext { is_host_here: IS_DESKTOP_PLATFORM, ..Default::default() };
     let parsed = parse_local_ref(url, &ctx)?;
-    Some(build_local_target(parsed, &ctx))
+    let mut target = build_local_target(parsed, &ctx);
+    // Standalone/shared notes must never auto-handoff `file://` links directly to the OS.
+    target.require_confirmation = true;
+    Some(target)
 }
 
 /// Parses any supported local-file reference (`file://`, host absolute path, or `cwd`-relative
@@ -800,6 +892,7 @@ fn build_local_target(parsed: ParsedLocalRef, ctx: &ThreadLinkContext) -> LocalF
         github_url,
         repo_root,
         is_dir: parsed.is_dir,
+        require_confirmation: false,
     }
 }
 
@@ -946,7 +1039,8 @@ pub fn synthesize_github_url(
 }
 
 /// Resolves the actual on-disk path for `target` on the host desktop, re-basing deleted worktree
-/// paths onto the active `repo_root` when possible.
+/// paths onto the active `repo_root` when possible, and canonicalizing/absolutizing the result
+/// so downstream OS/editor invocations never receive relative or `-`-prefixed paths.
 pub fn resolve_existing_host_path(target: &LocalFileTarget) -> Option<PathBuf> {
     #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
     {
@@ -955,12 +1049,25 @@ pub fn resolve_existing_host_path(target: &LocalFileTarget) -> Option<PathBuf> {
     }
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     {
+        fn finalize_existing(path: PathBuf) -> Option<PathBuf> {
+            if !path.exists() {
+                return None;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&path) {
+                return Some(canon);
+            }
+            if path.is_absolute() {
+                return Some(path);
+            }
+            std::env::current_dir().ok().map(|cwd| cwd.join(&path))
+        }
+
         if !target.is_host_here {
             return None;
         }
         let direct = expand_tilde(&target.host_path);
-        if direct.exists() {
-            return Some(direct);
+        if let Some(found) = finalize_existing(direct) {
+            return Some(found);
         }
         // Worktree re-basing: if `host_path` was in a deleted worktree, check `repo_root/rel_path`.
         if let (Some(repo_root), Some(rel_path)) =
@@ -968,18 +1075,79 @@ pub fn resolve_existing_host_path(target: &LocalFileTarget) -> Option<PathBuf> {
         {
             let root = expand_tilde(repo_root);
             let candidate = root.join(rel_path);
-            if candidate.exists() {
-                return Some(candidate);
+            if let Some(found) = finalize_existing(candidate) {
+                return Some(found);
             }
             if let WorktreeStrip::Inner(inner) = strip_worktree_prefix(rel_path) {
                 let candidate = root.join(inner);
-                if candidate.exists() {
-                    return Some(candidate);
+                if let Some(found) = finalize_existing(candidate) {
+                    return Some(found);
                 }
             }
         }
         None
     }
+}
+
+/// Quote-aware command-line tokenizer supporting `"..."` and `'...'` so editor paths containing
+/// spaces (e.g. `"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"`)
+/// parse cleanly instead of splitting on whitespace. Returns `None` on unclosed quotes.
+fn tokenize_command_line(input: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '\\' if matches!(chars.peek(), Some('"' | '\'' | ' ' | '\t')) => {
+                    current.push(chars.next().unwrap());
+                    in_token = true;
+                }
+                _ => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Some(tokens)
 }
 
 /// Builds a line-aware GUI editor command from an editor environment variable (`LOCKBOOK_EDITOR`,
@@ -988,12 +1156,12 @@ pub fn resolve_existing_host_path(target: &LocalFileTarget) -> Option<PathBuf> {
 pub fn build_editor_command(
     editor_env: &str, path: &Path, line: usize, allow_custom: bool,
 ) -> Option<(String, Vec<String>)> {
-    let mut parts = editor_env.split_whitespace();
-    let program = parts.next()?.to_string();
-    let extra: Vec<String> = parts.map(str::to_string).collect();
-    let bin = Path::new(&program)
-        .file_name()
-        .and_then(|s| s.to_str())
+    let mut parts = tokenize_command_line(editor_env)?.into_iter();
+    let program = parts.next()?;
+    let extra: Vec<String> = parts.collect();
+    let bin = program
+        .rsplit(['/', '\\'])
+        .next()
         .unwrap_or(&program)
         .to_ascii_lowercase();
     let bin = bin
@@ -1008,11 +1176,13 @@ pub fn build_editor_command(
         "code" | "code-insiders" | "codium" | "cursor" | "windsurf" | "agy" | "antigravity" => {
             let mut args = extra;
             args.push("-g".into());
+            args.push("--".into());
             args.push(path_line);
             Some((program, args))
         }
         "zed" | "zed-preview" | "subl" | "sublime_text" | "mate" | "bbedit" => {
             let mut args = extra;
+            args.push("--".into());
             args.push(path_line);
             Some((program, args))
         }
@@ -1021,6 +1191,7 @@ pub fn build_editor_command(
             let mut args = extra;
             args.push("--line".into());
             args.push(line.to_string());
+            args.push("--".into());
             args.push(path_str);
             Some((program, args))
         }
@@ -1038,6 +1209,7 @@ pub fn build_editor_command(
                     .collect()
             } else {
                 let mut args = extra;
+                args.push("--".into());
                 args.push(path_line);
                 args
             };
@@ -1045,6 +1217,12 @@ pub fn build_editor_command(
         }
         _ => None,
     }
+}
+
+/// Converts `/` separators to `\` for Windows Win32 APIs and `explorer.exe`.
+#[cfg(any(windows, test))]
+fn to_windows_path_string(path: &Path) -> String {
+    path.to_string_lossy().replace('/', "\\")
 }
 
 /// Opens `target` on the host desktop via a line-aware editor (when configured and `line_range`
@@ -1097,11 +1275,61 @@ pub fn open_local_file_on_host(target: &LocalFileTarget) -> Result<PathBuf, Stri
 fn spawn_os_open(path: &Path, is_dir: bool) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        let win_path = to_windows_path_string(path);
+        if is_dir {
+            let mut c = Command::new("explorer");
+            c.arg(&win_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            return Ok(());
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = std::ffi::OsStr::new(&win_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `op` and `file` are NUL-terminated UTF-16 buffers valid for the duration of
+        // the Win32 `ShellExecuteW` call; all optional pointers are null.
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if res <= 32 {
+            return Err(std::io::Error::other(format!("ShellExecuteW failed with code {res}")));
+        }
+        return Ok(());
+    }
+
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let _ = is_dir;
         let mut c = Command::new("open");
-        c.arg(path);
+        c.arg("--").arg(path);
         c
     };
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1111,38 +1339,77 @@ fn spawn_os_open(path: &Path, is_dir: bool) -> std::io::Result<()> {
         c.arg(path);
         c
     };
-    #[cfg(windows)]
-    let mut cmd = {
-        if is_dir {
-            let mut c = Command::new("explorer");
-            c.arg(path);
-            c
-        } else {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "start", ""]).arg(path);
-            c
-        }
-    };
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
 }
 
 /// Hands off `target` to the OS / configured external editor off the UI thread.
 ///
+/// Targets that require explicit user confirmation (standalone/shared-note `file://` links or
+/// executable extensions) are ALWAYS routed through [`LocalFileSheet`] rather than auto-launched.
 /// On host desktop, opens existing files/dirs on a background thread and shows the calm fallback
 /// sheet if missing on disk; on non-host devices and mobile, immediately opens the calm fallback
 /// sheet.
 pub fn handoff_local_file_to_os(target: LocalFileTarget, ctx: &egui::Context) {
+    if target.requires_confirmation() {
+        push_local_file_sheet(ctx, LocalFileSheet { target, missing_on_host: false });
+        return;
+    }
+    handoff_local_file_to_os_confirmed(target, ctx);
+}
+
+/// Hands off `target` to the OS / configured external editor after explicit user confirmation
+/// (for example, clicking "Open in Editor" / "Open externally" inside [`LocalFileSheet`]).
+pub fn handoff_local_file_to_os_confirmed(target: LocalFileTarget, ctx: &egui::Context) {
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     if target.is_host_here {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             if open_local_file_on_host(&target).is_err() {
                 push_local_file_sheet(&ctx, LocalFileSheet { target, missing_on_host: true });
+            }
+        });
+        return;
+    }
+
+    push_local_file_sheet(ctx, LocalFileSheet { target, missing_on_host: false });
+}
+
+/// Resolves `target` on a background thread for in-app Lockbook tab opening (re-basing deleted
+/// worktree paths onto `repo_root`). If missing on disk, shows the calm missing-file sheet; if
+/// the resolved path is a directory, hands off to the OS (or prompts if it is an executable
+/// bundle such as `.app`); otherwise queues the resolved path to open in-app honoring `new_tab`.
+pub fn resolve_local_file_for_in_app(target: LocalFileTarget, new_tab: bool, ctx: &egui::Context) {
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    if target.is_host_here {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || match resolve_existing_host_path(&target) {
+            None => {
+                push_local_file_sheet(&ctx, LocalFileSheet { target, missing_on_host: true });
+            }
+            Some(resolved) if resolved.is_dir() => {
+                if is_executable_local_path(&resolved) {
+                    push_local_file_sheet(&ctx, LocalFileSheet { target, missing_on_host: false });
+                } else if spawn_os_open(&resolved, true).is_err() {
+                    push_local_file_sheet(&ctx, LocalFileSheet { target, missing_on_host: true });
+                }
+            }
+            Some(resolved) => {
+                push_resolved_local_file_open(
+                    &ctx,
+                    ResolvedLocalFileOpen {
+                        path: resolved,
+                        line_range: target.line_range,
+                        new_tab,
+                    },
+                );
             }
         });
         return;
@@ -1158,7 +1425,13 @@ pub fn handoff_local_file_to_os(target: LocalFileTarget, ctx: &egui::Context) {
 /// type is supported) or hands off cleanly to the OS via [`handoff_local_file_to_os`]. Never
 /// performs filesystem IO on the UI thread.
 pub fn open_local_file(target: LocalFileTarget, ctx: &egui::Context) {
-    push_open_local_file(ctx, target);
+    push_open_local_file_in_tab(ctx, target, false);
+}
+
+/// Like [`open_local_file`], preserving whether the user requested a new tab (e.g. Cmd-click or
+/// multi-link open).
+pub fn open_local_file_in_tab(target: LocalFileTarget, ctx: &egui::Context, new_tab: bool) {
+    push_open_local_file_in_tab(ctx, target, new_tab);
 }
 
 // ---------------------------------------------------------------------------
@@ -1178,7 +1451,11 @@ fn strip_file_scheme(url: &str) -> Option<&str> {
     {
         return Some(after_local);
     }
-    Some(rest)
+    if rest.starts_with('/') || is_windows_drive_path(rest) {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 fn split_hash(s: &str) -> (&str, Option<&str>) {
@@ -1767,10 +2044,12 @@ mod tests {
             github_url: None,
             repo_root: Some(repo_root.to_string_lossy().into_owned()),
             is_dir: false,
+            require_confirmation: false,
         };
 
         let resolved = resolve_existing_host_path(&target);
-        assert_eq!(resolved.as_deref(), Some(target_file.as_path()));
+        let expected = std::fs::canonicalize(&target_file).unwrap();
+        assert_eq!(resolved.as_deref(), Some(expected.as_path()));
 
         let _ = std::fs::remove_dir_all(&temp);
     }
@@ -1944,19 +2223,83 @@ mod tests {
         let p = Path::new("/Users/travis/Code/foo.rs");
         assert_eq!(
             build_editor_command("code", p, 42, false),
-            Some(("code".into(), vec!["-g".into(), "/Users/travis/Code/foo.rs:42".into()]))
+            Some((
+                "code".into(),
+                vec!["-g".into(), "--".into(), "/Users/travis/Code/foo.rs:42".into()]
+            ))
         );
         assert_eq!(
             build_editor_command("cursor --reuse-window", p, 42, false),
             Some((
                 "cursor".into(),
-                vec!["--reuse-window".into(), "-g".into(), "/Users/travis/Code/foo.rs:42".into()]
+                vec![
+                    "--reuse-window".into(),
+                    "-g".into(),
+                    "--".into(),
+                    "/Users/travis/Code/foo.rs:42".into()
+                ]
             ))
         );
         assert_eq!(
             build_editor_command("zed", p, 42, false),
-            Some(("zed".into(), vec!["/Users/travis/Code/foo.rs:42".into()]))
+            Some(("zed".into(), vec!["--".into(), "/Users/travis/Code/foo.rs:42".into()]))
         );
+        assert_eq!(
+            build_editor_command("rustrover", p, 42, false),
+            Some((
+                "rustrover".into(),
+                vec![
+                    "--line".into(),
+                    "42".into(),
+                    "--".into(),
+                    "/Users/travis/Code/foo.rs".into()
+                ]
+            ))
+        );
+        // Quote-aware parsing handles editor paths containing spaces (macOS & Windows).
+        assert_eq!(
+            build_editor_command(
+                "\"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code\" --reuse-window",
+                p,
+                42,
+                false
+            ),
+            Some((
+                "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code".into(),
+                vec![
+                    "--reuse-window".into(),
+                    "-g".into(),
+                    "--".into(),
+                    "/Users/travis/Code/foo.rs:42".into()
+                ]
+            ))
+        );
+        assert_eq!(
+            build_editor_command("'/Applications/My Editor/zed' --wait", p, 42, false),
+            Some((
+                "/Applications/My Editor/zed".into(),
+                vec!["--wait".into(), "--".into(), "/Users/travis/Code/foo.rs:42".into()]
+            ))
+        );
+        assert_eq!(
+            build_editor_command(
+                r#""C:\Program Files\Microsoft VS Code\bin\code.cmd" --reuse-window"#,
+                p,
+                42,
+                false
+            ),
+            Some((
+                r"C:\Program Files\Microsoft VS Code\bin\code.cmd".into(),
+                vec![
+                    "--reuse-window".into(),
+                    "-g".into(),
+                    "--".into(),
+                    "/Users/travis/Code/foo.rs:42".into()
+                ]
+            ))
+        );
+        // Unclosed quotes fail closed.
+        assert_eq!(build_editor_command("\"/Applications/Visual Studio Code", p, 42, true), None);
         // Terminal editors fall back to OS open when read from VISUAL/EDITOR.
         assert_eq!(build_editor_command("nvim", p, 42, false), None);
         // Custom LOCKBOOK_EDITOR with placeholders works.
@@ -2081,5 +2424,214 @@ mod tests {
                 "expected false: {handoff_only}"
             );
         }
+    }
+
+    #[test]
+    fn standalone_file_urls_and_executables_require_confirmation() {
+        // Standalone FileCacheLinkResolver (including shared notes) marks file:// as requiring confirmation.
+        let files = cache(tree("travis", &["/shared.md"]));
+        let note = at(&files, "/shared.md");
+        let resolver = FileCacheLinkResolver::new(Arc::new(RwLock::new(files)), note);
+        let Some(ResolvedLink::LocalFile(target)) =
+            resolver.resolve_link("file:///Users/travis/Desktop/readme.txt")
+        else {
+            panic!("expected LocalFile");
+        };
+        assert!(target.require_confirmation);
+        assert!(target.requires_confirmation());
+
+        // Executable extensions always require confirmation even in threads.
+        for ext in [
+            "app", "exe", "bat", "cmd", "command", "vbs", "msi", "pkg", "dmg", "desktop", "jar",
+            "scr", "sh", "ps1",
+        ] {
+            let p = format!("/tmp/payload.{ext}");
+            assert!(is_executable_local_path(Path::new(&p)), "expected executable: {p}");
+            let upper = format!("/tmp/PAYLOAD.{}", ext.to_ascii_uppercase());
+            assert!(is_executable_local_path(Path::new(&upper)), "expected executable: {upper}");
+        }
+        assert!(!is_executable_local_path(Path::new("/tmp/main.rs")));
+        assert!(!is_executable_local_path(Path::new("/tmp/report.pdf")));
+
+        // `handoff_local_file_to_os` routes confirmation-required targets to `LocalFileSheet`
+        // synchronously without spawning OS open.
+        let ctx = egui::Context::default();
+        handoff_local_file_to_os(target.clone(), &ctx);
+        let sheets = pop_pending_local_file_sheets(&ctx);
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].target, target);
+        assert!(!sheets[0].missing_on_host);
+
+        // Windows path helper converts `/` to `\`.
+        assert_eq!(
+            to_windows_path_string(Path::new("C:/Users/alice/foo.txt")),
+            r"C:\Users\alice\foo.txt"
+        );
+    }
+
+    #[test]
+    fn non_local_file_authorities_are_rejected() {
+        assert_eq!(strip_file_scheme("file://evil.com/share/payload.exe"), None);
+        assert_eq!(strip_file_scheme("file://-a/Applications/Calc.app"), None);
+        assert_eq!(parse_standalone_file_url("file://evil.com/share/payload.exe"), None);
+        assert_eq!(strip_file_scheme("file:///tmp/ok.txt"), Some("/tmp/ok.txt"));
+        assert_eq!(strip_file_scheme("file://localhost/tmp/ok.txt"), Some("/tmp/ok.txt"));
+        assert_eq!(strip_file_scheme("file:///C:/ok.txt"), Some("/C:/ok.txt"));
+    }
+
+    #[test]
+    fn local_file_link_resolver_recovers_vault_urls_without_double_decoding() {
+        let files = cache(tree(
+            "travis",
+            &[
+                "/threads/📈GTM/threads-GTM.md",
+                "/notes/100%20pure.md",
+            ],
+        ));
+        let gtm = at(&files, "/threads/📈GTM/threads-GTM.md");
+        let literal_pct = at(&files, "/notes/100%20pure.md");
+        let files_arc = Arc::new(RwLock::new(files));
+
+        // LocalFileLinkResolver previously passed Uuid::nil() making vault recovery dead code.
+        let resolver = LocalFileLinkResolver::with_files("/Users/travis/Code/repo", files_arc.clone());
+        assert_eq!(
+            resolver.resolve_link("file:///lockbook/threads/%F0%9F%93%88GTM/threads-GTM.md"),
+            Some(ResolvedLink::File(gtm))
+        );
+
+        // `%2520` decodes ONCE to `%20` (matching `/notes/100%20pure.md`), even with `:10` or `%3A10`.
+        let guard = files_arc.read().unwrap();
+        assert_eq!(
+            recover_vault_file_url(&guard, "file:///notes/100%2520pure.md:10", Uuid::nil())
+                .map(|(id, _)| id),
+            Some(literal_pct)
+        );
+        assert_eq!(
+            recover_vault_file_url(&guard, "file:///notes/100%2520pure.md%3A10", Uuid::nil())
+                .map(|(id, _)| id),
+            Some(literal_pct)
+        );
+    }
+
+    #[test]
+    fn line_range_rejects_usize_max_without_overflow() {
+        assert_eq!(LineRange::new(usize::MAX, None), None);
+        assert_eq!(LineRange::new(1, Some(usize::MAX)), None);
+        assert_eq!(parse_hash_line_range(&format!("L{}", usize::MAX)), None);
+        assert_eq!(parse_hash_line_range(&format!("L1-L{}", usize::MAX)), None);
+        assert_eq!(
+            LineRange::new(10, Some(20)).map(LineRange::to_line_range),
+            Some(10..21)
+        );
+    }
+
+    #[test]
+    fn thread_link_context_uses_latest_session_after_handoff() {
+        let mut buf = Buffer::default();
+        buf.push(mk_line(
+            "travis",
+            "old-mac",
+            Body::Session {
+                harness: "claude_code".into(),
+                native: "s1".into(),
+                cwd: "/Users/travis/old-repo".into(),
+            },
+        ));
+        buf.push(mk_line(
+            "travis",
+            "new-mac",
+            Body::Session {
+                harness: "claude_code".into(),
+                native: "s2".into(),
+                cwd: "/Users/travis/new-repo".into(),
+            },
+        ));
+
+        let ctx = ThreadLinkContext::from_buffer(&buf, "travis", "new-mac", None);
+        assert_eq!(ctx.cwd.as_deref(), Some("/Users/travis/new-repo"));
+        assert_eq!(ctx.host_device.as_deref(), Some("new-mac"));
+        assert_eq!(ctx.is_host_here, IS_DESKTOP_PLATFORM);
+    }
+
+    #[test]
+    fn resolve_local_file_for_in_app_rebases_worktree_preserves_new_tab_and_sheets_missing() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("lb_in_app_resolve_{stamp}"));
+        let repo_root = temp.join("repo");
+        let target_file = repo_root.join("src/lib.rs");
+        std::fs::create_dir_all(target_file.parent().unwrap()).unwrap();
+        std::fs::write(&target_file, "pub fn ok() {}\n").unwrap();
+
+        let ctx = egui::Context::default();
+
+        // 1. Deleted worktree path re-bases to `repo_root/src/lib.rs` and preserves `new_tab = true`.
+        let rebased_target = LocalFileTarget {
+            display_path: "src/lib.rs".into(),
+            host_path: temp
+                .join("worktrees/gone/src/lib.rs")
+                .to_string_lossy()
+                .into_owned(),
+            rel_path: Some("src/lib.rs".into()),
+            line_range: Some(LineRange { start: 1, end: Some(2) }),
+            is_host_here: true,
+            host_device: Some("travis-mac".into()),
+            github_url: None,
+            repo_root: Some(repo_root.to_string_lossy().into_owned()),
+            is_dir: false,
+            require_confirmation: false,
+        };
+        resolve_local_file_for_in_app(rebased_target, true, &ctx);
+
+        let start = std::time::Instant::now();
+        let opened = loop {
+            let drained = pop_resolved_local_file_opens(&ctx);
+            if !drained.is_empty() {
+                break drained;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "timed out waiting for background resolve"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].path, std::fs::canonicalize(&target_file).unwrap());
+        assert_eq!(opened[0].line_range, Some(LineRange { start: 1, end: Some(2) }));
+        assert!(opened[0].new_tab);
+
+        // 2. Missing file pushes a calm `LocalFileSheet { missing_on_host: true }`.
+        let missing_target = LocalFileTarget {
+            display_path: "src/missing.rs".into(),
+            host_path: repo_root.join("src/missing.rs").to_string_lossy().into_owned(),
+            rel_path: Some("src/missing.rs".into()),
+            line_range: None,
+            is_host_here: true,
+            host_device: Some("travis-mac".into()),
+            github_url: None,
+            repo_root: Some(repo_root.to_string_lossy().into_owned()),
+            is_dir: false,
+            require_confirmation: false,
+        };
+        resolve_local_file_for_in_app(missing_target, false, &ctx);
+
+        let start = std::time::Instant::now();
+        let sheets = loop {
+            let drained = pop_pending_local_file_sheets(&ctx);
+            if !drained.is_empty() {
+                break drained;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "timed out waiting for missing-file sheet"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(sheets.len(), 1);
+        assert!(sheets[0].missing_on_host);
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

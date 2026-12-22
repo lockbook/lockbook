@@ -185,18 +185,32 @@ impl Workspace {
                 for (parent, names) in ui.ctx().pop_create_notes() {
                     self.create_note_at(parent, &names);
                 }
-                for target in crate::resolvers::local_link::pop_pending_open_local_files(ui.ctx()) {
-                    if self.prefer_in_app_local_files
+                for pending in crate::resolvers::local_link::pop_pending_open_local_files(ui.ctx()) {
+                    let target = pending.target;
+                    let new_tab = pending.new_tab;
+                    if target.require_confirmation {
+                        // Standalone/shared note `file://` links must always prompt via the sheet
+                        // before reading or handing off to the OS.
+                        crate::resolvers::local_link::push_local_file_sheet(
+                            ui.ctx(),
+                            crate::resolvers::LocalFileSheet { target, missing_on_host: false },
+                        );
+                    } else if self.prefer_in_app_local_files
                         && target.is_host_here
                         && crate::resolvers::local_link::can_open_target_in_lockbook_tab(&target)
                     {
-                        let path =
-                            crate::resolvers::local_link::expand_tilde(&target.host_path);
-                        let lines = target.line_range.map(|lr| lr.to_line_range());
-                        self.open_local_file(path, lines, false);
+                        crate::resolvers::local_link::resolve_local_file_for_in_app(
+                            target,
+                            new_tab,
+                            ui.ctx(),
+                        );
                     } else {
                         crate::resolvers::local_link::handoff_local_file_to_os(target, ui.ctx());
                     }
+                }
+                for resolved in crate::resolvers::local_link::pop_resolved_local_file_opens(ui.ctx()) {
+                    let lines = resolved.line_range.map(|lr| lr.to_line_range());
+                    self.open_local_file(resolved.path, lines, resolved.new_tab);
                 }
                 let sheets = ui.ctx().pop_link_sheets();
                 let local_sheets =
@@ -274,12 +288,17 @@ impl Workspace {
         match action {
             LocalFileSheetAction::None => {}
             LocalFileSheetAction::OpenInLockbook => {
-                let path = crate::resolvers::local_link::expand_tilde(&sheet.target.host_path);
-                let lines = sheet.target.line_range.map(|lr| lr.to_line_range());
-                self.open_local_file(path, lines, false);
+                crate::resolvers::local_link::resolve_local_file_for_in_app(
+                    sheet.target.clone(),
+                    false,
+                    ctx,
+                );
             }
             LocalFileSheetAction::OpenInEditor => {
-                crate::resolvers::local_link::handoff_local_file_to_os(sheet.target.clone(), ctx);
+                crate::resolvers::local_link::handoff_local_file_to_os_confirmed(
+                    sheet.target.clone(),
+                    ctx,
+                );
             }
             LocalFileSheetAction::CopyPath => {
                 ctx.copy_text(sheet.target.display_with_lines());
@@ -960,8 +979,17 @@ fn local_file_sheet_modal(
     } else {
         "Local file".to_string()
     };
+    let is_exec = crate::resolvers::local_link::is_executable_local_path(
+        std::path::Path::new(&sheet.target.host_path),
+    );
     let explanation = if sheet.missing_on_host {
         "This path no longer exists on this device.".to_string()
+    } else if sheet.target.is_host_here && is_exec {
+        "This file is an executable or script on your computer. Confirm before opening it."
+            .to_string()
+    } else if sheet.target.is_host_here && sheet.target.require_confirmation {
+        "This link points to a file on your computer outside your Lockbook. Confirm before opening it."
+            .to_string()
     } else if sheet.target.is_host_here {
         "This file lives on your computer outside your Lockbook.".to_string()
     } else if let Some(device) = &sheet.target.host_device {

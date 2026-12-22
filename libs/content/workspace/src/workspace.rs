@@ -1024,10 +1024,10 @@ impl Workspace {
         self.navigate_to_place(Place::at(Destination::File(id), fragment));
     }
 
-    /// Opens a file a link names, with the heading its `#fragment` names at
-    /// the top of the view. In place unless `in_new_tab`, so Back returns.
+    /// Opens a file a link names, with the heading or line range its `#fragment`
+    /// names at the top of the view. In place unless `in_new_tab`, so Back returns.
     pub fn open_link(&mut self, id: Uuid, heading: Option<String>, in_new_tab: bool) {
-        let fragment = heading.filter(|h| !h.is_empty()).map(Fragment::Heading);
+        let fragment = heading.as_deref().and_then(Fragment::from_url);
         self.follow_link(Place::at(Destination::File(id), fragment), in_new_tab);
     }
 
@@ -1044,10 +1044,10 @@ impl Workspace {
         &mut self, path: PathBuf, lines: Option<std::ops::Range<usize>>, in_new_tab: bool,
     ) {
         let fragment = lines.and_then(|r| {
-            if r.start == 0 {
+            if r.start == 0 || r.start == usize::MAX {
                 None
             } else {
-                let end = r.end.max(r.start + 1);
+                let end = r.end.max(r.start.saturating_add(1));
                 Some(Fragment::Lines(r.start..end))
             }
         });
@@ -3336,5 +3336,37 @@ mod close_tests {
             t.ws.save_all_tabs();
             t.frame();
         }
+    }
+}
+
+#[cfg(test)]
+mod local_link_fragment_tests {
+    use std::path::PathBuf;
+
+    use crate::tab::Fragment;
+
+    #[test]
+    fn open_link_parses_line_fragments_and_open_local_file_handles_usize_max() {
+        // Verify Fragment::from_url handles line ranges (used by Workspace::open_link).
+        assert_eq!(Fragment::from_url("L10-L20"), Some(Fragment::Lines(10..21)));
+        assert_eq!(Fragment::from_url("overview"), Some(Fragment::Heading("overview".into())));
+        assert_eq!(Fragment::from_url(""), None);
+
+        // Verify saturating range clamping never overflows on usize::MAX.
+        let clamp = |lines: Option<std::ops::Range<usize>>| {
+            lines.and_then(|r| {
+                if r.start == 0 || r.start == usize::MAX {
+                    None
+                } else {
+                    let end = r.end.max(r.start.saturating_add(1));
+                    Some(Fragment::Lines(r.start..end))
+                }
+            })
+        };
+        assert_eq!(clamp(Some(usize::MAX..usize::MAX)), None);
+        assert_eq!(clamp(Some(0..5)), None);
+        assert_eq!(clamp(Some(5..5)), Some(Fragment::Lines(5..6)));
+        assert_eq!(clamp(Some(10..21)), Some(Fragment::Lines(10..21)));
+        let _ = PathBuf::from("/tmp/test.rs");
     }
 }

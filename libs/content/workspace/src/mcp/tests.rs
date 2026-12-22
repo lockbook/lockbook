@@ -478,7 +478,8 @@ fn it_speaks_mcp() {
     let reply = mcp.handle(&list).unwrap();
     let tools = reply["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    let all = ["search", "read", "list", "edit", "create", "move", "delete", "attach", "request_access"];
+    // Without configured host roots, `attach` is omitted from tools/list.
+    let all = ["search", "read", "list", "edit", "create", "move", "delete", "request_access"];
     assert_eq!(names, all);
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
 
@@ -746,8 +747,10 @@ fn attach_imports_binary_png_and_updates_in_place() {
     let png_path = tmp.path().join("mockup.png");
     std::fs::write(&png_path, &png_v1).unwrap();
 
-    // With an active thread, default folder is `<thread-stem>-attachments/` beside the thread.
-    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/")).with_thread(thread_id);
+    // With an active thread and allowed host root, default folder is `<thread-stem>-attachments/`.
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"))
+        .with_thread(thread_id)
+        .with_host_roots(vec![tmp.path().to_path_buf()]);
     let Outcome::Done { text, ok } =
         mcp.call("attach", &json!({ "local_path": png_path.to_str().unwrap() }))
     else {
@@ -772,7 +775,8 @@ fn attach_imports_binary_png_and_updates_in_place() {
 
     // Without an active thread, default folder falls back to `<working_dir>/imports/`, and
     // explicit `name` / `folder` overrides work.
-    let mut standalone = Mcp::new(lb.clone(), Scope::new("/home/"));
+    let mut standalone = Mcp::new(lb.clone(), Scope::new("/home/"))
+        .with_host_roots(vec![tmp.path().to_path_buf()]);
     let Outcome::Done { text, ok } = standalone.call(
         "attach",
         &json!({ "local_path": png_path.to_str().unwrap(), "name": "renamed.png" }),
@@ -807,7 +811,8 @@ fn attach_enforces_scope_walls_wants_and_read_only() {
     std::fs::write(&local, b"\x89PNG\r\n\x1a\n").unwrap();
     let local_str = local.to_str().unwrap();
 
-    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"));
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"))
+        .with_host_roots(vec![tmp.path().to_path_buf()]);
 
     // Outside scope: call refused, and `wants` requests write access on the target + folder.
     let outside_args = json!({ "local_path": local_str, "folder": "/elsewhere" });
@@ -871,7 +876,8 @@ fn attach_enforces_scope_walls_wants_and_read_only() {
 fn attach_rejects_missing_files_directories_and_oversized_files() {
     let lb = small_vault();
     let tmp = TempDir::new("attach-errors");
-    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"));
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"))
+        .with_host_roots(vec![tmp.path().to_path_buf()]);
 
     // Missing file on disk.
     let missing = tmp.path().join("does-not-exist.png");
@@ -912,4 +918,178 @@ fn attach_rejects_missing_files_directories_and_oversized_files() {
         panic!("unexpected abort");
     };
     assert!(!ok && text.contains(".thread"), "{text}");
+}
+
+#[test]
+fn attach_disabled_by_default_and_confined_to_host_roots() {
+    let lb = small_vault();
+    let allowed = TempDir::new("attach-allowed");
+    let secret = TempDir::new("attach-secret");
+    let ok_file = allowed.path().join("chart.png");
+    let secret_file = secret.path().join("ssh_key.pem");
+    std::fs::write(&ok_file, b"\x89PNG\r\n\x1a\nok").unwrap();
+    std::fs::write(&secret_file, b"PRIVATE KEY").unwrap();
+
+    // 1. Default Mcp (no host_roots) hides `attach` from schemas and refuses calls.
+    let mut default_mcp = Mcp::new(lb.clone(), Scope::new("/home/"));
+    assert!(default_mcp.schemas().iter().all(|s| s.name != "attach"));
+    assert_eq!(
+        wants(&default_mcp, "attach", json!({"local_path": ok_file.to_str().unwrap(), "folder": "/elsewhere"})),
+        None
+    );
+    let Outcome::Done { text, ok } =
+        default_mcp.call("attach", &json!({"local_path": ok_file.to_str().unwrap()}))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok && text.contains("not enabled"), "{text}");
+
+    // 2. With host_roots configured, `attach` appears in schemas/tools/list.
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"))
+        .with_host_roots(vec![allowed.path().to_path_buf()]);
+    assert!(mcp.schemas().iter().any(|s| s.name == "attach"));
+
+    // Path outside allowed root is refused.
+    let Outcome::Done { text, ok } =
+        mcp.call("attach", &json!({"local_path": secret_file.to_str().unwrap()}))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok && text.contains("outside the allowed host roots"), "{text}");
+    assert!(lb.get_by_path("/home/imports/ssh_key.pem").is_err());
+
+    // Relative `..` traversal escaping allowed root is refused.
+    let secret_name = secret.path().file_name().unwrap().to_str().unwrap();
+    let traversal = format!("../{secret_name}/ssh_key.pem");
+    let Outcome::Done { text, ok } = mcp.call("attach", &json!({"local_path": traversal})) else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok && text.contains("outside the allowed host roots"), "{text}");
+
+    // Symlink inside allowed root pointing outside allowed root is refused.
+    #[cfg(unix)]
+    {
+        let escape_link = allowed.path().join("escape.pem");
+        std::os::unix::fs::symlink(&secret_file, &escape_link).unwrap();
+        let Outcome::Done { text, ok } =
+            mcp.call("attach", &json!({"local_path": escape_link.to_str().unwrap()}))
+        else {
+            panic!("unexpected abort");
+        };
+        assert!(!ok && text.contains("outside the allowed host roots"), "{text}");
+        assert!(lb.get_by_path("/home/imports/escape.pem").is_err());
+    }
+
+    // File inside allowed root succeeds.
+    let Outcome::Done { text, ok } =
+        mcp.call("attach", &json!({"local_path": ok_file.to_str().unwrap()}))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(ok && text.starts_with("attached /home/imports/chart.png (lb://"), "{text}");
+
+    // `without_attach` disables it again.
+    let mut disabled = mcp.without_attach();
+    assert!(disabled.schemas().iter().all(|s| s.name != "attach"));
+    let Outcome::Done { ok, .. } =
+        disabled.call("attach", &json!({"local_path": ok_file.to_str().unwrap()}))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok);
+}
+
+#[test]
+fn read_only_handle_with_rejects_write_tools_before_dispatch() {
+    let lb = small_vault();
+    let tmp = TempDir::new("ro-dispatch");
+    let local = tmp.path().join("pic.png");
+    std::fs::write(&local, b"\x89PNG\r\n\x1a\nro").unwrap();
+
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"))
+        .with_host_roots(vec![tmp.path().to_path_buf()]);
+    let ro = Some(lb_thread::allowed_read_only as fn(&str, &Value) -> bool);
+
+    for (name, args) in [
+        ("create", json!({"path": "/home/ro_evil.md", "text": "pwn"})),
+        ("edit", json!({"path": "/home/todo.md", "old": "milk", "new": "pwn"})),
+        ("move", json!({"path": "/home/todo.md", "to": "/home/moved.md"})),
+        ("delete", json!({"path": "/home/todo.md"})),
+        ("attach", json!({"local_path": local.to_str().unwrap()})),
+        ("request_access", json!({"path": "/elsewhere", "reason": "r", "write": true})),
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        let reply = mcp.handle_with(&req, ro).unwrap();
+        assert!(
+            reply.get("error").is_some(),
+            "expected JSON-RPC error for read-only {name}, got {reply}"
+        );
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+
+    // Vault and `asked` state must be completely untouched.
+    assert!(lb.get_by_path("/home/ro_evil.md").is_err());
+    assert!(lb.get_by_path("/home/imports/pic.png").is_err());
+    assert!(lb.get_by_path("/home/todo.md").is_ok());
+    assert!(mcp.asked().is_none());
+
+    // Read-only tools still succeed through `handle_with`.
+    let read_req = json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "tools/call",
+        "params": { "name": "read", "arguments": { "path": "/home/todo.md" } }
+    });
+    let reply = mcp.handle_with(&read_req, ro).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+}
+
+#[test]
+fn strip_local_file_scheme_handles_windows_fragments_lines_and_remote_hosts() {
+    use super::tools::strip_local_file_scheme;
+
+    assert_eq!(
+        strip_local_file_scheme("FILE:///tmp/a%20b.png#L10-L20").as_deref(),
+        Some("/tmp/a b.png")
+    );
+    assert_eq!(
+        strip_local_file_scheme("file://LOCALHOST/tmp/chart.png:42:7").as_deref(),
+        Some("/tmp/chart.png")
+    );
+    assert_eq!(
+        strip_local_file_scheme("file:///C:/Users/alice/plot.png#L5").as_deref(),
+        Some("C:/Users/alice/plot.png")
+    );
+    assert_eq!(
+        strip_local_file_scheme(r"C:\Users\alice\plot.png:10-20").as_deref(),
+        Some(r"C:\Users\alice\plot.png")
+    );
+    assert_eq!(strip_local_file_scheme("file://evil.com/share/a.png"), None);
+    assert_eq!(strip_local_file_scheme("日本語.md").as_deref(), Some("日本語.md"));
+}
+
+#[test]
+fn shared_search_index_is_reused_across_mcp_snapshots() {
+    let lb = small_vault();
+    let mut first = Tools::new(lb.clone(), Scope::new("/home/"));
+    let (hits1, ok1) = call(&mut first, "search", json!({"query": "milk"}));
+    assert!(ok1 && hits1.contains("/home/todo.md"), "{hits1}");
+    assert_eq!(first.search_index_rebuilds(), 1);
+
+    // A fresh snapshot on the same vault and scope reuses the warm shared index with 0 rebuilds.
+    let mut second = Tools::new(lb.clone(), Scope::new("/home/"));
+    let (hits2, ok2) = call(&mut second, "search", json!({"query": "milk"}));
+    assert!(ok2 && hits2.contains("/home/todo.md"), "{hits2}");
+    assert_eq!(second.search_index_rebuilds(), 1);
+
+    // Writes via one snapshot are immediately visible to another snapshot via the shared index.
+    assert!(call(&mut first, "create", json!({"path": "/home/shared_note.md", "text": "kumquat"})).1);
+    let (hits3, ok3) = call(&mut second, "search", json!({"query": "kumquat"}));
+    assert!(ok3 && hits3.contains("/home/shared_note.md"), "{hits3}");
+    assert_eq!(second.search_index_rebuilds(), 1);
 }

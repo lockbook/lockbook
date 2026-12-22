@@ -76,6 +76,25 @@ impl Mcp {
         self
     }
 
+    /// Confines host-filesystem `attach` reads to `roots`. By default no host
+    /// roots are configured, which excludes `attach` from `schemas()` and
+    /// refuses any `attach` call.
+    pub fn with_host_roots(mut self, roots: Vec<std::path::PathBuf>) -> Self {
+        self.tools.set_host_roots(roots);
+        self
+    }
+
+    /// Explicitly disables `attach` by clearing all allowed host roots.
+    pub fn without_attach(mut self) -> Self {
+        self.tools.set_host_roots(Vec::new());
+        self
+    }
+
+    /// Updates the allowed host roots for `attach`.
+    pub fn set_host_roots(&mut self, roots: Vec<std::path::PathBuf>) {
+        self.tools.set_host_roots(roots);
+    }
+
     pub fn scope(&self) -> &Scope {
         self.tools.scope()
     }
@@ -129,6 +148,9 @@ impl Mcp {
 
     pub fn schemas(&self) -> Vec<ToolSchema> {
         let mut schemas = tools::schemas();
+        if !self.tools.attach_enabled() {
+            schemas.retain(|s| s.name != "attach");
+        }
         schemas.push(schema(
             "request_access",
             "Request access to a folder or note outside the folders you can work in, or write access to one you can only read. You don't need this before every call: calling a tool on a path outside your folders prompts the user automatically. Use it to ask in advance and give your reason. The user may take a while to answer, so after calling it, end your turn and wait.",
@@ -217,7 +239,7 @@ impl Mcp {
             "initialize" => Ok(self.initialize(params, read_only.is_some())),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.listed(read_only) })),
-            "tools/call" => self.called(params),
+            "tools/call" => self.called(params, read_only),
             other => Err((METHOD_NOT_FOUND, format!("no method named {other}"))),
         };
         Some(match result {
@@ -288,11 +310,19 @@ impl Mcp {
             .collect()
     }
 
-    fn called(&mut self, params: &Value) -> Result<Value, (i64, String)> {
+    fn called(&mut self, params: &Value, read_only: ReadOnly) -> Result<Value, (i64, String)> {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return Err((INVALID_PARAMS, "tools/call needs a name".into()));
         };
         let args = params.get("arguments").unwrap_or(&Value::Null);
+        if let Some(allowed) = read_only {
+            if !allowed(name, args) {
+                return Err((
+                    INVALID_PARAMS,
+                    format!("{name} is not allowed on a read-only connection"),
+                ));
+            }
+        }
         let result = if self.scope() == &Scope::default() {
             Outcome::err("The Lockbook workspace no longer has access to this folder.")
         } else {

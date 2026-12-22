@@ -192,7 +192,7 @@ fn scan_artifacts_filtered(
     }
 
     let session_cwd = buffer
-        .session()
+        .latest_session()
         .filter(|s| s.harness != "lockbook" && !s.cwd.trim().is_empty())
         .map(|s| PathBuf::from(s.cwd));
     let effective_cwd: Option<PathBuf> = cwd
@@ -224,7 +224,7 @@ fn scan_artifacts_filtered(
         .collect();
 
     let mut candidates: Vec<ArtifactCandidate> = Vec::new();
-    let mut index_by_key: HashMap<(String, Uuid), usize> = HashMap::new();
+    let mut index_by_path: HashMap<String, usize> = HashMap::new();
     let mut hash_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
     let mut git_tracked_cache: HashMap<PathBuf, bool> = HashMap::new();
     let mut git_root_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
@@ -246,8 +246,9 @@ fn scan_artifacts_filtered(
                 continue;
             };
             let norm_str = path_to_normalized_string(&local_path);
-            let key = (norm_str.clone(), *turn);
-            if let Some(&existing_idx) = index_by_key.get(&key) {
+            if let Some(&existing_idx) = index_by_path.get(&norm_str) {
+                // Keep the most recent turn that referenced this path, and preserve embed status.
+                candidates[existing_idx].turn = *turn;
                 if link.is_embed {
                     candidates[existing_idx].is_embed = true;
                 }
@@ -282,11 +283,10 @@ fn scan_artifacts_filtered(
                 false
             };
 
-            let matched_artifact = find_matching_artifact(
+            let matched_artifact = find_latest_artifact(
                 &active_artifacts,
                 &local_path,
                 rel_path.as_deref(),
-                Some(*turn),
             );
             let (already_imported, updated_since_import) = match matched_artifact {
                 None => (false, false),
@@ -311,7 +311,7 @@ fn scan_artifacts_filtered(
             };
 
             let idx = candidates.len();
-            index_by_key.insert(key, idx);
+            index_by_path.insert(norm_str, idx);
             candidates.push(ArtifactCandidate {
                 local_path,
                 rel_path,
@@ -349,27 +349,41 @@ pub async fn import_artifact_as<S: Server, D: LocalDocuments>(
     turn: Option<Uuid>, policy: ConflictPolicy,
 ) -> Result<(ImportOutcome, Option<Line>), Error> {
     let normalized = normalize_path(local_path);
-    let meta = std::fs::metadata(&normalized)?;
-    if !meta.is_file() {
-        return Err(Error::Thread(format!("{} is not a regular file", normalized.display())));
-    }
-    if meta.len() > MAX_ARTIFACT_BYTES {
-        return Err(Error::Thread(format!(
-            "{} is {} bytes, which exceeds the {} MiB artifact limit",
-            normalized.display(),
-            meta.len(),
-            MAX_ARTIFACT_BYTES / (1024 * 1024),
-        )));
-    }
-    let bytes = std::fs::read(&normalized)?;
-    if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
-        return Err(Error::Thread(format!(
-            "{} is {} bytes, which exceeds the {} MiB artifact limit",
-            normalized.display(),
-            bytes.len(),
-            MAX_ARTIFACT_BYTES / (1024 * 1024),
-        )));
-    }
+    let read_path = normalized.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, Error> {
+        use std::io::Read as _;
+
+        let meta = std::fs::metadata(&read_path)?;
+        if !meta.is_file() {
+            return Err(Error::Thread(format!("{} is not a regular file", read_path.display())));
+        }
+        if meta.len() > MAX_ARTIFACT_BYTES {
+            return Err(Error::Thread(format!(
+                "{} is {} bytes, which exceeds the {} MiB artifact limit",
+                read_path.display(),
+                meta.len(),
+                MAX_ARTIFACT_BYTES / (1024 * 1024),
+            )));
+        }
+        let file = std::fs::File::open(&read_path)?;
+        let fmeta = file.metadata()?;
+        if !fmeta.is_file() {
+            return Err(Error::Thread(format!("{} is not a regular file", read_path.display())));
+        }
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        file.take(MAX_ARTIFACT_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
+            return Err(Error::Thread(format!(
+                "{} is {} bytes, which exceeds the {} MiB artifact limit",
+                read_path.display(),
+                bytes.len(),
+                MAX_ARTIFACT_BYTES / (1024 * 1024),
+            )));
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|err| Error::Thread(format!("artifact read task failed: {err}")))??;
 
     let path_str = path_to_normalized_string(&normalized);
     let file_name = normalized
@@ -460,10 +474,18 @@ pub async fn import_artifact_bytes_as<S: Server, D: LocalDocuments>(
     }
 
     // 2. Existing artifact for the same path with a different SHA-256 (in-place edit):
-    //    verify CAS against the last recorded SHA-256 for that `file_id`.
+    //    verify CAS against the last recorded SHA-256 for that `file_id`, unless another distinct
+    //    path's latest active binding also shares `prev_id` (in which case overwriting in place
+    //    would silently corrupt that other artifact, so fall through to Step 3).
     if let Some(prev) =
         find_latest_live_artifact(lb, &active_artifacts, Path::new(&path_str), rel_owned.as_deref())
             .await
+        && !is_file_id_shared_with_other_path(
+            &active_artifacts,
+            prev.file_id,
+            Path::new(&path_str),
+            rel_owned.as_deref(),
+        )
     {
         let prev_id = prev.file_id;
         let (old_hmac, current_bytes) = lb.read_document_with_hmac(prev_id).await?;
@@ -787,21 +809,25 @@ async fn find_latest_live_artifact<'a, S: Server, D: LocalDocuments>(
     None
 }
 
-fn find_matching_artifact<'a>(
-    artifacts: &'a [Artifact<'a>], local_path: &Path, rel_path: Option<&str>, turn: Option<Uuid>,
+fn find_latest_artifact<'a>(
+    artifacts: &'a [Artifact<'a>], local_path: &Path, rel_path: Option<&str>,
 ) -> Option<&'a Artifact<'a>> {
-    if let Some(t) = turn
-        && let Some(found) = artifacts
-            .iter()
-            .rev()
-            .find(|a| a.turn == Some(t) && artifact_matches_path(a, local_path, rel_path))
-    {
-        return Some(found);
-    }
     artifacts
         .iter()
         .rev()
         .find(|a| artifact_matches_path(a, local_path, rel_path))
+}
+
+fn is_file_id_shared_with_other_path(
+    artifacts: &[Artifact<'_>], file_id: Uuid, local_path: &Path, rel_path: Option<&str>,
+) -> bool {
+    let mut latest_by_path: HashMap<String, &Artifact<'_>> = HashMap::new();
+    for art in artifacts {
+        latest_by_path.insert(normalize_path_str(art.path), art);
+    }
+    latest_by_path.values().any(|art| {
+        art.file_id == file_id && !artifact_matches_path(art, local_path, rel_path)
+    })
 }
 
 fn artifact_matches_path(art: &Artifact<'_>, local_path: &Path, rel_path: Option<&str>) -> bool {
@@ -1064,7 +1090,9 @@ fn resolve_local_target(raw_target: &str, cwd: Option<&Path>) -> Option<PathBuf>
 
     // Tilde home path (`~/...`).
     if let Some(rest) = stripped.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)?;
         return Some(normalize_path(&home.join(rest)));
     }
 
@@ -1094,18 +1122,21 @@ fn resolve_local_target(raw_target: &str, cwd: Option<&Path>) -> Option<PathBuf>
 }
 
 fn strip_file_scheme(url: &str) -> Option<&str> {
-    if url.len() < 7 || !url[..7].eq_ignore_ascii_case("file://") {
+    if !url.get(..7)?.eq_ignore_ascii_case("file://") {
         return None;
     }
     let rest = &url[7..];
-    if let Some(after_local) = rest
-        .strip_prefix("localhost/")
-        .or_else(|| rest.strip_prefix("LOCALHOST/"))
+    if rest
+        .get(..10)
+        .is_some_and(|h| h.eq_ignore_ascii_case("localhost/"))
     {
         // Keep the leading `/` so `file://localhost/tmp/a.png` -> `/tmp/a.png`.
-        Some(&rest[rest.len() - after_local.len() - 1..])
-    } else {
+        return Some(&rest[9..]);
+    }
+    if rest.starts_with('/') || is_windows_drive_path(rest) {
         Some(rest)
+    } else {
+        None
     }
 }
 
@@ -1183,19 +1214,27 @@ fn strip_colon_line_anchor(path: &str) -> &str {
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+    let mut comps: Vec<Component<'_>> = Vec::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
+            Component::ParentDir => match comps.last() {
+                Some(Component::Normal(_)) => {
+                    comps.pop();
                 }
-            }
-            other => out.push(other.as_os_str()),
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    // Drop `..` above root (e.g. `/../a` -> `/a`).
+                }
+                Some(Component::ParentDir) | None => {
+                    // Preserve leading `..` on relative paths (e.g. `../../a`).
+                    comps.push(Component::ParentDir);
+                }
+                Some(Component::CurDir) => unreachable!(),
+            },
+            other => comps.push(other),
         }
     }
-    out
+    comps.into_iter().collect()
 }
 
 fn path_to_normalized_string(path: &Path) -> String {
@@ -1360,5 +1399,48 @@ mod tests {
         assert_eq!(resolve_local_target("https://example.com/a.png", Some(cwd)), None);
         assert_eq!(resolve_local_target("lb://1234", Some(cwd)), None);
         assert_eq!(resolve_local_target("#heading", Some(cwd)), None);
+    }
+
+    #[test]
+    fn strip_file_scheme_handles_multibyte_utf8_and_rejects_remote_authorities() {
+        // Multi-byte UTF-8 filenames straddling byte offset 7 must never panic.
+        assert_eq!(strip_file_scheme("日本語.md"), None);
+        assert_eq!(strip_file_scheme("📊📈.png"), None);
+        assert_eq!(strip_file_scheme("ab日本語"), None);
+
+        // Non-local authorities must be rejected.
+        assert_eq!(strip_file_scheme("file://evil.com/share/a.png"), None);
+        assert_eq!(strip_file_scheme("file://-flag/a.png"), None);
+
+        // Local file URLs (case-insensitive scheme and localhost) are accepted.
+        assert_eq!(strip_file_scheme("FILE:///tmp/日本語.md"), Some("/tmp/日本語.md"));
+        assert_eq!(strip_file_scheme("file://LOCALHOST/tmp/📊📈.png"), Some("/tmp/📊📈.png"));
+        assert_eq!(strip_file_scheme("file:///C:/Users/a.png"), Some("/C:/Users/a.png"));
+        assert_eq!(strip_file_scheme("file://C:/Users/a.png"), Some("C:/Users/a.png"));
+
+        let links = extract_markdown_links("See [doc](日本語.md) and ![plot](📊📈.png)");
+        assert_eq!(links.len(), 2);
+        let cwd = Path::new("/repo");
+        // Calling resolve_local_target on multi-byte links must not panic.
+        let _ = resolve_local_target(&links[0].target, Some(cwd));
+        let _ = resolve_local_target(&links[1].target, Some(cwd));
+        assert_eq!(
+            resolve_local_target("./日本語.md", Some(cwd)),
+            Some(PathBuf::from("/repo/日本語.md"))
+        );
+        assert_eq!(
+            resolve_local_target("./📊📈.png", Some(cwd)),
+            Some(PathBuf::from("/repo/📊📈.png"))
+        );
+    }
+
+    #[test]
+    fn normalize_path_preserves_relative_parents_and_clamps_at_root() {
+        assert_eq!(normalize_path(Path::new("/../a/b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(normalize_path(Path::new("/../../x")), PathBuf::from("/x"));
+        assert_eq!(normalize_path(Path::new("../../a/b/../c")), PathBuf::from("../../a/c"));
+        assert_eq!(normalize_path(Path::new("a/../../b")), PathBuf::from("../b"));
+        assert_eq!(normalize_path(Path::new("/a/./b")), PathBuf::from("/a/b"));
+        assert_eq!(normalize_path(Path::new("/")), PathBuf::from("/"));
     }
 }

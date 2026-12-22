@@ -52,6 +52,51 @@ macro_rules! async_on_wasm {
     };
 }
 
+/// Hard size cap for local image files loaded from host disk (32 MiB).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_LOCAL_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Safely reads a local image file from host disk, rejecting directories, FIFOs,
+/// sockets, device nodes (`/dev/zero`), and files larger than [`MAX_LOCAL_IMAGE_BYTES`]
+/// both before and after bounded reading.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_local_image_bounded(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("refused to read non-regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err(format!(
+            "local image {} exceeds {} MiB limit",
+            path.display(),
+            MAX_LOCAL_IMAGE_BYTES / (1024 * 1024),
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if !fmeta.is_file() {
+        return Err(format!("refused to read non-regular file: {}", path.display()));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_LOCAL_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
+        return Err(format!(
+            "local image {} exceeds {} MiB limit",
+            path.display(),
+            MAX_LOCAL_IMAGE_BYTES / (1024 * 1024),
+        ));
+    }
+    Ok(bytes)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ImageState {
     #[default]
@@ -342,7 +387,7 @@ impl ImageCache {
                         (bytes, is_svg)
                     }
                     ImageKey::LocalFile(path) => {
-                        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                        let bytes = read_local_image_bounded(path)?;
                         let is_svg = path
                             .extension()
                             .and_then(|e| e.to_str())
@@ -470,8 +515,7 @@ impl ImageCache {
                             return Err("local files are unavailable on this platform".into());
                         };
                         #[cfg(not(target_arch = "wasm32"))]
-                        let bytes = std::fs::read(path)
-                            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                        let bytes = read_local_image_bounded(path)?;
                         let is_svg = path
                             .extension()
                             .and_then(|e| e.to_str())
@@ -1037,5 +1081,42 @@ mod tests {
         assert!(!bytes_look_like_svg(b"\xFF\xD8\xFF"));
         assert!(!bytes_look_like_svg(b""));
         assert!(!bytes_look_like_svg(b"<html><svg/></html>"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_image_read_rejects_non_regular_and_oversized_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lb_img_cache_caps_{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small = dir.join("ok.png");
+        std::fs::write(&small, b"\x89PNG\r\n\x1a\nok").unwrap();
+        assert_eq!(super::read_local_image_bounded(&small).unwrap(), b"\x89PNG\r\n\x1a\nok");
+
+        // Directory is rejected.
+        let dir_err = super::read_local_image_bounded(&dir).unwrap_err();
+        assert!(dir_err.contains("non-regular"), "{dir_err}");
+
+        // Oversized sparse image (> 32 MiB) is rejected.
+        let huge = dir.join("huge.png");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(super::MAX_LOCAL_IMAGE_BYTES + 1).unwrap();
+        drop(f);
+        let huge_err = super::read_local_image_bounded(&huge).unwrap_err();
+        assert!(huge_err.contains("exceeds"), "{huge_err}");
+
+        // Character device (/dev/zero on Unix) is rejected immediately without hanging.
+        #[cfg(unix)]
+        {
+            let dev_err = super::read_local_image_bounded(std::path::Path::new("/dev/zero"))
+                .unwrap_err();
+            assert!(dev_err.contains("non-regular"), "{dev_err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
