@@ -54,6 +54,7 @@ struct CreateFileSheet: View {
         @State private var headerHeight: CGFloat = 0
         @State private var stageHeight: CGFloat = 0
         @State private var footerHeight: CGFloat = 0
+        @State private var sheetWidth: CGFloat? = nil
     #endif
     @FocusState private var nameFocused: Bool
 
@@ -91,6 +92,9 @@ struct CreateFileSheet: View {
 
             gap(Self.barGap)
         }
+        #if os(iOS)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sheetWidth = $0 }
+        #endif
         .onAppear {
             if let renameTarget, let parent = filesModel.idsToFiles[renameTarget.parent] {
                 location = parent.isRoot ? .root : .custom(parent)
@@ -122,7 +126,7 @@ struct CreateFileSheet: View {
             }
         }
         #if os(iOS)
-            .frame(idealWidth: wide ? Self.wideWidth : Self.compactWidth, maxWidth: wide ? Self.wideWidth : nil)
+            .frame(idealWidth: Self.wideWidth, maxWidth: Self.wideWidth)
             .presentationDetents([.height(headerHeight + stageHeight + footerHeight + Self.gaps)])
             .presentationSizing(.fitted)
         #else
@@ -170,11 +174,15 @@ struct CreateFileSheet: View {
     }
 
     private static let wideWidth: CGFloat = 620
-    private static let compactWidth: CGFloat = 380
+    private static let wideThreshold: CGFloat = 500
 
     private var wide: Bool {
         #if os(iOS)
-            horizontalSizeClass == .regular
+            if let sheetWidth {
+                sheetWidth >= Self.wideThreshold
+            } else {
+                horizontalSizeClass == .regular
+            }
         #else
             true
         #endif
