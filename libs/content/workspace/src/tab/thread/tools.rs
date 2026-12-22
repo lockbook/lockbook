@@ -7,36 +7,97 @@ use image::{DynamicImage, ImageFormat};
 use lb_chat::{Call, Media, PDF, ToolOutcome, ToolSchema, Tools};
 use lb_rs::Uuid;
 use lb_rs::blocking::Lb;
+use lb_rs::model::thread::{Body, Buffer};
+use lb_thread::{Access, Serve, Serving, Wanted};
 use resvg::{tiny_skia, usvg};
 use serde_json::Value;
 
-use crate::mcp::{Mcp, Outcome, ThreadMcp};
+use crate::mcp::{Grant, Mcp, Outcome, Scope, Wants};
 
 const PDF_MAX: usize = 8 * 1024 * 1024;
 const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
 
 #[derive(Clone)]
 pub struct ThreadTools {
-    inner: Arc<Mutex<ThreadMcp>>,
+    lb: Lb,
+    thread: Uuid,
+    mcp: Arc<Mutex<Mcp>>,
 }
 
 impl ThreadTools {
     pub fn new(lb: Lb, thread: Uuid) -> Self {
-        Self { inner: Arc::new(Mutex::new(ThreadMcp::new(lb, thread, false))) }
+        let mcp = Arc::new(Mutex::new(Mcp::new(lb.clone(), Scope::default()).with_thread(thread)));
+        Self { lb, thread, mcp }
     }
 
-    fn lock(&self) -> MutexGuard<'_, ThreadMcp> {
-        self.inner
+    pub fn mcp(&self) -> MutexGuard<'_, Mcp> {
+        self.mcp
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn serve(&self, message: &Value) -> Option<Value> {
-        self.lock().handle(message)
+    pub(super) fn into_serve(self) -> Serve {
+        let direct = self.clone();
+        Serve::with(direct).with_http(move |read_only| {
+            let tools = self.clone();
+            crate::mcp::http::listen(move |message| tools.serve_http(message, read_only))
+        })
     }
 
-    fn rescope(&self, working_dir: &str) {
-        self.lock().rescope_to(working_dir);
+    pub fn serve(&self, message: &Value) -> Option<Value> {
+        self.scoped().handle(message)
+    }
+
+    pub fn serve_http(&self, message: &Value, read_only: bool) -> Option<Value> {
+        self.scoped()
+            .handle_with(message, read_only.then_some(lb_thread::allowed_read_only))
+    }
+
+    pub fn wants(&self, message: &Value) -> Option<Wants> {
+        self.scoped().wants(message)
+    }
+
+    // Refresh and dispatch under the same lock. A deleted or inaccessible
+    // thread must never keep the previous request's scope.
+    fn scoped(&self) -> MutexGuard<'_, Mcp> {
+        let mut mcp = self.mcp();
+        let scope = self
+            .lb
+            .get_file_by_id(self.thread)
+            .and_then(|file| self.lb.get_path_by_id(file.parent))
+            .map(|folder| self.scope(&folder))
+            .unwrap_or_default();
+        if scope.working_dir().is_some() {
+            mcp.rescope(scope);
+        } else {
+            *mcp = Mcp::new(self.lb.clone(), Scope::default()).with_thread(self.thread);
+        }
+        mcp
+    }
+
+    fn scope(&self, working_dir: &str) -> Scope {
+        if self.lb.get_path_by_id(self.thread).is_err() {
+            return Scope::default();
+        }
+        self.grants()
+            .iter()
+            .fold(Scope::new(working_dir), Scope::with_grant)
+    }
+
+    fn grants(&self) -> Vec<Grant> {
+        let (Ok(account), Ok(bytes)) = (self.lb.get_account(), self.lb.read_document(self.thread))
+        else {
+            return Vec::new();
+        };
+        let by = account.username.clone();
+        let thread = Buffer::new(&bytes);
+        let granted = thread.lines().filter_map(|line| match &line.body {
+            Body::Grant { path, write } if line.by == by => {
+                Some(Grant { path: path.clone(), write: *write })
+            }
+            _ => None,
+        });
+        granted.collect()
     }
 
     fn look(&self, path: &str) -> Result<String, String> {
@@ -49,7 +110,7 @@ impl ThreadTools {
     }
 
     fn pdf(&self, path: &str) -> Result<Vec<u8>, String> {
-        let bytes = self.lock().mcp_mut().bytes(path)?;
+        let bytes = self.mcp().bytes(path)?;
         if bytes.len() > PDF_MAX {
             let mb = bytes.len() / (1024 * 1024);
             return Err(format!("{path} is {mb} MB, too large to show"));
@@ -58,7 +119,7 @@ impl ThreadTools {
     }
 
     fn pixels(&self, path: &str) -> Result<DynamicImage, String> {
-        let bytes = self.lock().mcp_mut().bytes(path)?;
+        let bytes = self.mcp().bytes(path)?;
         let unreadable = || format!("{path} could not be read as a picture");
         if !path.to_lowercase().ends_with(".svg") {
             return image::load_from_memory(&bytes).map_err(|_| unreadable());
@@ -77,9 +138,20 @@ impl ThreadTools {
     }
 }
 
+impl Serving for ThreadTools {
+    fn handle(&self, message: Value) -> Option<Value> {
+        self.serve(&message)
+    }
+
+    fn wants(&self, message: &Value) -> Option<Wanted> {
+        ThreadTools::wants(self, message).map(wanted)
+    }
+}
+
 impl Tools for ThreadTools {
     fn schemas(&self) -> Vec<ToolSchema> {
-        Mcp::schemas()
+        self.mcp()
+            .schemas()
             .into_iter()
             .map(|s| ToolSchema {
                 name: s.name,
@@ -90,7 +162,7 @@ impl Tools for ThreadTools {
     }
 
     fn prepare(&mut self, working_dir: &str) {
-        self.rescope(working_dir);
+        self.mcp().rescope(self.scope(working_dir));
     }
 
     fn call(&mut self, call: &Call) -> ToolOutcome {
@@ -101,15 +173,23 @@ impl Tools for ThreadTools {
                 Err(text) => ToolOutcome::err(text),
             };
         }
-        match self.lock().mcp_mut().call(&call.name, &call.args) {
+        match self.mcp().call(&call.name, &call.args) {
             Outcome::Done { text, ok } => ToolOutcome::Done { text, ok },
             Outcome::Abort { text } => ToolOutcome::Abort { text },
         }
     }
 
+    fn wants(&mut self, call: &Call) -> Option<Wanted> {
+        self.mcp().wants_call(&call.name, &call.args).map(wanted)
+    }
+
     fn instructions(&mut self, working_dir: &str) -> Vec<(String, String)> {
-        self.rescope(working_dir);
-        self.lock().mcp().guidance()
+        self.prepare(working_dir);
+        self.mcp().guidance()
+    }
+
+    fn thread(&mut self) -> Option<String> {
+        self.mcp().whereabouts()
     }
 
     fn media(&mut self, path: &str) -> Option<Media> {
@@ -135,6 +215,14 @@ impl Tools for ThreadTools {
         };
         Some(Media { mime: mime.into(), data: STANDARD.encode(bytes.into_inner()) })
     }
+}
+
+fn wanted(wants: Wants) -> Wanted {
+    let access = |grants: Vec<Grant>| {
+        let to = |Grant { path, write }| Access { path, write };
+        grants.into_iter().map(to).collect()
+    };
+    Wanted { asks: wants.asks, grants: access(wants.grants), folders: access(wants.folders) }
 }
 
 fn is_pdf(path: &str) -> bool {
@@ -166,7 +254,85 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_does_not_exist_to_its_own_tools_and_other_threads_do() {
+    fn the_agent_is_told_which_thread_it_is_in_and_knows_it_by_its_link() {
+        let lb = test_lb();
+        let id = lb.create_at_path("/home/talk.thread").unwrap().id;
+        let mut tools = ThreadTools::new(lb.clone(), id);
+        tools.prepare("/home/");
+        assert!(tools.schemas().iter().all(|s| s.name != "current_thread"));
+        let told = |tools: &ThreadTools| {
+            let hello = json!({"id": 0, "method": "initialize", "params": {}});
+            let reply = tools.serve(&hello).unwrap();
+            reply["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let link = format!("lb://{id}");
+        let said = told(&tools);
+        assert!(said.contains("the Lockbook thread /home/talk.thread.") && said.contains(&link));
+        assert_eq!(tools.thread(), tools.mcp().whereabouts());
+        assert!(tools.thread().unwrap().contains(&link));
+
+        lb.rename_file(&id, "renamed.thread").unwrap();
+        assert!(told(&tools).contains("the Lockbook thread /home/renamed.thread."));
+        let moved = json!({"path": link, "to": "/home/talks/renamed.thread"});
+        assert!(done(call(&mut tools, "move", moved)).1);
+        assert_eq!(lb.get_path_by_id(id).unwrap(), "/home/talks/renamed.thread");
+        assert!(done(call(&mut tools, "read", json!({"path": link}))).1);
+    }
+
+    #[test]
+    fn read_only_mcp_limits_advertised_tools() {
+        let lb = test_lb();
+        let thread = lb.create_at_path("/home/talk.thread").unwrap();
+        let tools = ThreadTools::new(lb.clone(), thread.id);
+        let rpc = |method: &str, params: Value, read_only: bool| {
+            let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            tools.serve_http(&request, read_only).unwrap()["result"].clone()
+        };
+        let hello = rpc("initialize", json!({}), true);
+        assert!(
+            hello["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("read only")
+        );
+        let list = rpc("tools/list", json!({}), true);
+        let names: Vec<_> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["search", "read", "list", "request_access"]);
+    }
+
+    #[test]
+    fn mcp_drops_previous_scope_when_the_thread_is_deleted() {
+        let lb = test_lb();
+        let thread = lb.create_at_path("/home/talk.thread").unwrap();
+        write(&lb, "/home/n.md", "n");
+        let tools = ThreadTools::new(lb.clone(), thread.id);
+        let read = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "read", "arguments": {"path": "/home/n.md"},
+        }});
+        assert_eq!(tools.serve_http(&read, false).unwrap()["result"]["isError"], false);
+        tools
+            .mcp()
+            .grant(Grant { path: "/other/".into(), write: true });
+        lb.delete_file(&thread.id).unwrap();
+        assert_eq!(tools.serve_http(&read, false).unwrap()["result"]["isError"], true);
+        assert!(tools.mcp().scope().writable_paths().is_empty());
+        let ask = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "request_access", "arguments": {"path": "/home/", "reason": "test"},
+        }});
+        assert_eq!(tools.serve_http(&ask, false).unwrap()["result"]["isError"], true);
+        assert!(tools.mcp().asked().is_none());
+    }
+
+    #[test]
+    fn a_thread_is_a_file_its_agent_can_read_and_move_but_not_change() {
         let lb = test_lb();
         let mut said = Buffer::default();
         said.push(Line {
@@ -192,45 +358,32 @@ mod tests {
         let mut tools = ThreadTools::new(lb.clone(), own.id);
         tools.prepare("/home/");
 
-        assert_eq!(done(call(&mut tools, "list", json!({}))).0, "other.thread\ntodo.md");
+        let listed = "other.thread\ntalk.thread\ntodo.md";
+        assert_eq!(done(call(&mut tools, "list", json!({}))).0, listed);
         let (hits, _) = done(call(&mut tools, "search", json!({"query": "zebra"})));
         assert_eq!(hits, "/home/todo.md\n  zebra crossing");
-        assert_eq!(done(call(&mut tools, "search", json!({"query": "talk"}))).0, "no matches");
-        let (text, ok) = done(call(&mut tools, "read", json!({"path": "/home/other.thread"})));
-        assert!(ok && text.contains("zebra crossing"), "{text}");
-
-        for (tool, args) in [
-            ("read", json!({"path": "/home/talk.thread"})),
-            ("list", json!({"path": "/home/talk.thread"})),
-            ("edit", json!({"path": "/home/talk.thread", "old": "zebra", "new": "horse"})),
-            ("move", json!({"path": "/home/talk.thread", "to": "/home/moved.thread"})),
-            ("delete", json!({"path": "/home/talk.thread"})),
-        ] {
-            let (text, ok) = done(call(&mut tools, tool, args));
-            assert!(!ok && text.ends_with("does not exist"), "{tool}: {text}");
+        for path in ["/home/talk.thread", "/home/other.thread"] {
+            let (text, ok) = done(call(&mut tools, "read", json!({ "path": path })));
+            assert!(ok && text.contains("zebra crossing"), "{text}");
+            let edit = json!({"path": path, "old": "zebra", "new": "horse"});
+            let (text, ok) = done(call(&mut tools, "edit", edit));
+            assert!(!ok && text.contains("a thread's contents can't be edited"), "{text}");
+            let unthreaded = json!({"path": path, "to": "/home/plain.md"});
+            let (text, ok) = done(call(&mut tools, "move", unthreaded));
+            assert!(!ok && text.contains("can't change a file's extension"), "{text}");
         }
-
-        let (text, ok) = done(call(&mut tools, "create", json!({"path": "/home/talk.thread"})));
-        assert!(!ok && text.contains("not yours to make"), "{text}");
+        let (text, ok) = done(call(&mut tools, "create", json!({"path": "/home/new.thread"})));
+        assert!(!ok && text.contains("you can't create a thread"), "{text}");
         let onto = json!({"path": "/home/todo.md", "to": "/home/new.thread"});
         let (text, ok) = done(call(&mut tools, "move", onto));
-        assert!(!ok && text.contains("not yours to make"), "{text}");
-        for (tool, args) in [
-            ("edit", json!({"path": "/home/other.thread", "old": "zebra", "new": "horse"})),
-            ("move", json!({"path": "/home/other.thread", "to": "/home/moved.md"})),
-            ("delete", json!({"path": "/home/other.thread"})),
-        ] {
-            let (text, ok) = done(call(&mut tools, tool, args));
-            assert!(!ok && text.contains("which you can only read"), "{tool}: {text}");
-        }
-        assert_eq!(lb.get_path_by_id(own.id).unwrap(), "/home/talk.thread");
+        assert!(!ok && text.contains("can't change a file's extension"), "{text}");
         assert_eq!(lb.read_document(own.id).unwrap(), transcript.as_bytes());
 
-        lb.rename_file(&own.id, "renamed.thread").unwrap();
-        tools.prepare("/home/");
-        assert_eq!(done(call(&mut tools, "list", json!({}))).0, "other.thread\ntodo.md");
-        let (text, ok) = done(call(&mut tools, "read", json!({"path": "/home/renamed.thread"})));
-        assert!(!ok && text.ends_with("does not exist"), "{text}");
+        let renamed = json!({"path": "/home/talk.thread", "to": "/home/zebras.thread"});
+        assert!(done(call(&mut tools, "move", renamed)).1);
+        assert_eq!(lb.get_path_by_id(own.id).unwrap(), "/home/zebras.thread");
+        assert!(done(call(&mut tools, "delete", json!({"path": "/home/other.thread"}))).1);
+        assert_eq!(done(call(&mut tools, "list", json!({}))).0, "todo.md\nzebras.thread");
     }
 
     #[test]

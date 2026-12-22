@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 
 import base64
+import http.client
 import json
 import os
 import re
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 import zlib
 
@@ -22,7 +23,7 @@ printing = threading.Lock()
 changed = threading.Condition()
 answers = {}
 records = {}
-mcp_state = {"proc": None, "lock": threading.Lock(), "next_id": 1}
+mcp_state = {"http": None, "lock": threading.Lock(), "next_id": 1}
 active = {"session": None, "cancel": threading.Event(), "stubborn": False}
 asked = {"next": 1000}
 
@@ -63,74 +64,59 @@ def save(record):
 
 def close_mcp():
     with mcp_state["lock"]:
-        proc = mcp_state["proc"]
-        mcp_state["proc"] = None
-        if proc is not None:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+        if mcp_state["http"] is not None:
+            mcp_state["http"].close()
+            mcp_state["http"] = None
 
 
 def start_mcp(servers):
     close_mcp()
     if not servers:
         return
-    spec = servers[0]
-    command = spec.get("command")
-    if not command:
-        return
-    args = spec.get("args", [])
-    proc = subprocess.Popen(
-        [command, *args],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
+    spec, = servers
+    assert spec["name"] == "lockbook" and spec["type"] == "http"
+    assert "command" not in spec and "args" not in spec
+    url = urllib.parse.urlsplit(spec["url"])
+    assert url.scheme == "http" and url.hostname == "127.0.0.1" and url.port
+    assert url.path == "/mcp" and not url.query
+    headers = {h["name"].lower(): h["value"] for h in spec["headers"]}
+    assert headers["authorization"].startswith("Bearer ")
+    headers["content-type"] = "application/json"
+    headers["accept"] = "application/json, text/event-stream"
     with mcp_state["lock"]:
-        mcp_state["proc"] = proc
+        mcp_state["http"] = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+        mcp_state["headers"] = headers
         mcp_state["next_id"] = 1
-    mcp_call("initialize", {
-        "protocolVersion": "2024-11-05",
+    init = mcp_call("initialize", {
+        "protocolVersion": "2025-06-18",
         "capabilities": {},
         "clientInfo": {"name": "fake-agy", "version": "1.0"},
     })
-    with mcp_state["lock"]:
-        proc = mcp_state["proc"]
-        if proc and proc.stdin:
-            proc.stdin.write(json.dumps({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized",
-            }) + "\n")
-            proc.stdin.flush()
+    headers["mcp-protocol-version"] = init["result"]["protocolVersion"]
+    mcp_call("notifications/initialized", {})
+    tools = mcp_call("tools/list", {})["result"]["tools"]
+    assert any(t["name"] == "read" for t in tools)
 
 
 def mcp_call(method, params):
     with mcp_state["lock"]:
-        proc = mcp_state["proc"]
-        if proc is None or proc.stdin is None or proc.stdout is None:
+        conn = mcp_state["http"]
+        if conn is None:
             return {"error": {"message": "no mcp server attached"}}
-        req_id = mcp_state["next_id"]
-        mcp_state["next_id"] += 1
-        req = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
-        proc.stdin.write(json.dumps(req) + "\n")
-        proc.stdin.flush()
-        line = proc.stdout.readline()
-        if not line:
-            err = proc.stderr.read() if proc.stderr else ""
-            return {"error": {"message": f"mcp exited: {err.strip()}"}}
-        return json.loads(line)
+        req = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not method.startswith("notifications/"):
+            req["id"] = mcp_state["next_id"]
+            mcp_state["next_id"] += 1
+        conn.request("POST", "/mcp", json.dumps(req), mcp_state["headers"])
+        response = conn.getresponse()
+        body = response.read()
+        if "id" not in req:
+            assert response.status == 202 and not body
+            return
+        assert response.status == 200
+        reply = json.loads(body)
+        assert reply["id"] == req["id"]
+        return reply
 
 
 def session_payload(record):
@@ -388,14 +374,12 @@ def run_prompt(req_id, record, params):
     elif decided:
         answer = f"{decided}: {answer}"
 
-    lb_match = re.search(r"(lockbook|mcp-direct):(\w+):(\S+)(?::(.*))?", text)
+    lb_match = re.search(r"(lockbook|mcp-direct):(\w+):([^\s:]+)(?::(.*))?", text)
     if lb_match:
         kind_call, tool, path, body_content = lb_match.groups()
         mcp_args = {"path": path}
-        if tool == "create" and body_content is not None:
-            mcp_args["content"] = body_content
-        elif tool == "create":
-            mcp_args["content"] = "created via mcp"
+        if tool == "create":
+            mcp_args["text"] = body_content or "created via mcp"
         elif tool == "request_access":
             mcp_args = {"path": path, "reason": "need to check", "write": body_content == "write"}
 
@@ -480,6 +464,7 @@ def main():
                     "protocolVersion": 1,
                     "agentCapabilities": {
                         "loadSession": True,
+                        "mcpCapabilities": {"http": os.path.basename(os.getcwd()) != "no-http"},
                         "promptCapabilities": {"image": True},
                         "sessionCapabilities": {"resume": {}, "close": {}},
                     },
@@ -489,6 +474,9 @@ def main():
                 cwd = params.get("cwd", os.getcwd())
                 if os.environ.get("FAKE_AGY_UNAUTHED") == "1" or cwd.endswith("/unauthed"):
                     respond_error(req_id, -32000, "Authentication required")
+                    continue
+                if os.path.basename(cwd) == "echo-config":
+                    respond_error(req_id, -32602, json.dumps(params["mcpServers"]))
                     continue
                 session_id = str(uuid.uuid4())
                 record = {

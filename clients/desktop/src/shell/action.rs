@@ -238,18 +238,25 @@ pub enum CreateKind {
     #[default]
     Note,
     Drawing,
+    Thread,
     Folder,
     Other,
 }
 
 impl CreateKind {
-    pub const ALL: [CreateKind; 4] =
-        [CreateKind::Note, CreateKind::Drawing, CreateKind::Folder, CreateKind::Other];
+    pub fn available(is_beta: bool) -> &'static [Self] {
+        if is_beta {
+            &[Self::Note, Self::Drawing, Self::Thread, Self::Folder, Self::Other]
+        } else {
+            &[Self::Note, Self::Drawing, Self::Folder, Self::Other]
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Note => "Note",
             Self::Drawing => "Drawing",
+            Self::Thread => "Thread",
             Self::Folder => "Folder",
             Self::Other => "Other",
         }
@@ -259,21 +266,9 @@ impl CreateKind {
         match self {
             Self::Note => Some(".md"),
             Self::Drawing => Some(".svg"),
+            Self::Thread => Some(".thread"),
             Self::Folder | Self::Other => None,
         }
-    }
-
-    pub fn index(self) -> usize {
-        match self {
-            Self::Note => 0,
-            Self::Drawing => 1,
-            Self::Folder => 2,
-            Self::Other => 3,
-        }
-    }
-
-    pub fn from_index(i: usize) -> Self {
-        Self::ALL.get(i).copied().unwrap_or(Self::Note)
     }
 }
 

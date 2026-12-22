@@ -1,4 +1,4 @@
-use crate::{Error, Me, append, push, read};
+use crate::{Answer, Error, Me, append, push, read};
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
 use lb_rs::io::server::Server;
@@ -32,7 +32,7 @@ pub enum Command {
     StopTask(String),
     Approve {
         approval: String,
-        allow: bool,
+        answer: Answer,
     },
     Settle,
     Close,

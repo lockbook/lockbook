@@ -1,7 +1,10 @@
 //! Turns run end to end against a vault, with `fake_claude.py` standing in for Claude Code.
 
 use lb_rs::model::thread::{Body, Buffer, Detail, Item, Line, Origin, Outcome, TaskStatus};
-use lb_thread::{Command, Error, Event, Options, Serve, Writing, fork, host, read, recover, send};
+use lb_thread::{
+    Access, Answer, Command, Error, Event, Options, Serve, Serving, Wanted, Writing, fork, host,
+    read, recover, send,
+};
 use std::future::pending;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -140,6 +143,54 @@ async fn a_fork_begins_its_own_session_from_the_record() {
     assert_eq!(buffer.session().unwrap().device, "laptop");
     // and the thread it came from is as it was
     assert_eq!(answers(&read(&lb, id).await.unwrap()), ["heard 0 earlier: hello"]);
+}
+
+#[tokio::test]
+async fn a_message_fork_includes_only_context_through_the_selected_line() {
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+    let me = lb_thread::Me { by: lb.get_account().unwrap().username.clone(), device: "mac".into() };
+    let start = |turn, prompt: &str| {
+        me.line(Body::Start {
+            turn,
+            prompt: prompt.into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        })
+    };
+    let turn = Uuid::new_v4();
+    let prompt = start(turn, "First prompt");
+    let reply = me.line(Body::Item {
+        turn,
+        agent: None,
+        item: Item::Said { text: "First response".into(), model: "fake".into() },
+    });
+    let end = me.line(Body::End { turn, outcome: Outcome::Done, detail: None });
+    let (prompt_id, end_id) = (prompt.id, end.id);
+    let mut source = Buffer::default();
+    for line in [prompt, reply, end, start(Uuid::new_v4(), "Later prompt")] {
+        source.push(line);
+    }
+    lb.write_document(id, &source.serialize()).await.unwrap();
+
+    for (through, include_reply) in [(prompt_id, false), (end_id, true)] {
+        let branch = lb_thread::fork_through(&lb, id, "mac", Some(through))
+            .await
+            .unwrap();
+        let buffer = read(&lb, branch).await.unwrap();
+        let fork = buffer.fork().unwrap();
+        assert!(matches!(
+            buffer.lines().next().map(|line| &line.body),
+            Some(Body::Fork { through: Some(line), .. }) if *line == through
+        ));
+        assert!(fork.seed.contains("First prompt"));
+        assert_eq!(fork.seed.contains("First response"), include_reply);
+        assert!(!fork.seed.contains("Later prompt"));
+    }
+    assert_eq!(read(&lb, id).await.unwrap(), source);
 }
 
 #[tokio::test]
@@ -864,4 +915,210 @@ async fn lockbooks_tools_are_served_to_claude_code() {
     assert_eq!(outcome, Outcome::Done);
     let buffer = read(&lb, id).await.unwrap();
     assert_eq!(answers(&buffer), ["lockbook said: read /todo.md"]);
+}
+
+struct Away;
+
+impl Serving for Away {
+    fn handle(&self, message: serde_json::Value) -> Option<serde_json::Value> {
+        let id = message.get("id")?.clone();
+        let path = message.pointer("/params/arguments/path")?.as_str()?;
+        let text = format!("read {path}");
+        let result = serde_json::json!({"content": [{"type": "text", "text": text}]});
+        Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    }
+
+    fn wants(&self, message: &serde_json::Value) -> Option<Wanted> {
+        let path = message.pointer("/params/arguments/path")?.as_str()?;
+        let (dir, _) = path.rsplit_once('/')?;
+        let read = |path: &str| vec![Access { path: path.into(), write: false }];
+        let wanted = Wanted {
+            asks: format!("read {path}"),
+            grants: read(path),
+            folders: read(&format!("{dir}/")),
+        };
+        (!path.starts_with("/home/")).then_some(wanted)
+    }
+}
+
+async fn asked(events: &mut UnboundedReceiver<Event>) -> Vec<lb_thread::Approval> {
+    let found = async {
+        loop {
+            match events.recv().await {
+                Some(Event::Approvals(approvals)) if !approvals.is_empty() => return approvals,
+                Some(_) => {}
+                None => panic!("the session ended before asking"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), found)
+        .await
+        .expect("never asked")
+}
+
+#[tokio::test]
+async fn a_read_outside_waits_on_the_user_and_goes_ahead_when_they_let_it() {
+    let Some(mut opts) = device("mac") else { return };
+    opts.serve = Some(Serve::with(Away));
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands
+            .send(message("lockbook:read:/plans/q1.md"))
+            .unwrap();
+        let approvals = asked(&mut events).await;
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].asks, "read /plans/q1.md");
+        assert_eq!(approvals[0].wider.as_deref(), Some("read /plans/"));
+        let approval = approvals[0].id.clone();
+        commands
+            .send(Command::Approve { approval, answer: Answer::Allow })
+            .unwrap();
+        line(&mut events, "the turn ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["lockbook said: read /plans/q1.md"]);
+    assert_eq!(ends(&buffer), [Some(Outcome::Done)]);
+    let granted = buffer.lines().any(
+        |line| matches!(&line.body, Body::Grant { path, write: false } if path == "/plans/q1.md"),
+    );
+    assert!(granted, "the grant is kept in the thread");
+}
+
+#[tokio::test]
+async fn a_read_the_user_refuses_is_refused() {
+    let Some(mut opts) = device("mac") else { return };
+    opts.serve = Some(Serve::with(Away));
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands
+            .send(message("lockbook:read:/plans/q1.md"))
+            .unwrap();
+        let approval = asked(&mut events).await[0].id.clone();
+        commands
+            .send(Command::Approve { approval, answer: Answer::Deny })
+            .unwrap();
+        line(&mut events, "the turn ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    let refused = "lockbook said: the user denied your request to read /plans/q1.md";
+    assert_eq!(answers(&buffer), [refused]);
+    assert!(
+        !buffer
+            .lines()
+            .any(|line| matches!(line.body, Body::Grant { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_read_inside_is_not_held() {
+    let Some(mut opts) = device("mac") else { return };
+    opts.serve = Some(Serve::with(Away));
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let outcome = say(&lb, id, "lockbook:read:/home/todo.md", &opts)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["lockbook said: read /home/todo.md"]);
+}
+
+#[tokio::test]
+async fn a_held_read_the_agent_gives_up_on_stops_being_asked() {
+    let Some(mut opts) = device("mac") else { return };
+    opts.serve = Some(Serve::with(Away));
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let events = hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands
+            .send(message("mcp-timeout:1 lockbook:read:/plans/q1.md"))
+            .unwrap();
+        asked(&mut events).await;
+        line(&mut events, "the turn ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["lockbook said: timed out"]);
+    let last = events.iter().rev().find_map(|event| match event {
+        Event::Approvals(approvals) => Some(approvals.clone()),
+        _ => None,
+    });
+    assert_eq!(last, Some(Vec::new()), "the question is taken down");
+    assert!(
+        !buffer
+            .lines()
+            .any(|line| matches!(line.body, Body::Grant { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_read_the_user_takes_a_while_over_is_handed_to_request_access() {
+    let Some(mut opts) = device("mac") else { return };
+    opts.serve = Some(Serve::with(Away));
+    opts.hold = Duration::from_millis(300);
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    let events = hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands
+            .send(message("lockbook:read:/plans/q1.md"))
+            .unwrap();
+        asked(&mut events).await;
+        line(&mut events, "the turn ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    let told = "lockbook said: the user hasn't answered your request to read /plans/q1.md. If you still need it, call request_access with path /plans/q1.md and a reason. Then end your turn and wait for their answer.";
+    assert_eq!(answers(&buffer), [told]);
+    let last = events.iter().rev().find_map(|event| match event {
+        Event::Approvals(approvals) => Some(approvals.clone()),
+        _ => None,
+    });
+    assert_eq!(last, Some(Vec::new()), "the held question is taken down");
+}
+
+#[tokio::test]
+async fn letting_a_read_into_its_folder_grants_the_folder() {
+    let Some(mut opts) = device("mac") else { return };
+    opts.serve = Some(Serve::with(Away));
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    hosted(&lb, id, &opts, |commands, mut events| async move {
+        commands
+            .send(message("lockbook:read:/plans/q1.md"))
+            .unwrap();
+        let approval = asked(&mut events).await[0].id.clone();
+        commands
+            .send(Command::Approve { approval, answer: Answer::AllowWider })
+            .unwrap();
+        line(&mut events, "the turn ends", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let buffer = read(&lb, id).await.unwrap();
+    assert_eq!(answers(&buffer), ["lockbook said: read /plans/q1.md"]);
+    let grants: Vec<&Body> = buffer
+        .lines()
+        .map(|line| &line.body)
+        .filter(|body| matches!(body, Body::Grant { .. }))
+        .collect();
+    assert_eq!(grants, [&Body::Grant { path: "/plans/".into(), write: false }]);
 }

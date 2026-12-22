@@ -397,12 +397,34 @@ fn editing_a_message_replaces_it_and_what_followed() {
     let second = thread(&mut t).rows[1].view.id;
     thread(&mut t).composer.set_text("half a thought");
     thread(&mut t).edit(second);
-    assert_eq!(thread(&mut t).draft(), "second");
-    thread(&mut t).keep();
-    assert_eq!(thread(&mut t).draft(), "half a thought", "leaving the edit brings the draft back");
-    thread(&mut t).edit(second);
-    thread(&mut t).send("second, again".into());
-    assert_eq!(thread(&mut t).draft(), "half a thought", "and so does sending it");
+    assert_eq!(thread(&mut t).draft(), "half a thought");
+    t.frame();
+    let chat = thread(&mut t);
+    let edit = chat.editing.as_ref().unwrap();
+    assert!(chat.rows[1].area.contains_rect(edit.rect));
+    assert_eq!(chat.text_rect, edit.rect);
+    assert_eq!(edit.field.renderer.buffer.current.text, "second");
+    act(&mut t, vec![key(egui::Key::Escape)]);
+    let chat = thread(&mut t);
+    assert!(chat.editing.is_none());
+    assert_eq!(chat.draft(), "half a thought", "cancel keeps the composer draft");
+    chat.edit(second);
+    t.frame();
+    act(&mut t, vec![egui::Event::Text(", again".into())]);
+    let chat = thread(&mut t);
+    assert_eq!(
+        chat.editing
+            .as_ref()
+            .unwrap()
+            .field
+            .renderer
+            .buffer
+            .current
+            .text,
+        "second, again"
+    );
+    act(&mut t, vec![key(egui::Key::Enter)]);
+    assert_eq!(thread(&mut t).draft(), "half a thought", "saving keeps the composer draft");
     until(&mut t, "the edit is answered", |thread| {
         all_ended(thread, 2) && thread.rows[1].view.id != second
     });
@@ -564,8 +586,10 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
     );
     assert_eq!(thread(&mut t).rows.len(), 2);
 
-    thread(&mut t).fork();
+    let prefs = ThreadPrefs { harness: Some("codex".into()), ..Default::default() };
+    thread(&mut t).fork(Some(prefs.clone()));
     until(&mut t, "the fork opens", |thread| thread.id != id);
+    assert_eq!(thread(&mut t).prefs.harness, prefs.harness);
     let forked = thread(&mut t);
     assert_eq!(forked.host(), Host::Nobody);
     assert_eq!(forked.forked_from, Some((id, Some("pairing".into()))));
@@ -723,7 +747,7 @@ fn a_thread_lockbooks_agent_runs_takes_messages_on_any_device() {
     assert!(thread.settings() == chosen);
 }
 
-fn asking(me: &str, by: &str, ok: bool) -> Buffer {
+fn asking(me: &str, by: &str, ok: bool, ended: bool) -> Buffer {
     let now = chrono::Local::now().timestamp_millis();
     let turn = Uuid::new_v4();
     let session =
@@ -743,7 +767,9 @@ fn asking(me: &str, by: &str, ok: bool) -> Buffer {
     lines.push(line(now, by, ask(turn, "compare the plans")));
     lines.push(line(now, by, Body::Item { turn, agent: None, item: asked }));
     lines.push(line(now, by, Body::Item { turn, agent: None, item: answered }));
-    lines.push(line(now, by, Body::End { turn, outcome: Outcome::Done, detail: None }));
+    if ended {
+        lines.push(line(now, by, Body::End { turn, outcome: Outcome::Done, detail: None }));
+    }
     lines
 }
 
@@ -757,15 +783,19 @@ fn access_the_agent_asks_for_is_the_users_to_give() {
         t.idle(id);
     };
 
-    open(&mut t, "refused.thread", asking(&me, &me, false));
+    open(&mut t, "refused.thread", asking(&me, &me, false, true));
     assert_eq!(thread(&mut t).asking, None);
-    open(&mut t, "theirs.thread", asking(&me, "travis", true));
+    open(&mut t, "theirs.thread", asking(&me, "travis", true, true));
     assert_eq!(thread(&mut t).asking, None);
 
-    open(&mut t, "asked.thread", asking(&me, &me, true));
-    t.frame();
     let asked =
         Asking { path: "/elsewhere/".into(), reason: "to compare the plans".into(), write: false };
+    open(&mut t, "running.thread", asking(&me, &me, true, false));
+    t.frame();
+    assert_eq!(thread(&mut t).asking, Some(asked.clone()), "asked while the turn runs");
+
+    open(&mut t, "asked.thread", asking(&me, &me, true, true));
+    t.frame();
     assert_eq!(thread(&mut t).asking, Some(asked));
 
     thread(&mut t).answer(true);
@@ -1137,7 +1167,7 @@ fn what_codex_asks_to_do_is_the_users_to_allow() {
     assert_eq!(approval.asks, "run `/bin/zsh -lc 'git status --short'`");
     assert_eq!(approval.reason.as_deref(), Some("it needs the network"));
 
-    thread(&mut t).approve(&approval.id, true);
+    thread(&mut t).approve(&approval.id, Answer::Allow);
     until(&mut t, "the turn ends", |thread| all_ended(thread, 1));
     let thread = thread(&mut t);
     assert!(thread.approvals().is_empty());
@@ -1204,7 +1234,11 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
     let a = thread(&mut t);
     a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
     std::fs::create_dir_all(a.prefs.dir.as_ref().unwrap()).unwrap();
-    for name in ["Thinking", "Persistent", "Speed", "Fast"] {
+    let model_button = label(&mut t, "Default").expect("model button");
+    click(&mut t, model_button);
+    let thinking = label(&mut t, "Thinking…").expect("thinking category");
+    assert!(thinking.y < model_button.y);
+    for name in ["Thinking…", "Persistent", "Default", "Speed…", "Fast"] {
         let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
         click(&mut t, at);
     }
@@ -1215,15 +1249,16 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
     until(&mut t, "the turn ends", |a| all_ended(a, 1));
     assert_eq!(thread(&mut t).rows[0].view.answer, "priority persistent");
 
-    for name in ["Model", "GPT-Fake-2"] {
+    for name in ["Default", "Model…", "GPT-Fake-2"] {
         let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
         click(&mut t, at);
     }
     let saved = thread(&mut t).persistence.get_thread_prefs(id);
     assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
     assert_eq!(saved.service_tier, None);
-    assert!(label(&mut t, "Speed").is_none());
-    assert!(label(&mut t, "Fast").is_none());
+    let model = label(&mut t, "GPT-Fake-2").expect("selected model button");
+    click(&mut t, model);
+    assert!(label(&mut t, "Speed…").is_none());
 }
 
 #[test]
@@ -1298,7 +1333,7 @@ fn a_shortened_command_requires_review_before_approval() {
         act(&mut t, vec![key(egui::Key::Escape)]);
         assert!(thread(&mut t).reviewing.is_none());
         assert_eq!(thread(&mut t).approvals(), std::slice::from_ref(&approval));
-        thread(&mut t).approve(&approval.id, false);
+        thread(&mut t).approve(&approval.id, Answer::Deny);
         until(&mut t, "denied", |a| all_ended(a, n));
     }
 }
@@ -1358,6 +1393,73 @@ fn a_thread_antigravity_runs_lists_models_and_answers() {
     assert_eq!((ran.verb().as_str(), ran.target.as_str()), ("Ran", "git status --short"));
 }
 
+fn agy_turn(t: &mut TestWs, prompt: &str) -> String {
+    let next = thread(t).rows.len();
+    thread(t).send(prompt.into());
+    until(t, prompt, |a| all_ended(a, next + 1));
+    let view = &thread(t).rows[next].view;
+    let end = view.ended.as_ref().unwrap();
+    assert_eq!(end.outcome, Outcome::Done, "{prompt}: {:?}", end.detail);
+    view.answer.clone()
+}
+
+#[test]
+fn antigravity_uses_the_open_workspace_and_sees_new_grants_mid_session() {
+    let Some((mut t, id)) = open_antigravity() else { return };
+    let work = t.ws.core.create_at_path("/work/").unwrap();
+    t.ws.core.move_file(&id, &work.id).unwrap();
+    t.doc("plan.md", "launch on Tuesday");
+
+    let created = agy_turn(&mut t, "lockbook:create:/work/note.md:buy milk");
+    assert!(created.starts_with("lockbook said:"), "{created}");
+    let file = t.ws.core.get_by_path("/work/note.md").unwrap();
+    assert_eq!(t.ws.core.read_document(file.id).unwrap(), b"buy milk");
+    t.ws.core.write_document(file.id, b"buy bread").unwrap();
+    assert_eq!(agy_turn(&mut t, "lockbook:read:/work/note.md"), "lockbook said: buy bread");
+    assert!(agy_turn(&mut t, "lockbook:read:/work/pairing.thread").starts_with("lockbook said:"));
+    assert!(agy_turn(&mut t, "lockbook:read:/plan.md").starts_with("lockbook error:"));
+
+    agy_turn(&mut t, "lockbook:request_access:/plan.md");
+    assert_eq!(thread(&mut t).asking.as_ref().unwrap().path, "/plan.md");
+    thread(&mut t).answer(true);
+    until(&mut t, "grant accepted", |a| all_ended(a, 6));
+    assert_eq!(agy_turn(&mut t, "lockbook:read:/plan.md"), "lockbook said: launch on Tuesday");
+}
+
+#[test]
+fn antigravity_read_only_on_resume_is_enforced_by_acp_and_http() {
+    let Some((mut t, _)) = open_antigravity() else { return };
+    t.doc("note.md", "in scope");
+    agy_turn(&mut t, "hello");
+    let session = thread(&mut t).buffer.session().unwrap().native.to_owned();
+
+    thread(&mut t).prefs.permission = Some("read-only".into());
+    assert!(agy_turn(&mut t, "lockbook:create:/blocked.md").starts_with("denied:"));
+    assert!(agy_turn(&mut t, "mcp-direct:create:/blocked.md").contains("read only"));
+    assert!(t.ws.core.get_by_path("/blocked.md").is_err());
+    assert_eq!(agy_turn(&mut t, "lockbook:read:/note.md"), "lockbook said: in scope");
+
+    thread(&mut t).prefs.permission = None;
+    agy_turn(&mut t, "lockbook:create:/allowed.md");
+    assert!(t.ws.core.get_by_path("/allowed.md").is_ok());
+    assert_eq!(thread(&mut t).buffer.session().unwrap().native, session);
+}
+
+#[test]
+fn antigravity_checks_http_support_and_redacts_credentials_from_errors() {
+    for (case, expected) in [("no-http", "HTTP"), ("echo-config", "Bearer [redacted]")] {
+        let Some((mut t, _)) = open_antigravity() else { return };
+        let dir = thread(&mut t).dir().unwrap().join(case);
+        std::fs::create_dir(&dir).unwrap();
+        thread(&mut t).prefs.dir = Some(dir);
+        thread(&mut t).send("hello".into());
+        until(&mut t, case, |a| all_ended(a, 1));
+        let end = thread(&mut t).rows[0].view.ended.as_ref().unwrap();
+        assert_eq!(end.outcome, Outcome::Failed);
+        assert!(end.detail.as_deref().unwrap_or_default().contains(expected), "{case}");
+    }
+}
+
 #[test]
 fn antigravity_approvals_and_review_work_in_the_tab() {
     let Some((mut t, _)) = open_antigravity() else { return };
@@ -1378,7 +1480,7 @@ fn antigravity_approvals_and_review_work_in_the_tab() {
     assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
     act(&mut t, vec![key(egui::Key::Escape)]);
     assert!(thread(&mut t).reviewing.is_none());
-    thread(&mut t).approve(&approval.id, false);
+    thread(&mut t).approve(&approval.id, Answer::Deny);
     until(&mut t, "denied", |a| all_ended(a, 1));
     assert!(
         thread(&mut t).rows[0]

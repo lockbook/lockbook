@@ -148,6 +148,11 @@ pub extern "C" fn lb_import_account(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn lb_is_beta(lb: *mut Lb) -> bool {
+    rlb(lb).get_account().is_ok_and(|account| account.is_beta())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn lb_get_account(lb: *mut Lb) -> LbAccountRes {
     let lb = rlb(lb);
 
@@ -1227,6 +1232,29 @@ pub extern "C" fn lb_content_searcher_snippet(
             LbContentSearcherSnippet { prefix: null_mut(), matched: null_mut(), suffix: null_mut() }
         }
     }
+}
+
+#[repr(C)]
+pub struct LbStripeUrlRes {
+    err: *mut LbFfiErr,
+    url: *mut c_char,
+}
+
+fn stripe_url_res(res: model::errors::LbResult<String>) -> LbStripeUrlRes {
+    match res {
+        Ok(url) => LbStripeUrlRes { err: null_mut(), url: cstring(url) },
+        Err(err) => LbStripeUrlRes { err: lb_err(err), url: null_mut() },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lb_stripe_checkout_url(lb: *mut Lb) -> LbStripeUrlRes {
+    stripe_url_res(rlb(lb).stripe_checkout_url())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lb_stripe_billing_portal_url(lb: *mut Lb) -> LbStripeUrlRes {
+    stripe_url_res(rlb(lb).stripe_billing_portal_url())
 }
 
 #[unsafe(no_mangle)]

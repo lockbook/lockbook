@@ -41,6 +41,7 @@ impl Harness {
 pub struct Model {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
     pub efforts: Vec<String>,
     pub effort: Option<String>,
     pub service_tiers: Vec<ServiceTier>,
@@ -58,7 +59,10 @@ pub struct Approval {
     pub id: String,
     pub call: String,
     pub asks: String,
+    /// Raw shell command when the approval is for executing one, for syntax highlighting.
+    pub command: Option<String>,
     pub reason: Option<String>,
+    pub wider: Option<String>,
 }
 
 pub(crate) struct Picture {
@@ -165,8 +169,6 @@ pub(crate) struct Spawn<'a> {
     pub harness: Harness,
     pub opts: &'a Options,
     pub dir: &'a Path,
-    pub thread: Uuid,
-    pub data_dir: Option<&'a Path>,
     pub session: Session<'a>,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
@@ -290,7 +292,10 @@ impl Running {
         match self {
             Running::Claude(running) => running.answer(request, reply).await,
             Running::Codex(running) => running.answer(request, reply),
-            Running::Antigravity(_) => Ok(()),
+            Running::Antigravity(running) => {
+                running.answer(request, reply);
+                Ok(())
+            }
         }
     }
 

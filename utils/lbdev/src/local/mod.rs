@@ -218,6 +218,8 @@ pub fn apple_run_ios(name: String) -> CliResult<()> {
 }
 pub fn apple_run_macos() -> CliResult<()> {
     apple_ws_macos()?;
+    std::env::set_current_dir(root())?;
+    crate::releaser::apple::sparkle::prepare()?;
 
     Command::new("xcodebuild")
         .args([
@@ -232,6 +234,7 @@ pub fn apple_run_macos() -> CliResult<()> {
             "-archivePath",
             "clients/apple/build/Lockbook-macOS.xcarchive",
             "archive",
+            "LB_DISTRIBUTION=Direct",
         ])
         .current_dir(root())
         .assert_success()?;

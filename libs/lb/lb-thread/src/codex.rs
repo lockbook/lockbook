@@ -4,8 +4,7 @@ use crate::harness::{
 };
 use crate::process::Process;
 use crate::render::DECLINED;
-use crate::{Error, Serve, TOOLS};
-use lb_mcp::allowed_read_only;
+use crate::{Error, Serve, TOOLS, allowed_read_only};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -185,6 +184,7 @@ fn model(listed: &Value) -> Option<Model> {
     Some(Model {
         id: text("id").or(text("model"))?,
         name: text("displayName").or(text("id"))?,
+        description: text("description").filter(|d| !d.trim().is_empty()),
         efforts: efforts.into_iter().flatten().filter_map(effort).collect(),
         effort: text("defaultReasoningEffort"),
         service_tiers,
@@ -729,7 +729,8 @@ impl Running {
                 let network = params
                     .pointer("/networkApprovalContext/host")
                     .and_then(Value::as_str);
-                let mut asks = match (network, text("command")) {
+                let raw_command = text("command").map(str::to_string);
+                let mut asks = match (network, raw_command.as_deref()) {
                     (Some(host), Some(command)) => format!("connect to {host} and run `{command}`"),
                     (Some(host), None) => format!("connect to {host}"),
                     (None, Some(command)) => format!("run `{command}`"),
@@ -741,19 +742,19 @@ impl Running {
                 if let Some(extra) = params.get("additionalPermissions").filter(|p| !p.is_null()) {
                     asks.push_str(&format!("\nAdditional permissions: {extra}"));
                 }
-                self.ask(key, Request::Command(id), item, asks, reason);
+                self.ask(key, Request::Command(id), item, asks, raw_command, reason);
             }
             "item/fileChange/requestApproval" if ours => {
                 let asks = match text("grantRoot") {
                     Some(root) => format!("write in {}", self.import.inside(root)),
                     None => self.import.changing(&item),
                 };
-                self.ask(key, Request::Change(id), item, asks, reason);
+                self.ask(key, Request::Change(id), item, asks, None, reason);
             }
             "item/permissions/requestApproval" if ours => {
                 let asked = params.get("permissions").cloned().unwrap_or(json!({}));
                 let asks = self.import.permissions(&asked);
-                self.ask(key, Request::Permissions(id, asked), item, asks, reason);
+                self.ask(key, Request::Permissions(id, asked), item, asks, None, reason);
             }
             "item/tool/requestUserInput" => self.reply(id, json!({"answers": {}})),
             "mcpServer/elicitation/request" => {
@@ -768,10 +769,10 @@ impl Running {
 
     fn ask(
         &mut self, key: String, request: Request, call: String, asks: String,
-        reason: Option<String>,
+        command: Option<String>, reason: Option<String>,
     ) {
         self.requests.insert(key.clone(), request);
-        let approval = Approval { id: key, call, asks, reason };
+        let approval = Approval { id: key, call, asks, command, reason, wider: None };
         self.ready.push_back(Frame::Approval(approval));
     }
 
@@ -1928,6 +1929,7 @@ mod tests {
             Some(Model {
                 id: "gpt-6".into(),
                 name: "GPT-6".into(),
+                description: None,
                 efforts: vec!["low".into(), "high".into()],
                 effort: Some("medium".into()),
                 service_tiers: vec![],

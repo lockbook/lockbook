@@ -22,8 +22,30 @@ const OUTPUT_MAX: usize = 600;
 pub async fn fork<S: Server, D: LocalDocuments>(
     lb: &Lb<S, D>, thread: Uuid, device: &str,
 ) -> Result<Uuid, Error> {
+    fork_through(lb, thread, device, None).await
+}
+
+/// Like [`fork`], with an optional last message line to include in the context.
+pub async fn fork_through<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, thread: Uuid, device: &str, through: Option<Uuid>,
+) -> Result<Uuid, Error> {
     let _ = sync(lb).await;
     let buffer = crate::read(lb, thread).await?;
+    let buffer = if let Some(through) = through {
+        let mut prefix = Buffer::default();
+        for line in buffer.lines() {
+            prefix.push(line.clone());
+            if line.id == through {
+                break;
+            }
+        }
+        if prefix.lines().last().map(|line| line.id) != Some(through) {
+            return Err(Error::Thread("This message is no longer available to fork.".into()));
+        }
+        prefix
+    } else {
+        buffer
+    };
     let me = Me { by: lb.get_account()?.username.clone(), device: device.to_string() };
     let line = me.line(Body::Fork {
         thread,

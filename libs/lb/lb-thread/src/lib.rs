@@ -6,15 +6,18 @@
 //! device sends: it resumes the session, and writes what Claude Code does into the thread as it
 //! goes, so anyone following sees the turn unfold. [`fork`] is how anyone else continues.
 
+mod access;
 mod antigravity;
 mod claude;
 mod codex;
+mod download;
 mod fork;
 mod harness;
 mod host;
 mod process;
 pub mod render;
 mod session;
+mod signin;
 
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
@@ -22,14 +25,19 @@ use lb_rs::io::server::Server;
 use lb_rs::model::errors::LbErr;
 use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
-pub use antigravity::{find as find_antigravity, find_mcp, models as antigravity_models};
+pub use access::{Access, Answer, HOLD, Wanted};
+pub use antigravity::{find as find_antigravity, models as antigravity_models};
 pub use claude::find as find_claude;
 pub use codex::{find as find_codex, models as codex_models};
-pub use fork::{fork, seed};
+pub use download::{Fetch, download};
+pub use fork::{fork, fork_through, seed};
 pub use harness::{Approval, Harness, Model, ServiceTier};
 pub use host::host;
 use serde_json::Value;
 pub use session::{Command, Lease, lost, recover};
+pub use signin::{
+    Account, Method, OPENS_TERMINAL, Signing, account, open_terminal, sign_in, terminal,
+};
 use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
@@ -48,6 +56,8 @@ pub enum Error {
     Claude(String),
     Codex(String),
     Antigravity(String),
+    Download(String),
+    SignIn(String),
     /// The thread can't be used as it is.
     Thread(String),
 }
@@ -60,6 +70,8 @@ impl fmt::Display for Error {
             Error::Claude(msg)
             | Error::Codex(msg)
             | Error::Antigravity(msg)
+            | Error::Download(msg)
+            | Error::SignIn(msg)
             | Error::Thread(msg) => write!(f, "{msg}"),
         }
     }
@@ -86,28 +98,87 @@ pub struct Options {
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub antigravity: PathBuf,
-    /// The `lockbook` CLI binary used for `lockbook mcp` by harnesses that spawn MCP servers.
-    pub mcp: PathBuf,
     /// The folder a new session works in. A session already begun stays in its own.
     pub dir: PathBuf,
     /// What this device is called in the thread.
     pub device: String,
     pub sessions: PathBuf,
     pub serve: Option<Serve>,
+    pub hold: Duration,
 }
 
 pub const TOOLS: &str = "lockbook";
 
+/// The subset of vault tools available to read-only sessions.
+pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
+    match tool {
+        "read" | "list" | "search" => true,
+        "request_access" => args.get("write").is_none_or(|write| write == false),
+        _ => false,
+    }
+}
+
+pub type Asked = (Value, tokio::sync::oneshot::Sender<Option<Value>>);
+
+/// An authenticated endpoint for one harness process. Dropping it revokes access.
+pub struct HttpMcp {
+    pub url: String,
+    pub bearer: String,
+    pub asked: tokio::sync::mpsc::UnboundedReceiver<Asked>,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HttpMcp {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub trait Serving: Send + Sync {
+    fn handle(&self, message: Value) -> Option<Value>;
+
+    fn wants(&self, _message: &Value) -> Option<Wanted> {
+        None
+    }
+}
+
+struct Handler<H>(H);
+
+impl<H: Fn(Value) -> Option<Value> + Send + Sync> Serving for Handler<H> {
+    fn handle(&self, message: Value) -> Option<Value> {
+        (self.0)(message)
+    }
+}
+
 #[derive(Clone)]
-pub struct Serve(Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>);
+pub struct Serve {
+    serving: Arc<dyn Serving>,
+    http: Option<Arc<dyn Fn(bool) -> std::io::Result<HttpMcp> + Send + Sync>>,
+}
 
 impl Serve {
     pub fn new(handle: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(handle))
+        Self::with(Handler(handle))
+    }
+
+    pub fn with(serving: impl Serving + 'static) -> Self {
+        Self { serving: Arc::new(serving), http: None }
+    }
+
+    /// Start a fresh listener only for harnesses that require a separate MCP transport.
+    pub fn with_http(
+        mut self, listen: impl Fn(bool) -> std::io::Result<HttpMcp> + Send + Sync + 'static,
+    ) -> Self {
+        self.http = Some(Arc::new(listen));
+        self
     }
 
     pub(crate) fn handle(&self, message: Value) -> Option<Value> {
-        (self.0)(message)
+        self.serving.handle(message)
+    }
+
+    pub(crate) fn wants(&self, message: &Value) -> Option<Wanted> {
+        self.serving.wants(message)
     }
 }
 
@@ -124,11 +195,11 @@ impl Options {
             claude: claude::find(),
             codex: codex::find(),
             antigravity: antigravity::find(),
-            mcp: antigravity::find_mcp(),
             dir,
             device: device_name(),
             sessions: claude::sessions(),
             serve: None,
+            hold: HOLD,
         }
     }
 }

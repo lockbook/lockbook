@@ -2,10 +2,10 @@ use crate::claude::{OUTPUT_MAX, PATCH_MAX, REPORT_MAX, TEXT_MAX, head, one_line,
 use crate::harness::{
     Approval, Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, Turned,
 };
+use crate::host::refusal;
 use crate::process::Process;
 use crate::render::DECLINED;
-use crate::{Error, TOOLS};
-use lb_mcp::{allowed_read_only, is_tool};
+use crate::{Asked, Error, HttpMcp, Serve, TOOLS, allowed_read_only};
 use lb_rs::model::thread::{Detail, Item};
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
@@ -16,6 +16,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdout, Command};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 pub(crate) const HARNESS: &str = "antigravity";
@@ -29,6 +30,7 @@ pub(crate) struct Running {
     stdout: Lines<BufReader<ChildStdout>>,
     fresh: bool,
     machine: Machine,
+    mcp: Option<HttpMcp>,
 }
 
 pub(crate) async fn spawn(spawn: Spawn<'_>) -> Result<Running, Error> {
@@ -80,6 +82,7 @@ fn start(agy: &Path, dir: &Path, full_access: bool) -> Result<Running, Error> {
         stdout: BufReader::new(stdout).lines(),
         fresh: false,
         machine: Machine::new(dir.to_string_lossy().into_owned()),
+        mcp: None,
     })
 }
 
@@ -106,19 +109,35 @@ pub async fn models(agy: &Path) -> Result<Vec<Model>, Error> {
 
 impl Running {
     async fn begin(&mut self, spawn: &Spawn<'_>) -> Result<(), Error> {
-        self.handshake().await?;
+        let http = self.handshake().await?;
         let (acp_mode, read_only) = permission_mode(spawn.permission_mode);
         self.machine.read_only = read_only;
 
         let mut mcp_servers = Vec::new();
         let mut system_append = String::new();
-        if let Some(spec) = mcp_server_spec(spawn, read_only) {
+        if let Some(listen) = spawn.opts.serve.as_ref().and_then(|s| s.http.as_ref()) {
+            if !http {
+                return Err(Error::Antigravity(
+                    "This version of Antigravity doesn't advertise HTTP MCP support. Update agy to use Lockbook tools.".into(),
+                ));
+            }
+            let server = listen(read_only).map_err(|err| {
+                Error::Antigravity(format!("Couldn't start Lockbook's local MCP server: {err}"))
+            })?;
+            mcp_servers.push(json!({
+                "type": "http",
+                "name": TOOLS,
+                "url": server.url,
+                "headers": [{"name": "Authorization", "value": format!("Bearer {}", server.bearer)}],
+            }));
+            self.mcp = Some(server);
             self.machine.import.mcp_attached = true;
-            mcp_servers.push(spec);
-            system_append.push_str(
-                "These tools work in the user's Lockbook, a vault of notes. Check Lockbook tools \
-                 when asked about the user's notes.",
-            );
+            system_append = match spawn.opts.serve.as_ref() {
+                Some(serve) => instructions(serve).await,
+                None => None,
+            }
+            .unwrap_or_else(|| "These tools work in the user's Lockbook, a vault of notes.".into());
+            system_append.push_str("\n\nCheck Lockbook tools when asked about the user's notes.");
             if read_only {
                 system_append.push_str(
                     "\n\nLockbook is read only. You can list, search, read and request read access.",
@@ -204,20 +223,21 @@ impl Running {
         Ok(())
     }
 
-    async fn handshake(&mut self) -> Result<(), Error> {
-        self.call(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {
-                    "name": "lockbook",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-            }),
-        )
-        .await?;
-        Ok(())
+    async fn handshake(&mut self) -> Result<bool, Error> {
+        let result = self
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "lockbook",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            )
+            .await?;
+        Ok(result.pointer("/agentCapabilities/mcpCapabilities/http") == Some(&Value::Bool(true)))
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
@@ -227,6 +247,7 @@ impl Running {
             loop {
                 match self.stdout.next_line().await {
                     Ok(Some(line)) => {
+                        let line = redact(self.mcp.as_ref(), line);
                         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
                         match (message.get("method"), message.get("id")) {
                             (None, Some(answered)) if answered.as_u64() == Some(id) => {
@@ -302,16 +323,23 @@ impl Running {
             if !ready.is_empty() {
                 return Ok(Some(ready));
             }
-            match self.stdout.next_line().await {
-                Ok(Some(line)) => {
-                    self.machine.receive(&line);
-                    self.flush_outbound();
-                }
-                Ok(None) => return Ok(None),
-                Err(err) if err.kind() == ErrorKind::InvalidData => {}
-                Err(err) => return Err(err),
+            tokio::select! {
+                line = self.stdout.next_line() => match line {
+                    Ok(Some(line)) => {
+                        self.machine.receive(&redact(self.mcp.as_ref(), line));
+                        self.flush_outbound();
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(err) if err.kind() == ErrorKind::InvalidData => {}
+                    Err(err) => return Err(err),
+                },
+                Some((message, reply)) = asked(&mut self.mcp) => self.machine.asked(message, reply),
             }
         }
+    }
+
+    pub(crate) fn answer(&mut self, request: &str, reply: Option<Value>) {
+        self.machine.answer(request, reply);
     }
 
     pub(crate) fn say(
@@ -357,13 +385,42 @@ impl Running {
     }
 
     pub(crate) async fn finish(mut self, grace: Duration) -> String {
+        if let Some(mcp) = &self.mcp {
+            mcp.task.abort();
+        }
         if !grace.is_zero() {
             self.machine.close();
             self.flush_outbound();
         }
         self.outbox = None;
-        self.process.finish(grace).await
+        redact(self.mcp.as_ref(), self.process.finish(grace).await)
     }
+}
+
+async fn asked(mcp: &mut Option<HttpMcp>) -> Option<Asked> {
+    match mcp {
+        Some(mcp) => mcp.asked.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn instructions(serve: &Serve) -> Option<String> {
+    let serve = serve.clone();
+    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}});
+    let begun = tokio::task::spawn_blocking(move || serve.handle(initialize))
+        .await
+        .ok()??;
+    Some(begun.pointer("/result/instructions")?.as_str()?.to_string())
+}
+
+// ACP diagnostics can echo the session configuration. Keep the bearer out of synced turns.
+fn redact(mcp: Option<&HttpMcp>, text: String) -> String {
+    if let Some(mcp) = mcp
+        && text.contains(&mcp.bearer)
+    {
+        return text.replace(&mcp.bearer, "[redacted]");
+    }
+    text
 }
 
 /// Pure, IO-free ACP session state machine: owns the active turn, held follow-up queue, pending
@@ -376,6 +433,8 @@ struct Machine {
     active: Option<(u64, Uuid)>,
     held: VecDeque<Message>,
     requests: HashMap<String, PendingApproval>,
+    relayed: u64,
+    waiting: HashMap<String, oneshot::Sender<Option<Value>>>,
     import: Import,
     outbound: VecDeque<Value>,
     ready: VecDeque<Frame>,
@@ -403,6 +462,8 @@ impl Machine {
             active: None,
             held: VecDeque::new(),
             requests: HashMap::new(),
+            relayed: 0,
+            waiting: HashMap::new(),
             import: Import::default(),
             outbound: VecDeque::new(),
             ready: VecDeque::new(),
@@ -544,6 +605,28 @@ impl Machine {
         }
     }
 
+    fn asked(&mut self, message: Value, reply: oneshot::Sender<Option<Value>>) {
+        let tool = message.pointer("/params/name").and_then(Value::as_str);
+        let args = message.pointer("/params/arguments");
+        if self.read_only
+            && !allowed_read_only(tool.unwrap_or_default(), args.unwrap_or(&Value::Null))
+        {
+            let why = "Lockbook is read only. Ask the user to change permissions before writing.";
+            let _ = reply.send(refusal(&message, why));
+            return;
+        }
+        self.relayed += 1;
+        let request = format!("mcp-{}", self.relayed);
+        self.waiting.insert(request.clone(), reply);
+        self.ready.push_back(Frame::Asks { request, message });
+    }
+
+    fn answer(&mut self, request: &str, reply: Option<Value>) {
+        if let Some(waiting) = self.waiting.remove(request) {
+            let _ = waiting.send(reply);
+        }
+    }
+
     fn close(&mut self) {
         if !self.session.is_empty() {
             self.request("session/close", json!({"sessionId": self.session}));
@@ -635,19 +718,13 @@ impl Machine {
         }
 
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
-        let raw_name = tool_call
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let (raw_name, input) = called(tool_call);
+        let raw_name = raw_name.as_str();
         let call_id = tool_call
             .get("toolCallId")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let input = tool_call
-            .get("rawInput")
-            .or_else(|| tool_call.get("args"))
-            .unwrap_or(&Value::Null);
 
         let lockbook_prefix = format!("mcp_{TOOLS}_");
         if self.import.mcp_attached
@@ -664,6 +741,17 @@ impl Machine {
         }
 
         let asks = self.import.permission_asks(tool_call);
+        let is_execute = tool_call.get("kind").and_then(Value::as_str) == Some("execute")
+            || raw_name == "run_command";
+        let command = is_execute
+            .then(|| {
+                input
+                    .get("CommandLine")
+                    .or_else(|| input.get("command"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .flatten();
         let key = id.to_string();
         self.requests
             .insert(key.clone(), PendingApproval { id, allow_id, deny_id, call: call_id.clone() });
@@ -671,7 +759,9 @@ impl Machine {
             id: key,
             call: call_id,
             asks,
+            command,
             reason: None,
+            wider: None,
         }));
     }
 
@@ -732,6 +822,12 @@ fn parse_models(session: &Value) -> Vec<Model> {
                 .and_then(Value::as_str)
                 .unwrap_or(id)
                 .to_string();
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_string);
             let prefix = format!("{id}-");
             let mut efforts: Vec<String> = EFFORT_ORDER
                 .iter()
@@ -750,6 +846,7 @@ fn parse_models(session: &Value) -> Vec<Model> {
             models.push(Model {
                 id: id.to_string(),
                 name,
+                description,
                 efforts,
                 effort: is_default.then(|| default_effort.clone()).flatten(),
                 service_tiers: Vec::new(),
@@ -772,9 +869,16 @@ fn parse_models(session: &Value) -> Vec<Model> {
         .filter_map(|entry| {
             let id = entry.get("modelId").and_then(Value::as_str)?;
             let name = entry.get("name").and_then(Value::as_str).unwrap_or(id);
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_string);
             Some(Model {
                 id: id.to_string(),
                 name: name.to_string(),
+                description,
                 efforts: Vec::new(),
                 effort: None,
                 service_tiers: Vec::new(),
@@ -794,28 +898,36 @@ fn permission_mode(mode: Option<&str>) -> (Option<&'static str>, bool) {
     }
 }
 
-/// Builds the ACP `stdio` MCP server entry pointing at `lockbook mcp` sharing the vault data
-/// directory over `lb-rs` IPC.
-fn mcp_server_spec(spawn: &Spawn<'_>, read_only: bool) -> Option<Value> {
-    let data_dir = spawn.data_dir?;
-    let bin = &spawn.opts.mcp;
-    if !bin.is_file() {
-        return None;
+/// Only auto-approve the exact tool names we expose, never arbitrary MCP prefixes.
+fn is_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "search" | "read" | "list" | "edit" | "create" | "move" | "delete" | "request_access"
+    )
+}
+
+fn called(call: &Value) -> (String, &Value) {
+    let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+    let input = call
+        .get("rawInput")
+        .or_else(|| call.get("args"))
+        .unwrap_or(&Value::Null);
+    let text = |key: &str| input.get(key).and_then(Value::as_str);
+    match (name, text("ServerName"), text("ToolName")) {
+        ("call_mcp_tool", Some(server), Some(tool)) => {
+            (format!("mcp_{server}_{tool}"), input.get("Arguments").unwrap_or(&Value::Null))
+        }
+        _ => (name.to_string(), input),
     }
-    let mut args = vec![
-        "mcp".to_string(),
-        format!("--data-dir={}", data_dir.to_string_lossy()),
-        format!("--thread={}", spawn.thread),
-    ];
-    if read_only {
-        args.push("--read-only".to_string());
-    }
-    Some(json!({
-        "name": TOOLS,
-        "command": bin.to_string_lossy(),
-        "args": args,
-        "env": [],
-    }))
+}
+
+fn looks_up_tools(call: &Value) -> bool {
+    let (name, input) = called(call);
+    name == "read_file"
+        && input
+            .get("Path")
+            .and_then(Value::as_str)
+            .is_some_and(|path| path.contains("/antigravity-cli/mcp/"))
 }
 
 fn current_model(value: &Value) -> Option<String> {
@@ -945,15 +1057,12 @@ impl Import {
         let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
             return Vec::new();
         };
+        if looks_up_tools(update) {
+            return Vec::new();
+        }
         let mut frames = Vec::new();
-        let raw_name = update
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let input = update
-            .get("rawInput")
-            .or_else(|| update.get("args"))
-            .unwrap_or(&Value::Null);
+        let (raw_name, input) = called(update);
+        let raw_name = raw_name.as_str();
 
         if !self.calls.contains_key(id) {
             frames.extend(self.flush());
@@ -1268,14 +1377,8 @@ impl Import {
     }
 
     fn permission_asks(&self, tool_call: &Value) -> String {
-        let name = tool_call
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let input = tool_call
-            .get("rawInput")
-            .or_else(|| tool_call.get("args"))
-            .unwrap_or(&Value::Null);
+        let (name, input) = called(tool_call);
+        let name = name.as_str();
         let title_str = tool_call
             .get("title")
             .and_then(Value::as_str)
@@ -1401,38 +1504,6 @@ pub fn find() -> PathBuf {
         .chain(shared)
         .find(|at| at.is_file())
         .unwrap_or_else(|| "agy".into())
-}
-
-/// Locates the `lockbook` CLI binary (alongside the current executable, on `PATH`, or in standard
-/// user/Homebrew install directories) to run `lockbook mcp` for Antigravity sessions.
-pub fn find_mcp() -> PathBuf {
-    let exe = std::env::current_exe().ok();
-    let exe_dir = exe.as_deref().and_then(Path::parent);
-    let exe_parent = exe_dir.and_then(Path::parent);
-    let beside = [exe_dir, exe_parent]
-        .into_iter()
-        .flatten()
-        .map(|dir| dir.join("lockbook"));
-
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let on_path = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|dir| dir.join("lockbook"));
-    let installed = [".cargo/bin/lockbook", ".local/bin/lockbook"]
-        .iter()
-        .filter_map(|at| Some(home.as_ref()?.join(at)));
-    let shared = ["/opt/homebrew/bin/lockbook", "/usr/local/bin/lockbook"]
-        .iter()
-        .map(PathBuf::from);
-
-    beside
-        .chain(on_path)
-        .chain(installed)
-        .chain(shared)
-        .find(|at| at.is_file())
-        .unwrap_or_else(|| "lockbook".into())
 }
 
 #[cfg(test)]
@@ -1627,9 +1698,15 @@ mod tests {
         let frames = import.update(&json!({
             "sessionUpdate": "tool_call",
             "toolCallId": "c3",
-            "name": "mcp_lockbook_request_access",
+            "name": "call_mcp_tool",
+            "kind": "execute",
+            "title": "MCP Tool request_access",
             "status": "in_progress",
-            "rawInput": {"path": "/notes", "reason": "check plan", "write": false}
+            "rawInput": {
+                "ServerName": "lockbook",
+                "ToolName": "request_access",
+                "Arguments": {"path": "/notes", "reason": "check plan", "write": false}
+            }
         }));
         match &frames[0] {
             Frame::Items(items) => match &items[0].1 {
@@ -1761,7 +1838,9 @@ mod tests {
                 "method": "session/request_permission",
                 "params": {
                     "sessionId": "sess-1",
-                    "toolCall": {"toolCallId": "m1", "name": "mcp_lockbook_read", "rawInput": {"path": "/a.md"}},
+                    "toolCall": {"toolCallId": "m1", "name": "call_mcp_tool", "rawInput": {
+                        "ServerName": "lockbook", "ToolName": "read", "Arguments": {"path": "/a.md"}
+                    }},
                     "options": [
                         {"optionId": "allow_once", "kind": "allow_once"},
                         {"optionId": "reject_once", "kind": "reject_once"}
@@ -1777,7 +1856,9 @@ mod tests {
                 "method": "session/request_permission",
                 "params": {
                     "sessionId": "sess-1",
-                    "toolCall": {"toolCallId": "m2", "name": "mcp_lockbook_create", "rawInput": {"path": "/b.md"}},
+                    "toolCall": {"toolCallId": "m2", "name": "call_mcp_tool", "rawInput": {
+                        "ServerName": "lockbook", "ToolName": "create", "Arguments": {"path": "/b.md"}
+                    }},
                     "options": [
                         {"optionId": "allow_once", "kind": "allow_once"},
                         {"optionId": "reject_once", "kind": "reject_once"}
@@ -1816,6 +1897,51 @@ mod tests {
         assert_eq!(out[0]["result"]["outcome"]["outcome"], "cancelled");
         assert_eq!(out[1]["method"], "session/cancel");
         assert!(matches!(m.drain_frames().as_slice(), [Frame::Resolved(_)]));
+    }
+
+    #[test]
+    fn tool_lookups_stay_out_of_the_transcript() {
+        let mut import = import();
+        let lookup = |status: &str| {
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "l1",
+                "name": "read_file",
+                "kind": "read",
+                "status": status,
+                "rawInput": {"Path": "/Users/me/.gemini/antigravity-cli/mcp/lockbook/read.json"}
+            })
+        };
+        assert!(import.update(&lookup("in_progress")).is_empty());
+        assert!(import.update(&lookup("completed")).is_empty());
+    }
+
+    #[test]
+    fn relayed_tool_calls_wait_for_an_answer_and_read_only_refuses_writes() {
+        let call = |tool: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": {"path": "/a.md"}}
+            })
+        };
+        let mut m = attached_machine(true);
+        let (reply, mut answer) = oneshot::channel();
+        m.asked(call("read"), reply);
+        let frames = m.drain_frames();
+        let [Frame::Asks { request, message }] = frames.as_slice() else {
+            panic!("{frames:?}");
+        };
+        assert_eq!(message, &call("read"));
+        assert!(answer.try_recv().is_err());
+        m.answer(request, Some(json!({"id": 7})));
+        assert_eq!(answer.try_recv().unwrap(), Some(json!({"id": 7})));
+
+        let (reply, mut answer) = oneshot::channel();
+        m.asked(call("edit"), reply);
+        assert!(m.drain_frames().is_empty());
+        assert_eq!(answer.try_recv().unwrap().unwrap()["result"]["isError"], true);
     }
 
     #[test]

@@ -408,7 +408,7 @@ impl Import {
         let name = block.get("name")?.as_str()?.to_string();
         let input = block.get("input").cloned().unwrap_or(Value::Null);
         let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
-        let item = match name.as_str() {
+        let mut item = match name.as_str() {
             "Task" | "Agent" => Item::Subagent {
                 agent: id.clone(),
                 title: one_line(text("description")),
@@ -416,6 +416,11 @@ impl Import {
             },
             _ => Item::call(&id, &name, self.inside(&title(&input))),
         };
+        if let Item::Call { args, .. } = &mut item
+            && name == "mcp__lockbook__request_access"
+        {
+            *args = input.clone();
+        }
         self.calls.insert(id, Called { name, input });
         Some(item)
     }
@@ -765,6 +770,16 @@ mod tests {
         let done = items(&mut import, result(None, "t1", "1\tfn main", false, json!({})));
         let kept = Item::Result { call: "t1".into(), ok: true, detail: Detail::None };
         assert_eq!(done, vec![(None, kept)]);
+    }
+
+    #[test]
+    fn keeps_lockbook_access_requests_for_the_approval_prompt() {
+        let input = json!({"path": "/plans/", "reason": "update the plan", "write": true});
+        let call = json!([{"type": "tool_use", "id": "t1", "name": "mcp__lockbook__request_access",
+            "input": input}]);
+        let called = items(&mut import(), assistant(None, call));
+        let [(None, Item::Call { args, .. })] = called.as_slice() else { panic!() };
+        assert_eq!(args, &input);
     }
 
     #[test]

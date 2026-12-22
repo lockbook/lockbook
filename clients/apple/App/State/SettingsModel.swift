@@ -3,14 +3,30 @@ import SwiftWorkspace
 
 @Observable class SettingsModel {
     var usage: UsageMetrics? = nil
+    #if LOCKBOOK_DIRECT
+    var paymentPlatform: PaymentPlatform?
+    var isPremium: Bool? {
+        guard AppState.shared.account?.isSubAccount == false else { return nil }
+        return usage?.hasPremium
+    }
+    #else
     var isPremium: Bool? = nil
+    #endif
 
     func load() {
-        loadTier()
+        loadSubscriptionInfo()
         loadUsages()
     }
 
     func loadTier() {
+        #if LOCKBOOK_DIRECT
+        loadUsages()
+        #else
+        loadSubscriptionInfo()
+        #endif
+    }
+
+    func loadSubscriptionInfo() {
         guard AppState.shared.account?.isSubAccount != true else {
             return
         }
@@ -21,7 +37,11 @@ import SwiftWorkspace
             DispatchQueue.main.async {
                 switch res {
                 case let .success(info):
+                    #if LOCKBOOK_DIRECT
+                    self.paymentPlatform = info?.platform
+                    #else
                     self.isPremium = info?.isPremium() ?? false
+                    #endif
                 case let .failure(err):
                     self.report(err)
                 }

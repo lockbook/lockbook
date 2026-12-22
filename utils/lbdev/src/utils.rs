@@ -15,13 +15,14 @@ pub trait CommandRunner {
 impl CommandRunner for Command {
     #[track_caller]
     fn assert_success(&mut self) -> CliResult<()> {
-        if !self.status().unwrap().success() {
+        let status = self.status()?;
+        if !status.success() {
             Err(CliError {
                 msg: format!(
                     "{self:?} did not exit successfully\ninvoked at: {}",
                     Location::caller()
                 ),
-                status: self.status().unwrap().code().unwrap(),
+                status: status.code().unwrap_or(1),
             })
         } else {
             Ok(())
@@ -30,7 +31,7 @@ impl CommandRunner for Command {
 
     #[track_caller]
     fn success_output(&mut self) -> CliResult<Output> {
-        let out = self.output().unwrap();
+        let out = self.output()?;
 
         if !out.status.success() {
             return Err(CliError {
@@ -38,7 +39,7 @@ impl CommandRunner for Command {
                     "{self:?} did not exit successfully\ninvoked at: {}",
                     Location::caller()
                 ),
-                status: self.status().unwrap().code().unwrap(),
+                status: out.status.code().unwrap_or(1),
             });
         }
 

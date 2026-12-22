@@ -1,5 +1,27 @@
 import SwiftUI
 
+#if os(macOS) && LOCKBOOK_DIRECT
+    import Sparkle
+
+    @MainActor private final class AppUpdates: ObservableObject {
+        private let controller = SPUStandardUpdaterController(
+            startingUpdater: !isPreviewEnvironmentKey.defaultValue,
+            updaterDelegate: nil,
+            userDriverDelegate: nil
+        )
+        @Published private(set) var canCheckForUpdates = false
+
+        init() {
+            controller.updater.publisher(for: \.canCheckForUpdates)
+                .assign(to: &$canCheckForUpdates)
+        }
+
+        func checkForUpdates() {
+            controller.updater.checkForUpdates()
+        }
+    }
+#endif
+
 let mainWindowId = "main"
 
 @main
@@ -8,6 +30,9 @@ struct LockbookApp: App {
         URL(fileURLWithPath: ProcessInfo.processInfo.environment["LOCKBOOK_PATH"] ?? AppState.LB_LOC)
     }
     @State private var billingState = BillingState()
+    #if os(macOS) && LOCKBOOK_DIRECT
+        @StateObject private var updates = AppUpdates()
+    #endif
 
     @Environment(\.openWindow) private var openWindow
 
@@ -30,6 +55,13 @@ struct LockbookApp: App {
             .handlesExternalEvents(matching: ["*"])
         #endif
         .commands {
+            #if os(macOS) && LOCKBOOK_DIRECT
+                CommandGroup(after: .appInfo) {
+                    Button("Check for Updates…", action: updates.checkForUpdates)
+                        .disabled(!updates.canCheckForUpdates)
+                }
+            #endif
+
             CommandGroup(replacing: .newItem) {
                 Button("New File") {
                     NotificationCenter.default.post(name: .createNewFile, object: nil)

@@ -136,7 +136,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "admin"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "base64 0.13.1",
  "basic-human-duration",
@@ -3892,6 +3892,7 @@ dependencies = [
  "http 1.6.0",
  "http-body 1.1.0",
  "httparse",
+ "httpdate",
  "itoa 1.0.18",
  "pin-project-lite",
  "smallvec",
@@ -4618,7 +4619,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "lb-c"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "lb-rs",
  "test_utils",
@@ -4647,7 +4648,7 @@ source = "git+https://github.com/lockbook/lb-fonts#b0c78dd621be704aea25490078ebd
 
 [[package]]
 name = "lb-fs"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "cli-rs",
  "lb-rs",
@@ -4659,22 +4660,11 @@ dependencies = [
 
 [[package]]
 name = "lb-java"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "jni 0.21.1",
  "lb-rs",
  "serde_json",
-]
-
-[[package]]
-name = "lb-mcp"
-version = "26.12.11"
-dependencies = [
- "chrono",
- "lb-rs",
- "serde_json",
- "uuid",
- "web-time",
 ]
 
 [[package]]
@@ -4701,7 +4691,7 @@ dependencies = [
 
 [[package]]
 name = "lb-rs"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -4775,10 +4765,11 @@ name = "lb-thread"
 version = "26.12.4"
 dependencies = [
  "base64 0.13.1",
- "lb-mcp",
  "lb-rs",
  "libc",
+ "reqwest 0.13.5",
  "serde_json",
+ "sha2 0.11.3",
  "similar",
  "test_utils",
  "tokio",
@@ -4805,8 +4796,9 @@ dependencies = [
 
 [[package]]
 name = "lbdev"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
+ "base64 0.22.1",
  "chrono-tz",
  "cli-rs",
  "dotenvy",
@@ -4814,11 +4806,15 @@ dependencies = [
  "google-androidpublisher3",
  "hex",
  "jsonwebtoken 9.3.1",
+ "plist",
  "regex",
  "reqwest 0.11.27",
+ "ring 0.17.14",
+ "roxmltree 0.21.1",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tempfile",
  "tokio",
  "toml 0.7.8",
  "toml_edit 0.19.15",
@@ -4959,7 +4955,7 @@ dependencies = [
 
 [[package]]
 name = "lockbook"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "arboard",
  "chrono",
@@ -4968,7 +4964,6 @@ dependencies = [
  "fs_extra",
  "is-terminal",
  "lb-fs",
- "lb-mcp",
  "lb-rs",
  "notify",
  "rpassword",
@@ -4977,7 +4972,7 @@ dependencies = [
 
 [[package]]
 name = "lockbook-desktop"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "arboard",
  "chrono",
@@ -5009,14 +5004,14 @@ dependencies = [
 
 [[package]]
 name = "lockbook-linux"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "lockbook-desktop",
 ]
 
 [[package]]
 name = "lockbook-server"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "async-trait",
  "base64 0.13.1",
@@ -5055,7 +5050,7 @@ dependencies = [
 
 [[package]]
 name = "lockbook-windows"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "lockbook-desktop",
 ]
@@ -6792,6 +6787,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
+name = "plist"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7da1d65da6dd5d1e44199ac0f58712d241c0f439f80adea8924d832384087f85"
+dependencies = [
+ "base64 0.22.1",
+ "indexmap 2.14.2",
+ "quick-xml 0.41.0",
+ "serde",
+ "time",
+]
+
+[[package]]
 name = "plotters"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7181,6 +7189,15 @@ checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
 dependencies = [
  "memchr",
  "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -9093,7 +9110,7 @@ dependencies = [
 
 [[package]]
 name = "test_utils"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "async-trait",
  "bincode 1.3.3",
@@ -11787,7 +11804,7 @@ checksum = "d135d17ab770252ad95e9a872d365cf3090e3be864a34ab46f48555993efc904"
 
 [[package]]
 name = "winstaller"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "eframe",
  "egui_extras",
@@ -11833,7 +11850,7 @@ dependencies = [
 
 [[package]]
 name = "workspace"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "base64 0.22.1",
  "basic-human-duration",
@@ -11856,6 +11873,9 @@ dependencies = [
  "glam",
  "glyphon",
  "hayro",
+ "http-body-util",
+ "hyper 1.13.1",
+ "hyper-util",
  "image 0.25.10",
  "indexmap 2.14.2",
  "jni 0.21.1",
@@ -11864,7 +11884,6 @@ dependencies = [
  "lazy_static",
  "lb-chat",
  "lb-fonts",
- "lb-mcp",
  "lb-rs",
  "lb-thread",
  "linkify",
@@ -11960,7 +11979,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-ffi"
-version = "26.12.15"
+version = "26.12.21"
 dependencies = [
  "egui",
  "egui_extras",

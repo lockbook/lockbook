@@ -1,10 +1,63 @@
+#if !LOCKBOOK_DIRECT
 import StoreKit
+#endif
 import SwiftUI
 import SwiftWorkspace
 
 @Observable class BillingState {
-    static let MONTHLY_SUBSCRIPTION_PRODUCT_ID = "basic.premium"
     static let PREMIUM_DATA_CAP: Double = 30_000_000_000
+
+    #if LOCKBOOK_DIRECT
+    enum StripePage {
+        case checkout, portal
+
+        func url(_ address: String) -> URL? {
+            let host = self == .checkout ? "checkout.stripe.com" : "billing.stripe.com"
+            guard let url = URL(string: address), url.scheme == "https", url.host() == host,
+                  url.user() == nil, url.password() == nil, url.port == nil || url.port == 443 else {
+                return nil
+            }
+            return url
+        }
+    }
+
+    private(set) var openingStripe = false
+
+    @MainActor func open(_ page: StripePage) async throws {
+        try Task.checkCancellation()
+        guard !openingStripe else { throw CancellationError() }
+        openingStripe = true
+        defer { openingStripe = false }
+
+        let result = await Task.detached(priority: .userInitiated) {
+            switch page {
+            case .checkout: AppState.lb.stripeCheckoutURL()
+            case .portal: AppState.lb.stripeBillingPortalURL()
+            }
+        }.value
+        try Task.checkCancellation()
+        guard let url = page.url(try result.get()), NSWorkspace.shared.open(url) else {
+            throw URLError(.badURL)
+        }
+    }
+
+    // A canceled Stripe account can still have a subscription record. Only
+    // the server's refreshed cap confirms that the upgrade has taken effect.
+    @concurrent func waitForPremium() async throws -> Bool {
+        let deadline = ContinuousClock.now + .seconds(15 * 60)
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            if let usage = try? AppState.lb.refreshUsage().get(), usage.hasPremium == true {
+                try Task.checkCancellation()
+                Task.detached { _ = AppState.lb.sync() }
+                return true
+            }
+            try await Task.sleep(for: .seconds(3))
+        }
+        return false
+    }
+    #else
+    static let MONTHLY_SUBSCRIPTION_PRODUCT_ID = "basic.premium"
 
     var subProduct: Product?
     var purchaseState: PurchaseState = .uninitiated
@@ -113,8 +166,16 @@ import SwiftWorkspace
             await MainActor.run { purchaseState = .failure }
         }
     }
+    #endif
 }
 
+#if LOCKBOOK_DIRECT
+extension UsageMetrics {
+    var hasPremium: Bool? {
+        dataCap.map { Double($0.exact) >= BillingState.PREMIUM_DATA_CAP }
+    }
+}
+#else
 enum PurchaseState {
     case uninitiated
     case processing
@@ -122,6 +183,7 @@ enum PurchaseState {
     case success
     case failure
 }
+#endif
 
 extension BillingState {
     static var preview: BillingState {

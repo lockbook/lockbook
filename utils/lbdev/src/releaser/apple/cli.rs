@@ -12,8 +12,9 @@ use std::process::Command;
 static CLI_NAME: &str = "lockbook-cli-macos.tar.gz";
 
 pub fn release() -> CliResult<()> {
+    let (client, release) = super::github_release()?;
     build()?;
-    upload();
+    upload(&client, release.id)?;
     update_brew()?;
 
     Ok(())
@@ -64,26 +65,21 @@ fn tarred_binary() -> String {
     format!("target/universal-cli/{CLI_NAME}")
 }
 
-fn upload() {
-    let gh = Github::env();
-    let client = ReleaseClient::new(gh.0).unwrap();
-    let release = client
-        .get_release_by_tag_name(&lb_repo(), &lb_version())
-        .unwrap();
-    let file = File::open(tarred_binary()).unwrap();
+pub(super) fn upload(client: &ReleaseClient, id: u64) -> CliResult<()> {
     client
         .upload_release_asset(
             &lb_repo(),
-            release.id,
-            "lockbook-cli-macos.tar.gz",
+            id,
+            CLI_NAME,
             "application/gzip",
-            file,
+            File::open(tarred_binary())?,
             None,
         )
-        .unwrap();
+        .map_err(|e| format!("Failed to upload {CLI_NAME}: {e:?}"))?;
+    Ok(())
 }
 
-fn update_brew() -> CliResult<()> {
+pub fn update_brew() -> CliResult<()> {
     let gh = Github::env();
     let temp_dir = env::temp_dir().join("homebrew-lockbook");
 

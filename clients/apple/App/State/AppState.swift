@@ -84,14 +84,10 @@ import SwiftWorkspace
                     throw CocoaError(.fileWriteNoPermission)
                 }
                 let location = group.appendingPathComponent("data", isDirectory: true)
-                let legacy = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".lockbook", isDirectory: true)
-                if !fm.fileExists(atPath: location.path), fm.fileExists(atPath: legacy.path) {
-                    try fm.moveItem(at: legacy, to: location)
-                }
                 try fm.createDirectory(at: location, withIntermediateDirectories: true)
                 return location.path
             } catch {
-                fatalError("Could not move Lockbook data to its shared container: \(error)")
+                fatalError("Could not open Lockbook’s shared data directory: \(error)")
             }
         #else
             resolveIOSWritablePath()

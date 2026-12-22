@@ -282,6 +282,9 @@ struct HomeView: View {
             reconcileSyncPill()
 
             if status.outOfSpace, !hideOutOfSpaceAlert {
+                #if LOCKBOOK_DIRECT
+                guard !showUpgrade else { return }
+                #endif
                 showOutOfSpaceAlert = true
             }
         }
@@ -306,6 +309,9 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showUpgrade) {
             if let upgradeModel {
+                #if LOCKBOOK_DIRECT
+                UpgradeAccountView(settingsModel: upgradeModel)
+                #else
                 NavigationStack {
                     UpgradeAccountView(settingsModel: upgradeModel)
                         .toolbar {
@@ -316,6 +322,7 @@ struct HomeView: View {
                 }
                 #if os(macOS)
                     .frame(minWidth: 420, minHeight: 520)
+                #endif
                 #endif
             }
         }
@@ -771,7 +778,7 @@ struct HomeView: View {
             #endif
         }
         .sheet(isPresented: $showCreateFile) {
-            CreateFileSheet(fileTreeModel: fileTreeModel)
+            CreateFileSheet(fileTreeModel: fileTreeModel, mode: .create(location: defaultCreateLocation))
         }
         #if os(iOS)
             .sheet(isPresented: $showSettings) {
@@ -855,6 +862,18 @@ struct HomeView: View {
         }
 
         return filesModel.idsToFiles[id]
+    }
+
+    private var defaultCreateLocation: LocationChoice {
+        guard let doc = openDocFile, filesModel.idsToFiles[doc.parent] != nil else {
+            return .root
+        }
+
+        #if os(iOS)
+            return horizontalSizeClass == .regular ? .alongside : .root
+        #else
+            return .alongside
+        #endif
     }
 
     private func titlePill(for file: File) -> some View {
