@@ -1,3 +1,7 @@
+use crate::artifacts::{
+    ConflictPolicy, DEFAULT_AUTO_ATTACH_MAX_BYTES, import_artifact_as, import_artifact_bytes_as,
+    is_image_path, scan_turn_artifacts,
+};
 use crate::claude;
 use crate::handoff::{HandoffError, HandoffPlan, build_handoff_seed, latest_session};
 use crate::harness::{
@@ -1159,6 +1163,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             let item = Item::Said { text: text.trim().to_string(), model: String::new() };
             self.write(Body::Item { turn, agent: None, item }).await?;
         }
+        if outcome == Outcome::Done {
+            self.capture_turn_settle(turn).await;
+        }
         self.end(turn, outcome, detail.clone()).await?;
         for message in turned.messages {
             if let Some(at) = self.waiting.iter().position(|turn| *turn == message) {
@@ -1168,6 +1175,73 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
         self.abandon();
         Ok(())
+    }
+
+    async fn capture_turn_settle(&mut self, turn: Uuid) {
+        if self.opts.auto_attach_embeds
+            && let Ok(buffer) = read(self.lb, self.thread).await
+        {
+            let dir = self.dir.clone();
+            let candidates = tokio::task::spawn_blocking(move || {
+                scan_turn_artifacts(&buffer, turn, Some(&dir))
+            })
+            .await
+            .unwrap_or_default();
+
+            for candidate in candidates {
+                let eligible = candidate.is_embed
+                    && is_image_path(&candidate.local_path)
+                    && candidate
+                        .size_bytes
+                        .is_some_and(|sz| sz <= DEFAULT_AUTO_ATTACH_MAX_BYTES)
+                    && (!candidate.already_imported || candidate.updated_since_import);
+                if !eligible {
+                    continue;
+                }
+                if let Ok((_, Some(line))) = import_artifact_as(
+                    self.lb,
+                    self.thread,
+                    &self.me,
+                    &candidate.local_path,
+                    candidate.rel_path.as_deref(),
+                    Some(turn),
+                    ConflictPolicy::NewSnapshot,
+                )
+                .await
+                {
+                    self.wrote = true;
+                    (self.on_event)(Event::Line(line));
+                    self.dirty.notify_one();
+                }
+            }
+        }
+
+        if self.opts.capture_git_checkpoint {
+            let dir = self.dir.clone();
+            let captured = tokio::task::spawn_blocking(move || {
+                crate::worktree::capture_git_checkpoint(&dir)
+            })
+            .await;
+            if let Ok(Ok(checkpoint)) = captured
+                && let Ok(bytes) = serde_json::to_vec(&checkpoint)
+                && let Ok((_, Some(line))) = import_artifact_bytes_as(
+                    self.lb,
+                    self.thread,
+                    &self.me,
+                    "git_checkpoint.json",
+                    Some("git_checkpoint.json"),
+                    "git_checkpoint.json",
+                    &bytes,
+                    Some(turn),
+                    ConflictPolicy::NewSnapshot,
+                )
+                .await
+            {
+                self.wrote = true;
+                (self.on_event)(Event::Line(line));
+                self.dirty.notify_one();
+            }
+        }
     }
 
     async fn task_began(&mut self, task: TaskBegan) -> Result<(), Error> {

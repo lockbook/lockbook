@@ -22,6 +22,7 @@ const LONG_NOTE: usize = 24 * 1024;
 const INDEX_TTL: Duration = Duration::from_secs(30);
 const SHORT_ID: usize = 8;
 const INSTRUCTIONS_CAP: usize = 16 * 1024;
+pub const ATTACH_MAX_BYTES: u64 = 25 * 1024 * 1024;
 
 pub const INSTRUCTIONS: &str = "AGENTS.md";
 const THREAD: &str = ".thread";
@@ -126,12 +127,17 @@ impl Resolved {
 pub struct Tools {
     lb: Lb,
     scope: Scope,
+    thread: Option<Uuid>,
     index: Option<SearchIndex>,
 }
 
 impl Tools {
     pub fn new(lb: Lb, scope: Scope) -> Self {
-        Self { lb, scope, index: None }
+        Self { lb, scope, thread: None, index: None }
+    }
+
+    pub(super) fn set_thread(&mut self, thread: Option<Uuid>) {
+        self.thread = thread;
     }
 
     pub fn scope(&self) -> &Scope {
@@ -153,6 +159,7 @@ impl Tools {
             "create" => self.create(args),
             "move" => self.mv(args),
             "delete" => self.delete(args),
+            "attach" => self.attach(args),
             other => Err(format!("no tool named {other}").into()),
         };
         answer.map_or_else(|refused| refused, Outcome::ok)
@@ -279,11 +286,12 @@ impl Tools {
     }
 
     pub(super) fn wants(&self, name: &str, args: &Value) -> Option<Wants> {
-        if !matches!(name, "read" | "list" | "edit" | "create" | "move" | "delete") {
+        if !matches!(name, "read" | "list" | "edit" | "create" | "move" | "delete" | "attach") {
             return None;
         }
         let path = match name {
             "create" => normalize(&str_arg(args, "path")),
+            "attach" => self.attach_dest_for_wants(args)?,
             _ => self.reach(&str_arg(args, "path"))?,
         };
         if self.scope.walled(&path) {
@@ -293,7 +301,7 @@ impl Tools {
         // skip vault lookups entirely.
         match name {
             "read" | "list" if self.scope.allowed(&path) => return None,
-            "edit" | "create" | "delete" if self.scope.writable(&path) => return None,
+            "edit" | "create" | "delete" | "attach" if self.scope.writable(&path) => return None,
             "move" => {
                 let to = normalize(&str_arg(args, "to"));
                 if to.ends_with('/') || self.scope.walled(&to) {
@@ -328,6 +336,15 @@ impl Tools {
                     return None;
                 }
                 (format!("create {path}"), vec![(path, true)])
+            }
+            "attach" => {
+                if path.ends_with('/')
+                    || path.ends_with(THREAD)
+                    || file.as_ref().is_some_and(File::is_folder)
+                {
+                    return None;
+                }
+                (format!("attach {path}"), vec![(path, true)])
             }
             "move" => {
                 let file = file?;
@@ -883,6 +900,186 @@ impl Tools {
         self.index_remove(file.id);
         Ok(format!("deleted {path}"))
     }
+
+    fn attach_name(local_path: &str, name_arg: &str) -> Result<String, Outcome> {
+        let chosen = if !name_arg.trim().is_empty() {
+            name_arg.trim().to_string()
+        } else {
+            let p = std::path::Path::new(local_path);
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| Outcome::err("attach could not determine a filename from local_path"))?
+                .to_string()
+        };
+        if chosen.contains('/') || chosen.contains('\\') || chosen == "." || chosen == ".." {
+            return Err(Outcome::err("name must be a single filename without path separators"));
+        }
+        if chosen.ends_with(THREAD) {
+            return Err(Outcome::err(
+                "you can't attach a .thread file; choose a name that doesn't end in .thread",
+            ));
+        }
+        Ok(chosen)
+    }
+
+    fn default_attach_folder(&self) -> Result<String, Outcome> {
+        if let Some(thread_id) = self.thread {
+            if let Ok(Some(att_folder)) = self.lb.get_attachments_folder(&thread_id) {
+                if let Ok(path) = self.lb.get_path_by_id(att_folder.id) {
+                    return Ok(folder(&path));
+                }
+            }
+            if let Ok(thread_path) = self.lb.get_path_by_id(thread_id) {
+                let (parent, file_name) = thread_path.rsplit_once('/').unwrap_or(("", &thread_path));
+                let stem = file_name.strip_suffix(THREAD).unwrap_or(file_name);
+                let parent_prefix = if parent.is_empty() { "" } else { parent };
+                if !stem.is_empty() {
+                    let candidate = format!("{parent_prefix}/{stem}-attachments");
+                    let blocked_by_doc = self
+                        .file_at(&candidate)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|f| f.is_document());
+                    if !blocked_by_doc {
+                        return Ok(folder(&candidate));
+                    }
+                }
+                return Ok(folder(&format!("{parent_prefix}/imports")));
+            }
+        }
+        match self.scope.working_dir() {
+            Some(dir) => Ok(folder(&format!("{dir}imports"))),
+            None => Err(Outcome::err("attach needs a folder when there is no working directory")),
+        }
+    }
+
+    fn attach_dest_for_wants(&self, args: &Value) -> Option<String> {
+        let raw_local = str_arg(args, "local_path");
+        let local_path = strip_local_file_scheme(raw_local.trim());
+        if local_path.is_empty() {
+            return None;
+        }
+        let name = Self::attach_name(&local_path, &str_arg(args, "name")).ok()?;
+        let raw_folder = str_arg(args, "folder");
+        let dest_folder = if raw_folder.trim().is_empty() {
+            self.default_attach_folder().ok()?
+        } else {
+            let resolved = self
+                .reach(raw_folder.trim())
+                .unwrap_or_else(|| normalize(raw_folder.trim()));
+            folder(&resolved)
+        };
+        Some(normalize(&format!("{dest_folder}{name}")))
+    }
+
+    fn attach(&mut self, args: &Value) -> Answer {
+        let raw_local = str_arg(args, "local_path");
+        let local_path = strip_local_file_scheme(raw_local.trim());
+        if local_path.is_empty() {
+            return Err(Outcome::err("attach needs a local_path"));
+        }
+        let name = Self::attach_name(&local_path, &str_arg(args, "name"))?;
+
+        let raw_folder = str_arg(args, "folder");
+        let dest_folder = if raw_folder.trim().is_empty() {
+            self.default_attach_folder()?
+        } else {
+            let resolved = self.target(raw_folder.trim())?;
+            folder(&resolved)
+        };
+
+        let dest_path = normalize(&format!("{dest_folder}{name}"));
+        if dest_path.ends_with('/') {
+            return Err(Outcome::err("the destination must name a file, not a folder"));
+        }
+        if self.scope.walled(&dest_path) {
+            return Err(Outcome::Abort {
+                text: format!(
+                    "the agent tried to write to {dest_path}, which is kept away from agents"
+                ),
+            });
+        }
+        if !self.scope.allowed(&dest_path) {
+            return Err(format!("{dest_path} {}", self.scope.refusal(&dest_path)).into());
+        }
+        if !self.scope.writable(&dest_path) {
+            let ask = "request_access asks the user to let you write";
+            return Err(format!("{dest_path} is in a folder you can only read; {ask}").into());
+        }
+
+        #[cfg(target_family = "wasm")]
+        {
+            return Err(Outcome::err("attach from local disk is not supported on web"));
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let meta = std::fs::metadata(&local_path).map_err(|err| {
+                Outcome::err(format!("could not read local file {local_path}: {err}"))
+            })?;
+            if !meta.is_file() {
+                return Err(Outcome::err(format!("{local_path} is not a regular file")));
+            }
+            if meta.len() > ATTACH_MAX_BYTES {
+                return Err(Outcome::err(format!(
+                    "{local_path} is {} bytes, which exceeds the {} MiB attachment limit",
+                    meta.len(),
+                    ATTACH_MAX_BYTES / (1024 * 1024),
+                )));
+            }
+            let bytes = std::fs::read(&local_path).map_err(|err| {
+                Outcome::err(format!("could not read local file {local_path}: {err}"))
+            })?;
+            if bytes.len() as u64 > ATTACH_MAX_BYTES {
+                return Err(Outcome::err(format!(
+                    "{local_path} is {} bytes, which exceeds the {} MiB attachment limit",
+                    bytes.len(),
+                    ATTACH_MAX_BYTES / (1024 * 1024),
+                )));
+            }
+
+            let (verb, id) = match self.file_at(&dest_path)? {
+                Some(existing) if existing.is_folder() => {
+                    return Err(format!("{dest_path} is a folder").into());
+                }
+                Some(existing) => {
+                    self.lb.write_document(existing.id, &bytes)?;
+                    ("updated", existing.id)
+                }
+                None => {
+                    let created = self.lb.create_at_path(&dest_path)?;
+                    if let Err(err) = self.lb.write_document(created.id, &bytes) {
+                        let _ = self.lb.delete_file(&created.id);
+                        return Err(err.into());
+                    }
+                    ("attached", created.id)
+                }
+            };
+
+            if dest_path.ends_with(".md") && !dest_path.ends_with(THREAD) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    self.index_upsert(id, &dest_path, text.to_string());
+                }
+            }
+            Ok(format!("{verb} {dest_path} (lb://{id})"))
+        }
+    }
+}
+
+fn strip_local_file_scheme(raw: &str) -> String {
+    if let Some(rest) = raw
+        .strip_prefix("file://localhost/")
+        .map(|r| format!("/{r}"))
+        .or_else(|| raw.strip_prefix("file://").map(str::to_string))
+    {
+        urlencoding::decode(&rest)
+            .map(|d| d.into_owned())
+            .unwrap_or(rest)
+    } else {
+        raw.to_string()
+    }
 }
 
 struct MatchSpan {
@@ -1038,6 +1235,16 @@ pub fn schemas() -> Vec<ToolSchema> {
             json!({ "path": { "type": "string", "description": file } }),
             &["path"],
         ),
+        schema(
+            "attach",
+            "Attach a local file (such as an image, PDF, or binary artifact) from host disk into Lockbook. Creates or updates the file in the target folder (defaulting to the active thread's attachments folder or imports/ in the working folder) and returns its vault path and lb://<id> link.",
+            json!({
+                "local_path": { "type": "string", "description": "path to the local file on host disk" },
+                "name": { "type": "string", "description": "optional filename in Lockbook; defaults to the local file's name" },
+                "folder": { "type": "string", "description": "optional absolute vault folder path, link, or id to place the attachment in" },
+            }),
+            &["local_path"],
+        ),
     ]
 }
 
@@ -1048,7 +1255,7 @@ mod tests {
     #[test]
     fn the_tools_on_offer() {
         let names: Vec<String> = schemas().into_iter().map(|s| s.name).collect();
-        assert_eq!(names, ["search", "read", "list", "edit", "create", "move", "delete"]);
+        assert_eq!(names, ["search", "read", "list", "edit", "create", "move", "delete", "attach"]);
     }
 
     #[test]

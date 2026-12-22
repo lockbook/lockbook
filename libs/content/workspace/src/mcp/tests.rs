@@ -478,7 +478,7 @@ fn it_speaks_mcp() {
     let reply = mcp.handle(&list).unwrap();
     let tools = reply["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    let all = ["search", "read", "list", "edit", "create", "move", "delete", "request_access"];
+    let all = ["search", "read", "list", "edit", "create", "move", "delete", "attach", "request_access"];
     assert_eq!(names, all);
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
 
@@ -710,4 +710,206 @@ fn search_index_updates_incrementally_across_create_edit_move_delete() {
     // Delete removes from the index in place.
     assert!(call(&mut tools, "delete", json!({"path": "/home/notes/fruit.md"})).1);
     assert_eq!(call(&mut tools, "search", json!({"query": "mango"})).0, "no matches");
+}
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("lb-mcp-{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn attach_imports_binary_png_and_updates_in_place() {
+    let lb = small_vault();
+    let thread_id = write(&lb, "/home/design.thread", "");
+    let tmp = TempDir::new("attach-png");
+
+    // Minimal valid PNG header + arbitrary binary bytes (non-UTF-8).
+    let png_v1: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0xFF, 0xFE, 0x80, 0x01,
+    ];
+    let png_path = tmp.path().join("mockup.png");
+    std::fs::write(&png_path, &png_v1).unwrap();
+
+    // With an active thread, default folder is `<thread-stem>-attachments/` beside the thread.
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/")).with_thread(thread_id);
+    let Outcome::Done { text, ok } =
+        mcp.call("attach", &json!({ "local_path": png_path.to_str().unwrap() }))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(ok, "{text}");
+    let attached_file = lb.get_by_path("/home/design-attachments/mockup.png").unwrap();
+    assert_eq!(text, format!("attached /home/design-attachments/mockup.png (lb://{})", attached_file.id));
+    assert_eq!(lb.read_document(attached_file.id).unwrap(), png_v1);
+
+    // Re-attaching to the same destination updates in place on the same UUID.
+    let png_v2: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0xDE, 0xAD, 0xBE, 0xEF];
+    std::fs::write(&png_path, &png_v2).unwrap();
+    let Outcome::Done { text, ok } =
+        mcp.call("attach", &json!({ "local_path": png_path.to_str().unwrap() }))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(ok, "{text}");
+    assert_eq!(text, format!("updated /home/design-attachments/mockup.png (lb://{})", attached_file.id));
+    assert_eq!(lb.read_document(attached_file.id).unwrap(), png_v2);
+
+    // Without an active thread, default folder falls back to `<working_dir>/imports/`, and
+    // explicit `name` / `folder` overrides work.
+    let mut standalone = Mcp::new(lb.clone(), Scope::new("/home/"));
+    let Outcome::Done { text, ok } = standalone.call(
+        "attach",
+        &json!({ "local_path": png_path.to_str().unwrap(), "name": "renamed.png" }),
+    ) else {
+        panic!("unexpected abort");
+    };
+    assert!(ok, "{text}");
+    let imported = lb.get_by_path("/home/imports/renamed.png").unwrap();
+    assert_eq!(text, format!("attached /home/imports/renamed.png (lb://{})", imported.id));
+    assert_eq!(lb.read_document(imported.id).unwrap(), png_v2);
+
+    let Outcome::Done { text, ok } = standalone.call(
+        "attach",
+        &json!({
+            "local_path": png_path.to_str().unwrap(),
+            "folder": "/home/notes",
+            "name": "shot.png"
+        }),
+    ) else {
+        panic!("unexpected abort");
+    };
+    assert!(ok, "{text}");
+    let custom = lb.get_by_path("/home/notes/shot.png").unwrap();
+    assert_eq!(text, format!("attached /home/notes/shot.png (lb://{})", custom.id));
+}
+
+#[test]
+fn attach_enforces_scope_walls_wants_and_read_only() {
+    let lb = small_vault();
+    let tmp = TempDir::new("attach-scope");
+    let local = tmp.path().join("diagram.png");
+    std::fs::write(&local, b"\x89PNG\r\n\x1a\n").unwrap();
+    let local_str = local.to_str().unwrap();
+
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"));
+
+    // Outside scope: call refused, and `wants` requests write access on the target + folder.
+    let outside_args = json!({ "local_path": local_str, "folder": "/elsewhere" });
+    let Outcome::Done { text, ok } = mcp.call("attach", &outside_args) else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok && text.contains("outside"), "{text}");
+    wanted(
+        &mcp,
+        "attach",
+        outside_args.clone(),
+        "attach /elsewhere/diagram.png",
+        &[grant("/elsewhere/diagram.png", true)],
+        &[grant("/elsewhere/", true)],
+    );
+
+    // Read-only grant is insufficient to attach; `wants` still asks for write access.
+    mcp.grant(grant("/elsewhere/", false));
+    let Outcome::Done { text, ok } = mcp.call("attach", &outside_args) else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok && text.contains("request_access"), "{text}");
+    wanted(
+        &mcp,
+        "attach",
+        outside_args.clone(),
+        "attach /elsewhere/diagram.png",
+        &[grant("/elsewhere/diagram.png", true)],
+        &[grant("/elsewhere/", true)],
+    );
+
+    // Write grant unlocks attach, and `wants` becomes None.
+    mcp.grant(grant("/elsewhere/", true));
+    assert_eq!(wants(&mcp, "attach", outside_args.clone()), None);
+    let Outcome::Done { text, ok } = mcp.call("attach", &outside_args) else {
+        panic!("unexpected abort");
+    };
+    assert!(ok && text.starts_with("attached /elsewhere/diagram.png (lb://"), "{text}");
+
+    // Walled folder aborts and `wants` returns None.
+    let walled_args = json!({ "local_path": local_str, "folder": "/home/team/.secret" });
+    assert_eq!(wants(&mcp, "attach", walled_args.clone()), None);
+    assert!(matches!(mcp.call("attach", &walled_args), Outcome::Abort { .. }));
+
+    // Read-only mode must NOT expose `attach`.
+    assert!(!Mcp::is_read_only_tool("attach"));
+    let list_req = json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"});
+    let ro_reply = mcp
+        .handle_with(&list_req, Some(lb_thread::allowed_read_only))
+        .unwrap();
+    let ro_names: Vec<&str> = ro_reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(!ro_names.contains(&"attach"), "{ro_names:?}");
+}
+
+#[test]
+fn attach_rejects_missing_files_directories_and_oversized_files() {
+    let lb = small_vault();
+    let tmp = TempDir::new("attach-errors");
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"));
+
+    // Missing file on disk.
+    let missing = tmp.path().join("does-not-exist.png");
+    let Outcome::Done { text, ok } =
+        mcp.call("attach", &json!({ "local_path": missing.to_str().unwrap() }))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok && text.contains("could not read local file"), "{text}");
+
+    // Directory instead of regular file.
+    let Outcome::Done { text, ok } =
+        mcp.call("attach", &json!({ "local_path": tmp.path().to_str().unwrap(), "name": "dir.bin" }))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok && text.contains("not a regular file"), "{text}");
+
+    // Oversized file (> 25 MiB) using a sparse file so the test stays fast.
+    let huge = tmp.path().join("huge.bin");
+    let file = std::fs::File::create(&huge).unwrap();
+    file.set_len(super::ATTACH_MAX_BYTES + 1).unwrap();
+    drop(file);
+    let Outcome::Done { text, ok } =
+        mcp.call("attach", &json!({ "local_path": huge.to_str().unwrap() }))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok && text.contains("exceeds") && text.contains("25 MiB"), "{text}");
+    assert!(lb.get_by_path("/home/imports/huge.bin").is_err());
+
+    // Refuses attaching as a `.thread` file.
+    let thread_file = tmp.path().join("bad.thread");
+    std::fs::write(&thread_file, b"").unwrap();
+    let Outcome::Done { text, ok } =
+        mcp.call("attach", &json!({ "local_path": thread_file.to_str().unwrap() }))
+    else {
+        panic!("unexpected abort");
+    };
+    assert!(!ok && text.contains(".thread"), "{text}");
 }
