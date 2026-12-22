@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use base64::Engine as _;
@@ -40,7 +42,7 @@ impl ThreadTools {
         let direct = self.clone();
         Serve::with(direct).with_http(move |read_only| {
             let tools = self.clone();
-            crate::mcp::http::listen(move |message| tools.serve_http(message, read_only))
+            crate::mcp::http::listen_concurrent(move |message| tools.serve_http(message, read_only))
         })
     }
 
@@ -49,8 +51,24 @@ impl ThreadTools {
     }
 
     pub fn serve_http(&self, message: &Value, read_only: bool) -> Option<Value> {
-        self.scoped()
-            .handle_with(message, read_only.then_some(lb_thread::allowed_read_only))
+        let ro_fn: Option<fn(&str, &Value) -> bool> =
+            read_only.then_some(lb_thread::allowed_read_only as fn(&str, &Value) -> bool);
+        let concurrent_ok = match message.get("method").and_then(Value::as_str) {
+            Some("ping" | "initialize" | "tools/list") => true,
+            Some("tools/call") => message
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(Mcp::is_read_only_tool),
+            _ => false,
+        };
+        if concurrent_ok {
+            let scope = self.scoped().scope().clone();
+            let mut snapshot = Mcp::new(self.lb.clone(), scope).with_thread(self.thread);
+            snapshot.handle_with(message, ro_fn)
+        } else {
+            self.scoped().handle_with(message, ro_fn)
+        }
     }
 
     pub fn wants(&self, message: &Value) -> Option<Wants> {
@@ -100,41 +118,63 @@ impl ThreadTools {
         granted.collect()
     }
 
-    fn look(&self, path: &str) -> Result<String, String> {
-        if is_pdf(path) {
-            let kb = self.pdf(path)?.len().div_ceil(1024);
-            return Ok(format!("{path} is a PDF, {kb} KB."));
-        }
-        let picture = self.pixels(path)?;
-        Ok(format!("{path} is a picture, {} by {}.", picture.width(), picture.height()))
-    }
-
     fn pdf(&self, path: &str) -> Result<Vec<u8>, String> {
-        let bytes = self.mcp().bytes(path)?;
-        if bytes.len() > PDF_MAX {
-            let mb = bytes.len() / (1024 * 1024);
-            return Err(format!("{path} is {mb} MB, too large to show"));
-        }
-        Ok(bytes)
+        pdf_with(&mut self.mcp(), path)
     }
 
     fn pixels(&self, path: &str) -> Result<DynamicImage, String> {
-        let bytes = self.mcp().bytes(path)?;
-        let unreadable = || format!("{path} could not be read as a picture");
-        if !path.to_lowercase().ends_with(".svg") {
-            return image::load_from_memory(&bytes).map_err(|_| unreadable());
-        }
-        let tree = usvg::Tree::from_data(&bytes, &Default::default()).map_err(|_| unreadable())?;
-        let size = tree.size();
-        let scale = (PICTURE_PIXELS / (size.width() * size.height()))
-            .sqrt()
-            .min(4.0);
-        let (w, h) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);
-        let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(unreadable)?;
-        pixmap.fill(tiny_skia::Color::WHITE);
-        resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-        let png = pixmap.encode_png().map_err(|_| unreadable())?;
-        image::load_from_memory(&png).map_err(|_| unreadable())
+        pixels_with(&mut self.mcp(), path)
+    }
+}
+
+fn look_with(mcp: &mut Mcp, path: &str) -> Result<String, String> {
+    if is_pdf(path) {
+        let kb = pdf_with(mcp, path)?.len().div_ceil(1024);
+        return Ok(format!("{path} is a PDF, {kb} KB."));
+    }
+    let picture = pixels_with(mcp, path)?;
+    Ok(format!("{path} is a picture, {} by {}.", picture.width(), picture.height()))
+}
+
+fn pdf_with(mcp: &mut Mcp, path: &str) -> Result<Vec<u8>, String> {
+    let bytes = mcp.bytes(path)?;
+    if bytes.len() > PDF_MAX {
+        let mb = bytes.len() / (1024 * 1024);
+        return Err(format!("{path} is {mb} MB, too large to show"));
+    }
+    Ok(bytes)
+}
+
+fn pixels_with(mcp: &mut Mcp, path: &str) -> Result<DynamicImage, String> {
+    let bytes = mcp.bytes(path)?;
+    let unreadable = || format!("{path} could not be read as a picture");
+    if !path.to_lowercase().ends_with(".svg") {
+        return image::load_from_memory(&bytes).map_err(|_| unreadable());
+    }
+    let tree = usvg::Tree::from_data(&bytes, &Default::default()).map_err(|_| unreadable())?;
+    let size = tree.size();
+    let scale = (PICTURE_PIXELS / (size.width() * size.height()))
+        .sqrt()
+        .min(4.0);
+    let (w, h) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);
+    let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(unreadable)?;
+    pixmap.fill(tiny_skia::Color::WHITE);
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let png = pixmap.encode_png().map_err(|_| unreadable())?;
+    image::load_from_memory(&png).map_err(|_| unreadable())
+}
+
+fn dispatch_call(mcp: &mut Mcp, call: &Call) -> ToolOutcome {
+    let path = call.args.get("path").and_then(Value::as_str);
+    if let Some(path) = path.filter(|path| call.name == "read" && lb_chat::shown(path)) {
+        return match look_with(mcp, path) {
+            Ok(text) => ToolOutcome::ok(text),
+            Err(text) => ToolOutcome::err(text),
+        };
+    }
+    match mcp.call(&call.name, &call.args) {
+        Outcome::Done { text, ok } => ToolOutcome::Done { text, ok },
+        Outcome::Abort { text } => ToolOutcome::Abort { text },
     }
 }
 
@@ -166,17 +206,32 @@ impl Tools for ThreadTools {
     }
 
     fn call(&mut self, call: &Call) -> ToolOutcome {
-        let path = call.args.get("path").and_then(Value::as_str);
-        if let Some(path) = path.filter(|path| call.name == "read" && lb_chat::shown(path)) {
-            return match self.look(path) {
-                Ok(text) => ToolOutcome::ok(text),
-                Err(text) => ToolOutcome::err(text),
-            };
+        let mut mcp = self.mcp();
+        dispatch_call(&mut mcp, call)
+    }
+
+    fn is_concurrent_safe(&self, call: &Call) -> bool {
+        Mcp::is_read_only_tool(&call.name)
+    }
+
+    fn call_async(
+        &mut self, call: &Call,
+    ) -> Option<Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'static>>> {
+        if !self.is_concurrent_safe(call) {
+            return None;
         }
-        match self.mcp().call(&call.name, &call.args) {
-            Outcome::Done { text, ok } => ToolOutcome::Done { text, ok },
-            Outcome::Abort { text } => ToolOutcome::Abort { text },
-        }
+        let scope = self.mcp().scope().clone();
+        let lb = self.lb.clone();
+        let thread = self.thread;
+        let call = call.clone();
+        Some(Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let mut mcp = Mcp::new(lb, scope).with_thread(thread);
+                dispatch_call(&mut mcp, &call)
+            })
+            .await
+            .unwrap_or_else(|err| ToolOutcome::err(format!("tool task failed: {err}")))
+        }))
     }
 
     fn wants(&mut self, call: &Call) -> Option<Wanted> {

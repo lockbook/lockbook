@@ -151,7 +151,14 @@ impl Workspace {
                                 open_ids.push((id, heading, url.new_tab));
                                 false
                             }
-                            _ => !url.url.to_ascii_lowercase().starts_with("lb:"),
+                            _ => {
+                                let lower = url.url.to_ascii_lowercase();
+                                !lower.starts_with("lb:")
+                                    || matches!(
+                                        lower.as_str(),
+                                        "lb://chatgpt/signin" | "lb://chatgpt/signout"
+                                    )
+                            }
                         }
                     });
                 });
