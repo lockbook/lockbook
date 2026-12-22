@@ -2129,7 +2129,7 @@ impl Thread {
                         },
                         |_| false,
                     );
-                    picked = picked.or(model_pick).or(authorization_pick);
+                    picked = picked.take().or(model_pick).or(authorization_pick);
                 });
         });
         let fetch = |value: &str| {
