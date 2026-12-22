@@ -78,6 +78,10 @@ pub(crate) fn page_account(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &m
     ui.add(Spacer::new(Space::Lg));
     page_plan_body(app, ui, t, queue);
 
+    // ── ChatGPT (local OAuth sign-in for OpenAI models in threads) ──────
+    ui.add(Spacer::new(Space::Lg));
+    page_chatgpt_body(app, ui, t, queue);
+
     // ── Log out · cancel sub · delete — one bottom cluster ──────────────
     ui.add(Spacer::new(Space::Lg));
     section_label(ui, t, "Manage");
@@ -599,4 +603,68 @@ fn page_plan_body(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Ac
             });
         }
     });
+}
+
+/// ChatGPT local OAuth sign-in tile inside Settings → Account.
+fn page_chatgpt_body(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
+    section_label(ui, t, "ChatGPT");
+    form_group(ui, t, |ui| {
+        if app.chatgpt.signing_in {
+            form_row_detail(
+                ui,
+                t,
+                "Sign in with ChatGPT",
+                "Finish signing in in your browser.",
+                |ui| {
+                    if Button::quiet(t, "Cancel").show(ui).clicked() {
+                        queue.push(A::ChatGptCancelSignIn);
+                    }
+                },
+            );
+        } else if app.chatgpt.status.signed_in {
+            let account = app
+                .chatgpt
+                .status
+                .email
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| app.chatgpt.status.label.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or("Connected on this device");
+            let detail = match super::chatgpt::format_plan(app.chatgpt.status.plan_type.as_deref())
+            {
+                Some(plan) => format!("{account} · {plan}"),
+                None => account.to_string(),
+            };
+            let signing_out = app.chatgpt.signing_out;
+            form_row_detail(ui, t, "Account", &detail, |ui| {
+                let label = if signing_out { "Signing out…" } else { "Sign out" };
+                if Button::quiet(t, label)
+                    .enabled(!signing_out)
+                    .show(ui)
+                    .clicked()
+                {
+                    queue.push(A::ChatGptSignOut);
+                }
+            });
+        } else if !app.chatgpt.loaded && app.chatgpt.is_status_loading() {
+            form_value(ui, t, "ChatGPT", "Checking…");
+        } else {
+            form_row_detail(
+                ui,
+                t,
+                "ChatGPT",
+                "Use OpenAI models in threads with your ChatGPT plan.",
+                |ui| {
+                    if Button::primary(t, "Continue with ChatGPT").show(ui).clicked() {
+                        queue.push(A::ChatGptSignIn);
+                    }
+                },
+            );
+        }
+    });
+    footnote(
+        ui,
+        t,
+        "Credentials stay strictly local to this device and are never synced.",
+    );
 }

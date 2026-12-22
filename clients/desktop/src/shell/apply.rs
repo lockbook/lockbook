@@ -141,6 +141,14 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::OpenLink(url) => {
+            if let Some(link) = super::chatgpt::parse_link(&url) {
+                match link {
+                    super::chatgpt::ChatGptLink::SignIn => super::chatgpt::begin_sign_in(app, ctx),
+                    super::chatgpt::ChatGptLink::SignOut => super::chatgpt::sign_out(app, ctx),
+                    super::chatgpt::ChatGptLink::Callback => {}
+                }
+                return;
+            }
             app.workspace_view = None;
             app.incoming_link = Some(IncomingLink::Waiting(url));
             // actions apply after the editor draws, so the next frame opens it
@@ -250,6 +258,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::OpenSettings => {
             app.modal = Some(Modal::Settings { cat: SettingsCat::Account });
             spawn_billing_refresh(app, ctx);
+            super::chatgpt::spawn_status_refresh(app, ctx);
         }
         A::CloseModal => {
             if matches!(app.modal, Some(Modal::BackupKey(_))) {
@@ -274,6 +283,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             if cat == SettingsCat::Account {
                 spawn_billing_refresh(app, ctx);
+                super::chatgpt::spawn_status_refresh(app, ctx);
             } else {
                 app.close_account_panel();
             }
@@ -1391,6 +1401,13 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 r.workspace.cfg.set_open_in_new_tab(v);
             }
         }
+        A::SetPrefPreferInAppLocalFiles(v) => {
+            app.settings.prefer_in_app_local_files = v;
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.prefer_in_app_local_files = v;
+            }
+            let _ = app.settings.to_file();
+        }
         A::SetPrefSidebarUsage(v) => {
             app.settings.sidebar_usage = v;
             let _ = app.settings.to_file();
@@ -1409,6 +1426,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             let _ = v;
         }
+        A::ChatGptSignIn => super::chatgpt::begin_sign_in(app, ctx),
+        A::ChatGptCancelSignIn => super::chatgpt::cancel_sign_in(app),
+        A::ChatGptSignOut => super::chatgpt::sign_out(app, ctx),
         A::NudgeAccept => {
             if let Some(then) = app.nudges.as_mut().map(|n| n.accept()) {
                 apply(app, ctx, then);
@@ -2450,6 +2470,14 @@ pub(crate) fn poll_incoming_link(app: &mut ShellApp, ctx: &Context) {
                 || trimmed.eq_ignore_ascii_case("lb:")
             {
                 spawn_billing_refresh(app, ctx);
+                return;
+            }
+            if let Some(link) = super::chatgpt::parse_link(trimmed) {
+                match link {
+                    super::chatgpt::ChatGptLink::SignIn => super::chatgpt::begin_sign_in(app, ctx),
+                    super::chatgpt::ChatGptLink::SignOut => super::chatgpt::sign_out(app, ctx),
+                    super::chatgpt::ChatGptLink::Callback => {}
+                }
                 return;
             }
             match Place::from_url(&url) {

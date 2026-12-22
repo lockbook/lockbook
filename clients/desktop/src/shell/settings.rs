@@ -452,6 +452,18 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
         {
             queue.push(A::SetPrefOpenInNewTab(open_in_new_tab));
         }
+        let mut prefer_in_app = app.settings.prefer_in_app_local_files;
+        if form_toggle_detail(
+            ui,
+            t,
+            "Open local files in Lockbook tabs",
+            "When off, local file links in threads open in your default editor or app.",
+            &mut prefer_in_app,
+        )
+        .changed()
+        {
+            queue.push(A::SetPrefPreferInAppLocalFiles(prefer_in_app));
+        }
     });
 
     ui.add(Spacer::new(Space::Lg));
@@ -1208,6 +1220,47 @@ mod tests {
                 (r.plate.height() - (r.header.height() + r.body.height())).abs() < 1.5,
                 "partition broken at h={h}"
             );
+        }
+    }
+
+    #[test]
+    fn settings_account_renders_chatgpt_signed_out_signing_in_and_signed_in_states() {
+        let states = [
+            (false, false, None, None),
+            (true, false, None, None),
+            (false, true, Some("travis@example.com".to_string()), Some("plus".to_string())),
+        ];
+        for (signing_in, signed_in, email, plan_type) in states {
+            let mut app = ShellApp {
+                modal: Some(Modal::Settings { cat: SettingsCat::Account }),
+                ..Default::default()
+            };
+            app.chatgpt.loaded = true;
+            app.chatgpt.signing_in = signing_in;
+            app.chatgpt.status = lb_chat::chatgpt::Status {
+                signed_in,
+                email: email.clone(),
+                label: email,
+                plan_type,
+                expires_at: None,
+            };
+            let ctx = Context::default();
+            workspace_rs::register_font_system(&ctx);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0))),
+                ..Default::default()
+            };
+            ctx.run_pass(input.clone(), install).textures_delta.clear();
+            ctx.run_pass(input, |ctx| {
+                install(ctx);
+                let t = ctx.get_lb_theme();
+                let mut q = Vec::new();
+                show(&mut app, ctx, &t, &mut q);
+            })
+            .textures_delta
+            .clear();
+            let r = take_layout_readout(&ctx).expect("settings readout recorded");
+            assert_plate_sane(&r, 760.0);
         }
     }
 }

@@ -541,11 +541,18 @@ pub enum Action {
     /// Renames and moves update the links they'd break, from now on.
     SetPrefUpdateLinks(bool),
     SetPrefOpenInNewTab(bool),
+    SetPrefPreferInAppLocalFiles(bool),
     SetPrefSidebarUsage(bool),
     SetPrefCollapsedSidebar(crate::settings::CollapsedSidebarStyle),
 
     /// Linux only — persisted; takes effect after restart.
     SetPrefAllowWayland(bool),
+    /// Sign in with ChatGPT (OAuth 2.0 + PKCE via browser + loopback).
+    ChatGptSignIn,
+    /// Cancel an in-progress ChatGPT browser sign-in flow.
+    ChatGptCancelSignIn,
+    /// Sign out of ChatGPT locally on this device.
+    ChatGptSignOut,
     /// The checklist card's action: open the secret-key backup sheet.
     NudgeAccept,
     /// Settings → Account: show 24-word phrase in-content.
@@ -761,9 +768,13 @@ impl Action {
             Self::SetPrefColumnWidth(_) => "SetPrefColumnWidth",
             Self::SetPrefUpdateLinks(_) => "SetPrefUpdateLinks",
             Self::SetPrefOpenInNewTab(_) => "SetPrefOpenInNewTab",
+            Self::SetPrefPreferInAppLocalFiles(_) => "SetPrefPreferInAppLocalFiles",
             Self::SetPrefSidebarUsage(_) => "SetPrefSidebarUsage",
             Self::SetPrefCollapsedSidebar(_) => "SetPrefCollapsedSidebar",
             Self::SetPrefAllowWayland(_) => "SetPrefAllowWayland",
+            Self::ChatGptSignIn => "ChatGptSignIn",
+            Self::ChatGptCancelSignIn => "ChatGptCancelSignIn",
+            Self::ChatGptSignOut => "ChatGptSignOut",
             Self::NudgeAccept => "NudgeAccept",
             Self::RevealPhrase => "RevealPhrase",
             Self::OpenAccountQr => "OpenAccountQr",

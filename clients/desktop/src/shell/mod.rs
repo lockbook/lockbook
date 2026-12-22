@@ -10,6 +10,7 @@ mod apply;
 mod apply_account;
 mod apply_onboard;
 mod apply_share;
+pub(crate) mod chatgpt;
 pub mod commands;
 mod editor;
 pub mod nudge;
@@ -216,6 +217,7 @@ pub struct ShellApp {
     /// An import waiting on an upgrade: its paths, its folder, and the cap it must outgrow.
     pub(crate) import_after_upgrade: Option<(Vec<std::path::PathBuf>, Uuid, u64)>,
     pub(crate) billing: apply_account::BillingState,
+    pub(crate) chatgpt: chatgpt::ChatGptState,
     pub(crate) storage: settings_storage::StorageView,
     /// Deadline to wipe a copied account secret key from the clipboard (60s after copy).
     pub(crate) clipboard_clear_at: Option<std::time::Instant>,
@@ -319,6 +321,7 @@ impl Default for ShellApp {
             last_rename_undo: None,
             import_after_upgrade: None,
             billing: apply_account::BillingState::default(),
+            chatgpt: chatgpt::ChatGptState::default(),
             storage: Default::default(),
             clipboard_clear_at: None,
             info_stats: object_bar::InfoStatsCache::default(),
@@ -441,6 +444,7 @@ impl ShellApp {
     }
 
     pub fn shut_down_threads(&mut self) {
+        self.chatgpt.cancel_active_sign_in();
         if let Some(r) = self.session.ready_mut() {
             r.workspace
                 .shut_down_threads(std::time::Duration::from_secs(8));
@@ -462,8 +466,12 @@ impl ShellApp {
         }
         self.session.poll(ctx);
         apply_onboard::poll_onboard_worker(self, ctx);
+        if let Some(r) = self.session.ready_mut() {
+            r.workspace.prefer_in_app_local_files = self.settings.prefer_in_app_local_files;
+        }
         if let Some(r) = self.session.ready() {
             self.nudges.get_or_insert_with(|| nudge::Nudges::load(r));
+            chatgpt::ensure_status_loaded(self, ctx);
         }
         apply::poll_native_dialog(self, ctx);
         apply::poll_attach_workers(self, ctx);
@@ -471,6 +479,7 @@ impl ShellApp {
         apply::poll_pdf_export(self);
         apply::poll_incoming_link(self, ctx);
         apply::poll_upgrade(self, ctx);
+        chatgpt::poll(self, ctx);
         if let Session::Ready(r) = &self.session {
             if self.lb_rx.is_none() {
                 self.lb_rx = Some(r.workspace.core.subscribe());
@@ -688,6 +697,10 @@ impl ShellApp {
 
         // Clear any DS popup whose owning widget/row did not render this pass.
         ds::sweep_stale_popup(ctx);
+
+        // Route `lb://chatgpt/signin` & `lb://chatgpt/signout` emitted by workspace
+        // (`OutputCommand::OpenUrl`) through the desktop shell on this same frame.
+        chatgpt::intercept_open_url_commands(ctx, &mut queue);
 
         for a in queue {
             apply::apply(self, ctx, a);

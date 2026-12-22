@@ -28,6 +28,8 @@ pub struct Settings {
     pub collapsed_sidebar: CollapsedSidebarStyle,
     /// Persisted `Aa` formatting bar toggle (off by default for quiet prose canvas).
     pub show_formatting_bar: bool,
+    /// Open local file links in threads inside Lockbook tabs instead of handing off to the OS.
+    pub prefer_in_app_local_files: bool,
     /// Desktop-pinned folder ids (merged with `lb-rs`'s document pins in the sidebar).
     pub pinned_folders: Vec<lb::Uuid>,
     /// Local archive fallback for legacy v1/v2 metas (v3 metas persist `is_archived` natively).
@@ -111,6 +113,7 @@ impl Default for Settings {
             sidebar_usage: true,
             collapsed_sidebar: CollapsedSidebarStyle::default(),
             show_formatting_bar: false,
+            prefer_in_app_local_files: false,
             pinned_folders: Vec::new(),
             local_archived: BTreeSet::new(),
             local_file_colors: BTreeMap::new(),
@@ -219,5 +222,19 @@ mod tests {
         let json = serde_json::to_string(&saved).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.local_attachment_folders, map);
+    }
+
+    #[test]
+    fn prefer_in_app_local_files_defaults_false_and_round_trips() {
+        assert!(!Settings::default().prefer_in_app_local_files);
+
+        // Legacy settings JSON without `prefer_in_app_local_files` defaults cleanly to `false`.
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.prefer_in_app_local_files);
+
+        let enabled = Settings { prefer_in_app_local_files: true, ..Default::default() };
+        let json = serde_json::to_string(&enabled).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert!(loaded.prefer_in_app_local_files);
     }
 }

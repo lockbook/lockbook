@@ -371,6 +371,7 @@ impl AppState {
             self.window.request_redraw();
         }
 
+        let mut chatgpt_links = Vec::new();
         for command in &platform.commands {
             match command {
                 egui::OutputCommand::CopyText(text) => {
@@ -394,12 +395,30 @@ impl AppState {
                         bytes: std::borrow::Cow::Owned(bytes),
                     });
                 }
+                egui::OutputCommand::OpenUrl(open)
+                    if crate::shell::chatgpt::parse_link(&open.url).is_some() =>
+                {
+                    chatgpt_links.push(open.url.clone());
+                }
                 _ => {}
             }
         }
         platform.commands.retain(|c| {
             !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_))
+                && !matches!(
+                    c,
+                    egui::OutputCommand::OpenUrl(open)
+                        if crate::shell::chatgpt::parse_link(&open.url).is_some()
+                )
         });
+        if !chatgpt_links.is_empty() {
+            for url in chatgpt_links {
+                self.lb
+                    .app
+                    .push(crate::shell::action::Action::OpenLink(url));
+            }
+            self.window.request_redraw();
+        }
         if let Some(copied) = self.lb.renderer.context.pop_copied_rendered() {
             let _ = self.clipboard.set_html(copied.html, Some(copied.plain));
         }

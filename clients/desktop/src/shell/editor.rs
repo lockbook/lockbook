@@ -257,6 +257,7 @@ pub fn show(
 
     let sidebar_open = app.sidebar_open;
     let sidebar_focused = app.sidebar_focused;
+    let prefer_in_app_local_files = app.settings.prefer_in_app_local_files;
     let withhold_doc_keys = should_withhold_workspace_keys(app);
     let failures = {
         let Some(ready) = app.session.ready_mut() else {
@@ -270,6 +271,7 @@ pub fn show(
         ready.workspace.desktop_tab_policy = true;
         ready.workspace.empty_vault_welcome = true;
         ready.workspace.sidebar_open = sidebar_open;
+        ready.workspace.prefer_in_app_local_files = prefer_in_app_local_files;
         ready.workspace.trackpad_history_swipe = trackpad_history_swipe();
         ready.workspace.focused_parent = ready.workspace.current_tab_id();
 
