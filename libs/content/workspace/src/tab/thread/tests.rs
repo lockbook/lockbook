@@ -1328,11 +1328,15 @@ fn a_pending_codex_approval_survives_closing_and_reopening_the_tab() {
     assert_eq!(thread(&mut t).approvals(), asked);
     let deny = thread(&mut t)
         .salt
-        .with(("thread_ask", &asked[0].id, "Deny"));
+        .with(("approval_btn", &asked[0].id, "Deny"));
+    // Wait for the approval drawer open animation so the buttons are interactive.
+    for _ in 0..20 {
+        t.frame();
+    }
     let pos = t
         .ctx
         .read_response(deny)
-        .expect("the prompt is visible")
+        .expect("the approval panel is visible")
         .rect
         .center();
     click(&mut t, pos);
@@ -1373,21 +1377,32 @@ fn a_shortened_command_requires_review_before_approval() {
         until(&mut t, "approval", |a| !a.approvals().is_empty());
         let approval = thread(&mut t).approvals()[0].clone();
         assert!(approval.asks.contains(expected), "{approval:?}");
+        for _ in 0..20 {
+            t.frame();
+        }
         let salt = thread(&mut t).salt;
-        let button = |label: &str| salt.with(("thread_ask", &approval.id, label));
-        assert!(t.ctx.read_response(button("Allow")).is_none());
-        let pos = t
+        let button = |label: &str| salt.with(("approval_btn", &approval.id, label));
+        assert!(
+            t.ctx.read_response(button("Allow")).is_some(),
+            "approval panel renders full command with Allow button"
+        );
+        let deny = t
             .ctx
-            .read_response(button("Review…"))
-            .unwrap()
+            .read_response(button("Deny"))
+            .expect("approval panel shows Deny button")
             .rect
             .center();
-        click(&mut t, pos);
-        assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
-        act(&mut t, vec![key(egui::Key::Escape)]);
-        assert!(thread(&mut t).reviewing.is_none());
-        assert_eq!(thread(&mut t).approvals(), std::slice::from_ref(&approval));
-        thread(&mut t).approve(&approval.id, Answer::Deny);
+        assert!(
+            thread(&mut t)
+                .approval_code
+                .renderer
+                .buffer
+                .current
+                .text
+                .contains(expected),
+            "full command must be visible in the approval code block"
+        );
+        click(&mut t, deny);
         until(&mut t, "denied", |a| all_ended(a, n));
     }
 }
@@ -1471,7 +1486,21 @@ fn antigravity_uses_the_open_workspace_and_sees_new_grants_mid_session() {
     t.ws.core.write_document(file.id, b"buy bread").unwrap();
     assert_eq!(agy_turn(&mut t, "lockbook:read:/work/note.md"), "lockbook said: buy bread");
     assert!(agy_turn(&mut t, "lockbook:read:/work/pairing.thread").starts_with("lockbook said:"));
-    assert!(agy_turn(&mut t, "lockbook:read:/plan.md").starts_with("lockbook error:"));
+
+    // Reading outside `/work/` asks for approval; denying it returns an error.
+    let next = thread(&mut t).rows.len();
+    thread(&mut t).send("lockbook:read:/plan.md".into());
+    until(&mut t, "out-of-scope read asks approval", |a| !a.approvals().is_empty());
+    let approval = thread(&mut t).approvals()[0].clone();
+    assert_eq!(approval.asks, "read /plan.md");
+    thread(&mut t).approve(&approval.id, Answer::Deny);
+    until(&mut t, "denied out-of-scope read ends", |a| all_ended(a, next + 1));
+    assert!(
+        thread(&mut t).rows[next]
+            .view
+            .answer
+            .starts_with("lockbook error:")
+    );
 
     agy_turn(&mut t, "lockbook:request_access:/plan.md");
     assert_eq!(thread(&mut t).asking.as_ref().unwrap().path, "/plan.md");
@@ -1521,20 +1550,28 @@ fn antigravity_approvals_and_review_work_in_the_tab() {
     until(&mut t, "approval", |a| !a.approvals().is_empty());
     let approval = thread(&mut t).approvals()[0].clone();
     assert!(approval.asks.contains("echo first\necho second"), "{approval:?}");
+    for _ in 0..20 {
+        t.frame();
+    }
     let salt = thread(&mut t).salt;
-    let button = |label: &str| salt.with(("thread_ask", &approval.id, label));
-    assert!(t.ctx.read_response(button("Allow")).is_none());
-    let pos = t
+    let button = |label: &str| salt.with(("approval_btn", &approval.id, label));
+    assert!(
+        thread(&mut t)
+            .approval_code
+            .renderer
+            .buffer
+            .current
+            .text
+            .contains("echo first\necho second"),
+        "multiline command must be shown in full inside the approval panel"
+    );
+    let deny = t
         .ctx
-        .read_response(button("Review…"))
-        .expect("Review button is shown for multiline command")
+        .read_response(button("Deny"))
+        .expect("Deny button is shown in approval panel")
         .rect
         .center();
-    click(&mut t, pos);
-    assert_eq!(thread(&mut t).reviewing.as_ref(), Some(&approval.id));
-    act(&mut t, vec![key(egui::Key::Escape)]);
-    assert!(thread(&mut t).reviewing.is_none());
-    thread(&mut t).approve(&approval.id, Answer::Deny);
+    click(&mut t, deny);
     until(&mut t, "denied", |a| all_ended(a, 1));
     assert!(
         thread(&mut t).rows[0]
@@ -1587,4 +1624,465 @@ fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
         [Some(Outcome::Steered), Some(Outcome::Done), Some(Outcome::Stopped)]
     );
     assert!(thread.rows[1].view.answer.ends_with(": second"));
+}
+
+fn shift_enter() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::SHIFT,
+    }
+}
+
+fn cmd_enter() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }
+}
+
+#[test]
+fn open_code_fence_detection_matches_commonmark() {
+    assert!(!in_open_code_fence("hello", 5));
+    assert!(in_open_code_fence("```", 3));
+    assert!(in_open_code_fence("```rust", 7));
+    assert!(in_open_code_fence("```rust\nlet x = 1;", 18));
+    assert!(!in_open_code_fence("```rust\nlet x = 1;\n```", 22));
+    // Cursor moved back inside an already-closed code block stays inside the fence.
+    assert!(in_open_code_fence("```rust\nlet x = 1;\n```", 18));
+    // Tilde fences and longer backtick fences.
+    assert!(in_open_code_fence("~~~\n```", 7));
+    assert!(!in_open_code_fence("~~~\n```\n~~~", 11));
+    assert!(in_open_code_fence("````\n```", 8));
+    assert!(!in_open_code_fence("````\n```\n````", 13));
+    // Inline code on a single line is not a fenced block.
+    assert!(!in_open_code_fence("```inline```", 12));
+    assert!(!in_open_code_fence("Run ```echo hi``` now", 21));
+}
+
+#[test]
+fn composer_enter_inside_open_code_fence_breaks_line_and_sends_after_close() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.frame();
+    t.frame();
+
+    t.frame_with(vec![egui::Event::Text("```rust".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+    assert_eq!(thread(&mut t).draft(), "```rust\n");
+
+    t.frame_with(vec![egui::Event::Text("let x = 1;".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+    assert_eq!(thread(&mut t).draft(), "```rust\nlet x = 1;\n");
+
+    t.frame_with(vec![egui::Event::Text("```".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    assert_eq!(thread(&mut t).draft(), "");
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 1);
+    until(&mut t, "code block turn ends", |a| all_ended(a, 1));
+
+    // Cmd+Enter still force-sends even inside an unclosed code fence.
+    t.frame_with(vec![egui::Event::Text("```sh\necho hi".into())]);
+    t.frame_with(vec![cmd_enter()]);
+    assert_eq!(thread(&mut t).draft(), "");
+    until(&mut t, "cmd+enter turn ends", |a| all_ended(a, 2));
+}
+
+#[test]
+fn composer_shift_enter_continues_markdown_lists() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.frame();
+    t.frame();
+
+    // Unordered `- ` list continuation and empty-item termination.
+    t.frame_with(vec![egui::Event::Text("- first".into())]);
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).draft(), "- first\n- ");
+    t.frame_with(vec![egui::Event::Text("second".into())]);
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).draft(), "- first\n- second\n- ");
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).draft(), "- first\n- second\n");
+
+    // Unordered `* ` list continuation.
+    thread(&mut t).write("* alpha");
+    t.frame();
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).draft(), "* alpha\n* ");
+
+    // Ordered `1. ` list continuation (Lockbook's markdown editor keeps lazy `1. ` numbering).
+    thread(&mut t).write("1. one");
+    t.frame();
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).draft(), "1. one\n1. ");
+}
+
+#[test]
+fn composer_ime_commits_emojis_and_dictation_without_premature_send() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.frame();
+    t.frame();
+
+    // Emoji picker commit does not send.
+    t.frame_with(vec![egui::Event::Ime(egui::ImeEvent::Commit("🚀".into()))]);
+    assert_eq!(thread(&mut t).draft(), "🚀");
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+
+    // Preedit + Enter on same frame must not send.
+    t.frame_with(vec![
+        egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: " hello".into(),
+            active_range_chars: None,
+        }),
+        key(egui::Key::Enter),
+    ]);
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+    assert!(thread(&mut t).composer.renderer.ime_marked.is_some());
+
+    // Commit + Enter on same frame (macOS dictation/emoji confirm) must not send.
+    t.frame_with(vec![
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None }),
+        egui::Event::Ime(egui::ImeEvent::Commit(" hello world".into())),
+        key(egui::Key::Enter),
+    ]);
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+    assert_eq!(thread(&mut t).draft(), "🚀 hello world");
+}
+
+#[test]
+fn sticky_follow_stays_pinned_while_streaming_until_user_scrolls_up() {
+    let (lines, turns) = exchange(3);
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+    assert!(thread(&mut t).following, "thread opens pinned to the bottom");
+
+    // Simulate a large streaming code block expanding the last turn.
+    let big_code = format!("```rust\n{}\n```", "let line = 42;\n".repeat(40));
+    thread(&mut t).writing =
+        Some(Writing { turn: turns[2], text: big_code, thinking: false, done: false });
+    t.frame();
+    t.frame();
+    assert!(
+        thread(&mut t).following,
+        "streaming layout growth must not drop the bottom follow pin"
+    );
+
+    // User scrolls up explicitly -> releases the bottom pin.
+    let center = pos2(t.size.x / 2.0, t.size.y / 2.0);
+    t.frame_with(vec![egui::Event::PointerMoved(center)]);
+    t.frame_with(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 120.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    t.frame();
+    assert!(!thread(&mut t).following, "scrolling up must release follow");
+
+    // More streaming tokens must NOT yank the view back to the bottom.
+    let bigger = format!("```rust\n{}\n```", "let line = 99;\n".repeat(60));
+    thread(&mut t).writing =
+        Some(Writing { turn: turns[2], text: bigger, thinking: false, done: false });
+    t.frame();
+    t.frame();
+    assert!(!thread(&mut t).following, "view stays where the user scrolled during streaming");
+
+    // Sending a new message re-latches follow.
+    thread(&mut t).writing = None;
+    thread(&mut t).send("follow again".into());
+    t.frame();
+    assert!(thread(&mut t).following, "sending a message re-latches follow");
+}
+
+#[test]
+fn access_request_review_dialog_persists_on_touch() {
+    let mut t = TestWs::new();
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    t.size = egui::vec2(390.0, 844.0);
+    let me = t.ws.core.get_account().unwrap().username.clone();
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let session =
+        Body::Session { harness: lb_chat::HARNESS.into(), native: String::new(), cwd: "/".into() };
+    let args = serde_json::json!({
+        "path": "/projects/quarterly-roadmap/",
+        "reason": "to compare the full Q1 architecture plan against every linked design note in this folder",
+        "write": true,
+    });
+    let asked = Item::Call {
+        call: "c1".into(),
+        name: "request_access".into(),
+        title: "/projects/quarterly-roadmap/".into(),
+        args,
+        served: false,
+        echo: serde_json::Value::Null,
+    };
+    let answered = Item::Result { call: "c1".into(), ok: true, detail: Detail::None };
+    let mut lines = Buffer::default();
+    lines.push(line(now, &me, session));
+    lines.push(line(now, &me, ask(turn, "compare the roadmap")));
+    lines.push(line(now, &me, Body::Item { turn, agent: None, item: asked }));
+    lines.push(line(now, &me, Body::Item { turn, agent: None, item: answered }));
+    lines.push(line(now, &me, Body::End { turn, outcome: Outcome::Done, detail: None }));
+    let id = t.doc("access-touch.thread", &String::from_utf8(lines.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+    t.frame();
+
+    let salt = thread(&mut t).salt;
+    let review_btn = t
+        .ctx
+        .read_response(salt.with(("thread_ask", "access", "Review…")))
+        .expect("truncated access request on touch shows Review…");
+    assert!(review_btn.rect.height() >= 36.0, "touch button must be >=36pt tall");
+    click(&mut t, review_btn.rect.center());
+    assert_eq!(thread(&mut t).reviewing.as_deref(), Some("access"));
+
+    // Must remain open across subsequent frames (regression: non-approval reviews were cleared).
+    t.frame();
+    t.frame();
+    assert_eq!(
+        thread(&mut t).reviewing.as_deref(),
+        Some("access"),
+        "access request review dialog must persist across frames"
+    );
+
+    act(&mut t, vec![key(egui::Key::Escape)]);
+    assert!(thread(&mut t).reviewing.is_none());
+}
+
+#[test]
+fn collapsed_tool_step_summary_groups_settled_tools_and_expands_on_click() {
+    let mk_tool = |id: &str, name: &str| render::Tool {
+        id: id.into(),
+        name: name.into(),
+        target: "file.rs".into(),
+        done: true,
+        ..Default::default()
+    };
+    let t1 = mk_tool("1", "Read");
+    let t2 = mk_tool("2", "Read");
+    let t3 = mk_tool("3", "Bash");
+    assert_eq!(view::tool_group_summary(&[&t1, &t2, &t3]), "3 tool calls · Read 2, Ran 1");
+
+    let t4 = mk_tool("4", "Edit");
+    let t5 = mk_tool("5", "Grep");
+    assert_eq!(
+        view::tool_group_summary(&[&t1, &t3, &t4, &t5]),
+        "4 tool calls · Read 1, Ran 1, Edited 1, +1 more"
+    );
+
+    // End-to-end: 3 consecutive settled tools collapse behind one expandable summary row.
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut lines = Buffer::default();
+    lines.push(line(now - 5000, "travis", ask(turn, "check everything")));
+    for (id, name, target) in [("t1", "Read", "a.rs"), ("t2", "Read", "b.rs"), ("t3", "Bash", "ls")]
+    {
+        lines.push(line(
+            now - 4000,
+            "travis",
+            Body::Item { turn, agent: None, item: call(id, name, target) },
+        ));
+        lines.push(line(
+            now - 3500,
+            "travis",
+            Body::Item {
+                turn,
+                agent: None,
+                item: result(
+                    id,
+                    Detail::Command { command: target.into(), output: "ok".into(), clipped: false },
+                ),
+            },
+        ));
+    }
+    lines.push(line(
+        now - 2000,
+        "travis",
+        Body::Item { turn, agent: None, item: said("All set.") },
+    ));
+    lines.push(line(
+        now - 1000,
+        "travis",
+        Body::End { turn, outcome: Outcome::Done, detail: None },
+    ));
+    let Some((mut t, _)) = open(&lines) else { return };
+    thread(&mut t).rows[0].fold.chosen = Some(true);
+    t.frame();
+    t.frame();
+
+    let salt = thread(&mut t).salt.with(turn);
+    let group_id = salt.with(("tool_group", "group:t1"));
+    let group_resp = t
+        .ctx
+        .read_response(group_id)
+        .expect("consecutive settled tools render a collapsed summary row");
+    assert!(
+        t.ctx.read_response(salt.with(("tool", "t1"))).is_none(),
+        "individual settled tools stay hidden while group is collapsed"
+    );
+
+    click(&mut t, group_resp.rect.center());
+    assert!(thread(&mut t).rows[0].opened.contains("group:t1"));
+    assert!(
+        t.ctx.read_response(salt.with(("tool", "t1"))).is_some(),
+        "clicking the group summary expands individual tool rows"
+    );
+}
+
+#[test]
+fn touch_layout_shows_36pt_actions_hides_rail_expands_error_and_closes_menu_on_type() {
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut lines = Buffer::default();
+    lines.push(line(now - 2000, "travis", ask(turn, "hello from iphone")));
+    lines.push(line(now - 1000, "travis", Body::Item { turn, agent: None, item: said("hi back") }));
+    lines.push(line(now, "travis", Body::End { turn, outcome: Outcome::Done, detail: None }));
+    let Some((mut t, _)) = open(&lines) else { return };
+    // Measure desktop composer height first.
+    t.frame();
+    t.frame();
+    let desktop_composer_h = thread(&mut t).text_rect.height();
+
+    // Switch to touch mode at iPhone width.
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    t.size = egui::vec2(390.0, 844.0);
+    // Make this turn owned by the current user so Edit is also shown.
+    let me = thread(&mut t).me.clone();
+    let device = thread(&mut t).device.clone();
+    thread(&mut t).rows[0].view.by = me;
+    thread(&mut t).rows[0].view.device = device;
+    thread(&mut t).error = Some(
+        "A very long connection error message that would be truncated on a narrow iPhone screen"
+            .into(),
+    );
+    t.frame();
+    t.frame();
+
+    let touch_composer_h = thread(&mut t).text_rect.height();
+    assert!(
+        touch_composer_h < desktop_composer_h,
+        "touch composer starts at 1 line ({touch_composer_h}) vs desktop 2 lines ({desktop_composer_h})"
+    );
+
+    let salt = thread(&mut t).salt;
+    let turn_salt = salt.with(turn);
+    // Rail must be hidden on touch.
+    assert!(
+        t.ctx.read_response(salt.with("thread_rail")).is_none(),
+        "turn-marker rail must be hidden on touch"
+    );
+    // Copy / Edit / Fork actions are always visible on touch with >=36pt tap targets.
+    for action_id in [
+        turn_salt.with("copy_prompt"),
+        turn_salt.with("Edit this message"),
+        turn_salt.with("copy_answer"),
+        turn_salt.with("Fork through this reply"),
+    ] {
+        let resp = t
+            .ctx
+            .read_response(action_id)
+            .expect("touch message action must be visible without hover");
+        assert!(
+            resp.rect.width() >= 36.0 && resp.rect.height() >= 36.0,
+            "touch action target must be >=36pt, got {:?}",
+            resp.rect.size()
+        );
+    }
+
+    // Error note expands when tapped.
+    let err_hit = t
+        .ctx
+        .read_response(salt.with(("error_note", "expand")))
+        .expect("error note must be tappable on touch");
+    click(&mut t, err_hit.rect.center());
+    assert!(thread(&mut t).error_expanded, "tapping error note expands it inline");
+
+    // Touch model menu has >=40pt rows and auto-closes when user starts typing.
+    let model_btn = t
+        .ctx
+        .read_response(salt.with("thread_model"))
+        .expect("model picker button");
+    click(&mut t, model_btn.rect.center());
+    assert_eq!(thread(&mut t).touch_menu, Some(TouchMenu::Model));
+    let first_row = t
+        .ctx
+        .read_response(salt.with(("tm_model", 0usize)))
+        .expect("touch model menu row");
+    assert!(
+        first_row.rect.height() >= 40.0,
+        "touch menu row must be >=40pt tall, got {}",
+        first_row.rect.height()
+    );
+    t.frame_with(vec![egui::Event::Text("a".into())]);
+    assert_eq!(thread(&mut t).touch_menu, None, "typing must auto-close touch model menu");
+    assert_eq!(thread(&mut t).draft(), "a", "typed text must land in composer immediately");
+}
+
+#[test]
+fn a_messages_plate_is_as_wide_as_its_text_wraps_and_is_selectable() {
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut lines = Buffer::default();
+    lines.push(line(now - 2000, "travis", ask(turn, "Short message to select.")));
+    lines.push(line(now - 1000, "travis", Body::Item { turn, agent: None, item: said("ok") }));
+    lines.push(line(now, "travis", Body::End { turn, outcome: Outcome::Done, detail: None }));
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+
+    // Check fit_width across short and wrapped messages.
+    let prompt = &mut thread(&mut t).rows[0].prompt;
+    let row = prompt.height("continue", 500.0);
+    for md in [
+        "continue",
+        "Perfect, bring in the optional siblings too.",
+        "I don't know the exact branches to merge, can you guess? Let me know what you find and we can go from there, no rush on this one.",
+        "one line\nand another that is a good deal longer than the first",
+    ] {
+        let width = prompt.fit_width(md, 500.0);
+        let tall = prompt.height(md, 500.0);
+        assert!(width <= 500.0, "{md:?} fits in what it's given");
+        assert_eq!(prompt.height(md, width), tall, "{md:?} wraps no more at {width} than at 500");
+        if tall == row {
+            assert!(
+                prompt.height(md, width - 2.0) > tall,
+                "{md:?} has no room to spare at {width}"
+            );
+        }
+    }
+    // Restore original prompt text and verify dragging selects text inside the user bubble.
+    t.frame();
+    t.frame();
+    let fragments = &thread(&mut t).rows[0].prompt.edit.renderer.fragments;
+    let first = fragments.first().expect("prompt draws").rect;
+    let last = fragments.last().unwrap().rect;
+    let (from, to) = (first.left_center(), last.right_center() + egui::vec2(4.0, 0.0));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    t.frame_with(vec![egui::Event::PointerMoved(from)]);
+    t.frame_with(vec![button(from, true)]);
+    t.frame_with(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+    t.frame_with(vec![egui::Event::PointerMoved(to)]);
+    t.frame_with(vec![button(to, false)]);
+    t.frame();
+    t.frame();
+
+    let reader = &thread(&mut t).rows[0].prompt.edit;
+    let selection = reader.renderer.buffer.current.selection;
+    assert_eq!(&reader.renderer.buffer[selection], "Short message to select.");
 }

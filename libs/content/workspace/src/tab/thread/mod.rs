@@ -112,6 +112,10 @@ pub struct Thread {
     writing: Option<Writing>,
     /// What went wrong last, until dismissed or the next send.
     error: Option<String>,
+    /// Whether the error note is expanded inline to show its full text.
+    error_expanded: bool,
+    /// Touch-sized model/agent/permissions sheet state on iOS & Android.
+    touch_menu: Option<TouchMenu>,
     /// The folder dialog, while it's up.
     picking: Option<Receiver<Option<PathBuf>>>,
     /// A fork of this thread being made, to open once it is.
@@ -120,6 +124,83 @@ pub struct Thread {
     forked_from: Option<(Uuid, Option<String>)>,
     /// The view sat at the newest line last frame.
     following: bool,
+    /// Last vertical scroll offset, used to detect upward scrolls.
+    last_scroll_offset: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TouchMenu {
+    Model,
+    Agents,
+    MoreModels,
+    Auth,
+}
+
+struct PromptBox {
+    edit: MdEdit,
+    /// Cached result of [`Self::fit_width`]: `(text, max_bits, dark_mode, fitted_width)`.
+    fit: Option<(String, u32, bool, f32)>,
+}
+
+impl PromptBox {
+    fn new(mut edit: MdEdit) -> Self {
+        edit.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
+        Self { edit, fit: None }
+    }
+
+    fn sync_text(&mut self, md: &str) {
+        if self.edit.renderer.buffer.current.text != md {
+            let selection = self.edit.renderer.buffer.current.selection;
+            let grown = md.starts_with(self.edit.renderer.buffer.current.text.as_str());
+            self.edit.set_text(md);
+            if grown {
+                self.edit.renderer.buffer.current.selection = selection;
+            }
+            self.fit = None;
+        }
+    }
+
+    fn height(&mut self, md: &str, width: f32) -> f32 {
+        self.sync_text(md);
+        self.edit.measure_height(width)
+    }
+
+    /// The least width, of at most `max`, that `md` draws at in as few rows as it does at
+    /// `max`: what a plate drawn around it is as wide as. Found by measuring with the editor
+    /// itself, so wrapping matches exactly and a short line's last word never orphans.
+    pub(super) fn fit_width(&mut self, md: &str, max: f32) -> f32 {
+        let dark_mode = self.edit.renderer.dark_mode;
+        let max_bits = max.to_bits();
+        if let Some((text, for_max, for_dark, width)) = &self.fit {
+            if text == md && *for_max == max_bits && *for_dark == dark_mode {
+                return *width;
+            }
+        }
+        let rows = self.height(md, max);
+        let (mut short, mut fits) = (0.0f32, max);
+        while fits - short > 1.0 {
+            let mid = ((short + fits) / 2.0).floor();
+            if self.height(md, mid) > rows {
+                short = mid;
+            } else {
+                fits = mid;
+            }
+        }
+        let _ = self.edit.measure_height(fits);
+        self.fit = Some((md.to_string(), max_bits, dark_mode, fits));
+        fits
+    }
+
+    #[cfg(test)]
+    pub(super) fn rendered_width(&self) -> f32 {
+        let fragments = &self.edit.renderer.fragments;
+        let left = fragments.iter().map(|f| f.rect.left()).reduce(f32::min);
+        let right = fragments.iter().map(|f| f.rect.right()).reduce(f32::max);
+        match (left, right) {
+            (Some(left), Some(right)) => right - left,
+            _ => 0.0,
+        }
+    }
 }
 
 struct InlineEdit {
@@ -130,7 +211,7 @@ struct InlineEdit {
 
 struct Row {
     view: TurnView,
-    prompt: MdLabel,
+    prompt: PromptBox,
     answer: MdEdit,
     shots: HashMap<String, MdLabel>,
     fold: Fold,
@@ -373,10 +454,13 @@ impl Thread {
             recovering: None,
             writing: None,
             error: None,
+            error_expanded: false,
+            touch_menu: None,
             picking: None,
             forking: None,
             forked_from: None,
             following: true,
+            last_scroll_offset: 0.0,
         };
         thread.forked_from = thread.buffer.fork().map(|fork| {
             let name = res.core.get_file_by_id(fork.thread).ok().map(|file| {
@@ -465,6 +549,15 @@ impl Thread {
         label
     }
 
+    fn prompt_reader(&self) -> MdEdit {
+        let mut reader = MdEdit::empty(self.ctx.clone());
+        reader.renderer.readonly = true;
+        reader.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
+        wire(&mut reader.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE);
+        reader.file_id = self.id;
+        reader
+    }
+
     fn reader(&self) -> MdEdit {
         let mut reader = MdEdit::empty(self.ctx.clone());
         reader.renderer.readonly = true;
@@ -476,7 +569,7 @@ impl Thread {
     fn row(&self, view: TurnView) -> Row {
         Row {
             view,
-            prompt: self.label(PROMPT_IMAGE),
+            prompt: PromptBox::new(self.prompt_reader()),
             answer: self.reader(),
             shots: HashMap::new(),
             fold: Fold::default(),
@@ -1424,7 +1517,9 @@ impl Thread {
         if let Some(result) = done {
             self.run = None;
             self.writing = None;
-            self.reviewing = None;
+            if self.reviewing.as_deref() != Some("access") || self.asking.is_none() {
+                self.reviewing = None;
+            }
             self.error = result.err().or(self.error.take());
             let unsent: Vec<String> = self.sending.drain(..).map(|row| row.view.prompt).collect();
             if !unsent.is_empty() && self.draft().is_empty() {
@@ -1563,6 +1658,50 @@ fn message(text: &str) -> String {
     let lead = body.len() - body.trim_start().len();
     let from = body[..lead].rfind('\n').map_or(0, |at| at + 1);
     body[from..].to_string()
+}
+
+/// True when `cursor_byte` sits inside an unclosed fenced code block (` ``` ` or `~~~`)
+/// in `text`, including at the end of an opening fence line so pressing Enter breaks onto
+/// the first line of code instead of sending the message.
+pub(super) fn in_open_code_fence(text: &str, cursor_byte: usize) -> bool {
+    let mut end = cursor_byte.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &text[..end];
+    let mut open: Option<(char, usize)> = None;
+    for line in prefix.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if indent > 3 {
+            continue;
+        }
+        let rest = &line[indent..];
+        let mut chars = rest.chars();
+        let Some(marker) = chars.next().filter(|&c| c == '`' || c == '~') else {
+            continue;
+        };
+        let run = 1 + chars.take_while(|&c| c == marker).count();
+        if run < 3 {
+            continue;
+        }
+        let after = &rest[run..];
+        match open {
+            None => {
+                // CommonMark: backtick fence info strings cannot contain backticks.
+                if marker == '`' && after.contains('`') {
+                    continue;
+                }
+                open = Some((marker, run));
+            }
+            Some((open_marker, open_run)) => {
+                if marker == open_marker && run >= open_run && after.bytes().all(|b| b == b' ') {
+                    open = None;
+                }
+            }
+        }
+    }
+    open.is_some()
 }
 
 #[derive(Clone, Copy, PartialEq)]
