@@ -95,6 +95,8 @@ const MODELS: [(&str, Option<&str>); 5] = [
     ("Default", None),
 ];
 const ADD_KEY: &str = "anthropic-key";
+const CHATGPT_SIGNIN_URL: &str = "lb://chatgpt/signin";
+const CHATGPT_SIGNOUT_URL: &str = "lb://chatgpt/signout";
 const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
     ("Low", Some("low")),
@@ -157,6 +159,11 @@ enum Pick {
     Model(Option<String>),
     Effort(Option<String>),
     Speed(Option<String>),
+    ChatGptSignIn,
+    ChatGptSignOut,
+    ToggleAutoAttach,
+    ToggleGitCheckpoint,
+    ImportArtifacts,
 }
 
 type Options = Vec<(String, Option<String>)>;
@@ -244,6 +251,8 @@ impl Thread {
     pub fn show(&mut self, ui: &mut Ui) -> (Rect, bool, bool) {
         self.poll_run();
         self.poll_offer();
+        self.poll_handoff();
+        self.poll_artifacts();
         if !self.embedded {
             self.persistence.set_thread_unseen(self.id, false);
         }
@@ -284,12 +293,21 @@ impl Thread {
                 .into_iter()
                 .any(|name| context_menu::is_open_id(ui.ctx(), self.salt.with(name)));
         if settings_open && !self.embedded && !elsewhere {
+            let touch_menu_rect = self
+                .touch_menu
+                .and_then(|_| ui.ctx().read_response(self.salt.with("thread_touch_menu")))
+                .map(|r| r.rect);
             let tapped_composer = self.text_rect.is_finite()
                 && ui.input(|i| {
                     i.pointer.primary_pressed()
-                        && i.pointer
-                            .interact_pos()
-                            .is_some_and(|pos| self.text_rect.contains(pos))
+                        && i.pointer.interact_pos().is_some_and(|pos| {
+                            self.text_rect.contains(pos)
+                                && !touch_menu_rect.is_some_and(|r| r.contains(pos))
+                                && ui
+                                    .ctx()
+                                    .layer_id_at(pos)
+                                    .is_none_or(|layer| layer.order < Order::Foreground)
+                        })
                 });
             if has_typing_input(ui.ctx()) || tapped_composer {
                 context_menu::close(ui.ctx());
@@ -337,7 +355,8 @@ impl Thread {
                 }
             }
         }
-        if !self.embedded && !elsewhere && self.reviewing.is_none() && !settings_open {
+        let modal_open = self.reviewing.is_some() || self.artifact_modal.is_some();
+        if !self.embedded && !elsewhere && !modal_open && !settings_open {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
@@ -557,6 +576,7 @@ impl Thread {
                     self.composer.show_completions(ui);
                 }
             }
+            self.show_artifact_modal(ui, &t, touch);
         }
         let mut field = &self.composer;
         let mut field_id = composer_id;
@@ -662,10 +682,10 @@ impl Thread {
                                      web."
                                 }
                                 (true, true) => {
-                                    "Lockbook's agent answers with Claude, through an Anthropic \
-                                     API key of yours. Paste one below: it's kept in your notes \
-                                     under /.agent/providers, and reaches your other devices with \
-                                     them."
+                                    "Lockbook's agent can answer with ChatGPT (sign in from the \
+                                     model menu below) or Claude through an Anthropic API key. \
+                                     Paste an API key below: it's kept in your notes under \
+                                     /.agent/providers, and reaches your other devices with them."
                                 }
                             };
                             let hint = GlyphonLabel::new(hint, t.neutral_fg_secondary())
@@ -1937,10 +1957,14 @@ impl Thread {
         let stop_rect = send_rect.translate(vec2(-btn_side - Space::Xs.pts(), 0.0));
         let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
         let dir = self.dir();
-        let begun = self.buffer.session().is_some();
+        let begun = lb_thread::latest_session(&self.buffer).is_some();
+        let can_switch_in_place = self.can_switch_in_place();
+        let can_import_artifacts = !lockbook && self.host() == Host::Here && !self.rows.is_empty();
+        let show_import_btn = can_import_artifacts && self.has_local_refs;
         let signing = self.signing_hint().is_some();
         let can_send = typed
             && self.editing.is_none()
+            && self.handoffing.is_none()
             && (lockbook || signing || dir.is_some() || self.draft().trim().starts_with("/note"));
 
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
@@ -2033,8 +2057,9 @@ impl Thread {
                 (label, Some(format!("{UPDATE}{}", harness.id())))
             }))
             .collect();
-        let choosing =
-            self.forking.is_none() && harnesses.iter().any(|(_, value)| *value != agent.pref());
+        let choosing = self.forking.is_none()
+            && self.handoffing.is_none()
+            && harnesses.iter().any(|(_, value)| *value != agent.pref());
         let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
         let key =
             (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
@@ -2231,7 +2256,15 @@ impl Thread {
                     let authorization_width = text_width(authorization_label)
                         + if lockbook { 0.0 } else { text_width(folder_label) + 46.0 }
                         + 2.0 * SETTINGS_PAD;
-                    let content_width = model_width + Space::Sm.pts() + authorization_width;
+                    let import_label = "Artifacts";
+                    let import_width = if show_import_btn {
+                        16.0 + Space::Xxs.pts() + text_width(import_label) + 2.0 * SETTINGS_PAD
+                    } else {
+                        0.0
+                    };
+                    let import_gap = if show_import_btn { Space::Xs.pts() } else { 0.0 };
+                    let content_width =
+                        model_width + Space::Sm.pts() + import_width + import_gap + authorization_width;
                     let (pickers, _) = ui.allocate_exact_size(
                         vec2(content_width.max(ui.available_width()), settings_height),
                         Sense::hover(),
@@ -2242,6 +2275,15 @@ impl Thread {
                         pos2(pickers.right() - authorization_width, pickers.top()),
                         pickers.max,
                     );
+                    let import_rect = show_import_btn.then(|| {
+                        Rect::from_min_size(
+                            pos2(
+                                authorization_rect.left() - import_gap - import_width,
+                                pickers.top(),
+                            ),
+                            vec2(import_width, settings_height),
+                        )
+                    });
                     let model_resp =
                         ui.interact(model_rect, self.salt.with("thread_model"), sense_click());
                     let auth_resp = ui.interact(
@@ -2249,6 +2291,9 @@ impl Thread {
                         self.salt.with("thread_authorization"),
                         sense_click(),
                     );
+                    let import_resp = import_rect.map(|rect| {
+                        hand(ui, rect, self.salt.with("thread_import_artifacts_btn"))
+                    });
                     let model_open = context_menu::is_open(&model_resp)
                         || matches!(
                             touch_menu,
@@ -2263,6 +2308,47 @@ impl Thread {
                                 Radius::Control.corner(),
                                 t.wash_toward_neutral_fg(composer_fill, 0.035),
                             );
+                        }
+                    }
+                    if let Some(resp) = &import_resp {
+                        if resp.hovered() || self.artifact_modal.is_some() {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                Radius::Control.corner(),
+                                t.wash_toward_neutral_fg(composer_fill, 0.035),
+                            );
+                        }
+                        let icon = ui.painter().layout_no_wrap(
+                            phosphor::DOWNLOAD_SIMPLE.into(),
+                            phosphor_font_id(14.0),
+                            t.neutral_fg_secondary(),
+                        );
+                        let icon_pos = pos2(
+                            resp.rect.left() + SETTINGS_PAD,
+                            resp.rect.center().y - icon.size().y / 2.0,
+                        );
+                        ui.painter()
+                            .galley(icon_pos, icon, t.neutral_fg_secondary());
+                        toolbar_label(
+                            ui,
+                            import_label,
+                            t.neutral_fg_secondary(),
+                            Rect::from_min_max(
+                                pos2(
+                                    resp.rect.left() + SETTINGS_PAD + 16.0 + Space::Xxs.pts(),
+                                    resp.rect.top(),
+                                ),
+                                resp.rect.max,
+                            ),
+                            false,
+                        );
+                        tip_text(
+                            ui.ctx(),
+                            resp,
+                            "Import local files referenced in this thread into Lockbook",
+                        );
+                        if resp.clicked() {
+                            picked = Some(Pick::ImportArtifacts);
                         }
                     }
                     let logo_rect = Rect::from_center_size(
@@ -2398,7 +2484,7 @@ impl Thread {
                                 TouchMenu::Auth => auth_resp.rect,
                                 _ => model_resp.rect,
                             };
-                            picked = Self::show_touch_menu(
+                            let menu_pick = Self::show_touch_menu(
                                 &mut touch_menu,
                                 self.salt,
                                 ui,
@@ -2408,8 +2494,13 @@ impl Thread {
                                 just_opened,
                                 agent,
                                 begun,
+                                can_switch_in_place,
                                 lockbook,
                                 choosing,
+                                &self.chatgpt_status,
+                                prefs.auto_attach_embeds,
+                                prefs.capture_git_checkpoint,
+                                can_import_artifacts,
                                 &models,
                                 model.as_deref(),
                                 &efforts,
@@ -2419,6 +2510,7 @@ impl Thread {
                                 permissions.0,
                                 prefs.permission.as_deref(),
                             );
+                            picked = picked.take().or(menu_pick);
                         }
                     } else {
                     let page_id = model_resp.id.with("agent_page");
@@ -2427,6 +2519,13 @@ impl Thread {
                     } else {
                         ui.ctx().data_mut(|d| d.remove::<bool>(page_id));
                         false
+                    };
+                    let agent_header = if !begun {
+                        "Agent"
+                    } else if can_switch_in_place {
+                        "Switch agent"
+                    } else {
+                        "Continue in new thread"
                     };
                     let model_pick = context_menu::show_above_cascade(
                         &model_resp,
@@ -2438,7 +2537,7 @@ impl Thread {
                                 let (installed, chores): (Vec<_>, Vec<_>) = harnesses
                                     .iter()
                                     .partition(|(_, v)| chore(v.as_deref()).is_none());
-                                menu.header(if begun { "Continue in new thread" } else { "Agent" });
+                                menu.header(agent_header);
                                 for (label, value) in installed {
                                     let choice = Pick::Harness(value.clone());
                                     let selected = value.as_deref() == agent.pref().as_deref();
@@ -2487,9 +2586,9 @@ impl Thread {
                                 return;
                             }
 
-                            if models.len() > 1
-                                || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY))
-                            {
+                            let showed_models = models.len() > 1
+                                || models.iter().any(|(_, id)| id.as_deref() == Some(ADD_KEY));
+                            if showed_models {
                                 let inline_count = if models.len() <= 5 { models.len() } else { 4 };
                                 menu.header("Model");
                                 for (label, value) in models.iter().take(inline_count) {
@@ -2509,6 +2608,37 @@ impl Thread {
                                         selected_overflow,
                                         Pick::BrowseModels,
                                     );
+                                }
+                            }
+                            if lockbook {
+                                if showed_models {
+                                    menu.separator();
+                                }
+                                if !self.chatgpt_status.signed_in {
+                                    if let Some((tex, tint)) =
+                                        harness_logo_texture(ui, t, Agent::Runs(Harness::Codex))
+                                    {
+                                        menu.item_image(
+                                            tex,
+                                            vec2(16.0, 16.0),
+                                            tint,
+                                            "Continue with ChatGPT",
+                                            false,
+                                            Pick::ChatGptSignIn,
+                                        );
+                                    } else {
+                                        menu.item_plain(
+                                            "Continue with ChatGPT",
+                                            Pick::ChatGptSignIn,
+                                        );
+                                    }
+                                } else {
+                                    let header = match self.chatgpt_status.label.as_deref() {
+                                        Some(label) => format!("ChatGPT · {label}"),
+                                        None => "ChatGPT".to_string(),
+                                    };
+                                    menu.header(header);
+                                    menu.item_plain("Sign out of ChatGPT", Pick::ChatGptSignOut);
                                 }
                             }
                             if efforts.len() > 1 {
@@ -2596,10 +2726,40 @@ impl Thread {
                                 menu.separator();
                                 menu.item(phosphor::FOLDER, "Choose folder…", Pick::Folder);
                             }
+                            menu.separator();
+                            menu.header("Artifacts");
+                            if prefs.auto_attach_embeds {
+                                menu.item_plain_selected(
+                                    "Auto-attach embeds",
+                                    Pick::ToggleAutoAttach,
+                                );
+                            } else {
+                                menu.item_plain("Auto-attach embeds", Pick::ToggleAutoAttach);
+                            }
+                            if prefs.capture_git_checkpoint {
+                                menu.item_plain_selected(
+                                    "Capture git checkpoint",
+                                    Pick::ToggleGitCheckpoint,
+                                );
+                            } else {
+                                menu.item_plain(
+                                    "Capture git checkpoint",
+                                    Pick::ToggleGitCheckpoint,
+                                );
+                            }
+                            if can_import_artifacts {
+                                menu.item(
+                                    phosphor::DOWNLOAD_SIMPLE,
+                                    "Import artifacts…",
+                                    Pick::ImportArtifacts,
+                                );
+                            }
                         },
-                        |_| false,
+                        |choice| {
+                            matches!(choice, Pick::ToggleAutoAttach | Pick::ToggleGitCheckpoint)
+                        },
                     );
-                    picked = model_pick.or(authorization_pick);
+                    picked = picked.take().or(model_pick).or(authorization_pick);
                     }
                 });
             },
@@ -2654,10 +2814,25 @@ impl Thread {
             }
             Some(Pick::Harness(harness)) => {
                 self.touch_menu = None;
-                let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
+                let target_agent = harness
+                    .as_deref()
+                    .and_then(Agent::named)
+                    .unwrap_or(Agent::Runs(Harness::ClaudeCode));
+                let fresh = ThreadPrefs {
+                    harness,
+                    dir: prefs.dir,
+                    auto_attach_embeds: prefs.auto_attach_embeds,
+                    capture_git_checkpoint: prefs.capture_git_checkpoint,
+                    ..Default::default()
+                };
                 if begun {
                     if fresh.harness != agent.pref() {
-                        self.fork(Some(fresh));
+                        match (can_switch_in_place, target_agent) {
+                            (true, Agent::Runs(to_harness)) if self.installed(to_harness) => {
+                                self.switch_harness_in_place(to_harness);
+                            }
+                            _ => self.fork(Some(fresh)),
+                        }
                     }
                 } else if fresh.harness != agent.pref() {
                     self.set_prefs(fresh);
@@ -2707,6 +2882,30 @@ impl Thread {
             Some(Pick::Speed(service_tier)) => {
                 self.set_prefs(ThreadPrefs { service_tier, ..prefs })
             }
+            Some(Pick::ChatGptSignIn) => {
+                self.touch_menu = None;
+                self.chatgpt_watch =
+                    Some((self.chatgpt_status.signed_in, Instant::now(), Instant::now()));
+                ui.ctx()
+                    .open_url(egui::OpenUrl::new_tab(CHATGPT_SIGNIN_URL));
+            }
+            Some(Pick::ChatGptSignOut) => {
+                self.touch_menu = None;
+                self.chatgpt_watch =
+                    Some((self.chatgpt_status.signed_in, Instant::now(), Instant::now()));
+                ui.ctx()
+                    .open_url(egui::OpenUrl::new_tab(CHATGPT_SIGNOUT_URL));
+            }
+            Some(Pick::ToggleAutoAttach) => {
+                self.toggle_auto_attach_embeds();
+            }
+            Some(Pick::ToggleGitCheckpoint) => {
+                self.toggle_capture_git_checkpoint();
+            }
+            Some(Pick::ImportArtifacts) => {
+                self.touch_menu = None;
+                self.open_artifact_modal();
+            }
             None => {}
         }
 
@@ -2739,8 +2938,10 @@ impl Thread {
     #[allow(clippy::too_many_arguments)]
     fn show_touch_menu(
         touch_menu: &mut Option<TouchMenu>, salt: Id, ui: &Ui, t: &Theme, anchor: Rect,
-        kind: TouchMenu, just_opened: bool, agent: Agent, begun: bool, lockbook: bool,
-        choosing: bool, models: &Options, selected_model: Option<&str>, efforts: &Options,
+        kind: TouchMenu, just_opened: bool, agent: Agent, begun: bool, can_switch_in_place: bool,
+        lockbook: bool, choosing: bool, chatgpt_status: &lb_chat::chatgpt::Status,
+        auto_attach_embeds: bool, capture_git_checkpoint: bool, can_import_artifacts: bool,
+        models: &Options, selected_model: Option<&str>, efforts: &Options,
         selected_effort: Option<&str>, speed_actions: &[context_menu::SliderAction<Pick>],
         harnesses: &Options, permissions: &[(&str, Option<&str>)],
         selected_permission: Option<&str>,
@@ -2841,11 +3042,11 @@ impl Thread {
                                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                                 match kind {
                                     TouchMenu::Model => {
-                                        if models.len() > 1
+                                        let showed_models = models.len() > 1
                                             || models
                                                 .iter()
-                                                .any(|(_, id)| id.as_deref() == Some(ADD_KEY))
-                                        {
+                                                .any(|(_, id)| id.as_deref() == Some(ADD_KEY));
+                                        if showed_models {
                                             let inline =
                                                 if models.len() <= 5 { models.len() } else { 4 };
                                             header(ui, "Model");
@@ -2875,6 +3076,39 @@ impl Thread {
                                                 && !just_opened
                                             {
                                                 chosen = Some(Pick::BrowseModels);
+                                            }
+                                        }
+                                        if lockbook {
+                                            if showed_models {
+                                                sep(ui);
+                                            }
+                                            if !chatgpt_status.signed_in {
+                                                if touch_row(
+                                                    ui,
+                                                    salt.with("tm_chatgpt_signin"),
+                                                    "Continue with ChatGPT",
+                                                    false,
+                                                    Some(phosphor::ARROW_SQUARE_OUT),
+                                                ) && !just_opened
+                                                {
+                                                    chosen = Some(Pick::ChatGptSignIn);
+                                                }
+                                            } else {
+                                                let hdr = match chatgpt_status.label.as_deref() {
+                                                    Some(label) => format!("ChatGPT · {label}"),
+                                                    None => "ChatGPT".to_string(),
+                                                };
+                                                header(ui, &hdr);
+                                                if touch_row(
+                                                    ui,
+                                                    salt.with("tm_chatgpt_signout"),
+                                                    "Sign out of ChatGPT",
+                                                    false,
+                                                    None,
+                                                ) && !just_opened
+                                                {
+                                                    chosen = Some(Pick::ChatGptSignOut);
+                                                }
                                             }
                                         }
                                         if efforts.len() > 1 {
@@ -2989,7 +3223,13 @@ impl Thread {
                                     TouchMenu::Agents => {
                                         header(
                                             ui,
-                                            if begun { "Continue in new thread" } else { "Agent" },
+                                            if !begun {
+                                                "Agent"
+                                            } else if can_switch_in_place {
+                                                "Switch agent"
+                                            } else {
+                                                "Continue in new thread"
+                                            },
                                         );
                                         for (i, (label, value)) in harnesses.iter().enumerate() {
                                             let sel = value.as_deref() == agent.pref().as_deref();
@@ -3049,6 +3289,40 @@ impl Thread {
                                                     chosen = Some(Pick::Folder);
                                                 }
                                             }
+                                            sep(ui);
+                                            header(ui, "Artifacts");
+                                            if touch_row(
+                                                ui,
+                                                salt.with("tm_auto_attach"),
+                                                "Auto-attach embeds",
+                                                auto_attach_embeds,
+                                                None,
+                                            ) && !just_opened
+                                            {
+                                                chosen = Some(Pick::ToggleAutoAttach);
+                                            }
+                                            if touch_row(
+                                                ui,
+                                                salt.with("tm_git_checkpoint"),
+                                                "Capture git checkpoint",
+                                                capture_git_checkpoint,
+                                                None,
+                                            ) && !just_opened
+                                            {
+                                                chosen = Some(Pick::ToggleGitCheckpoint);
+                                            }
+                                            if can_import_artifacts
+                                                && touch_row(
+                                                    ui,
+                                                    salt.with("tm_import_artifacts"),
+                                                    "Import artifacts…",
+                                                    false,
+                                                    Some(phosphor::DOWNLOAD_SIMPLE),
+                                                )
+                                                && !just_opened
+                                            {
+                                                chosen = Some(Pick::ImportArtifacts);
+                                            }
                                         }
                                     }
                                 }
@@ -3105,6 +3379,262 @@ impl Thread {
             .build(ui.ctx());
         let top = inner.center().y - whose.size.y / 2.0;
         whose.paint(ui.painter(), pos2(inner.left(), top));
+    }
+
+    fn show_artifact_modal(&mut self, ui: &mut Ui, t: &Theme, touch: bool) {
+        if self.artifact_modal.is_none() {
+            return;
+        }
+        let size = ui.ctx().content_rect().size();
+        let modal_w = (size.x - 2.0 * EDGE).clamp(240.0, 540.0);
+        let mut close = false;
+        let mut import_list: Option<Vec<lb_thread::ArtifactCandidate>> = None;
+
+        let modal =
+            egui::Modal::new(self.salt.with("thread_import_artifacts")).show(ui.ctx(), |ui| {
+                ui.set_width(modal_w);
+                ui.add_space(Space::Xxs.pts());
+                ui.heading("Import artifacts");
+                ui.label(
+                    RichText::new(
+                        "Copy referenced local files into Lockbook so they open on every device.",
+                    )
+                    .size(TRACE_SIZE)
+                    .color(t.neutral_fg_secondary()),
+                );
+                ui.add_space(Space::Xs.pts());
+                ui.separator();
+                ui.add_space(Space::Xs.pts());
+
+                let Some(modal_state) = &mut self.artifact_modal else { return };
+                match &mut modal_state.state {
+                    ArtifactModalState::Scanning(_) => {
+                        ui.horizontal(|ui| {
+                            ui.add_space(Space::Xs.pts());
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                            spinner(ui, t, rect.center());
+                            ui.label(
+                                RichText::new("Scanning referenced local files…")
+                                    .size(TRACE_SIZE)
+                                    .color(t.neutral_fg_secondary()),
+                            );
+                        });
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    }
+                    ArtifactModalState::Importing(_) => {
+                        ui.horizontal(|ui| {
+                            ui.add_space(Space::Xs.pts());
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                            spinner(ui, t, rect.center());
+                            ui.label(
+                                RichText::new("Importing selected artifacts…")
+                                    .size(TRACE_SIZE)
+                                    .color(t.neutral_fg_secondary()),
+                            );
+                        });
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    }
+                    ArtifactModalState::Ready { items } => {
+                        if items.is_empty() {
+                            ui.label(
+                                RichText::new("No local files are referenced in this thread.")
+                                    .size(TRACE_SIZE)
+                                    .color(t.neutral_fg_secondary()),
+                            );
+                        } else {
+                            ScrollArea::vertical()
+                                .id_salt(self.salt.with("artifact_modal_scroll"))
+                                .max_height(size.y * 0.5)
+                                .show(ui, |ui| {
+                                    for (idx, (candidate, checked)) in items.iter_mut().enumerate()
+                                    {
+                                        let too_large = candidate
+                                            .size_bytes
+                                            .is_some_and(|b| b > lb_thread::MAX_ARTIFACT_BYTES);
+                                        let selectable =
+                                            candidate.size_bytes.is_some() && !too_large;
+                                        if !selectable {
+                                            *checked = false;
+                                        }
+                                        let display =
+                                            candidate.rel_path.clone().unwrap_or_else(|| {
+                                                candidate.local_path.display().to_string()
+                                            });
+                                        let size_text = match candidate.size_bytes {
+                                            Some(bytes) if too_large => {
+                                                format!("{} (too large)", format_byte_size(bytes))
+                                            }
+                                            Some(bytes) => format_byte_size(bytes),
+                                            None => "Missing".to_string(),
+                                        };
+                                        ui.push_id(idx, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_enabled(
+                                                    selectable,
+                                                    egui::Checkbox::without_text(checked),
+                                                );
+                                                ui.vertical(|ui| {
+                                                    let name_ink = if selectable {
+                                                        t.neutral_fg()
+                                                    } else {
+                                                        t.neutral_fg_secondary()
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&display)
+                                                                .size(TRACE_SIZE)
+                                                                .color(name_ink),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(&size_text)
+                                                                .size(STAMP_SIZE)
+                                                                .color(t.neutral_fg_secondary()),
+                                                        );
+                                                        if candidate.is_embed {
+                                                            artifact_badge(
+                                                                ui,
+                                                                t,
+                                                                "Embed",
+                                                                t.accent(),
+                                                            );
+                                                        }
+                                                        if candidate.updated_since_import {
+                                                            artifact_badge(
+                                                                ui,
+                                                                t,
+                                                                "Updated",
+                                                                t.fg().get_color(Palette::Yellow),
+                                                            );
+                                                        } else if candidate.already_imported {
+                                                            artifact_badge(
+                                                                ui,
+                                                                t,
+                                                                "Imported",
+                                                                t.neutral_fg_secondary(),
+                                                            );
+                                                        }
+                                                        if candidate.is_git_tracked {
+                                                            artifact_badge(
+                                                                ui,
+                                                                t,
+                                                                "Tracked",
+                                                                t.neutral_fg_secondary(),
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                        });
+                                        ui.add_space(Space::Xxs.pts());
+                                    }
+                                });
+                        }
+                    }
+                }
+
+                ui.add_space(Space::Xs.pts());
+                ui.separator();
+                ui.add_space(Space::Xs.pts());
+
+                let (selected_count, busy) = match &self.artifact_modal {
+                    Some(ArtifactModal { state: ArtifactModalState::Ready { items } }) => {
+                        (items.iter().filter(|(_, checked)| *checked).count(), false)
+                    }
+                    _ => (0, true),
+                };
+                let min_btn = vec2(
+                    if touch { 84.0 } else { 72.0 },
+                    if touch { TOUCH_BUTTON_HEIGHT } else { 28.0 },
+                );
+                ui.horizontal(|ui| {
+                    if !busy {
+                        ui.label(
+                            RichText::new(format!("{selected_count} selected"))
+                                .size(STAMP_SIZE)
+                                .color(t.neutral_fg_secondary()),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let primary = egui::Button::new(RichText::new("Import selected").color(
+                            if selected_count > 0 && !busy {
+                                t.neutral_bg()
+                            } else {
+                                t.neutral_fg_secondary()
+                            },
+                        ))
+                        .fill(if selected_count > 0 && !busy {
+                            t.neutral_fg()
+                        } else {
+                            t.neutral_bg_tertiary()
+                        })
+                        .min_size(min_btn);
+                        if ui
+                            .add_enabled(selected_count > 0 && !busy, primary)
+                            .clicked()
+                        {
+                            if let Some(ArtifactModal {
+                                state: ArtifactModalState::Ready { items },
+                            }) = &self.artifact_modal
+                            {
+                                import_list = Some(
+                                    items
+                                        .iter()
+                                        .filter(|(_, checked)| *checked)
+                                        .map(|(c, _)| c.clone())
+                                        .collect(),
+                                );
+                            }
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Cancel").min_size(min_btn))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            });
+
+        if let Some(selected) = import_list {
+            self.start_artifact_import(selected);
+        } else if close
+            || (modal.should_close()
+                && !matches!(
+                    self.artifact_modal,
+                    Some(ArtifactModal { state: ArtifactModalState::Importing(_) })
+                ))
+        {
+            self.artifact_modal = None;
+        }
+    }
+}
+
+fn artifact_badge(ui: &mut Ui, t: &Theme, label: &str, ink: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(STAMP_SIZE), ink);
+    let pad = vec2(Space::Xs.pts(), 1.5);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, Radius::Control.corner(), t.neutral_bg_tertiary());
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, ink);
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{} KB", bytes.div_ceil(KIB))
+    } else {
+        format!("{bytes} B")
     }
 }
 

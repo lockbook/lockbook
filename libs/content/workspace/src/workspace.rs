@@ -2424,8 +2424,12 @@ pub enum ThreadBadge {
     Unseen,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// How a thread's turns run on this device.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadPrefs {
     /// The folder turns work in: this device's checkout of the project.
     pub dir: Option<PathBuf>,
@@ -2437,6 +2441,27 @@ pub struct ThreadPrefs {
     pub service_tier: Option<String>,
     /// The agent's permission mode.
     pub permission: Option<String>,
+    /// Automatically capture inline local image embeds into Lockbook artifacts at end of turn.
+    #[serde(default = "default_true")]
+    pub auto_attach_embeds: bool,
+    /// Capture a serialized git checkpoint artifact when a turn settles cleanly.
+    #[serde(default)]
+    pub capture_git_checkpoint: bool,
+}
+
+impl Default for ThreadPrefs {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            harness: None,
+            model: None,
+            effort: None,
+            service_tier: None,
+            permission: None,
+            auto_attach_embeds: true,
+            capture_git_checkpoint: false,
+        }
+    }
 }
 
 fn default_column_width() -> f32 {

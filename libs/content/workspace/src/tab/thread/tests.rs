@@ -2086,3 +2086,363 @@ fn a_messages_plate_is_as_wide_as_its_text_wraps_and_is_selectable() {
     let selection = reader.renderer.buffer.current.selection;
     assert_eq!(&reader.renderer.buffer[selection], "Short message to select.");
 }
+
+#[test]
+fn thread_link_resolver_resolves_vault_file_urls_local_lines_and_artifacts() {
+    use crate::resolvers::{LineRange, ResolvedLink};
+
+    let mut t = TestWs::new();
+    let plan = t.ws.core.create_at_path("/threads/GTM/plan.md").unwrap();
+    t.ws.core.write_document(plan.id, b"# GTM").unwrap();
+    let artifact = t.ws.core.create_at_path("/threads/chart.png").unwrap();
+    t.ws.core.write_document(artifact.id, b"png").unwrap();
+    let fresh = crate::file_cache::FileCache::new(&t.ws.core).unwrap();
+    t.ws.files.write().unwrap().replace(fresh);
+
+    let now = chrono::Local::now().timestamp_millis();
+    let me = t.ws.core.get_account().unwrap().username.clone();
+    let device = lb_thread::device_name();
+    let turn = Uuid::new_v4();
+    let mine =
+        |body| Line { id: Uuid::new_v4(), ts: now, by: me.clone(), device: device.clone(), body };
+    let mut lines = Buffer::default();
+    lines.push(mine(Body::Session {
+        harness: "claude_code".into(),
+        native: "s1".into(),
+        cwd: "/Users/dev/repo".into(),
+    }));
+    lines.push(mine(ask(turn, "See [plan](file:///lockbook/threads/GTM/plan.md)")));
+    lines.push(mine(Body::Item {
+        turn,
+        agent: None,
+        item: said(
+            "Updated [main.rs](file:///Users/dev/repo/src/main.rs#L10-L20) and ![chart](chart.png).",
+        ),
+    }));
+    lines.push(mine(Body::End { turn, outcome: Outcome::Done, detail: None }));
+
+    let id = t.doc("links.thread", &String::from_utf8(lines.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+
+    {
+        let chat = thread(&mut t);
+        assert!(chat.has_local_refs);
+
+        // Vault recovery works across composer, prompt, and answer.
+        for resolver in [
+            &chat.composer.renderer.link_resolver,
+            &chat.rows[0].prompt.edit.renderer.link_resolver,
+            &chat.rows[0].answer.renderer.link_resolver,
+        ] {
+            assert_eq!(
+                resolver.resolve_link("file:///lockbook/threads/GTM/plan.md"),
+                Some(ResolvedLink::File(plan.id))
+            );
+        }
+
+        // Local file:// URL with line range resolves to LocalFile with LineRange(10..=20).
+        let Some(ResolvedLink::LocalFile(local)) = chat.rows[0]
+            .answer
+            .renderer
+            .link_resolver
+            .resolve_link("file:///Users/dev/repo/src/main.rs#L10-L20")
+        else {
+            panic!("expected LocalFile resolution for host file:// link");
+        };
+        assert_eq!(local.host_path, "/Users/dev/repo/src/main.rs");
+        assert_eq!(local.line_range, LineRange::new(10, Some(20)));
+        assert!(local.is_host_here);
+
+        // Unimported local image resolves to LocalFile before artifact binding arrives.
+        assert!(matches!(
+            chat.rows[0]
+                .answer
+                .renderer
+                .link_resolver
+                .resolve_link("chart.png"),
+            Some(ResolvedLink::LocalFile(_))
+        ));
+    }
+
+    // Reloading with a Body::Artifact refreshes ThreadLinkResolver so chart.png opens the vault file.
+    lines.push(mine(Body::Artifact {
+        path: "/Users/dev/repo/chart.png".into(),
+        rel_path: Some("chart.png".into()),
+        file_id: artifact.id,
+        turn: Some(turn),
+        sha256: Some("abc".into()),
+        version: None,
+    }));
+    thread(&mut t).reload(&lines.serialize());
+    assert_eq!(
+        thread(&mut t).rows[0]
+            .answer
+            .renderer
+            .link_resolver
+            .resolve_link("chart.png"),
+        Some(ResolvedLink::File(artifact.id))
+    );
+}
+
+#[test]
+fn host_dir_and_agent_follow_latest_session_after_in_place_harness_switch() {
+    let dir = std::env::temp_dir().join(format!("lb-thread-switch-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_str = dir.to_string_lossy().to_string();
+
+    let mut t = TestWs::new();
+    let me = t.ws.core.get_account().unwrap().username.clone();
+    let device = lb_thread::device_name();
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mine =
+        |body| Line { id: Uuid::new_v4(), ts: now, by: me.clone(), device: device.clone(), body };
+    let mut lines = Buffer::default();
+    lines.push(mine(Body::Session {
+        harness: "claude_code".into(),
+        native: "native-claude-1".into(),
+        cwd: dir_str.clone(),
+    }));
+    lines.push(mine(ask(turn, "check the build")));
+    lines.push(mine(Body::Item { turn, agent: None, item: said("Build passed.") }));
+    lines.push(mine(Body::End { turn, outcome: Outcome::Done, detail: None }));
+
+    let id = t.doc("handoff.thread", &String::from_utf8(lines.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+
+    {
+        let chat = thread(&mut t);
+        assert_eq!(chat.agent(), Agent::Runs(Harness::ClaudeCode));
+        assert_eq!(chat.host(), Host::Here);
+        assert_eq!(chat.dir(), Some(dir.clone()));
+        assert!(chat.can_switch_in_place());
+        chat.switch_harness_in_place(Harness::Codex);
+    }
+
+    until(&mut t, "in-place harness switch finishes", |chat| chat.handoffing.is_none());
+    {
+        let chat = thread(&mut t);
+        assert_eq!(chat.id, id, "in-place switch keeps the same thread document");
+        assert_eq!(chat.error, None);
+        assert_eq!(chat.agent(), Agent::Runs(Harness::Codex));
+        assert_eq!(chat.host(), Host::Here);
+        assert_eq!(chat.dir(), Some(dir.clone()));
+        let latest = lb_thread::latest_session(&chat.buffer).expect("latest session");
+        assert_eq!(latest.harness, "codex");
+        assert_eq!(latest.cwd, dir_str);
+    }
+
+    // Cross-device handoff line updates host() and dir() immediately on reload.
+    let mut moved = thread(&mut t).buffer.clone();
+    moved.push(Line {
+        id: Uuid::new_v4(),
+        ts: now + 5000,
+        by: "teammate".into(),
+        device: "pop-os".into(),
+        body: Body::Session {
+            harness: "antigravity".into(),
+            native: "agy-1".into(),
+            cwd: "/home/teammate/worktree".into(),
+        },
+    });
+    thread(&mut t).reload(&moved.serialize());
+    let chat = thread(&mut t);
+    assert_eq!(chat.agent(), Agent::Runs(Harness::Antigravity));
+    assert_eq!(chat.host(), Host::Elsewhere { by: "teammate".into(), device: "pop-os".into() });
+    assert_eq!(chat.dir(), Some(PathBuf::from("/home/teammate/worktree")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn thread_tools_marks_read_only_tools_concurrent_safe_and_mutating_sequential() {
+    use lb_chat::{Call, ToolOutcome, Tools as _};
+    use serde_json::json;
+
+    let lb = crate::test_utils::ws::test_lb();
+    let note = lb.create_at_path("/home/note.md").unwrap();
+    lb.write_document(note.id, b"hello parallel").unwrap();
+    let own = lb.create_at_path("/home/talk.thread").unwrap();
+    let mut tools = tools::ThreadTools::new(lb, own.id);
+    tools.prepare("/home/");
+
+    let mk =
+        |name: &str, args| Call { id: format!("c-{name}"), name: name.into(), args, echo: None };
+
+    for (name, args) in [
+        ("read", json!({"path": "/home/note.md"})),
+        ("list", json!({})),
+        ("search", json!({"query": "parallel"})),
+    ] {
+        let call = mk(name, args);
+        assert!(tools.is_concurrent_safe(&call), "{name} must be concurrent-safe");
+        let fut = tools
+            .call_async(&call)
+            .unwrap_or_else(|| panic!("{name} must return Some(fut) from call_async"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = rt.block_on(fut);
+        assert!(
+            matches!(outcome, ToolOutcome::Done { ok: true, .. }),
+            "async {name} failed: {outcome:?}"
+        );
+    }
+
+    for name in ["edit", "create", "move", "delete", "attach", "request_access"] {
+        let call = mk(name, json!({}));
+        assert!(!tools.is_concurrent_safe(&call), "{name} must stay sequential");
+        assert!(tools.call_async(&call).is_none(), "{name} must return None from call_async");
+    }
+}
+
+#[test]
+fn chatgpt_continue_action_emits_signin_and_signout_lb_urls() {
+    let mut t = TestWs::new();
+    let id = t.doc("chat.thread", "");
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    t.size = egui::vec2(390.0, 844.0);
+    {
+        let chat = thread(&mut t);
+        chat.claude = "nowhere".into();
+        chat.codex = "nowhere".into();
+        chat.antigravity = "nowhere".into();
+        chat.asked = true;
+        chat.chatgpt_status = lb_chat::chatgpt::Status::default();
+    }
+    t.frame();
+    t.frame();
+
+    let salt = thread(&mut t).salt;
+    let model_btn = t
+        .ctx
+        .read_response(salt.with("thread_model"))
+        .expect("model picker button");
+    click(&mut t, model_btn.rect.center());
+    assert_eq!(thread(&mut t).touch_menu, Some(TouchMenu::Model));
+
+    let signin_row = t
+        .ctx
+        .read_response(salt.with("tm_chatgpt_signin"))
+        .expect("Continue with ChatGPT row");
+    click(&mut t, signin_row.rect.center());
+    assert!(
+        t.opened_urls.iter().any(|u| u == "lb://chatgpt/signin"),
+        "expected lb://chatgpt/signin in {:?}",
+        t.opened_urls
+    );
+
+    // When signed in, show account status and emit lb://chatgpt/signout on sign-out.
+    thread(&mut t).chatgpt_status = lb_chat::chatgpt::Status {
+        signed_in: true,
+        label: Some("alice@example.com".into()),
+        ..Default::default()
+    };
+    t.frame();
+    let model_btn = t
+        .ctx
+        .read_response(salt.with("thread_model"))
+        .expect("model picker button");
+    click(&mut t, model_btn.rect.center());
+    let signout_row = t
+        .ctx
+        .read_response(salt.with("tm_chatgpt_signout"))
+        .expect("Sign out of ChatGPT row");
+    click(&mut t, signout_row.rect.center());
+    assert!(
+        t.opened_urls.iter().any(|u| u == "lb://chatgpt/signout"),
+        "expected lb://chatgpt/signout in {:?}",
+        t.opened_urls
+    );
+}
+
+#[test]
+fn artifact_modal_scans_imports_selected_and_refreshes_link_resolver() {
+    use crate::resolvers::ResolvedLink;
+
+    let dir = std::env::temp_dir().join(format!("lb-thread-art-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plot_path = dir.join("plot.png");
+    std::fs::write(&plot_path, b"\x89PNG\r\n\x1a\nplot-bytes").unwrap();
+
+    let mut t = TestWs::new();
+    let me = t.ws.core.get_account().unwrap().username.clone();
+    let device = lb_thread::device_name();
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mine =
+        |body| Line { id: Uuid::new_v4(), ts: now, by: me.clone(), device: device.clone(), body };
+    let mut lines = Buffer::default();
+    lines.push(mine(Body::Session {
+        harness: "claude_code".into(),
+        native: "s1".into(),
+        cwd: dir.to_string_lossy().into_owned(),
+    }));
+    lines.push(mine(ask(turn, "make a plot")));
+    lines.push(mine(Body::Item {
+        turn,
+        agent: None,
+        item: said("Here is the plot:\n\n![plot](plot.png)"),
+    }));
+    lines.push(mine(Body::End { turn, outcome: Outcome::Done, detail: None }));
+
+    let id = t.doc("artifacts.thread", &String::from_utf8(lines.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.frame();
+
+    assert!(thread(&mut t).has_local_refs);
+    thread(&mut t).open_artifact_modal();
+    until(&mut t, "artifact scan finishes", |chat| {
+        matches!(
+            chat.artifact_modal,
+            Some(ArtifactModal { state: ArtifactModalState::Ready { .. } })
+        )
+    });
+
+    let selected: Vec<_> = match &thread(&mut t).artifact_modal {
+        Some(ArtifactModal { state: ArtifactModalState::Ready { items } }) => {
+            assert_eq!(items.len(), 1);
+            assert!(items[0].1, "unimported local embed should be pre-checked");
+            items
+                .iter()
+                .filter(|(_, checked)| *checked)
+                .map(|(c, _)| c.clone())
+                .collect()
+        }
+        _ => panic!("expected ready modal"),
+    };
+    thread(&mut t).start_artifact_import(selected);
+    until(&mut t, "artifact import finishes", |chat| chat.artifact_modal.is_none());
+
+    let chat = thread(&mut t);
+    assert_eq!(chat.error, None);
+    assert!(
+        chat.updated
+            .as_deref()
+            .is_some_and(|m| m.contains("Imported 1 artifact"))
+    );
+    let artifact_id = chat
+        .buffer
+        .artifacts()
+        .last()
+        .expect("artifact binding recorded")
+        .file_id;
+    assert_eq!(
+        chat.rows[0]
+            .answer
+            .renderer
+            .link_resolver
+            .resolve_link("plot.png"),
+        Some(ResolvedLink::File(artifact_id))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

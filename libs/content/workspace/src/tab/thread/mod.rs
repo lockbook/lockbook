@@ -23,8 +23,8 @@ use lb_thread::{
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::file_cache::FileCache;
-use crate::resolvers::FileCacheLinkResolver;
 use crate::resolvers::image_embed::ImageEmbedResolver;
+use crate::resolvers::{LinkResolver, ResolvedLink, ThreadLinkResolver};
 use crate::tab::TabResources;
 use crate::tab::markdown_editor::{MdEdit, MdLabel, MdRender};
 use crate::widgets::image_cache::ImageCache;
@@ -84,10 +84,15 @@ pub struct Thread {
     keying: bool,
     asked: bool,
     offering: Option<Receiver<Offered>>,
+    chatgpt_status: lb_chat::chatgpt::Status,
+    /// `(signed_in_before, started_at, last_checked)` while waiting for a ChatGPT sign-in/out flow.
+    chatgpt_watch: Option<(bool, Instant, Instant)>,
 
     buffer: Buffer,
     rows: Vec<Row>,
     tasks: Vec<TaskView>,
+    has_local_refs: bool,
+    artifact_modal: Option<ArtifactModal>,
     asking: Option<Asking>,
     reviewing: Option<String>,
     approval_code: MdLabel,
@@ -108,6 +113,8 @@ pub struct Thread {
     run: Option<Run>,
     threads: Threads,
     recovering: Option<Receiver<Vec<Line>>>,
+    /// An in-place harness switch running off the UI thread.
+    handoffing: Option<Receiver<Result<(Harness, Vec<u8>), String>>>,
     /// The part of the reply being written now.
     writing: Option<Writing>,
     /// What went wrong last, until dismissed or the next send.
@@ -366,25 +373,62 @@ fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {
     got.ok()
 }
 
+struct ArtifactModal {
+    state: ArtifactModalState,
+}
+
+enum ArtifactModalState {
+    Scanning(Receiver<Vec<lb_thread::ArtifactCandidate>>),
+    Ready { items: Vec<(lb_thread::ArtifactCandidate, bool)> },
+    Importing(Receiver<Result<(Vec<u8>, usize, usize, usize), String>>),
+}
+
 fn wire(
     renderer: &mut MdRender, files: &Arc<RwLock<FileCache>>, images: &ImageCache, id: Uuid,
-    cap: f32,
+    cap: f32, link_resolver: Box<dyn LinkResolver>,
 ) {
     renderer.files = Arc::clone(files);
-    renderer.link_resolver = Box::new(FileCacheLinkResolver::new(Arc::clone(files), id));
+    renderer.link_resolver = link_resolver;
     renderer.embeds = Box::new(ImageEmbedResolver::new(images.clone(), id));
     renderer.image_cap = Some(cap);
 }
 
 const COMPOSER_TEXT_SIZE: f32 = 15.0;
 
-type Offered = (Option<Vec<ModelInfo>>, bool, Option<String>);
+struct Offered {
+    models: Option<Vec<ModelInfo>>,
+    keyed: bool,
+    chatgpt: lb_chat::chatgpt::Status,
+    error: Option<String>,
+}
 
 impl Thread {
     pub fn new(bytes: &[u8], id: Uuid, res: &TabResources, embedded: bool) -> Self {
+        let me = res.account.username.clone();
+        let device = match cfg!(any(target_os = "ios", target_os = "android")) {
+            true => res.persistence.clone().get_device(),
+            false => lb_thread::device_name(),
+        };
+        let buffer = Buffer::new(bytes);
+
         let mut composer = MdEdit::empty(res.ctx.clone());
         composer.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
-        wire(&mut composer.renderer, &res.files, &res.images, id, COMPOSER_IMAGE);
+        let composer_resolver = Box::new(ThreadLinkResolver::from_buffer(
+            Arc::clone(&res.files),
+            id,
+            &buffer,
+            &me,
+            &device,
+            None,
+        ));
+        wire(
+            &mut composer.renderer,
+            &res.files,
+            &res.images,
+            id,
+            COMPOSER_IMAGE,
+            composer_resolver,
+        );
         composer.file_id = id;
 
         let threads = Supervisor::of(&res.ctx);
@@ -402,11 +446,8 @@ impl Thread {
             files: Arc::clone(&res.files),
             images: res.images.clone(),
             persistence: res.persistence.clone(),
-            me: res.account.username.clone(),
-            device: match cfg!(any(target_os = "ios", target_os = "android")) {
-                true => res.persistence.clone().get_device(),
-                false => lb_thread::device_name(),
-            },
+            me,
+            device,
             claude: lb_thread::find_claude(),
             codex: lb_thread::find_codex(),
             antigravity: lb_thread::find_antigravity(),
@@ -429,9 +470,13 @@ impl Thread {
             keying: false,
             asked: false,
             offering: None,
-            buffer: Buffer::new(bytes),
+            chatgpt_status: lb_chat::chatgpt::Status::default(),
+            chatgpt_watch: None,
+            buffer,
             rows: Vec::new(),
             tasks: Vec::new(),
+            has_local_refs: false,
+            artifact_modal: None,
             asking: None,
             reviewing: None,
             approval_code: MdLabel::new(res.ctx.clone()),
@@ -452,6 +497,7 @@ impl Thread {
             run,
             threads,
             recovering: None,
+            handoffing: None,
             writing: None,
             error: None,
             error_expanded: false,
@@ -474,6 +520,17 @@ impl Thread {
         thread
     }
 
+    fn thread_link_resolver(&self, turn: Option<Uuid>) -> ThreadLinkResolver {
+        ThreadLinkResolver::from_buffer(
+            Arc::clone(&self.files),
+            self.id,
+            &self.buffer,
+            &self.me,
+            &self.device,
+            turn,
+        )
+    }
+
     /// Takes a newer version of the document, keeping lines of this device's that it lacks yet.
     pub fn reload(&mut self, bytes: &[u8]) {
         self.buffer = Buffer::new(&Buffer::merge(b"", &self.buffer.serialize(), bytes));
@@ -481,23 +538,69 @@ impl Thread {
     }
 
     fn rebuild(&mut self) {
+        self.composer.renderer.link_resolver = Box::new(self.thread_link_resolver(None));
         let mut rows: HashMap<Uuid, Row> = self.rows.drain(..).map(|r| (r.view.id, r)).collect();
         for view in render::turns(&self.buffer) {
-            let mut row = match rows.remove(&view.id) {
-                Some(row) => Row { view, ..row },
+            let turn_id = view.id;
+            let resolver = self.thread_link_resolver(Some(turn_id));
+            let mut row = match rows.remove(&turn_id) {
+                Some(mut row) => {
+                    row.view = view;
+                    row.prompt.edit.renderer.link_resolver = Box::new(resolver.clone());
+                    row.answer.renderer.link_resolver = Box::new(resolver.clone());
+                    for shot in row.shots.values_mut() {
+                        shot.renderer.link_resolver = Box::new(resolver.clone());
+                    }
+                    row
+                }
                 None => self.row(view),
             };
             for step in &row.view.steps {
                 if let render::Step::Tool(tool) = step {
                     if !tool.pictures.is_empty() && !row.shots.contains_key(&tool.id) {
-                        row.shots.insert(tool.id.clone(), self.label(SHOT_IMAGE));
+                        row.shots
+                            .insert(tool.id.clone(), self.label(SHOT_IMAGE, Some(turn_id)));
                     }
                 }
             }
             self.rows.push(row);
         }
+        if let Some(turn) = self.editing.as_ref().map(|edit| edit.turn) {
+            let resolver = Box::new(self.thread_link_resolver(Some(turn)));
+            if let Some(edit) = &mut self.editing {
+                edit.field.renderer.link_resolver = resolver;
+            }
+        }
         self.tasks = render::tasks(&self.buffer);
         self.asking = self.asked();
+        self.has_local_refs = self.detect_local_file_refs();
+    }
+
+    /// Pure in-memory check (zero disk IO) for whether active turns reference local files
+    /// or carry artifact bindings that can be imported/updated via "Import artifacts…".
+    fn detect_local_file_refs(&self) -> bool {
+        if !self.buffer.artifacts().is_empty() {
+            return true;
+        }
+        let active_turns: HashSet<Uuid> = self.buffer.turns().into_iter().map(|t| t.id).collect();
+        if active_turns.is_empty() {
+            return false;
+        }
+        let resolver = self.thread_link_resolver(None);
+        for line in self.buffer.lines() {
+            let Body::Item { turn, item: Item::Said { text, .. }, .. } = &line.body else {
+                continue;
+            };
+            if !active_turns.contains(turn) {
+                continue;
+            }
+            for target in markdown_link_targets(text) {
+                if matches!(resolver.resolve_link(target), Some(ResolvedLink::LocalFile(_))) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn asked(&self) -> Option<Asking> {
@@ -543,34 +646,38 @@ impl Thread {
         });
     }
 
-    fn label(&self, image: f32) -> MdLabel {
+    fn label(&self, image: f32, turn: Option<Uuid>) -> MdLabel {
         let mut label = MdLabel::new(self.ctx.clone());
-        wire(&mut label.renderer, &self.files, &self.images, self.id, image);
+        let resolver = Box::new(self.thread_link_resolver(turn));
+        wire(&mut label.renderer, &self.files, &self.images, self.id, image, resolver);
         label
     }
 
-    fn prompt_reader(&self) -> MdEdit {
+    fn prompt_reader(&self, turn: Option<Uuid>) -> MdEdit {
         let mut reader = MdEdit::empty(self.ctx.clone());
         reader.renderer.readonly = true;
         reader.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
-        wire(&mut reader.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE);
+        let resolver = Box::new(self.thread_link_resolver(turn));
+        wire(&mut reader.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE, resolver);
         reader.file_id = self.id;
         reader
     }
 
-    fn reader(&self) -> MdEdit {
+    fn reader(&self, turn: Option<Uuid>) -> MdEdit {
         let mut reader = MdEdit::empty(self.ctx.clone());
         reader.renderer.readonly = true;
-        wire(&mut reader.renderer, &self.files, &self.images, self.id, ANSWER_IMAGE);
+        let resolver = Box::new(self.thread_link_resolver(turn));
+        wire(&mut reader.renderer, &self.files, &self.images, self.id, ANSWER_IMAGE, resolver);
         reader.file_id = self.id;
         reader
     }
 
     fn row(&self, view: TurnView) -> Row {
+        let turn = Some(view.id);
         Row {
             view,
-            prompt: PromptBox::new(self.prompt_reader()),
-            answer: self.reader(),
+            prompt: PromptBox::new(self.prompt_reader(turn)),
+            answer: self.reader(turn),
             shots: HashMap::new(),
             fold: Fold::default(),
             opened: HashSet::new(),
@@ -637,7 +744,7 @@ impl Thread {
         self.error = None;
         self.updated = None;
         if !self.lockbook() {
-            if self.prefs.dir.is_none() && self.buffer.session().is_none() {
+            if self.prefs.dir.is_none() && lb_thread::latest_session(&self.buffer).is_none() {
                 if let Some(dir) = scratch_dir_path() {
                     let _ = std::fs::create_dir_all(&dir);
                 }
@@ -701,7 +808,8 @@ impl Thread {
         let mut field = MdEdit::empty(self.ctx.clone());
         field.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
         field.renderer.spell_check = self.composer.renderer.spell_check;
-        wire(&mut field.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE);
+        let resolver = Box::new(self.thread_link_resolver(Some(turn)));
+        wire(&mut field.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE, resolver);
         field.file_id = self.id;
         field.set_text(&row.view.prompt);
         let end = field.renderer.buffer.current.segs.last_cursor_position();
@@ -768,7 +876,7 @@ impl Thread {
     }
 
     fn agent(&self) -> Agent {
-        if let Some(session) = self.buffer.session() {
+        if let Some(session) = lb_thread::latest_session(&self.buffer) {
             return Agent::named(session.harness).unwrap_or(Agent::Runs(Harness::ClaudeCode));
         }
         let chosen = match self.prefs.harness.as_deref() {
@@ -837,7 +945,13 @@ impl Thread {
     fn settings(&self) -> ThreadPrefs {
         let harness = self.agent().pref();
         if harness != self.prefs.harness {
-            return ThreadPrefs { harness, dir: self.prefs.dir.clone(), ..Default::default() };
+            return ThreadPrefs {
+                harness,
+                dir: self.prefs.dir.clone(),
+                auto_attach_embeds: self.prefs.auto_attach_embeds,
+                capture_git_checkpoint: self.prefs.capture_git_checkpoint,
+                ..Default::default()
+            };
         }
         let mut prefs = self.prefs.clone();
         self.check_speed(&mut prefs);
@@ -853,27 +967,56 @@ impl Thread {
         let offer = move || {
             let kept = key.map(|key| Provider::keep_key(&lb, &key));
             let keyed = Provider::keyed(&lb).is_some();
+            let chatgpt = Provider::chatgpt_status(&lb);
             let error = match (kept, keyed) {
                 (Some(Err(err)), _) => Some(err),
                 (Some(Ok(())), false) => Some("Anthropic didn't accept that key.".to_string()),
                 _ => None,
             };
-            (Provider::offered(&lb), keyed, error)
+            Offered { models: Provider::offered(&lb), keyed, chatgpt, error }
         };
         self.offering = Some(spawn(&self.ctx, offer));
     }
 
     fn poll_offer(&mut self) {
-        let free = self.lockbook() && self.offering.is_none();
+        let lockbook = self.lockbook();
+        let free = lockbook && self.offering.is_none();
         if free && !std::mem::replace(&mut self.asked, true) {
             self.offer(None);
         }
-        if let Some((offered, keyed, error)) = arrived(&mut self.offering) {
-            self.keyless = offered.is_none();
-            self.keyed = keyed;
-            self.keying &= !keyed && !self.keyless;
-            self.models = offered.unwrap_or_default();
-            self.error = error.or(self.error.take());
+        if lockbook {
+            let focused = self.ctx.input(|i| i.focused);
+            let returned = focused && !std::mem::replace(&mut self.focused, focused);
+            let mut refresh_now = returned;
+            if let Some((was_signed_in, started, last_checked)) = &mut self.chatgpt_watch {
+                if self.chatgpt_status.signed_in != *was_signed_in
+                    || started.elapsed() > Duration::from_secs(120)
+                {
+                    self.chatgpt_watch = None;
+                } else if last_checked.elapsed() >= Duration::from_secs(1) {
+                    *last_checked = Instant::now();
+                    refresh_now = true;
+                    self.ctx.request_repaint_after(Duration::from_secs(1));
+                } else {
+                    self.ctx.request_repaint_after(Duration::from_secs(1));
+                }
+            }
+            if refresh_now && self.offering.is_none() {
+                self.offer(None);
+            }
+        }
+        if let Some(offered) = arrived(&mut self.offering) {
+            self.chatgpt_status = offered.chatgpt;
+            if let Some((was_signed_in, _, _)) = self.chatgpt_watch {
+                if self.chatgpt_status.signed_in != was_signed_in {
+                    self.chatgpt_watch = None;
+                }
+            }
+            self.keyless = offered.models.is_none();
+            self.keyed = offered.keyed;
+            self.keying &= !offered.keyed && !self.keyless;
+            self.models = offered.models.unwrap_or_default();
+            self.error = offered.error.or(self.error.take());
         }
         let codex = self.agent() == Agent::Runs(Harness::Codex);
         if codex && !std::mem::replace(&mut self.listed, true) {
@@ -1181,7 +1324,7 @@ impl Thread {
 
     /// Whose the thread's session is.
     fn host(&self) -> Host {
-        match self.buffer.session() {
+        match lb_thread::latest_session(&self.buffer) {
             None => Host::Nobody,
             Some(_) if self.lockbook() => Host::Here,
             Some(s) if s.by == self.me && s.device == self.device => Host::Here,
@@ -1191,13 +1334,197 @@ impl Thread {
 
     /// The folder turns run in: the session's once it has begun, till then the one chosen.
     fn dir(&self) -> Option<PathBuf> {
-        match self.buffer.session() {
+        match lb_thread::latest_session(&self.buffer) {
             Some(session) => Some(PathBuf::from(session.cwd)),
             None => self
                 .prefs
                 .dir
                 .clone()
                 .or_else(|| (!self.lockbook()).then(scratch_dir_path).flatten()),
+        }
+    }
+
+    fn can_switch_in_place(&self) -> bool {
+        matches!(self.agent(), Agent::Runs(_))
+            && self.host() == Host::Here
+            && !self.working()
+            && self.sending.is_empty()
+            && self.handoffing.is_none()
+    }
+
+    fn switch_harness_in_place(&mut self, to_harness: Harness) {
+        if !self.can_switch_in_place() {
+            return;
+        }
+        self.error = None;
+        self.updated = None;
+        // Close any parked idle run first so the local lease is released before handoff_in_place.
+        let closing = self.run.take().and_then(|mut run| {
+            let _ = run.commands.send(Command::Close);
+            run.hosting.take()
+        });
+        let (lb, blocking_lb, id, device) =
+            (self.core.async_lb().clone(), self.core.clone(), self.id, self.device.clone());
+        let handoff = move || -> Result<(Harness, Vec<u8>), String> {
+            if let Some(handle) = closing {
+                let _ = handle.join();
+            }
+            block_on(async {
+                lb_thread::handoff_in_place(&lb, id, to_harness, None, &device, None)
+                    .await
+                    .map_err(lb_thread::Error::from)
+            })?;
+            let bytes = blocking_lb
+                .read_document(id)
+                .map_err(|err| err.to_string())?;
+            Ok((to_harness, bytes))
+        };
+        self.handoffing = Some(spawn(&self.ctx, handoff));
+    }
+
+    fn poll_handoff(&mut self) {
+        let Some(result) = arrived(&mut self.handoffing) else { return };
+        match result {
+            Ok((to_harness, bytes)) => {
+                self.reload(&bytes);
+                let dir = self.dir().or_else(|| self.prefs.dir.clone());
+                self.set_prefs(ThreadPrefs {
+                    harness: Agent::Runs(to_harness).pref(),
+                    dir,
+                    auto_attach_embeds: self.prefs.auto_attach_embeds,
+                    capture_git_checkpoint: self.prefs.capture_git_checkpoint,
+                    ..Default::default()
+                });
+                self.account = None;
+                self.updated = Some(format!(
+                    "Switched to {}. Next message continues in this thread.",
+                    to_harness.title()
+                ));
+            }
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    fn toggle_auto_attach_embeds(&mut self) {
+        let mut prefs = self.settings();
+        prefs.auto_attach_embeds = !prefs.auto_attach_embeds;
+        self.set_prefs(prefs);
+        self.close_idle_run();
+    }
+
+    fn toggle_capture_git_checkpoint(&mut self) {
+        let mut prefs = self.settings();
+        prefs.capture_git_checkpoint = !prefs.capture_git_checkpoint;
+        self.set_prefs(prefs);
+        self.close_idle_run();
+    }
+
+    /// Closes an idle parked host so updated `Options` take effect on the next turn.
+    fn close_idle_run(&mut self) {
+        if !self.working() && self.sending.is_empty() {
+            if let Some(run) = self.run.take() {
+                let _ = run.commands.send(Command::Close);
+            }
+        }
+    }
+
+    fn open_artifact_modal(&mut self) {
+        let buffer = self.buffer.clone();
+        let cwd = self.dir();
+        let rx =
+            spawn(&self.ctx, move || lb_thread::scan_thread_artifacts(&buffer, cwd.as_deref()));
+        self.artifact_modal = Some(ArtifactModal { state: ArtifactModalState::Scanning(rx) });
+    }
+
+    fn start_artifact_import(&mut self, selected: Vec<lb_thread::ArtifactCandidate>) {
+        if selected.is_empty() {
+            self.artifact_modal = None;
+            return;
+        }
+        let (lb, blocking_lb, id, files) =
+            (self.core.async_lb().clone(), self.core.clone(), self.id, Arc::clone(&self.files));
+        let rx = spawn(&self.ctx, move || {
+            let results = block_on(async {
+                Ok(lb_thread::import_selected_artifacts(
+                    &lb,
+                    id,
+                    &selected,
+                    lb_thread::ConflictPolicy::NewSnapshot,
+                )
+                .await)
+            })?;
+            let (mut imported, mut reused, mut failed) = (0usize, 0usize, 0usize);
+            for (_, res) in results {
+                match res {
+                    Ok(lb_thread::ImportOutcome::Reused { .. }) => reused += 1,
+                    Ok(_) => imported += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+            if let Ok(cache) = FileCache::new(&blocking_lb) {
+                if let Ok(mut guard) = files.write() {
+                    guard.replace(cache);
+                }
+            }
+            let bytes = blocking_lb
+                .read_document(id)
+                .map_err(|err| err.to_string())?;
+            Ok((bytes, imported, reused, failed))
+        });
+        self.artifact_modal = Some(ArtifactModal { state: ArtifactModalState::Importing(rx) });
+    }
+
+    fn poll_artifacts(&mut self) {
+        let Some(modal) = &mut self.artifact_modal else { return };
+        match &mut modal.state {
+            ArtifactModalState::Scanning(rx) => match rx.try_recv() {
+                Ok(candidates) => {
+                    let items = candidates
+                        .into_iter()
+                        .map(|c| {
+                            let recommended = c.recommended();
+                            (c, recommended)
+                        })
+                        .collect();
+                    modal.state = ArtifactModalState::Ready { items };
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.artifact_modal = None;
+                    self.error = Some("Artifact scan stopped unexpectedly.".into());
+                }
+                Err(TryRecvError::Empty) => {}
+            },
+            ArtifactModalState::Importing(rx) => match rx.try_recv() {
+                Ok(Ok((bytes, imported, reused, failed))) => {
+                    self.artifact_modal = None;
+                    self.reload(&bytes);
+                    if imported > 0 || reused > 0 {
+                        let summary = match (imported, reused) {
+                            (1, 0) => "Imported 1 artifact.".to_string(),
+                            (n, 0) => format!("Imported {n} artifacts."),
+                            (0, 1) => "1 artifact already up to date.".to_string(),
+                            (0, r) => format!("{r} artifacts already up to date."),
+                            (1, r) => format!("Imported 1 artifact ({r} already up to date)."),
+                            (n, r) => format!("Imported {n} artifacts ({r} already up to date)."),
+                        };
+                        self.updated = Some(summary);
+                    }
+                    if failed > 0 {
+                        let noun = if failed == 1 { "artifact" } else { "artifacts" };
+                        self.error = Some(format!("Couldn't import {failed} {noun}."));
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.artifact_modal = None;
+                    self.error = Some(format!("Couldn't import artifacts: {err}"));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.artifact_modal = None;
+                    self.error = Some("Artifact import stopped unexpectedly.".into());
+                }
+                Err(TryRecvError::Empty) => {}
+            },
+            ArtifactModalState::Ready { .. } => {}
         }
     }
 
@@ -1211,6 +1538,8 @@ impl Thread {
         let codex = self.codex.clone();
         let antigravity = self.antigravity.clone();
         let sessions = self.sessions.clone();
+        let auto_attach_embeds = self.prefs.auto_attach_embeds;
+        let capture_git_checkpoint = self.prefs.capture_git_checkpoint;
 
         let (tx, rx) = channel();
         let (commands, taken) = unbounded_channel();
@@ -1237,6 +1566,8 @@ impl Thread {
                         opts.sessions = sessions;
                     }
                     opts.device = device;
+                    opts.auto_attach_embeds = auto_attach_embeds;
+                    opts.capture_git_checkpoint = capture_git_checkpoint;
                     let tools = tools::ThreadTools::new(lb.clone(), id);
                     opts.serve = Some(tools.into_serve());
                     block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event))
@@ -1650,6 +1981,44 @@ enum Host {
 fn scratch_dir_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".lockbook").join("scratch"))
+}
+
+fn markdown_link_targets(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("](") {
+        let after = &rest[open + 2..];
+        let mut depth = 1usize;
+        let mut end = None;
+        for (i, ch) in after.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                '\n' => break,
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            rest = after;
+            continue;
+        };
+        let raw = after[..end].trim();
+        let target = raw
+            .strip_prefix('<')
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
+        if !target.is_empty() {
+            out.push(target);
+        }
+        rest = &after[end + 1..];
+    }
+    out
 }
 
 fn message(text: &str) -> String {
