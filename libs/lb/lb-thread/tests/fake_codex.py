@@ -244,6 +244,7 @@ MODELS = [
                                    {"reasoningEffort": "persistent", "description": ""}]},
     {"id": "gpt-fake-2", "model": "gpt-fake-2", "displayName": "GPT-Fake-2", "hidden": False,
      "isDefault": False, "defaultReasoningEffort": "medium",
+     "serviceTiers": [{"id": "priority", "name": "Fast", "description": ""}],
      "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": ""},
                                    {"reasoningEffort": "xhigh", "description": ""}]},
 ]

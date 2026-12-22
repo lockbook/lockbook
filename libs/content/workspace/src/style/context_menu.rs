@@ -12,7 +12,7 @@ use egui::{
 };
 use std::sync::Arc;
 
-use crate::style::chrome::{Radius, STROKE_HAIRLINE, control_height};
+use crate::style::chrome::{Radius, STROKE_HAIRLINE, control_height, phosphor_font_id};
 use crate::style::color::{FG_HOVER, Theme};
 use crate::style::space::Space;
 use crate::style::space::control as control_space;
@@ -101,6 +101,13 @@ pub struct MenuLogo {
     pub tint: Color32,
 }
 
+pub struct SliderAction<T> {
+    pub icon: &'static str,
+    pub label: String,
+    pub selected: bool,
+    pub value: T,
+}
+
 enum Row<T> {
     Header(String),
     Item {
@@ -118,7 +125,7 @@ enum Row<T> {
         label: String,
         steps: Vec<(String, T)>,
         selected: usize,
-        flash: Option<(bool, String, T)>,
+        actions: Vec<SliderAction<T>>,
     },
     Sep,
 }
@@ -189,13 +196,13 @@ impl<T> Entries<T> {
         });
     }
 
-    /// A discrete horizontal slider row with a live value label and an optional fast-mode toggle.
+    /// A discrete horizontal slider row with a live value label and optional icon buttons.
     pub fn slider(
         &mut self, label: impl Into<String>, steps: Vec<(String, T)>, selected: usize,
-        flash: Option<(bool, String, T)>,
+        actions: Vec<SliderAction<T>>,
     ) {
         self.rows
-            .push(Row::Slider { label: label.into(), steps, selected, flash });
+            .push(Row::Slider { label: label.into(), steps, selected, actions });
     }
 
     /// A row with no icon; a menu of only these drops the icon column.
@@ -732,22 +739,16 @@ pub fn show_above_cascade<T: Clone>(
     }
 
     let final_choice = sub_chosen.or(chosen);
-    let inside_any = pointer.is_some_and(|p| {
-        root_panel_rect.contains(p) || sub_panel_rect.is_some_and(|r| r.contains(p))
+    let dismissed = ctx.input(|i| {
+        let escape = i.modifiers == egui::Modifiers::NONE && i.key_pressed(egui::Key::Escape);
+        let outside = i.pointer.primary_clicked()
+            && i.pointer.interact_pos().is_some_and(|p| {
+                !root_panel_rect.contains(p) && !sub_panel_rect.is_some_and(|r| r.contains(p))
+            });
+        i.focused && (escape || outside)
     });
-    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    let click_outside = !just_opened && ctx.input(|i| i.pointer.any_click()) && !inside_any;
-    let scrolled = !just_opened
-        && !(scrollable && pointer.is_some_and(|p| root_panel_rect.contains(p)))
-        && !(sub_panel_rect.is_some_and(|r| pointer.is_some_and(|p| r.contains(p))))
-        && ctx.input(|i| {
-            i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO))
-        });
     let stays_open = final_choice.as_ref().is_some_and(&keep_open);
-    let should_close =
-        (final_choice.is_some() && !stays_open) || escape || click_outside || scrolled;
+    let should_close = !just_opened && (dismissed || (final_choice.is_some() && !stays_open));
 
     if should_close {
         ctx.memory_mut(|m| {
@@ -1043,7 +1044,7 @@ fn paint_rows<T: Clone>(
                 ui.add(Spacer::new(Space::Xxs));
                 out.push(PaintRowOut { clicked: false, hovered: false, rect, emitted: None });
             }
-            Row::Slider { label, steps, selected, flash } => {
+            Row::Slider { label, steps, selected, actions } => {
                 out.push(paint_slider_row(
                     ui,
                     t,
@@ -1053,7 +1054,7 @@ fn paint_rows<T: Clone>(
                     label,
                     steps,
                     *selected,
-                    flash.as_ref(),
+                    actions,
                 ));
             }
             Row::Item {
@@ -1094,7 +1095,7 @@ fn paint_rows<T: Clone>(
 #[allow(clippy::too_many_arguments)]
 fn paint_slider_row<T: Clone>(
     ui: &mut Ui, t: &Theme, background: Color32, row_id: Id, content_w: f32, label: &str,
-    steps: &[(String, T)], selected: usize, flash: Option<&(bool, String, T)>,
+    steps: &[(String, T)], selected: usize, actions: &[SliderAction<T>],
 ) -> PaintRowOut<T> {
     let (rect, _) = ui.allocate_at_least(vec2(content_w, slider_height()), Sense::hover());
     let lead = pad_leading();
@@ -1103,7 +1104,6 @@ fn paint_slider_row<T: Clone>(
     let right = rect.right() - trail;
     let mut emitted: Option<T> = None;
 
-    // Top line: muted "Thinking" label on left, active level label (+ optional flash icon) on right.
     let top_cy = rect.top() + 18.0;
     let lg = ui.painter().layout_no_wrap(
         label.to_owned(),
@@ -1123,47 +1123,38 @@ fn paint_slider_row<T: Clone>(
     ui.painter()
         .galley(pos2(vx, top_cy - vg.size().y * 0.5), vg, t.neutral_fg());
 
-    if let Some((active, tip, val)) = flash {
-        let btn_size = 18.0;
-        let btn = Rect::from_center_size(
-            pos2(vx - Space::Xxs.pts() - btn_size * 0.5, top_cy),
-            vec2(btn_size, btn_size),
+    let mut action_right = vx - Space::Xs.pts();
+    for (index, action) in actions.iter().enumerate().rev() {
+        let glyph = ui.painter().layout_no_wrap(
+            action.icon.into(),
+            phosphor_font_id(14.0),
+            Color32::PLACEHOLDER,
         );
+        let width = 22.0;
+        let btn = Rect::from_min_size(pos2(action_right - width, top_cy - 11.0), vec2(width, 22.0));
+        action_right = btn.left() - Space::Xxs.pts();
         let resp = ui
-            .interact(btn, row_id.with("flash"), Sense::click())
+            .interact(btn, row_id.with(("action", index)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let ink = if *active {
+        let ink = if action.selected {
             t.accent()
         } else if resp.hovered() {
             t.neutral_fg()
         } else {
             t.neutral_fg_secondary()
         };
-        let c = btn.center();
-        let s = 13.0;
-        let pts = [
-            pos2(c.x + s * 0.10, c.y - s * 0.48),
-            pos2(c.x - s * 0.36, c.y + s * 0.05),
-            pos2(c.x - s * 0.02, c.y + s * 0.05),
-            pos2(c.x - s * 0.10, c.y + s * 0.48),
-            pos2(c.x + s * 0.36, c.y - s * 0.05),
-            pos2(c.x + s * 0.02, c.y - s * 0.05),
-        ];
-        if *active {
-            let mut mesh = egui::Mesh::default();
-            for p in pts {
-                mesh.colored_vertex(p, ink);
-            }
-            for [a, b, d] in [[0, 1, 5], [1, 2, 5], [5, 2, 4], [2, 3, 4]] {
-                mesh.add_triangle(a, b, d);
-            }
-            ui.painter().add(egui::Shape::mesh(mesh));
+        if action.selected || resp.hovered() {
+            ui.painter()
+                .rect_filled(btn, Radius::Control.corner(), t.neutral_bg_tertiary());
         }
         ui.painter()
-            .add(egui::Shape::closed_line(pts.to_vec(), Stroke::new(1.25, ink)));
-        crate::style::tip_text(ui.ctx(), &resp, tip.as_str());
+            .galley(btn.center() - glyph.size() / 2.0, glyph, ink);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, action.selected, &action.label)
+        });
+        crate::style::tip_text(ui.ctx(), &resp, &action.label);
         if resp.clicked() {
-            emitted = Some(val.clone());
+            emitted = Some(action.value.clone());
         }
     }
 
