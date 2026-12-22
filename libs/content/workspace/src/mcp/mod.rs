@@ -80,7 +80,11 @@ impl Mcp {
     }
 
     pub fn rescope(&mut self, scope: Scope) {
-        let scope = self.grants.iter().fold(scope, Scope::with_grant);
+        let scope = if self.grants.is_empty() {
+            scope
+        } else {
+            self.grants.iter().fold(scope, Scope::with_grant)
+        };
         self.tools.set_scope(scope);
     }
 
@@ -187,12 +191,17 @@ impl Mcp {
         }
         let params = message.get("params")?;
         let name = params.get("name")?.as_str()?;
-        let none = json!({});
-        self.wants_call(name, params.get("arguments").unwrap_or(&none))
+        self.wants_call(name, params.get("arguments").unwrap_or(&Value::Null))
     }
 
     pub fn wants_call(&self, name: &str, args: &Value) -> Option<Wants> {
         self.tools.wants(name, args)
+    }
+
+    /// Whether an MCP tool name is read-only and safe to run concurrently with
+    /// other read-only calls.
+    pub fn is_read_only_tool(name: &str) -> bool {
+        matches!(name, "read" | "list" | "search")
     }
 
     pub fn handle(&mut self, message: &Value) -> Option<Value> {
@@ -202,12 +211,12 @@ impl Mcp {
     pub(crate) fn handle_with(&mut self, message: &Value, read_only: ReadOnly) -> Option<Value> {
         let id = message.get("id").filter(|id| !id.is_null())?.clone();
         let method = message.get("method").and_then(Value::as_str)?;
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let params = message.get("params").unwrap_or(&Value::Null);
         let result = match method {
-            "initialize" => Ok(self.initialize(&params, read_only.is_some())),
+            "initialize" => Ok(self.initialize(params, read_only.is_some())),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": self.listed(read_only) })),
-            "tools/call" => self.called(&params),
+            "tools/call" => self.called(params),
             other => Err((METHOD_NOT_FOUND, format!("no method named {other}"))),
         };
         Some(match result {
@@ -282,8 +291,7 @@ impl Mcp {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return Err((INVALID_PARAMS, "tools/call needs a name".into()));
         };
-        let none = json!({});
-        let args = params.get("arguments").unwrap_or(&none);
+        let args = params.get("arguments").unwrap_or(&Value::Null);
         let result = if self.scope() == &Scope::default() {
             Outcome::err("The Lockbook workspace no longer has access to this folder.")
         } else {

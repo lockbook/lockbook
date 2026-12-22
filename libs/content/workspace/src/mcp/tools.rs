@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use lb_rs::Uuid;
@@ -9,7 +10,6 @@ use lb_rs::blocking::Lb;
 use lb_rs::model::errors::{LbErr, LbErrKind};
 use lb_rs::model::file::File;
 use lb_rs::model::thread::Buffer;
-use lb_rs::search::ContentSearcher;
 
 use super::Wants;
 use super::scope::{Grant, Scope, folder, normalize};
@@ -63,10 +63,70 @@ impl From<LbErr> for Outcome {
 
 pub(super) type Answer = Result<String, Outcome>;
 
+struct IndexedDoc {
+    id: Uuid,
+    path: String,
+    path_lower: String,
+    name_start: usize,
+    content: String,
+    lowercased_content: String,
+    stamp: (u64, u64),
+}
+
+impl IndexedDoc {
+    fn new(id: Uuid, path: String, content: String, stamp: (u64, u64)) -> Self {
+        let (path_lower, name_start) = path_parts(&path);
+        let lowercased_content = content.to_lowercase();
+        Self { id, path, path_lower, name_start, content, lowercased_content, stamp }
+    }
+
+    fn set_path(&mut self, path: String) {
+        if self.path != path {
+            let (path_lower, name_start) = path_parts(&path);
+            self.path = path;
+            self.path_lower = path_lower;
+            self.name_start = name_start;
+        }
+    }
+}
+
+fn path_parts(path: &str) -> (String, usize) {
+    let path_lower = path.to_lowercase();
+    let name_start = path_lower.rsplit_once('/').map_or(1, |(parent, _)| {
+        if parent.is_empty() { 1 } else { parent.len() + 1 }
+    });
+    (path_lower, name_start)
+}
+
+struct SearchIndex {
+    built: Instant,
+    scope: Scope,
+    docs: HashMap<Uuid, IndexedDoc>,
+}
+
+enum Resolved {
+    Path(String),
+    Id { id: Uuid, path: String },
+}
+
+impl Resolved {
+    fn path(&self) -> &str {
+        match self {
+            Self::Path(path) | Self::Id { path, .. } => path,
+        }
+    }
+
+    fn into_path(self) -> String {
+        match self {
+            Self::Path(path) | Self::Id { path, .. } => path,
+        }
+    }
+}
+
 pub struct Tools {
     lb: Lb,
     scope: Scope,
-    index: Option<(Instant, ContentSearcher)>,
+    index: Option<SearchIndex>,
 }
 
 impl Tools {
@@ -79,7 +139,9 @@ impl Tools {
     }
 
     pub fn set_scope(&mut self, scope: Scope) {
-        self.scope = scope;
+        if self.scope != scope {
+            self.scope = scope;
+        }
     }
 
     pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
@@ -116,8 +178,8 @@ impl Tools {
     }
 
     pub fn bytes(&self, path: &str) -> Result<Vec<u8>, String> {
-        let path = self.target(path)?;
-        let file = self.visible_file(&path)?;
+        let resolved = self.resolve(path)?;
+        let file = self.visible_resolved(&resolved)?;
         self.lb.read_document(file.id).map_err(|e| e.to_string())
     }
 
@@ -125,19 +187,64 @@ impl Tools {
         let path = self.free(path)?;
         let file = self.lb.create_at_path(&path)?;
         self.lb.write_document(file.id, bytes)?;
-        self.index = None;
+        if path.ends_with(".md") && !path.ends_with(THREAD) {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                self.index_upsert(file.id, &path, text.to_string());
+            }
+        }
         Ok((path, file.id))
     }
 
-    pub(super) fn target(&self, raw: &str) -> Result<String, String> {
+    fn index_upsert(&mut self, id: Uuid, path: &str, text: String) {
+        let Some(idx) = &mut self.index else { return };
+        if !path.ends_with(".md") || path.ends_with(THREAD) || !self.scope.visible(path) {
+            return;
+        }
+        let stamp = self
+            .lb
+            .get_file_by_id(id)
+            .map(|f| (f.last_modified, f.size_bytes))
+            .unwrap_or((0, 0));
+        idx.docs
+            .insert(id, IndexedDoc::new(id, path.to_string(), text, stamp));
+    }
+
+    fn index_remove(&mut self, id: Uuid) {
+        if let Some(idx) = &mut self.index {
+            idx.docs.remove(&id);
+        }
+    }
+
+    fn index_move(&mut self, id: Uuid, is_folder: bool, from: &str, to: &str) {
+        let Some(idx) = &mut self.index else { return };
+        if !is_folder {
+            if let Some(doc) = idx.docs.get_mut(&id) {
+                doc.set_path(to.to_string());
+                if let Ok(file) = self.lb.get_file_by_id(id) {
+                    doc.stamp = (file.last_modified, file.size_bytes);
+                }
+            }
+            return;
+        }
+        let old_prefix = folder(from);
+        let new_prefix = folder(to);
+        for doc in idx.docs.values_mut() {
+            if let Some(rest) = doc.path.strip_prefix(&old_prefix) {
+                let updated = format!("{new_prefix}{rest}");
+                doc.set_path(updated);
+            }
+        }
+    }
+
+    fn resolve(&self, raw: &str) -> Result<Resolved, String> {
         let raw = raw.trim();
         if raw.starts_with('/') {
-            return Ok(normalize(raw));
+            return Ok(Resolved::Path(normalize(raw)));
         }
         let bare = raw.split(['#', '?']).next().unwrap_or_default();
         if let Some(id) = link_id(raw).or_else(|| Uuid::parse_str(bare).ok()) {
             return match self.lb.get_path_by_id(id) {
-                Ok(path) if self.scope.visible(&path) => Ok(path),
+                Ok(path) if self.scope.visible(&path) => Ok(Resolved::Id { id, path }),
                 Ok(path) => Err(format!("{raw} {}", self.scope.refusal(&path))),
                 Err(_) => Err(format!("{raw} does not exist")),
             };
@@ -145,30 +252,58 @@ impl Tools {
         if bare.len() >= SHORT_ID && bare.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
             let prefix = bare.to_lowercase();
             let paths = self.lb.list_paths_with_ids(None);
-            let mut found: Vec<String> = paths
+            let mut found: Vec<(Uuid, String)> = paths
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|(id, path)| {
                     id.to_string().starts_with(&prefix) && self.scope.visible(path)
                 })
-                .map(|(_, path)| path)
                 .collect();
             match found.len() {
                 0 => {}
-                1 => return Ok(found.remove(0)),
-                _ => return Err(format!("{raw} names several files:\n{}", found.join("\n"))),
+                1 => {
+                    let (id, path) = found.remove(0);
+                    return Ok(Resolved::Id { id, path });
+                }
+                _ => {
+                    let listed: Vec<String> = found.into_iter().map(|(_, p)| p).collect();
+                    return Err(format!("{raw} names several files:\n{}", listed.join("\n")));
+                }
             }
         }
-        Ok(normalize(raw))
+        Ok(Resolved::Path(normalize(raw)))
+    }
+
+    pub(super) fn target(&self, raw: &str) -> Result<String, String> {
+        self.resolve(raw).map(Resolved::into_path)
     }
 
     pub(super) fn wants(&self, name: &str, args: &Value) -> Option<Wants> {
+        if !matches!(name, "read" | "list" | "edit" | "create" | "move" | "delete") {
+            return None;
+        }
         let path = match name {
             "create" => normalize(&str_arg(args, "path")),
             _ => self.reach(&str_arg(args, "path"))?,
         };
         if self.scope.walled(&path) {
             return None;
+        }
+        // Fast path: when all paths the call touches are already in scope,
+        // skip vault lookups entirely.
+        match name {
+            "read" | "list" if self.scope.allowed(&path) => return None,
+            "edit" | "create" | "delete" if self.scope.writable(&path) => return None,
+            "move" => {
+                let to = normalize(&str_arg(args, "to"));
+                if to.ends_with('/') || self.scope.walled(&to) {
+                    return None;
+                }
+                if self.scope.writable(&path) && self.scope.writable(&to) {
+                    return None;
+                }
+            }
+            _ => {}
         }
         let file = self.file_at(&path).ok()?;
         let (asks, touched) = match name {
@@ -296,8 +431,23 @@ impl Tools {
         self.file_at(path)?.ok_or(format!("{path} does not exist"))
     }
 
-    fn writable_file(&self, path: &str) -> Result<File, String> {
-        let file = self.visible_file(path)?;
+    fn visible_resolved(&self, resolved: &Resolved) -> Result<File, String> {
+        let path = resolved.path();
+        if !self.scope.visible(path) {
+            return Err(format!("{path} {}", self.scope.refusal(path)));
+        }
+        match resolved {
+            Resolved::Id { id, .. } => self
+                .lb
+                .get_file_by_id(*id)
+                .map_err(|_| format!("{path} does not exist")),
+            Resolved::Path(path) => self.file_at(path)?.ok_or(format!("{path} does not exist")),
+        }
+    }
+
+    fn writable_resolved(&self, resolved: &Resolved) -> Result<File, String> {
+        let file = self.visible_resolved(resolved)?;
+        let path = resolved.path();
         match self.scope.writable(path) {
             true => Ok(file),
             false => {
@@ -306,11 +456,12 @@ impl Tools {
         }
     }
 
-    fn movable_file(&self, path: &str) -> Result<File, String> {
-        let file = self.writable_file(path)?;
+    fn movable_resolved(&self, resolved: &Resolved) -> Result<File, String> {
+        let file = self.writable_resolved(resolved)?;
         if file.is_document() {
             return Ok(file);
         }
+        let path = resolved.path();
         let inside = folder(path);
         let paths = self.lb.list_paths(None).map_err(|e| e.to_string())?;
         let kept = |held: &String| held.starts_with(&inside) && !self.scope.visible(held);
@@ -348,9 +499,88 @@ impl Tools {
         }
     }
 
+    /// Ensures the scope-restricted Markdown search index is populated and up to
+    /// date. Only visible `.md` files inside `self.scope` are ever decrypted or
+    /// read; untouched files are reused incrementally across TTL expirations and
+    /// scope changes.
+    fn ensure_index(&mut self) -> Result<HashMap<Uuid, String>, Outcome> {
+        let paths: HashMap<Uuid, String> = self.lb.list_paths_with_ids(None)?.into_iter().collect();
+        if self
+            .index
+            .as_ref()
+            .is_some_and(|idx| idx.scope == self.scope && idx.built.elapsed() < INDEX_TTL)
+        {
+            return Ok(paths);
+        }
+
+        let md_stamps: HashMap<Uuid, (u64, u64)> = self
+            .lb
+            .list_metadatas()?
+            .into_iter()
+            .filter(|m| m.is_document() && m.name.ends_with(".md"))
+            .map(|m| (m.id, (m.last_modified, m.size_bytes)))
+            .collect();
+
+        let visible: Vec<(Uuid, String, (u64, u64))> = paths
+            .iter()
+            .filter_map(|(&id, path)| {
+                let &stamp = md_stamps.get(&id)?;
+                if path.ends_with(THREAD) || !self.scope.visible(path) {
+                    return None;
+                }
+                Some((id, path.clone(), stamp))
+            })
+            .collect();
+
+        let visible_ids: HashSet<Uuid> = visible.iter().map(|(id, _, _)| *id).collect();
+        let idx = self.index.get_or_insert_with(|| SearchIndex {
+            built: Instant::now(),
+            scope: self.scope.clone(),
+            docs: HashMap::with_capacity(visible.len()),
+        });
+        idx.docs.retain(|id, _| visible_ids.contains(id));
+
+        let mut to_read = Vec::new();
+        for (id, path, stamp) in visible {
+            if let Some(existing) = idx.docs.get_mut(&id) {
+                if existing.stamp == stamp {
+                    existing.set_path(path);
+                    continue;
+                }
+            }
+            to_read.push((id, path, stamp));
+        }
+
+        let lb = &self.lb;
+        let read_one = |(id, path, stamp): (Uuid, String, (u64, u64))| {
+            let bytes = lb.read_document(id).ok()?;
+            let content = String::from_utf8(bytes).ok()?;
+            Some(IndexedDoc::new(id, path, content, stamp))
+        };
+
+        #[cfg(not(target_family = "wasm"))]
+        let loaded: Vec<IndexedDoc> = if to_read.len() >= 8 {
+            use rayon::prelude::*;
+            to_read.into_par_iter().filter_map(read_one).collect()
+        } else {
+            to_read.into_iter().filter_map(read_one).collect()
+        };
+
+        #[cfg(target_family = "wasm")]
+        let loaded: Vec<IndexedDoc> = to_read.into_iter().filter_map(read_one).collect();
+
+        for doc in loaded {
+            idx.docs.insert(doc.id, doc);
+        }
+        idx.built = Instant::now();
+        idx.scope = self.scope.clone();
+        Ok(paths)
+    }
+
     fn search(&mut self, args: &Value) -> Answer {
         let query = str_arg(args, "query");
-        if query.trim().is_empty() {
+        let normalized_query = query.trim().to_lowercase();
+        if normalized_query.is_empty() {
             return Err(Outcome::err("search needs a query"));
         }
         let within = str_arg(args, "folder");
@@ -361,49 +591,99 @@ impl Tools {
         if let Some(within) = within.as_ref().filter(|w| !self.scope.visible(w)) {
             return Err(format!("{within} {}", self.scope.refusal(within)).into());
         }
-        if self
-            .index
-            .as_ref()
-            .is_none_or(|(built, _)| built.elapsed() >= INDEX_TTL)
-        {
-            let searcher = self.lb.content_searcher();
-            self.index = Some((Instant::now(), searcher));
-        }
-        let (_, searcher) = self.index.as_mut().expect("built");
-        searcher.query(&query);
 
-        // A cached hit may have moved out of scope since the index was built.
-        let paths: HashMap<_, _> = self.lb.list_paths_with_ids(None)?.into_iter().collect();
-        let mut total = 0;
-        let mut out = Vec::new();
-        for result in searcher.results() {
-            let path = match result.parent_path.as_str() {
-                "/" => format!("/{}", result.filename),
-                parent => format!("{parent}/{}", result.filename),
-            };
-            // todo: parth will revisit the idea of searching threads soon
-            if paths.get(&result.id) != Some(&path)
-                || path.ends_with(THREAD)
-                || !self.scope.visible(&path)
-                || within.as_ref().is_some_and(|f| !path.starts_with(f))
+        let paths = self.ensure_index()?;
+        let idx = self.index.as_ref().expect("built");
+        let words: Vec<&str> = normalized_query.split_whitespace().collect();
+
+        struct ScoredHit<'a> {
+            key: (u8, Reverse<usize>, Reverse<usize>, Reverse<usize>, Reverse<usize>, Reverse<usize>, &'a str),
+            doc: &'a IndexedDoc,
+            snippet_at: Option<usize>,
+        }
+
+        let mut scored: Vec<ScoredHit<'_>> = Vec::new();
+        let mut matched_words = vec![false; words.len()];
+
+        for doc in idx.docs.values() {
+            // A cached hit may have moved or been deleted since the index was built.
+            if paths.get(&doc.id) != Some(&doc.path)
+                || doc.path.ends_with(THREAD)
+                || !self.scope.visible(&doc.path)
+                || within.as_ref().is_some_and(|f| !doc.path.starts_with(f))
             {
                 continue;
             }
-            total += 1;
-            if total > SEARCH_HITS {
+            matched_words.fill(false);
+            let path_matches =
+                collect_matches(&doc.path_lower, &normalized_query, &words, &mut matched_words);
+            let content_matches = collect_matches(
+                &doc.lowercased_content,
+                &normalized_query,
+                &words,
+                &mut matched_words,
+            );
+            if !matched_words.iter().all(|&m| m)
+                || (path_matches.is_empty() && content_matches.is_empty())
+            {
                 continue;
             }
-            let matches = &result.content_matches;
-            let hit = matches.iter().find(|m| m.exact).or(matches.first());
-            let line = hit.and_then(|m| {
-                let bytes = self.lb.read_document(result.id).ok()?;
-                let text = String::from_utf8(bytes).ok()?;
-                Some(format!("{path}\n  {}", snippet(&text, m.range.start)))
+
+            let filename_exact = path_matches
+                .iter()
+                .filter(|m| m.exact && m.end > doc.name_start)
+                .count();
+            let filename_partial = path_matches
+                .iter()
+                .filter(|m| !m.exact && m.end > doc.name_start)
+                .count();
+            let content_exact = content_matches.iter().filter(|m| m.exact).count();
+
+            let tier = if filename_exact > 0 {
+                0
+            } else if content_exact > 0 {
+                1
+            } else if filename_partial > 0 {
+                2
+            } else {
+                3
+            };
+
+            let hit = content_matches
+                .iter()
+                .find(|m| m.exact)
+                .or(content_matches.first())
+                .map(|m| m.start);
+
+            scored.push(ScoredHit {
+                key: (
+                    tier,
+                    Reverse(filename_exact),
+                    Reverse(content_exact),
+                    Reverse(filename_partial),
+                    Reverse(path_matches.len()),
+                    Reverse(content_matches.len()),
+                    doc.path_lower.as_str(),
+                ),
+                doc,
+                snippet_at: hit,
             });
-            out.push(line.unwrap_or(path));
         }
-        if total == 0 {
+
+        if scored.is_empty() {
             return Ok("no matches".into());
+        }
+        scored.sort_by(|a, b| a.key.cmp(&b.key));
+        let total = scored.len();
+        let mut out = Vec::with_capacity(total.min(SEARCH_HITS) + 1);
+        for hit in scored.into_iter().take(SEARCH_HITS) {
+            match hit.snippet_at {
+                Some(at) => {
+                    let at = at.min(hit.doc.content.len());
+                    out.push(format!("{}\n  {}", hit.doc.path, snippet(&hit.doc.content, at)));
+                }
+                None => out.push(hit.doc.path.clone()),
+            }
         }
         if total > SEARCH_HITS {
             out.push(format!("({} more; narrow the query or pass a folder)", total - SEARCH_HITS));
@@ -413,8 +693,9 @@ impl Tools {
 
     fn read(&mut self, args: &Value) -> Answer {
         let raw = str_arg(args, "path");
-        let path = self.target(&raw)?;
-        let file = self.visible_file(&path)?;
+        let resolved = self.resolve(&raw)?;
+        let file = self.visible_resolved(&resolved)?;
+        let path = resolved.into_path();
         if file.is_folder() {
             return Err(format!("{path} is a folder; list it instead").into());
         }
@@ -461,13 +742,20 @@ impl Tools {
     }
 
     fn list(&mut self, args: &Value) -> Answer {
-        let path = str_arg(args, "path");
-        let path = match (path.is_empty(), self.scope.working_dir()) {
-            (true, Some(dir)) => dir.to_string(),
+        let raw = str_arg(args, "path");
+        let (path, file) = match (raw.is_empty(), self.scope.working_dir()) {
+            (true, Some(dir)) => {
+                let dir = dir.to_string();
+                let file = self.visible_file(&dir)?;
+                (dir, file)
+            }
             (true, None) => return Err(Outcome::err("there is no folder to list")),
-            (false, _) => folder(&self.target(&path)?),
+            (false, _) => {
+                let resolved = self.resolve(&raw)?;
+                let file = self.visible_resolved(&resolved)?;
+                (folder(resolved.path()), file)
+            }
         };
-        let file = self.visible_file(&path)?;
         if !file.is_folder() {
             return Err(format!("{path} is a document; read it instead").into());
         }
@@ -494,19 +782,21 @@ impl Tools {
     }
 
     fn edit(&mut self, args: &Value) -> Answer {
-        let path = self.target(&str_arg(args, "path"))?;
+        let resolved = self.resolve(&str_arg(args, "path"))?;
         let old = str_arg(args, "old");
         let new = str_arg(args, "new");
         let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
         if old.is_empty() {
             return Err(Outcome::err("old must not be empty; use create for a new note"));
         }
+        let path = resolved.path();
         if path.ends_with(THREAD) {
             return Err(
                 format!("{path} is a thread, and a thread's contents can't be edited").into()
             );
         }
-        let file = self.writable_file(&path)?;
+        let file = self.writable_resolved(&resolved)?;
+        let path = resolved.into_path();
         if file.is_folder() {
             return Err(format!("{path} is a folder").into());
         }
@@ -525,7 +815,7 @@ impl Tools {
             let edited = if all { text.replace(&old, &new) } else { text.replacen(&old, &new, 1) };
             match self.lb.safe_write(file.id, hmac, edited.as_bytes(), None) {
                 Ok(_) => {
-                    self.index = None;
+                    self.index_upsert(file.id, &path, edited);
                     let plural = if count == 1 { "" } else { "s" };
                     return Ok(format!("edited {path} ({count} replacement{plural})"));
                 }
@@ -552,8 +842,9 @@ impl Tools {
     }
 
     fn mv(&mut self, args: &Value) -> Answer {
-        let path = self.target(&str_arg(args, "path"))?;
-        let file = self.movable_file(&path)?;
+        let resolved = self.resolve(&str_arg(args, "path"))?;
+        let file = self.movable_resolved(&resolved)?;
+        let path = resolved.into_path();
         let to = self.free(&str_arg(args, "to"))?;
         if file.is_document() && extension(&path) != extension(&to) {
             let keep = match extension(&path) {
@@ -574,13 +865,14 @@ impl Tools {
         if name != file.name {
             self.lb.rename_file(&file.id, name)?;
         }
-        self.index = None;
+        self.index_move(file.id, file.is_folder(), &path, &to);
         Ok(format!("moved {path} to {to}"))
     }
 
     fn delete(&mut self, args: &Value) -> Answer {
-        let path = self.target(&str_arg(args, "path"))?;
-        let file = self.writable_file(&path)?;
+        let resolved = self.resolve(&str_arg(args, "path"))?;
+        let file = self.writable_resolved(&resolved)?;
+        let path = resolved.into_path();
         if file.is_folder() {
             let children = self.lb.get_children(&file.id)?;
             if children.iter().any(|c| c.id != file.id) {
@@ -588,9 +880,34 @@ impl Tools {
             }
         }
         self.lb.delete_file(&file.id)?;
-        self.index = None;
+        self.index_remove(file.id);
         Ok(format!("deleted {path}"))
     }
+}
+
+struct MatchSpan {
+    start: usize,
+    end: usize,
+    exact: bool,
+}
+
+fn collect_matches(
+    haystack: &str, query: &str, words: &[&str], matched_words: &mut [bool],
+) -> Vec<MatchSpan> {
+    let mut matches = Vec::new();
+    for (idx, _) in haystack.match_indices(query) {
+        matches.push(MatchSpan { start: idx, end: idx + query.len(), exact: true });
+    }
+    for (wi, word) in words.iter().enumerate() {
+        for (idx, _) in haystack.match_indices(word) {
+            matched_words[wi] = true;
+            if matches.iter().any(|m| idx >= m.start && idx < m.end) {
+                continue;
+            }
+            matches.push(MatchSpan { start: idx, end: idx + word.len(), exact: false });
+        }
+    }
+    matches
 }
 
 fn pictured(path: &str) -> bool {

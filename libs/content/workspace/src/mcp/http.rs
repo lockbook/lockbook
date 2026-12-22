@@ -1,8 +1,10 @@
 //! Stateless Streamable HTTP for local MCP clients. Each listener belongs to one client
 //! and can reach only the handler the workspace gave it.
 use std::convert::Infallible;
+use std::future::Future;
 use std::io;
 use std::net::Ipv4Addr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,18 +27,56 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
-const CONNECTIONS: usize = 16;
+const CONNECTIONS: usize = 32;
 
-struct Endpoint<F> {
+type ReplyFuture = Pin<Box<dyn Future<Output = Option<Value>> + Send>>;
+
+struct Endpoint<R> {
     host: String,
     authorization: String,
-    handle: Arc<Mutex<F>>,
+    run: R,
     calls: UnboundedSender<Asked>,
 }
 
 /// Start in the thread host's Tokio runtime. The endpoint is never published to other
 /// processes via settings, a command line, or the vault.
 pub fn listen(handle: impl FnMut(&Value) -> Option<Value> + Send + 'static) -> io::Result<HttpMcp> {
+    let handle = Arc::new(Mutex::new(handle));
+    listen_with(move |message| {
+        let handle = handle.clone();
+        Box::pin(async move {
+            // Wait for this session's previous non-tool call before scheduling blocking vault work.
+            // Closing the listener cancels requests waiting here.
+            let mut handle = handle.lock_owned().await;
+            tokio::task::spawn_blocking(move || handle(&message))
+                .await
+                .ok()
+                .flatten()
+        })
+    })
+}
+
+/// Like [`listen`], but executes concurrent requests in parallel on Tokio's
+/// blocking pool without serializing behind an outer mutex.
+pub fn listen_concurrent(
+    handle: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
+) -> io::Result<HttpMcp> {
+    let handle = Arc::new(handle);
+    listen_with(move |message| {
+        let handle = handle.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || handle(&message))
+                .await
+                .ok()
+                .flatten()
+        })
+    })
+}
+
+fn listen_with<R>(run: R) -> io::Result<HttpMcp>
+where
+    R: Fn(Value) -> ReplyFuture + Send + Sync + 'static,
+{
     let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     socket.set_nonblocking(true)?;
     let listener = TcpListener::from_std(socket)?;
@@ -51,7 +91,7 @@ pub fn listen(handle: impl FnMut(&Value) -> Option<Value> + Send + 'static) -> i
     let endpoint = Arc::new(Endpoint {
         host,
         authorization: format!("Bearer {bearer}"),
-        handle: Arc::new(Mutex::new(handle)),
+        run,
         calls,
     });
 
@@ -89,7 +129,7 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
-impl<F: FnMut(&Value) -> Option<Value> + Send + 'static> Endpoint<F> {
+impl<R: Fn(Value) -> ReplyFuture + Send + Sync + 'static> Endpoint<R> {
     async fn reply(self: Arc<Self>, request: Request<Incoming>) -> Response<Full<Bytes>> {
         let headers = request.headers();
         // Native clients only. Reject browser origins and DNS rebinding before reading a body.
@@ -150,19 +190,16 @@ impl<F: FnMut(&Value) -> Option<Value> + Send + 'static> Endpoint<F> {
                 Err(_) => None,
             }
         } else {
-            // Wait for this session's previous tool call before scheduling blocking vault work.
-            // Closing the listener cancels requests waiting here, including pending writes.
-            let mut handle = self.handle.clone().lock_owned().await;
-            tokio::task::spawn_blocking(move || handle(&message))
-                .await
-                .ok()
-                .flatten()
+            (self.run)(message).await
         };
         match answered {
-            Some(value) => Response::builder()
-                .header(CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(value.to_string())))
-                .unwrap(),
+            Some(value) => match serde_json::to_vec(&value) {
+                Ok(body) => Response::builder()
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap(),
+                Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
+            },
             None => empty(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
@@ -240,5 +277,58 @@ mod tests {
             .unwrap();
         let answered = sent.await.unwrap().unwrap().json::<Value>().await.unwrap();
         assert_eq!(answered["id"], 7);
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_run_in_parallel_via_spawn_blocking() {
+        use std::time::Instant;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let cur = in_flight.clone();
+        let peak = max_in_flight.clone();
+        let server = listen_concurrent(move |message| {
+            let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(80));
+            cur.fetch_sub(1, Ordering::SeqCst);
+            Some(json!({"jsonrpc":"2.0", "id": message["id"], "result": {"ok": true}}))
+        })
+        .unwrap();
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let started = Instant::now();
+        let mut set = JoinSet::new();
+        for id in 0..4 {
+            let client = client.clone();
+            let url = server.url.clone();
+            let bearer = server.bearer.clone();
+            set.spawn(async move {
+                let resp = client
+                    .post(&url)
+                    .bearer_auth(&bearer)
+                    .json(&json!({"jsonrpc":"2.0","method":"ping","id":id}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                assert_eq!(resp["id"], id);
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap();
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 4,
+            "expected all 4 blocking handlers to overlap, got {}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        assert!(
+            elapsed < Duration::from_millis(220),
+            "4 x 80ms concurrent HTTP MCP requests took {elapsed:?} (expected < 220ms)"
+        );
     }
 }

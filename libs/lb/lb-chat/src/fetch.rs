@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -13,6 +14,21 @@ pub const AGENT: &str = concat!("Lockbook/", env!("CARGO_PKG_VERSION"));
 const TIMEOUT: Duration = Duration::from_secs(20);
 const BYTES_MAX: usize = 2 * 1024 * 1024;
 const WIDTH: usize = 100;
+
+static CLIENT: OnceLock<Client> = OnceLock::new();
+
+/// Process-wide pooled HTTP client reused across `fetch`, `web_search`, and
+/// provider completions for TCP connection pooling and TLS session reuse.
+pub fn client() -> &'static Client {
+    CLIENT.get_or_init(|| {
+        lb_rs::io::network::client_builder()
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default()
+    })
+}
 
 pub fn schema() -> ToolSchema {
     ToolSchema {
@@ -69,7 +85,17 @@ pub async fn fetch(client: &Client, url: &str, most: usize) -> ToolOutcome {
     if !(html || kind.is_empty() || kind.starts_with("text/") || kind.contains("json")) {
         return ToolOutcome::err(format!("{url} is {kind}, not a page of text"));
     }
-    let mut bytes = Vec::new();
+    if response
+        .content_length()
+        .is_some_and(|len| len > BYTES_MAX as u64)
+    {
+        return ToolOutcome::err(format!("{url} is too large to read"));
+    }
+    let cap = response
+        .content_length()
+        .map(|len| (len as usize).min(BYTES_MAX))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) if bytes.len() + chunk.len() <= BYTES_MAX => bytes.extend(chunk),
@@ -129,5 +155,37 @@ mod tests {
         assert!(!allowed("https://c.test", &entries));
         assert!(!allowed("https://d.test", &entries));
         assert!(!allowed("/", &entries));
+    }
+
+    #[test]
+    fn shared_client_is_reused_across_fetch_and_search_and_runtimes() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        assert!(std::ptr::eq(client(), crate::search::client()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for body in ["first page", "second page"] {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let url = format!("http://{addr}/page");
+        for expected in ["first page", "second page"] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let outcome = rt.block_on(fetch(client(), &url, 1024));
+            assert_eq!(outcome, ToolOutcome::ok(expected));
+        }
     }
 }
