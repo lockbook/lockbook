@@ -205,7 +205,7 @@ impl<'ast> MdRender {
             NodeValue::Image(_) => self.layout_image(layout, node, range),
             NodeValue::LineBreak => self.layout_line_break(layout, node, range),
             NodeValue::Link(_) => self.layout_link(layout, node, range),
-            NodeValue::Math(_) => self.layout_math(layout, node, range),
+            NodeValue::Math(math) => self.layout_math(layout, node, math, range),
             NodeValue::ShortCode(node_short_code) => {
                 self.layout_short_code(layout, node, range, node_short_code)
             }
@@ -235,6 +235,49 @@ impl<'ast> MdRender {
     ) {
         for child in node.children() {
             self.layout_inline(layout, child, range);
+        }
+    }
+
+    /// Code and math store their content directly. Split off their delimiters
+    /// before clipping each part to the current source line.
+    fn layout_literal(
+        &self, layout: &mut Layout, node: &'ast AstNode<'ast>, range: (Grapheme, Grapheme),
+        format: Format, delimiter_width: usize,
+    ) {
+        let node_range = self.node_range(node);
+        // Opening a style on an unrelated line would add background padding there.
+        if node_range.trim(&range).is_empty() {
+            return;
+        }
+        let start = node_range.start() + delimiter_width;
+        let end = node_range.end() - delimiter_width;
+        let prefix = (node_range.start(), start).trim(&range);
+        let infix = (start, end).trim(&range);
+        let postfix = (end, node_range.end()).trim(&range);
+        let reveal = self.node_revealed(node);
+
+        // A line with only hidden delimiters needs cursor anchors but no background padding.
+        let visible = reveal || !infix.is_empty();
+        if visible {
+            layout.style_open(StyleInfo::new(format.clone(), node_range));
+        }
+        if !prefix.is_empty() {
+            if reveal {
+                layout.push_source(prefix, &self.buffer[prefix], self.text_format_syntax());
+            } else {
+                layout.push_override(prefix.start().into_range(), "", self.text_format_syntax());
+            }
+        }
+        self.layout_source(layout, node, infix, format, false);
+        if !postfix.is_empty() {
+            if reveal {
+                layout.push_source(postfix, &self.buffer[postfix], self.text_format_syntax());
+            } else {
+                layout.push_override(postfix.end().into_range(), "", self.text_format_syntax());
+            }
+        }
+        if visible {
+            layout.style_close();
         }
     }
 

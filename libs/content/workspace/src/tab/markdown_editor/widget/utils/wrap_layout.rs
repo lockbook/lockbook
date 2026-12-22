@@ -494,6 +494,15 @@ impl Layout {
         self.source_range
     }
 
+    /// Visible text and foreground color for each formatted span.
+    #[cfg(test)]
+    pub(crate) fn color_runs(&self) -> Vec<(&str, egui::Color32)> {
+        self.format_runs
+            .iter()
+            .map(|(start, end, fmt)| (&self.visible[*start..*end], fmt.color))
+            .collect()
+    }
+
     /// Append a span of source text. Caller passes the slice
     /// (the module doesn't depend on `Buffer`) and asserts the
     /// slice equals `buffer[source]` so `one_to_one` mapping holds.

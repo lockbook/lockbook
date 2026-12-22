@@ -1,4 +1,4 @@
-use comrak::nodes::{AstNode, NodeValue};
+use comrak::nodes::{AstNode, NodeMath, NodeValue};
 use egui::{Color32, Pos2, Rect, Sense, Ui, pos2, vec2};
 use epaint::RectShape;
 use lb_rs::model::text::offset_types::{Grapheme, RangeExt as _};
@@ -19,6 +19,11 @@ use crate::theme::palette_v2::ThemeExt as _;
 use crate::widgets::diagram_cache::PrintSvg;
 use crate::widgets::glyphon_label::{GlyphonLabel, ShapedLabel};
 use crate::widgets::math::{Formula, MathSize, Typeset};
+
+/// Only inline dollar math has a single grapheme on each side.
+fn math_delimiter_width(math: &NodeMath) -> usize {
+    if math.display_math || !math.dollar_math { 2 } else { 1 }
+}
 
 impl<'ast> MdRender {
     pub fn text_format_math(&self, parent: &AstNode<'_>) -> Format {
@@ -119,7 +124,8 @@ impl<'ast> MdRender {
 
     /// A formula on its baseline; display math across its row, centered.
     pub fn layout_math(
-        &self, layout: &mut Layout, node: &'ast AstNode<'ast>, range: (Grapheme, Grapheme),
+        &self, layout: &mut Layout, node: &'ast AstNode<'ast>, node_math: &NodeMath,
+        range: (Grapheme, Grapheme),
     ) {
         let Some(math) = self.math_size(node, range) else {
             // its source, underlined when it doesn't typeset
@@ -129,9 +135,9 @@ impl<'ast> MdRender {
             {
                 layout.push_error(source);
             }
-            return self.layout_code(layout, node, range);
+            let fmt = self.text_format_math(node.parent().unwrap());
+            return self.layout_literal(layout, node, range, fmt, math_delimiter_width(node_math));
         };
-        let display = matches!(&node.data.borrow().value, NodeValue::Math(m) if m.display_math);
         // past the room its row has, a formula scrolls in a window that wide,
         // and display math spans its row; a table cell's width comes from
         // what it holds, which `math_size` already fits it in
@@ -140,7 +146,7 @@ impl<'ast> MdRender {
             .filter(|b| !matches!(b.data.borrow().value, NodeValue::TableCell))
             .map(|b| (self.width(b), matches!(b.data.borrow().value, NodeValue::Paragraph)));
         let advance = match row {
-            Some((room, true)) if display => room,
+            Some((room, true)) if node_math.display_math => room,
             Some((room, _)) => math.size.x.min(room),
             None => math.size.x,
         };
@@ -324,9 +330,7 @@ impl<'ast> MdEdit {
     /// The end of a formula's source, inside its closing delimiter.
     fn math_edit_caret(&self, node: &'ast AstNode<'ast>) -> (Grapheme, Grapheme) {
         let NodeValue::Math(math) = &node.data.borrow().value else { unreachable!() };
-        // `$$…$$` and `$`…`$` close with two graphemes, `$…$` with one
-        let close = if math.display_math || !math.dollar_math { 2 } else { 1 };
-        let end = self.renderer.node_range(node).end() - close;
+        let end = self.renderer.node_range(node).end() - math_delimiter_width(math);
         (end, end)
     }
 }

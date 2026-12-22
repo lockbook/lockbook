@@ -2337,6 +2337,48 @@ fn touch_image_tap_selects_and_pops_menu() {
     );
 }
 
+/// A formula that cannot typeset stays in source form. Its hidden `$$` lines
+/// keep their caret positions without drawing empty background padding.
+#[test]
+fn hidden_math_delimiter_lines_keep_anchors_without_padding() {
+    let mut r = test_renderer("$$\n\\fracc{1}{2}\n$$");
+    let arena = Arena::new();
+    let paragraph = r.reparse(&arena).first_child().unwrap();
+    let lines = &r.bounds.source_lines;
+    for (line, caret) in [(lines[0], lines[0].start()), (lines[2], lines[2].end())] {
+        let layout = r.layout_paragraph_line(paragraph, line);
+        let result = r.compute_layout_from(layout, 500.0, r.layout.row_height);
+        let row = &result.rows[0];
+        assert!(row.fragments.is_empty(), "hidden delimiters drew padding");
+        assert_eq!(row.anchors.len(), 1);
+        assert_eq!(row.anchors[0].source_range, (caret, caret));
+    }
+}
+
+/// Revealed math and code use the syntax color for both delimiters.
+/// In `$$x=1$$`, only `x=1` gets the accent color.
+#[test]
+fn revealed_math_and_code_style_both_delimiters_as_syntax() {
+    use crate::theme::palette_v2::ThemeExt as _;
+
+    for (open, close) in [("$$", "$$"), ("$", "$"), ("$`", "`$"), ("`", "`")] {
+        let md = format!("{open}x=1{close}");
+        let mut r = test_renderer(&md);
+        let arena = Arena::new();
+        let paragraph = r.reparse(&arena).first_child().unwrap();
+        let caret = Grapheme(3);
+        r.reveal_selection = Some((caret, caret));
+        let layout = r.layout_paragraph_line(paragraph, r.bounds.source_lines[0]);
+        let syntax = r.text_format_syntax().color;
+        let content = r.ctx.get_lb_theme().accent();
+        assert_eq!(
+            layout.color_runs(),
+            [(open, syntax), ("x=1", content), (close, syntax)],
+            "{md}"
+        );
+    }
+}
+
 /// Touch tap far from a formula's left edge: selects the formula and pops
 /// the `Atom` menu, whose Edit puts the caret in its source.
 #[test]
