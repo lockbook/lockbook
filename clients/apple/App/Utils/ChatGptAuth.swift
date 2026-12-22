@@ -1,0 +1,201 @@
+import AuthenticationServices
+import Foundation
+import SwiftWorkspace
+
+#if os(iOS)
+    import UIKit
+#elseif os(macOS)
+    import AppKit
+#endif
+
+enum ChatGptAuthError: LocalizedError {
+    case alreadyInProgress
+    case invalidAuthorizeURL
+    case cancelled
+    case missingCallbackURL
+    case sessionStartFailed
+    case bridge(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .alreadyInProgress:
+            return "ChatGPT sign-in is already in progress."
+        case .invalidAuthorizeURL:
+            return "Could not build ChatGPT sign-in URL."
+        case .cancelled:
+            return "ChatGPT sign-in was cancelled."
+        case .missingCallbackURL:
+            return "ChatGPT sign-in finished without returning a callback URL."
+        case .sessionStartFailed:
+            return "Could not present the ChatGPT sign-in sheet."
+        case let .bridge(message):
+            return message
+        }
+    }
+}
+
+/// Native iOS & macOS `ASWebAuthenticationSession` coordinator for Sign in with ChatGPT.
+///
+/// Generates PKCE + loopback/callback session state in Rust via `ChatGptBridge`,
+/// presents the system authentication sheet, and completes the HTTPS token exchange
+/// off the main thread before persisting credentials locally (`0600`).
+@MainActor
+final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProviding {
+    static let shared = ChatGptAuth()
+
+    private var activeSession: ASWebAuthenticationSession?
+
+    private override init() {
+        super.init()
+    }
+
+    /// Launches the native `ASWebAuthenticationSession` sheet and resolves with the
+    /// persisted account status once the authorization code is exchanged for tokens.
+    func signIn(
+        dataDir: String = AppState.LB_LOC,
+        redirectURI: String? = nil,
+        ephemeral: Bool = false
+    ) async throws -> ChatGptStatus {
+        guard activeSession == nil else {
+            throw ChatGptAuthError.alreadyInProgress
+        }
+
+        let sessionInfo: ChatGptSignInSession
+        do {
+            sessionInfo = try ChatGptBridge.beginSignIn(
+                dataDir: dataDir,
+                redirectURI: redirectURI
+            )
+        } catch {
+            throw ChatGptAuthError.bridge(error.localizedDescription)
+        }
+
+        guard let authURL = URL(string: sessionInfo.authorizeURL) else {
+            ChatGptBridge.cancelSignIn(state: sessionInfo.state)
+            throw ChatGptAuthError.invalidAuthorizeURL
+        }
+
+        let callbackURL: URL
+        do {
+            callbackURL = try await presentSession(
+                url: authURL,
+                callbackScheme: sessionInfo.callbackScheme,
+                ephemeral: ephemeral
+            )
+        } catch {
+            ChatGptBridge.cancelSignIn(state: sessionInfo.state)
+            throw error
+        }
+
+        let callbackString = callbackURL.absoluteString
+        return try await Task.detached(priority: .userInitiated) {
+            do {
+                return try ChatGptBridge.completeSignIn(
+                    dataDir: dataDir,
+                    callbackURL: callbackString
+                )
+            } catch {
+                throw ChatGptAuthError.bridge(error.localizedDescription)
+            }
+        }.value
+    }
+
+    /// Completion-handler convenience wrapper for non-async UI callers.
+    func signIn(
+        dataDir: String = AppState.LB_LOC,
+        redirectURI: String? = nil,
+        ephemeral: Bool = false,
+        completion: @escaping @MainActor (Result<ChatGptStatus, Error>) -> Void
+    ) {
+        Task { @MainActor in
+            do {
+                let status = try await signIn(
+                    dataDir: dataDir,
+                    redirectURI: redirectURI,
+                    ephemeral: ephemeral
+                )
+                completion(.success(status))
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
+    /// Reads the device's local ChatGPT sign-in status without performing network IO.
+    func status(dataDir: String = AppState.LB_LOC) -> ChatGptStatus {
+        (try? ChatGptBridge.status(dataDir: dataDir)) ?? .signedOut
+    }
+
+    /// Deletes local ChatGPT credentials and clears cached model listings.
+    func signOut(dataDir: String = AppState.LB_LOC) throws {
+        try ChatGptBridge.signOut(dataDir: dataDir)
+    }
+
+    private func presentSession(
+        url: URL,
+        callbackScheme: String,
+        ephemeral: Bool
+    ) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            let webSession = ASWebAuthenticationSession(
+                url: url,
+                callbackURLScheme: callbackScheme
+            ) { [weak self] callbackURL, error in
+                Task { @MainActor in
+                    self?.activeSession = nil
+                    if let error {
+                        if let authErr = error as? ASWebAuthenticationSessionError,
+                           authErr.code == .canceledLogin
+                        {
+                            continuation.resume(throwing: ChatGptAuthError.cancelled)
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
+                        return
+                    }
+                    guard let callbackURL else {
+                        continuation.resume(throwing: ChatGptAuthError.missingCallbackURL)
+                        return
+                    }
+                    continuation.resume(returning: callbackURL)
+                }
+            }
+            webSession.presentationContextProvider = self
+            webSession.prefersEphemeralWebBrowserSession = ephemeral
+            self.activeSession = webSession
+
+            if !webSession.start() {
+                self.activeSession = nil
+                continuation.resume(throwing: ChatGptAuthError.sessionStartFailed)
+            }
+        }
+    }
+
+    nonisolated func presentationAnchor(
+        for session: ASWebAuthenticationSession
+    ) -> ASPresentationAnchor {
+        MainActor.assumeIsolated {
+            #if os(iOS)
+                let scenes = UIApplication.shared.connectedScenes
+                    .compactMap { $0 as? UIWindowScene }
+                let activeScene = scenes.first { $0.activationState == .foregroundActive }
+                    ?? scenes.first
+                if let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) {
+                    return keyWindow
+                }
+                if let firstWindow = activeScene?.windows.first {
+                    return firstWindow
+                }
+                if let activeScene {
+                    return UIWindow(windowScene: activeScene)
+                }
+                return ASPresentationAnchor()
+            #elseif os(macOS)
+                return NSApplication.shared.keyWindow
+                    ?? NSApplication.shared.mainWindow
+                    ?? NSApplication.shared.windows.first
+                    ?? ASPresentationAnchor()
+            #endif
+        }
+    }
+}
