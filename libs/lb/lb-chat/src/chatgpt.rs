@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -41,6 +41,10 @@ pub const EXPIRY_LEEWAY_SECS: i64 = 60;
 const DEFAULT_EXPIRES_IN: i64 = 3600;
 const STORE_PREFIX: &str = "chatgpt-store:";
 const LOOPBACK_TTL: Duration = Duration::from_secs(600);
+const LOOPBACK_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOPBACK_MAX_HEADER_BYTES: usize = 16 * 1024;
+const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_WINDOW: u64 = 272_000;
 
 /// Injectable auth and API base URLs so tests run offline against a local stub.
@@ -252,7 +256,7 @@ pub struct LoopbackBridge {
 }
 
 impl LoopbackBridge {
-    pub fn start(callback_scheme: &str) -> Result<Self, String> {
+    pub fn start(callback_scheme: &str, expected_state: &str) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("bind loopback callback listener: {e}"))?;
         let port = listener
@@ -267,6 +271,7 @@ impl LoopbackBridge {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let scheme = callback_scheme.to_string();
+        let expected_state = expected_state.to_string();
 
         std::thread::Builder::new()
             .name("chatgpt-oauth-loopback".into())
@@ -276,8 +281,8 @@ impl LoopbackBridge {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            if handle_loopback_request(&mut stream, &scheme) {
+                            let _ = stream.set_write_timeout(Some(LOOPBACK_IO_TIMEOUT));
+                            if handle_loopback_request(&mut stream, &scheme, &expected_state) {
                                 break;
                             }
                         }
@@ -308,24 +313,69 @@ impl Drop for LoopbackBridge {
     }
 }
 
-fn handle_loopback_request(stream: &mut std::net::TcpStream, scheme: &str) -> bool {
-    let mut buf = [0u8; 8192];
-    let Ok(n) = stream.read(&mut buf) else {
-        return false;
-    };
-    if n == 0 {
+fn write_loopback_status(stream: &mut std::net::TcpStream, status: &str) {
+    let resp = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
+fn handle_loopback_request(
+    stream: &mut std::net::TcpStream, scheme: &str, expected_state: &str,
+) -> bool {
+    let read_deadline = Instant::now() + LOOPBACK_IO_TIMEOUT;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let mut header_complete = false;
+    let mut too_large = false;
+
+    while let Some(remaining) = read_deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(LOOPBACK_MAX_HEADER_BYTES.saturating_sub(buf.len()));
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    header_complete = true;
+                    break;
+                }
+                if buf.len() >= LOOPBACK_MAX_HEADER_BYTES {
+                    too_large = true;
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    if too_large {
+        write_loopback_status(stream, "400 Bad Request");
         return false;
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    if buf.is_empty() {
+        return false;
+    }
+    if !header_complete {
+        write_loopback_status(stream, "400 Bad Request");
+        return false;
+    }
+
+    let req = String::from_utf8_lossy(&buf);
     let Some(first_line) = req.lines().next() else {
+        write_loopback_status(stream, "400 Bad Request");
         return false;
     };
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
-    if method != "GET" || !target.starts_with("/callback") {
-        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(resp.as_bytes());
+    let is_callback_path = target == "/callback" || target.starts_with("/callback?");
+    if method != "GET" || !is_callback_path {
+        write_loopback_status(stream, "404 Not Found");
         return false;
     }
     let query = target
@@ -333,6 +383,13 @@ fn handle_loopback_request(stream: &mut std::net::TcpStream, scheme: &str) -> bo
         .map(|(_, q)| q)
         .unwrap_or_default()
         .replace(['\r', '\n'], "");
+    let state_matches = !expected_state.is_empty()
+        && url::form_urlencoded::parse(query.as_bytes())
+            .any(|(k, v)| k == "state" && v == expected_state);
+    if !state_matches {
+        write_loopback_status(stream, "400 Bad Request");
+        return false;
+    }
     let location = if query.is_empty() {
         format!("{scheme}://chatgpt/callback")
     } else {
@@ -361,6 +418,7 @@ fn handle_loopback_request(stream: &mut std::net::TcpStream, scheme: &str) -> bo
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
     true
 }
 
@@ -398,6 +456,17 @@ pub fn load_credentials(data_dir: &Path) -> Option<Credentials> {
 
 static AUTH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[derive(Clone, Copy, Default)]
+struct CredentialEpoch {
+    epoch: u64,
+    sign_out_epoch: u64,
+}
+
+fn credential_epochs() -> &'static Mutex<HashMap<PathBuf, CredentialEpoch>> {
+    static EPOCHS: OnceLock<Mutex<HashMap<PathBuf, CredentialEpoch>>> = OnceLock::new();
+    EPOCHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Monotonic counter incremented whenever local ChatGPT credentials are saved or cleared.
 /// Open thread views poll this to refresh their model picker across Settings / Apple auth changes.
 pub fn auth_generation() -> u64 {
@@ -406,7 +475,51 @@ pub fn auth_generation() -> u64 {
 
 pub fn save_credentials(data_dir: &Path, creds: &Credentials) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(creds).map_err(|e| e.to_string())?;
-    store::write_private_atomic(&credentials_path(data_dir), &bytes)?;
+    let path = credentials_path(data_dir);
+    let mut epochs = credential_epochs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    store::write_private_atomic(&path, &bytes)?;
+    let entry = epochs.entry(path).or_default();
+    entry.epoch = entry.epoch.wrapping_add(1);
+    AUTH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+fn save_credentials_if_epoch(
+    data_dir: &Path, expected_epoch: u64, creds: &Credentials,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(creds).map_err(|e| e.to_string())?;
+    let path = credentials_path(data_dir);
+    let mut epochs = credential_epochs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let current = epochs.get(&path).copied().unwrap_or_default();
+    if current.epoch != expected_epoch {
+        return Err("ChatGPT credentials changed or signed out while refreshing".into());
+    }
+    store::write_private_atomic(&path, &bytes)?;
+    let entry = epochs.entry(path).or_default();
+    entry.epoch = entry.epoch.wrapping_add(1);
+    AUTH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+fn save_credentials_if_not_signed_out(
+    data_dir: &Path, expected_sign_out_epoch: u64, creds: &Credentials,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(creds).map_err(|e| e.to_string())?;
+    let path = credentials_path(data_dir);
+    let mut epochs = credential_epochs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let current = epochs.get(&path).copied().unwrap_or_default();
+    if current.sign_out_epoch != expected_sign_out_epoch {
+        return Err("ChatGPT sign-in was cancelled by sign-out".into());
+    }
+    store::write_private_atomic(&path, &bytes)?;
+    let entry = epochs.entry(path).or_default();
+    entry.epoch = entry.epoch.wrapping_add(1);
     AUTH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(())
 }
@@ -423,18 +536,51 @@ pub fn is_signed_in(data_dir: &Path) -> bool {
 
 pub fn sign_out(data_dir: &Path) -> Result<(), String> {
     let path = credentials_path(data_dir);
-    let old_api_base = load_credentials(data_dir).map(|c| c.endpoints().api_base);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("remove {}: {err}", path.display())),
-    }
+    let old_api_base = {
+        let mut epochs = credential_epochs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let old_api_base = load_credentials(data_dir).map(|c| c.endpoints().api_base);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("remove {}: {err}", path.display())),
+        }
+        let entry = epochs.entry(path).or_default();
+        entry.epoch = entry.epoch.wrapping_add(1);
+        entry.sign_out_epoch = entry.sign_out_epoch.wrapping_add(1);
+        AUTH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        old_api_base
+    };
     models::clear_cache_for_key(&store_locator(data_dir));
     if let Some(base) = old_api_base {
         models::clear_cache_for_url(&base);
     }
-    AUTH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(())
+}
+
+fn sign_out_if_epoch(data_dir: &Path, expected_epoch: u64) {
+    let path = credentials_path(data_dir);
+    let old_api_base = {
+        let mut epochs = credential_epochs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let current = epochs.get(&path).copied().unwrap_or_default();
+        if current.epoch != expected_epoch {
+            return;
+        }
+        let old_api_base = load_credentials(data_dir).map(|c| c.endpoints().api_base);
+        let _ = std::fs::remove_file(&path);
+        let entry = epochs.entry(path).or_default();
+        entry.epoch = entry.epoch.wrapping_add(1);
+        entry.sign_out_epoch = entry.sign_out_epoch.wrapping_add(1);
+        AUTH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        old_api_base
+    };
+    models::clear_cache_for_key(&store_locator(data_dir));
+    if let Some(base) = old_api_base {
+        models::clear_cache_for_url(&base);
+    }
 }
 
 /// Starts a ChatGPT OAuth PKCE sign-in flow. Reuses the device's persisted
@@ -512,6 +658,15 @@ pub async fn exchange_code(
         .client_id
         .unwrap_or_else(|| pending.client_id.clone());
 
+    let start_sign_out_epoch = {
+        let epochs = credential_epochs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        epochs
+            .get(&credentials_path(data_dir))
+            .map_or(0, |e| e.sign_out_epoch)
+    };
+
     let form = [
         ("grant_type", "authorization_code"),
         ("client_id", effective_client_id.as_str()),
@@ -520,21 +675,25 @@ pub async fn exchange_code(
         ("redirect_uri", pending.redirect_uri.as_str()),
         ("resource", RESOURCE),
     ];
-    let resp = client
-        .post(pending.endpoints.token_url())
-        .form(&form)
-        .send()
-        .await
-        .map_err(unsent)?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(explain_oauth_error(status, &body));
-    }
-    let token: TokenResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("invalid token response from ChatGPT: {e}"))?;
+    let token: TokenResponse = tokio::time::timeout(OAUTH_HTTP_TIMEOUT, async {
+        let resp = client
+            .post(pending.endpoints.token_url())
+            .timeout(OAUTH_HTTP_TIMEOUT)
+            .form(&form)
+            .send()
+            .await
+            .map_err(unsent)?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(explain_oauth_error(status, &body));
+        }
+        resp.json()
+            .await
+            .map_err(|e| format!("invalid token response from ChatGPT: {e}"))
+    })
+    .await
+    .map_err(|_| "ChatGPT token request timed out".to_string())??;
     verify_granted_scope(token.scope.as_deref())?;
 
     let now = chrono::Utc::now().timestamp();
@@ -560,7 +719,7 @@ pub async fn exchange_code(
         auth_base,
         api_base,
     };
-    save_credentials(data_dir, &creds)?;
+    save_credentials_if_not_signed_out(data_dir, start_sign_out_epoch, &creds)?;
     models::clear_cache_for_key(&store_locator(data_dir));
     Ok(creds)
 }
@@ -575,7 +734,8 @@ pub fn exchange_code_blocking(
         .build()
         .map_err(|e| e.to_string())?;
     let client = lb_rs::io::network::client_builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(OAUTH_HTTP_TIMEOUT)
         .build()
         .map_err(|e| e.to_string())?;
     rt.block_on(exchange_code(&client, data_dir, pending, callback_url))
@@ -605,8 +765,17 @@ pub async fn refresh_tokens(
     let lock = refresh_lock(data_dir);
     let _guard = lock.lock().await;
 
-    let current =
-        load_credentials(data_dir).ok_or_else(|| "not signed in with ChatGPT".to_string())?;
+    let (current, start_epoch) = {
+        let epochs = credential_epochs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let epoch = epochs
+            .get(&credentials_path(data_dir))
+            .map_or(0, |e| e.epoch);
+        let creds =
+            load_credentials(data_dir).ok_or_else(|| "not signed in with ChatGPT".to_string())?;
+        (creds, epoch)
+    };
     let now = chrono::Utc::now().timestamp();
     if let Some(failed) = failed_access_token {
         if current.access_token != failed && !current.needs_refresh(now) {
@@ -633,25 +802,38 @@ pub async fn refresh_tokens(
         ("refresh_token", refresh_token),
         ("resource", RESOURCE),
     ];
-    let resp = client
-        .post(endpoints.token_url())
-        .form(&form)
-        .send()
+    let outcome: Result<TokenResponse, (Option<(reqwest::StatusCode, String)>, String)> =
+        tokio::time::timeout(OAUTH_HTTP_TIMEOUT, async {
+            let resp = client
+                .post(endpoints.token_url())
+                .timeout(OAUTH_HTTP_TIMEOUT)
+                .form(&form)
+                .send()
+                .await
+                .map_err(|e| (None, unsent(e)))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let msg = explain_oauth_error(status, &body);
+                return Err((Some((status, body)), msg));
+            }
+            resp.json()
+                .await
+                .map_err(|e| (None, format!("invalid token refresh response from ChatGPT: {e}")))
+        })
         .await
-        .map_err(unsent)?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if is_revoked_grant(status, &body) {
-            let _ = sign_out(data_dir);
-            return Err("ChatGPT session expired; please sign in again".into());
+        .map_err(|_| "ChatGPT token refresh timed out".to_string())?;
+    let token = match outcome {
+        Ok(token) => token,
+        Err((Some((status, body)), msg)) => {
+            if is_revoked_grant(status, &body) {
+                sign_out_if_epoch(data_dir, start_epoch);
+                return Err("ChatGPT session expired; please sign in again".into());
+            }
+            return Err(msg);
         }
-        return Err(explain_oauth_error(status, &body));
-    }
-    let token: TokenResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("invalid token refresh response from ChatGPT: {e}"))?;
+        Err((None, msg)) => return Err(msg),
+    };
     verify_granted_scope(token.scope.as_deref())?;
 
     let now = chrono::Utc::now().timestamp();
@@ -674,7 +856,7 @@ pub async fn refresh_tokens(
         auth_base: current.auth_base,
         api_base: current.api_base,
     };
-    save_credentials(data_dir, &updated)?;
+    save_credentials_if_epoch(data_dir, start_epoch, &updated)?;
     Ok(updated)
 }
 
@@ -691,14 +873,17 @@ pub async fn list_models(
 
     let mut resp = client
         .get(&url)
+        .timeout(OAUTH_HTTP_TIMEOUT)
         .bearer_auth(&creds.access_token)
         .send()
         .await
         .map_err(unsent)?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        creds = valid_access_token(client, data_dir, endpoints_override, true).await?;
+        let failed_token = creds.access_token.clone();
+        creds = refresh_tokens(client, data_dir, endpoints_override, Some(&failed_token)).await?;
         resp = client
             .get(&url)
+            .timeout(OAUTH_HTTP_TIMEOUT)
             .bearer_auth(&creds.access_token)
             .send()
             .await
@@ -958,7 +1143,7 @@ fn random_token(num_bytes: usize) -> Result<String, String> {
 fn refresh_lock(data_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap();
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
     guard
         .entry(credentials_path(data_dir))
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))

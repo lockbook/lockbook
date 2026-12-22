@@ -1,4 +1,3 @@
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -12,22 +11,21 @@ use crate::wire::ToolSchema;
 pub const NAME: &str = "fetch";
 pub const AGENT: &str = concat!("Lockbook/", env!("CARGO_PKG_VERSION"));
 const TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const BYTES_MAX: usize = 2 * 1024 * 1024;
 const WIDTH: usize = 100;
 
-static CLIENT: OnceLock<Client> = OnceLock::new();
-
-/// Process-wide pooled HTTP client reused across `fetch`, `web_search`, and
-/// provider completions for TCP connection pooling and TLS session reuse.
-pub fn client() -> &'static Client {
-    CLIENT.get_or_init(|| {
-        lb_rs::io::network::client_builder()
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
-            .tcp_keepalive(Duration::from_secs(30))
-            .build()
-            .unwrap_or_default()
-    })
+/// Builds a pooled HTTP client scoped to the caller's Tokio runtime (e.g. per
+/// `Worker`) for TCP connection pooling and TLS session reuse without sharing
+/// connections across short-lived runtimes.
+pub(crate) fn build_client() -> Client {
+    lb_rs::io::network::client_builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
 }
 
 pub fn schema() -> ToolSchema {
@@ -158,11 +156,9 @@ mod tests {
     }
 
     #[test]
-    fn shared_client_is_reused_across_fetch_and_search_and_runtimes() {
+    fn per_runtime_pooled_client_handles_sequential_fetches() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
-
-        assert!(std::ptr::eq(client(), crate::search::client()));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -184,7 +180,10 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let outcome = rt.block_on(fetch(client(), &url, 1024));
+            let outcome = rt.block_on(async {
+                let client = build_client();
+                fetch(&client, &url, 1024).await
+            });
             assert_eq!(outcome, ToolOutcome::ok(expected));
         }
     }

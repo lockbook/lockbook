@@ -92,6 +92,7 @@ impl Provider {
         };
         let listed = match models::listed(&probe) {
             Err(refused) if refused.starts_with("401") => return None,
+            Err(_) if !chatgpt::is_signed_in(dir) => return None,
             Ok(list) if !list.is_empty() => list,
             _ => chatgpt::fallback_models(),
         };
@@ -131,21 +132,19 @@ impl Provider {
 
         // 2. ChatGPT OAuth provider: explicit ChatGPT model, or default when
         //    Anthropic is not configured and ChatGPT is signed in.
-        let chatgpt_listed = if chatgpt_signed_in {
-            Self::chatgpt_models(lb).unwrap_or_default()
-        } else {
-            Vec::new()
+        let chatgpt_models = if chatgpt_signed_in { Self::chatgpt_models(lb) } else { None };
+        let chatgpt_available = chatgpt_models.is_some();
+        let chatgpt_listed = chatgpt_models.unwrap_or_default();
+        let is_chatgpt_choice = |asked: &str| {
+            chatgpt::is_chatgpt_model(asked) || chatgpt_listed.iter().any(|m| m.id == asked)
         };
         let wants_chatgpt = match model {
-            Some(asked) => {
-                chatgpt::is_chatgpt_model(asked)
-                    || chatgpt_listed.iter().any(|m| m.id == asked)
-                    || (keyed.is_none() && chatgpt_signed_in)
-            }
-            None => keyed.is_none() && chatgpt_signed_in,
+            Some(asked) => is_chatgpt_choice(asked) || (keyed.is_none() && chatgpt_available),
+            None => keyed.is_none() && chatgpt_available,
         };
         if wants_chatgpt {
             let chosen = model
+                .filter(|asked| is_chatgpt_choice(asked))
                 .map(str::to_string)
                 .or_else(|| chatgpt_listed.first().map(|m| m.id.clone()))
                 .unwrap_or_else(|| chatgpt::DEFAULT_MODEL.to_string());

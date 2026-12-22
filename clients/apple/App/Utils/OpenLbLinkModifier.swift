@@ -18,11 +18,11 @@ struct OpenLbLinkModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onOpenURL { url in
-                open(url)
+                open(url, fromWorkspace: false)
             }
             .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
                 if let url = activity.webpageURL {
-                    open(url)
+                    open(url, fromWorkspace: false)
                 }
             }
             .onChange(of: workspaceOutput.urlsOpened) { _, urls in
@@ -31,7 +31,7 @@ struct OpenLbLinkModifier: ViewModifier {
                 }
 
                 for url in urls {
-                    open(url)
+                    open(url, fromWorkspace: true)
                 }
 
                 workspaceOutput.urlsOpened = []
@@ -41,7 +41,7 @@ struct OpenLbLinkModifier: ViewModifier {
             }
     }
 
-    private func open(_ url: URL) {
+    private func open(_ url: URL, fromWorkspace: Bool) {
         #if LOCKBOOK_DIRECT
         // Stripe's return link activates Lockbook. Only the server can confirm payment.
         if ["lb:", "lb://", "lb:///"].contains(url.absoluteString.lowercased()) {
@@ -69,7 +69,7 @@ struct OpenLbLinkModifier: ViewModifier {
             }
 
             if url.host()?.lowercased() == Self.chatGptHost {
-                handleChatGptLink(url)
+                handleChatGptLink(url, fromWorkspace: fromWorkspace)
                 return
             }
 
@@ -94,7 +94,7 @@ struct OpenLbLinkModifier: ViewModifier {
         openURL(url)
     }
 
-    private func handleChatGptLink(_ url: URL) {
+    private func handleChatGptLink(_ url: URL, fromWorkspace: Bool) {
         let action = url.pathComponents
             .dropFirst()
             .first?
@@ -102,6 +102,10 @@ struct OpenLbLinkModifier: ViewModifier {
 
         switch action {
         case "signin":
+            // Only workspace UI actions may initiate OAuth sign-in / loopback listeners.
+            guard fromWorkspace else {
+                return
+            }
             Task { @MainActor in
                 do {
                     _ = try await ChatGptAuth.shared.signIn(dataDir: AppState.dataDir)
@@ -117,6 +121,10 @@ struct OpenLbLinkModifier: ViewModifier {
             }
 
         case "signout":
+            // External deep links must never sign the user out of ChatGPT.
+            guard fromWorkspace else {
+                return
+            }
             Task { @MainActor in
                 do {
                     try await ChatGptAuth.shared.signOutAsync(dataDir: AppState.dataDir)
@@ -134,7 +142,9 @@ struct OpenLbLinkModifier: ViewModifier {
             return
 
         default:
-            AppState.shared.error = .custom(title: "Could not open link", msg: "Invalid link")
+            if fromWorkspace {
+                AppState.shared.error = .custom(title: "Could not open link", msg: "Invalid link")
+            }
         }
     }
 

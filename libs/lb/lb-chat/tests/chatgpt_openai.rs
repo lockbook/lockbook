@@ -2,8 +2,11 @@
 //! Responses API streaming wire against a local `tokio::net::TcpListener` stub.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,6 +16,7 @@ use lb_chat::wire::{self, Call, Media, PDF, Piece, Request, ToolResult, ToolSche
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::unbounded_channel;
 
 #[derive(Clone, Debug)]
@@ -55,6 +59,19 @@ impl StubServer {
     where
         F: Fn(&RecordedRequest, usize) -> StubResponse + Send + Sync + 'static,
     {
+        let handler = Arc::new(handler);
+        Self::start_async(move |req, idx| {
+            let handler = handler.clone();
+            async move { handler(&req, idx) }
+        })
+        .await
+    }
+
+    async fn start_async<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(RecordedRequest, usize) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = StubResponse> + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -78,7 +95,7 @@ impl StubServer {
                         list.push(req.clone());
                         idx
                     };
-                    let resp = handler(&req, idx);
+                    let resp = handler(req, idx).await;
                     let head = format!(
                         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         resp.status,
@@ -222,9 +239,9 @@ async fn pkce_sign_in_loopback_bridge_exchange_and_0600_persistence() {
     .await;
 
     let endpoints = Endpoints::custom(&server.base_url, format!("{}/v1", server.base_url));
-    let loopback = LoopbackBridge::start("lb").unwrap();
-    let pending =
-        chatgpt::begin_sign_in(&dir.0, loopback.redirect_uri(), "lb", endpoints.clone()).unwrap();
+    let mut pending = chatgpt::begin_sign_in(&dir.0, "", "lb", endpoints.clone()).unwrap();
+    let loopback = LoopbackBridge::start("lb", &pending.state).unwrap();
+    pending.redirect_uri = loopback.redirect_uri().to_string();
 
     // Verify authorize URL shape and PKCE S256 challenge.
     let auth_url = url::Url::parse(&pending.authorize_url()).unwrap();
@@ -810,4 +827,517 @@ async fn sse_error_incomplete_and_models_401_retry() {
     assert_eq!(listed[0].id, "gpt-5.4");
     assert_eq!(listed[0].efforts, ["low", "high"]);
     assert_eq!(chatgpt::load_credentials(&dir.0).unwrap().access_token, "at-new");
+}
+
+#[tokio::test]
+async fn concurrent_401_retries_deduplicate_into_single_token_refresh() {
+    let dir = TempDir::new("concurrent-401");
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let refresh_calls_bg = refresh_calls.clone();
+
+    let server = StubServer::start_async(move |req, _| {
+        let refresh_calls = refresh_calls_bg.clone();
+        async move {
+            match req.path.as_str() {
+                "/api/accounts/oauth/token" => {
+                    let n = refresh_calls.fetch_add(1, Ordering::SeqCst);
+                    // Hold briefly so both concurrent 401 callers collide on the single-flight lock.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    StubResponse::json(
+                        "200 OK",
+                        json!({
+                            "access_token": format!("at-fresh-{}", n + 1),
+                            "refresh_token": format!("rt-fresh-{}", n + 1),
+                            "expires_in": 3600,
+                            "scope": chatgpt::SCOPES
+                        }),
+                    )
+                }
+                "/v1/responses" => {
+                    if req.headers.get("authorization").map(String::as_str)
+                        == Some("Bearer at-stale")
+                    {
+                        StubResponse::json(
+                            "401 Unauthorized",
+                            json!({ "error": { "message": "expired" } }),
+                        )
+                    } else {
+                        StubResponse::sse(
+                            &[
+                                json!({ "type": "response.output_text.delta", "delta": "ok" }),
+                                json!({ "type": "response.completed", "response": { "status": "completed" } }),
+                            ],
+                            None,
+                        )
+                    }
+                }
+                "/v1/models" => {
+                    if req.headers.get("authorization").map(String::as_str)
+                        == Some("Bearer at-stale")
+                    {
+                        StubResponse::json(
+                            "401 Unauthorized",
+                            json!({ "error": { "message": "expired" } }),
+                        )
+                    } else {
+                        StubResponse::json(
+                            "200 OK",
+                            json!({
+                                "models": [{ "slug": "gpt-5.4", "visibility": "list" }]
+                            }),
+                        )
+                    }
+                }
+                other => panic!("unexpected path: {other}"),
+            }
+        }
+    })
+    .await;
+
+    let creds = Credentials {
+        client_id: "oaiapp_conc".into(),
+        ext_agent_host_id: "urn:uuid:44444444-4444-4444-4444-444444444444".into(),
+        access_token: "at-stale".into(),
+        refresh_token: Some("rt-stale".into()),
+        id_token: None,
+        expires_at: chrono::Utc::now().timestamp() + 3600,
+        email: None,
+        account_name: None,
+        account_id: None,
+        plan_type: None,
+        scope: Some(chatgpt::SCOPES.into()),
+        auth_base: Some(server.base_url.clone()),
+        api_base: Some(format!("{}/v1", server.base_url)),
+    };
+    chatgpt::save_credentials(&dir.0, &creds).unwrap();
+
+    let provider = Provider::for_chatgpt(&dir.0, "gpt-5.4", None, None).unwrap();
+    let req1 = Request { turns: vec![Turn::User("a".into())], ..Default::default() };
+    let req2 = Request { turns: vec![Turn::User("b".into())], ..Default::default() };
+    let (tx1, _) = unbounded_channel();
+    let (tx2, _) = unbounded_channel();
+    let client = test_client();
+
+    let (r1, r2, models) = tokio::join!(
+        openai::complete(&client, &provider, &req1, &tx1),
+        openai::complete(&client, &provider, &req2, &tx2),
+        chatgpt::list_models(&client, &dir.0, None),
+    );
+    assert_eq!(r1.unwrap().text, "ok");
+    assert_eq!(r2.unwrap().text, "ok");
+    assert_eq!(models.unwrap()[0].id, "gpt-5.4");
+    assert_eq!(
+        refresh_calls.load(Ordering::SeqCst),
+        1,
+        "simultaneous 401s with the same stale token must trigger only one refresh"
+    );
+}
+
+#[tokio::test]
+async fn sign_out_during_in_flight_refresh_does_not_resurrect_credentials() {
+    let dir = TempDir::new("signout-race");
+    let token_arrived = Arc::new(Notify::new());
+    let release_token = Arc::new(Notify::new());
+    let arrived_bg = token_arrived.clone();
+    let release_bg = release_token.clone();
+
+    let server = StubServer::start_async(move |req, _| {
+        let arrived = arrived_bg.clone();
+        let release = release_bg.clone();
+        async move {
+            assert_eq!(req.path, "/api/accounts/oauth/token");
+            arrived.notify_one();
+            release.notified().await;
+            StubResponse::json(
+                "200 OK",
+                json!({
+                    "access_token": "at-zombie",
+                    "refresh_token": "rt-zombie",
+                    "expires_in": 3600,
+                    "scope": chatgpt::SCOPES
+                }),
+            )
+        }
+    })
+    .await;
+
+    let creds = Credentials {
+        client_id: "oaiapp_race".into(),
+        ext_agent_host_id: "urn:uuid:55555555-5555-5555-5555-555555555555".into(),
+        access_token: "at-initial".into(),
+        refresh_token: Some("rt-initial".into()),
+        id_token: None,
+        expires_at: chrono::Utc::now().timestamp() - 10,
+        email: None,
+        account_name: None,
+        account_id: None,
+        plan_type: None,
+        scope: Some(chatgpt::SCOPES.into()),
+        auth_base: Some(server.base_url.clone()),
+        api_base: Some(format!("{}/v1", server.base_url)),
+    };
+    chatgpt::save_credentials(&dir.0, &creds).unwrap();
+
+    let client = test_client();
+    let refresh_dir = dir.0.clone();
+    let refresh_task = tokio::spawn(async move {
+        chatgpt::refresh_tokens(&client, &refresh_dir, None, Some("at-initial")).await
+    });
+
+    token_arrived.notified().await;
+    chatgpt::sign_out(&dir.0).unwrap();
+    assert!(!chatgpt::credentials_path(&dir.0).exists());
+    release_token.notify_one();
+
+    let err = refresh_task.await.unwrap().unwrap_err();
+    assert!(err.contains("changed") || err.contains("signed out"), "{err}");
+    assert!(
+        !chatgpt::credentials_path(&dir.0).exists(),
+        "in-flight refresh must not resurrect deleted chatgpt.json"
+    );
+    assert!(!chatgpt::is_signed_in(&dir.0));
+}
+
+#[tokio::test]
+async fn loopback_bridge_rejects_wrong_state_and_evil_path_then_accepts_valid_callback() {
+    let loopback = LoopbackBridge::start("lb", "expected-state-42").unwrap();
+    let redirect_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Wrong state prefetch hits `/callback` -> 400 and listener stays alive.
+    let wrong_state = format!("{}?code=prefetch&state=wrong-state", loopback.redirect_uri());
+    let resp = redirect_client.get(&wrong_state).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Evil prefix path `/callback-evil` with valid state -> 404 and listener stays alive.
+    let evil_path = format!(
+        "{}-evil?code=evil&state=expected-state-42",
+        loopback.redirect_uri()
+    );
+    let resp = redirect_client.get(&evil_path).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 3. Valid `/callback` with matching state -> 302 redirect to `lb://chatgpt/callback?...`.
+    let valid = format!("{}?code=good&state=expected-state-42", loopback.redirect_uri());
+    let resp = redirect_client.get(&valid).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+    assert_eq!(
+        resp.headers().get("location").unwrap().to_str().unwrap(),
+        "lb://chatgpt/callback?code=good&state=expected-state-42"
+    );
+}
+
+#[tokio::test]
+async fn openai_wire_premature_eof_errors_without_returning_partial_calls() {
+    let dir = TempDir::new("premature-eof");
+    let server = StubServer::start(|_, _| {
+        StubResponse::sse(
+            &[
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {
+                        "type": "function_call",
+                        "id": "fc_cut",
+                        "call_id": "call_cut",
+                        "name": "delete",
+                        "arguments": ""
+                    }
+                }),
+                json!({
+                    "type": "response.function_call_arguments.delta",
+                    "output_index": 0,
+                    "item_id": "fc_cut",
+                    "delta": "{\"path\":\"/important.md\"}"
+                }),
+            ],
+            None,
+        )
+    })
+    .await;
+
+    let provider = Provider {
+        name: chatgpt::PROVIDER_NAME.into(),
+        base_url: format!("{}/v1", server.base_url),
+        api_key: Some("tok".into()),
+        model: "gpt-5.4".into(),
+        effort: None,
+        listed: None,
+    };
+    let req = Request { turns: vec![Turn::User("hi".into())], ..Default::default() };
+    let (tx, _) = unbounded_channel();
+    let err = openai::complete(&test_client(), &provider, &req, &tx)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "provider closed stream before completing the reply");
+    drop(dir);
+}
+
+#[tokio::test]
+async fn openai_wire_null_encrypted_content_and_multi_part_output_text_fallback() {
+    let server = StubServer::start(|_, idx| {
+        if idx == 0 {
+            StubResponse::sse(
+                &[
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {
+                            "type": "reasoning",
+                            "id": "rs_null",
+                            "summary": [{ "type": "summary_text", "text": "Thinking." }],
+                            "encrypted_content": Value::Null
+                        }
+                    }),
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 1,
+                        "item": {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                { "type": "output_text", "text": "First part. " },
+                                { "type": "output_text", "text": "Second part." }
+                            ]
+                        }
+                    }),
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 2,
+                        "item": {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "read",
+                            "arguments": "{\"path\":\"/a.md\"}"
+                        }
+                    }),
+                    json!({
+                        "type": "response.completed",
+                        "response": { "status": "completed" }
+                    }),
+                ],
+                None,
+            )
+        } else {
+            StubResponse::sse(
+                &[json!({
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [
+                                    { "type": "output_text", "text": "Alpha " },
+                                    { "type": "output_text", "text": "Beta" }
+                                ]
+                            }
+                        ]
+                    }
+                })],
+                None,
+            )
+        }
+    })
+    .await;
+
+    let provider = Provider {
+        name: chatgpt::PROVIDER_NAME.into(),
+        base_url: format!("{}/v1", server.base_url),
+        api_key: Some("tok".into()),
+        model: "gpt-5.4".into(),
+        effort: Some("high".into()),
+        listed: Some(lb_chat::ModelInfo {
+            id: "gpt-5.4".into(),
+            window: Some(272_000),
+            output: None,
+            efforts: vec!["low".into(), "medium".into(), "high".into()],
+            sees: true,
+        }),
+    };
+    let req = Request {
+        turns: vec![Turn::User("check".into())],
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let (tx, mut rx) = unbounded_channel();
+    let client = test_client();
+
+    let round1 = openai::complete(&client, &provider, &req, &tx)
+        .await
+        .unwrap();
+    assert_eq!(round1.text, "First part. Second part.");
+    assert_eq!(round1.calls.len(), 1);
+    assert!(
+        round1.calls[0].echo.is_none(),
+        "null encrypted_content must never be echoed back"
+    );
+    let mut emitted = Vec::new();
+    while let Ok(p) = rx.try_recv() {
+        emitted.push(p);
+    }
+    assert!(emitted.contains(&Piece::Text("First part. ".into())));
+    assert!(emitted.contains(&Piece::Text("Second part.".into())));
+
+    // Also verify response.completed `response.output` fallback keeps all output_text parts.
+    let round2 = openai::complete(&client, &provider, &req, &tx)
+        .await
+        .unwrap();
+    assert_eq!(round2.text, "Alpha Beta");
+}
+
+fn offline_lb_at(writeable_path: &std::path::Path) -> lb_rs::blocking::Lb {
+    use lb_rs::model::account::Account;
+    use lb_rs::model::core_config::{ClientType, Config};
+    use lb_rs::model::file_like::FileLike;
+    use lb_rs::model::file_metadata::Owner;
+    use lb_rs::model::meta::Meta;
+    use lb_rs::model::pubkey;
+
+    let config = Config {
+        writeable_path: writeable_path.to_string_lossy().into_owned(),
+        logs: false,
+        stdout_logs: false,
+        colored_logs: false,
+        background_work: false,
+        client_name: "tests".into(),
+        build_info: None,
+        client_type: ClientType::Unknown,
+        ..Default::default()
+    };
+    let network = lb_rs::io::network::Network { client_type: config.client_type, ..Default::default() };
+    let lb = lb_rs::blocking::Lb::in_memory(config, network).unwrap();
+    let core = lb.async_lb().clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut tx = core.begin_tx().await;
+        let db = tx.db();
+        let account = Account {
+            username: format!("u{}", lb_rs::Uuid::new_v4().simple())
+                .chars()
+                .take(20)
+                .collect(),
+            api_url: "http://127.0.0.1:1".into(),
+            private_key: pubkey::generate_key(),
+        };
+        let root = Meta::create_root(&account, &core.entropy)
+            .unwrap()
+            .sign_with(&account)
+            .unwrap();
+        let root_id = *root.id();
+        db.account.replace(account.clone()).unwrap();
+        db.base_metadata.insert(root_id, root).unwrap();
+        db.last_synced.replace(0).unwrap();
+        db.root.replace(root_id).unwrap();
+        db.pub_key_lookup
+            .insert(Owner(account.public_key()), account.username.clone())
+            .unwrap();
+        core.keychain.cache_account(account).await.unwrap();
+        tx.end();
+    });
+    lb
+}
+
+#[tokio::test]
+async fn provider_resolve_does_not_send_claude_model_to_chatgpt_and_drops_revoked_grant() {
+    // 1. Saved claude-* model preference must not be forwarded verbatim to ChatGPT.
+    let dir1 = TempDir::new("resolve-claude-mismatch");
+    let server1 = StubServer::start(|req, _| match req.path.as_str() {
+        "/v1/models" => StubResponse::json(
+            "200 OK",
+            json!({
+                "models": [
+                    { "slug": "gpt-5.4", "visibility": "list" },
+                    { "slug": "gpt-5.4-mini", "visibility": "list" }
+                ]
+            }),
+        ),
+        other => panic!("unexpected path: {other}"),
+    })
+    .await;
+
+    let creds1 = Credentials {
+        client_id: "oaiapp_res1".into(),
+        ext_agent_host_id: "urn:uuid:66666666-6666-6666-6666-666666666666".into(),
+        access_token: "at-res1".into(),
+        refresh_token: Some("rt-res1".into()),
+        id_token: None,
+        expires_at: chrono::Utc::now().timestamp() + 3600,
+        email: None,
+        account_name: None,
+        account_id: None,
+        plan_type: None,
+        scope: Some(chatgpt::SCOPES.into()),
+        auth_base: Some(server1.base_url.clone()),
+        api_base: Some(format!("{}/v1", server1.base_url)),
+    };
+    chatgpt::save_credentials(&dir1.0, &creds1).unwrap();
+
+    let dir1_path = dir1.0.clone();
+    let (resolved_claude, resolved_mini) = tokio::task::spawn_blocking(move || {
+        let lb = offline_lb_at(&dir1_path);
+        let a = Provider::resolve(&lb, Some("claude-sonnet-4-5"), None).unwrap();
+        let b = Provider::resolve(&lb, Some("gpt-5.4-mini"), None).unwrap();
+        (a, b)
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(resolved_claude.name, chatgpt::PROVIDER_NAME);
+    assert_eq!(
+        resolved_claude.model, "gpt-5.4",
+        "saved claude model must fall back to ChatGPT default/listed model"
+    );
+    assert_eq!(resolved_mini.name, chatgpt::PROVIDER_NAME);
+    assert_eq!(resolved_mini.model, "gpt-5.4-mini");
+
+    // 2. Revoked grant signs out and causes `Provider::chatgpt_models` to return None.
+    let dir2 = TempDir::new("resolve-revoked");
+    let server2 = StubServer::start(|req, _| match req.path.as_str() {
+        "/api/accounts/oauth/token" => StubResponse::json(
+            "400 Bad Request",
+            json!({ "error": "invalid_grant", "error_description": "refresh token revoked" }),
+        ),
+        other => panic!("unexpected path: {other}"),
+    })
+    .await;
+
+    let creds2 = Credentials {
+        client_id: "oaiapp_res2".into(),
+        ext_agent_host_id: "urn:uuid:77777777-7777-7777-7777-777777777777".into(),
+        access_token: "at-expired".into(),
+        refresh_token: Some("rt-revoked".into()),
+        id_token: None,
+        expires_at: chrono::Utc::now().timestamp() - 120,
+        email: None,
+        account_name: None,
+        account_id: None,
+        plan_type: None,
+        scope: Some(chatgpt::SCOPES.into()),
+        auth_base: Some(server2.base_url.clone()),
+        api_base: Some(format!("{}/v1", server2.base_url)),
+    };
+    chatgpt::save_credentials(&dir2.0, &creds2).unwrap();
+
+    let dir2_path = dir2.0.clone();
+    let models_after_revoke = tokio::task::spawn_blocking(move || {
+        let lb = offline_lb_at(&dir2_path);
+        Provider::chatgpt_models(&lb)
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        models_after_revoke.is_none(),
+        "revoked grant must not fall back to fallback_models()"
+    );
+    assert!(!chatgpt::is_signed_in(&dir2.0));
 }

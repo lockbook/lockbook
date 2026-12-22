@@ -556,3 +556,84 @@ async fn stop_command_cancels_in_flight_parallel_batch() {
         Event::Line(Line { body: Body::End { outcome: Outcome::Stopped, .. }, .. })
     )));
 }
+
+#[tokio::test]
+async fn parallel_batch_treats_repeated_call_as_barrier_so_prior_progress_clears_repeat() {
+    // Round 1: read B -> "result:b" (answer recorded, repeats == 0)
+    // Round 2: read B -> "result:b" (same answer, repeats == 1)
+    // Round 3: [read A (new progress), read B] -> A must settle Made before B is
+    //          evaluated, resetting repeats so B runs normally instead of being
+    //          refused; B's same answer then sets repeats == 1 again.
+    // Round 4: read B alone -> refused as repeated.
+    let round1 = sse_calls(&[("c1", "read", r#"{"tag":"b","ms":10}"#)]);
+    let round2 = sse_calls(&[("c2", "read", r#"{"tag":"b","ms":10}"#)]);
+    let round3 = sse_calls(&[
+        ("c3a", "read", r#"{"tag":"a","ms":25}"#),
+        ("c3b", "read", r#"{"tag":"b","ms":10}"#),
+    ]);
+    let round4 = sse_calls(&[("c4", "read", r#"{"tag":"b","ms":10}"#)]);
+    let (url, _requests) = serve_anthropic(vec![
+        round1,
+        round2,
+        round3,
+        round4,
+        sse_text("finished"),
+    ]);
+    let tracker = Tracker::default();
+    let tools = ParallelTestTools { tracker: tracker.clone() };
+
+    let (events, host_res) = tokio::task::spawn_blocking(move || {
+        let (lb, thread_id) = setup_vault_and_thread(&url);
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+
+        cmd_tx
+            .send(Command::Send {
+                prompt: "repeat barrier test".into(),
+                model: None,
+                effort: None,
+                service_tier: None,
+                permission_mode: None,
+            })
+            .unwrap();
+        cmd_tx.send(Command::Settle).unwrap();
+
+        let res = lb_chat::host(&lb, thread_id, "test-device", Box::new(tools), cmd_rx, move |ev| {
+            sink.lock().unwrap().push(ev);
+        });
+        let collected = events.lock().unwrap().clone();
+        (collected, res)
+    })
+    .await
+    .unwrap();
+
+    host_res.unwrap();
+
+    let emitted_results: Vec<(String, bool, String)> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            Event::Line(Line {
+                body:
+                    Body::Item {
+                        item: Item::Result { call, ok, detail: Detail::Text { text, .. } },
+                        ..
+                    },
+                ..
+            }) => Some((call.clone(), *ok, text.clone())),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(emitted_results[0], ("c1".into(), true, "result:b".into()));
+    assert_eq!(emitted_results[1], ("c2".into(), true, "result:b".into()));
+    assert_eq!(emitted_results[2], ("c3a".into(), true, "result:a".into()));
+    assert_eq!(
+        emitted_results[3],
+        ("c3b".into(), true, "result:b".into()),
+        "prior progress from c3a must clear repeat counter before c3b is evaluated"
+    );
+    assert_eq!(emitted_results[4].0, "c4");
+    assert!(!emitted_results[4].1, "uninterrupted repeat must still be refused");
+    assert!(emitted_results[4].2.contains("made this call twice already"));
+}

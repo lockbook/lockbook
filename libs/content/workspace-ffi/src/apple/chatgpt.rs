@@ -89,25 +89,25 @@ pub unsafe extern "C" fn chatgpt_begin_sign_in(
     let explicit_redirect = read_c_str(redirect_uri);
     let callback_scheme = chatgpt::DEFAULT_CALLBACK_SCHEME.to_string();
 
-    let (redirect, loopback) = match explicit_redirect {
-        Some(uri) => (uri, None),
-        None => match LoopbackBridge::start(&callback_scheme) {
-            Ok(bridge) => {
-                let uri = bridge.redirect_uri().to_string();
-                (uri, Some(bridge))
-            }
-            Err(err) => return err_result(err),
-        },
-    };
-
-    let pending = match chatgpt::begin_sign_in(
+    let mut pending = match chatgpt::begin_sign_in(
         Path::new(&dir),
-        redirect,
-        callback_scheme,
+        explicit_redirect.clone().unwrap_or_default(),
+        callback_scheme.clone(),
         Endpoints::production(),
     ) {
         Ok(pending) => pending,
         Err(err) => return err_result(err),
+    };
+
+    let loopback = match explicit_redirect {
+        Some(_) => None,
+        None => match LoopbackBridge::start(&callback_scheme, &pending.state) {
+            Ok(bridge) => {
+                pending.redirect_uri = bridge.redirect_uri().to_string();
+                Some(bridge)
+            }
+            Err(err) => return err_result(err),
+        },
     };
 
     let payload = BeginSignInPayload {
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn chatgpt_begin_sign_in(
         Err(err) => return err_result(err.to_string()),
     };
 
-    let mut guard = sessions().lock().unwrap();
+    let mut guard = sessions().lock().unwrap_or_else(|p| p.into_inner());
     let now = Instant::now();
     guard.retain(|_, s| now.duration_since(s.created_at) < SESSION_TTL);
     guard.insert(
@@ -156,7 +156,7 @@ pub unsafe extern "C" fn chatgpt_complete_sign_in(
     };
 
     let active = {
-        let mut guard = sessions().lock().unwrap();
+        let mut guard = sessions().lock().unwrap_or_else(|p| p.into_inner());
         guard.remove(&parsed.state)
     };
     let Some(active) = active else {
@@ -184,7 +184,7 @@ pub unsafe extern "C" fn chatgpt_complete_sign_in(
 #[no_mangle]
 pub unsafe extern "C" fn chatgpt_cancel_sign_in(state: *const c_char) {
     if let Some(state) = read_c_str(state) {
-        let mut guard = sessions().lock().unwrap();
+        let mut guard = sessions().lock().unwrap_or_else(|p| p.into_inner());
         guard.remove(&state);
     }
 }
@@ -272,6 +272,7 @@ mod tests {
             let begin: serde_json::Value = serde_json::from_str(&begin_json).unwrap();
             let auth_url = begin["authorize_url"].as_str().unwrap();
             assert!(auth_url.starts_with("https://auth.openai.com/api/accounts/authorize?"));
+            assert!(auth_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
             assert_eq!(begin["callback_scheme"], "lb");
             assert!(
                 begin["redirect_uri"]

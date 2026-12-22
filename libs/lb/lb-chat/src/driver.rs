@@ -184,7 +184,7 @@ impl<'a> Worker<'a> {
         rt: &'a Runtime, store: Box<dyn Store + 'a>, tools: Box<dyn Tools + 'a>,
         config: Config<'a>, on_event: &'a mut dyn FnMut(Event),
     ) -> Self {
-        let client = rt.block_on(async { fetch::client().clone() });
+        let client = rt.block_on(async { fetch::build_client() });
         Self {
             store,
             tools,
@@ -233,7 +233,10 @@ impl<'a> Worker<'a> {
                 }
             }
             Command::Rewind(turn) => self.rewind = Some(turn),
-            Command::Grant { path, write } => self.write(Body::Grant { path, write })?,
+            Command::Grant { path, write } => {
+                self.write(Body::Grant { path, write })?;
+                self.tools.prepare(&self.config.working_dir);
+            }
             Command::Settle => self.settling = true,
             Command::Close => self.close()?,
             Command::SendNow | Command::StopTask(_) | Command::Approve { .. } => {}
@@ -245,7 +248,7 @@ impl<'a> Worker<'a> {
         &mut self, prompt: String, model: Option<String>, effort: Option<String>,
     ) -> Result<(), String> {
         let thread = self.store.load()?;
-        match thread.session() {
+        match thread.latest_session() {
             Some(session) if session.harness != HARNESS => {
                 return Err("This thread is run by another agent.".into());
             }
@@ -339,6 +342,7 @@ impl<'a> Worker<'a> {
         self.web = provider
             .fetches()
             .then(|| (provider.window() as usize).min(TOOL_RESULT_CAP));
+        self.tools.prepare(&self.config.working_dir);
         let attached = self.attached(&next.prompt);
         if let Some(ended) = self.run_tools(turn, attached, commands)? {
             return Ok(ended);
@@ -485,21 +489,16 @@ impl<'a> Worker<'a> {
                     break;
                 }
 
-                // Already repeated twice: flush earlier items first, then abort at
-                // this exact barrier position.
+                // Any call already flagged as a repeat acts as a barrier so
+                // earlier calls in the batch settle `self.made` (which may
+                // record progress and clear repeat counters) before evaluating
+                // this call.
                 let repeats = self.made.repeats(call);
-                if repeats >= 2 {
+                if repeats >= 1 {
                     break;
                 }
 
-                let prepared = if repeats == 1 {
-                    let Err(refused) = self.made.begin(call) else { unreachable!() };
-                    BatchItem {
-                        call_id: call.id.clone(),
-                        made_at: None,
-                        work: Prepared::Ready(refused),
-                    }
-                } else if is_web_fetch {
+                let prepared = if is_web_fetch {
                     let most = self.web.unwrap();
                     let url = call.args["url"].as_str().unwrap_or_default().trim().to_string();
                     if cached_entries.is_none() {
@@ -512,18 +511,18 @@ impl<'a> Worker<'a> {
                             "that address isn't one the user gave or a note or page shows; ask the user for it",
                         ))
                     } else {
-                        let client = fetch::client();
+                        let client = self.client.clone();
                         Prepared::Async(Box::pin(async move {
-                            fetch::fetch(client, &url, most).await
+                            fetch::fetch(&client, &url, most).await
                         }))
                     };
                     BatchItem { call_id: call.id.clone(), made_at: Some(at), work }
                 } else if is_web_search {
                     let query = call.args["query"].as_str().unwrap_or_default().to_string();
                     let at = self.made.begin(call).expect("repeats == 0");
-                    let client = search::client();
+                    let client = self.client.clone();
                     let work = Prepared::Async(Box::pin(async move {
-                        search::search(client, &query).await
+                        search::search(&client, &query).await
                     }));
                     BatchItem { call_id: call.id.clone(), made_at: Some(at), work }
                 } else {
@@ -636,7 +635,7 @@ impl<'a> Worker<'a> {
             (Some(most), _) if call.name == fetch::NAME => self.fetch(call, most)?,
             (Some(_), _) if call.name == search::NAME => {
                 let query = call.args["query"].as_str().unwrap_or_default();
-                self.rt.block_on(search::search(search::client(), query))
+                self.rt.block_on(search::search(&self.client, query))
             }
             (_, Some(wanted)) => self.allowed(call, &wanted, commands)?,
             (_, None) => self.tools.call(call),
@@ -652,7 +651,7 @@ impl<'a> Worker<'a> {
                 "that address isn't one the user gave or a note or page shows; ask the user for it",
             ));
         }
-        Ok(self.rt.block_on(fetch::fetch(fetch::client(), url, most)))
+        Ok(self.rt.block_on(fetch::fetch(&self.client, url, most)))
     }
 
     fn allowed(
@@ -1655,5 +1654,95 @@ mod tests {
             order.lock().unwrap().as_slice(),
             ["async:/home/a.md", "sync:/plans/secret.md", "async:/home/b.md"]
         );
+    }
+
+    #[test]
+    fn tools_prepare_runs_before_first_turn_attachments_and_after_grant() {
+        struct PrepareTracker {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl Tools for PrepareTracker {
+            fn schemas(&self) -> Vec<ToolSchema> {
+                Vec::new()
+            }
+            fn prepare(&mut self, dir: &str) {
+                self.events.lock().unwrap().push(format!("prepare:{dir}"));
+            }
+            fn call(&mut self, call: &Call) -> ToolOutcome {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("call:{}", call.args["path"].as_str().unwrap_or("")));
+                ToolOutcome::ok("ok")
+            }
+        }
+
+        let (url, _) = mock::serve(vec![sse_text("done")]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let hosted = hosted(PrepareTracker { events: events.clone() }, Provider::at(&url, "m"));
+        hosted.tell(Command::Grant { path: "/shared/".into(), write: false });
+        hosted.send("check ![](img.png)");
+        let _ = hosted.settle();
+
+        let trace = events.lock().unwrap().clone();
+        assert_eq!(trace.first().map(String::as_str), Some("prepare:/"));
+        let first_call = trace
+            .iter()
+            .position(|e| e == "call:/img.png")
+            .expect("attachment read should run");
+        assert!(
+            trace[..first_call].iter().filter(|e| e.as_str() == "prepare:/").count() >= 2,
+            "prepare must run on Grant and at start of rounds() before attached: {trace:?}"
+        );
+    }
+
+    #[test]
+    fn send_checks_latest_session_not_stale_first_session() {
+        // Older foreign session followed by our own session -> allowed.
+        let store = MemStore::default();
+        for harness in ["claude_code", HARNESS] {
+            store
+                .append(&Line {
+                    id: Uuid::new_v4(),
+                    ts: 0,
+                    by: "u".into(),
+                    device: "d".into(),
+                    body: Body::Session {
+                        harness: harness.into(),
+                        native: String::new(),
+                        cwd: "/".into(),
+                    },
+                })
+                .unwrap();
+        }
+        let hosted = hosted_on(
+            store,
+            Shelf(0),
+            Provider::at(&mock::serve_once(&sse_text("ok")), "m"),
+        );
+        hosted.send("hello");
+        let (thread, _) = hosted.settle();
+        assert_eq!(said(&thread), ["ok"]);
+
+        // Our own session followed by a newer foreign session -> refused.
+        let store2 = MemStore::default();
+        for harness in [HARNESS, "claude_code"] {
+            store2
+                .append(&Line {
+                    id: Uuid::new_v4(),
+                    ts: 0,
+                    by: "u".into(),
+                    device: "d".into(),
+                    body: Body::Session {
+                        harness: harness.into(),
+                        native: String::new(),
+                        cwd: "/".into(),
+                    },
+                })
+                .unwrap();
+        }
+        let hosted2 = hosted_on(store2, Shelf(0), Provider::at("http://unused", "m"));
+        hosted2.send("hello");
+        assert!(hosted2.host.join().unwrap().is_err());
     }
 }

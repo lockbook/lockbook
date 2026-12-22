@@ -44,6 +44,7 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
     static let shared = ChatGptAuth()
 
     private var activeSession: ASWebAuthenticationSession?
+    private var activeContinuation: CheckedContinuation<URL, Error>?
     private var isSigningIn = false
 
     private override init() {
@@ -160,33 +161,43 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
         )
     }
 
+    private func finishSession(with result: Result<URL, Error>) {
+        activeSession = nil
+        guard let continuation = activeContinuation else {
+            return
+        }
+        activeContinuation = nil
+        continuation.resume(with: result)
+    }
+
     private func presentSession(
         url: URL,
         callbackScheme: String,
         ephemeral: Bool
     ) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
+            self.activeContinuation = continuation
             let webSession = ASWebAuthenticationSession(
                 url: url,
                 callbackURLScheme: callbackScheme
             ) { [weak self] callbackURL, error in
-                Task { @MainActor in
-                    self?.activeSession = nil
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
                     if let error {
                         if let authErr = error as? ASWebAuthenticationSessionError,
                            authErr.code == .canceledLogin
                         {
-                            continuation.resume(throwing: ChatGptAuthError.cancelled)
+                            self.finishSession(with: .failure(ChatGptAuthError.cancelled))
                         } else {
-                            continuation.resume(throwing: error)
+                            self.finishSession(with: .failure(error))
                         }
                         return
                     }
                     guard let callbackURL else {
-                        continuation.resume(throwing: ChatGptAuthError.missingCallbackURL)
+                        self.finishSession(with: .failure(ChatGptAuthError.missingCallbackURL))
                         return
                     }
-                    continuation.resume(returning: callbackURL)
+                    self.finishSession(with: .success(callbackURL))
                 }
             }
             webSession.presentationContextProvider = self
@@ -194,8 +205,7 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
             self.activeSession = webSession
 
             if !webSession.start() {
-                self.activeSession = nil
-                continuation.resume(throwing: ChatGptAuthError.sessionStartFailed)
+                self.finishSession(with: .failure(ChatGptAuthError.sessionStartFailed))
             }
         }
     }

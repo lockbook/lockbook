@@ -250,7 +250,7 @@ pub async fn complete(
             if status == reqwest::StatusCode::UNAUTHORIZED && store_dir.is_some() =>
         {
             let dir = store_dir.as_ref().unwrap();
-            let refreshed = chatgpt::valid_access_token(client, dir, None, true).await?;
+            let refreshed = chatgpt::refresh_tokens(client, dir, None, Some(&token)).await?;
             send_checked(client, &url, &headers(&refreshed.access_token), &payload)
                 .await
                 .map_err(SendError::into_string)?
@@ -263,6 +263,7 @@ pub async fn complete(
     let mut item_to_index: HashMap<String, usize> = HashMap::new();
     let mut reasoning_items: Vec<Value> = Vec::new();
     let mut thinking_key: Option<(usize, usize)> = None;
+    let mut streamed_text = false;
     let mut sse = Sse::default();
 
     loop {
@@ -315,6 +316,7 @@ pub async fn complete(
                         .and_then(Value::as_str)
                         .filter(|t| !t.is_empty())
                     {
+                        streamed_text = true;
                         out.text.push_str(text);
                         let _ = deltas.send(Piece::Text(text.to_string()));
                     }
@@ -381,6 +383,7 @@ pub async fn complete(
                         &item,
                         idx,
                         provider,
+                        streamed_text,
                         &mut out,
                         &mut calls,
                         &mut reasoning_items,
@@ -407,6 +410,7 @@ pub async fn complete(
                                         item,
                                         idx,
                                         provider,
+                                        streamed_text,
                                         &mut out,
                                         &mut calls,
                                         &mut reasoning_items,
@@ -441,8 +445,9 @@ pub async fn complete(
         }
     }
 
-    out.calls = finalize_calls(calls, reasoning_items, reasons(provider, req).then_some(provider));
-    Ok(out)
+    // Stream ended before emitting `response.completed` or `response.incomplete`.
+    // Never finalize or execute partially streamed tool calls on premature EOF.
+    Err("provider closed stream before completing the reply".into())
 }
 
 fn resolve_index(event: &StreamEvent, item_to_index: &HashMap<String, usize>) -> usize {
@@ -457,8 +462,9 @@ fn resolve_index(event: &StreamEvent, item_to_index: &HashMap<String, usize>) ->
         .unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ingest_done_item(
-    item: &Value, idx: usize, provider: &Provider, out: &mut Completion,
+    item: &Value, idx: usize, provider: &Provider, streamed_text: bool, out: &mut Completion,
     calls: &mut BTreeMap<usize, PendingCall>, reasoning_items: &mut Vec<Value>,
     deltas: &UnboundedSender<Piece>,
 ) {
@@ -500,7 +506,7 @@ fn ingest_done_item(
             };
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
-                    Some("output_text") if out.text.is_empty() => {
+                    Some("output_text") if !streamed_text => {
                         if let Some(text) = part.get("text").and_then(Value::as_str) {
                             if !text.is_empty() {
                                 out.text.push_str(text);
@@ -516,11 +522,15 @@ fn ingest_done_item(
             }
         }
         Some("reasoning") => {
-            if item.get("encrypted_content").is_some() {
+            if let Some(encrypted) = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 let mut kept = json!({
                     "type": "reasoning",
                     "summary": item.get("summary").cloned().unwrap_or_else(|| json!([])),
-                    "encrypted_content": item["encrypted_content"],
+                    "encrypted_content": encrypted,
                 });
                 if let Some(id) = item.get("id").and_then(Value::as_str) {
                     kept["id"] = json!(id);

@@ -35,20 +35,28 @@ static LISTED: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
 pub fn clear_cache_for_key(key: &str) {
     LISTED
         .lock()
-        .unwrap()
+        .unwrap_or_else(|p| p.into_inner())
         .retain(|(_, cached_key, _)| cached_key.as_deref() != Some(key));
 }
 
 /// Drops cached model listings for a specific base URL.
 pub fn clear_cache_for_url(base_url: &str) {
-    LISTED.lock().unwrap().retain(|(url, _, _)| url != base_url);
+    LISTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(url, _, _)| url != base_url);
 }
 
 /// Every model the provider lists, newest first. Asks the listing once a
 /// process; call from a plain thread.
 pub fn listed(provider: &Provider) -> Result<Vec<ModelInfo>, String> {
     let asked = |(url, key, _): &&Listed| *url == provider.base_url && *key == provider.api_key;
-    if let Some((_, _, models)) = LISTED.lock().unwrap().iter().find(asked) {
+    if let Some((_, _, models)) = LISTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .find(asked)
+    {
         return Ok(models.clone());
     }
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -61,7 +69,10 @@ pub fn listed(provider: &Provider) -> Result<Vec<ModelInfo>, String> {
         rt.block_on(list(provider))?
     };
     let listed = (provider.base_url.clone(), provider.api_key.clone(), models.clone());
-    LISTED.lock().unwrap().push(listed);
+    LISTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(listed);
     Ok(models)
 }
 
@@ -93,6 +104,7 @@ async fn list_chatgpt(provider: &Provider) -> Result<Vec<ModelInfo>, String> {
 
 fn client() -> Result<reqwest::Client, String> {
     lb_rs::io::network::client_builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())

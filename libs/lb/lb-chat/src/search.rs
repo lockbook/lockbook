@@ -14,11 +14,6 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const RESULTS: usize = 8;
 const SNIPPET_MAX: usize = 300;
 
-/// Shared pooled HTTP client (connection pooling + TLS session reuse).
-pub fn client() -> &'static Client {
-    fetch::client()
-}
-
 pub fn schema() -> ToolSchema {
     ToolSchema {
         name: NAME.into(),
