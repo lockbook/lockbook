@@ -26,11 +26,13 @@ pub struct EqualCells {
     #[allow(dead_code)] // for parents that need count without re-stating `n`
     pub n: usize,
     /// Width of each cell.
+    #[allow(dead_code)]
     pub cell_w: f32,
 }
 
 impl EqualCells {
     /// Measure only — no draw. Gap count is `n.saturating_sub(1)` × [`CHIP_GAP`].
+    #[allow(dead_code)]
     pub fn measure(available_w: f32, n: usize) -> Self {
         let n = n.max(1);
         let gaps = Self::gap_pts() * (n - 1) as f32;
@@ -51,6 +53,7 @@ impl EqualCells {
     }
 
     /// The only legal gap between cells of an [`EqualCells`] row.
+    #[allow(dead_code)]
     #[inline]
     pub fn gap_spacer() -> Spacer {
         Spacer::new(CHIP_GAP)

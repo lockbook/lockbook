@@ -5,8 +5,8 @@ use lb::Uuid;
 use workspace_rs::file_cache::{Change, FilesExt};
 
 use crate::components::{
-    Button, Field, SheetFooterOpts, Space, Spacer, Theme, TypeRole, display_file_name, phosphor,
-    sheet_dim, sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
+    Field, SheetFooterOpts, Space, Spacer, Theme, TypeRole, display_file_name, sheet_dim,
+    sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
 };
 
 use super::ShellApp;
@@ -61,7 +61,6 @@ enum ModalKind {
     AcceptShare,
     DeclineShare,
     ImportParent,
-    Help,
     BackupKey,
 }
 
@@ -77,7 +76,6 @@ pub fn show_modals(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &m
         Some(Modal::AcceptShare { .. }) => ModalKind::AcceptShare,
         Some(Modal::DeclineShare { .. }) => ModalKind::DeclineShare,
         Some(Modal::ImportParent { .. }) => ModalKind::ImportParent,
-        Some(Modal::Help) => ModalKind::Help,
         Some(Modal::BackupKey(_)) => ModalKind::BackupKey,
     };
 
@@ -134,7 +132,6 @@ pub fn show_modals(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &m
                 planning,
             );
         }
-        ModalKind::Help => show_help(ctx, t, queue),
         ModalKind::BackupKey => super::sheet_backup_key::show_backup_key(app, ctx, t, queue),
     }
 }
@@ -164,48 +161,105 @@ fn show_delete(
 
     let parts = delete_parts(app, ids);
     let remove_only = parts.owned.is_empty() && !parts.shares.is_empty();
+    let all_archived = !parts.owned_ids.is_empty()
+        && app.session.ready().is_some_and(|r| {
+            let files = r.workspace.files.read().unwrap();
+            parts
+                .owned_ids
+                .iter()
+                .all(|id| app.is_effectively_archived(&*files, *id))
+        });
 
     let layer = egui::LayerId::new(Order::Foreground, Id::unique("shell_delete"));
     if sheet_dim(ctx, Id::unique("shell_delete_dim"), layer) {
         queue.push(A::CloseModal);
     }
 
+    let panel_w = if remove_only { 320.0 } else { 420.0 };
     Area::new(Id::unique("shell_delete"))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            sheet_panel_fit(ui, t, 320.0, |ui| {
-                // Pure confirm: optional folder tree + copy + danger footer.
-                // Files-only: summary alone (tree would be static rows in a plate).
+            sheet_panel_fit(ui, t, panel_w, |ui| {
+                // Pure confirm: optional folder tree + item list + copy + calm footer.
                 // Share links: Remove (not Delete) — opposite of Save to your files.
-                let title = if remove_only { "Remove" } else { "Delete" };
+                let title = if remove_only { "Remove" } else { "Delete permanently" };
                 if sheet_title_muted(ui, t, title) {
                     queue.push(A::CloseModal);
                 }
                 ui.add(Spacer::new(Space::Md));
-                if !parts.owned_ids.is_empty()
-                    && super::tree::show_delete_tree(app, ui, t, &parts.owned_ids, &mut expanded)
-                {
+                let showed_tree = !parts.owned_ids.is_empty()
+                    && super::tree::show_delete_tree(app, ui, t, &parts.owned_ids, &mut expanded);
+                if showed_tree {
                     ui.add(Spacer::new(Space::Md));
+                } else if parts.owned_names.len() > 1 {
+                    paint_delete_item_list(ui, t, &parts.owned_names);
+                    ui.add(Spacer::new(Space::Sm));
                 }
                 paint_delete_parts(ui, t, &parts);
                 let change = Change::Delete { ids: ids.to_vec() };
                 super::sheet_links::show_link_plan(app, ui, t, queue, &change);
                 ui.add(Spacer::new(Space::Md));
-                let foot = sheet_footer(
-                    ui,
-                    t,
-                    if remove_only { "Remove" } else { "Delete" },
-                    SheetFooterOpts::default()
-                        .danger(!remove_only)
-                        .divider(false)
-                        .primary_shortcut(shortcut_return()),
-                );
-                if foot.cancel {
-                    queue.push(A::CloseModal);
-                }
-                if foot.primary {
-                    queue.push(A::ConfirmDelete);
+                if remove_only {
+                    let foot = sheet_footer(
+                        ui,
+                        t,
+                        "Remove",
+                        SheetFooterOpts::default()
+                            .danger(false)
+                            .divider(false)
+                            .primary_shortcut(shortcut_return()),
+                    );
+                    if foot.cancel {
+                        queue.push(A::CloseModal);
+                    }
+                    if foot.primary {
+                        queue.push(A::ConfirmDelete);
+                    }
+                } else {
+                    // Calm Delete footer: Cancel on left, Archive / Keep in Archive off-ramp + Delete permanently on right.
+                    use crate::components::{Button, control_height, ui_width};
+                    let row_w = ui_width(ui);
+                    let row_h = control_height();
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(row_h);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        let cancel = Button::quiet(t, "Cancel").height(row_h).show(ui);
+                        if cancel.clicked() {
+                            queue.push(A::CloseModal);
+                        }
+                        let right_w = (row_w - cancel.rect.width() - Space::Sm.pts()).max(180.0);
+                        ui.add(Spacer::new(Space::Sm).fill_cross(row_h));
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(right_w, row_h),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                                if Button::primary(t, "Delete permanently")
+                                    .danger()
+                                    .shortcut(shortcut_return())
+                                    .height(row_h)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    queue.push(A::ConfirmDelete);
+                                }
+                                ui.add(Spacer::new(Space::Sm).fill_cross(row_h));
+                                let offramp_lbl =
+                                    if all_archived { "Keep in Archive" } else { "Archive" };
+                                if Button::secondary(t, offramp_lbl)
+                                    .height(row_h)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    queue.push(A::CloseModal);
+                                    if !all_archived {
+                                        queue.push(A::ArchiveFiles(ids.to_vec()));
+                                    }
+                                }
+                            },
+                        );
+                    });
                 }
             });
         });
@@ -213,8 +267,38 @@ fn show_delete(
     ctx.data_mut(|d| d.insert_temp(exp_id, expanded));
 }
 
+fn paint_delete_item_list(ui: &mut egui::Ui, t: &Theme, names: &[String]) {
+    use workspace_rs::widgets::GlyphonLabel;
+    let max_shown = 5;
+    let max_w = crate::components::ui_width(ui).max(1.0);
+    let ink = t.neutral_fg();
+    let muted = t.neutral_fg_secondary();
+    let fs = TypeRole::Caption.size();
+    let lh = TypeRole::Caption.line_height();
+    for name in names.iter().take(max_shown) {
+        let line = format!("• {name}");
+        ui.add(
+            GlyphonLabel::new(&line, ink)
+                .font_size(fs)
+                .line_height(lh)
+                .max_width(max_w),
+        );
+    }
+    if names.len() > max_shown {
+        let extra = names.len() - max_shown;
+        let more = format!("and {extra} more");
+        ui.add(
+            GlyphonLabel::new(&more, muted)
+                .font_size(fs)
+                .line_height(lh)
+                .max_width(max_w),
+        );
+    }
+}
+
 struct DeleteParts {
     owned_ids: Vec<Uuid>,
+    owned_names: Vec<String>,
     owned: Vec<(String, bool)>,
     shares: Vec<(String, bool)>,
 }
@@ -254,6 +338,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
     let undo = "This cannot be undone.";
     let empty = DeleteParts {
         owned_ids: Vec::new(),
+        owned_names: Vec::new(),
         owned: vec![(undo.into(), false)],
         shares: Vec::new(),
     };
@@ -301,7 +386,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
 
     let shares = if link_names.is_empty() { Vec::new() } else { delete_link_spans(&link_names) };
     if names.is_empty() {
-        return DeleteParts { owned_ids, owned: Vec::new(), shares };
+        return DeleteParts { owned_ids, owned_names: Vec::new(), owned: Vec::new(), shares };
     }
 
     // Descendants only (excludes the folder row itself).
@@ -311,12 +396,11 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
 
     match (names.len(), any_folder, cascade) {
         (1, false, _) => {
-            // **Linux** will be permanently deleted (12.4 MB).
             if let Some(n) = names.first() {
                 spans.push((n.clone(), true));
-                spans.push((" will be permanently deleted".into(), false));
+                spans.push((" will be removed from your vault".into(), false));
             } else {
-                spans.push(("This file will be permanently deleted".into(), false));
+                spans.push(("This file will be removed from your vault".into(), false));
             }
             if !size.is_empty() {
                 spans.push((size.clone(), true));
@@ -324,12 +408,11 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
             spans.push((".".into(), false));
         }
         (1, true, 1) => {
-            // **Notes** will be permanently deleted. (empty folder)
             if let Some(n) = names.first() {
                 spans.push((n.clone(), true));
-                spans.push((" will be permanently deleted".into(), false));
+                spans.push((" will be removed from your vault".into(), false));
             } else {
-                spans.push(("This empty folder will be permanently deleted".into(), false));
+                spans.push(("This empty folder will be removed from your vault".into(), false));
             }
             if !size.is_empty() {
                 spans.push((size.clone(), true));
@@ -337,7 +420,6 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
             spans.push((".".into(), false));
         }
         (1, true, _) => {
-            // **Notes** and **12 items** in it will be permanently deleted.
             if let Some(n) = names.first() {
                 spans.push((n.clone(), true));
                 spans.push((" and ".into(), false));
@@ -345,7 +427,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
                 spans.push(("This folder and ".into(), false));
             }
             spans.push((delete_count_noun(inside, "item", "items"), true));
-            spans.push((" in it will be permanently deleted".into(), false));
+            spans.push((" in it will be removed from your vault".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
@@ -354,7 +436,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
         // Few named roots, no cascade (docs and/or empty folders): list names.
         (n, _, c) if n <= 4 && c == names.len() && names.len() == n => {
             delete_push_name_list(&mut spans, &names);
-            spans.push((" will be permanently deleted".into(), false));
+            spans.push((" will be removed from your vault".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
@@ -363,7 +445,7 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
         // Docs-only multi (too many to name): **3 files** …
         (_, false, n) => {
             spans.push((delete_count_noun(n, "file", "files"), true));
-            spans.push((" will be permanently deleted".into(), false));
+            spans.push((" will be removed from your vault".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
@@ -372,16 +454,16 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
         // Multi with folder(s), no extra descendants.
         (_, true, n) if n == names.len() => {
             spans.push((delete_count_noun(n, "item", "items"), true));
-            spans.push((" will be permanently deleted".into(), false));
+            spans.push((" will be removed from your vault".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
             spans.push((".".into(), false));
         }
-        // Cascade: **8 items** will be permanently deleted, including folder contents.
+        // Cascade: **8 items** will be removed from your vault, including folder contents.
         (_, true, n) => {
             spans.push((delete_count_noun(n, "item", "items"), true));
-            spans.push((" will be permanently deleted, including folder contents".into(), false));
+            spans.push((" will be removed from your vault, including folder contents".into(), false));
             if !size.is_empty() {
                 spans.push((size.clone(), true));
             }
@@ -389,9 +471,16 @@ fn delete_parts(app: &ShellApp, ids: &[Uuid]) -> DeleteParts {
         }
     }
 
-    spans.push((" ".into(), false));
-    spans.push((undo.into(), false));
-    DeleteParts { owned_ids, owned: spans, shares }
+    let all_archived = !owned_ids.is_empty()
+        && owned_ids
+            .iter()
+            .all(|id| app.is_effectively_archived(&*files, *id));
+    if all_archived {
+        spans.push((format!(" {undo}"), false));
+    } else {
+        spans.push((" Archive instead to keep it recoverable.".into(), false));
+    }
+    DeleteParts { owned_ids, owned_names: names, owned: spans, shares }
 }
 
 /// Removing an accepted share from Files — not a real delete.
@@ -548,122 +637,6 @@ fn show_rename(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut V
                 }
             });
         });
-}
-
-fn show_help(ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>) {
-    let layer = egui::LayerId::new(Order::Foreground, Id::unique("shell_help"));
-    if sheet_dim(ctx, Id::unique("shell_help_dim"), layer) {
-        queue.push(A::CloseModal);
-    }
-
-    // Keep in lockstep with `ShellApp::process_keys`. Product chrome only —
-    // no Esc/⌘↩ (sheet chrome shows those), no tree keys (editor owns focus).
-    let rows = [
-        ("⌘N", "Create"),
-        ("⌘O", "Search"),
-        ("⌘,", "Settings"),
-        ("⌘/", "Shortcuts"),
-        ("⌘\\", "Toggle sidebar"),
-        ("⌥⌘U", "Toggle source"),
-    ];
-
-    Area::new(Id::unique("shell_help"))
-        .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            // Title · Md · key rows (control pitch) · Lg · Quiet dismiss.
-            // Keys use body-size type in kbd plates — Mono 12pt was too small
-            // for the primary content of this sheet.
-            sheet_panel_fit(ui, t, 360.0, |ui| {
-                if sheet_title_muted(ui, t, "Shortcuts") {
-                    queue.push(A::CloseModal);
-                }
-                ui.add(Spacer::new(Space::Md));
-                for (i, (key, label)) in rows.iter().enumerate() {
-                    if i > 0 {
-                        ui.add(Spacer::new(Space::Sm));
-                    }
-                    help_shortcut_row(ui, t, key, label);
-                }
-                ui.add(Spacer::new(Space::Lg));
-                // Single dismiss (not Cancel/Primary — help is not a decision).
-                if Button::quiet(t, "Close")
-                    .shortcut(crate::components::shortcut_esc())
-                    .max_width(crate::components::ui_width(ui))
-                    .show(ui)
-                    .clicked()
-                {
-                    queue.push(A::CloseModal);
-                }
-            });
-        });
-}
-
-/// One shortcuts row: kbd plate (left) · action label (right), control height.
-///
-/// Chord parts match button badges: Phosphor ⌘ + mono letter with
-/// `PART_GAP` (Xxs / 2pt) — not a single `⌘N` string (those glue tight).
-fn help_shortcut_row(ui: &mut egui::Ui, t: &Theme, key: &str, label: &str) {
-    let row_h = crate::components::control_height();
-    let max_w = crate::components::ui_width(ui).max(1.0);
-    let (row, _) = ui.allocate_exact_size(egui::vec2(max_w, row_h), egui::Sense::hover());
-    let ink = t.neutral_fg();
-
-    // All product help chords are ⌘ + one char (N, O, ,, /, E, R).
-    let rest = key.trim_start_matches('⌘');
-    let cmd_g = ui.painter().layout_no_wrap(
-        phosphor::COMMAND.into(),
-        crate::components::phosphor_ui_font_id(),
-        ink,
-    );
-    let letter_font = egui::FontId::new(TypeRole::Body.size(), egui::FontFamily::Monospace);
-    let letter_g = ui
-        .painter()
-        .layout_no_wrap(rest.to_owned(), letter_font, ink);
-    // Same as button kbd parts (`control::PART_GAP` / `PAD_X`).
-    let part_gap = Space::Xxs.pts();
-    let kbd_pad_x = Space::Sm.pts();
-    let cmd_w = cmd_g.size().x;
-    let cmd_h = cmd_g.size().y;
-    let letter_w = letter_g.size().x;
-    let letter_h = letter_g.size().y;
-    let content_w = cmd_w + part_gap + letter_w;
-    let kbd_w = (content_w + kbd_pad_x * 2.0).max(row_h);
-    let kbd_rect = egui::Rect::from_min_size(
-        egui::pos2(row.left(), row.center().y - row_h / 2.0),
-        egui::vec2(kbd_w, row_h),
-    );
-    ui.painter().rect(
-        kbd_rect,
-        crate::components::Radius::Control.corner(),
-        t.neutral_bg_secondary(),
-        egui::Stroke::new(crate::components::STROKE_HAIRLINE, t.neutral()),
-        egui::StrokeKind::Inside,
-    );
-    // Center the ⌘ + gap + letter block in the plate. Both parts use
-    // layout-box **mid** (⌘↩ energy) — not button mono bottom-align, which
-    // is for tiny `esc` next to a body label and sits the letter low here.
-    let mut x = kbd_rect.center().x - content_w / 2.0;
-    let cy = kbd_rect.center().y;
-    ui.painter()
-        .galley(egui::pos2(x, cy - cmd_h / 2.0), cmd_g, ink);
-    x += cmd_w + part_gap;
-    ui.painter()
-        .galley(egui::pos2(x, cy - letter_h / 2.0), letter_g, ink);
-
-    // Action name — body fg, vertically mid on the row.
-    let label_galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), TypeRole::Body.font_id(), ink);
-    let label_x = row.right() - label_galley.size().x;
-    ui.painter().galley(
-        egui::pos2(
-            label_x.max(kbd_rect.right() + Space::Sm.pts()),
-            cy - label_galley.size().y / 2.0,
-        ),
-        label_galley,
-        ink,
-    );
 }
 
 #[cfg(test)]

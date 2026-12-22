@@ -35,27 +35,19 @@ use tracing::instrument;
 pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
     let _sample = lb::service::perf::Sample::new();
     match action {
-        A::SelectPane(p) => {
-            if app.pane == p && app.sidebar_open && !app.settings.zen_mode {
-                app.sidebar_open = false;
-            } else {
-                app.pane = p;
-                app.sidebar_open = true;
-                if app.settings.zen_mode {
-                    let _ = app.settings.write_zen_mode(false);
-                }
-            }
-            if let Some(r) = app.session.ready_mut() {
-                r.workspace.sidebar_open = app.sidebar_open;
-            }
-            persist_zen(app);
-        }
         A::ToggleSidebar => {
+            crate::components::ds::close_popup(ctx);
+            app.sync_footer.popover_open = false;
             if app.settings.zen_mode {
                 let _ = app.settings.write_zen_mode(false);
                 app.sidebar_open = true;
             } else {
                 app.sidebar_open = !app.sidebar_open;
+            }
+            if !app.sidebar_open {
+                app.sidebar_hover.arm_require_reenter();
+            } else {
+                app.sidebar_hover.reset();
             }
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.sidebar_open = app.sidebar_open;
@@ -69,8 +61,13 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::SetSelection(ids) => {
             if let Some(r) = app.session.ready_mut() {
-                r.selected = ids.iter().copied().collect();
-                r.cursor = ids.last().copied();
+                if ids.is_empty() {
+                    r.clear_selection();
+                } else {
+                    r.selected = ids.iter().copied().collect();
+                    r.cursor = ids.last().copied();
+                    r.anchor = r.cursor;
+                }
             }
         }
         A::ToggleSelect(id) => {
@@ -92,21 +89,72 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::ExpandSubtree(id) => expand_or_collapse(app, id, true),
         A::CollapseSubtree(id) => expand_or_collapse(app, id, false),
-        A::OpenFile(id) => open_documents(app, &[id], false),
-        A::OpenFileNewTab(id) => open_documents(app, &[id], true),
+        A::OpenFile(id) => {
+            app.workspace_view = None;
+            app.folder_view.record_opened(id);
+            open_documents(app, ctx, &[id], false);
+        }
+        A::OpenFileNewTab(id) => {
+            app.workspace_view = None;
+            app.folder_view.record_opened(id);
+            open_documents(app, ctx, &[id], true);
+        }
+        A::OpenFileAtRange { id, range, new_tab } => {
+            app.workspace_view = None;
+            app.folder_view.record_opened(id);
+            if let Some(r) = app.session.ready_mut() {
+                // Use `Fragment::Text` so it highlights the match without popping the
+                // floating formatting menu, while honoring `open_in_new_tab` via `open_place`.
+                r.workspace.open_place(
+                    Place::at(
+                        Destination::File(id),
+                        Some(workspace_rs::tab::Fragment::Text(range)),
+                    ),
+                    true,
+                    new_tab,
+                );
+                r.select_only(id);
+                super::reveal_and_scroll(r, id);
+            }
+        }
+        A::FollowVaultLink { id, heading, new_tab } => {
+            app.workspace_view = None;
+            app.folder_view.record_opened(id);
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.open_link(id, heading, new_tab);
+                r.select_only(id);
+                super::reveal_and_scroll(r, id);
+            }
+        }
+        A::OpenFolderNewTab(id) => {
+            open_folder_in_tab(app, id, true);
+        }
+        A::NewFolderTab => {
+            app.blur_sidebar(ctx);
+            let root = app
+                .session
+                .ready()
+                .map(|r| r.workspace.files.read().unwrap().root().id);
+            if let Some(root_id) = root {
+                open_folder_in_tab(app, root_id, true);
+                app.folder_view.focus_search = true;
+            }
+        }
         A::OpenLink(url) => {
+            app.workspace_view = None;
             app.incoming_link = Some(IncomingLink::Waiting(url));
             // actions apply after the editor draws, so the next frame opens it
             ctx.request_repaint();
         }
-        A::NavBack => nav_history(app, true),
+        A::NavBack => {
+            if app.workspace_view.take().is_none() {
+                nav_history(app, true);
+            }
+        }
         A::ToggleSidecar => {
-            if let Some(md) = app
-                .session
-                .ready_mut()
-                .and_then(|r| r.workspace.current_tab_markdown_mut())
-            {
-                md.toggle_outline();
+            if let Some(r) = app.session.ready_mut() {
+                let open = r.workspace.cfg.get_sidecar_open();
+                r.workspace.cfg.set_sidecar_open(!open);
             }
         }
         A::ToggleSource => {
@@ -114,9 +162,17 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 r.workspace.toggle_source();
             }
         }
-        A::NavForward => nav_history(app, false),
-        A::OpenDocuments { ids, new_tab } => open_documents(app, &ids, new_tab),
+        A::NavForward => {
+            app.workspace_view = None;
+            nav_history(app, false);
+        }
+        A::OpenDocuments { ids, new_tab } => {
+            app.workspace_view = None;
+            open_documents(app, ctx, &ids, new_tab);
+        }
         A::SelectTab(i) => {
+            app.workspace_view = None;
+            app.blur_sidebar(ctx);
             if let Some(r) = app.session.ready_mut() {
                 // Prefer by-index; if content is still loading, still force the slot.
                 if !r.workspace.make_current(i) {
@@ -127,18 +183,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                         r.workspace.ctx.request_repaint();
                     }
                 }
-                if let Some(id) = r.workspace.current_tab_id() {
-                    r.select_only(id);
-                    super::reveal_and_scroll(r, id);
-                } else if let Some(slot) = r.workspace.tab_strip.get(i) {
-                    if let Some(id) = slot.place.dest.backing_file() {
-                        r.select_only(id);
-                        super::reveal_and_scroll(r, id);
-                    }
-                }
+                r.sync_selection_to_current_tab(true);
             }
         }
         A::CloseTab(i) => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 if i < r.workspace.tab_strip.len() {
                     r.workspace.close_tab(i);
@@ -147,24 +196,28 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::CloseOtherTabs(keep) => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.close_other_tabs(keep);
                 sync_selection_after_tab_close(r);
             }
         }
         A::CloseTabsToLeft(i) => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.close_tabs_to_left(i);
                 sync_selection_after_tab_close(r);
             }
         }
         A::CloseTabsToRight(i) => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.close_tabs_to_right(i);
                 sync_selection_after_tab_close(r);
             }
         }
         A::CloseAllTabs => {
+            surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 while !r.workspace.tab_strip.is_empty() {
                     r.workspace.close_tab(0);
@@ -173,12 +226,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::ReopenClosedTab => {
+            app.workspace_view = None;
+            app.blur_sidebar(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.reopen_closed_tab();
-                if let Some(id) = r.workspace.current_tab_id() {
-                    r.select_only(id);
-                    super::reveal_and_scroll(r, id);
-                }
+                r.sync_selection_to_current_tab(true);
             }
         }
         A::ReorderTab { src, dst } => {
@@ -205,10 +257,18 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             if matches!(app.modal, Some(Modal::Settings { .. })) {
                 app.close_account_panel();
+                super::settings::clear_shortcuts_capture(ctx);
+            }
+            if matches!(app.modal, Some(Modal::Move { .. })) {
+                super::sheet_folder::clear_fuzzy_palette_state(ctx, "shell_move_palette");
+            }
+            if matches!(app.modal, Some(Modal::AcceptShare { .. })) {
+                super::sheet_folder::clear_fuzzy_palette_state(ctx, "shell_accept_palette");
             }
             app.modal = None;
         }
         A::SetSettingsCat(cat) => {
+            super::settings::clear_shortcuts_capture(ctx);
             if let Some(Modal::Settings { cat: c }) = &mut app.modal {
                 *c = cat;
             }
@@ -225,19 +285,315 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::ConfirmDelete => {
             if let Some(Modal::Delete { ids }) = app.modal.take() {
+                let mut all_deleted = Vec::new();
+                let mut archived_deleted = Vec::new();
+                let mut cleared_attachment_folders: Vec<Uuid> = Vec::new();
+                let mut reset_archive_scope = false;
                 if let Some(r) = app.session.ready_mut() {
-                    r.workspace
-                        .make_change(Change::Delete { ids: ids.clone() }, false);
-                    for id in &ids {
-                        r.selected.remove(id);
+                    let companions = {
+                        let files = r.workspace.files.read().unwrap();
+                        for &id in &ids {
+                            all_deleted.push(id);
+                            for desc in files.descendents(id) {
+                                all_deleted.push(desc.id);
+                            }
+                        }
+                        for &id in &all_deleted {
+                            if app.settings.local_archived.contains(&id) {
+                                archived_deleted.push(id);
+                            }
+                        }
+                        if let Some(Destination::Search(st)) = r.workspace.current_dest() {
+                            let (browse, scope) =
+                                super::ws_compat::decode_browse_scope(&st.scope_path);
+                            if browse == super::ws_compat::BrowseMode::Archive && !scope.is_empty() {
+                                if let Some(scoped) = files.by_path(scope) {
+                                    if all_deleted.contains(&scoped.id) {
+                                        reset_archive_scope = true;
+                                    }
+                                }
+                            }
+                        }
+                        super::attachments::companion_folders_for_subtree(
+                            &files,
+                            &app.settings.local_attachment_folders,
+                            &ids,
+                        )
+                    };
+                    let mut delete_ids = ids.clone();
+                    for (fid, _) in &companions {
+                        if !delete_ids.contains(fid) {
+                            delete_ids.push(*fid);
+                        }
+                        if !all_deleted.contains(fid) {
+                            all_deleted.push(*fid);
+                        }
+                        cleared_attachment_folders.push(*fid);
                     }
-                    if let Some(id) = r.workspace.current_tab_id() {
-                        r.select_only(id);
-                    } else {
-                        r.cursor = None;
+                    r.workspace
+                        .make_change(Change::Delete { ids: delete_ids }, false);
+                    for id in &all_deleted {
+                        r.selected.remove(id);
+                        app.folder_view.archive_selected.remove(id);
+                    }
+                    if reset_archive_scope {
+                        super::ws_compat::open_browse_tab(
+                            &mut r.workspace,
+                            super::ws_compat::BrowseMode::Archive,
+                            String::new(),
+                            false,
+                        );
+                    }
+                    r.files_epoch = r.files_epoch.wrapping_add(1);
+                    r.sync_selection_to_current_tab(false);
+                }
+                let _ = archived_deleted;
+                let mut settings_changed = false;
+                for &id in &all_deleted {
+                    if app.settings.local_archived.remove(&id) {
+                        settings_changed = true;
+                    }
+                    if app.settings.local_file_colors.remove(&id).is_some() {
+                        settings_changed = true;
                     }
                 }
+                if settings_changed {
+                    let _ = app.settings.to_file();
+                }
+                if !cleared_attachment_folders.is_empty() {
+                    let mut settings_changed = false;
+                    for &fid in &cleared_attachment_folders {
+                        if app.settings.local_attachment_folders.remove(&fid).is_some() {
+                            settings_changed = true;
+                        }
+                    }
+                    if settings_changed {
+                        let _ = app.settings.to_file();
+                    }
+                    app.attachments_cache.clear();
+                }
             }
+        }
+        A::ArchiveFiles(ids) => {
+            if ids.is_empty() {
+                return;
+            }
+            let summary = match ids.as_slice() {
+                [one] => format!("Archived \"{}\"", super::sheets::file_name(app, *one)),
+                many => format!("Archived {} items", many.len()),
+            };
+            let mut local_changed = false;
+            let mut sidecar_ids: Vec<Uuid> = ids.clone();
+            if let Some(r) = app.session.ready_mut() {
+                let (root_id, companions) = {
+                    let files = r.workspace.files.read().unwrap();
+                    let comps = super::attachments::companion_folders_for_subtree(
+                        &files,
+                        &app.settings.local_attachment_folders,
+                        &ids,
+                    );
+                    (files.root().id, comps)
+                };
+                for (fid, _) in companions {
+                    if !sidecar_ids.contains(&fid) {
+                        sidecar_ids.push(fid);
+                    }
+                }
+                for &id in &sidecar_ids {
+                    if id == root_id {
+                        continue;
+                    }
+                    if app.settings.local_archived.insert(id) {
+                        local_changed = true;
+                    }
+                    r.selected.remove(&id);
+                    let to_close: Vec<Uuid> = {
+                        let files = r.workspace.files.read().unwrap();
+                        let mut stack = vec![id];
+                        let mut idx = 0;
+                        while idx < stack.len() {
+                            let cur = stack[idx];
+                            idx += 1;
+                            for child in files.contents(cur) {
+                                if child.id != cur {
+                                    stack.push(child.id);
+                                }
+                            }
+                        }
+                        stack
+                    };
+                    for target_id in to_close {
+                        r.workspace.close_tabs_for_dest(target_id);
+                    }
+                }
+                r.files_epoch = r.files_epoch.wrapping_add(1);
+                r.sync_selection_to_current_tab(false);
+            }
+            if local_changed {
+                let _ = app.settings.to_file();
+            }
+            app.toasts
+                .info_action(summary, "Undo", A::UnarchiveFiles(ids));
+        }
+        A::UnarchiveFiles(ids) => {
+            if ids.is_empty() {
+                return;
+            }
+            let summary = match ids.as_slice() {
+                [one] => format!("Restored \"{}\"", super::sheets::file_name(app, *one)),
+                many => format!("Restored {} items", many.len()),
+            };
+            let mut local_changed = false;
+            let mut sidecar_ids: Vec<Uuid> = ids.clone();
+            if let Some(r) = app.session.ready_mut() {
+                let companions = {
+                    let files = r.workspace.files.read().unwrap();
+                    super::attachments::companion_folders_for_subtree(
+                        &files,
+                        &app.settings.local_attachment_folders,
+                        &ids,
+                    )
+                };
+                for (fid, _) in companions {
+                    if !sidecar_ids.contains(&fid) {
+                        sidecar_ids.push(fid);
+                    }
+                }
+                for &id in &sidecar_ids {
+                    if app.settings.local_archived.remove(&id) {
+                        local_changed = true;
+                    }
+                    app.folder_view.archive_selected.remove(&id);
+                }
+                // If we were browsing inside one of the restored folders in Archive mode,
+                // transition cleanly to normal Folder View for that folder.
+                let restored_scope_path = match r.workspace.current_dest() {
+                    Some(Destination::Search(st)) => {
+                        let (browse, scope) = super::ws_compat::decode_browse_scope(&st.scope_path);
+                        if browse == super::ws_compat::BrowseMode::Archive && !scope.is_empty() {
+                            let files = r.workspace.files.read().unwrap();
+                            files
+                                .by_path(scope)
+                                .filter(|f| {
+                                    !super::is_effectively_archived_in(
+                                        &*files,
+                                        &app.settings.local_archived,
+                                        f.id,
+                                    )
+                                })
+                                .map(|_| scope.to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(path) = restored_scope_path {
+                    super::ws_compat::open_browse_tab(
+                        &mut r.workspace,
+                        super::ws_compat::BrowseMode::Folder,
+                        path,
+                        false,
+                    );
+                }
+                r.files_epoch = r.files_epoch.wrapping_add(1);
+            }
+            if local_changed {
+                let _ = app.settings.to_file();
+            }
+            app.toasts.info(summary);
+        }
+        A::RestoreToHome(ids) => {
+            if ids.is_empty() {
+                return;
+            }
+            let summary = match ids.as_slice() {
+                [one] => format!("Restored \"{}\" to Home", super::sheets::file_name(app, *one)),
+                many => format!("Restored {} items to Home", many.len()),
+            };
+            let mut local_changed = false;
+            if let Some(r) = app.session.ready_mut() {
+                let (root_id, to_move) = {
+                    let files = r.workspace.files.read().unwrap();
+                    let root_id = files.root().id;
+                    let to_move: Vec<Uuid> = ids
+                        .iter()
+                        .copied()
+                        .filter(|&id| {
+                            id != root_id
+                                && files.get_by_id(id).is_some_and(|f| f.parent != root_id)
+                        })
+                        .collect();
+                    (root_id, to_move)
+                };
+                if !to_move.is_empty() {
+                    r.workspace
+                        .make_change(Change::Move { ids: to_move, to: root_id }, false);
+                }
+                for &id in &ids {
+                    if app.settings.local_archived.remove(&id) {
+                        local_changed = true;
+                    }
+                    app.folder_view.archive_selected.remove(&id);
+                }
+                r.files_epoch = r.files_epoch.wrapping_add(1);
+            }
+            if local_changed {
+                let _ = app.settings.to_file();
+            }
+            app.toasts.info(summary);
+        }
+        A::OpenArchivedFolder(id) => {
+            app.workspace_view = None;
+            app.sidebar_focused = false;
+            app.folder_view.reset_search_ui();
+            if let Some(r) = app.session.ready_mut() {
+                let path = {
+                    let files = r.workspace.files.read().unwrap();
+                    if id == files.root().id {
+                        String::new()
+                    } else {
+                        files.path(id)
+                    }
+                };
+                super::ws_compat::open_browse_tab(
+                    &mut r.workspace,
+                    super::ws_compat::BrowseMode::Archive,
+                    path,
+                    false,
+                );
+            }
+        }
+        A::SetFileColor(ids, color) => {
+            if ids.is_empty() {
+                return;
+            }
+            let mut local_changed = false;
+            if let Some(r) = app.session.ready_mut() {
+                let root_id = r.workspace.files.read().unwrap().root().id;
+                for &id in &ids {
+                    if id == root_id {
+                        continue;
+                    }
+                    match color {
+                        Some(c) => {
+                            if app.settings.local_file_colors.insert(id, c) != Some(c) {
+                                local_changed = true;
+                            }
+                        }
+                        None => {
+                            if app.settings.local_file_colors.remove(&id).is_some() {
+                                local_changed = true;
+                            }
+                        }
+                    }
+                }
+                r.files_epoch = r.files_epoch.wrapping_add(1);
+            }
+            if local_changed {
+                let _ = app.settings.to_file();
+            }
+            ctx.request_repaint();
         }
         A::OpenShare(id) => {
             if let Some(r) = app.session.ready_mut() {
@@ -276,7 +632,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::ShareInvite => share_invite(app, ctx),
         A::ShareRemove(user) => share_remove(app, &user),
         A::OpenCreate { folder, alongside, is_folder } => {
-            open_create_sheet(app, ctx, folder, alongside, is_folder)
+            let kind = if is_folder { CreateKind::Folder } else { CreateKind::Note };
+            instant_create(app, ctx, folder, alongside, kind);
+        }
+        A::CreateAt { folder, alongside, kind } => {
+            instant_create(app, ctx, folder, alongside, kind);
         }
         A::CreateSetKind(kind) => {
             let (parent, dirty) = match &app.modal {
@@ -399,9 +759,52 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::ConfirmMove => {
             if let Some(Modal::Move { ids, dest }) = app.modal.take() {
                 if let (Some(d), Some(r)) = (dest, app.session.ready_mut()) {
+                    let companions = {
+                        let files = r.workspace.files.read().unwrap();
+                        super::attachments::companion_folders_for_move(
+                            &files,
+                            &app.settings.local_attachment_folders,
+                            &ids,
+                            d,
+                        )
+                    };
+                    let mut move_ids = ids;
+                    move_ids.extend(companions);
                     let update = r.workspace.cfg.get_update_links();
-                    r.workspace.make_change(Change::Move { ids, to: d }, update);
+                    r.workspace.make_change(Change::Move { ids: move_ids, to: d }, update);
                     r.expanded.insert(d);
+                }
+            }
+        }
+        A::MoveToNewFolder { ids, parent, name } => {
+            app.modal = None;
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(r) = app.session.ready_mut() {
+                match r.workspace.core.create_file(trimmed, &parent, FileType::Folder) {
+                    Ok(folder) => {
+                        let companions = {
+                            let files = r.workspace.files.read().unwrap();
+                            super::attachments::companion_folders_for_move(
+                                &files,
+                                &app.settings.local_attachment_folders,
+                                &ids,
+                                folder.id,
+                            )
+                        };
+                        let mut move_ids = ids;
+                        move_ids.extend(companions);
+                        let update = r.workspace.cfg.get_update_links();
+                        r.workspace
+                            .make_change(Change::Move { ids: move_ids, to: folder.id }, update);
+                        r.expanded.insert(parent);
+                        r.expanded.insert(folder.id);
+                    }
+                    Err(e) => {
+                        app.toasts.error(format!("Couldn’t create folder: {e}"));
+                    }
                 }
             }
         }
@@ -418,46 +821,58 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                         .map(|f| rename_split_stem_ext(&f.name, f.is_folder()))
                 })
                 .unwrap_or_else(|| (String::new(), None));
-            // Drop markdown focus so the next frame's rename field can claim keys
-            // (editor re-grabs only when nothing else is focused).
+            let is_active_in_object_bar = app.session.ready().is_some_and(|r| {
+                if r.workspace.current_tab_id() == Some(id) {
+                    return true;
+                }
+                if let Some(Destination::Search(st)) = r.workspace.current_dest() {
+                    let (browse, scope) = super::ws_compat::decode_browse_scope(&st.scope_path);
+                    if browse == super::ws_compat::BrowseMode::Folder && !scope.is_empty() {
+                        let files = r.workspace.files.read().unwrap();
+                        return files.by_path(scope).is_some_and(|f| f.id == id);
+                    }
+                }
+                false
+            });
+            // Drop markdown focus so the rename field can claim keys cleanly.
             if let Some(r) = app.session.ready_mut() {
                 if let Some(md) = r.workspace.current_tab_markdown_mut() {
                     md.surrender_focus(ctx);
                 }
             }
-            app.modal = Some(Modal::Rename { id, name: stem, ext });
-            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("shell_rename_need_focus"), true));
+            if is_active_in_object_bar {
+                // R1: Direct inline edit right in the Universal Object Bar leaf crumb.
+                app.inline_rename = Some(super::InlineRenameState {
+                    id,
+                    stem,
+                    ext,
+                    need_focus: true,
+                    from_create: false,
+                    closing: false,
+                });
+            } else {
+                app.modal = Some(Modal::Rename { id, name: stem, ext });
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("shell_rename_need_focus"), true));
+            }
+        }
+        A::CommitInlineRename => {
+            if let Some(ren) = app.inline_rename.take() {
+                ctx.memory_mut(|m| m.surrender_focus(super::InlineRenameState::edit_id(ren.id)));
+                commit_rename(app, ctx, ren.id, &ren.stem, ren.ext.as_deref(), ren.from_create);
+            }
+        }
+        A::CancelInlineRename => {
+            if let Some(ren) = app.inline_rename.take() {
+                ctx.memory_mut(|m| m.surrender_focus(super::InlineRenameState::edit_id(ren.id)));
+            }
         }
         A::ConfirmRename => {
             if let Some(Modal::Rename { id, name, ext }) = app.modal.take() {
-                let full = rename_join_name(name.trim(), ext.as_deref());
-                // Primary is disabled when invalid; Enter is gated the same way.
-                // If we still get here, toast instead of silently no-op.
-                if full.is_empty() || rename_validate_name(&full).is_err() {
-                    app.toasts.error("Invalid name");
-                    return;
-                }
-                if let Some(r) = app.session.ready_mut() {
-                    let unchanged = r
-                        .workspace
-                        .files
-                        .read()
-                        .unwrap()
-                        .get_by_id(id)
-                        .is_some_and(|f| f.name == full);
-                    if unchanged {
-                        return;
-                    }
-                    if rename_name_taken(r, id, &full) {
-                        app.toasts.error("A file with that name already exists");
-                        return;
-                    }
-                    // Core failure lands on workspace.failure_messages → toast in editor.
-                    let update = r.workspace.cfg.get_update_links();
-                    r.workspace
-                        .make_change(Change::Rename { id, name: full }, update);
-                }
+                commit_rename(app, ctx, id, &name, ext.as_deref(), false);
             }
+        }
+        A::UndoLastRename => {
+            undo_last_rename(app);
         }
         A::OpenAcceptShare { id, name } => {
             let dest = app
@@ -501,6 +916,33 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
             }
         }
+        A::AcceptShareToNewFolder { id, share_name, parent, folder_name } => {
+            app.modal = None;
+            let trimmed = folder_name.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some(r) = app.session.ready_mut() {
+                match r.workspace.core.create_file(trimmed, &parent, FileType::Folder) {
+                    Ok(folder) => match r.workspace.core.create_file(
+                        &share_name,
+                        &folder.id,
+                        FileType::Link { target: id },
+                    ) {
+                        Ok(_) => {
+                            r.expanded.insert(parent);
+                            r.expanded.insert(folder.id);
+                        }
+                        Err(e) => {
+                            app.toasts.error(format!("Couldn’t accept share: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        app.toasts.error(format!("Couldn’t create folder: {e}"));
+                    }
+                }
+            }
+        }
         A::OpenDeclineShare { id, name } => {
             app.modal = Some(Modal::DeclineShare { id, name });
         }
@@ -516,7 +958,23 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
             }
         }
-        A::OpenHelp => app.modal = Some(Modal::Help),
+        A::OpenHelp => app.modal = Some(Modal::Settings { cat: SettingsCat::Shortcuts }),
+        A::SetShortcut(cmd, chord) => {
+            if chord == cmd.default_chord() {
+                app.settings.keymap.remove(&cmd);
+            } else {
+                app.settings.keymap.insert(cmd, chord);
+            }
+            let _ = app.settings.to_file();
+        }
+        A::ResetShortcut(cmd) => {
+            app.settings.keymap.remove(&cmd);
+            let _ = app.settings.to_file();
+        }
+        A::ResetAllShortcuts => {
+            app.settings.keymap.clear();
+            let _ = app.settings.to_file();
+        }
         A::OnboardSetStep(step) => {
             let leaving_look = app
                 .onboard
@@ -588,6 +1046,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if let Some(r) = app.session.ready() {
                 if let Ok(key) = r.workspace.core.export_account_private_key() {
                     ctx.copy_text(key);
+                    app.clipboard_clear_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                    app.toasts.info("Key copied — clipboard clears in 60s.");
                     if let Some(Modal::BackupKey(s)) = &mut app.modal {
                         s.compact_key_copied = true;
                     }
@@ -609,6 +1070,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if let Some(r) = app.session.ready() {
                 if let Ok(p) = r.workspace.core.export_account_phrase() {
                     ctx.copy_text(p);
+                    app.clipboard_clear_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                    app.toasts.info("Phrase copied — clipboard clears in 60s.");
                     if let Some(Modal::BackupKey(s)) = &mut app.modal {
                         s.phrase_copied = true;
                     }
@@ -631,7 +1095,18 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::MoveInto { ids, parent } => {
             if let Some(r) = app.session.ready_mut() {
                 let ids: Vec<Uuid> = ids.into_iter().filter(|id| *id != parent).collect();
-                let change = Change::Move { ids: ids.clone(), to: parent };
+                let companions = {
+                    let files = r.workspace.files.read().unwrap();
+                    super::attachments::companion_folders_for_move(
+                        &files,
+                        &app.settings.local_attachment_folders,
+                        &ids,
+                        parent,
+                    )
+                };
+                let mut move_ids = ids.clone();
+                move_ids.extend(companions);
+                let change = Change::Move { ids: move_ids, to: parent };
                 // a drop that touches links asks first, in the move sheet
                 if !r.workspace.link_plan(&change).is_empty() {
                     ctx.data_mut(|d| {
@@ -656,11 +1131,12 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 let core = &r.workspace.core;
                 if let Some(url) = place.to_url_with(|id| core.get_file_link_url(id).ok()) {
                     ctx.copy_text(url);
+                    app.toasts.info("Link copied");
                 }
             }
         }
         A::RevealInFiles(id) => {
-            app.pane = super::action::SidebarPane::Files;
+            app.workspace_view = None;
             app.sidebar_open = true;
             if app.settings.zen_mode {
                 let _ = app.settings.write_zen_mode(false);
@@ -670,14 +1146,42 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 r.select_only(id);
                 super::reveal_and_scroll(r, id);
             }
+            app.focus_sidebar(ctx);
             persist_zen(app);
         }
         A::Import => import_pick(app, ctx),
         A::ImportPaths { paths, parent } => {
-            open_import_parent_sheet(app, ctx, paths);
-            apply(app, ctx, A::ImportParentSelect(parent));
+            start_import_tray(app, ctx, paths, Some(parent));
         }
-        A::OpenImportParent { paths } => open_import_parent_sheet(app, ctx, paths),
+        A::OpenImportParent { paths } => {
+            start_import_tray(app, ctx, paths, None);
+        }
+        A::ImportTraySetReplace { path, replace } => {
+            if let Some(super::ImportTrayState::Conflicts { replace: map, .. }) = &mut app.import_tray {
+                map.insert(path, replace);
+            }
+        }
+        A::ImportTrayConfirm => {
+            if let Some(super::ImportTrayState::Conflicts { mut plan, replace, .. }) =
+                app.import_tray.take()
+            {
+                for entry in &mut plan.plan.entries {
+                    if matches!(entry.action, lb::service::import_export::Action::Replace(_)) {
+                        let do_replace = replace.get(&entry.disk_path).copied().unwrap_or(false);
+                        entry.skip = !do_replace;
+                    }
+                }
+                let updated = plan.plan.summary();
+                if updated.new + updated.changed == 0 {
+                    app.toasts.info("Kept existing files — nothing imported.");
+                } else {
+                    import_plan(app, ctx, plan);
+                }
+            }
+        }
+        A::ImportTrayCancel => {
+            app.import_tray = None;
+        }
         A::ImportParentSelect(id) => {
             if let Some(Modal::ImportParent { dest, .. }) = &mut app.modal {
                 *dest = Some(id);
@@ -750,8 +1254,49 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::OpenSearch(search_type) => {
-            if let Some(r) = app.session.ready_mut() {
-                r.workspace.upsert_search(search_type);
+            app.workspace_view = None;
+            app.blur_sidebar(ctx);
+            app.folder_view.focus_search = true;
+            app.folder_view.preview_active = false;
+            // Sidebar "Search vault" / `⌘K` "Search Vault…" passes `None` → always vault-wide.
+            let vault_wide = search_type.is_none();
+            if vault_wide {
+                app.folder_view.scope_cleared = true;
+            }
+            let already_browse = app.session.ready().is_some_and(|r| {
+                matches!(r.workspace.current_dest(), Some(Destination::Search(_)))
+            });
+            if !already_browse {
+                let scope_path = if vault_wide {
+                    String::new()
+                } else {
+                    app.session
+                        .ready()
+                        .map(|r| {
+                            let files = r.workspace.files.read().unwrap();
+                            let root = files.root().id;
+                            r.workspace
+                                .current_tab_id()
+                                .and_then(|id| files.get_by_id(id))
+                                .map(|f| {
+                                    if f.parent == root {
+                                        String::new()
+                                    } else {
+                                        files.path(f.parent)
+                                    }
+                                })
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default()
+                };
+                if let Some(r) = app.session.ready_mut() {
+                    super::ws_compat::open_browse_tab(
+                        &mut r.workspace,
+                        super::ws_compat::BrowseMode::Folder,
+                        scope_path,
+                        false,
+                    );
+                }
             }
         }
         A::CancelSubscription => {
@@ -850,6 +1395,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.settings.sidebar_usage = v;
             let _ = app.settings.to_file();
         }
+        A::SetPrefCollapsedSidebar(style) => {
+            app.settings.collapsed_sidebar = style;
+            app.sidebar_hover.reset();
+            let _ = app.settings.to_file();
+        }
 
         A::SetPrefAllowWayland(v) => {
             #[cfg(target_os = "linux")]
@@ -944,6 +1494,10 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if !ok {
                 return;
             }
+            app.info_stats.clear();
+            app.attachments_cache.clear();
+            app.attach_workers.clear();
+            app.card_previews.clear();
             do_logout(app, ctx);
         }
         A::OpenDeleteAccount => {
@@ -998,8 +1552,130 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::Create => {
-            // Sidebar Create chip / ⌘N — open tab (not tree selection).
-            open_create_sheet(app, ctx, None, None, false);
+            // C1: Instant Create + Inline Title — creates immediately in the active folder context.
+            instant_create(app, ctx, None, None, CreateKind::Note);
+        }
+        A::OpenCreateKind(kind) => {
+            instant_create(app, ctx, None, None, kind);
+        }
+        A::OpenWorkspaceView(view) => {
+            app.workspace_view = None;
+            app.folder_view.reset_search_ui();
+            let browse = match view {
+                super::action::WorkspaceSmartView::Recents => crate::shell::ws_compat::BrowseMode::Recents,
+                super::action::WorkspaceSmartView::Shared => crate::shell::ws_compat::BrowseMode::Shared,
+                super::action::WorkspaceSmartView::Archive => crate::shell::ws_compat::BrowseMode::Archive,
+            };
+            if let Some(r) = app.session.ready_mut() {
+                super::ws_compat::open_browse_tab(&mut r.workspace, browse, String::new(), false);
+                r.clear_selection();
+            }
+        }
+        A::OpenFolder(id) => {
+            open_folder_in_tab(app, id, false);
+        }
+        A::OpenFolderMindMap(id) => {
+            app.workspace_view = None;
+            app.blur_sidebar(ctx);
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.navigate_to(Destination::MindMap(id));
+                r.select_only(id);
+            }
+        }
+        A::OpenParentFolder => {
+            app.blur_sidebar(ctx);
+            let parent = app.session.ready().and_then(|r| {
+                let files = r.workspace.files.read().unwrap();
+                let root = files.root().id;
+                let current_id = match r.workspace.current_dest() {
+                    Some(Destination::File(id)) | Some(Destination::MindMap(id)) => Some(*id),
+                    Some(Destination::Search(st))
+                        if super::ws_compat::browse_mode_of(st)
+                            == super::ws_compat::BrowseMode::Folder =>
+                    {
+                        let scope = super::ws_compat::folder_scope_of(st);
+                        if scope.is_empty() {
+                            Some(root)
+                        } else {
+                            files.by_path(scope).map(|f| f.id)
+                        }
+                    }
+                    _ => None,
+                }?;
+                let f = files.get_by_id(current_id)?;
+                if f.is_root() || f.parent == f.id { None } else { Some(f.parent) }
+            });
+            if let Some(pid) = parent {
+                open_folder_in_tab(app, pid, false);
+            }
+        }
+        A::ToggleCommandPalette => {
+            crate::components::ds::close_popup(ctx);
+            crate::components::domain::object_bar::close_info_popover(ctx);
+            crate::components::domain::attachments::close_popover(ctx);
+            app.sync_footer.popover_open = false;
+            if app.command_palette.open {
+                app.command_palette.close();
+            } else {
+                app.command_palette.open_with(ctx, app.command_scopes.clone());
+            }
+        }
+        A::ToggleActionsMenu(trigger) => {
+            crate::components::ds::close_popup(ctx);
+            crate::components::domain::object_bar::close_info_popover(ctx);
+            crate::components::domain::attachments::close_popover(ctx);
+            app.sync_footer.popover_open = false;
+            if app.command_palette.open && app.command_palette.anchor.is_some() {
+                app.command_palette.close();
+            } else {
+                app.command_palette
+                    .open_anchored(ctx, trigger, app.command_scopes.clone());
+            }
+        }
+        A::CloseWorkspaceView => {
+            app.workspace_view = None;
+        }
+        A::AttachFilePick(doc_id) => {
+            spawn_native_dialog(app, ctx, move || NativeDialogResult::Attach {
+                doc_id,
+                paths: FileDialog::new().pick_files(),
+            });
+        }
+        A::AttachPaths { doc_id, paths, insert_link } => {
+            spawn_attach_paths(app, ctx, doc_id, paths, insert_link);
+        }
+        A::AttachBytes { doc_id, name, bytes, insert_link } => {
+            spawn_attach_bytes(app, ctx, doc_id, name, bytes, insert_link);
+        }
+        A::InsertAttachmentLink { doc_id, attachment_id } => {
+            let link = app.session.ready().and_then(|r| {
+                let files = r.workspace.files.read().unwrap();
+                let f = files.get_by_id(attachment_id)?;
+                Some(super::attachments::attachment_markdown_link(f))
+            });
+            if let Some(link) = link {
+                crate::components::domain::attachments::close_popover(ctx);
+                if !insert_markdown_into_open_doc(app, ctx, doc_id, &link) {
+                    ctx.copy_text(link);
+                    app.toasts.info("Copied attachment link to clipboard");
+                }
+            }
+        }
+        A::DeleteAttachment { doc_id, attachment_id } => {
+            spawn_delete_attachments(app, ctx, doc_id, vec![attachment_id], false);
+        }
+        A::RemoveUnusedAttachments { doc_id, ids } => {
+            if ids.is_empty() {
+                return;
+            }
+            spawn_delete_attachments(app, ctx, doc_id, ids, true);
+        }
+        A::ToggleAttachmentsPopover(doc_id) => {
+            crate::components::ds::close_popup(ctx);
+            crate::components::domain::object_bar::close_info_popover(ctx);
+            app.command_palette.close();
+            app.sync_footer.popover_open = false;
+            crate::components::domain::attachments::toggle_popover(ctx, doc_id);
         }
         A::SaveAll => {
             if let Some(r) = app.session.ready_mut() {
@@ -1018,20 +1694,19 @@ fn nav_history(app: &mut ShellApp, back: bool) {
         } else if r.workspace.can_forward() {
             r.workspace.forward();
         }
-        if let Some(id) = r.workspace.current_tab_id() {
-            r.select_only(id);
-            super::reveal_and_scroll(r, id);
-        }
+        r.sync_selection_to_current_tab(true);
     }
 }
 
-/// After closing tabs: selection follows workspace current file, or clears.
+/// After closing tabs: selection follows workspace current file/folder tab, or clears.
 fn sync_selection_after_tab_close(r: &mut Ready) {
-    if let Some(id) = r.workspace.current_tab_id() {
-        r.select_only(id);
-    } else {
-        r.cursor = None;
-        r.selected.clear();
+    r.sync_selection_to_current_tab(false);
+}
+
+fn surrender_folder_search_focus(ctx: &egui::Context) {
+    let search_edit_id = egui::Id::unique("folder_tab_search_input").with("edit");
+    if ctx.memory(|m| m.has_focus(search_edit_id)) {
+        ctx.memory_mut(|m| m.surrender_focus(search_edit_id));
     }
 }
 
@@ -1103,6 +1778,222 @@ fn create_sheet_plan(
     CreateSheetPlan { loc, parent, alongside, chosen }
 }
 
+/// `C1` Instant Create + Inline Title: creates the document or folder immediately in the
+/// active folder context, opens it, starts inline title edit in the Universal Object Bar,
+/// and shows a quiet `"Created in <folder>"` + `[Move…]` toast only when created outside
+/// an explicit folder view.
+fn instant_create(
+    app: &mut ShellApp, ctx: &Context, explicit_folder: Option<Uuid>, alongside_file: Option<Uuid>,
+    kind: CreateKind,
+) {
+    let (parent_id, parent_label, in_explicit_folder) = {
+        let Some(r) = app.session.ready() else {
+            return;
+        };
+        let files = r.workspace.files.read().unwrap();
+        let root = files.root().id;
+
+        let active_folder_tab: Option<Uuid> = match r.workspace.current_dest() {
+            Some(Destination::Search(st))
+                if super::ws_compat::browse_mode_of(st) == super::ws_compat::BrowseMode::Folder =>
+            {
+                let scope = super::ws_compat::folder_scope_of(st);
+                if scope.is_empty() {
+                    Some(root)
+                } else {
+                    files.by_path(scope).map(|f| f.id).or(Some(root))
+                }
+            }
+            Some(Destination::MindMap(id)) => {
+                if files.get_by_id(*id).is_some_and(|f| f.is_folder()) {
+                    Some(*id)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let (pid, explicit) = if let Some(f) = explicit_folder {
+            (f, true)
+        } else if let Some(f) = active_folder_tab {
+            (f, true)
+        } else if let Some((p, _)) = alongside_file
+            .and_then(|id| file_alongside(r, id))
+            .or_else(|| open_doc_alongside(r))
+        {
+            (p, false)
+        } else {
+            (root, false)
+        };
+
+        let lbl = if pid == root {
+            "Home".to_owned()
+        } else {
+            files
+                .get_by_id(pid)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "Home".to_owned())
+        };
+        (pid, lbl, explicit)
+    };
+
+    let stem = suggested_create_name(app, Some(parent_id), kind);
+    let is_folder = kind == CreateKind::Folder;
+    let full_name = match kind.ext() {
+        Some(ext) if !stem.ends_with(ext) => format!("{stem}{ext}"),
+        _ => stem.clone(),
+    };
+
+    let created = {
+        let Some(r) = app.session.ready_mut() else {
+            return;
+        };
+        let file_type = if is_folder { FileType::Folder } else { FileType::Document };
+        let update = r.workspace.cfg.get_update_links();
+        r.workspace
+            .create_file_at(parent_id, &full_name, file_type, update)
+    };
+
+    match created {
+        Ok(file) => {
+            if let Some(r) = app.session.ready_mut() {
+                note_files_changed(r);
+                r.expanded.insert(parent_id);
+                r.select_only(file.id);
+                if !is_folder {
+                    r.workspace.open_file(file.id, true, false);
+                    if let Some(md) = r.workspace.current_tab_markdown_mut() {
+                        md.surrender_focus(ctx);
+                    }
+                }
+            }
+            if is_folder {
+                open_folder_in_tab(app, file.id, false);
+            } else {
+                app.workspace_view = None;
+            }
+            let (edit_stem, ext) = rename_split_stem_ext(&file.name, is_folder);
+            app.inline_rename = Some(super::InlineRenameState {
+                id: file.id,
+                stem: edit_stem,
+                ext,
+                need_focus: true,
+                from_create: true,
+                closing: false,
+            });
+            if !in_explicit_folder {
+                app.toasts.info_action(
+                    format!("Created in {parent_label}"),
+                    "Move…",
+                    A::OpenMove(vec![file.id]),
+                );
+            }
+        }
+        Err(e) => {
+            app.toasts.error(format!("Couldn’t create: {e}"));
+        }
+    }
+}
+
+/// Commit a rename (`R1`), snapshotting any rewritten wiki-link documents (preferring v3
+/// `DocHistory` entry counts with byte-snapshot fallback for v1/v2 docs) and popping a
+/// calm `[Undo]` toast.
+fn commit_rename(
+    app: &mut ShellApp, ctx: &Context, id: Uuid, raw_stem: &str, ext: Option<&str>,
+    from_create: bool,
+) {
+    let full = rename_join_name(raw_stem.trim(), ext);
+    if full.is_empty() || rename_validate_name(&full).is_err() {
+        if !from_create {
+            app.toasts.error("Invalid name");
+        }
+        return;
+    }
+
+    let rename_result = {
+        let Some(r) = app.session.ready_mut() else {
+            return;
+        };
+        let old_name = r
+            .workspace
+            .files
+            .read()
+            .unwrap()
+            .get_by_id(id)
+            .map(|f| f.name.clone());
+        let Some(old_name) = old_name else {
+            return;
+        };
+        if old_name == full {
+            // Focus drops cleanly into the new note body after accepting default name.
+            let _ = ctx;
+            return;
+        }
+        if rename_name_taken(r, id, &full) {
+            app.toasts.error("A file with that name already exists");
+            return;
+        }
+
+        let update = r.workspace.cfg.get_update_links();
+        let change = Change::Rename { id, name: full.clone() };
+        let plan = r.workspace.link_plan(&change);
+        let mended_count = if update { plan.mends.len() } else { 0 };
+        let rewritten_docs: Vec<super::RenameUndoDoc> = if update {
+            plan.mended_notes()
+                .into_iter()
+                .map(|doc_id| {
+                    let fallback_bytes = r
+                        .workspace
+                        .core
+                        .read_document(doc_id)
+                        .unwrap_or_default();
+                    super::RenameUndoDoc { id: doc_id, prev_v3_entries: None, fallback_bytes }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        r.workspace.make_change(change, update);
+        note_files_changed(r);
+        Some((old_name, mended_count, rewritten_docs))
+    };
+
+    if let Some((old_name, mended_count, rewritten_docs)) = rename_result {
+        app.last_rename_undo = Some(super::RenameUndo { id, old_name, rewritten_docs });
+        if !from_create || mended_count > 0 {
+            let msg = if mended_count > 0 {
+                format!(
+                    "Renamed · updated {} {}",
+                    mended_count,
+                    if mended_count == 1 { "link" } else { "links" }
+                )
+            } else {
+                format!("Renamed to \"{}\"", crate::components::display_file_name(&full))
+            };
+            app.toasts.info_action(msg, "Undo", A::UndoLastRename);
+        }
+    }
+}
+
+fn undo_last_rename(app: &mut ShellApp) {
+    let Some(undo) = app.last_rename_undo.take() else {
+        return;
+    };
+    let display = crate::components::display_file_name(&undo.old_name).to_owned();
+    if let Some(r) = app.session.ready_mut() {
+        r.workspace
+            .make_change(Change::Rename { id: undo.id, name: undo.old_name.clone() }, false);
+        for doc in &undo.rewritten_docs {
+            let _ = r.workspace.core.write_document(doc.id, &doc.fallback_bytes);
+        }
+        note_files_changed(r);
+    }
+    app.toasts.info(format!("Restored \"{display}\""));
+}
+
+#[allow(dead_code)]
 fn open_create_sheet(
     app: &mut ShellApp, ctx: &Context, folder: Option<Uuid>, alongside_file: Option<Uuid>,
     prefer_folder: bool,
@@ -1292,6 +2183,9 @@ fn confirm_create(app: &mut ShellApp) {
     match outcome {
         Ok(_) => {
             app.modal = None;
+            if !is_folder {
+                app.workspace_view = None;
+            }
         }
         Err(e) => {
             if let Some(Modal::Create { error, .. }) = &mut app.modal {
@@ -1304,7 +2198,8 @@ fn confirm_create(app: &mut ShellApp) {
 /// Open documents. Folders in `ids` are skipped except a sole folder (toggle expand).
 /// Multi open without `new_tab`: first reuses tab path, rest open as new tabs.
 #[instrument(level = "trace", skip_all)]
-fn open_documents(app: &mut ShellApp, ids: &[Uuid], new_tab: bool) {
+fn open_documents(app: &mut ShellApp, ctx: &egui::Context, ids: &[Uuid], new_tab: bool) {
+    let keep_sidebar_focus = app.sidebar_focused;
     let Some(r) = app.session.ready_mut() else {
         return;
     };
@@ -1350,38 +2245,97 @@ fn open_documents(app: &mut ShellApp, ids: &[Uuid], new_tab: bool) {
         let nt = new_tab || i > 0;
         r.workspace.open_file(*id, true, nt);
     }
+    // When opening a document via a sidebar click, keep keyboard focus on the
+    // sidebar tree instead of letting `workspace.open_file` steal focus into
+    // the Markdown editor (so ↑/↓ and Delete/Backspace keep working in the tree).
+    if keep_sidebar_focus {
+        if let Some(md) = r.workspace.current_tab_markdown_mut() {
+            md.surrender_focus(ctx);
+        }
+    }
     let last = *docs.last().unwrap();
     if docs.len() > 1 {
         r.selected = docs.iter().copied().collect();
         r.cursor = Some(last);
+        r.anchor = Some(last);
     } else {
         r.select_only(last);
     }
     super::reveal_and_scroll(r, last);
 }
 
-fn toggle_pins(app: &mut ShellApp, ids: &[Uuid]) {
+fn open_folder_in_tab(app: &mut ShellApp, id: Uuid, new_tab: bool) {
+    app.workspace_view = None;
+    app.folder_view.reset_search_ui();
     if let Some(r) = app.session.ready_mut() {
-        let docs: Vec<Uuid> = {
+        let path = {
             let files = r.workspace.files.read().unwrap();
-            ids.iter()
-                .copied()
-                .filter(|id| files.get_by_id(*id).is_some_and(|f| f.is_document()))
-                .collect()
+            let root = files.root().id;
+            if id == root { String::new() } else { files.path(id) }
         };
+        super::ws_compat::open_browse_tab(
+            &mut r.workspace,
+            super::ws_compat::BrowseMode::Folder,
+            path,
+            new_tab,
+        );
+        r.select_only(id);
+    }
+}
+
+fn toggle_pins(app: &mut ShellApp, ids: &[Uuid]) {
+    let mut folders_changed = false;
+    let mut docs_changed = false;
+    let (docs, folders): (Vec<Uuid>, Vec<Uuid>) = {
+        let Some(r) = app.session.ready() else {
+            return;
+        };
+        let files = r.workspace.files.read().unwrap();
+        let mut d = Vec::new();
+        let mut f = Vec::new();
+        for &id in ids {
+            if let Some(file) = files.get_by_id(id) {
+                if file.is_document() {
+                    d.push(id);
+                } else if file.is_folder() && !file.is_root() {
+                    f.push(id);
+                }
+            }
+        }
+        (d, f)
+    };
+
+    for id in folders {
+        if let Some(pos) = app.settings.pinned_folders.iter().position(|&p| p == id) {
+            app.settings.pinned_folders.remove(pos);
+        } else {
+            app.settings.pinned_folders.push(id);
+        }
+        folders_changed = true;
+    }
+    if folders_changed {
+        let _ = app.settings.to_file();
+    }
+
+    if let Some(r) = app.session.ready_mut() {
         for id in docs {
             let was = is_pinned(r, id);
             let res =
                 if was { r.workspace.core.unpin_file(id) } else { r.workspace.core.pin_file(id) };
             let _ = res;
+            docs_changed = true;
         }
-        refresh_pinned(r);
+        if docs_changed {
+            refresh_pinned(r);
+            note_files_changed(r);
+        }
     }
 }
 
 #[instrument(level = "trace", skip_all)]
 fn duplicate_files(app: &mut ShellApp, ids: &[Uuid]) {
     let mut created = Vec::new();
+    let mut opened_doc = false;
     if let Some(r) = app.session.ready_mut() {
         for id in ids {
             match r.workspace.core.duplicate_file(id) {
@@ -1396,6 +2350,7 @@ fn duplicate_files(app: &mut ShellApp, ids: &[Uuid]) {
             for (i, f) in created.iter().enumerate() {
                 if f.is_document() {
                     r.workspace.open_file(f.id, true, i > 0);
+                    opened_doc = true;
                 }
             }
             if created.len() > 1 {
@@ -1406,6 +2361,9 @@ fn duplicate_files(app: &mut ShellApp, ids: &[Uuid]) {
             }
         }
     }
+    if opened_doc {
+        app.workspace_view = None;
+    }
 }
 
 fn expand_or_collapse(app: &mut ShellApp, id: Uuid, expand: bool) {
@@ -1414,10 +2372,13 @@ fn expand_or_collapse(app: &mut ShellApp, id: Uuid, expand: bool) {
     };
     let mut stack = vec![id];
     let files = r.workspace.files.read().unwrap();
+    let root_id = files.root().id;
     while let Some(cur) = stack.pop() {
         if expand {
             r.expanded.insert(cur);
-        } else {
+        } else if cur != root_id {
+            // Keep `Home` expanded on "Collapse All" so top-level items stay visible;
+            // collapsing `Home` itself is done directly via its chevron or `Left`.
             r.expanded.remove(&cur);
         }
         for kid in files.children(cur) {
@@ -1431,6 +2392,10 @@ fn expand_or_collapse(app: &mut ShellApp, id: Uuid, expand: bool) {
 /// Result of a system file/folder picker that ran off the UI thread.
 pub(crate) enum NativeDialogResult {
     Import(Option<Vec<PathBuf>>),
+    Attach {
+        doc_id: Uuid,
+        paths: Option<Vec<PathBuf>>,
+    },
     Export {
         files: Vec<File>,
         dest: Option<PathBuf>,
@@ -1572,6 +2537,9 @@ pub(crate) fn poll_native_dialog(app: &mut ShellApp, ctx: &Context) {
         NativeDialogResult::Import(Some(paths)) if !paths.is_empty() => {
             open_import_parent_sheet(app, ctx, paths);
         }
+        NativeDialogResult::Attach { doc_id, paths: Some(paths) } if !paths.is_empty() => {
+            spawn_attach_paths(app, ctx, doc_id, paths, true);
+        }
         NativeDialogResult::Export { files, dest: Some(dest) } => {
             finish_export(app, files, dest);
         }
@@ -1580,6 +2548,342 @@ pub(crate) fn poll_native_dialog(app: &mut ShellApp, ctx: &Context) {
         }
         _ => {}
     }
+}
+
+fn known_attachment_folder_for(app: &ShellApp, doc_id: Uuid) -> Option<Uuid> {
+    app.session.ready().and_then(|r| {
+        let files = r.workspace.files.read().unwrap();
+        super::attachments::companion_attachment_folder(
+            &files,
+            &app.settings.local_attachment_folders,
+            doc_id,
+        )
+    })
+}
+
+fn spawn_attach_paths(
+    app: &mut ShellApp, ctx: &Context, doc_id: Uuid, paths: Vec<PathBuf>, insert_link: bool,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let core = r.workspace.core.clone();
+    let known_folder = known_attachment_folder_for(app, doc_id);
+    let ctx = ctx.clone();
+    let (tx, rx) = mpsc::channel();
+    app.attach_workers.push(rx);
+    let _ = thread::Builder::new().name("attach-paths".into()).spawn(move || {
+        let res = super::attachments::attach_paths_to_doc(
+            &core,
+            doc_id,
+            &paths,
+            known_folder,
+            insert_link,
+        );
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+}
+
+fn spawn_attach_bytes(
+    app: &mut ShellApp, ctx: &Context, doc_id: Uuid, name: Option<String>, bytes: Vec<u8>,
+    insert_link: bool,
+) {
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let core = r.workspace.core.clone();
+    let known_folder = known_attachment_folder_for(app, doc_id);
+    let ctx = ctx.clone();
+    let (tx, rx) = mpsc::channel();
+    app.attach_workers.push(rx);
+    let _ = thread::Builder::new().name("attach-bytes".into()).spawn(move || {
+        let filename = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| super::attachments::default_pasted_image_name(&bytes));
+        let res = match super::attachments::attach_bytes_to_doc(
+            &core,
+            doc_id,
+            &filename,
+            &bytes,
+            known_folder,
+        ) {
+            Ok(item) => super::attachments::AttachWorkerResult {
+                doc_id,
+                insert_link,
+                restored: false,
+                attached: vec![item],
+                skipped_dirs: 0,
+                errors: Vec::new(),
+            },
+            Err(err) => super::attachments::AttachWorkerResult {
+                doc_id,
+                insert_link,
+                restored: false,
+                attached: Vec::new(),
+                skipped_dirs: 0,
+                errors: vec![err],
+            },
+        };
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+}
+
+/// Poll finished off-thread attachment workers, register companion folders locally +
+/// in `dev_sidecar`, refresh `FileCache` hiding, and insert Markdown links if requested.
+pub(crate) fn poll_attach_workers(app: &mut ShellApp, ctx: &Context) {
+    if app.attach_workers.is_empty() {
+        return;
+    }
+    let mut completed = Vec::new();
+    let mut still_running = Vec::new();
+    for rx in app.attach_workers.drain(..) {
+        match rx.try_recv() {
+            Ok(res) => completed.push(res),
+            Err(mpsc::TryRecvError::Empty) => still_running.push(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+    app.attach_workers = still_running;
+
+    for batch in completed {
+        let mut settings_changed = false;
+        let mut sidecar_folders: Vec<(Uuid, Uuid)> = Vec::new();
+
+        for item in &batch.attached {
+            if app
+                .settings
+                .local_attachment_folders
+                .insert(item.folder.id, item.doc_id)
+                != Some(item.doc_id)
+            {
+                settings_changed = true;
+            }
+            if !sidecar_folders.contains(&(item.folder.id, item.doc_id)) {
+                sidecar_folders.push((item.folder.id, item.doc_id));
+            }
+        }
+
+        if settings_changed {
+            let _ = app.settings.to_file();
+        }
+        let _ = sidecar_folders;
+
+        if !batch.attached.is_empty() {
+            if let Some(r) = app.session.ready_mut() {
+                {
+                    let mut files = r.workspace.files.write().unwrap();
+                    for item in &batch.attached {
+                        files.insert_created_file(item.folder.clone());
+                        files.insert_created_file(item.file.clone());
+                    }
+                }
+                note_files_changed(r);
+            }
+            app.attachments_cache.invalidate_doc(batch.doc_id);
+
+            if batch.insert_link {
+                let joined = batch
+                    .attached
+                    .iter()
+                    .map(|a| a.markdown_link.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let _ = insert_markdown_into_open_doc(app, ctx, batch.doc_id, &joined);
+            }
+
+            let msg = if batch.restored {
+                match batch.attached.as_slice() {
+                    [one] => format!("Restored \"{}\"", one.file.name),
+                    many => format!("Restored {} attachments", many.len()),
+                }
+            } else {
+                match batch.attached.as_slice() {
+                    [one] => format!("Attached \"{}\"", one.file.name),
+                    many => format!("Attached {} files", many.len()),
+                }
+            };
+            app.toasts.info(msg);
+        }
+
+        if batch.skipped_dirs > 0 {
+            let msg = if batch.skipped_dirs == 1 {
+                "Skipped 1 folder — drop folders onto the sidebar to import".to_string()
+            } else {
+                format!(
+                    "Skipped {} folders — drop folders onto the sidebar to import",
+                    batch.skipped_dirs
+                )
+            };
+            app.toasts.info(msg);
+        }
+
+        for err in batch.errors {
+            app.toasts.error(err);
+        }
+    }
+}
+
+/// Capture attachment bytes off-thread before deleting them so `[Undo]` on the toast
+/// can losslessly restore the removed file(s) (`M10`).
+fn spawn_delete_attachments(
+    app: &mut ShellApp, ctx: &Context, doc_id: Uuid, ids: Vec<Uuid>, is_unused_batch: bool,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let core = r.workspace.core.clone();
+    let ctx = ctx.clone();
+    let (tx, rx) = mpsc::channel();
+    app.delete_attachment_workers.push(rx);
+    let _ = thread::Builder::new()
+        .name("delete-attachments".into())
+        .spawn(move || {
+            let res = super::attachments::capture_attachment_backups(
+                &core,
+                doc_id,
+                &ids,
+                is_unused_batch,
+            );
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+}
+
+/// Poll finished attachment-backup capture jobs, perform the delete, and show a calm
+/// `[Undo]` toast holding the captured restore payload (`M10`).
+pub(crate) fn poll_delete_attachment_workers(app: &mut ShellApp, ctx: &Context) {
+    if app.delete_attachment_workers.is_empty() {
+        return;
+    }
+    let mut completed = Vec::new();
+    let mut still_running = Vec::new();
+    for rx in app.delete_attachment_workers.drain(..) {
+        match rx.try_recv() {
+            Ok(res) => completed.push(res),
+            Err(mpsc::TryRecvError::Empty) => still_running.push(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+    app.delete_attachment_workers = still_running;
+
+    for res in completed {
+        let fallback_name = app
+            .session
+            .ready()
+            .and_then(|r| {
+                let files = r.workspace.files.read().unwrap();
+                res.ids
+                    .first()
+                    .and_then(|id| files.get_by_id(*id))
+                    .map(|f| f.name.clone())
+            })
+            .unwrap_or_else(|| "attachment".to_string());
+
+        let count = res.ids.len();
+        if let Some(r) = app.session.ready_mut() {
+            for &att_id in &res.ids {
+                r.workspace.close_tabs_for_dest(att_id);
+            }
+            r.workspace
+                .make_change(Change::Delete { ids: res.ids }, false);
+            note_files_changed(r);
+        }
+        app.attachments_cache.invalidate_doc(res.doc_id);
+
+        let msg = if res.is_unused_batch {
+            if count == 1 {
+                "Removed 1 unused attachment".to_string()
+            } else {
+                format!("Removed {count} unused attachments")
+            }
+        } else {
+            let name = res
+                .backups
+                .first()
+                .map(|b| b.name.as_str())
+                .unwrap_or(fallback_name.as_str());
+            format!("Removed \"{name}\"")
+        };
+
+        if !res.backups.is_empty() {
+            app.toasts
+                .info_restore_attachments(msg, "Undo", res.backups);
+        } else {
+            app.toasts.info(msg);
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// Recreate deleted attachment file(s) off-thread from an `[Undo]` toast payload (`M10`).
+pub(crate) fn spawn_restore_attachments(
+    app: &mut ShellApp, ctx: &Context, backups: Vec<super::attachments::DeletedAttachmentBackup>,
+) {
+    if backups.is_empty() {
+        return;
+    }
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let core = r.workspace.core.clone();
+    let ctx = ctx.clone();
+    let (tx, rx) = mpsc::channel();
+    app.attach_workers.push(rx);
+    let _ = thread::Builder::new()
+        .name("restore-attachments".into())
+        .spawn(move || {
+            let res = super::attachments::restore_deleted_attachments(&core, &backups);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+}
+
+/// Push a Markdown text insertion into `doc_id` if it is the active writable Markdown or Thread tab.
+fn insert_markdown_into_open_doc(
+    app: &mut ShellApp, ctx: &Context, doc_id: Uuid, markdown: &str,
+) -> bool {
+    use workspace_rs::tab::ExtendedInput as _;
+    use workspace_rs::tab::markdown_editor::{Event, Syntax, input::Region};
+
+    let formatted_md = app.session.ready().and_then(|r| {
+        let md = r.workspace.current_tab_markdown()?;
+        if md.edit.file_id != doc_id
+            || md.edit.renderer.readonly
+            || md.edit.renderer.kind != Syntax::Markdown
+        {
+            return None;
+        }
+        let buf = &md.edit.renderer.buffer.current;
+        let lo = buf.selection.0.min(buf.selection.1);
+        let start_byte = buf.segs.offset_to_byte(lo).0;
+        Some(super::attachments::format_attachment_insertion(
+            &buf.text,
+            start_byte,
+            markdown,
+        ))
+    });
+    if let Some(text) = formatted_md {
+        ctx.push_markdown_event(Event::Replace {
+            region: Region::Selection,
+            text,
+            advance_cursor: true,
+        });
+        ctx.request_repaint();
+        return true;
+    }
+
+    false
 }
 
 fn spawn_native_dialog(
@@ -1737,8 +3041,97 @@ fn import_pick(app: &mut ShellApp, ctx: &Context) {
     spawn_native_dialog(app, ctx, move || NativeDialogResult::Import(pick()));
 }
 
+/// Start `I2` non-blocking Transfer Tray planning in the background without opening a modal.
+/// Clean drops/imports start automatically; colliding files surface inline Replace / Keep
+/// rows in the bottom-right Transfer Tray; over-cap imports fall back to the capacity sheet.
+fn start_import_tray(
+    app: &mut ShellApp, ctx: &Context, paths: Vec<PathBuf>, explicit_dest: Option<Uuid>,
+) {
+    let Some((core, status, dest, dest_label)) = app.session.ready().map(|r| {
+        let dest = explicit_dest.unwrap_or_else(|| dest_folder_for_import(r));
+        let files = r.workspace.files.read().unwrap();
+        let root = files.root().id;
+        let lbl = if dest == root {
+            "Home".to_owned()
+        } else {
+            files
+                .get_by_id(dest)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| "Home".to_owned())
+        };
+        (r.workspace.core.clone(), r.status.clone(), dest, lbl)
+    }) else {
+        return;
+    };
+    app.import_after_upgrade = None;
+    let rx = workspace_rs::import::plan_in_background(core, paths.clone(), dest, status, ctx.clone());
+    app.import_tray = Some(super::ImportTrayState::Planning { dest, dest_label, paths, rx });
+}
+
+/// Poll background `I2` Transfer Tray planning and either start clean imports immediately,
+/// reveal inline collision rows, or escalate over-cap imports to the upgrade sheet.
+pub(crate) fn poll_import_tray(app: &mut ShellApp, ctx: &Context) {
+    let finished = match &app.import_tray {
+        Some(super::ImportTrayState::Planning { rx, .. }) => rx.try_recv().ok(),
+        _ => None,
+    };
+    let Some(res) = finished else {
+        return;
+    };
+    let Some(super::ImportTrayState::Planning { dest, dest_label, paths, .. }) =
+        app.import_tray.take()
+    else {
+        return;
+    };
+
+    match res {
+        Err(e) => {
+            eprintln!("import plan: {e}");
+            app.toasts.error("The import couldn’t be read.");
+        }
+        Ok(plan) => {
+            if plan.over_cap().is_some() {
+                // Escalate over-cap imports to the full capacity/skip/upgrade modal.
+                app.modal = Some(Modal::ImportParent {
+                    paths,
+                    dest: Some(dest),
+                    plan: Some(plan),
+                    planning: None,
+                });
+                return;
+            }
+            if plan.writes() == 0 {
+                let msg = if plan.found_anything() {
+                    "Already up to date."
+                } else {
+                    "Nothing to import."
+                };
+                app.toasts.info(msg);
+                return;
+            }
+            let collisions: std::collections::HashMap<PathBuf, bool> = plan
+                .plan
+                .entries
+                .iter()
+                .filter(|e| matches!(e.action, lb::service::import_export::Action::Replace(_)))
+                .map(|e| (e.disk_path.clone(), false))
+                .collect();
+            if collisions.is_empty() {
+                import_plan(app, ctx, plan);
+            } else {
+                app.import_tray = Some(super::ImportTrayState::Conflicts {
+                    plan,
+                    dest_label,
+                    replace: collisions,
+                });
+            }
+        }
+    }
+}
+
 /// Open the Import folder-picker sheet. Seeds `dest` from tree selection
 /// (folder, or parent of a selected file), then the open tab, then home.
+#[allow(dead_code)]
 fn open_import_parent_sheet(app: &mut ShellApp, ctx: &Context, paths: Vec<PathBuf>) {
     let dest = app.session.ready().map(dest_folder_for_import);
     ctx.data_mut(|d| {

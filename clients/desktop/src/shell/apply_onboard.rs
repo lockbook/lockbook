@@ -296,6 +296,7 @@ pub(crate) fn poll_onboard_worker(app: &mut ShellApp, ctx: &Context) {
                 app.lb_rx = None;
                 app.recents_cache = Default::default();
                 app.shared_cache = Default::default();
+                app.info_stats.clear();
                 let ready = session::Ready::new(core, files, ctx, sub_info);
                 let mut nudges = Nudges::load(&ready);
                 nudges.created();
@@ -348,6 +349,7 @@ pub(crate) fn poll_onboard_worker(app: &mut ShellApp, ctx: &Context) {
                 app.lb_rx = None;
                 app.recents_cache = Default::default();
                 app.shared_cache = Default::default();
+                app.info_stats.clear();
                 // Sign in lands on the empty landing page ("No file open") for privacy,
                 // with no backup nudge (never calls `nudges.created`).
                 let ready = session::Ready::new(core, files, ctx, sub_info);

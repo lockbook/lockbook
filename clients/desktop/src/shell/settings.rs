@@ -17,18 +17,24 @@
 //!           sections: Lg between groups
 //! ```
 
+use crate::components::ds::{
+    DesktopDs,
+    kit::color::Hue,
+    kit::controls::{Ctl, Swatch, swatch_group},
+    kit::scroll::{Edge, Extent, ScrollView},
+    kit::text::{Weight, paint_on_baseline, prepare_custom},
+};
 use crate::components::{
-    Button, FixedPadContent, NavItem, Radius, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeFamily,
+    Button, FixedPadContent, NavItem, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeFamily,
     TypeRole, control_height, form_group, form_picker, form_row, form_segmented, form_toggle,
     form_toggle_detail, form_value, icon_button, phosphor, section_label, sheet_dim, theme_family,
-    ui_width, with_h_pad, with_overlay_scroll,
+    ui_width, with_h_pad,
 };
 use egui::{
-    Align, Area, CornerRadius, Id, Label, Layout, Order, Pos2, Rect, ScrollArea, Sense, Stroke,
-    TextWrapMode, Ui, UiBuilder, vec2,
+    Align, Area, CornerRadius, Id, Label, Layout, Order, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, TextWrapMode, Ui, UiBuilder, vec2,
 };
 
-use workspace_rs::style::swatches::swatches;
 use workspace_rs::theme::palette_v2::Palette;
 
 use super::ShellApp;
@@ -125,6 +131,13 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
         first_nav: None,
     };
 
+    let ds = DesktopDs::resolve(ctx);
+    let el = ds.el();
+    let plate_radius = el.corner.surface_radius();
+    let plate_corners = CornerRadius::same(plate_radius.round() as u8);
+    let rail_fill = ds.sidebar_fill();
+    let canvas_fill = ds.cs.neutral.app_bg();
+
     Area::new(Id::unique("shell_settings"))
         .order(Order::Foreground)
         // Pivot = top-left; we already did the center/clamp math.
@@ -134,13 +147,10 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
                 ui.allocate_exact_size(vec2(settings_w, settings_h), Sense::hover());
             readout.plate = plate_rect;
 
-            crate::components::paint_plate_shadow(
-                ui,
-                plate_rect,
-                Radius::Surface.corner(),
-                t.neutral_bg_secondary(),
-                crate::components::overlay_shadow(t),
-            );
+            ui.painter()
+                .add(el.surface.overlay_shadow_shape(plate_rect, plate_radius, &ds.cs));
+            ui.painter()
+                .rect_filled(plate_rect, plate_corners, rail_fill);
 
             let header_h = header_band_h().min(settings_h * 0.45).max(1.0);
             let header_rect = Rect::from_min_size(plate_rect.min, vec2(settings_w, header_h));
@@ -189,15 +199,24 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
                     vec2((settings_w - p * 2.0).max(1.0), row_h),
                 );
                 // Title left, close right — no horizontal Center residual.
-                let title_g = ui.painter().layout_no_wrap(
-                    "Settings".into(),
-                    TypeRole::Heading.font_id(),
-                    t.neutral_fg_secondary(),
+                let (t_sh, t_m) = prepare_custom(
+                    ui.ctx(),
+                    "Settings",
+                    14.0,
+                    18.0,
+                    Weight::Strong,
+                    ds.cs.neutral.text_low(),
+                    (mid.width() - 40.0).max(40.0),
+                    1,
+                    false,
+                    false,
                 );
-                ui.painter().galley(
-                    Pos2::new(mid.left(), mid.center().y - title_g.size().y / 2.0),
-                    title_g,
-                    t.neutral_fg_secondary(),
+                paint_on_baseline(
+                    ui.painter(),
+                    t_sh,
+                    t_m,
+                    mid.left() + 4.0,
+                    mid.center().y + t_m.ascender_h * 0.5,
                 );
                 let close_sz = control_height();
                 let close_r = Rect::from_min_size(
@@ -209,9 +228,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
                     close_r,
                     Layout::top_down(Align::Center),
                     |ui| {
-                        if icon_button(ui, t, phosphor::X, false, t.neutral_bg_secondary())
-                            .clicked()
-                        {
+                        if icon_button(ui, t, phosphor::X, false, rail_fill).clicked() {
                             queue.push(A::CloseModal);
                         }
                     },
@@ -221,7 +238,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
             // ── Body: rail + content (exact rects) ─────────────────────────
             let body_h = body_rect.height().max(1.0);
             let body_w = body_rect.width().max(1.0);
-            let r = Radius::Surface.pts();
+            let r = plate_radius.round() as u8;
             let rail_radius = CornerRadius { nw: 0, ne: 0, sw: r, se: 0 };
             let content_radius = CornerRadius { nw: 0, ne: 0, sw: 0, se: r };
 
@@ -233,10 +250,9 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
             readout.rail = rail_rect;
             readout.content = content_rect;
 
+            ui.painter().rect_filled(rail_rect, rail_radius, rail_fill);
             ui.painter()
-                .rect_filled(rail_rect, rail_radius, t.neutral_bg_secondary());
-            ui.painter()
-                .rect_filled(content_rect, content_radius, t.neutral_bg());
+                .rect_filled(content_rect, content_radius, canvas_fill);
 
             // ── Rail: Spacer Sm · with_h_pad(Sm) content-driven nav stack
             ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
@@ -263,7 +279,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
             });
 
             // Scroll content is clipped *inside* the L-hairlines so glyphs don’t
-            // paint over the stroke (bleed stayed in the plate but looked wrong).
+            // paint over the stroke.
             let hair = STROKE_HAIRLINE;
             let scroll_slot = Rect::from_min_max(
                 Pos2::new(content_rect.left() + hair, content_rect.top() + hair),
@@ -273,59 +289,71 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
             ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
                 ui.set_clip_rect(scroll_slot.intersect(ui.clip_rect()));
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                let scroll_id = Id::unique("settings_body_scroll");
-                with_overlay_scroll(ui, scroll_id, |ui| {
-                    // Parent owns body_h (plate geometry) — never available_height.
-                    let scroll_h = scroll_slot.height().max(1.0);
-                    let out = ScrollArea::vertical()
-                        .id_salt("settings_body")
-                        .max_height(scroll_h)
-                        .min_scrolled_height(scroll_h)
-                        .auto_shrink([false, false])
-                        .show_viewport(ui, |ui, viewport| {
-                            let content_min = ui.max_rect().min;
-                            let view_screen = Rect::from_min_size(
-                                content_min + viewport.min.to_vec2(),
-                                viewport.size(),
+                let scroll_h = scroll_slot.height().max(1.0);
+                ScrollView::vertical(&ds.cs, el, Id::unique(("settings_body_scroll", cat.title())))
+                    .extent(Extent::Fixed(scroll_h))
+                    .cross(content_w)
+                    .ground(canvas_fill)
+                    .edges(Edge::ChromeRuled, Edge::Open)
+                    .show(ui, |ui, _| {
+                        ui.set_width(content_w);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        crate::components::with_pad_fit(ui, Space::Lg, |ui| {
+                            let h_w = ui_width(ui).max(40.0);
+                            let (h_sh, h_m) = prepare_custom(
+                                ui.ctx(),
+                                cat.title(),
+                                18.0,
+                                24.0,
+                                Weight::Strong,
+                                ds.cs.neutral.text_high(),
+                                h_w,
+                                1,
+                                false,
+                                false,
                             );
-                            // Intersect with inset slot (not full content_rect).
-                            ui.set_clip_rect(view_screen.intersect(scroll_slot));
-                            ui.set_min_width(content_w);
-                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                            crate::components::with_pad_fit(ui, Space::Lg, |ui| {
-                                let heading = ui.label(
-                                    TypeRole::Heading
-                                        .rich(cat.title())
-                                        .strong()
-                                        .color(t.neutral_fg()),
-                                );
-                                readout.page_heading = Some(heading.rect);
-                                ui.add(Spacer::new(Space::Md));
-                                match cat {
-                                    SettingsCat::Account => {
-                                        super::settings_account::page_account(app, ui, t, queue)
-                                    }
-                                    SettingsCat::Storage => {
-                                        super::settings_storage::page_storage(app, ui, t, queue)
-                                    }
-                                    SettingsCat::App => page_app(app, ui, t, queue),
-                                    SettingsCat::Editor => page_editor(app, ui, t, queue),
-                                    SettingsCat::Debug => page_debug(app, ui, t, queue),
+                            let (h_rect, _) =
+                                ui.allocate_exact_size(vec2(h_w, 24.0), Sense::hover());
+                            paint_on_baseline(
+                                ui.painter(),
+                                h_sh,
+                                h_m,
+                                h_rect.left(),
+                                h_rect.center().y + h_m.ascender_h * 0.5,
+                            );
+                            readout.page_heading = Some(h_rect);
+                            ui.add(Spacer::new(Space::Md));
+                            match cat {
+                                SettingsCat::Account => {
+                                    super::settings_account::page_account(app, ui, t, queue)
                                 }
-                            });
+                                SettingsCat::Storage => {
+                                    super::settings_storage::page_storage(app, ui, t, queue)
+                                }
+                                SettingsCat::App => page_app(app, ui, t, queue),
+                                SettingsCat::Editor => page_editor(app, ui, t, queue),
+                                SettingsCat::Shortcuts => page_shortcuts(app, ui, t, queue),
+                                SettingsCat::Debug => page_debug(app, ui, t, queue),
+                            }
                         });
-                    ((), out.state.clamped_offset().y, out.id)
-                });
+                    });
             });
 
-            // Hairlines last so scroll content cannot cover them (paint order).
-            // Top: content column only (header↔rail stay continuous secondary).
-            // Left: full content height at the rail join.
-            let edge = Stroke::new(STROKE_HAIRLINE, t.neutral());
+            // Hairlines + outer DS overlay border last so scroll content cannot cover them.
+            let edge = Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle());
             let top_y = content_rect.top() + STROKE_HAIRLINE * 0.5;
             let left_x = content_rect.left() + STROKE_HAIRLINE * 0.5;
             ui.painter().hline(content_rect.x_range(), top_y, edge);
             ui.painter().vline(left_x, content_rect.y_range(), edge);
+            let outer_stroke = el.overlay_stroke(&ds.cs);
+            if outer_stroke != Stroke::NONE {
+                ui.painter().rect_stroke(
+                    plate_rect,
+                    plate_corners,
+                    outer_stroke,
+                    StrokeKind::Inside,
+                );
+            }
         });
 
     ctx.data_mut(|d| d.insert_temp(layout_readout_id(), readout));
@@ -363,7 +391,8 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
                 queue.push(A::PreviewThemeFamily((want != saved).then_some(want)));
             }
         }
-        const HUES: [Palette; 6] = [
+        const ACCENTS: [Palette; 7] = [
+            Palette::Black,
             Palette::Red,
             Palette::Yellow,
             Palette::Green,
@@ -371,13 +400,29 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             Palette::Blue,
             Palette::Magenta,
         ];
-        let colors = HUES.map(|p| t.fg().get_color(p));
-        let mut hue = HUES.iter().position(|&p| p == t.accent_hue);
+        let ds = DesktopDs::resolve(ui.ctx());
+        let ctl = Ctl::new(&ds.cs, ds.btn, ds.input, ds.controls).on_card();
+        let sw_list: [Swatch; 7] = ACCENTS.map(|p| {
+            let sc = match p {
+                Palette::Black | Palette::White => ds.cs.ink_accent,
+                other => ds.cs.scale(Hue::from_palette(other)),
+            };
+            Swatch { solid: sc.solid(), on_solid: sc.on_solid, tint: sc.ui_bg(), ink: sc.text_low() }
+        });
+        let cur_palette = match t.accent_hue {
+            Palette::White => Palette::Black,
+            other => other,
+        };
+        let mut hue = ACCENTS.iter().position(|&p| p == cur_palette).unwrap_or(5);
         form_row(ui, t, "Accent", |ui| {
-            if swatches(ui, t, &colors, &mut hue).changed() {
-                if let Some(i) = hue {
-                    queue.push(A::SetThemeAccent(HUES[i]));
-                }
+            if swatch_group(
+                ui,
+                &ctl,
+                ui.make_persistent_id("settings_accent_swatches"),
+                &sw_list,
+                &mut hue,
+            ) {
+                queue.push(A::SetThemeAccent(ACCENTS[hue]));
             }
         });
         if let Some(family) = text_font_picker(ui, t, &app.settings.text_font) {
@@ -412,6 +457,20 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
     ui.add(Spacer::new(Space::Lg));
     section_label(ui, t, "Window");
     form_group(ui, t, |ui| {
+        let mut collapsed_idx = match app.settings.collapsed_sidebar {
+            crate::settings::CollapsedSidebarStyle::IconRail => 0,
+            crate::settings::CollapsedSidebarStyle::Hidden => 1,
+        };
+        if form_segmented(ui, t, "Collapsed sidebar", &["Icon rail", "Hidden"], &mut collapsed_idx)
+            .changed()
+        {
+            let style = if collapsed_idx == 0 {
+                crate::settings::CollapsedSidebarStyle::IconRail
+            } else {
+                crate::settings::CollapsedSidebarStyle::Hidden
+            };
+            queue.push(A::SetPrefCollapsedSidebar(style));
+        }
         let mut usage = app.settings.sidebar_usage;
         if form_toggle(ui, t, "Show usage in sidebar", &mut usage).changed() {
             queue.push(A::SetPrefSidebarUsage(usage));
@@ -688,34 +747,246 @@ fn page_debug(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
     if app.debug_info_revealed {
         if let Some(dump) = dump {
             ui.add(Spacer::new(Space::Sm));
-            // Elevated surface + Outside hairline. Natural height (newlines);
-            // horizontal scroll for long lines — outer settings body scrolls
-            // vertically (no nested vertical / fixed 320 box that overflowed).
-            crate::components::plate_content_shadow(
-                ui,
-                t.neutral_bg_secondary(),
-                crate::components::pin_shadow(t),
-                Radius::Control.corner(),
-                |ui| {
+            let ds = DesktopDs::resolve(ui.ctx());
+            let el = ds.el();
+            let radius = el.corner.surface_radius();
+            let corners = CornerRadius::same(radius.round() as u8);
+            let fill = ds.cs.neutral.subtle_bg();
+            let bg_idx = ui.painter().add(Shape::Noop);
+            let resp = egui::Frame::new()
+                .fill(egui::Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::ZERO)
+                .show(ui, |ui| {
                     ui.set_width(ui_width(ui).max(1.0));
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                     crate::components::with_pad_fit(ui, Space::Sm, |ui| {
                         let mid_w = crate::components::ui_width(ui).max(1.0);
-                        ScrollArea::horizontal()
-                            .id_salt("settings_debug_dump")
-                            .max_width(mid_w)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                        ScrollView::horizontal(&ds.cs, el, Id::unique("settings_debug_dump"))
+                            .extent(Extent::Fixed(mid_w))
+                            .ground(fill)
+                            .edges(Edge::Open, Edge::Open)
+                            .tail(false)
+                            .show(ui, |ui, _| {
                                 ui.add(
-                                    Label::new(TypeRole::Mono.rich(dump).color(t.neutral_fg()))
-                                        .wrap_mode(TextWrapMode::Extend),
+                                    Label::new(
+                                        TypeRole::Mono
+                                            .rich(dump)
+                                            .color(ds.cs.neutral.text_high()),
+                                    )
+                                    .wrap_mode(TextWrapMode::Extend),
                                 );
                             });
                     });
-                },
+                })
+                .response;
+            let r = resp.rect;
+            ui.painter().set(
+                bg_idx,
+                Shape::Vec(vec![
+                    Shape::rect_filled(r, corners, fill),
+                    Shape::rect_stroke(
+                        r,
+                        corners,
+                        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+                        StrokeKind::Inside,
+                    ),
+                ]),
             );
         }
     }
+}
+
+fn shortcuts_capture_key() -> Id {
+    Id::unique("settings_shortcuts_capturing")
+}
+
+fn shortcuts_filter_key() -> Id {
+    Id::unique("settings_shortcuts_filter")
+}
+
+/// True while Settings → Shortcuts is capturing a new key chord (Esc cancels capture, not modal).
+pub(crate) fn shortcuts_capturing(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<Option<super::commands::CommandId>>(shortcuts_capture_key())
+            .flatten()
+            .is_some()
+    })
+}
+
+/// Cancel an in-progress shortcut capture (e.g. when closing Settings).
+pub(crate) fn clear_shortcuts_capture(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.insert_temp::<Option<super::commands::CommandId>>(shortcuts_capture_key(), None);
+    });
+}
+
+/// Searchable, customizable keymap (`K1` — replaces static Help modal).
+fn page_shortcuts(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>) {
+    use super::commands::{CommandId, KeyChord, Keymap};
+    use crate::components::Field;
+
+    let mut capturing = ui
+        .ctx()
+        .data(|d| {
+            d.get_temp::<Option<CommandId>>(shortcuts_capture_key())
+                .flatten()
+        });
+    let mut filter: String = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(shortcuts_filter_key()))
+        .unwrap_or_default();
+
+    // Capture incoming key event when a row is armed.
+    if let Some(target_cmd) = capturing {
+        let mut finished = false;
+        let events: Vec<egui::Event> = ui.ctx().input(|i| i.events.clone());
+        for ev in events {
+            if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = ev {
+                if key == egui::Key::Escape {
+                    capturing = None;
+                    finished = true;
+                    break;
+                }
+                if (key == egui::Key::Backspace || key == egui::Key::Delete)
+                    && !modifiers.command
+                    && !modifiers.shift
+                    && !modifiers.alt
+                {
+                    queue.push(A::SetShortcut(target_cmd, None));
+                    capturing = None;
+                    finished = true;
+                    break;
+                }
+                let chord = KeyChord::from_egui_key(key, modifiers);
+                queue.push(A::SetShortcut(target_cmd, Some(chord)));
+                capturing = None;
+                finished = true;
+                break;
+            }
+        }
+        if finished {
+            ui.ctx().input_mut(|i| {
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::Key { pressed: true, .. }));
+            });
+        }
+    }
+
+    // Filter bar + Reset all (when customized).
+    let has_overrides = !app.settings.keymap.is_empty();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(Space::Sm.pts(), 0.0);
+        let reset_w = if has_overrides { 88.0 } else { 0.0 };
+        let field_w = (ui_width(ui) - reset_w - if has_overrides { Space::Sm.pts() } else { 0.0 })
+            .max(120.0);
+        ui.allocate_ui_with_layout(
+            vec2(field_w, control_height()),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let _ = Field::new(t, &mut filter)
+                    .hint("Filter commands…")
+                    .leading(phosphor::SEARCH)
+                    .clearable(true)
+                    .id(Id::unique("settings_shortcuts_filter_field"))
+                    .show(ui);
+            },
+        );
+        if has_overrides
+            && Button::quiet(t, "Reset all")
+                .height(control_height())
+                .show(ui)
+                .clicked()
+        {
+            capturing = None;
+            queue.push(A::ResetAllShortcuts);
+        }
+    });
+
+    ui.add(Spacer::new(Space::Sm));
+    ui.label(
+        TypeRole::Body
+            .rich("Click any shortcut to rebind. Press Backspace to clear, or Esc to cancel.")
+            .color(t.neutral_fg_secondary()),
+    );
+    ui.add(Spacer::new(Space::Md));
+
+    let q = filter.trim().to_ascii_lowercase();
+    let keymap = Keymap::with_overrides(&app.settings.keymap);
+    let categories = ["Navigation & App", "Files", "Folder", "View"];
+    let mut any_shown = false;
+
+    for cat in categories {
+        let rows: Vec<CommandId> = CommandId::ALL
+            .iter()
+            .copied()
+            .filter(|cmd| cmd.category() == cat)
+            .filter(|cmd| {
+                if q.is_empty() {
+                    return true;
+                }
+                let chord_match = keymap
+                    .label(*cmd)
+                    .is_some_and(|l| l.to_ascii_lowercase().contains(&q));
+                cmd.title().to_ascii_lowercase().contains(&q)
+                    || cmd.category().to_ascii_lowercase().contains(&q)
+                    || chord_match
+            })
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        if any_shown {
+            ui.add(Spacer::new(Space::Lg));
+        }
+        any_shown = true;
+        section_label(ui, t, cat);
+        form_group(ui, t, |ui| {
+            for cmd in rows {
+                let is_recording = capturing == Some(cmd);
+                let is_custom = app.settings.keymap.contains_key(&cmd);
+                let label = if is_recording {
+                    "Press keys…".to_owned()
+                } else {
+                    keymap.label(cmd).unwrap_or_else(|| "Unbound".to_owned())
+                };
+                form_row(ui, t, cmd.title(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(Space::Xs.pts(), 0.0);
+                        if is_custom
+                            && !is_recording
+                            && Button::quiet(t, "Reset")
+                                .height(26.0)
+                                .show(ui)
+                                .clicked()
+                        {
+                            queue.push(A::ResetShortcut(cmd));
+                        }
+                        let btn = if is_recording {
+                            Button::primary(t, &label).height(26.0).show(ui)
+                        } else {
+                            Button::secondary(t, &label).height(26.0).show(ui)
+                        };
+                        if btn.clicked() {
+                            capturing = if is_recording { None } else { Some(cmd) };
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    if !any_shown {
+        ui.label(
+            TypeRole::Body
+                .rich("No matching commands.")
+                .color(t.neutral_fg_secondary()),
+        );
+    }
+
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(shortcuts_capture_key(), capturing);
+        d.insert_temp(shortcuts_filter_key(), filter);
+    });
 }
 
 struct DebugSnapshot {
