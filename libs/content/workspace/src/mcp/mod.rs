@@ -15,7 +15,7 @@ use scope::folder;
 pub use scope::normalize;
 pub use scope::{Grant, Scope};
 use tools::{Answer, Tools, schema, str_arg};
-pub use tools::{INSTRUCTIONS, Outcome, ToolSchema};
+pub use tools::{ATTACH_MAX_BYTES, INSTRUCTIONS, Outcome, ToolSchema};
 
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -44,8 +44,8 @@ pub struct Ask {
 /// JSON-RPC message from a harness; `call` runs one tool directly, for
 /// Lockbook's own agent.
 pub struct Mcp {
-    /// The note tools (search, read, list, edit, create, move, delete) and the
-    /// scope they enforce.
+    /// The note tools (search, read, list, edit, create, move, delete, attach)
+    /// and the scope they enforce.
     tools: Tools,
     /// The thread this server works for, so the agent can be told which
     /// conversation it is in. `None` when it serves no thread.
@@ -72,6 +72,7 @@ impl Mcp {
 
     pub fn with_thread(mut self, thread: Uuid) -> Self {
         self.thread = Some(thread);
+        self.tools.set_thread(Some(thread));
         self
     }
 

@@ -8,6 +8,7 @@
 
 mod access;
 mod antigravity;
+pub mod artifacts;
 mod claude;
 mod codex;
 mod download;
@@ -29,6 +30,12 @@ use lb_rs::model::thread::{Body, Buffer, Checkout, Line, Outcome};
 
 pub use access::{Access, Answer, HOLD, Wanted};
 pub use antigravity::{find as find_antigravity, models as antigravity_models};
+pub use artifacts::{
+    ArtifactCandidate, ConflictPolicy, DEFAULT_AUTO_ATTACH_MAX_BYTES, ImportOutcome,
+    MAX_ARTIFACT_BYTES, import_artifact, import_artifact_as, import_artifact_bytes_as,
+    import_selected_artifacts, is_image_path, scan_thread_artifacts, scan_turn_artifacts,
+    sha256_hex,
+};
 pub use claude::find as find_claude;
 pub use codex::{find as find_codex, models as codex_models};
 pub use download::{Fetch, Update, download, update};
@@ -116,6 +123,11 @@ pub struct Options {
     pub sessions: PathBuf,
     pub serve: Option<Serve>,
     pub hold: Duration,
+    /// Automatically capture newly embedded inline local images (`![...](...)` <= 10 MiB) into
+    /// `Body::Artifact` bindings at end of turn without rewriting agent prose.
+    pub auto_attach_embeds: bool,
+    /// Capture a serialized `GitCheckpoint` artifact when a turn settles cleanly.
+    pub capture_git_checkpoint: bool,
 }
 
 pub const TOOLS: &str = "lockbook";
@@ -211,6 +223,8 @@ impl Options {
             sessions: claude::sessions(),
             serve: None,
             hold: HOLD,
+            auto_attach_embeds: true,
+            capture_git_checkpoint: false,
         }
     }
 }
