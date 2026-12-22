@@ -18,7 +18,7 @@ use lb_rs::model::thread::{Body, Buffer, Item, Line, Outcome, TaskStatus};
 use lb_thread::render::{self, TaskView, TurnView};
 use lb_thread::{
     Account, Answer, Approval, Command, Event, Fetch, Harness, Me, Method, Model, Options, Signing,
-    Writing,
+    Update, Writing,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -74,6 +74,8 @@ pub struct Thread {
     agy_listing: Option<Receiver<Vec<Model>>>,
     agy_listed: bool,
     downloading: Option<Downloading>,
+    updating: Option<Updating>,
+    updated: Option<String>,
     account: Option<(Harness, Signed)>,
     rechecking: Option<Receiver<Result<Account, String>>>,
     focused: bool,
@@ -237,6 +239,11 @@ struct Downloading {
     done: Option<Receiver<Result<PathBuf, String>>>,
 }
 
+struct Updating {
+    harness: Harness,
+    done: Option<Receiver<Result<Update, String>>>,
+}
+
 enum Signed {
     Checking(Option<Receiver<Result<Account, String>>>),
     In,
@@ -331,6 +338,8 @@ impl Thread {
             agy_listing: None,
             agy_listed: false,
             downloading: None,
+            updating: None,
+            updated: None,
             account: None,
             rechecking: None,
             focused: true,
@@ -533,6 +542,7 @@ impl Thread {
             return;
         }
         self.error = None;
+        self.updated = None;
         if !self.lockbook() {
             if self.prefs.dir.is_none() && self.buffer.session().is_none() {
                 if let Some(dir) = scratch_dir_path() {
@@ -789,6 +799,8 @@ impl Thread {
             self.antigravity_models = listed;
         }
         self.poll_download();
+        self.poll_update();
+        self.keep_current();
         self.poll_account();
     }
 
@@ -971,16 +983,65 @@ impl Thread {
         let harness = downloading.harness;
         self.downloading = None;
         match done {
-            Ok(at) => match harness {
-                Harness::ClaudeCode => self.claude = at,
-                Harness::Codex => self.codex = at,
-                Harness::Antigravity => {
-                    self.antigravity = at;
-                    self.agy_listed = false;
+            Ok(at) => {
+                self.persistence.set_harness_downloaded(harness.id(), &at);
+                match harness {
+                    Harness::ClaudeCode => self.claude = at,
+                    Harness::Codex => self.codex = at,
+                    Harness::Antigravity => {
+                        self.antigravity = at;
+                        self.agy_listed = false;
+                    }
                 }
-            },
+            }
             Err(err) => self.error = Some(format!("Couldn't download {}: {err}", harness.title())),
         }
+    }
+
+    fn updatable(&self, harness: Harness) -> bool {
+        self.installed(harness) && harness.updatable(&self.cli(harness))
+    }
+
+    fn update(&mut self, harness: Harness) {
+        if self.updating.is_some() {
+            return;
+        }
+        let cli = self.cli(harness);
+        let update = move || lb_thread::update(harness, &cli).map_err(|err| err.to_string());
+        self.error = None;
+        self.updated = None;
+        self.updating = Some(Updating { harness, done: Some(spawn(&self.ctx, update)) });
+    }
+
+    fn poll_update(&mut self) {
+        let Some(updating) = &mut self.updating else { return };
+        let Some(done) = arrived(&mut updating.done) else { return };
+        let title = updating.harness.title();
+        self.updating = None;
+        match done {
+            Ok(Update::To { version }) => self.updated = Some(format!("{title} is now {version}.")),
+            Ok(Update::Kept { said }) if said.is_empty() => {
+                self.updated = Some(format!("{title} found nothing newer."))
+            }
+            Ok(Update::Kept { said }) => self.updated = Some(said),
+            Err(err) => self.error = Some(format!("Couldn't update {title}: {err}")),
+        }
+    }
+
+    fn keep_current(&mut self) {
+        let Agent::Runs(harness) = self.agent() else { return };
+        let cli = self.cli(harness);
+        if !self.persistence.harness_update_due(harness.id(), &cli) {
+            return;
+        }
+        std::thread::spawn(move || {
+            if !harness.updatable(&cli) || harness.pinned() {
+                return;
+            }
+            if let Err(err) = lb_thread::update(harness, &cli) {
+                tracing::warn!("couldn't update {}: {err}", harness.title());
+            }
+        });
     }
 
     fn fetching(&self) -> Option<String> {

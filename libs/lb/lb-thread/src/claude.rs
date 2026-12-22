@@ -37,12 +37,33 @@ pub(crate) const TEXT_MAX: usize = 1_000;
 /// A subagent's report is its whole answer.
 pub(crate) const REPORT_MAX: usize = 4_000;
 
-pub(crate) fn sessions() -> PathBuf {
-    let home = std::env::var_os("CLAUDE_CONFIG_DIR")
+fn config() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")))
-        .unwrap_or_default();
-    home.join("projects")
+        .unwrap_or_default()
+}
+
+pub(crate) fn sessions() -> PathBuf {
+    config().join("projects")
+}
+
+pub(crate) fn pinned() -> bool {
+    let var = std::env::var("DISABLE_AUTOUPDATER").ok();
+    pins(var.as_deref(), &config().join("settings.json"))
+}
+
+fn pins(var: Option<&str>, settings: &Path) -> bool {
+    let set = |value: &str| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    };
+    let kept = std::fs::read_to_string(settings)
+        .ok()
+        .and_then(|kept| serde_json::from_str::<Value>(&kept).ok());
+    let kept = kept
+        .as_ref()
+        .and_then(|kept| kept["env"]["DISABLE_AUTOUPDATER"].as_str());
+    var.is_some_and(set) || kept.is_some_and(set)
 }
 
 pub(crate) fn before(sessions: &Path, session: &str, message: Uuid) -> Option<Option<String>> {
@@ -1054,5 +1075,21 @@ mod tests {
         let sub = json!({"type": "stream_event", "parent_tool_use_id": "toolu_1",
             "event": {"type": "content_block_stop"}});
         assert_eq!(import.frame(&sub.to_string()), Frame::Other);
+    }
+
+    #[test]
+    fn auto_update_is_off_wherever_claude_code_was_told_so() {
+        let dir = std::env::temp_dir().join(format!("lb-claude-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        assert!(!pins(None, &settings));
+        assert!(pins(Some("1"), &settings));
+        assert!(!pins(Some("0"), &settings));
+        std::fs::write(&settings, r#"{"env": {"DISABLE_AUTOUPDATER": "true"}}"#).unwrap();
+        assert!(pins(None, &settings));
+        std::fs::write(&settings, r#"{"env": {"DISABLE_AUTOUPDATER": "0"}}"#).unwrap();
+        assert!(!pins(None, &settings));
+        std::fs::write(&settings, "not settings").unwrap();
+        assert!(!pins(None, &settings));
     }
 }
