@@ -31,6 +31,8 @@ import SwiftWorkspace
                     LogoutButton()
                 }
 
+                ChatGptSettingsSection()
+
                 Section("Usage") {
                     UsageSettingsRows(model: model)
                 }
@@ -169,6 +171,8 @@ import SwiftWorkspace
                         LogoutButton()
                     }
                 }
+
+                ChatGptSettingsSection()
 
                 Section("Privacy") {
                     HStack {
@@ -354,6 +358,174 @@ struct UsernameRow: View {
             }
         } else {
             ProgressView()
+        }
+    }
+}
+
+struct ChatGptSettingsSection: View {
+    @Environment(\.isPreview) private var isPreview
+
+    @State private var status: ChatGptStatus = .signedOut
+    @State private var hasLoaded = false
+    @State private var isWorking = false
+    @State private var errorMessage: String? = nil
+
+    private var accountLabel: String {
+        if let email = status.email, !email.isEmpty {
+            return email
+        }
+        if let label = status.label, !label.isEmpty {
+            return label
+        }
+        return "Connected"
+    }
+
+    private var formattedPlan: String? {
+        guard let raw = status.planType?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty
+        else {
+            return nil
+        }
+        return raw.prefix(1).uppercased() + raw.dropFirst()
+    }
+
+    var body: some View {
+        #if os(iOS)
+            Section(
+                header: Text("ChatGPT"),
+                footer: Text(
+                    "Sign in with your ChatGPT account to use OpenAI models in threads on this device. Credentials are stored locally."
+                )
+            ) {
+                sectionContent
+            }
+        #else
+            Section("ChatGPT") {
+                sectionContent
+                Text(
+                    "Sign in with your ChatGPT account to use OpenAI models in threads on this device. Credentials are stored locally."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        #endif
+    }
+
+    @ViewBuilder
+    private var sectionContent: some View {
+        Group {
+            if !hasLoaded {
+                ProgressView()
+            } else if status.signedIn {
+                HStack {
+                    Text("Account")
+                    Spacer()
+                    Text(accountLabel)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                if let plan = formattedPlan {
+                    HStack {
+                        Text("Plan")
+                        Spacer()
+                        Text(plan)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                #if os(macOS)
+                    HStack {
+                        Text("Sign out")
+                        Spacer()
+                        signOutButton
+                    }
+                #else
+                    signOutButton
+                #endif
+            } else {
+                Button {
+                    signIn()
+                } label: {
+                    HStack {
+                        Text("Continue with ChatGPT")
+                        if isWorking {
+                            Spacer()
+                            ProgressView()
+                                #if os(macOS)
+                                    .controlSize(.small)
+                                #endif
+                        }
+                    }
+                }
+                .disabled(isWorking)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .task {
+            await refreshStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .chatGptAuthDidChange)) { notification in
+            if let updated = notification.object as? ChatGptStatus {
+                status = updated
+                hasLoaded = true
+                errorMessage = nil
+            } else {
+                Task { await refreshStatus() }
+            }
+        }
+    }
+
+    private var signOutButton: some View {
+        Button("Sign out", role: .destructive) {
+            signOut()
+        }
+        .disabled(isWorking)
+    }
+
+    private func refreshStatus() async {
+        guard !isPreview else {
+            hasLoaded = true
+            return
+        }
+        status = await ChatGptAuth.shared.fetchStatus()
+        hasLoaded = true
+    }
+
+    private func signIn() {
+        guard !isWorking else { return }
+        isWorking = true
+        errorMessage = nil
+        Task {
+            defer { isWorking = false }
+            do {
+                status = try await ChatGptAuth.shared.signIn()
+                hasLoaded = true
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func signOut() {
+        guard !isWorking else { return }
+        isWorking = true
+        errorMessage = nil
+        Task {
+            defer { isWorking = false }
+            do {
+                try await ChatGptAuth.shared.signOutAsync()
+                status = .signedOut
+                hasLoaded = true
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

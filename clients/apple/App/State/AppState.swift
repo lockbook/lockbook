@@ -136,6 +136,8 @@ import SwiftWorkspace
     }
     #endif
 
+    static let dataDir: String = ProcessInfo.processInfo.environment["LOCKBOOK_PATH"] ?? LB_LOC
+
     static let defaultApiUrl: String =
         ProcessInfo.processInfo.environment["API_LOCATION"] ?? "https://app.lockbook.net"
 
@@ -149,7 +151,7 @@ import SwiftWorkspace
         #else
         let clientName = "ios"
         #endif
-        let core = Lb(writablePath: ProcessInfo.processInfo.environment["LOCKBOOK_PATH"] ?? LB_LOC, clientName: clientName, buildInfo: BuildInfo.identity, logs: true)
+        let core = Lb(writablePath: dataDir, clientName: clientName, buildInfo: BuildInfo.identity, logs: true)
         return core
     }()
 

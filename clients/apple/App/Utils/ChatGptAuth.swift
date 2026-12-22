@@ -44,6 +44,7 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
     static let shared = ChatGptAuth()
 
     private var activeSession: ASWebAuthenticationSession?
+    private var isSigningIn = false
 
     private override init() {
         super.init()
@@ -52,23 +53,26 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
     /// Launches the native `ASWebAuthenticationSession` sheet and resolves with the
     /// persisted account status once the authorization code is exchanged for tokens.
     func signIn(
-        dataDir: String = AppState.LB_LOC,
+        dataDir: String = AppState.dataDir,
         redirectURI: String? = nil,
         ephemeral: Bool = false
     ) async throws -> ChatGptStatus {
-        guard activeSession == nil else {
+        guard !isSigningIn, activeSession == nil else {
             throw ChatGptAuthError.alreadyInProgress
         }
+        isSigningIn = true
+        defer { isSigningIn = false }
 
-        let sessionInfo: ChatGptSignInSession
-        do {
-            sessionInfo = try ChatGptBridge.beginSignIn(
-                dataDir: dataDir,
-                redirectURI: redirectURI
-            )
-        } catch {
-            throw ChatGptAuthError.bridge(error.localizedDescription)
-        }
+        let sessionInfo: ChatGptSignInSession = try await Task.detached(priority: .userInitiated) {
+            do {
+                return try ChatGptBridge.beginSignIn(
+                    dataDir: dataDir,
+                    redirectURI: redirectURI
+                )
+            } catch {
+                throw ChatGptAuthError.bridge(error.localizedDescription)
+            }
+        }.value
 
         guard let authURL = URL(string: sessionInfo.authorizeURL) else {
             ChatGptBridge.cancelSignIn(state: sessionInfo.state)
@@ -88,7 +92,7 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
         }
 
         let callbackString = callbackURL.absoluteString
-        return try await Task.detached(priority: .userInitiated) {
+        let status: ChatGptStatus = try await Task.detached(priority: .userInitiated) {
             do {
                 return try ChatGptBridge.completeSignIn(
                     dataDir: dataDir,
@@ -98,11 +102,14 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
                 throw ChatGptAuthError.bridge(error.localizedDescription)
             }
         }.value
+
+        NotificationCenter.default.post(name: .chatGptAuthDidChange, object: status)
+        return status
     }
 
     /// Completion-handler convenience wrapper for non-async UI callers.
     func signIn(
-        dataDir: String = AppState.LB_LOC,
+        dataDir: String = AppState.dataDir,
         redirectURI: String? = nil,
         ephemeral: Bool = false,
         completion: @escaping @MainActor (Result<ChatGptStatus, Error>) -> Void
@@ -121,14 +128,36 @@ final class ChatGptAuth: NSObject, ASWebAuthenticationPresentationContextProvidi
         }
     }
 
-    /// Reads the device's local ChatGPT sign-in status without performing network IO.
-    func status(dataDir: String = AppState.LB_LOC) -> ChatGptStatus {
+    /// Reads the device's local ChatGPT sign-in status off the main thread without network IO.
+    func fetchStatus(dataDir: String = AppState.dataDir) async -> ChatGptStatus {
+        await Task.detached(priority: .userInitiated) {
+            (try? ChatGptBridge.status(dataDir: dataDir)) ?? .signedOut
+        }.value
+    }
+
+    /// Reads the device's local ChatGPT sign-in status synchronously without performing network IO.
+    func status(dataDir: String = AppState.dataDir) -> ChatGptStatus {
         (try? ChatGptBridge.status(dataDir: dataDir)) ?? .signedOut
     }
 
+    /// Deletes local ChatGPT credentials and clears cached model listings off the main thread.
+    func signOutAsync(dataDir: String = AppState.dataDir) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try ChatGptBridge.signOut(dataDir: dataDir)
+        }.value
+        NotificationCenter.default.post(
+            name: .chatGptAuthDidChange,
+            object: ChatGptStatus.signedOut
+        )
+    }
+
     /// Deletes local ChatGPT credentials and clears cached model listings.
-    func signOut(dataDir: String = AppState.LB_LOC) throws {
+    func signOut(dataDir: String = AppState.dataDir) throws {
         try ChatGptBridge.signOut(dataDir: dataDir)
+        NotificationCenter.default.post(
+            name: .chatGptAuthDidChange,
+            object: ChatGptStatus.signedOut
+        )
     }
 
     private func presentSession(

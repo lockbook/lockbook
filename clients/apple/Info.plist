@@ -19,6 +19,11 @@
 	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Lockbook uses the camera to capture photos into your documents and to scan account QR codes.</string>
 	<key>NSFaceIDUsageDescription</key>

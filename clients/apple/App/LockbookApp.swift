@@ -138,6 +138,7 @@ extension Notification.Name {
     static let focusSearchField = Notification.Name("focusSearchField")
     static let openByName = Notification.Name("openByName")
     static let showFromStorage = Notification.Name("showFromStorage")
+    static let chatGptAuthDidChange = Notification.Name("chatGptAuthDidChange")
 }
 
 struct ContentView: View {

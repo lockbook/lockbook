@@ -5,6 +5,7 @@ struct OpenLbLinkModifier: ViewModifier {
     static let trustedHost = "app.lockbook.net"
     static let openRoute = "open"
     static let sharedFilesHost = "sharedFiles"
+    static let chatGptHost = "chatgpt"
     static let appGroupId = "group.app.lockbook"
 
     @Environment(\.openURL) private var openURL
@@ -35,6 +36,9 @@ struct OpenLbLinkModifier: ViewModifier {
 
                 workspaceOutput.urlsOpened = []
             }
+            .onReceive(NotificationCenter.default.publisher(for: .chatGptAuthDidChange)) { _ in
+                workspaceInput.redraw.send(())
+            }
     }
 
     private func open(_ url: URL) {
@@ -64,6 +68,11 @@ struct OpenLbLinkModifier: ViewModifier {
                 return
             }
 
+            if url.host()?.lowercased() == Self.chatGptHost {
+                handleChatGptLink(url)
+                return
+            }
+
             guard let host = url.host(), let id = UUID(uuidString: host) else {
                 AppState.shared.error = .custom(title: "Could not open link", msg: "Invalid link")
                 return
@@ -83,6 +92,50 @@ struct OpenLbLinkModifier: ViewModifier {
         }
 
         openURL(url)
+    }
+
+    private func handleChatGptLink(_ url: URL) {
+        let action = url.pathComponents
+            .dropFirst()
+            .first?
+            .lowercased()
+
+        switch action {
+        case "signin":
+            Task { @MainActor in
+                do {
+                    _ = try await ChatGptAuth.shared.signIn(dataDir: AppState.dataDir)
+                    workspaceInput.redraw.send(())
+                } catch ChatGptAuthError.cancelled, ChatGptAuthError.alreadyInProgress {
+                    return
+                } catch {
+                    AppState.shared.error = .custom(
+                        title: "ChatGPT Sign-In Failed",
+                        msg: error.localizedDescription
+                    )
+                }
+            }
+
+        case "signout":
+            Task { @MainActor in
+                do {
+                    try await ChatGptAuth.shared.signOutAsync(dataDir: AppState.dataDir)
+                    workspaceInput.redraw.send(())
+                } catch {
+                    AppState.shared.error = .custom(
+                        title: "ChatGPT Sign-Out Failed",
+                        msg: error.localizedDescription
+                    )
+                }
+            }
+
+        case "callback":
+            // Handled by ASWebAuthenticationSession; ignore if delivered to the app delegate.
+            return
+
+        default:
+            AppState.shared.error = .custom(title: "Could not open link", msg: "Invalid link")
+        }
     }
 
     private func importSharedFiles(_ url: URL) {
