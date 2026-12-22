@@ -9,6 +9,7 @@ struct CreateFileSheet: View {
     @Environment(WorkspaceOutputState.self) private var workspaceOutput
     #if os(iOS)
         @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+        @Environment(\.verticalSizeClass) private var verticalSizeClass
     #endif
 
     enum Mode {
@@ -55,6 +56,7 @@ struct CreateFileSheet: View {
         @State private var stageHeight: CGFloat = 0
         @State private var footerHeight: CGFloat = 0
         @State private var sheetWidth: CGFloat? = nil
+        @State private var clearOfBars = false
     #endif
     @FocusState private var nameFocused: Bool
 
@@ -94,6 +96,8 @@ struct CreateFileSheet: View {
         }
         #if os(iOS)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { sheetWidth = $0 }
+            .background { barProbe }
+            .ignoresSafeArea(.container, edges: bleeds ? .horizontal : [])
         #endif
         .onAppear {
             if let renameTarget, let parent = filesModel.idsToFiles[renameTarget.parent] {
@@ -187,6 +191,26 @@ struct CreateFileSheet: View {
             true
         #endif
     }
+
+    #if os(iOS)
+        private var bleeds: Bool {
+            picking && clearOfBars && verticalSizeClass == .regular
+        }
+
+        private var barProbe: some View {
+            Color.clear
+                .onGeometryChange(for: Bool.self) { proxy in
+                    guard #available(iOS 27.1, *) else { return false }
+
+                    let bounds = CGRect(origin: .zero, size: proxy.size)
+
+                    return !proxy.reservedRegions(kind: .occlusion).contains {
+                        $0.isActive && $0.frame.intersects(bounds)
+                    }
+                } action: { clearOfBars = $0 }
+                .ignoresSafeArea(.container, edges: .horizontal)
+        }
+    #endif
 
     private var header: some View {
         HStack(spacing: 10) {
