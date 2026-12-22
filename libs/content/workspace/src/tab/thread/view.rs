@@ -86,7 +86,6 @@ const MODELS: [(&str, Option<&str>); 5] = [
     ("Default", None),
 ];
 const ADD_KEY: &str = "anthropic-key";
-const ULTRAFAST: &str = "ultrafast";
 const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
     ("Low", Some("low")),
@@ -140,14 +139,15 @@ struct Lay {
 
 #[derive(Clone, Copy)]
 enum SettingsPage {
-    Model,
+    Agents,
+    Speed,
 }
 
 #[derive(Clone)]
 enum Pick {
-    Browse(SettingsPage),
-    OpenAgents,
-    CloseAgents,
+    BrowseModels,
+    OpenPage(SettingsPage),
+    ClosePage,
     Harness(Option<String>),
     Folder,
     Permission(Option<String>),
@@ -1655,8 +1655,8 @@ impl Thread {
                 if waits { "\nChanges take effect when current work finishes." } else { "" };
             format!("\n{detail}{pending}")
         };
-        let ultrafast =
-            codex.and_then(|model| model.service_tiers.iter().find(|tier| tier.id == ULTRAFAST));
+        let tiers = codex.map_or(&[][..], |model| model.service_tiers.as_slice());
+        let speed = prefs.service_tier.as_deref();
         let mut picked = None;
         let model_description = |value: Option<&str>| -> Option<String> {
             let id = value?;
@@ -1747,10 +1747,7 @@ impl Thread {
                     let authorization_width = text_width(authorization_label)
                         + if lockbook { 0.0 } else { text_width(folder_label) + 46.0 }
                         + 2.0 * SETTINGS_PAD;
-                    let ultrafast_width = ultrafast
-                        .map_or(0.0, |tier| text_width(&tier.name) + 2.0 * SETTINGS_PAD);
-                    let content_width =
-                        model_width + ultrafast_width + Space::Sm.pts() + authorization_width;
+                    let content_width = model_width + Space::Sm.pts() + authorization_width;
                     let (pickers, _) = ui.allocate_exact_size(
                         vec2(content_width.max(ui.available_width()), SETTINGS_HEIGHT),
                         Sense::hover(),
@@ -1799,29 +1796,6 @@ impl Thread {
                         );
                         ui.painter()
                             .galley(effort_pos, effort_galley, t.neutral_fg_secondary());
-                    }
-                    if let Some(tier) = ultrafast {
-                        let active = prefs.service_tier.as_deref() == Some(ULTRAFAST);
-                        let rect = Rect::from_min_size(
-                            model_rect.right_top(),
-                            vec2(ultrafast_width, SETTINGS_HEIGHT),
-                        );
-                        let resp = ui.put(
-                            rect,
-                            egui::Button::new(RichText::new(&tier.name).size(COMPOSER_TEXT_SIZE))
-                                .selected(active)
-                                .frame_when_inactive(active),
-                        );
-                        let tip = if active {
-                            "Switch to Standard speed"
-                        } else {
-                            "Use Ultrafast for future turns. This can use more credits."
-                        };
-                        tip_text(ui.ctx(), &resp, tip);
-                        if resp.clicked() {
-                            let speed = if active { "default" } else { ULTRAFAST };
-                            picked = Some(Pick::Speed(Some(speed.into())));
-                        }
                     }
                     let authorization_rect = authorization_rect.shrink2(vec2(SETTINGS_PAD, 0.0));
                     let folder_width = text_width(folder_label) + 19.0;
@@ -1907,32 +1881,54 @@ impl Thread {
                                 .unwrap_or_default()
                         ) + &authorization_help,
                     );
-                    let agent_page_id = model_resp.id.with("agent_page");
-                    let show_agents = if context_menu::is_open(&model_resp) {
-                        ui.ctx()
-                            .data_mut(|d| d.get_temp::<bool>(agent_page_id))
-                            .unwrap_or(false)
-                    } else {
-                        ui.ctx().data_mut(|d| d.remove::<bool>(agent_page_id));
-                        false
-                    };
-                    let fast_tier = codex.and_then(|model| {
-                        model
-                            .service_tiers
-                            .iter()
-                            .find(|tier| {
-                                tier.id.eq_ignore_ascii_case("fast")
-                                    || tier.id.eq_ignore_ascii_case("priority")
-                            })
-                            .or_else(|| model.service_tiers.iter().find(|tier| tier.id != ULTRAFAST))
+                    let page_id = model_resp.id.with("settings_page");
+                    let page = ui.ctx().data_mut(|d| {
+                        if context_menu::is_open(&model_resp) {
+                            d.get_temp::<SettingsPage>(page_id)
+                        } else {
+                            d.remove::<SettingsPage>(page_id);
+                            None
+                        }
                     });
                     let model_pick = context_menu::show_above_cascade(
                         &model_resp,
                         t,
                         t.neutral_bg_secondary(),
                         |menu| {
-                            menu.set_page(usize::from(show_agents));
-                            if show_agents {
+                            if matches!(page, Some(SettingsPage::Speed)) && !tiers.is_empty() {
+                                menu.set_page(2);
+                                menu.header("Speed");
+                                menu.item_plain_info(
+                                    "Standard",
+                                    speed == Some("default"),
+                                    Some("Use standard speed".into()),
+                                    Pick::Speed(Some("default".into())),
+                                );
+                                for tier in tiers {
+                                    let info = match tier.id.as_str() {
+                                        "fast" | "priority" => Some("Faster responses with higher usage"),
+                                        "ultrafast" => Some("The fastest available responses for time-sensitive work"),
+                                        _ => None,
+                                    };
+                                    menu.item_plain_info(
+                                        &tier.name,
+                                        speed == Some(tier.id.as_str()),
+                                        info.map(str::to_owned),
+                                        Pick::Speed(Some(tier.id.clone())),
+                                    );
+                                }
+                                menu.separator();
+                                menu.item_plain_info(
+                                    "Codex default",
+                                    speed.is_none(),
+                                    Some("Use the speed configured in Codex".into()),
+                                    Pick::Speed(None),
+                                );
+                                menu.item(phosphor::ARROW_LEFT, "Back", Pick::ClosePage);
+                                return;
+                            }
+                            if matches!(page, Some(SettingsPage::Agents)) {
+                                menu.set_page(1);
                                 let (installed, downloadable): (Vec<_>, Vec<_>) =
                                     harnesses.iter().partition(|(_, v)| {
                                         v.as_deref().is_none_or(|id| !id.starts_with(DOWNLOAD))
@@ -1987,7 +1983,7 @@ impl Thread {
                                     }
                                 }
                                 menu.separator();
-                                menu.item(phosphor::ARROW_LEFT, "Back", Pick::CloseAgents);
+                                menu.item(phosphor::ARROW_LEFT, "Back", Pick::ClosePage);
                                 return;
                             }
 
@@ -2011,7 +2007,7 @@ impl Thread {
                                     menu.item_submenu(
                                         "More…",
                                         selected_overflow,
-                                        Pick::Browse(SettingsPage::Model),
+                                        Pick::BrowseModels,
                                     );
                                 }
                             }
@@ -2031,34 +2027,27 @@ impl Thread {
                                         (label.clone(), Pick::Effort(value.clone()))
                                     })
                                     .collect();
-                                let flash = fast_tier.map(|tier| {
-                                    let active =
-                                        prefs.service_tier.as_deref() == Some(tier.id.as_str());
-                                    let next = if active { None } else { Some(tier.id.clone()) };
-                                    let tip = if active {
-                                        format!("{} mode on (click to turn off)", tier.name)
-                                    } else {
-                                        format!("Turn on {} mode", tier.name)
-                                    };
-                                    (active, tip, Pick::Speed(next))
+                                let flash = (!tiers.is_empty()).then(|| {
+                                    let label = tiers
+                                        .iter()
+                                        .find(|tier| speed == Some(tier.id.as_str()))
+                                        .map_or("Choose speed".into(), |tier| {
+                                            format!("Speed: {}", tier.name)
+                                        });
+                                    (
+                                        speed.is_some_and(|speed| speed != "default"),
+                                        label,
+                                        Pick::OpenPage(SettingsPage::Speed),
+                                    )
                                 });
                                 menu.slider("Thinking", steps, selected_effort, flash);
-                            } else if let Some(tier) = fast_tier {
+                            } else if !tiers.is_empty() {
                                 menu.separator();
-                                let active =
-                                    prefs.service_tier.as_deref() == Some(tier.id.as_str());
-                                let next = if active { None } else { Some(tier.id.clone()) };
-                                if active {
-                                    menu.item_plain_selected(
-                                        format!("{} mode", tier.name),
-                                        Pick::Speed(next),
-                                    );
-                                } else {
-                                    menu.item_plain(
-                                        format!("{} mode", tier.name),
-                                        Pick::Speed(next),
-                                    );
-                                }
+                                menu.item(
+                                    phosphor::LIGHTNING,
+                                    "Speed",
+                                    Pick::OpenPage(SettingsPage::Speed),
+                                );
                             }
                             if choosing {
                                 menu.separator();
@@ -2081,22 +2070,22 @@ impl Thread {
                                         Some(context_menu::MenuLogo { texture, size, tint })
                                     })
                                     .collect();
-                                menu.item_logos("Continue with", logos, Pick::OpenAgents);
+                                menu.item_logos("Continue with", logos, Pick::OpenPage(SettingsPage::Agents));
                             }
                         },
-                        |choice| matches!(choice, Pick::Browse(..)),
+                        |choice| matches!(choice, Pick::BrowseModels),
                         |choice| {
                             matches!(
                                 choice,
-                                Pick::OpenAgents
-                                    | Pick::CloseAgents
+                                Pick::OpenPage(..)
+                                    | Pick::ClosePage
                                     | Pick::Effort(..)
                                     | Pick::Speed(..)
                             ) || matches!(choice, Pick::Model(m) if m.as_deref() != Some(ADD_KEY))
 || matches!(choice, Pick::Harness(Some(h)) if h.starts_with(DOWNLOAD))
                         },
                         |trigger, sub| {
-                            let Pick::Browse(SettingsPage::Model) = trigger else { return };
+                            let Pick::BrowseModels = trigger else { return };
                             for (label, value) in models.iter().skip(4) {
                                 let choice = Pick::Model(value.clone());
                                 let selected = value.as_deref() == model.as_deref();
@@ -2129,7 +2118,7 @@ impl Thread {
                         },
                         |_| false,
                     );
-                    picked = picked.take().or(model_pick).or(authorization_pick);
+                    picked = model_pick.or(authorization_pick);
                 });
         });
         let fetch = |value: &str| {
@@ -2137,15 +2126,15 @@ impl Thread {
             Harness::ALL.into_iter().find(|harness| harness.id() == id)
         };
         match picked {
-            Some(Pick::OpenAgents) => {
+            Some(Pick::OpenPage(page)) => {
                 ui.ctx().data_mut(|d| {
-                    d.insert_temp(self.salt.with("thread_model").with("agent_page"), true)
+                    d.insert_temp(self.salt.with("thread_model").with("settings_page"), page)
                 });
                 ui.ctx().request_repaint();
             }
-            Some(Pick::CloseAgents) => {
+            Some(Pick::ClosePage) => {
                 ui.ctx().data_mut(|d| {
-                    d.remove::<bool>(self.salt.with("thread_model").with("agent_page"))
+                    d.remove::<SettingsPage>(self.salt.with("thread_model").with("settings_page"))
                 });
                 ui.ctx().request_repaint();
             }
@@ -2207,7 +2196,7 @@ impl Thread {
             Some(Pick::Speed(service_tier)) => {
                 self.set_prefs(ThreadPrefs { service_tier, ..prefs })
             }
-            Some(Pick::Browse(..)) | None => {}
+            Some(Pick::BrowseModels) | None => {}
         }
 
         if (send_key || send_resp.clicked()) && can_send && signing {

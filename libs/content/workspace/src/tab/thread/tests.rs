@@ -1246,8 +1246,15 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
     until(&mut t, "the turn ends", |a| all_ended(a, 1));
     assert_eq!(thread(&mut t).rows[0].view.answer, "priority persistent");
 
-    for speed in ["ultrafast", "default", "ultrafast"] {
-        let at = label(&mut t, "Ultrafast").expect("Ultrafast is visible");
+    let model = label(&mut t, "Default").expect("model picker");
+    click(&mut t, model);
+    let lightning = label(&mut t, crate::style::phosphor::LIGHTNING).expect("speed button");
+    click(&mut t, lightning);
+    t.frame_after(0.3, vec![]);
+    for (name, speed) in
+        [("Ultrafast", "ultrafast"), ("Standard", "default"), ("Ultrafast", "ultrafast")]
+    {
+        let at = label(&mut t, name).expect("speed is visible");
         click(&mut t, at);
         assert_eq!(
             thread(&mut t)
@@ -1262,14 +1269,16 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
     until(&mut t, "the Ultrafast turn ends", |a| all_ended(a, 2));
     assert_eq!(thread(&mut t).rows[1].view.answer, "ultrafast persistent");
 
-    for name in ["Default", "GPT-Fake-2"] {
-        let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
-        click(&mut t, at);
-    }
+    let back = label(&mut t, "Back").expect("back to model picker");
+    click(&mut t, back);
+    t.frame_after(0.3, vec![]);
+    let other = label(&mut t, "GPT-Fake-2").expect("second model");
+    click(&mut t, other);
     let saved = thread(&mut t).persistence.get_thread_prefs(id);
     assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
     assert_eq!(saved.service_tier, None);
-    assert!(label(&mut t, "Ultrafast").is_none());
+    assert!(label(&mut t, crate::style::phosphor::LIGHTNING).is_none());
+    assert!(label(&mut t, "Speed").is_none());
 }
 
 #[test]

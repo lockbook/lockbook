@@ -12,7 +12,7 @@ use egui::{
 };
 use std::sync::Arc;
 
-use crate::style::chrome::{Radius, STROKE_HAIRLINE, control_height};
+use crate::style::chrome::{Radius, STROKE_HAIRLINE, control_height, phosphor, phosphor_font_id};
 use crate::style::color::{FG_HOVER, Theme};
 use crate::style::space::Space;
 use crate::style::space::control as control_space;
@@ -189,7 +189,7 @@ impl<T> Entries<T> {
         });
     }
 
-    /// A discrete horizontal slider row with a live value label and an optional fast-mode toggle.
+    /// A discrete horizontal slider row with a live value label and an optional speed button.
     pub fn slider(
         &mut self, label: impl Into<String>, steps: Vec<(String, T)>, selected: usize,
         flash: Option<(bool, String, T)>,
@@ -1139,28 +1139,12 @@ fn paint_slider_row<T: Clone>(
         } else {
             t.neutral_fg_secondary()
         };
-        let c = btn.center();
-        let s = 13.0;
-        let pts = [
-            pos2(c.x + s * 0.10, c.y - s * 0.48),
-            pos2(c.x - s * 0.36, c.y + s * 0.05),
-            pos2(c.x - s * 0.02, c.y + s * 0.05),
-            pos2(c.x - s * 0.10, c.y + s * 0.48),
-            pos2(c.x + s * 0.36, c.y - s * 0.05),
-            pos2(c.x + s * 0.02, c.y - s * 0.05),
-        ];
-        if *active {
-            let mut mesh = egui::Mesh::default();
-            for p in pts {
-                mesh.colored_vertex(p, ink);
-            }
-            for [a, b, d] in [[0, 1, 5], [1, 2, 5], [5, 2, 4], [2, 3, 4]] {
-                mesh.add_triangle(a, b, d);
-            }
-            ui.painter().add(egui::Shape::mesh(mesh));
-        }
+        let glyph =
+            ui.painter()
+                .layout_no_wrap(phosphor::LIGHTNING.into(), phosphor_font_id(14.0), ink);
         ui.painter()
-            .add(egui::Shape::closed_line(pts.to_vec(), Stroke::new(1.25, ink)));
+            .galley(btn.center() - glyph.size() / 2.0, glyph, ink);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Speed"));
         crate::style::tip_text(ui.ctx(), &resp, tip.as_str());
         if resp.clicked() {
             emitted = Some(val.clone());
