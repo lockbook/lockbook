@@ -137,17 +137,11 @@ struct Lay {
     narrow: bool,
 }
 
-#[derive(Clone, Copy)]
-enum SettingsPage {
-    Agents,
-    Speed,
-}
-
 #[derive(Clone)]
 enum Pick {
     BrowseModels,
-    OpenPage(SettingsPage),
-    ClosePage,
+    OpenAgents,
+    CloseAgents,
     Harness(Option<String>),
     Folder,
     Permission(Option<String>),
@@ -1656,7 +1650,23 @@ impl Thread {
             format!("\n{detail}{pending}")
         };
         let tiers = codex.map_or(&[][..], |model| model.service_tiers.as_slice());
-        let speed = prefs.service_tier.as_deref();
+        let speed_actions = [
+            (&["priority", "fast"][..], phosphor::LIGHTNING),
+            (&["ultrafast"][..], phosphor::ROCKET_LAUNCH),
+        ]
+        .into_iter()
+        .filter_map(|(ids, icon)| {
+            let tier = tiers.iter().find(|tier| ids.contains(&tier.id.as_str()))?;
+            let selected = prefs.service_tier.as_deref() == Some(tier.id.as_str());
+            let next = if selected { "default".into() } else { tier.id.clone() };
+            Some(context_menu::SliderAction {
+                icon,
+                label: tier.name.clone(),
+                selected,
+                value: Pick::Speed(Some(next)),
+            })
+        })
+        .collect::<Vec<_>>();
         let mut picked = None;
         let model_description = |value: Option<&str>| -> Option<String> {
             let id = value?;
@@ -1881,51 +1891,19 @@ impl Thread {
                                 .unwrap_or_default()
                         ) + &authorization_help,
                     );
-                    let page_id = model_resp.id.with("settings_page");
-                    let page = if context_menu::is_open(&model_resp) {
-                        ui.ctx().data(|d| d.get_temp::<SettingsPage>(page_id))
+                    let page_id = model_resp.id.with("agent_page");
+                    let show_agents = if context_menu::is_open(&model_resp) {
+                        ui.ctx().data(|d| d.get_temp::<bool>(page_id)).unwrap_or(false)
                     } else {
-                        ui.ctx().data_mut(|d| d.remove::<SettingsPage>(page_id));
-                        None
+                        ui.ctx().data_mut(|d| d.remove::<bool>(page_id));
+                        false
                     };
                     let model_pick = context_menu::show_above_cascade(
                         &model_resp,
                         t,
                         t.neutral_bg_secondary(),
                         |menu| {
-                            if matches!(page, Some(SettingsPage::Speed)) && !tiers.is_empty() {
-                                menu.set_page(2);
-                                menu.header("Speed");
-                                menu.item_plain_info(
-                                    "Standard",
-                                    speed == Some("default"),
-                                    Some("Use standard speed".into()),
-                                    Pick::Speed(Some("default".into())),
-                                );
-                                for tier in tiers {
-                                    let info = match tier.id.as_str() {
-                                        "fast" | "priority" => Some("Faster responses with higher usage"),
-                                        "ultrafast" => Some("The fastest available responses for time-sensitive work"),
-                                        _ => None,
-                                    };
-                                    menu.item_plain_info(
-                                        &tier.name,
-                                        speed == Some(tier.id.as_str()),
-                                        info.map(str::to_owned),
-                                        Pick::Speed(Some(tier.id.clone())),
-                                    );
-                                }
-                                menu.separator();
-                                menu.item_plain_info(
-                                    "Codex default",
-                                    speed.is_none(),
-                                    Some("Use the speed configured in Codex".into()),
-                                    Pick::Speed(None),
-                                );
-                                menu.item(phosphor::ARROW_LEFT, "Back", Pick::ClosePage);
-                                return;
-                            }
-                            if matches!(page, Some(SettingsPage::Agents)) {
+                            if show_agents {
                                 menu.set_page(1);
                                 let (installed, downloadable): (Vec<_>, Vec<_>) =
                                     harnesses.iter().partition(|(_, v)| {
@@ -1981,7 +1959,7 @@ impl Thread {
                                     }
                                 }
                                 menu.separator();
-                                menu.item(phosphor::ARROW_LEFT, "Back", Pick::ClosePage);
+                                menu.item(phosphor::ARROW_LEFT, "Back", Pick::CloseAgents);
                                 return;
                             }
 
@@ -2025,27 +2003,10 @@ impl Thread {
                                         (label.clone(), Pick::Effort(value.clone()))
                                     })
                                     .collect();
-                                let flash = (!tiers.is_empty()).then(|| {
-                                    let label = tiers
-                                        .iter()
-                                        .find(|tier| speed == Some(tier.id.as_str()))
-                                        .map_or("Choose speed".into(), |tier| {
-                                            format!("Speed: {}", tier.name)
-                                        });
-                                    (
-                                        speed.is_some_and(|speed| speed != "default"),
-                                        label,
-                                        Pick::OpenPage(SettingsPage::Speed),
-                                    )
-                                });
-                                menu.slider("Thinking", steps, selected_effort, flash);
-                            } else if !tiers.is_empty() {
+                                menu.slider("Thinking", steps, selected_effort, speed_actions);
+                            } else if !speed_actions.is_empty() {
                                 menu.separator();
-                                menu.item(
-                                    phosphor::LIGHTNING,
-                                    "Speed",
-                                    Pick::OpenPage(SettingsPage::Speed),
-                                );
+                                menu.slider("Speed", Vec::new(), 0, speed_actions);
                             }
                             if choosing {
                                 menu.separator();
@@ -2068,15 +2029,15 @@ impl Thread {
                                         Some(context_menu::MenuLogo { texture, size, tint })
                                     })
                                     .collect();
-                                menu.item_logos("Continue with", logos, Pick::OpenPage(SettingsPage::Agents));
+                                menu.item_logos("Continue with", logos, Pick::OpenAgents);
                             }
                         },
                         |choice| matches!(choice, Pick::BrowseModels),
                         |choice| {
                             matches!(
                                 choice,
-                                Pick::OpenPage(..)
-                                    | Pick::ClosePage
+                                Pick::OpenAgents
+                                    | Pick::CloseAgents
                                     | Pick::Effort(..)
                                     | Pick::Speed(..)
                             ) || matches!(choice, Pick::Model(m) if m.as_deref() != Some(ADD_KEY))
@@ -2124,15 +2085,15 @@ impl Thread {
             Harness::ALL.into_iter().find(|harness| harness.id() == id)
         };
         match picked {
-            Some(Pick::OpenPage(page)) => {
+            Some(Pick::OpenAgents) => {
                 ui.ctx().data_mut(|d| {
-                    d.insert_temp(self.salt.with("thread_model").with("settings_page"), page)
+                    d.insert_temp(self.salt.with("thread_model").with("agent_page"), true)
                 });
                 ui.ctx().request_repaint();
             }
-            Some(Pick::ClosePage) => {
+            Some(Pick::CloseAgents) => {
                 ui.ctx().data_mut(|d| {
-                    d.remove::<SettingsPage>(self.salt.with("thread_model").with("settings_page"))
+                    d.remove::<bool>(self.salt.with("thread_model").with("agent_page"))
                 });
                 ui.ctx().request_repaint();
             }

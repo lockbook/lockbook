@@ -540,6 +540,7 @@ pub mod phosphor {
     pub const CHART_PIE_SLICE: &str = "\u{e15a}";
     /// Fast mode toggle (`ph-lightning`).
     pub const LIGHTNING: &str = "\u{e2de}";
+    pub const ROCKET_LAUNCH: &str = "\u{e3fe}";
 }
 
 /// Phosphor glyph for a workspace [`DocType`].
