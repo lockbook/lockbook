@@ -564,6 +564,17 @@ impl Buffer {
         found
     }
 
+    /// The most recent `session` line in the thread, regardless of which account or device wrote
+    /// it. Reflects cross-device and cross-user handoffs.
+    pub fn latest_session(&self) -> Option<Session<'_>> {
+        let mut found: Option<Session> = None;
+        for line in self.lines() {
+            let Body::Session { harness, native, cwd } = &line.body else { continue };
+            found = Some(Session { by: &line.by, device: &line.device, harness, native, cwd });
+        }
+        found
+    }
+
     /// What the thread was forked from, if it was.
     pub fn fork(&self) -> Option<Fork<'_>> {
         self.lines().find_map(|line| match &line.body {

@@ -396,9 +396,19 @@ pub fn load_credentials(data_dir: &Path) -> Option<Credentials> {
     serde_json::from_slice(&bytes).ok()
 }
 
+static AUTH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic counter incremented whenever local ChatGPT credentials are saved or cleared.
+/// Open thread views poll this to refresh their model picker across Settings / Apple auth changes.
+pub fn auth_generation() -> u64 {
+    AUTH_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn save_credentials(data_dir: &Path, creds: &Credentials) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(creds).map_err(|e| e.to_string())?;
-    store::write_private_atomic(&credentials_path(data_dir), &bytes)
+    store::write_private_atomic(&credentials_path(data_dir), &bytes)?;
+    AUTH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 pub fn status(data_dir: &Path) -> Status {
@@ -423,6 +433,7 @@ pub fn sign_out(data_dir: &Path) -> Result<(), String> {
     if let Some(base) = old_api_base {
         models::clear_cache_for_url(&base);
     }
+    AUTH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
