@@ -60,6 +60,13 @@ struct ClosedTab {
     index: usize,
 }
 
+/// Completed background read for a `Destination::LocalFile` tab.
+struct CompletedLocalLoad {
+    target: SessionId,
+    path: PathBuf,
+    result: Result<crate::tab::Doc, TabFailure>,
+}
+
 pub struct Workspace {
     // User activity
     pub tabs: TabCache,
@@ -94,6 +101,7 @@ pub struct Workspace {
 
     // Files and task status
     pub tasks: TaskManager,
+    local_loads: Arc<std::sync::Mutex<Vec<CompletedLocalLoad>>>,
     pub files: Arc<RwLock<FileCache>>,
     pub images: ImageCache,
     pub previews: LinkPreviews,
@@ -118,6 +126,10 @@ pub struct Workspace {
     pub software_keyboard_in_use: bool,
     /// Activate-if-open / honor open-in-new-tab.
     pub desktop_tab_policy: bool,
+    /// When true, clicking a supported local file link on the host desktop opens
+    /// it directly in a read-only Lockbook tab instead of handing off to the OS.
+    /// Defaults to `false` (clean OS handoff by default).
+    pub prefer_in_app_local_files: bool,
     /// Show the desktop empty-vault welcome landing (including Import) when root has 0 files.
     pub empty_vault_welcome: bool,
     pub sidebar_open: bool,
@@ -189,6 +201,7 @@ impl Workspace {
             account: core.get_account().cloned().expect("failed to get account"),
 
             tasks: TaskManager::new(core.clone(), ctx.clone()),
+            local_loads: Default::default(),
             files,
             images,
             previews,
@@ -205,6 +218,7 @@ impl Workspace {
 
             software_keyboard_in_use: true,
             desktop_tab_policy: false,
+            prefer_in_app_local_files: false,
             empty_vault_welcome: false,
             sidebar_open: false,
             focused_parent: Default::default(),
@@ -293,9 +307,18 @@ impl Workspace {
                 None if res.is_image(*id) => (open_content(dest, None, &res, salt, false), false),
                 None => (ContentState::Loading(*id), true),
             },
+            Destination::LocalFile(path) => {
+                if crate::resolvers::local_link::is_local_image_path(path) {
+                    (open_content(dest, None, &res, salt, true), false)
+                } else {
+                    self.spawn_local_load(tab_id, path.clone());
+                    (ContentState::Loading(Uuid::nil()), false)
+                }
+            }
             _ => (open_content(dest, None, &res, salt, false), false),
         };
-        let mut tab = Tab::new(dest.clone(), content, salt, false);
+        let read_only = matches!(dest, Destination::LocalFile(_));
+        let mut tab = Tab::new(dest.clone(), content, salt, read_only);
         tab.reveal = self
             .tab_strip
             .iter()
@@ -1015,6 +1038,69 @@ impl Workspace {
         self.follow_link(Place::at(Destination::File(id), fragment), in_new_tab);
     }
 
+    /// Opens an external local file directly inside a read-only Lockbook tab,
+    /// optionally landing on `lines` (1-based half-open line range).
+    pub fn open_local_file(
+        &mut self, path: PathBuf, lines: Option<std::ops::Range<usize>>, in_new_tab: bool,
+    ) {
+        let fragment = lines.and_then(|r| {
+            if r.start == 0 {
+                None
+            } else {
+                let end = r.end.max(r.start + 1);
+                Some(Fragment::Lines(r.start..end))
+            }
+        });
+        let place = Place::at(Destination::LocalFile(path), fragment);
+        self.follow_link(place, in_new_tab);
+    }
+
+    fn spawn_local_load(&self, target: SessionId, path: PathBuf) {
+        let queue = Arc::clone(&self.local_loads);
+        let ctx = self.ctx.clone();
+        spawn!({
+            let result = crate::tab::TabResources::load_local_file(&path);
+            queue
+                .lock()
+                .unwrap()
+                .push(CompletedLocalLoad { target, path, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn drain_local_loads(&mut self) {
+        let completed: Vec<CompletedLocalLoad> = {
+            let mut guard = self.local_loads.lock().unwrap();
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let res = self.resources();
+        for CompletedLocalLoad { target, path, result } in completed {
+            let expected = Destination::LocalFile(path);
+            let Some(tab) = self
+                .tabs
+                .get_any_mut(&target)
+                .filter(|t| t.destination == expected)
+            else {
+                continue;
+            };
+            tab.read_only = true;
+            match result {
+                Ok(doc) => {
+                    tab.content = open_content(&expected, Some(doc), &res, tab.salt, true);
+                    tab.first_draw = true;
+                    self.out.tabs_changed = true;
+                }
+                Err(failure) => {
+                    tab.content = ContentState::Failed(failure);
+                    self.out.tabs_changed = true;
+                }
+            }
+        }
+    }
+
     fn follow_link(&mut self, place: Place, in_new_tab: bool) {
         match in_new_tab {
             true => self.open_place_with(place, true, TabAction::Create),
@@ -1450,6 +1536,7 @@ impl Workspace {
     }
 
     pub fn process_task_updates(&mut self) {
+        self.drain_local_loads();
         let task_manager::Response { completed_loads, completed_saves } = self.tasks.update();
 
         let start = Instant::now();
@@ -1883,13 +1970,19 @@ impl Workspace {
     /// Whether the current tab's file has a rendered form to trade for its
     /// source.
     pub fn source_offered(&self) -> bool {
-        let Some(id) = self.current_tab().and_then(|t| file_dest(&t.destination)) else {
-            return false;
-        };
-        let files = self.files.read().unwrap();
-        files
-            .get_by_id(id)
-            .is_some_and(|f| DocType::from_name(&f.name).has_source_view())
+        match self.current_tab().map(|t| &t.destination) {
+            Some(Destination::File(id)) => {
+                let files = self.files.read().unwrap();
+                files
+                    .get_by_id(*id)
+                    .is_some_and(|f| DocType::from_name(&f.name).has_source_view())
+            }
+            Some(Destination::LocalFile(path)) => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| DocType::from_name(n).has_source_view()),
+            _ => false,
+        }
     }
 
     pub fn source_on(&self) -> bool {

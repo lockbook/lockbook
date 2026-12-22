@@ -6,6 +6,7 @@ pub mod local_link;
 pub use embed::EmbedResolver;
 pub use link::{FileCacheLinkResolver, LinkResolver, LinkState, ResolvedLink, rich_spans};
 pub use local_link::{
-    ArtifactBinding, LineRange, LocalFileSheet, LocalFileTarget, ThreadLinkContext,
-    ThreadLinkResolver,
+    ArtifactBinding, LineRange, LocalFileLinkResolver, LocalFileSheet, LocalFileTarget,
+    ThreadLinkContext, ThreadLinkResolver, can_open_in_lockbook_tab,
+    can_open_target_in_lockbook_tab,
 };

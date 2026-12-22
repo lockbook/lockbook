@@ -66,6 +66,7 @@ pub enum ImageState {
 pub enum ImageKey {
     File(Uuid),
     Web(String),
+    LocalFile(std::path::PathBuf),
 }
 
 impl ImageKey {
@@ -74,6 +75,7 @@ impl ImageKey {
         match self {
             ImageKey::File(id) => format!("lb://{id}"),
             ImageKey::Web(url) => url.clone(),
+            ImageKey::LocalFile(path) => format!("file://{}", path.to_string_lossy()),
         }
     }
 }
@@ -339,6 +341,15 @@ impl ImageCache {
                         let is_svg = url.ends_with(".svg") || bytes_look_like_svg(&bytes);
                         (bytes, is_svg)
                     }
+                    ImageKey::LocalFile(path) => {
+                        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                        let is_svg = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+                            || bytes_look_like_svg(&bytes);
+                        (bytes, is_svg)
+                    }
                 };
                 let bytes = if is_svg {
                     rasterize_svg(&bytes, matches!(key, ImageKey::File(_)), 2048.0, 1.0)?
@@ -424,7 +435,7 @@ impl ImageCache {
             // read before the bytes, so a write in between loads again later
             let hmac = match &key {
                 ImageKey::File(id) => core.document_hmac(*id).ok().flatten(),
-                ImageKey::Web(_) => None,
+                ImageKey::Web(_) | ImageKey::LocalFile(_) => None,
             };
             if hmac.is_some() && loader.inner.lock().unwrap().hmacs.get(&key) == hmac.as_ref() {
                 return;
@@ -450,6 +461,22 @@ impl ImageCache {
                         // Servers can return SVG without a `.svg` suffix
                         // (placehold.co's default); sniff the bytes too.
                         let is_svg = url.ends_with(".svg") || bytes_look_like_svg(&bytes);
+                        (bytes, is_svg)
+                    }
+                    ImageKey::LocalFile(path) => {
+                        #[cfg(target_arch = "wasm32")]
+                        let bytes: Vec<u8> = {
+                            let _ = path;
+                            return Err("local files are unavailable on this platform".into());
+                        };
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let bytes = std::fs::read(path)
+                            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                        let is_svg = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+                            || bytes_look_like_svg(&bytes);
                         (bytes, is_svg)
                     }
                 };
