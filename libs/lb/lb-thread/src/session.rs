@@ -54,6 +54,14 @@ pub async fn recover<S: Server, D: LocalDocuments>(
     Ok(lines)
 }
 
+pub fn active_turn(buffer: &Buffer) -> Option<(Uuid, String, String)> {
+    buffer
+        .turns()
+        .into_iter()
+        .find(|turn| turn.is_open())
+        .map(|turn| (turn.id, turn.start.by.clone(), turn.start.device.clone()))
+}
+
 pub fn lost(buffer: &Buffer, me: &Me) -> Vec<Line> {
     let mine = |by: &str, device: &str| by == me.by && device == me.device;
     let turns = buffer.turns();

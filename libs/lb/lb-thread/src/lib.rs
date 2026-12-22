@@ -12,12 +12,14 @@ mod claude;
 mod codex;
 mod download;
 mod fork;
+pub mod handoff;
 mod harness;
 mod host;
 mod process;
 pub mod render;
 mod session;
 mod signin;
+pub mod worktree;
 
 use lb_rs::Lb;
 use lb_rs::io::docs::LocalDocuments;
@@ -31,12 +33,21 @@ pub use claude::find as find_claude;
 pub use codex::{find as find_codex, models as codex_models};
 pub use download::{Fetch, Update, download, update};
 pub use fork::{fork, fork_through, seed};
+pub use handoff::{
+    HandoffError, HandoffKind, HandoffPlan, SessionRef, build_handoff_seed, handoff_in_place,
+    latest_session, plan_handoff,
+};
 pub use harness::{Approval, Harness, Model, ServiceTier};
-pub use host::host;
+pub use host::{host, host_with_handoff, send_with_handoff};
 use serde_json::Value;
-pub use session::{Command, Lease, lost, recover};
+pub use session::{Command, Lease, active_turn, lost, recover};
 pub use signin::{
     Account, Method, OPENS_TERMINAL, Signing, account, open_terminal, sign_in, terminal,
+};
+pub use worktree::{
+    CapturedFile, Compression, EncodedBlob, GitCheckpoint, MAX_UNTRACKED_FILE_BYTES, WorktreeError,
+    WorktreeHandoffReport, WorktreeOptions, capture_git_checkpoint, materialize_worktree,
+    materialize_worktree_with_options,
 };
 use std::cell::Cell;
 use std::fmt;

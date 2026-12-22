@@ -1,9 +1,10 @@
 use crate::claude;
+use crate::handoff::{HandoffError, HandoffPlan, build_handoff_seed, latest_session};
 use crate::harness::{
     self, Approval, Frame, Harness, Lifecycle, Picture, Rewound, Running, Session, Shot, Spawn,
     Stream, TaskBegan, TaskEnded, Turned,
 };
-use crate::session::{Command, Lease, lost};
+use crate::session::{Command, Lease, active_turn, lost};
 use crate::{
     Access, Answer, Error, Event, Me, Options, Wanted, Writing, append, checkout, embeds, push,
     read, sync,
@@ -14,13 +15,15 @@ use lb_rs::io::server::Server;
 use lb_rs::model::file_metadata::FileType;
 use lb_rs::model::thread::{Body, Item, Origin, Outcome, TaskKind, TaskStatus};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::future::pending;
+use std::future::{Future, pending};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -30,8 +33,75 @@ const REST_AFTER: Duration = Duration::from_secs(5 * 60);
 const NEWS_GRACE: Duration = Duration::from_secs(3);
 
 pub async fn host<S: Server, D: LocalDocuments>(
-    lb: &Lb<S, D>, thread: Uuid, opts: &Options, mut commands: UnboundedReceiver<Command>,
+    lb: &Lb<S, D>, thread: Uuid, opts: &Options, commands: UnboundedReceiver<Command>,
     on_event: impl FnMut(Event),
+) -> Result<(), Error> {
+    host_inner(lb, thread, opts, None, commands, on_event).await
+}
+
+/// Hosts `thread` after applying an in-place [`HandoffPlan`] on the first turn.
+///
+/// Re-checks under the thread lease that no turn is actively running before spawning the target
+/// harness in `plan.to_cwd` with `plan.seed` prepended to the first turn's prompt.
+pub async fn host_with_handoff<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, thread: Uuid, opts: &Options, plan: HandoffPlan,
+    commands: UnboundedReceiver<Command>, on_event: impl FnMut(Event),
+) -> Result<(), Error> {
+    host_inner(lb, thread, opts, Some(plan), commands, on_event).await
+}
+
+/// Sends a single turn on `thread` after applying an in-place [`HandoffPlan`], appending a new
+/// [`Body::Session`] to the same `.thread` without forking.
+pub async fn send_with_handoff<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, thread: Uuid, prompt: &str, opts: &Options, plan: HandoffPlan,
+    mut on_event: impl FnMut(Event), stop: impl Future<Output = ()>,
+) -> Result<Outcome, Error> {
+    let (tx, rx) = unbounded_channel();
+    let _ = tx.send(Command::Send {
+        prompt: prompt.to_string(),
+        model: None,
+        effort: None,
+        service_tier: None,
+        permission_mode: None,
+    });
+    let _ = tx.send(Command::Settle);
+
+    let (mine, outcome) = (Cell::new(None), Cell::new(None));
+    let watching = |event: Event| {
+        if let Event::Line(line) = &event {
+            match &line.body {
+                Body::Start { turn, from: None, .. } if mine.get().is_none() => {
+                    mine.set(Some(*turn))
+                }
+                Body::End { turn, outcome: how, .. }
+                    if mine.get() == Some(*turn) && outcome.get().is_none() =>
+                {
+                    outcome.set(Some(*how))
+                }
+                _ => {}
+            }
+        }
+        on_event(event)
+    };
+    let hosted = {
+        let mut hosting = pin!(host_with_handoff(lb, thread, opts, plan, rx, watching));
+        let mut stop = pin!(stop);
+        tokio::select! {
+            hosted = &mut hosting => hosted,
+            _ = &mut stop => {
+                let _ = tx.send(Command::Stop);
+                let _ = tx.send(Command::Close);
+                hosting.await
+            }
+        }
+    };
+    hosted?;
+    Ok(outcome.get().unwrap_or(Outcome::Failed))
+}
+
+async fn host_inner<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, thread: Uuid, opts: &Options, pending_handoff: Option<HandoffPlan>,
+    mut commands: UnboundedReceiver<Command>, on_event: impl FnMut(Event),
 ) -> Result<(), Error> {
     let me = Me { by: lb.get_account()?.username.clone(), device: opts.device.clone() };
     let _lease = Lease::take(lb, thread).await?;
@@ -61,6 +131,7 @@ pub async fn host<S: Server, D: LocalDocuments>(
             native: None,
             dir: opts.dir.clone(),
             seed: None,
+            pending_handoff,
             current: None,
             waiting: Vec::new(),
             writing: None,
@@ -136,6 +207,7 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     native: Option<String>,
     dir: PathBuf,
     seed: Option<String>,
+    pending_handoff: Option<HandoffPlan>,
 
     current: Option<Uuid>,
     waiting: Vec<Uuid>,
@@ -296,7 +368,43 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     async fn check(&mut self) -> Result<(), Error> {
         let _ = sync(self.lb).await;
         let buffer = read(self.lb, self.thread).await?;
-        let session = buffer.session();
+        if let Some(plan) = self.pending_handoff.take() {
+            if let Some((turn, by, device)) = active_turn(&buffer) {
+                return Err(HandoffError::ActiveTurn { turn, by, device }.into());
+            }
+            if let Some(task) = buffer.tasks().into_iter().find(|task| {
+                task.status == TaskStatus::Running
+                    && (task.by != self.me.by || task.device != self.me.device)
+            }) {
+                return Err(HandoffError::ActiveTask {
+                    task: task.id.to_string(),
+                    by: task.by.to_string(),
+                    device: task.device.to_string(),
+                }
+                .into());
+            }
+            if plan.to_by != self.me.by || plan.to_device != self.me.device {
+                return Err(Error::Thread(format!(
+                    "This handoff plan targets {}'s device {}, not {}'s device {}.",
+                    plan.to_by, plan.to_device, self.me.by, self.me.device
+                )));
+            }
+            if !plan.to_cwd.is_dir() {
+                return Err(HandoffError::MissingDirectory(plan.to_cwd).into());
+            }
+            self.harness = plan.to_harness;
+            self.dir = plan.to_cwd;
+            self.native = None;
+            self.seed = Some(plan.seed);
+            for line in lost(&buffer, &self.me) {
+                append(self.lb, self.thread, &line).await?;
+                self.wrote = true;
+                (self.on_event)(Event::Line(line));
+            }
+            self.checked = true;
+            return Ok(());
+        }
+        let session = latest_session(&buffer);
         if let Some(s) = &session {
             let Some(harness) = Harness::named(s.harness) else {
                 let whose = match s.harness {
@@ -317,9 +425,22 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
         if let Some(s) = &session {
             self.dir = PathBuf::from(s.cwd);
-            self.native = Some(s.native.to_string());
+            if s.native.is_empty() {
+                if let Some((turn, by, device)) = active_turn(&buffer)
+                    && (by != self.me.by || device != self.me.device)
+                {
+                    return Err(HandoffError::ActiveTurn { turn, by, device }.into());
+                }
+                self.native = None;
+            } else {
+                self.native = Some(s.native.to_string());
+            }
         }
-        self.seed = buffer.fork().map(|fork| fork.seed.to_string());
+        self.seed = if self.native.is_none() && !buffer.turns().is_empty() {
+            Some(build_handoff_seed(&buffer, None))
+        } else {
+            buffer.fork().map(|fork| fork.seed.to_string())
+        };
         for line in lost(&buffer, &self.me) {
             append(self.lb, self.thread, &line).await?;
             self.wrote = true;
@@ -456,6 +577,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         };
         match said {
             Ok(()) => {
+                if fresh {
+                    self.seed = None;
+                }
                 self.waiting.push(turn);
                 Ok(())
             }

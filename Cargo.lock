@@ -4778,9 +4778,11 @@ name = "lb-thread"
 version = "26.12.4"
 dependencies = [
  "base64 0.13.1",
+ "flate2",
  "lb-rs",
  "libc",
  "reqwest 0.13.5",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "similar",

@@ -164,7 +164,7 @@ pub fn seed(buffer: &Buffer) -> String {
     let left_out = from.saturating_sub(1);
 
     let mut seed = String::from("<thread-history>\n");
-    match buffer.session() {
+    match crate::handoff::latest_session(buffer) {
         Some(s) => seed.push_str(&format!(
             "This conversation continues a thread that ran as a session on {}'s device {}, in \
              {}. That session isn't available here, so this is its record",
