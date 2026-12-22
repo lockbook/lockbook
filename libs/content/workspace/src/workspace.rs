@@ -2304,6 +2304,23 @@ pub struct WsPresistentData {
     model_efforts: HashMap<String, String>,
     #[serde(default)]
     device: Option<String>,
+    #[serde(default)]
+    downloaded_harnesses: HashMap<String, DownloadedHarness>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct DownloadedHarness {
+    at: PathBuf,
+    updated: u64,
+}
+
+const HARNESS_UPDATE_EVERY: u64 = 24 * 60 * 60;
+
+fn unix_secs() -> u64 {
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -2380,6 +2397,7 @@ impl Default for WsPresistentData {
             thread_bookmarks: HashMap::new(),
             model_efforts: HashMap::new(),
             device: None,
+            downloaded_harnesses: HashMap::new(),
         }
     }
 }
@@ -2688,6 +2706,34 @@ impl WsPersistentStore {
         data.threads.insert(Uuid::nil(), prefs.clone());
         drop(data);
         self.write_to_file();
+    }
+
+    pub fn set_harness_downloaded(&mut self, harness: &str, at: &Path) {
+        let downloaded = DownloadedHarness { at: at.to_path_buf(), updated: unix_secs() };
+        let mut data = self.data.write().unwrap();
+        data.downloaded_harnesses
+            .insert(harness.to_string(), downloaded);
+        drop(data);
+        self.write_to_file();
+    }
+
+    pub fn harness_update_due(&mut self, harness: &str, at: &Path) -> bool {
+        let now = unix_secs();
+        let due = |downloaded: &DownloadedHarness| {
+            downloaded.at == at && now.saturating_sub(downloaded.updated) >= HARNESS_UPDATE_EVERY
+        };
+        let data = self.data.read().unwrap();
+        if !data.downloaded_harnesses.get(harness).is_some_and(due) {
+            return false;
+        }
+        drop(data);
+        let mut data = self.data.write().unwrap();
+        if let Some(downloaded) = data.downloaded_harnesses.get_mut(harness) {
+            downloaded.updated = now;
+        }
+        drop(data);
+        self.write_to_file();
+        true
     }
 
     pub fn get_column_width(&self) -> f32 {
@@ -3088,6 +3134,34 @@ mod seen_share_tests {
         share(a);
         sync(&mut t);
         assert!(t.ws.has_unseen_shares());
+    }
+}
+
+#[cfg(test)]
+mod harness_update_tests {
+    use super::{HARNESS_UPDATE_EVERY, WsPersistentStore, unix_secs};
+    use std::path::Path;
+
+    #[test]
+    fn a_harness_lockbook_downloaded_is_due_an_update_once_a_day() {
+        let mut store = WsPersistentStore::in_memory();
+        let (ours, theirs) = (Path::new("/home/.local/bin/claude"), Path::new("/opt/bin/claude"));
+        assert!(!store.harness_update_due("claude_code", ours));
+
+        store.set_harness_downloaded("claude_code", ours);
+        assert!(!store.harness_update_due("claude_code", ours));
+
+        let yesterday = unix_secs() - HARNESS_UPDATE_EVERY;
+        let mut data = store.data.write().unwrap();
+        data.downloaded_harnesses
+            .get_mut("claude_code")
+            .unwrap()
+            .updated = yesterday;
+        drop(data);
+        assert!(!store.harness_update_due("claude_code", theirs));
+        assert!(!store.harness_update_due("codex", ours));
+        assert!(store.harness_update_due("claude_code", ours));
+        assert!(!store.harness_update_due("claude_code", ours));
     }
 }
 

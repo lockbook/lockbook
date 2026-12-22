@@ -29,7 +29,7 @@ pub use access::{Access, Answer, HOLD, Wanted};
 pub use antigravity::{find as find_antigravity, models as antigravity_models};
 pub use claude::find as find_claude;
 pub use codex::{find as find_codex, models as codex_models};
-pub use download::{Fetch, download};
+pub use download::{Fetch, Update, download, update};
 pub use fork::{fork, fork_through, seed};
 pub use harness::{Approval, Harness, Model, ServiceTier};
 pub use host::host;

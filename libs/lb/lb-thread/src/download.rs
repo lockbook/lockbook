@@ -19,6 +19,12 @@ pub enum Fetch {
     Installing,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Update {
+    To { version: String },
+    Kept { said: String },
+}
+
 impl Harness {
     pub fn downloadable(self) -> bool {
         match self {
@@ -27,6 +33,59 @@ impl Harness {
             Harness::Codex => false,
         }
     }
+
+    pub fn updatable(self, cli: &Path) -> bool {
+        self == Harness::ClaudeCode && native(cli).is_some()
+    }
+
+    pub fn pinned(self) -> bool {
+        self == Harness::ClaudeCode && claude::pinned()
+    }
+}
+
+pub fn update(harness: Harness, cli: &Path) -> Result<Update, Error> {
+    if !harness.updatable(cli) {
+        let title = harness.title();
+        return Err(failed(&format!("{title} wasn't installed in a way Lockbook can update")));
+    }
+    let before = native(cli);
+    let ran = Command::new(cli)
+        .arg("update")
+        .env("NO_COLOR", "1")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(io)?;
+    if !ran.status.success() {
+        let why = said(&ran.stderr);
+        let why = why[..why.len().min(3)].join("\n");
+        return Err(failed(match why.is_empty() {
+            true => "its updater failed without saying why",
+            false => &why,
+        }));
+    }
+    Ok(match native(cli) {
+        Some(version) if Some(&version) != before.as_ref() => Update::To { version },
+        _ => Update::Kept { said: said(&ran.stdout).pop().unwrap_or_default() },
+    })
+}
+
+fn native(cli: &Path) -> Option<String> {
+    let real = fs::canonicalize(cli).ok()?;
+    let versions = real.parent()?;
+    let named = |dir: &Path, name: &str| dir.file_name().is_some_and(|dir| dir == name);
+    let own = named(versions, "versions") && named(versions.parent()?, "claude");
+    let version = real.file_name()?.to_str()?;
+    own.then(|| version.to_string())
+}
+
+fn said(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn download(harness: Harness, on: impl FnMut(Fetch)) -> Result<PathBuf, Error> {
@@ -474,6 +533,61 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(left, 0);
+    }
+
+    #[cfg(unix)]
+    const UPDATES: &str = r#"versions="$(dirname "$0")/../share/claude/versions"
+[ -e "$versions/1.0.1" ] && echo "Claude Code is up to date (1.0.1)" && exit 0
+cp "$versions/1.0.0" "$versions/1.0.1" && ln -sf "$versions/1.0.1" "$0""#;
+
+    #[cfg(unix)]
+    fn native_claude(home: &Path, script: &str) -> PathBuf {
+        let versions = home.join(".local/share/claude/versions");
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&versions).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let installed = versions.join("1.0.0");
+        fs::write(&installed, format!("#!/bin/sh\n{script}\n")).unwrap();
+        executable(&installed).unwrap();
+        let cli = bin.join("claude");
+        std::os::unix::fs::symlink(&installed, &cli).unwrap();
+        cli
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_names_the_version_claude_code_moved_to() {
+        let cli = native_claude(&home(), UPDATES);
+        assert!(Harness::ClaudeCode.updatable(&cli));
+        let moved = update(Harness::ClaudeCode, &cli).unwrap();
+        assert_eq!(moved, Update::To { version: "1.0.1".into() });
+        let again = update(Harness::ClaudeCode, &cli).unwrap();
+        assert_eq!(again, Update::Kept { said: "Claude Code is up to date (1.0.1)".into() });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_updater_that_fails_says_why() {
+        let script = "echo 'Error: Failed to install native update' >&2\n\
+                      echo 'the release server could not be reached' >&2\nexit 1";
+        let cli = native_claude(&home(), script);
+        let err = update(Harness::ClaudeCode, &cli).unwrap_err();
+        assert!(err.to_string().contains("could not be reached"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_claude_code_that_installed_itself_is_updated() {
+        let home = home();
+        let cli = home.join("claude");
+        fs::write(&cli, "#!/bin/sh\ntouch \"$0.ran\"\n").unwrap();
+        executable(&cli).unwrap();
+        assert!(!Harness::ClaudeCode.updatable(&cli));
+        assert!(update(Harness::ClaudeCode, &cli).is_err());
+        assert!(!home.join("claude.ran").exists());
+        let native = native_claude(&home, "exit 0");
+        assert!(!Harness::Codex.updatable(&native));
+        assert!(!Harness::Antigravity.updatable(&native));
     }
 
     #[test]
