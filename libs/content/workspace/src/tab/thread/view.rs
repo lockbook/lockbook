@@ -45,10 +45,12 @@ const TRACE_SIZE: f32 = 13.0;
 const MORE_LINES: usize = 10;
 const STAMP_SIZE: f32 = 11.0;
 const MESSAGE_ACTION_SIZE: f32 = 22.0;
+const TOUCH_ACTION_SIZE: f32 = 36.0;
 const MESSAGE_ACTION_GAP: f32 = Space::Sm.pts();
 const PLATE_PAD: egui::Vec2 = vec2(14.0, 9.0);
 
 const BOX_PAD: f32 = 20.0;
+const TOUCH_BOX_PAD_Y: f32 = 12.0;
 const BOX_TOOLBAR_BOTTOM_PAD: f32 = Space::Xs.pts();
 const BOX_TOOLBAR_GAP: f32 = 8.0;
 const BOX_TEXT_MAX: f32 = 220.0;
@@ -56,8 +58,15 @@ const BOX_TEXT_MAX: f32 = 220.0;
 const TEXT_DESCENDER_PAD: f32 = 6.0;
 const TOOLBAR: f32 = 28.0;
 const SETTINGS_HEIGHT: f32 = 34.0;
+const TOUCH_SETTINGS_HEIGHT: f32 = 40.0;
 const SETTINGS_PAD: f32 = Space::Sm.pts();
 const WAITING_ROW: f32 = 24.0;
+const TOUCH_WAITING_ROW: f32 = 40.0;
+const TOUCH_BUTTON_HEIGHT: f32 = 36.0;
+const TOUCH_MENU_ROW_HEIGHT: f32 = 44.0;
+const ACCESS_ROW_DESKTOP: f32 = 38.0;
+const ACCESS_ROW_TOUCH: f32 = 50.0;
+const ERROR_EXPANDED_MAX: f32 = 140.0;
 const APPROVAL_TOP_RADIUS: u8 = 16;
 const APPROVAL_SIDE_INSET: f32 = 16.0;
 const APPROVAL_PAD: f32 = 16.0;
@@ -169,6 +178,68 @@ fn options(options: &[(&str, Option<&str>)]) -> Options {
     options.iter().map(owned).collect()
 }
 
+pub(super) fn is_touch(ctx: &egui::Context) -> bool {
+    matches!(ctx.os(), egui::os::OperatingSystem::IOS | egui::os::OperatingSystem::Android)
+}
+
+fn field_in_open_code_fence(field: &MdEdit) -> bool {
+    let cursor = field.renderer.buffer.current.selection.1;
+    let byte = field.renderer.offset_to_byte(cursor).0;
+    in_open_code_fence(&field.renderer.buffer.current.text, byte)
+}
+
+fn has_ime_event(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+}
+
+fn has_typing_input(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|e| match e {
+            egui::Event::Text(text) => !text.is_empty(),
+            egui::Event::Ime(egui::ImeEvent::Commit(text)) => !text.is_empty(),
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => !text.is_empty(),
+            _ => false,
+        })
+    })
+}
+
+fn is_settled_tool(step: &Step, turn_running: bool) -> Option<&Tool> {
+    let Step::Tool(tool) = step else { return None };
+    let settled = (!turn_running || tool.done)
+        && !tool.failed
+        && tool.pictures.is_empty()
+        && tool.background != Some(TaskStatus::Running);
+    settled.then_some(tool.as_ref())
+}
+
+/// Quiet one-line summary for a collapsed run of consecutive settled tool calls,
+/// e.g. `"3 tool calls · Read 2, Ran 1"`.
+pub(super) fn tool_group_summary(tools: &[&Tool]) -> String {
+    let total = tools.len();
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for tool in tools {
+        let verb = tool.verb_after();
+        if let Some((_, n)) = counts.iter_mut().find(|(v, _)| *v == verb) {
+            *n += 1;
+        } else {
+            counts.push((verb, 1));
+        }
+    }
+    let noun = if total == 1 { "tool call" } else { "tool calls" };
+    if counts.is_empty() {
+        return format!("{total} {noun}");
+    }
+    let shown: Vec<String> = counts
+        .iter()
+        .take(3)
+        .map(|(verb, n)| format!("{verb} {n}"))
+        .collect();
+    let more = counts.len().saturating_sub(3);
+    let breakdown =
+        if more > 0 { format!("{}, +{more} more", shown.join(", ")) } else { shown.join(", ") };
+    format!("{total} {noun} · {breakdown}")
+}
+
 impl Thread {
     pub fn show(&mut self, ui: &mut Ui) -> (Rect, bool, bool) {
         self.poll_run();
@@ -196,38 +267,70 @@ impl Thread {
         let left = full.left() + ((full.width() - width) / 2.0).max(EDGE);
         let lay = Lay { left, width, narrow };
 
+        let touch = is_touch(ui.ctx());
+        self.error_expanded &= self.error.is_some();
+
         // the message box takes its keys before anything is laid out, so it grows this frame
         let composer_id = self.salt.with("thread_composer");
         let mut send = false;
-        if self
-            .reviewing
-            .as_ref()
-            .is_some_and(|id| !self.approvals().iter().any(|a| a.id == *id))
-        {
+        if self.reviewing.as_ref().is_some_and(|id| {
+            let is_access = id == "access" && self.asking.is_some();
+            !is_access && !self.approvals().iter().any(|a| a.id == *id)
+        }) {
             self.reviewing = None;
         }
-        let settings_open = ["thread_model", "thread_authorization"]
-            .into_iter()
-            .any(|name| context_menu::is_open_id(ui.ctx(), self.salt.with(name)));
+        let mut settings_open = self.touch_menu.is_some()
+            || ["thread_model", "thread_authorization"]
+                .into_iter()
+                .any(|name| context_menu::is_open_id(ui.ctx(), self.salt.with(name)));
+        if settings_open && !self.embedded && !elsewhere {
+            let tapped_composer = self.text_rect.is_finite()
+                && ui.input(|i| {
+                    i.pointer.primary_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|pos| self.text_rect.contains(pos))
+                });
+            if has_typing_input(ui.ctx()) || tapped_composer {
+                context_menu::close(ui.ctx());
+                self.touch_menu = None;
+                settings_open = false;
+                if self.editing.is_none() {
+                    ui.memory_mut(|m| m.request_focus(composer_id));
+                }
+            }
+        }
+        let ime_event = has_ime_event(ui.ctx());
         if let Some(edit) = &mut self.editing {
             edit.rect = Rect::NOTHING;
             let id = self.salt.with(edit.turn).with("edit_prompt");
             if !self.embedded && !elsewhere && !settings_open && ui.memory(|m| m.has_focus(id)) {
-                let composing = edit.field.renderer.ime_marked.is_some();
+                let composing = edit.field.renderer.ime_marked.is_some() || ime_event;
                 let completing = edit.field.emoji_completions.active
                     || edit.field.link_completions.active
                     || edit.field.language_completions.active;
+                let in_fence = field_in_open_code_fence(&edit.field);
                 if !composing && ui.input_mut(|i| i.consume_key_exact(Modifiers::NONE, Key::Escape))
                 {
                     self.keep();
                 } else if !composing
                     && ui.input_mut(|i| {
                         i.consume_key(Modifiers::COMMAND, Key::Enter)
-                            || (!completing && i.consume_key_exact(Modifiers::NONE, Key::Enter))
+                            || (!completing
+                                && !in_fence
+                                && i.consume_key_exact(Modifiers::NONE, Key::Enter))
                     })
                 {
                     self.save_edit();
                 } else {
+                    if !composing
+                        && !completing
+                        && ui.input_mut(|i| i.consume_key_exact(Modifiers::SHIFT, Key::Enter))
+                    {
+                        edit.field.event.internal_events.push(
+                            crate::tab::markdown_editor::input::Event::Newline { shift: false },
+                        );
+                    }
                     let events = edit.field.drain_workspace_events(ui.ctx());
                     edit.field.event.internal_events.extend(events);
                     let _ = edit.field.handle_input(ui.ctx(), id);
@@ -241,17 +344,29 @@ impl Thread {
             let completing = self.composer.emoji_completions.active
                 || self.composer.link_completions.active
                 || self.composer.language_completions.active;
-            // Enter sends and Shift+Enter breaks the line; a completion takes Enter first
+            // Enter sends outside open code fences; Shift+Enter inserts a newline and continues lists
             let focused = ui.memory(|m| m.has_focus(composer_id));
-            let composing = self.composer.renderer.ime_marked.is_some();
+            let composing = self.composer.renderer.ime_marked.is_some() || ime_event;
+            let in_fence = field_in_open_code_fence(&self.composer);
             send = focused
                 && self.editing.is_none()
                 && !composing
                 && ui.ctx().input_mut(|i| {
                     i.consume_key(Modifiers::COMMAND, Key::Enter)
-                        || (!completing && i.consume_key_exact(Modifiers::NONE, Key::Enter))
+                        || (!completing
+                            && !in_fence
+                            && i.consume_key_exact(Modifiers::NONE, Key::Enter))
                 });
-            if focused && !completing && !composing {
+            if focused && self.editing.is_none() && !completing && !composing {
+                if ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key_exact(Modifiers::SHIFT, Key::Enter))
+                {
+                    self.composer
+                        .event
+                        .internal_events
+                        .push(crate::tab::markdown_editor::input::Event::Newline { shift: false });
+                }
                 let pressed =
                     |key: Key| ui.input(|i| i.key_pressed(key) && i.modifiers == Modifiers::NONE);
                 let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
@@ -274,10 +389,10 @@ impl Thread {
                     ui.ctx().input_mut(|i| i.consume_key(Modifiers::NONE, key));
                 }
             }
-            let reading = self
-                .rows
-                .iter()
-                .any(|row| ui.memory(|m| m.has_focus(self.salt.with(row.view.id).with("answer"))));
+            let reading = self.rows.iter().any(|row| {
+                let salt = self.salt.with(row.view.id);
+                ui.memory(|m| m.has_focus(salt.with("answer")) || m.has_focus(salt.with("prompt")))
+            });
             let typed = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
             if reading && typed {
                 ui.memory_mut(|m| m.request_focus(composer_id));
@@ -289,12 +404,19 @@ impl Thread {
         self.initialized = true;
 
         let text_width = lay.width - 2.0 * BOX_PAD;
+        let box_pad_y = if touch { TOUCH_BOX_PAD_Y } else { BOX_PAD };
+        let min_rows = if touch { 1.0 } else { 2.0 };
+        let settings_height = if touch { TOUCH_SETTINGS_HEIGHT } else { SETTINGS_HEIGHT };
         let text_height = (self.composer.measure_height(text_width) + TEXT_DESCENDER_PAD)
-            .clamp(2.0 * self.composer.row_height() + TEXT_DESCENDER_PAD, BOX_TEXT_MAX);
+            .clamp(min_rows * self.composer.row_height() + TEXT_DESCENDER_PAD, BOX_TEXT_MAX);
         let box_height = match elsewhere {
-            true => Space::Sm.pts() + TOOLBAR + Space::Sm.pts(),
+            true => {
+                Space::Sm.pts()
+                    + (if touch { TOUCH_BUTTON_HEIGHT } else { TOOLBAR })
+                    + Space::Sm.pts()
+            }
             false => {
-                BOX_PAD + text_height + BOX_TOOLBAR_GAP + SETTINGS_HEIGHT + BOX_TOOLBAR_BOTTOM_PAD
+                box_pad_y + text_height + BOX_TOOLBAR_GAP + settings_height + BOX_TOOLBAR_BOTTOM_PAD
             }
         };
         let keyboard = ui.memory(|m| m.data.get_temp::<f32>(Id::unique("ws_keyboard_height")));
@@ -379,16 +501,7 @@ impl Thread {
             pos2(lay.left + APPROVAL_SIDE_INSET, box_rect.top() - visible_approval_h),
             vec2(approval_width, visible_approval_h),
         );
-        let behind = self
-            .tasks
-            .iter()
-            .any(|task| task.status == TaskStatus::Running);
-        let notes = usize::from(behind)
-            + usize::from(self.error.is_some())
-            + usize::from(self.updated.is_some())
-            + usize::from(self.signing_row())
-            + usize::from(self.asking.is_some());
-        let notes_height = notes as f32 * WAITING_ROW;
+        let notes_height = self.measure_notes_height(ui, lay.width, touch);
         let turns = match self.embedded {
             true => full,
             false => {
@@ -401,7 +514,7 @@ impl Thread {
         if !self.embedded {
             let notes =
                 Rect::from_min_size(pos2(lay.left, turns.bottom()), vec2(lay.width, notes_height));
-            self.show_notes(ui, &t, notes);
+            self.show_notes(ui, &t, notes, touch);
             if has_approval_panel {
                 if let Some(approval) = shown_approval {
                     let slide_x = swap_dir * (1.0 - page_t) * 16.0;
@@ -430,7 +543,17 @@ impl Thread {
             match host {
                 Host::Elsewhere { by, device } => self.show_fork(ui, &t, box_rect, &by, &device),
                 _ => {
-                    self.show_box(ui, &t, box_rect, text_height, composer_id, send);
+                    self.show_box(
+                        ui,
+                        &t,
+                        box_rect,
+                        text_height,
+                        box_pad_y,
+                        settings_height,
+                        composer_id,
+                        send,
+                        touch,
+                    );
                     self.composer.show_completions(ui);
                 }
             }
@@ -456,22 +579,55 @@ impl Thread {
     }
 
     fn show_turns(&mut self, ui: &mut Ui, t: &Theme, lay: &Lay, rect: Rect, now: i64) {
-        self.user_scrolled = ui.rect_contains_pointer(rect)
-            && ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
-        let steps = self.marker_steps(ui, rect);
-        let following = self.following;
+        let touch = is_touch(ui.ctx());
+        let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
+        let wheel_event_y: f32 = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                    _ => None,
+                })
+                .sum()
+        });
+        let pointer_in_rect = ui.rect_contains_pointer(rect);
+        self.user_scrolled = pointer_in_rect && scroll_delta != egui::Vec2::ZERO;
+        let steps = if touch { 0 } else { self.marker_steps(ui, rect) };
         let frame = ui.ctx().cumulative_frame_nr();
         let seek = self
             .seek
             .filter(|seek| frame == seek.1 + 1)
             .map(|seek| seek.0);
+
+        // Stay pinned to the bottom through streaming layout growth until the user
+        // explicitly scrolls or drags up, or navigates via a marker.
+        let wheel_up = pointer_in_rect && (scroll_delta.y > 0.5 || wheel_event_y > 0.0);
+        let wheel_down = pointer_in_rect && (scroll_delta.y < -0.5 || wheel_event_y < 0.0);
+        let drag_up = ui.input(|i| {
+            i.pointer.primary_down()
+                && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
+                && i.pointer.delta().y > 0.5
+        });
+        let drag_down = ui.input(|i| {
+            i.pointer.primary_down()
+                && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
+                && i.pointer.delta().y < -0.5
+        });
+        if wheel_up || drag_up || seek.is_some() || steps != 0 {
+            self.following = false;
+        }
+        let jumping = std::mem::take(&mut self.jump);
+        if jumping {
+            self.following = true;
+        }
+        let following = self.following && seek.is_none();
         let out = ui
             .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(rect.intersect(ui.clip_rect()));
                 ScrollArea::vertical()
                     .id_salt(self.salt.with("thread_turns"))
                     .auto_shrink([false, false])
-                    .stick_to_bottom(true)
+                    .stick_to_bottom(following)
                     .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         let origin = ui.cursor().min;
@@ -568,6 +724,7 @@ impl Thread {
                                 state,
                                 writing: self.writing.as_ref().filter(|w| w.turn == id),
                                 following,
+                                touch,
                                 now,
                                 salt: self.salt.with(id),
                                 agent,
@@ -610,16 +767,20 @@ impl Thread {
                             None => {}
                         }
                         crate::paint_text(ui.painter(), ui.clip_rect(), areas);
-                        for row in self.rows.iter_mut().chain(&mut self.sending) {
-                            row.prompt.paint_over(ui);
-                        }
                         ui.allocate_rect(
                             Rect::from_min_max(origin, pos2(origin.x + ui.available_width(), y)),
                             Sense::hover(),
                         );
-                        if std::mem::take(&mut self.jump) {
-                            let end = Rect::from_min_size(pos2(origin.x, y - 1.0), vec2(1.0, 1.0));
-                            ui.scroll_to_rect(end, Some(Align::BOTTOM));
+                        if following {
+                            let end = Rect::from_min_size(
+                                pos2(origin.x, (y - 1.0).max(origin.y)),
+                                vec2(1.0, 1.0),
+                            );
+                            ui.scroll_to_rect_animation(
+                                end,
+                                Some(Align::BOTTOM),
+                                ScrollAnimation::none(),
+                            );
                         }
                         if running {
                             // the spinner turns and the clock counts
@@ -629,9 +790,25 @@ impl Thread {
                     })
             })
             .inner;
-        let end = out.content_size.y - out.inner_rect.height();
-        self.following = out.state.clamped_offset().y >= end - 2.0;
-        self.rail(ui, t, rect, out.inner_rect, &out.inner, steps);
+        let end = (out.content_size.y - out.inner_rect.height()).max(0.0);
+        let offset = out.state.clamped_offset().y;
+        if !following && seek.is_none() {
+            if (wheel_down || drag_down) && offset >= end - 4.0 {
+                self.following = true;
+            }
+        } else if following
+            && !jumping
+            && offset < end - 2.0
+            && offset + 2.0 < self.last_scroll_offset
+            && self.last_scroll_offset > 0.0
+            && ui.input(|i| i.pointer.any_down() || i.any_touches())
+        {
+            self.following = false;
+        }
+        self.last_scroll_offset = offset;
+        if !touch {
+            self.rail(ui, t, rect, out.inner_rect, &out.inner, steps);
+        }
     }
 
     fn marker_steps(&mut self, ui: &Ui, rect: Rect) -> i32 {
@@ -826,36 +1003,87 @@ impl Thread {
             });
     }
 
-    fn show_notes(&mut self, ui: &mut Ui, t: &Theme, rect: Rect) {
-        let mut row = Rect::from_min_size(rect.min, vec2(rect.width(), WAITING_ROW));
+    fn measure_error_note_height(&self, ui: &Ui, width: f32, touch: bool) -> f32 {
+        let Some(error) = &self.error else { return 0.0 };
+        let base = if touch { TOUCH_WAITING_ROW } else { WAITING_ROW };
+        if !self.error_expanded {
+            return base;
+        }
+        let pad = Space::Sm.pts();
+        let inner_w = (width - 2.0 * pad).max(80.0);
+        let label = GlyphonLabel::new(error, Color32::PLACEHOLDER)
+            .font_size(TRACE_SIZE)
+            .max_width(inner_w)
+            .build(ui.ctx());
+        let btn_h = if touch { TOUCH_BUTTON_HEIGHT } else { 22.0 };
+        let body_h = label.size.y.min(ERROR_EXPANDED_MAX);
+        pad + body_h + Space::Xs.pts() + btn_h + pad + Space::Xs.pts()
+    }
+
+    fn measure_notes_height(&self, ui: &Ui, width: f32, touch: bool) -> f32 {
+        let row_h = if touch { TOUCH_WAITING_ROW } else { WAITING_ROW };
+        let behind = self
+            .tasks
+            .iter()
+            .any(|task| task.status == TaskStatus::Running);
+        let mut h = 0.0;
+        if self.error.is_some() {
+            h += self.measure_error_note_height(ui, width, touch);
+        }
+        if self.updated.is_some() {
+            h += row_h;
+        }
+        if self.signing_row() {
+            h += row_h;
+        }
+        if self.asking.is_some() {
+            h += if touch { ACCESS_ROW_TOUCH } else { ACCESS_ROW_DESKTOP } + Space::Xs.pts();
+        }
+        if behind {
+            h += row_h;
+        }
+        h
+    }
+
+    fn show_notes(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, touch: bool) {
+        let row_h = if touch { TOUCH_WAITING_ROW } else { WAITING_ROW };
+        let mut y = rect.top();
         if let Some(error) = self.error.clone() {
-            if self.note(ui, t, row, &error, t.danger(), "Dismiss") {
+            let h = self.measure_error_note_height(ui, rect.width(), touch);
+            let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), h));
+            if self.show_error_note(ui, t, row, &error, touch) {
                 self.error = None;
+                self.error_expanded = false;
             }
-            row = row.translate(vec2(0.0, WAITING_ROW));
+            y += h;
         }
 
         if let Some(updated) = self.updated.clone() {
-            if self.note(ui, t, row, &updated, t.neutral_fg_secondary(), "Hide") {
+            let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_h));
+            if self.note(ui, t, row, &updated, t.neutral_fg_secondary(), "Hide", touch) {
                 self.updated = None;
             }
-            row = row.translate(vec2(0.0, WAITING_ROW));
+            y += row_h;
         }
 
         if self.signing_row() {
-            self.show_signing(ui, t, row);
-            row = row.translate(vec2(0.0, WAITING_ROW));
+            let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_h));
+            self.show_signing(ui, t, row, touch);
+            y += row_h;
         }
 
         if let Some(asking) = self.asking.clone() {
+            let card_h = if touch { ACCESS_ROW_TOUCH } else { ACCESS_ROW_DESKTOP };
+            let card = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), card_h));
             let how = if asking.write { "read and write in" } else { "read" };
             let text = format!("Lockbook asks to {how} {}: {}", asking.path, asking.reason);
-            if let Some(answer) = self.ask(ui, t, row, &text, "access", None) {
+            if let Some(answer) = self.ask(ui, t, card, &text, "access", None) {
                 self.answer(answer.allows());
             }
-            row = row.translate(vec2(0.0, WAITING_ROW));
+            y += card_h + Space::Xs.pts();
         }
 
+        let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_h));
         let running: Vec<&TaskView> = self
             .tasks
             .iter()
@@ -884,19 +1112,23 @@ impl Thread {
         };
         let ids: Vec<String> = running.iter().map(|task| task.id.clone()).collect();
         let can_stop = self.run.is_some();
-        let room = if can_stop { TOOLBAR } else { 0.0 };
+        let stop_size = if touch { TOUCH_ACTION_SIZE } else { 18.0 };
+        let room = if can_stop { stop_size + Space::Sm.pts() } else { 0.0 };
         spinner(ui, t, pos2(row.left() + 7.0, row.center().y));
         let label = GlyphonLabel::new(&text, t.neutral_fg_secondary())
             .font_size(TRACE_SIZE)
-            .max_width(row.width() - INDENT - room)
+            .max_width((row.width() - INDENT - room).max(40.0))
             .text_overflow(TextOverflow::EndEllipsis)
             .build(ui.ctx());
         let top = row.center().y - label.size.y / 2.0;
         let wide = label.size.x;
         label.paint(ui.painter(), pos2(row.left() + INDENT, top));
         if can_stop {
-            let at = pos2(row.left() + INDENT + wide + Space::Sm.pts() + 9.0, row.center().y);
-            let button = Rect::from_center_size(at, vec2(18.0, 18.0));
+            let at = pos2(
+                row.left() + INDENT + wide + Space::Sm.pts() + stop_size / 2.0,
+                row.center().y,
+            );
+            let button = Rect::from_center_size(at, vec2(stop_size, stop_size));
             let resp = hand(ui, button, self.salt.with("thread_behind_stop"));
             if resp.hovered() {
                 ui.painter()
@@ -913,10 +1145,115 @@ impl Thread {
         }
     }
 
-    fn note(&self, ui: &Ui, t: &Theme, row: Rect, text: &str, ink: Color32, tip: &str) -> bool {
+    fn show_error_note(
+        &mut self, ui: &mut Ui, t: &Theme, row: Rect, error: &str, touch: bool,
+    ) -> bool {
+        let close_w = if touch { TOUCH_ACTION_SIZE } else { WAITING_ROW };
+        if !self.error_expanded {
+            let label = GlyphonLabel::new(&error.replace('\n', " "), t.danger())
+                .font_size(TRACE_SIZE)
+                .max_width((row.width() - close_w - Space::Xs.pts()).max(40.0))
+                .text_overflow(TextOverflow::EndEllipsis)
+                .build(ui.ctx());
+            let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
+            let hit_rect = Rect::from_min_max(row.min, pos2(row.right() - close_w, row.bottom()));
+            let expandable = label.elided || error.contains('\n') || touch;
+            let whole = if expandable {
+                hand(ui, hit_rect, self.salt.with(("error_note", "expand")))
+            } else {
+                ui.interact(
+                    Rect::from_min_size(at, label.size),
+                    self.salt.with(("error_note", "said")),
+                    Sense::hover(),
+                )
+            };
+            if !touch {
+                let tip = if label.elided || error.contains('\n') {
+                    format!("{error}\n(Click to expand)")
+                } else {
+                    error.to_string()
+                };
+                tip_text(ui.ctx(), &whole, tip);
+            }
+            if expandable && whole.clicked() {
+                self.error_expanded = true;
+            }
+            label.paint(ui.painter(), at);
+            let close = Rect::from_min_max(pos2(row.right() - close_w, row.top()), row.max);
+            let resp = ui.interact(close, self.salt.with("Dismiss"), sense_click());
+            let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
+            let x = ui
+                .painter()
+                .layout_no_wrap(phosphor::X.into(), phosphor_font_id(12.0), ink);
+            ui.painter().galley(close.center() - x.size() / 2.0, x, ink);
+            tip_text(ui.ctx(), &resp, "Dismiss");
+            return resp.clicked();
+        }
+
+        // Expanded inline error card so the full error is readable and copyable on touch & desktop.
+        let card = Rect::from_min_max(row.min, pos2(row.right(), row.bottom() - Space::Xs.pts()));
+        let fill = t.neutral_bg_secondary().lerp_to_gamma(t.danger(), 0.08);
+        let border = t.danger().lerp_to_gamma(t.neutral_bg_tertiary(), 0.65);
+        paint_plate(ui, card, Radius::Control.corner(), fill, border);
+        let pad = Space::Sm.pts();
+        let inner = card.shrink(pad);
+        let btn_h = if touch { TOUCH_BUTTON_HEIGHT } else { 22.0 };
+        let body_h = (inner.height() - btn_h - Space::Xs.pts()).max(16.0);
+        let body_rect = Rect::from_min_size(inner.min, vec2(inner.width(), body_h));
+        ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
+            ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+            ScrollArea::vertical()
+                .id_salt(self.salt.with("error_note_scroll"))
+                .auto_shrink([false, false])
+                .max_height(body_h)
+                .show(ui, |ui| {
+                    let label = GlyphonLabel::new(error, t.danger())
+                        .font_size(TRACE_SIZE)
+                        .max_width(inner.width())
+                        .build(ui.ctx());
+                    let (slot, _) = ui.allocate_exact_size(label.size, Sense::hover());
+                    label.paint(ui.painter(), slot.min);
+                });
+        });
+
+        let btn_y = inner.bottom() - btn_h;
+        let mut right = inner.right();
+        let mut dismissed = false;
+        for (label, primary) in [("Dismiss", true), ("Collapse", false), ("Copy", false)] {
+            let (plate, ink) = match primary {
+                true => (t.neutral_fg(), t.neutral_bg()),
+                false => (t.neutral_bg_tertiary(), t.neutral_fg()),
+            };
+            let said =
+                ui.painter()
+                    .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
+            let w = (said.size().x + 2.0 * Space::Sm.pts()).max(if touch { 68.0 } else { 0.0 });
+            let button = Rect::from_min_size(pos2(right - w, btn_y), vec2(w, btn_h));
+            let resp = hand(ui, button, self.salt.with(("error_note_btn", label)));
+            ui.painter()
+                .rect_filled(button, Radius::Control.corner(), plate);
+            ui.painter()
+                .galley(button.center() - said.size() / 2.0, said, ink);
+            if resp.clicked() {
+                match label {
+                    "Dismiss" => dismissed = true,
+                    "Collapse" => self.error_expanded = false,
+                    "Copy" => ui.ctx().copy_text(error.to_owned()),
+                    _ => {}
+                }
+            }
+            right = button.left() - Space::Xs.pts();
+        }
+        dismissed
+    }
+
+    fn note(
+        &self, ui: &Ui, t: &Theme, row: Rect, text: &str, ink: Color32, tip: &str, touch: bool,
+    ) -> bool {
+        let close_w = if touch { TOUCH_ACTION_SIZE } else { WAITING_ROW };
         let label = GlyphonLabel::new(&text.replace('\n', " "), ink)
             .font_size(TRACE_SIZE)
-            .max_width(row.width() - WAITING_ROW - Space::Xs.pts())
+            .max_width((row.width() - close_w - Space::Xs.pts()).max(40.0))
             .text_overflow(TextOverflow::EndEllipsis)
             .build(ui.ctx());
         let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
@@ -924,7 +1261,7 @@ impl Thread {
         let whole = ui.interact(said, self.salt.with((tip, "said")), Sense::hover());
         tip_text(ui.ctx(), &whole, text);
         label.paint(ui.painter(), at);
-        let close = Rect::from_min_max(pos2(row.right() - WAITING_ROW, row.top()), row.max);
+        let close = Rect::from_min_max(pos2(row.right() - close_w, row.top()), row.max);
         let resp = ui.interact(close, self.salt.with(tip), sense_click());
         let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
         let x = ui
@@ -939,7 +1276,7 @@ impl Thread {
         !matches!(self.account, None | Some((_, Signed::Checking(_) | Signed::In)))
     }
 
-    fn show_signing(&mut self, ui: &Ui, t: &Theme, row: Rect) {
+    fn show_signing(&mut self, ui: &Ui, t: &Theme, row: Rect, touch: bool) {
         let Some((harness, signed)) = &self.account else { return };
         let (harness, title) = (*harness, harness.title());
         let now = match signed {
@@ -978,7 +1315,7 @@ impl Thread {
             }
             _ => return,
         };
-        let clicked = self.buttons(ui, t, row, &text, "signing", &buttons);
+        let clicked = self.buttons(ui, t, row, &text, "signing", &buttons, touch);
         let methods = match signed {
             Signed::Out(methods) => methods.clone(),
             _ => Vec::new(),
@@ -1024,8 +1361,9 @@ impl Thread {
     }
 
     fn buttons(
-        &self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str, labels: &[&str],
+        &self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str, labels: &[&str], touch: bool,
     ) -> Vec<Response> {
+        let btn_h = if touch { TOUCH_BUTTON_HEIGHT } else { WAITING_ROW - Space::Xs.pts() };
         let mut right = row.right();
         let mut placed = Vec::new();
         for (at, label) in labels.iter().enumerate().rev() {
@@ -1037,7 +1375,8 @@ impl Thread {
             let said =
                 ui.painter()
                     .layout_no_wrap((*label).into(), FontId::proportional(TRACE_SIZE), ink);
-            let size = vec2(said.size().x + 2.0 * Space::Sm.pts(), WAITING_ROW - Space::Xs.pts());
+            let pad_x = if touch { Space::Md.pts() } else { Space::Sm.pts() };
+            let size = vec2(said.size().x + 2.0 * pad_x, btn_h);
             let button = Rect::from_center_size(pos2(right - size.x / 2.0, row.center().y), size);
             let resp = hand(ui, button, self.salt.with(("thread_buttons", key, *label)));
             ui.painter()
@@ -1068,6 +1407,27 @@ impl Thread {
     fn ask(
         &mut self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str, wider: Option<&str>,
     ) -> Option<Answer> {
+        let touch = is_touch(ui.ctx());
+        // Render access requests inside a calm, padded surface card so they read cleanly.
+        let inner_row = if key == "access" {
+            let fill = if t.light() {
+                t.neutral_bg_secondary()
+            } else {
+                t.wash_toward_neutral_fg(t.neutral_bg_secondary(), 0.03)
+            };
+            paint_plate(ui, row, Radius::Control.corner(), fill, t.neutral_bg_tertiary());
+            row.shrink2(vec2(Space::Md.pts(), Space::Xxs.pts()))
+        } else {
+            row
+        };
+        let btn_pad_x = if touch { Space::Md.pts() } else { Space::Sm.pts() };
+        let btn_h = if touch {
+            TOUCH_BUTTON_HEIGHT
+        } else if key == "access" {
+            26.0
+        } else {
+            WAITING_ROW - Space::Xs.pts()
+        };
         let button_text = |label: &str| {
             ui.painter().layout_no_wrap(
                 label.into(),
@@ -1075,9 +1435,9 @@ impl Thread {
                 t.neutral_fg(),
             )
         };
-        let button_width = |label: &str| button_text(label).size().x + 2.0 * Space::Sm.pts();
+        let button_width = |label: &str| button_text(label).size().x + 2.0 * btn_pad_x;
         let widening = wider.map_or(0.0, |_| button_width(ALLOW_FOLDER) + Space::Xs.pts());
-        let room = row.width()
+        let room = inner_row.width()
             - button_width("Deny")
             - button_width("Review…").max(button_width("Allow"))
             - 2.0 * Space::Xs.pts()
@@ -1090,9 +1450,10 @@ impl Thread {
                 .build(ui.ctx())
         };
         let mut label = layout(room - widening);
-        // Never allow a command directly from a shortened preview.
-        let review = key != "access"
-            && (label.elided || room - widening <= 0.0 || text.contains(['\n', '\r']));
+        // Never allow a command directly from a shortened preview; on touch also require
+        // review when an access request's reason is truncated (no hover tooltip on touch).
+        let truncated = label.elided || room - widening <= 0.0 || text.contains(['\n', '\r']);
+        let review = (key != "access" || touch) && truncated;
         if review && widening > 0.0 {
             label = layout(room);
         }
@@ -1101,7 +1462,7 @@ impl Thread {
         if wider.is_some() && !review {
             buttons.push((ALLOW_FOLDER, Answer::AllowWider));
         }
-        let mut right = row.right();
+        let mut right = inner_row.right();
         let mut answer = None;
         for (label, chosen) in buttons {
             let (plate, ink) = match chosen {
@@ -1111,11 +1472,17 @@ impl Thread {
             let said =
                 ui.painter()
                     .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
-            let size = vec2(said.size().x + 2.0 * Space::Sm.pts(), WAITING_ROW - Space::Xs.pts());
-            let button = Rect::from_center_size(pos2(right - size.x / 2.0, row.center().y), size);
+            let size = vec2(said.size().x + 2.0 * btn_pad_x, btn_h);
+            let button =
+                Rect::from_center_size(pos2(right - size.x / 2.0, inner_row.center().y), size);
             let resp = hand(ui, button, self.salt.with(("thread_ask", key, label)));
+            let fill = if resp.hovered() && chosen != Answer::Allow {
+                t.wash_toward_neutral_fg(plate, Theme::HOVER_WASH)
+            } else {
+                plate
+            };
             ui.painter()
-                .rect_filled(button, Radius::Control.corner(), plate);
+                .rect_filled(button, Radius::Control.corner(), fill);
             ui.painter()
                 .galley(button.center() - said.size() / 2.0, said, ink);
             if let (Answer::AllowWider, Some(wider)) = (chosen, wider) {
@@ -1130,10 +1497,20 @@ impl Thread {
             }
             right = button.left() - Space::Xs.pts();
         }
-        let at = pos2(row.left(), row.center().y - label.size.y / 2.0);
-        let said = Rect::from_min_size(at, label.size);
-        let whole = ui.interact(said, self.salt.with(("thread_ask_said", key)), Sense::hover());
-        if !review {
+        let at = pos2(inner_row.left(), inner_row.center().y - label.size.y / 2.0);
+        let said = if touch {
+            Rect::from_min_max(inner_row.min, pos2(right, inner_row.bottom()))
+        } else {
+            Rect::from_min_size(at, label.size)
+        };
+        let whole = if touch {
+            hand(ui, said, self.salt.with(("thread_ask_said", key)))
+        } else {
+            ui.interact(said, self.salt.with(("thread_ask_said", key)), Sense::hover())
+        };
+        if touch && whole.clicked() {
+            self.reviewing = Some(key.to_owned());
+        } else if !touch && !review {
             tip_text(ui.ctx(), &whole, text);
         }
         label.paint(ui.painter(), at);
@@ -1142,29 +1519,73 @@ impl Thread {
             let modal =
                 egui::Modal::new(self.salt.with(("thread_review", key))).show(ui.ctx(), |ui| {
                     ui.set_width((size.x - 2.0 * EDGE).clamp(120.0, COLUMN));
-                    ui.heading("Review request");
+                    ui.add_space(Space::Xxs.pts());
+                    ui.heading(if key == "access" { "Access request" } else { "Review request" });
+                    ui.add_space(Space::Xs.pts());
                     ui.separator();
+                    ui.add_space(Space::Xs.pts());
                     ScrollArea::vertical()
-                        .max_height(size.y * 0.6)
+                        .max_height(size.y * 0.55)
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(text).monospace())
-                                    .wrap()
-                                    .selectable(true),
-                            );
+                            if key == "access" {
+                                if let Some(asking) = &self.asking {
+                                    let mode =
+                                        if asking.write { "Read and write" } else { "Read only" };
+                                    ui.label(
+                                        RichText::new(format!("{mode} · {}", asking.path))
+                                            .monospace()
+                                            .strong()
+                                            .color(t.neutral_fg()),
+                                    );
+                                    ui.add_space(Space::Xs.pts());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&asking.reason)
+                                                .size(PROMPT_SIZE)
+                                                .color(t.neutral_fg_secondary()),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(text).size(PROMPT_SIZE))
+                                            .wrap()
+                                            .selectable(true),
+                                    );
+                                }
+                            } else {
+                                ui.add(
+                                    egui::Label::new(RichText::new(text).monospace())
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                            }
                         });
+                    ui.add_space(Space::Xs.pts());
                     ui.separator();
+                    ui.add_space(Space::Xs.pts());
+                    let min_btn = vec2(
+                        if touch { 84.0 } else { 64.0 },
+                        if touch { TOUCH_BUTTON_HEIGHT } else { 28.0 },
+                    );
                     ui.horizontal(|ui| {
-                        if ui.button("Deny").clicked() {
+                        if ui
+                            .add(egui::Button::new("Deny").min_size(min_btn))
+                            .clicked()
+                        {
                             answer = Some(Answer::Deny);
                         }
-                        if ui.button("Allow").clicked() {
+                        if ui
+                            .add(egui::Button::new("Allow").min_size(min_btn))
+                            .clicked()
+                        {
                             answer = Some(Answer::Allow);
                         }
                         if let Some(wider) = wider {
-                            let widen = ui.button(ALLOW_FOLDER);
-                            let widen =
-                                widen.on_hover_text(format!("Allow it to {wider} from now on"));
+                            let widen = ui
+                                .add(egui::Button::new(ALLOW_FOLDER).min_size(min_btn))
+                                .on_hover_text(format!("Allow it to {wider} from now on"));
                             if widen.clicked() {
                                 answer = Some(Answer::AllowWider);
                             }
@@ -1204,7 +1625,9 @@ impl Thread {
     }
 
     fn measure_one_approval(&mut self, ui: &Ui, width: f32, approval: &Approval) -> f32 {
+        let touch = is_touch(ui.ctx());
         let inner_w = (width - 2.0 * APPROVAL_PAD).max(40.0);
+        let action_h = if touch { TOUCH_BUTTON_HEIGHT } else { 30.0 };
 
         let header_h = 20.0;
         let md = Self::approval_code_md(approval);
@@ -1225,7 +1648,7 @@ impl Thread {
             + code_h
             + reason_h
             + APPROVAL_GAP
-            + TOOLBAR
+            + action_h
             + APPROVAL_PAD
     }
 
@@ -1235,6 +1658,8 @@ impl Thread {
         idx: usize, count: usize, interactive: bool, slide_x: f32, panel_opacity: f32,
         content_opacity: f32,
     ) {
+        let touch = is_touch(ui.ctx());
+        let action_h = if touch { TOUCH_BUTTON_HEIGHT } else { 30.0 };
         let idx_id = self.salt.with("approval_idx");
         let agent = self.agent().title();
         self.approval_code.renderer.code_block_fill = Some(t.neutral_bg());
@@ -1247,6 +1672,14 @@ impl Thread {
             corners,
             t.neutral_bg_secondary().gamma_multiply(panel_opacity),
         );
+        if t.light() {
+            ui.painter().rect_stroke(
+                rect,
+                corners,
+                Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary().gamma_multiply(panel_opacity)),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         let clip = rect.intersect(ui.clip_rect());
         let mut panel_child = ui.new_child(UiBuilder::new().max_rect(full_panel));
@@ -1261,19 +1694,15 @@ impl Thread {
         let header_h = 20.0;
         let header_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), header_h));
         let header_text = format!("{agent} asks for permission");
-        let header_g = ui.painter().layout_no_wrap(
-            header_text,
-            FontId::proportional(TRACE_SIZE),
-            t.neutral_fg(),
-        );
-        ui.painter().galley(
-            pos2(header_rect.left(), header_rect.center().y - header_g.size().y * 0.5),
-            header_g,
-            t.neutral_fg(),
-        );
+        let header_label =
+            GlyphonLabel::new_rich(vec![(header_text.as_str(), true)], t.neutral_fg())
+                .font_size(TRACE_SIZE)
+                .build(ui.ctx());
+        let header_y = header_rect.center().y - header_label.size.y * 0.5;
+        header_label.paint(ui.painter(), pos2(header_rect.left(), header_y));
         if count > 1 {
             let pager_right = header_rect.right();
-            let arrow_size = vec2(20.0, 20.0);
+            let arrow_size = if touch { vec2(32.0, 32.0) } else { vec2(22.0, 22.0) };
             let next_rect = Rect::from_center_size(
                 pos2(pager_right - arrow_size.x * 0.5, header_rect.center().y),
                 arrow_size,
@@ -1329,7 +1758,7 @@ impl Thread {
         y += header_h + APPROVAL_GAP;
 
         // Sliding + fading body: only the command code block and optional reason animate on switch.
-        let body_bottom = (inner.bottom() - TOOLBAR - APPROVAL_GAP).max(y);
+        let body_bottom = (inner.bottom() - action_h - APPROVAL_GAP).max(y);
         let body_rect = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), body_bottom));
         let body_clip = body_rect.intersect(clip);
         let body_shifted = body_rect.translate(vec2(slide_x, 0.0));
@@ -1405,7 +1834,7 @@ impl Thread {
         }
 
         // Action row (stationary across switches, right-aligned: Deny, optional Allow folder, Allow)
-        y = inner.bottom() - TOOLBAR;
+        y = inner.bottom() - action_h;
         let mut buttons = vec![("Allow", Answer::Allow)];
         if approval.wider.is_some() {
             buttons.push((ALLOW_FOLDER, Answer::AllowWider));
@@ -1422,7 +1851,8 @@ impl Thread {
             let said =
                 ui.painter()
                     .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
-            let size = vec2(said.size().x + 2.0 * Space::Md.pts(), TOOLBAR);
+            let pad_x = if touch { Space::Lg.pts() } else { Space::Md.pts() };
+            let size = vec2(said.size().x + 2.0 * pad_x, action_h);
             let button = Rect::from_min_size(pos2(right - size.x, y), size);
             let resp = hand(ui, button, self.salt.with(("approval_btn", &approval.id, label)));
             let fill = if resp.hovered() && chosen != Answer::Allow {
@@ -1447,16 +1877,21 @@ impl Thread {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_box(
-        &mut self, ui: &mut Ui, t: &Theme, rect: Rect, text_height: f32, composer_id: Id,
-        send_key: bool,
+        &mut self, ui: &mut Ui, t: &Theme, rect: Rect, text_height: f32, box_pad_y: f32,
+        settings_height: f32, composer_id: Id, send_key: bool, touch: bool,
     ) {
         let composer_fill = composer_fill(t);
-        ui.painter()
-            .rect_filled(rect, Radius::Surface.corner(), composer_fill);
+        if t.light() {
+            paint_plate(ui, rect, Radius::Surface.corner(), composer_fill, t.neutral_bg_tertiary());
+        } else {
+            ui.painter()
+                .rect_filled(rect, Radius::Surface.corner(), composer_fill);
+        }
 
         let text_rect = Rect::from_min_size(
-            rect.min + vec2(BOX_PAD, BOX_PAD),
+            rect.min + vec2(BOX_PAD, box_pad_y),
             vec2(rect.width() - 2.0 * BOX_PAD, text_height),
         );
         self.composer.show(ui, text_rect, composer_id);
@@ -1475,27 +1910,31 @@ impl Thread {
                 (true, false) => "Paste your Anthropic API key (Esc to go back)",
                 (false, _) => signing.as_deref().unwrap_or("Message this thread"),
             };
+            let hint_ink = if t.light() { t.neutral_fg_secondary() } else { t.neutral() };
             let hint = ui.painter().layout_no_wrap(
                 hint.into(),
                 FontId::proportional(COMPOSER_TEXT_SIZE),
-                t.neutral(),
+                hint_ink,
             );
             let top = text_rect.top() + (row - hint.size().y) / 2.0;
             ui.painter()
-                .galley(pos2(text_rect.left(), top), hint, t.neutral());
+                .galley(pos2(text_rect.left(), top), hint, hint_ink);
         }
 
         let bar_bottom = rect.bottom() - BOX_TOOLBAR_BOTTOM_PAD;
         let bar = Rect::from_min_max(
-            pos2(rect.left() + BOX_PAD - Space::Sm.pts(), bar_bottom - SETTINGS_HEIGHT),
+            pos2(rect.left() + BOX_PAD - Space::Sm.pts(), bar_bottom - settings_height),
             pos2(rect.right() - Space::Md.pts(), bar_bottom),
         );
 
         // send, and stop beside it while a turn of mine runs
-        let side = vec2(TOOLBAR, TOOLBAR);
-        let send_rect =
-            Rect::from_min_size(pos2(bar.right() - TOOLBAR, bar.center().y - TOOLBAR / 2.0), side);
-        let stop_rect = send_rect.translate(vec2(-TOOLBAR - Space::Xs.pts(), 0.0));
+        let btn_side = if touch { TOUCH_BUTTON_HEIGHT } else { TOOLBAR };
+        let side = vec2(btn_side, btn_side);
+        let send_rect = Rect::from_min_size(
+            pos2(bar.right() - btn_side, bar.center().y - btn_side / 2.0),
+            side,
+        );
+        let stop_rect = send_rect.translate(vec2(-btn_side - Space::Xs.pts(), 0.0));
         let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
         let dir = self.dir();
         let begun = self.buffer.session().is_some();
@@ -1722,12 +2161,19 @@ impl Thread {
             .iter()
             .find(|(_, value)| *value == prefs.permission.as_deref())
             .map_or("Default permissions", |(label, _)| *label);
-        ui.scope_builder(UiBuilder::new().max_rect(pickers), |ui| {
-            ScrollArea::horizontal()
-                .id_salt(self.salt.with("thread_settings_bar"))
-                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                .max_height(SETTINGS_HEIGHT)
-                .show(ui, |ui| {
+        let mut touch_menu = self.touch_menu;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(pickers)
+                .layout(egui::Layout::left_to_right(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(pickers.intersect(ui.clip_rect()));
+                ScrollArea::horizontal()
+                    .id_salt(self.salt.with("thread_settings_bar"))
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                    .max_height(settings_height)
+                    .show(ui, |ui| {
                     let painter = ui.painter().clone();
                     let text_width = |text: &str| {
                         painter
@@ -1787,11 +2233,11 @@ impl Thread {
                         + 2.0 * SETTINGS_PAD;
                     let content_width = model_width + Space::Sm.pts() + authorization_width;
                     let (pickers, _) = ui.allocate_exact_size(
-                        vec2(content_width.max(ui.available_width()), SETTINGS_HEIGHT),
+                        vec2(content_width.max(ui.available_width()), settings_height),
                         Sense::hover(),
                     );
                     let model_rect =
-                        Rect::from_min_size(pickers.min, vec2(model_width, SETTINGS_HEIGHT));
+                        Rect::from_min_size(pickers.min, vec2(model_width, settings_height));
                     let authorization_rect = Rect::from_min_max(
                         pos2(pickers.right() - authorization_width, pickers.top()),
                         pickers.max,
@@ -1803,8 +2249,15 @@ impl Thread {
                         self.salt.with("thread_authorization"),
                         sense_click(),
                     );
-                    for resp in [&model_resp, &auth_resp] {
-                        if resp.hovered() || context_menu::is_open(resp) {
+                    let model_open = context_menu::is_open(&model_resp)
+                        || matches!(
+                            touch_menu,
+                            Some(TouchMenu::Model | TouchMenu::Agents | TouchMenu::MoreModels)
+                        );
+                    let auth_open = context_menu::is_open(&auth_resp)
+                        || matches!(touch_menu, Some(TouchMenu::Auth));
+                    for (resp, is_open) in [(&model_resp, model_open), (&auth_resp, auth_open)] {
+                        if resp.hovered() || is_open {
                             ui.painter().rect_filled(
                                 resp.rect,
                                 Radius::Control.corner(),
@@ -1919,6 +2372,55 @@ impl Thread {
                                 .unwrap_or_default()
                         ) + &authorization_help,
                     );
+                    if touch {
+                        let mut just_opened = false;
+                        if model_resp.clicked() {
+                            touch_menu = match touch_menu {
+                                Some(
+                                    TouchMenu::Model | TouchMenu::Agents | TouchMenu::MoreModels,
+                                ) => None,
+                                _ => {
+                                    just_opened = true;
+                                    Some(TouchMenu::Model)
+                                }
+                            };
+                        } else if auth_resp.clicked() && !lockbook {
+                            touch_menu = match touch_menu {
+                                Some(TouchMenu::Auth) => None,
+                                _ => {
+                                    just_opened = true;
+                                    Some(TouchMenu::Auth)
+                                }
+                            };
+                        }
+                        if let Some(menu_kind) = touch_menu {
+                            let anchor = match menu_kind {
+                                TouchMenu::Auth => auth_resp.rect,
+                                _ => model_resp.rect,
+                            };
+                            picked = Self::show_touch_menu(
+                                &mut touch_menu,
+                                self.salt,
+                                ui,
+                                t,
+                                anchor,
+                                menu_kind,
+                                just_opened,
+                                agent,
+                                begun,
+                                lockbook,
+                                choosing,
+                                &models,
+                                model.as_deref(),
+                                &efforts,
+                                prefs.effort.as_deref().or(default_effort),
+                                &speed_actions,
+                                &harnesses,
+                                permissions.0,
+                                prefs.permission.as_deref(),
+                            );
+                        }
+                    } else {
                     let page_id = model_resp.id.with("agent_page");
                     let show_agents = if context_menu::is_open(&model_resp) {
                         ui.ctx().data(|d| d.get_temp::<bool>(page_id)).unwrap_or(false)
@@ -2098,8 +2600,11 @@ impl Thread {
                         |_| false,
                     );
                     picked = model_pick.or(authorization_pick);
+                    }
                 });
-        });
+            },
+        );
+        self.touch_menu = touch_menu;
         let fetch = |value: &str| {
             let id = value.strip_prefix(DOWNLOAD)?;
             Harness::ALL.into_iter().find(|harness| harness.id() == id)
@@ -2107,16 +2612,30 @@ impl Thread {
         let renew = |value: &str| Harness::named(value.strip_prefix(UPDATE)?);
         match picked {
             Some(Pick::OpenAgents) => {
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(self.salt.with("thread_model").with("agent_page"), true)
-                });
+                if touch {
+                    self.touch_menu = Some(TouchMenu::Agents);
+                } else {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(self.salt.with("thread_model").with("agent_page"), true)
+                    });
+                }
                 ui.ctx().request_repaint();
             }
             Some(Pick::CloseAgents) => {
-                ui.ctx().data_mut(|d| {
-                    d.remove::<bool>(self.salt.with("thread_model").with("agent_page"))
-                });
+                if touch {
+                    self.touch_menu = Some(TouchMenu::Model);
+                } else {
+                    ui.ctx().data_mut(|d| {
+                        d.remove::<bool>(self.salt.with("thread_model").with("agent_page"))
+                    });
+                }
                 ui.ctx().request_repaint();
+            }
+            Some(Pick::BrowseModels) => {
+                if touch {
+                    self.touch_menu = Some(TouchMenu::MoreModels);
+                    ui.ctx().request_repaint();
+                }
             }
             Some(Pick::Harness(Some(value)))
                 if fetch(&value).is_some() && self.downloading.is_some() => {}
@@ -2134,6 +2653,7 @@ impl Thread {
                 self.update(renew(&value).unwrap_or_default());
             }
             Some(Pick::Harness(harness)) => {
+                self.touch_menu = None;
                 let fresh = ThreadPrefs { harness, dir: prefs.dir, ..Default::default() };
                 if begun {
                     if fresh.harness != agent.pref() {
@@ -2143,12 +2663,20 @@ impl Thread {
                     self.set_prefs(fresh);
                 }
             }
-            Some(Pick::Folder) => self.pick_folder(),
-            Some(Pick::Permission(permission)) => {
-                self.set_prefs(ThreadPrefs { permission, ..prefs })
+            Some(Pick::Folder) => {
+                self.touch_menu = None;
+                self.pick_folder();
             }
-            Some(Pick::Model(model)) if model.as_deref() == Some(ADD_KEY) => self.keying = true,
+            Some(Pick::Permission(permission)) => {
+                self.touch_menu = None;
+                self.set_prefs(ThreadPrefs { permission, ..prefs });
+            }
+            Some(Pick::Model(model)) if model.as_deref() == Some(ADD_KEY) => {
+                self.touch_menu = None;
+                self.keying = true;
+            }
             Some(Pick::Model(model)) => {
+                self.touch_menu = None;
                 let listed = match agent {
                     Agent::Runs(harness @ (Harness::Codex | Harness::Antigravity)) => {
                         self.harness_model(harness, model.as_deref())
@@ -2179,7 +2707,7 @@ impl Thread {
             Some(Pick::Speed(service_tier)) => {
                 self.set_prefs(ThreadPrefs { service_tier, ..prefs })
             }
-            Some(Pick::BrowseModels) | None => {}
+            None => {}
         }
 
         if (send_key || send_resp.clicked()) && can_send && signing {
@@ -2207,6 +2735,340 @@ impl Thread {
 }
 
 impl Thread {
+    /// Touch-sized (≥44pt rows) floating menu for model, agent, and permissions selection.
+    #[allow(clippy::too_many_arguments)]
+    fn show_touch_menu(
+        touch_menu: &mut Option<TouchMenu>, salt: Id, ui: &Ui, t: &Theme, anchor: Rect,
+        kind: TouchMenu, just_opened: bool, agent: Agent, begun: bool, lockbook: bool,
+        choosing: bool, models: &Options, selected_model: Option<&str>, efforts: &Options,
+        selected_effort: Option<&str>, speed_actions: &[context_menu::SliderAction<Pick>],
+        harnesses: &Options, permissions: &[(&str, Option<&str>)],
+        selected_permission: Option<&str>,
+    ) -> Option<Pick> {
+        let ctx = ui.ctx();
+        let mut bounds = ctx.content_rect();
+        bounds.max.y = anchor.top() - Space::Xs.pts();
+        let menu_w = (bounds.width() - 2.0 * EDGE).clamp(220.0, 320.0);
+        let max_h = (bounds.height() - 2.0 * EDGE).clamp(120.0, 420.0);
+        let mut chosen: Option<Pick> = None;
+
+        let touch_row =
+            |ui: &mut Ui, id: Id, label: &str, selected: bool, trailing: Option<&str>| {
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), TOUCH_MENU_ROW_HEIGHT),
+                    Sense::hover(),
+                );
+                let resp = hand(ui, rect, id);
+                if selected {
+                    ui.painter().rect_filled(
+                        rect.shrink(1.0),
+                        Radius::Control.corner(),
+                        t.wash_toward_neutral_fg(t.neutral_bg_secondary(), 0.08),
+                    );
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(
+                        rect.shrink(1.0),
+                        Radius::Control.corner(),
+                        t.wash_toward_neutral_fg(t.neutral_bg_secondary(), Theme::HOVER_WASH),
+                    );
+                }
+                let lead = Space::Sm.pts();
+                let text_g = ui.painter().layout_no_wrap(
+                    label.to_owned(),
+                    FontId::proportional(COMPOSER_TEXT_SIZE),
+                    t.neutral_fg(),
+                );
+                ui.painter().galley(
+                    pos2(rect.left() + lead, rect.center().y - text_g.size().y / 2.0),
+                    text_g,
+                    t.neutral_fg(),
+                );
+                if let Some(glyph) = trailing.or(selected.then_some(phosphor::CHECK)) {
+                    let ink = if selected { t.accent() } else { t.neutral_fg_secondary() };
+                    let g = ui
+                        .painter()
+                        .layout_no_wrap(glyph.into(), phosphor_font_id(15.0), ink);
+                    ui.painter().galley(
+                        pos2(rect.right() - lead - g.size().x, rect.center().y - g.size().y / 2.0),
+                        g,
+                        ink,
+                    );
+                }
+                resp.clicked()
+            };
+
+        let header = |ui: &mut Ui, text: &str| {
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+            let g = ui.painter().layout_no_wrap(
+                text.to_owned(),
+                FontId::proportional(STAMP_SIZE),
+                t.neutral_fg_secondary(),
+            );
+            ui.painter().galley(
+                pos2(rect.left() + Space::Sm.pts(), rect.center().y - g.size().y / 2.0),
+                g,
+                t.neutral_fg_secondary(),
+            );
+        };
+
+        let sep = |ui: &mut Ui| {
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), Space::Sm.pts()), Sense::hover());
+            ui.painter().hline(
+                (rect.left() + Space::Xs.pts())..=(rect.right() - Space::Xs.pts()),
+                rect.center().y,
+                Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
+            );
+        };
+
+        let area = egui::Area::new(salt.with("thread_touch_menu"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(anchor.left(), bounds.bottom()))
+            .pivot(Align2::LEFT_BOTTOM)
+            .constrain_to(bounds)
+            .sense(Sense::hover())
+            .show(ctx, |ui| {
+                canvas_overlay_frame(t, Space::Xs)
+                    .fill(t.neutral_bg_secondary())
+                    .stroke(Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w);
+                        ScrollArea::vertical()
+                            .id_salt(salt.with(("thread_touch_menu_scroll", kind as u8)))
+                            .max_height(max_h)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                                match kind {
+                                    TouchMenu::Model => {
+                                        if models.len() > 1
+                                            || models
+                                                .iter()
+                                                .any(|(_, id)| id.as_deref() == Some(ADD_KEY))
+                                        {
+                                            let inline =
+                                                if models.len() <= 5 { models.len() } else { 4 };
+                                            header(ui, "Model");
+                                            for (i, (label, value)) in
+                                                models.iter().take(inline).enumerate()
+                                            {
+                                                let sel = value.as_deref() == selected_model;
+                                                if touch_row(
+                                                    ui,
+                                                    salt.with(("tm_model", i)),
+                                                    label,
+                                                    sel,
+                                                    None,
+                                                ) && !just_opened
+                                                {
+                                                    chosen = Some(Pick::Model(value.clone()));
+                                                }
+                                            }
+                                            if models.len() > inline
+                                                && touch_row(
+                                                    ui,
+                                                    salt.with("tm_more_models"),
+                                                    "More models…",
+                                                    false,
+                                                    Some(phosphor::CARET_RIGHT),
+                                                )
+                                                && !just_opened
+                                            {
+                                                chosen = Some(Pick::BrowseModels);
+                                            }
+                                        }
+                                        if efforts.len() > 1 {
+                                            sep(ui);
+                                            header(ui, "Thinking");
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    vec2(Space::Xs.pts(), Space::Xs.pts());
+                                                for (i, (label, value)) in
+                                                    efforts.iter().enumerate()
+                                                {
+                                                    let sel = value.as_deref() == selected_effort
+                                                        || (selected_effort.is_none() && i == 0);
+                                                    let g = ui.painter().layout_no_wrap(
+                                                        label.clone(),
+                                                        FontId::proportional(TRACE_SIZE),
+                                                        t.neutral_fg(),
+                                                    );
+                                                    let size = vec2(
+                                                        (g.size().x + 2.0 * Space::Md.pts())
+                                                            .max(56.0),
+                                                        TOUCH_BUTTON_HEIGHT,
+                                                    );
+                                                    let (rect, _) = ui
+                                                        .allocate_exact_size(size, Sense::hover());
+                                                    let resp =
+                                                        hand(ui, rect, salt.with(("tm_effort", i)));
+                                                    let (fill, ink) = if sel {
+                                                        (t.neutral_fg(), t.neutral_bg())
+                                                    } else {
+                                                        (t.neutral_bg_tertiary(), t.neutral_fg())
+                                                    };
+                                                    ui.painter().rect_filled(
+                                                        rect,
+                                                        Radius::Control.corner(),
+                                                        fill,
+                                                    );
+                                                    let g = ui.painter().layout_no_wrap(
+                                                        label.clone(),
+                                                        FontId::proportional(TRACE_SIZE),
+                                                        ink,
+                                                    );
+                                                    ui.painter().galley(
+                                                        rect.center() - g.size() / 2.0,
+                                                        g,
+                                                        ink,
+                                                    );
+                                                    if resp.clicked() && !just_opened {
+                                                        chosen = Some(Pick::Effort(value.clone()));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        if !speed_actions.is_empty() {
+                                            sep(ui);
+                                            header(ui, "Speed");
+                                            for (i, action) in speed_actions.iter().enumerate() {
+                                                if touch_row(
+                                                    ui,
+                                                    salt.with(("tm_speed", i)),
+                                                    &action.label,
+                                                    action.selected,
+                                                    None,
+                                                ) && !just_opened
+                                                {
+                                                    chosen = Some(action.value.clone());
+                                                }
+                                            }
+                                        }
+                                        if choosing {
+                                            sep(ui);
+                                            if touch_row(
+                                                ui,
+                                                salt.with("tm_agents"),
+                                                "Continue with…",
+                                                false,
+                                                Some(phosphor::CARET_RIGHT),
+                                            ) && !just_opened
+                                            {
+                                                chosen = Some(Pick::OpenAgents);
+                                            }
+                                        }
+                                    }
+                                    TouchMenu::MoreModels => {
+                                        header(ui, "More models");
+                                        for (i, (label, value)) in models.iter().skip(4).enumerate()
+                                        {
+                                            let sel = value.as_deref() == selected_model;
+                                            if touch_row(
+                                                ui,
+                                                salt.with(("tm_more", i)),
+                                                label,
+                                                sel,
+                                                None,
+                                            ) && !just_opened
+                                            {
+                                                chosen = Some(Pick::Model(value.clone()));
+                                            }
+                                        }
+                                        sep(ui);
+                                        if touch_row(
+                                            ui,
+                                            salt.with("tm_back_more"),
+                                            "Back",
+                                            false,
+                                            Some(phosphor::ARROW_LEFT),
+                                        ) && !just_opened
+                                        {
+                                            chosen = Some(Pick::CloseAgents);
+                                        }
+                                    }
+                                    TouchMenu::Agents => {
+                                        header(
+                                            ui,
+                                            if begun { "Continue in new thread" } else { "Agent" },
+                                        );
+                                        for (i, (label, value)) in harnesses.iter().enumerate() {
+                                            let sel = value.as_deref() == agent.pref().as_deref();
+                                            if touch_row(
+                                                ui,
+                                                salt.with(("tm_agent", i)),
+                                                label,
+                                                sel,
+                                                None,
+                                            ) && !just_opened
+                                            {
+                                                chosen = Some(Pick::Harness(value.clone()));
+                                            }
+                                        }
+                                        sep(ui);
+                                        if touch_row(
+                                            ui,
+                                            salt.with("tm_back_agents"),
+                                            "Back",
+                                            false,
+                                            Some(phosphor::ARROW_LEFT),
+                                        ) && !just_opened
+                                        {
+                                            chosen = Some(Pick::CloseAgents);
+                                        }
+                                    }
+                                    TouchMenu::Auth => {
+                                        if !lockbook {
+                                            header(ui, "Permissions");
+                                            for (i, (label, value)) in
+                                                permissions.iter().enumerate()
+                                            {
+                                                let sel = *value == selected_permission;
+                                                if touch_row(
+                                                    ui,
+                                                    salt.with(("tm_perm", i)),
+                                                    label,
+                                                    sel,
+                                                    None,
+                                                ) && !just_opened
+                                                {
+                                                    chosen = Some(Pick::Permission(
+                                                        value.map(str::to_string),
+                                                    ));
+                                                }
+                                            }
+                                            if !begun {
+                                                sep(ui);
+                                                if touch_row(
+                                                    ui,
+                                                    salt.with("tm_folder"),
+                                                    "Choose folder…",
+                                                    false,
+                                                    Some(phosphor::FOLDER),
+                                                ) && !just_opened
+                                                {
+                                                    chosen = Some(Pick::Folder);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        let panel_rect = area.response.rect;
+        let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+        let click_outside = !just_opened
+            && ctx.input(|i| i.pointer.primary_clicked())
+            && ctx
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| !panel_rect.contains(p) && !anchor.contains(p));
+        if escape || click_outside {
+            *touch_menu = None;
+        }
+        chosen
+    }
+
     /// What stands in for the message box where the session is another device's: whose it is,
     /// and the way to continue from here.
     fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
@@ -2326,15 +3188,18 @@ fn paint_harness_logo(ui: &Ui, t: &Theme, rect: Rect, agent: Agent) {
 
 fn composer_fill(t: &Theme) -> Color32 {
     let base = t.neutral_bg_secondary();
-    if t.light() {
-        base.lerp_to_gamma(t.neutral_bg(), 0.4)
-    } else {
-        t.wash_toward_neutral_fg(base, 0.055)
-    }
+    if t.light() { base } else { t.wash_toward_neutral_fg(base, 0.055) }
 }
 
 fn message_fill(t: &Theme) -> Color32 {
-    t.neutral_bg_secondary().lerp_to_gamma(t.accent_bg(), 0.24)
+    // Keep user bubbles neutral so accent-tinted text selection highlights stay
+    // unmistakably legible in both Light and Dark modes.
+    if t.light() {
+        t.neutral_bg_secondary()
+            .lerp_to_gamma(t.neutral_fg(), 0.025)
+    } else {
+        t.wash_toward_neutral_fg(t.neutral_bg_secondary(), 0.05)
+    }
 }
 
 fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
@@ -2342,8 +3207,9 @@ fn hand(ui: &Ui, rect: Rect, id: Id) -> Response {
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_message(
-    ui: &Ui, t: &Theme, id: Id, button: Rect, message: Rect, text: &str, tooltip: &str,
+    ui: &Ui, t: &Theme, id: Id, button: Rect, message: Rect, text: &str, tooltip: &str, touch: bool,
 ) {
     use crate::style::button::COPY_FEEDBACK_SECS;
 
@@ -2352,17 +3218,20 @@ fn copy_message(
         .ctx()
         .data(|data| data.get_temp::<f64>(id))
         .is_some_and(|until| now < until);
-    if !copied && !ui.rect_contains_pointer(message.union(button)) {
+    if !touch && !copied && !ui.rect_contains_pointer(message.union(button)) {
         return;
     }
     let resp = hand(ui, button, id);
     let ink = if resp.hovered() { t.neutral_fg() } else { t.neutral_fg_secondary() };
     let glyph = if copied { phosphor::CHECK } else { phosphor::COPY };
-    let glyph = ui
-        .painter()
-        .layout_no_wrap(glyph.into(), phosphor_font_id(14.0), ink);
+    let glyph = ui.painter().layout_no_wrap(
+        glyph.into(),
+        phosphor_font_id(if touch { 16.0 } else { 14.0 }),
+        ink,
+    );
+    let x = if touch { button.center().x - glyph.size().x / 2.0 } else { button.left() };
     ui.painter()
-        .galley(pos2(button.left(), button.center().y - glyph.size().y / 2.0), glyph, ink);
+        .galley(pos2(x, button.center().y - glyph.size().y / 2.0), glyph, ink);
     tip_text(ui.ctx(), &resp, if copied { "Copied" } else { tooltip });
     if resp.clicked() {
         ui.ctx().copy_text(text.to_owned());
@@ -2382,6 +3251,7 @@ struct Turn<'a> {
     writing: Option<&'a Writing>,
     /// The view sits at the newest line.
     following: bool,
+    touch: bool,
     now: i64,
     salt: Id,
     agent: Agent,
@@ -2397,13 +3267,6 @@ struct Turn<'a> {
 enum Click {
     Fold,
     All,
-}
-
-fn marked(text: &str) -> bool {
-    let inline = ["![", "](", "**", "`"];
-    let leads = ["# ", "## ", "### ", "- ", "* ", "> ", "1. ", "|"];
-    let led = |line: &str| leads.iter().any(|lead| line.trim_start().starts_with(lead));
-    inline.iter().any(|mark| text.contains(mark)) || text.lines().any(led)
 }
 
 fn blocky(text: &str) -> bool {
@@ -2433,7 +3296,7 @@ impl Turn<'_> {
 
         y = match view.from_task {
             true => self.notice(ui, view, y),
-            false => self.message(ui, view, &mut row.prompt, y, areas, edit),
+            false => self.message(ui, view, &mut row.prompt, y, edit),
         };
         if matches!(self.state, State::Sent | State::Sending) {
             return y - Space::Sm.pts();
@@ -2523,8 +3386,55 @@ impl Turn<'_> {
                 *y += height + Space::Sm.pts();
             };
             let mut toggled = None;
-            for step in &view.steps {
-                match step {
+            let mut idx = 0;
+            while idx < view.steps.len() {
+                // Collapse runs of ≥2 consecutive settled tool calls into a single quiet,
+                // expandable summary line (keeping running, failed, pictured, and active
+                // background tool calls visible).
+                if is_settled_tool(&view.steps[idx], running).is_some() {
+                    let start = idx;
+                    let mut group_tools: Vec<&Tool> = Vec::new();
+                    while idx < view.steps.len() {
+                        if let Some(tool) = is_settled_tool(&view.steps[idx], running) {
+                            group_tools.push(tool);
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if group_tools.len() >= 2 {
+                        let group_key = format!("group:{}", group_tools[0].id);
+                        let expanded = row.opened.contains(&group_key);
+                        let summary = tool_group_summary(&group_tools);
+                        let label = GlyphonLabel::new(&summary, dim)
+                            .font_size(TRACE_SIZE)
+                            .max_width(width)
+                            .text_overflow(TextOverflow::EndEllipsis)
+                            .build(ui.ctx());
+                        let row_h = label.size.y.max(if self.touch { 32.0 } else { 0.0 });
+                        let line_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                        let resp = hand(ui, line_rect, self.salt.with(("tool_group", &group_key)));
+                        let glyph =
+                            if expanded { phosphor::CARET_DOWN } else { phosphor::CARET_RIGHT };
+                        let caret =
+                            ui.painter()
+                                .layout_no_wrap(glyph.into(), phosphor_font_id(9.0), dim);
+                        let caret_at =
+                            pos2(left - INDENT + 4.0, line_rect.center().y - caret.size().y / 2.0);
+                        ui.painter().galley(caret_at, caret, dim);
+                        let label_y = line_rect.center().y - label.size.y / 2.0;
+                        label.paint(ui.painter(), pos2(left, label_y));
+                        if resp.clicked() {
+                            toggled = Some(group_key);
+                        }
+                        y += row_h + Space::Sm.pts();
+                        if !expanded {
+                            continue;
+                        }
+                    }
+                    idx = start;
+                }
+                match &view.steps[idx] {
                     Step::Thought(text) | Step::Said(text) | Step::Note(text) => {
                         prose(ui, text, &mut y)
                     }
@@ -2558,6 +3468,7 @@ impl Turn<'_> {
                         };
                     }
                 }
+                idx += 1;
             }
             if let Some(id) = toggled {
                 if !row.opened.remove(&id) {
@@ -2605,11 +3516,12 @@ impl Turn<'_> {
             }
             y = rect.bottom();
             if view.ended.is_some() {
+                let action_size = if self.touch { TOUCH_ACTION_SIZE } else { MESSAGE_ACTION_SIZE };
                 let copy = Rect::from_min_size(
                     pos2(rect.left(), y + MESSAGE_ACTION_GAP),
-                    egui::Vec2::splat(MESSAGE_ACTION_SIZE),
+                    egui::Vec2::splat(action_size),
                 );
-                let fork = copy.translate(vec2(MESSAGE_ACTION_SIZE, 0.0));
+                let fork = copy.translate(vec2(action_size, 0.0));
                 let hover = rect.union(fork);
                 copy_message(
                     ui,
@@ -2619,8 +3531,9 @@ impl Turn<'_> {
                     hover,
                     answer,
                     "Copy the answer",
+                    self.touch,
                 );
-                if self.forkable && ui.rect_contains_pointer(hover) {
+                if self.forkable && (self.touch || ui.rect_contains_pointer(hover)) {
                     self.message_action(
                         ui,
                         fork,
@@ -2650,14 +3563,14 @@ impl Turn<'_> {
     fn message_action(&self, ui: &Ui, button: Rect, icon: &'static str, tip: &str, ask: Ask) {
         let resp = hand(ui, button, self.salt.with(tip));
         let ink = if resp.hovered() { self.t.neutral_fg() } else { self.t.neutral_fg_secondary() };
-        let glyph = ui
-            .painter()
-            .layout_no_wrap(icon.into(), phosphor_font_id(14.0), ink);
-        ui.painter().galley(
-            pos2(button.left(), button.center().y - glyph.size().y / 2.0),
-            glyph,
+        let glyph = ui.painter().layout_no_wrap(
+            icon.into(),
+            phosphor_font_id(if self.touch { 16.0 } else { 14.0 }),
             ink,
         );
+        let x = if self.touch { button.center().x - glyph.size().x / 2.0 } else { button.left() };
+        ui.painter()
+            .galley(pos2(x, button.center().y - glyph.size().y / 2.0), glyph, ink);
         tip_text(ui.ctx(), &resp, tip);
         if resp.clicked() {
             self.asked.set(Some(ask));
@@ -2665,8 +3578,8 @@ impl Turn<'_> {
     }
 
     fn message(
-        &self, ui: &mut Ui, view: &TurnView, rich: &mut MdLabel, top: f32,
-        areas: &mut Vec<TextBufferArea>, edit: Option<&mut InlineEdit>,
+        &self, ui: &mut Ui, view: &TurnView, prompt: &mut PromptBox, top: f32,
+        edit: Option<&mut InlineEdit>,
     ) -> f32 {
         let (t, lay) = (self.t, self.lay);
         let (ink, dim) = (t.neutral_fg(), t.neutral_fg_secondary());
@@ -2685,48 +3598,52 @@ impl Turn<'_> {
             name.paint(ui.painter(), at);
         }
 
-        let inner = max_width - 2.0 * PLATE_PAD.x;
+        let inner = (max_width - 2.0 * PLATE_PAD.x).max(40.0);
         if let Some(edit) = edit {
             return self.edit_bubble(ui, edit, pos2(lay.left, y), lay.width);
         }
-        let (size, plain) = match marked(&view.prompt) {
-            true => {
-                let height = rich.height(&view.prompt, inner);
-                let fitted = Some(rich.rendered_width()).filter(|wide| *wide > 0.0);
-                let wide = match blocky(&view.prompt) {
-                    true => inner,
-                    false => fitted.map_or(inner, |wide| wide.min(inner)),
-                };
-                (vec2(wide, height), None)
-            }
-            false => {
-                let prompt = GlyphonLabel::new(&view.prompt, ink)
-                    .font_size(PROMPT_SIZE)
-                    .max_width(inner)
-                    .build(ui.ctx());
-                (prompt.size, Some(prompt))
-            }
+
+        // Size the bubble plate to the exact width the markdown editor itself wraps at,
+        // and draw it via readonly MdEdit so user messages are selectable with clear contrast.
+        let id = self.salt.with("prompt");
+        prompt.edit.renderer.dark_mode = ui.style().visuals.dark_mode;
+        prompt.edit.renderer.code_block_fill = Some(t.neutral_bg());
+        prompt.sync_text(&view.prompt);
+        let focused = ui.memory(|m| m.has_focus(id));
+        let idle = prompt.edit.in_progress_selection.is_none()
+            && prompt.edit.event.internal_events.is_empty();
+        if !focused && idle {
+            let (_, end) = prompt.edit.renderer.buffer.current.selection;
+            prompt.edit.renderer.buffer.current.selection = (end, end);
+        }
+        let text_w = if blocky(&view.prompt) {
+            inner
+        } else {
+            prompt.fit_width(&view.prompt, inner).clamp(16.0, inner)
         };
-        let action_width = MESSAGE_ACTION_SIZE * (1 + usize::from(self.editable)) as f32;
+        let text_h = prompt.height(&view.prompt, text_w).max(PROMPT_SIZE);
+
+        let action_size = if self.touch { TOUCH_ACTION_SIZE } else { MESSAGE_ACTION_SIZE };
+        let action_width = action_size * (1 + usize::from(self.editable)) as f32;
         let plate_size = vec2(
-            (size.x + 2.0 * PLATE_PAD.x)
+            (text_w + 2.0 * PLATE_PAD.x)
                 .max(action_width)
                 .min(max_width),
-            size.y + 2.0 * PLATE_PAD.y,
+            text_h + 2.0 * PLATE_PAD.y,
         );
         let plate = Rect::from_min_size(pos2(right - plate_size.x, y), plate_size);
         let hit = ui.interact(plate, self.salt.with("message"), Sense::hover());
-        ui.painter()
-            .rect_filled(plate, Radius::Surface.corner(), message_fill(t));
-        match plain {
-            Some(prompt) => prompt.paint(ui.painter(), plate.min + PLATE_PAD),
-            None if ui.is_rect_visible(plate) => {
-                let at = plate.min + PLATE_PAD;
-                let salt = self.salt.with("prompt");
-                let (text, _) = rich.paint_at(ui, salt, &view.prompt, at, inner);
-                areas.extend(text);
-            }
-            None => {}
+        if t.light() {
+            let border = t.neutral_bg_tertiary().lerp_to_gamma(t.neutral_bg(), 0.25);
+            paint_plate(ui, plate, Radius::Surface.corner(), message_fill(t), border);
+        } else {
+            ui.painter()
+                .rect_filled(plate, Radius::Surface.corner(), message_fill(t));
+        }
+        let content_rect = Rect::from_min_size(plate.min + PLATE_PAD, vec2(text_w, text_h));
+        if focused || ui.is_rect_visible(plate) {
+            let _ = prompt.edit.handle_input(ui.ctx(), id);
+            prompt.edit.show(ui, content_rect, id);
         }
         self.card(ui, &hit, plate, view);
         y = plate.bottom();
@@ -2743,10 +3660,10 @@ impl Turn<'_> {
         };
         let copy = Rect::from_min_size(
             pos2(plate.left(), y + MESSAGE_ACTION_GAP),
-            egui::Vec2::splat(MESSAGE_ACTION_SIZE),
+            egui::Vec2::splat(action_size),
         );
-        let pencil = copy.translate(vec2(MESSAGE_ACTION_SIZE, 0.0));
-        let actions = Rect::from_min_size(copy.min, vec2(action_width, MESSAGE_ACTION_SIZE));
+        let pencil = copy.translate(vec2(action_size, 0.0));
+        let actions = Rect::from_min_size(copy.min, vec2(action_width, action_size));
         let mut hover = plate.union(actions);
         let mut footer_bottom = copy.bottom();
         if let Some(status) = status {
@@ -2815,7 +3732,7 @@ impl Turn<'_> {
                 x = rect.right();
             }
         }
-        if ui.rect_contains_pointer(hover) && self.editable {
+        if (self.touch || ui.rect_contains_pointer(hover)) && self.editable {
             self.message_action(
                 ui,
                 pencil,
@@ -2832,6 +3749,7 @@ impl Turn<'_> {
             hover,
             &view.prompt,
             "Copy the message",
+            self.touch,
         );
         footer_bottom + Space::Sm.pts()
     }
@@ -2888,8 +3806,14 @@ impl Turn<'_> {
         let dim = t.neutral_fg_secondary();
         // a call the turn never finished isn't still going once the turn isn't
         let verb = if self.state == State::Running { tool.verb() } else { tool.verb_after() };
-        let ink = if tool.failed { t.danger() } else { dim };
-        let verb = GlyphonLabel::new_rich(vec![(verb.as_str(), true)], ink)
+        let verb_ink = if tool.failed {
+            t.danger()
+        } else if t.light() {
+            t.neutral_fg().lerp_to_gamma(dim, 0.35)
+        } else {
+            dim
+        };
+        let verb = GlyphonLabel::new_rich(vec![(verb.as_str(), true)], verb_ink)
             .font_size(TRACE_SIZE)
             .build(ui.ctx());
         let height = verb.size.y;
@@ -3002,8 +3926,18 @@ impl Turn<'_> {
             pos2(at.x, at.y + height + Space::Xs.pts()),
             vec2(width, tall + 2.0 * pad),
         );
-        ui.painter()
-            .rect_filled(plate, Radius::Control.corner(), t.neutral_bg_secondary());
+        if t.light() {
+            paint_plate(
+                ui,
+                plate,
+                Radius::Control.corner(),
+                t.neutral_bg_secondary(),
+                t.neutral_bg_tertiary(),
+            );
+        } else {
+            ui.painter()
+                .rect_filled(plate, Radius::Control.corner(), t.neutral_bg_secondary());
+        }
         let mut y = plate.top() + pad;
         for (label, gap) in drawn {
             let tall = label.size.y;

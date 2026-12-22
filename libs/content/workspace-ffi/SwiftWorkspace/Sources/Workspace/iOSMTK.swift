@@ -390,8 +390,9 @@
             set_scale(wsHandle, Float(scale()))
             let keyboardTop = mtkView.keyboardLayoutGuide.layoutFrame.minY
             var overlap = max(0, mtkView.bounds.maxY - keyboardTop)
-            // The toolbar is chrome: it clears the home indicator the page runs under.
-            if mtkView.workspaceOutput?.mobileToolbarShown == true {
+            // The toolbar and thread composer are chrome: they clear the home indicator the page runs under.
+            let isThreadTab = WorkspaceTab(rawValue: Int(current_tab(wsHandle))) == .Chat
+            if mtkView.workspaceOutput?.mobileToolbarShown == true || isThreadTab {
                 overlap = max(overlap, mtkView.safeAreaInsets.bottom)
             }
             set_ws_inset(wsHandle, Float(overlap * scale()))

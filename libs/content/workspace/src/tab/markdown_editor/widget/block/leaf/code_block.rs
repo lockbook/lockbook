@@ -305,6 +305,15 @@ impl<'ast> MdRender {
             .unwrap_or_else(|| theme.neutral_bg_secondary());
         ui.painter()
             .rect_filled(rect, Radius::Control.corner(), fill);
+        if theme.light() {
+            crate::style::paint_doc_border(ui.painter(), rect, Radius::Control.corner(), &theme);
+        }
+        // Reserve a selection highlight slot above the opaque code block fill
+        // (and below the text, scroll fades, and copy button).
+        if !self.painting_drag_float {
+            let slot = ui.painter().add(egui::Shape::Noop);
+            self.table_header_slots.push((slot, rect));
+        }
 
         let padding = self.layout.block_padding;
         let row_height = self.layout.row_height;
