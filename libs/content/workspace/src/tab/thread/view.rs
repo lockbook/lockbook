@@ -86,6 +86,7 @@ const MODELS: [(&str, Option<&str>); 5] = [
     ("Default", None),
 ];
 const ADD_KEY: &str = "anthropic-key";
+const ULTRAFAST: &str = "ultrafast";
 const EFFORTS: [(&str, Option<&str>); 6] = [
     ("Default", None),
     ("Low", Some("low")),
@@ -1654,6 +1655,8 @@ impl Thread {
                 if waits { "\nChanges take effect when current work finishes." } else { "" };
             format!("\n{detail}{pending}")
         };
+        let ultrafast =
+            codex.and_then(|model| model.service_tiers.iter().find(|tier| tier.id == ULTRAFAST));
         let mut picked = None;
         let model_description = |value: Option<&str>| -> Option<String> {
             let id = value?;
@@ -1744,7 +1747,10 @@ impl Thread {
                     let authorization_width = text_width(authorization_label)
                         + if lockbook { 0.0 } else { text_width(folder_label) + 46.0 }
                         + 2.0 * SETTINGS_PAD;
-                    let content_width = model_width + Space::Sm.pts() + authorization_width;
+                    let ultrafast_width = ultrafast
+                        .map_or(0.0, |tier| text_width(&tier.name) + 2.0 * SETTINGS_PAD);
+                    let content_width =
+                        model_width + ultrafast_width + Space::Sm.pts() + authorization_width;
                     let (pickers, _) = ui.allocate_exact_size(
                         vec2(content_width.max(ui.available_width()), SETTINGS_HEIGHT),
                         Sense::hover(),
@@ -1793,6 +1799,29 @@ impl Thread {
                         );
                         ui.painter()
                             .galley(effort_pos, effort_galley, t.neutral_fg_secondary());
+                    }
+                    if let Some(tier) = ultrafast {
+                        let active = prefs.service_tier.as_deref() == Some(ULTRAFAST);
+                        let rect = Rect::from_min_size(
+                            model_rect.right_top(),
+                            vec2(ultrafast_width, SETTINGS_HEIGHT),
+                        );
+                        let resp = ui.put(
+                            rect,
+                            egui::Button::new(RichText::new(&tier.name).size(COMPOSER_TEXT_SIZE))
+                                .selected(active)
+                                .frame_when_inactive(active),
+                        );
+                        let tip = if active {
+                            "Switch to Standard speed"
+                        } else {
+                            "Use Ultrafast for future turns. This can use more credits."
+                        };
+                        tip_text(ui.ctx(), &resp, tip);
+                        if resp.clicked() {
+                            let speed = if active { "default" } else { ULTRAFAST };
+                            picked = Some(Pick::Speed(Some(speed.into())));
+                        }
                     }
                     let authorization_rect = authorization_rect.shrink2(vec2(SETTINGS_PAD, 0.0));
                     let folder_width = text_width(folder_label) + 19.0;
@@ -1895,7 +1924,7 @@ impl Thread {
                                 tier.id.eq_ignore_ascii_case("fast")
                                     || tier.id.eq_ignore_ascii_case("priority")
                             })
-                            .or_else(|| model.service_tiers.first())
+                            .or_else(|| model.service_tiers.iter().find(|tier| tier.id != ULTRAFAST))
                     });
                     let model_pick = context_menu::show_above_cascade(
                         &model_resp,
@@ -2100,7 +2129,7 @@ impl Thread {
                         },
                         |_| false,
                     );
-                    picked = model_pick.or(authorization_pick);
+                    picked = picked.or(model_pick).or(authorization_pick);
                 });
         });
         let fetch = |value: &str| {

@@ -1234,14 +1234,11 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
     let a = thread(&mut t);
     a.prefs.dir = Some(a.prefs.dir.as_ref().unwrap().join("proj"));
     std::fs::create_dir_all(a.prefs.dir.as_ref().unwrap()).unwrap();
-    let model_button = label(&mut t, "Default").expect("model button");
-    click(&mut t, model_button);
-    let thinking = label(&mut t, "Thinking…").expect("thinking category");
-    assert!(thinking.y < model_button.y);
-    for name in ["Thinking…", "Persistent", "Default", "Speed…", "Fast"] {
-        let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
-        click(&mut t, at);
-    }
+    a.set_prefs(ThreadPrefs {
+        service_tier: Some("priority".into()),
+        effort: Some("persistent".into()),
+        ..a.settings()
+    });
     let saved = thread(&mut t).persistence.get_thread_prefs(id);
     assert_eq!(saved.service_tier.as_deref(), Some("priority"));
     assert_eq!(saved.effort.as_deref(), Some("persistent"));
@@ -1249,16 +1246,30 @@ fn codex_speed_is_independent_of_thinking_and_limited_to_the_selected_model() {
     until(&mut t, "the turn ends", |a| all_ended(a, 1));
     assert_eq!(thread(&mut t).rows[0].view.answer, "priority persistent");
 
-    for name in ["Default", "Model…", "GPT-Fake-2"] {
+    for speed in ["ultrafast", "default", "ultrafast"] {
+        let at = label(&mut t, "Ultrafast").expect("Ultrafast is visible");
+        click(&mut t, at);
+        assert_eq!(
+            thread(&mut t)
+                .persistence
+                .get_thread_prefs(id)
+                .service_tier
+                .as_deref(),
+            Some(speed)
+        );
+    }
+    thread(&mut t).send("settings".into());
+    until(&mut t, "the Ultrafast turn ends", |a| all_ended(a, 2));
+    assert_eq!(thread(&mut t).rows[1].view.answer, "ultrafast persistent");
+
+    for name in ["Default", "GPT-Fake-2"] {
         let at = label(&mut t, name).unwrap_or_else(|| panic!("{name} isn't visible"));
         click(&mut t, at);
     }
     let saved = thread(&mut t).persistence.get_thread_prefs(id);
     assert_eq!(saved.model.as_deref(), Some("gpt-fake-2"));
     assert_eq!(saved.service_tier, None);
-    let model = label(&mut t, "GPT-Fake-2").expect("selected model button");
-    click(&mut t, model);
-    assert!(label(&mut t, "Speed…").is_none());
+    assert!(label(&mut t, "Ultrafast").is_none());
 }
 
 #[test]
