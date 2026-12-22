@@ -1882,14 +1882,12 @@ impl Thread {
                         ) + &authorization_help,
                     );
                     let page_id = model_resp.id.with("settings_page");
-                    let page = ui.ctx().data_mut(|d| {
-                        if context_menu::is_open(&model_resp) {
-                            d.get_temp::<SettingsPage>(page_id)
-                        } else {
-                            d.remove::<SettingsPage>(page_id);
-                            None
-                        }
-                    });
+                    let page = if context_menu::is_open(&model_resp) {
+                        ui.ctx().data(|d| d.get_temp::<SettingsPage>(page_id))
+                    } else {
+                        ui.ctx().data_mut(|d| d.remove::<SettingsPage>(page_id));
+                        None
+                    };
                     let model_pick = context_menu::show_above_cascade(
                         &model_resp,
                         t,
