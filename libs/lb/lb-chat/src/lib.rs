@@ -6,8 +6,10 @@
 
 mod context;
 mod driver;
+mod fetch;
 mod models;
 mod provider;
+mod search;
 mod store;
 mod tools;
 mod wire;

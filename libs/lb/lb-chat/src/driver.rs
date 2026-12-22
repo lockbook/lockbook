@@ -23,6 +23,7 @@ use crate::store::{LbStore, Store};
 use crate::tools::{ToolOutcome, Tools, normalize, shown};
 use crate::wire::apple::Asked;
 use crate::wire::{self, Call, Completion, Piece, Request};
+use crate::{fetch, search};
 
 pub const HARNESS: &str = "lockbook";
 /// Bytes of a tool result written to the thread.
@@ -93,6 +94,7 @@ struct Worker<'a> {
     on_event: &'a mut dyn FnMut(Event),
     client: reqwest::Client,
     rt: &'a Runtime,
+    web: Option<usize>,
     made: Made,
     /// The share of the estimated budget used, lowered when a provider
     /// refuses a prompt as too long for its window.
@@ -186,6 +188,7 @@ impl<'a> Worker<'a> {
             on_event,
             client,
             rt,
+            web: None,
             made: Made::default(),
             squeeze: 1.0,
             queue: VecDeque::new(),
@@ -329,6 +332,9 @@ impl<'a> Worker<'a> {
             Ok(provider) => provider,
             Err(err) => return Ok(failed(err)),
         };
+        self.web = provider
+            .fetches()
+            .then(|| (provider.window() as usize).min(TOOL_RESULT_CAP));
         let attached = self.attached(&next.prompt);
         if let Some(ended) = self.run_tools(turn, attached, commands)? {
             return Ok(ended);
@@ -449,12 +455,27 @@ impl<'a> Worker<'a> {
             Ok(at) => at,
             Err(refused) => return Ok(refused),
         };
-        let outcome = match self.tools.wants(call) {
-            Some(wanted) => self.allowed(call, &wanted, commands)?,
-            None => self.tools.call(call),
+        let outcome = match (self.web, self.tools.wants(call)) {
+            (Some(most), _) if call.name == fetch::NAME => self.fetch(call, most)?,
+            (Some(_), _) if call.name == search::NAME => {
+                let query = call.args["query"].as_str().unwrap_or_default();
+                self.rt.block_on(search::search(&self.client, query))
+            }
+            (_, Some(wanted)) => self.allowed(call, &wanted, commands)?,
+            (_, None) => self.tools.call(call),
         };
         self.made.end(at, &outcome);
         Ok(outcome)
+    }
+
+    fn fetch(&mut self, call: &Call, most: usize) -> Result<ToolOutcome, String> {
+        let url = call.args["url"].as_str().unwrap_or_default().trim();
+        if !fetch::allowed(url, &context::entries(&self.store.load()?)) {
+            return Ok(ToolOutcome::err(
+                "that address isn't one the user gave or a note or page shows; ask the user for it",
+            ));
+        }
+        Ok(self.rt.block_on(fetch::fetch(&self.client, url, most)))
     }
 
     fn allowed(
@@ -518,7 +539,11 @@ impl<'a> Worker<'a> {
         let instructions = self.tools.instructions(dir);
         let thread = self.tools.thread();
         let system = context::system_prompt(dir, thread.as_deref(), &instructions);
-        let tools = self.tools.schemas();
+        let mut tools = self.tools.schemas();
+        if self.web.is_some() {
+            tools.push(fetch::schema());
+            tools.push(search::schema());
+        }
         // The conversation gets three quarters of the window, at four bytes
         // a token, less the prompt and the schemas; the rest is the reply's.
         let fixed = tools.iter().fold(system.len(), |sum, tool| {

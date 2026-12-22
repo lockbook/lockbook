@@ -188,6 +188,10 @@ impl Provider {
         self.listed.as_ref().is_none_or(|m| m.sees)
     }
 
+    pub fn fetches(&self) -> bool {
+        apple::is(&self.model)
+    }
+
     /// The model's context window in tokens.
     pub fn window(&self) -> u64 {
         let listed = self.listed.as_ref().and_then(|m| m.window);
