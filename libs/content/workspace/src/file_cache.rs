@@ -21,6 +21,7 @@ use crate::note_index::NoteIndex;
 pub enum ResolvedLink {
     File(Uuid),
     External(String),
+    LocalFile(crate::resolvers::local_link::LocalFileTarget),
 }
 
 /// How a linked document relates to the scope of the note linking to it.
@@ -1238,11 +1239,10 @@ pub fn link_id(url: &str) -> Option<Uuid> {
     Uuid::parse_str(id.trim_end_matches('/')).ok()
 }
 
-/// Whether an unresolved destination is a URL for the host to open: a
-/// `scheme://` URL other than Lockbook's own, or `mailto:`, `tel:`, or
-/// `sms:`. A bare `word:` is a file name (`Q3:plan.md`). An
-/// external URL from `app.lockbook.net` names a file you can't see, so it
-/// isn't one.
+/// Whether an unresolved destination is a URL for the host browser to open: a
+/// `scheme://` URL other than Lockbook's own or `file:`, or `mailto:`, `tel:`,
+/// or `sms:`. A bare `word:` is a file name (`Q3:plan.md`). An external URL
+/// from `app.lockbook.net` names a file you can't see, so it isn't one.
 pub(crate) fn web_link(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once(':') else { return false };
     let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -1256,6 +1256,7 @@ pub(crate) fn web_link(url: &str) -> bool {
     is_scheme
         && (rest.starts_with("//") || opaque)
         && !scheme.eq_ignore_ascii_case("lb")
+        && !scheme.eq_ignore_ascii_case("file")
         && !official
 }
 
@@ -1837,7 +1838,8 @@ pub(crate) mod tests {
         assert!(web_link("https://example.com"));
         assert!(web_link("mailto:a@b.c"));
         assert!(web_link("tel:123"));
-        assert!(web_link("file:///Users/me/a.txt"));
+        assert!(!web_link("file:///Users/me/a.txt"));
+        assert!(!web_link("FILE:///Users/me/a.txt"));
         assert!(!web_link("Q3:plan.md"));
         assert!(!web_link("#heading"));
         assert!(web_link(&format!("http://localhost:8000/open/{id}")));

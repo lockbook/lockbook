@@ -179,13 +179,25 @@ impl Workspace {
                     self.create_note_at(parent, &names);
                 }
                 let sheets = ui.ctx().pop_link_sheets();
-                if !sheets.is_empty() && self.link_sheets.is_empty() {
+                let local_sheets =
+                    crate::resolvers::local_link::pop_pending_local_file_sheets(ui.ctx());
+                let had_sheet = !self.link_sheets.is_empty()
+                    || crate::resolvers::local_link::has_local_file_sheet(ui.ctx());
+                if (!sheets.is_empty() || !local_sheets.is_empty()) && !had_sheet {
                     // the keyboard and the text selection's handles would cover it
                     ui.ctx().set_virtual_keyboard_shown(false);
                     self.link_sheet_tab = self.current_tab_id();
                 }
                 self.link_sheets.extend(sheets);
-                self.show_link_sheet(ui.ctx());
+                crate::resolvers::local_link::enqueue_active_local_file_sheets(
+                    ui.ctx(),
+                    local_sheets,
+                );
+                if !self.link_sheets.is_empty() {
+                    self.show_link_sheet(ui.ctx());
+                } else {
+                    self.show_local_file_sheet(ui.ctx());
+                }
             });
         });
     }
@@ -193,6 +205,7 @@ impl Workspace {
     /// Whether a link sheet covers the workspace; it takes every touch.
     pub fn link_sheet_open(&self) -> bool {
         !self.link_sheets.is_empty()
+            || crate::resolvers::local_link::has_local_file_sheet(&self.ctx)
     }
 
     /// While a link sheet is up it takes all input: it reads its own keys,
@@ -201,9 +214,10 @@ impl Workspace {
     fn take_link_sheet_input(&mut self) {
         if self.link_sheet_tab != self.current_tab_id() {
             self.link_sheets.clear();
+            crate::resolvers::local_link::clear_local_file_sheets(&self.ctx);
         }
         self.link_sheet_keys = (false, false);
-        if self.link_sheets.is_empty() {
+        if !self.link_sheet_open() {
             return;
         }
         self.link_sheet_keys = self.ctx.input_mut(|i| {
@@ -225,6 +239,30 @@ impl Workspace {
         if close {
             self.link_sheets.pop_front();
             // sheets still queued from the same request follow it to the new tab
+            self.link_sheet_tab = self.current_tab_id();
+        }
+    }
+
+    /// Explains a local-file link on a remote/mobile device (or when missing on the host),
+    /// offering Copy path and optional Open on GitHub.
+    fn show_local_file_sheet(&mut self, ctx: &egui::Context) {
+        let Some(sheet) = crate::resolvers::local_link::front_local_file_sheet(ctx) else {
+            return;
+        };
+        let (action, close) = local_file_sheet_modal(ctx, &sheet, self.link_sheet_keys);
+        match action {
+            LocalFileSheetAction::None => {}
+            LocalFileSheetAction::CopyPath => {
+                ctx.copy_text(sheet.target.display_with_lines());
+            }
+            LocalFileSheetAction::OpenGitHub => {
+                if let Some(url) = sheet.target.github_url.clone() {
+                    ctx.open_url(egui::OpenUrl { url, new_tab: true });
+                }
+            }
+        }
+        if close {
+            crate::resolvers::local_link::pop_front_local_file_sheet(ctx);
             self.link_sheet_tab = self.current_tab_id();
         }
     }
@@ -820,4 +858,151 @@ pub(crate) fn link_sheet_modal(
             );
         });
     (open, open || cancel || dismissed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalFileSheetAction {
+    None,
+    CopyPath,
+    OpenGitHub,
+}
+
+/// Calm modal sheet for a local-file link on a remote/mobile device (or missing on the host).
+fn local_file_sheet_modal(
+    ctx: &egui::Context, sheet: &crate::resolvers::LocalFileSheet,
+    (open_key, cancel_key): (bool, bool),
+) -> (LocalFileSheetAction, bool) {
+    use crate::style::chrome::{Radius, control_height, shortcut_esc, shortcut_return};
+    use crate::style::{Button, Space, Spacer, TypeRole, with_pad_fit};
+
+    let t = ctx.get_lb_theme();
+    let screen = ctx.content_rect();
+    let touch = matches!(ctx.os(), OperatingSystem::Android | OperatingSystem::IOS);
+    let compact = touch || screen.width() < 520.0;
+    let pad = Space::Md.pts();
+    let width = if compact { (screen.width() - pad * 4.0).min(480.0) } else { 360.0 };
+    let button_h = if touch { control_height() * 1.4 } else { control_height() };
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("local_file_sheet"));
+
+    let mut dismissed = false;
+    egui::Area::new(egui::Id::unique("local_file_sheet_dim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(40));
+            let on_sheet = || {
+                ui.ctx()
+                    .pointer_interact_pos()
+                    .is_some_and(|pos| ui.ctx().layer_id_at(pos) == Some(layer))
+            };
+            dismissed = resp.clicked() && !on_sheet();
+        });
+
+    let has_github = sheet.target.github_url.is_some();
+    let mut action = if open_key {
+        if has_github {
+            LocalFileSheetAction::OpenGitHub
+        } else {
+            LocalFileSheetAction::CopyPath
+        }
+    } else {
+        LocalFileSheetAction::None
+    };
+    let mut cancel = cancel_key;
+
+    let title = if sheet.missing_on_host {
+        "Local file not found".to_string()
+    } else if let Some(device) = &sheet.target.host_device {
+        format!("Local file on {device}")
+    } else {
+        "Local file".to_string()
+    };
+    let explanation = if sheet.missing_on_host {
+        "This path no longer exists on this device.".to_string()
+    } else if let Some(device) = &sheet.target.host_device {
+        format!("This file lives on {device} and isn't in your Lockbook.")
+    } else {
+        "This file lives on another device and isn't in your Lockbook.".to_string()
+    };
+    let shown = sheet.target.display_with_lines();
+
+    egui::Area::new(layer.id)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            crate::style::plate_content_shadow(
+                ui,
+                t.neutral_bg(),
+                crate::style::overlay_shadow(&t),
+                Radius::Surface.corner(),
+                |ui| {
+                    ui.set_width(width + pad * 2.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    with_pad_fit(ui, Space::Md, |ui| {
+                        ui.label(
+                            TypeRole::Heading
+                                .rich(&title)
+                                .color(t.neutral_fg_secondary()),
+                        );
+                        ui.add(Spacer::new(Space::Md));
+                        ui.add(
+                            GlyphonLabel::new(&shown, t.neutral_fg())
+                                .role(TypeRole::Mono)
+                                .max_width(width),
+                        );
+                        ui.add(Spacer::new(Space::Sm));
+                        ui.add(
+                            GlyphonLabel::new(&explanation, t.neutral_fg_secondary())
+                                .font_size(TypeRole::Body.size())
+                                .line_height(TypeRole::Body.line_height())
+                                .max_width(width),
+                        );
+                        ui.add(Spacer::new(Space::Md));
+                        ui.horizontal(|ui| {
+                            let dismiss = if touch {
+                                Button::secondary(&t, "Close")
+                            } else {
+                                Button::quiet(&t, "Close").shortcut(shortcut_esc())
+                            }
+                            .height(button_h);
+                            cancel |= dismiss.show(ui).clicked();
+
+                            let layout = egui::Layout::right_to_left(egui::Align::Center);
+                            ui.with_layout(layout, |ui| {
+                                ui.spacing_mut().item_spacing.x = Space::Xs.pts();
+                                if has_github {
+                                    let mut gh =
+                                        Button::primary(&t, "Open on GitHub").height(button_h);
+                                    if !touch {
+                                        gh = gh.shortcut(shortcut_return());
+                                    }
+                                    if gh.show(ui).clicked() {
+                                        action = LocalFileSheetAction::OpenGitHub;
+                                    }
+                                    let copy = Button::secondary(&t, "Copy path").height(button_h);
+                                    if copy.show(ui).clicked() {
+                                        action = LocalFileSheetAction::CopyPath;
+                                    }
+                                } else {
+                                    let mut copy =
+                                        Button::primary(&t, "Copy path").height(button_h);
+                                    if !touch {
+                                        copy = copy.shortcut(shortcut_return());
+                                    }
+                                    if copy.show(ui).clicked() {
+                                        action = LocalFileSheetAction::CopyPath;
+                                    }
+                                }
+                            });
+                        });
+                    });
+                },
+            );
+        });
+
+    let acted = action != LocalFileSheetAction::None;
+    (action, acted || cancel || dismissed)
 }

@@ -42,8 +42,55 @@ impl MdRender {
         if wikilink {
             return false;
         }
-        let Some(ResolvedLink::External(target)) = self.resolve_link(url) else {
-            return false;
+        let target = match self.resolve_link(url) {
+            Some(ResolvedLink::External(target)) => target,
+            Some(ResolvedLink::LocalFile(local)) => {
+                if !response.contains_pointer() {
+                    return false;
+                }
+                let shown = local.display_with_lines();
+                let subtitle = if local.is_host_here {
+                    if local.is_dir {
+                        "Local folder on this device".to_string()
+                    } else {
+                        "Local file on this device".to_string()
+                    }
+                } else if let Some(device) = &local.host_device {
+                    if local.github_url.is_some() {
+                        format!("Local file on {device} · View on GitHub")
+                    } else {
+                        format!("Local file on {device}")
+                    }
+                } else if local.github_url.is_some() {
+                    "Local file · View on GitHub".to_string()
+                } else {
+                    "Local file".to_string()
+                };
+                crate::style::tip_card_placed(
+                    ctx,
+                    response,
+                    response.rect,
+                    CARD_W,
+                    crate::style::TIP_MARGIN,
+                    |ui| {
+                        let t = ui.ctx().get_lb_theme();
+                        ui.add(
+                            GlyphonLabel::new(&shown, t.neutral_fg())
+                                .role(TypeRole::Mono)
+                                .max_width(CARD_W)
+                                .text_overflow(TextOverflow::EndEllipsis),
+                        );
+                        ui.add(
+                            GlyphonLabel::new(&subtitle, ink_secondary(&t))
+                                .font_size(TypeRole::Body.size())
+                                .line_height(TypeRole::Body.line_height())
+                                .max_width(CARD_W),
+                        );
+                    },
+                );
+                return true;
+            }
+            _ => return false,
         };
         if !(target.starts_with("https://") || target.starts_with("http://")) {
             return false;

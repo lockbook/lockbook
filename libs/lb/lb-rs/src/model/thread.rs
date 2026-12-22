@@ -115,6 +115,19 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    /// A local file captured into the vault so readers on any device can open it.
+    Artifact {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rel_path: Option<String>,
+        file_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u64>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -248,6 +261,12 @@ pub struct Checkout {
     pub commit: String,
     /// There were uncommitted changes.
     pub dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
 }
 
 impl Item {
@@ -273,7 +292,7 @@ impl Body {
             | Body::Item { turn, .. }
             | Body::End { turn, .. }
             | Body::Delivered { turn } => Some(*turn),
-            Body::Task { turn, .. } => *turn,
+            Body::Task { turn, .. } | Body::Artifact { turn, .. } => *turn,
             Body::Fork { .. } | Body::Session { .. } | Body::Rewind { .. } | Body::Grant { .. } => {
                 None
             }
@@ -481,7 +500,8 @@ impl Buffer {
                 Body::Fork { .. }
                 | Body::Session { .. }
                 | Body::Grant { .. }
-                | Body::Task { .. } => {}
+                | Body::Task { .. }
+                | Body::Artifact { .. } => {}
             }
         }
         turns
@@ -551,6 +571,36 @@ impl Buffer {
             _ => None,
         })
     }
+
+    /// Captured local-file artifacts recorded in the thread, in line order.
+    pub fn artifacts(&self) -> Vec<Artifact<'_>> {
+        self.lines()
+            .filter_map(|line| match &line.body {
+                Body::Artifact { path, rel_path, file_id, turn, sha256, version } => {
+                    Some(Artifact {
+                        path,
+                        rel_path: rel_path.as_deref(),
+                        file_id: *file_id,
+                        turn: *turn,
+                        sha256: sha256.as_deref(),
+                        version: *version,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// A local file captured into Lockbook and recorded on the thread.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Artifact<'a> {
+    pub path: &'a str,
+    pub rel_path: Option<&'a str>,
+    pub file_id: Uuid,
+    pub turn: Option<Uuid>,
+    pub sha256: Option<&'a str>,
+    pub version: Option<u64>,
 }
 
 #[cfg(test)]
@@ -818,5 +868,89 @@ mod tests {
         let buffer = Buffer::new(&doc(&[&fork]));
         assert_eq!(buffer.fork(), Some(Fork { thread: from, seed: "before" }));
         assert_eq!(Buffer::default().fork(), None);
+    }
+
+    #[test]
+    fn checkout_serde_is_backwards_compatible() {
+        let legacy = r#"{"branch":"main","commit":"abc1234","dirty":false}"#;
+        let parsed: Checkout = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            Checkout {
+                branch: "main".into(),
+                commit: "abc1234".into(),
+                dirty: false,
+                full_commit: None,
+                remote_url: None,
+                repo_root: None,
+            }
+        );
+        // Optional fields are omitted when None.
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("full_commit"));
+        assert!(!serialized.contains("remote_url"));
+        assert!(!serialized.contains("repo_root"));
+
+        let enriched = Checkout {
+            branch: "feat".into(),
+            commit: "abc1234".into(),
+            dirty: true,
+            full_commit: Some("abc1234567890abcdef1234567890abcdef12345".into()),
+            remote_url: Some("https://github.com/lockbook/lockbook".into()),
+            repo_root: Some("/Users/travis/Code/lockbook/lockbook".into()),
+        };
+        let roundtrip: Checkout =
+            serde_json::from_str(&serde_json::to_string(&enriched).unwrap()).unwrap();
+        assert_eq!(roundtrip, enriched);
+    }
+
+    #[test]
+    fn artifact_lines_round_trip_and_query() {
+        let turn = Uuid::new_v4();
+        let file_id = Uuid::new_v4();
+        let artifact = line(
+            "a",
+            Body::Artifact {
+                path: "/Users/travis/Code/lockbook/plan.md".into(),
+                rel_path: Some("plan.md".into()),
+                file_id,
+                turn: Some(turn),
+                sha256: Some("deadbeef".into()),
+                version: Some(1),
+            },
+        );
+        assert_eq!(artifact.body.turn(), Some(turn));
+        let bytes = doc(&[&start("a", turn), &artifact]);
+        let buffer = Buffer::new(&bytes);
+        let artifacts = buffer.artifacts();
+        assert_eq!(
+            artifacts,
+            vec![Artifact {
+                path: "/Users/travis/Code/lockbook/plan.md",
+                rel_path: Some("plan.md"),
+                file_id,
+                turn: Some(turn),
+                sha256: Some("deadbeef"),
+                version: Some(1),
+            }]
+        );
+
+        // Minimal JSON without optional fields deserializes cleanly.
+        let minimal = format!(
+            r#"{{"id":"{}","ts":1,"by":"a","device":"d","kind":"artifact","path":"/tmp/x.png","file_id":"{file_id}"}}"#,
+            Uuid::new_v4()
+        );
+        let parsed: Line = serde_json::from_str(&minimal).unwrap();
+        assert_eq!(
+            parsed.body,
+            Body::Artifact {
+                path: "/tmp/x.png".into(),
+                rel_path: None,
+                file_id,
+                turn: None,
+                sha256: None,
+                version: None,
+            }
+        );
     }
 }

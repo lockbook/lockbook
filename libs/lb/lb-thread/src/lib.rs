@@ -394,6 +394,56 @@ fn now() -> i64 {
         .unwrap_or_default()
 }
 
+/// Normalizes a git remote URL (SSH SCP-style, `ssh://`, `git://`, or `http(s)://`) to a
+/// credential-free web URL without a trailing `.git` or `/`. Returns `None` for local paths.
+pub fn normalize_remote_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let (scheme, host, path) = if let Some(rest) = raw.strip_prefix("https://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        ("https", host, path)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let scheme = if host.eq_ignore_ascii_case("github.com") { "https" } else { "http" };
+        (scheme, host, path)
+    } else if let Some(rest) = raw
+        .strip_prefix("ssh://")
+        .or_else(|| raw.strip_prefix("git://"))
+    {
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = host_port
+            .strip_suffix(":22")
+            .unwrap_or(host_port);
+        ("https", host, path)
+    } else if !raw.contains("://") && !raw.starts_with('/') && !raw.starts_with('.') {
+        // SCP-like SSH remote: `git@github.com:org/repo.git`
+        let (user_host, path) = raw.split_once(':')?;
+        let host = user_host.rsplit_once('@').map_or(user_host, |(_, h)| h);
+        if host.is_empty() || host.contains('/') || host.contains('\\') {
+            return None;
+        }
+        ("https", host, path)
+    } else {
+        return None;
+    };
+
+    if host.is_empty() {
+        return None;
+    }
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+    if path.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host}/{path}"))
+}
+
 /// The git checkout at `dir`, if it is one.
 pub(crate) fn checkout(dir: &Path) -> Option<Checkout> {
     let git = |args: &[&str]| {
@@ -411,5 +461,60 @@ pub(crate) fn checkout(dir: &Path) -> Option<Checkout> {
         commit: git(&["rev-parse", "--short", "HEAD"])?,
         branch: git(&["rev-parse", "--abbrev-ref", "HEAD"])?,
         dirty: !git(&["status", "--porcelain"])?.is_empty(),
+        full_commit: git(&["rev-parse", "HEAD"]).filter(|s| !s.is_empty()),
+        remote_url: git(&["remote", "get-url", "origin"])
+            .and_then(|raw| normalize_remote_url(&raw)),
+        repo_root: git(&["rev-parse", "--show-toplevel"]).filter(|s| !s.is_empty()),
     })
+}
+
+#[cfg(test)]
+mod checkout_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_remote_urls() {
+        assert_eq!(
+            normalize_remote_url("git@github.com:lockbook/lockbook.git").as_deref(),
+            Some("https://github.com/lockbook/lockbook")
+        );
+        assert_eq!(
+            normalize_remote_url("git@github.com:lockbook/lockbook").as_deref(),
+            Some("https://github.com/lockbook/lockbook")
+        );
+        assert_eq!(
+            normalize_remote_url("ssh://git@github.com/lockbook/lockbook.git").as_deref(),
+            Some("https://github.com/lockbook/lockbook")
+        );
+        assert_eq!(
+            normalize_remote_url("ssh://git@github.com:22/lockbook/lockbook.git").as_deref(),
+            Some("https://github.com/lockbook/lockbook")
+        );
+        assert_eq!(
+            normalize_remote_url("https://github.com/lockbook/lockbook.git").as_deref(),
+            Some("https://github.com/lockbook/lockbook")
+        );
+        assert_eq!(
+            normalize_remote_url("https://user:secret@github.com/lockbook/lockbook.git/").as_deref(),
+            Some("https://github.com/lockbook/lockbook")
+        );
+        assert_eq!(
+            normalize_remote_url("git://github.com/lockbook/lockbook.git").as_deref(),
+            Some("https://github.com/lockbook/lockbook")
+        );
+        assert_eq!(normalize_remote_url("/tmp/local-repo.git"), None);
+        assert_eq!(normalize_remote_url("file:///tmp/local-repo"), None);
+        assert_eq!(normalize_remote_url(""), None);
+    }
+
+    #[test]
+    fn checkout_populates_enriched_fields_in_git_repo() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let info = checkout(dir).expect("workspace is inside a git repo");
+        assert!(!info.commit.is_empty());
+        assert!(!info.branch.is_empty());
+        let full = info.full_commit.expect("full_commit populated");
+        assert!(full.len() >= 40 && full.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(info.repo_root.as_deref().is_some_and(|r| !r.is_empty()));
+    }
 }
