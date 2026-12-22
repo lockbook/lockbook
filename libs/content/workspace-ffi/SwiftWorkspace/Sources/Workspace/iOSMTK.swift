@@ -372,7 +372,7 @@
         }
 
         public func draw(in _: MTKView) {
-            guard let mtkView else { return }
+            guard let mtkView, !mtkView.isInBackground else { return }
             let wsHandle = mtkView.wsHandle
 
             if mtkView.tabSwitchTask != nil {
@@ -408,7 +408,7 @@
         /// A frame that consumes no queued input, so geometry reflects an edit
         /// UIKit just made before UIKit asks for it.
         func layoutFrame() {
-            guard let mtkView else { return }
+            guard let mtkView, !mtkView.isInBackground else { return }
             handle(ios_layout_frame(mtkView.wsHandle))
         }
 
@@ -568,6 +568,11 @@
             mtkView.redrawTask?.cancel()
             mtkView.redrawTask = nil
             mtkView.redrawDeadline = nil
+            if mtkView.isInBackground {
+                mtkView.isPaused = true
+                mtkView.enableSetNeedsDisplay = false
+                return
+            }
             mtkView.isPaused = output.redraw_in > 50
             if mtkView.isPaused, output.redraw_in != UInt64.max {
                 mtkView.scheduleRedraw(inMs: UInt64(truncatingIfNeeded: output.redraw_in))
@@ -636,6 +641,12 @@
         var mtkDelegate: iOSMTKViewDelegate?
         var redrawTask: DispatchWorkItem?
         var redrawDeadline: DispatchTime?
+        private var isBackgrounded = false
+        private var isEnteringForeground = false
+
+        var isInBackground: Bool {
+            isBackgrounded || (!isEnteringForeground && UIApplication.shared.applicationState == .background)
+        }
 
         // workspace
         var workspaceOutput: WorkspaceOutputState?
@@ -675,7 +686,8 @@
             // mtk
             mtkDelegate = iOSMTKViewDelegate(mtkView: self)
 
-            isPaused = false
+            isBackgrounded = UIApplication.shared.applicationState == .background
+            isPaused = isBackgrounded
             enableSetNeedsDisplay = false
             delegate = mtkDelegate
             // A hidden keyboard insets nothing; the page runs to the screen edge.
@@ -683,6 +695,12 @@
             preferredFramesPerSecond = 144
             isUserInteractionEnabled = true
 
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(appWillEnterForeground),
+                name: UIApplication.willEnterForegroundNotification,
+                object: nil
+            )
             NotificationCenter.default.addObserver(
                 self,
                 selector: #selector(appDidBecomeActive),
@@ -702,8 +720,16 @@
             )
         }
 
+        @objc private func appWillEnterForeground() {
+            isBackgrounded = false
+            isEnteringForeground = true
+            requestFrame()
+        }
+
         @objc private func appDidBecomeActive() {
-            self.isPaused = false
+            isBackgrounded = false
+            isEnteringForeground = false
+            requestFrame()
         }
 
         /// The editor's layout follows the hardware keyboard; redraw when one comes or goes.
@@ -712,7 +738,16 @@
         }
 
         @objc private func appDidEnterBackground() {
-            self.isPaused = true
+            isBackgrounded = true
+            isEnteringForeground = false
+            redrawTask?.cancel()
+            redrawTask = nil
+            redrawDeadline = nil
+            isPaused = true
+            enableSetNeedsDisplay = false
+            if let wsHandle {
+                ios_wait_for_gpu(wsHandle)
+            }
         }
 
         required init(coder: NSCoder) {
@@ -927,6 +962,7 @@
         }
 
         func repaintRequested(inMs delayMs: UInt64) {
+            guard !isInBackground else { return }
             if delayMs == 0 {
                 setNeedsDisplay(frame)
             } else {
@@ -935,6 +971,7 @@
         }
 
         func scheduleRedraw(inMs delayMs: UInt64) {
+            guard !isInBackground else { return }
             let deadline = DispatchTime.now()
                 + .milliseconds(Int(min(delayMs, UInt64(Int32.max))))
 
@@ -953,6 +990,7 @@
 
         /// Draw on the next display refresh, even if the loop is paused.
         func requestFrame() {
+            guard !isInBackground else { return }
             isPaused = false
             enableSetNeedsDisplay = false
         }
@@ -962,6 +1000,7 @@
             redrawTask?.cancel()
             redrawTask = nil
             redrawDeadline = nil
+            guard !isInBackground else { return }
             mtkDelegate?.layoutFrame()
         }
 
@@ -973,6 +1012,7 @@
             isPaused = true
             enableSetNeedsDisplay = false
 
+            guard !isInBackground else { return }
             mtkDelegate?.draw(in: self)
         }
 
@@ -1229,6 +1269,7 @@
         }
 
         deinit {
+            redrawTask?.cancel()
             if let wsHandle {
                 RepaintRelay.unregister(wsHandle)
             }
