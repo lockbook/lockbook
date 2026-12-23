@@ -2592,9 +2592,15 @@ fn touch_menu_clears_text_rect_anchors_above_composer_and_clears_auth_for_lockbo
         chat.asked = true;
         chat.touch_menu = Some(TouchMenu::Auth);
     }
-    // Stale TouchMenu::Auth must be cleared when agent is Lockbook.
+    // TouchMenu::Auth stays open for Lockbook because it hosts the TypeScript tool runner toggle.
     t.frame();
-    assert_eq!(thread(&mut t).touch_menu, None, "TouchMenu::Auth must clear for Lockbook agent");
+    assert_eq!(
+        thread(&mut t).touch_menu,
+        Some(TouchMenu::Auth),
+        "TouchMenu::Auth stays open for Lockbook agent (hosts TypeScript tool runner toggle)"
+    );
+    thread(&mut t).touch_menu = None;
+    t.frame();
 
     // Record composer text_rect before opening the touch menu.
     let closed_out = t.frame();
