@@ -11,7 +11,7 @@
 //! - [`tokens`]: Tier 0 Foundations (12-step OKLCH+APCA color, 4pt space & Soft
 //!   radii, Glyphon typography, Phosphor Regular/Duotone icons, Surface/Focus Halo).
 //! - [`core`]: Runtime & Tier 1 core primitives (`input`, `layout`, `focus`, `motion`, `paint`).
-//! - [`primitives`]: Tier 1 interactive & status primitives (`interact`, `button`, `status`/`badge`).
+//! - [`primitives`]: Tier 1 interactive & status primitives (`interact`, `button`, `checkbox`, `status`/`badge`).
 //! - [`registry`]: Programmatic component dependency graph powering the
 //!   `brand-guide` Component Index.
 //! - [`host`]: Windowed (winit+wgpu) and headless (offscreen PNG / 60fps
@@ -22,3 +22,5 @@ pub mod host;
 pub mod primitives;
 pub mod registry;
 pub mod tokens;
+
+pub use primitives::checkbox;

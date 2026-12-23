@@ -20,6 +20,7 @@ use lb_ui::core::{
 use lb_ui::primitives::{
     Interact, badge,
     button::{self, Variant},
+    checkbox::{self, CheckState},
     status::{self, paint_progress_bar, paint_spinner, paint_status_dot},
 };
 use lb_ui::registry::{
@@ -220,6 +221,13 @@ pub struct State {
     pub interact_clicks: u32,
     pub focus_demo: FocusDemoState,
 
+    // Live interactive Checkbox specimen states
+    pub cb_live_states: [checkbox::State; 3],
+    pub cb_live_vals: [CheckState; 3],
+    pub cb_list_parent: checkbox::State,
+    pub cb_list_items: [checkbox::State; 3],
+    pub cb_list_vals: [bool; 3],
+
     pub event_log: VecDeque<String>,
 }
 
@@ -262,6 +270,19 @@ impl Default for State {
             interact_pad: Interact::new(),
             interact_clicks: 0,
             focus_demo: FocusDemoState::default(),
+            cb_live_states: [
+                checkbox::State::settled(CheckState::Unchecked),
+                checkbox::State::settled(CheckState::Checked),
+                checkbox::State::settled(CheckState::Indeterminate),
+            ],
+            cb_live_vals: [CheckState::Unchecked, CheckState::Checked, CheckState::Indeterminate],
+            cb_list_parent: checkbox::State::settled(CheckState::Indeterminate),
+            cb_list_items: [
+                checkbox::State::settled(CheckState::Checked),
+                checkbox::State::settled(CheckState::Checked),
+                checkbox::State::settled(CheckState::Unchecked),
+            ],
+            cb_list_vals: [true, true, false],
             event_log,
         }
     }
@@ -389,8 +410,23 @@ pub struct FocusActionsDemoLayout {
     pub last_line: (ShapedText, Pos2),
 }
 
+pub struct CheckboxSpecimenLayout {
+    pub live_kicker: (ShapedText, Pos2),
+    pub live_items: [(checkbox::Props<'static>, checkbox::Layout); 3],
+    pub matrix_kicker: (ShapedText, Pos2),
+    pub matrix_row_labels: [(ShapedText, Pos2); 3],
+    pub matrix_cells: Vec<(checkbox::State, checkbox::Props<'static>, checkbox::Layout)>,
+    pub checklist_kicker: (ShapedText, Pos2),
+    pub checklist_card: Rect,
+    pub checklist_divider_y: f32,
+    pub checklist_parent: (checkbox::Props<'static>, checkbox::Layout),
+    pub checklist_count: (ShapedText, Pos2),
+    pub checklist_rows: [(Rect, checkbox::Props<'static>, checkbox::Layout, ShapedText, Pos2); 3],
+}
+
 pub enum SpecimenLayout {
     Button(Box<ButtonSpecimenLayout>),
+    Checkbox(Box<CheckboxSpecimenLayout>),
     Color {
         neutral_headers: Vec<(ShapedText, Pos2)>,
         neutral_label: (ShapedText, Pos2),
@@ -596,6 +632,68 @@ pub struct FocusDemoActionRow {
                 if r_pin.clicked {
                     state.pin_selected = !state.pin_selected;
                     state.push_event(format!("Pin -> {}", state.pin_selected));
+                }
+            }
+            SpecimenLayout::Checkbox(cb) => {
+                let CheckboxSpecimenLayout {
+                    live_items,
+                    checklist_parent,
+                    checklist_rows,
+                    ..
+                } = cb.as_ref();
+                for (i, (props, clay)) in live_items.iter().enumerate() {
+                    let res = checkbox::handle_input(
+                        &mut state.cb_live_states[i],
+                        props,
+                        Some(clay),
+                        &panel_input,
+                    );
+                    out.effects.merge(res.effects);
+                    if res.toggled {
+                        state.cb_live_vals[i] = res.next_state;
+                        state.push_event(format!("Checkbox[{i}] -> {:?}", res.next_state));
+                    }
+                }
+                let r_parent = checkbox::handle_input(
+                    &mut state.cb_list_parent,
+                    &checklist_parent.0,
+                    Some(&checklist_parent.1),
+                    &panel_input,
+                );
+                out.effects.merge(r_parent.effects);
+                if r_parent.toggled {
+                    let next_bool = r_parent.next_state.is_checked();
+                    for (i, v) in state.cb_list_vals.iter_mut().enumerate() {
+                        *v = next_bool;
+                        state.cb_list_items[i].anim.sync(CheckState::from_bool(next_bool), input.time);
+                    }
+                    state.push_event(format!("Checklist all -> {next_bool}"));
+                }
+                let mut child_changed = false;
+                for (i, (_, props, clay, _, _)) in checklist_rows.iter().enumerate() {
+                    let res = checkbox::handle_input(
+                        &mut state.cb_list_items[i],
+                        props,
+                        Some(clay),
+                        &panel_input,
+                    );
+                    out.effects.merge(res.effects);
+                    if res.toggled {
+                        state.cb_list_vals[i] = res.next_state.is_checked();
+                        child_changed = true;
+                        state.push_event(format!("Checklist[{i}] -> {}", state.cb_list_vals[i]));
+                    }
+                }
+                if child_changed {
+                    let checked_cnt = state.cb_list_vals.iter().filter(|&&v| v).count();
+                    let next_parent = match checked_cnt {
+                        0 => CheckState::Unchecked,
+                        3 => CheckState::Checked,
+                        _ => CheckState::Indeterminate,
+                    };
+                    if state.cb_list_parent.anim.sync(next_parent, input.time) {
+                        out.effects.request_repaint();
+                    }
                 }
             }
             SpecimenLayout::Motion(mot) => {
@@ -1980,6 +2078,156 @@ fn layout_specimen(
                 total_h,
             )
         }
+        ComponentId::Checkbox => {
+            let mut y = origin.y;
+
+            // 1. Live interactive tri-state row
+            let live_k_sh = shape_role(m, TextRole::Caption, Some(Weight::Strong), "INTERACTIVE STATES", width, 1);
+            let live_kicker = (live_k_sh, pos2(origin.x, y));
+            y += live_kicker.0.height() + Space::S8.pts();
+
+            let live_labels = ["Unchecked", "Checked", "Mixed"];
+            let col_w = (width / 3.0).floor();
+            let live_items: [(checkbox::Props<'static>, checkbox::Layout); 3] =
+                std::array::from_fn(|i| {
+                    let props = checkbox::Props::new(state.cb_live_vals[i]).label(live_labels[i]);
+                    let lay = checkbox::layout(&props, pos2(origin.x + col_w * i as f32, y), m);
+                    (props, lay)
+                });
+            y += checkbox::ROW_HEIGHT + Space::S16.pts();
+
+            // 2. State Matrix (Rest / Hover / Focus / Pressed / Disabled)
+            let mat_k_sh = shape_role(m, TextRole::Caption, Some(Weight::Strong), "STATE MATRIX", width, 1);
+            let matrix_kicker = (mat_k_sh, pos2(origin.x, y));
+            y += matrix_kicker.0.height() + Space::S8.pts();
+
+            let row_label_w = 84.0;
+            let cell_col_w = ((width - row_label_w) / 3.0).floor();
+            let row_names = ["Unchecked", "Checked", "Disabled"];
+            let mut matrix_row_labels = Vec::with_capacity(3);
+            let mut matrix_cells = Vec::with_capacity(9);
+
+            let matrix_spec: [[(checkbox::State, checkbox::Props<'static>); 3]; 3] = [
+                [
+                    (checkbox::State::preview(0.0, 0.0, false), checkbox::Props::unchecked().label("Rest")),
+                    (checkbox::State::preview(1.0, 0.0, false), checkbox::Props::unchecked().label("Hover")),
+                    (checkbox::State::preview(0.0, 0.0, true), checkbox::Props::unchecked().label("Focus")),
+                ],
+                [
+                    (checkbox::State::preview(0.0, 0.0, false), checkbox::Props::checked().label("Rest")),
+                    (checkbox::State::preview(1.0, 0.0, false), checkbox::Props::checked().label("Hover")),
+                    (checkbox::State::preview(1.0, 1.0, false), checkbox::Props::checked().label("Press")),
+                ],
+                [
+                    (checkbox::State::preview(0.0, 0.0, false), checkbox::Props::unchecked().label("Off").disabled(true)),
+                    (checkbox::State::preview(0.0, 0.0, false), checkbox::Props::checked().label("On").disabled(true)),
+                    (checkbox::State::preview(0.0, 0.0, false), checkbox::Props::indeterminate().label("Mixed").disabled(true)),
+                ],
+            ];
+
+            for (r_idx, (r_name, cells)) in row_names.into_iter().zip(matrix_spec).enumerate() {
+                let row_y = y + r_idx as f32 * (checkbox::ROW_HEIGHT + Space::S8.pts());
+                let lbl = shape_role(m, TextRole::Caption, Some(Weight::Regular), r_name, row_label_w - Space::S8.pts(), 1);
+                let lbl_y = lbl.metrics.box_top_for_optical_center(row_y + checkbox::ROW_HEIGHT * 0.5);
+                matrix_row_labels.push((lbl, pos2(origin.x, lbl_y)));
+                for (c_idx, (st, props)) in cells.into_iter().enumerate() {
+                    let cx = origin.x + row_label_w + c_idx as f32 * cell_col_w;
+                    let clay = checkbox::layout(&props, pos2(cx, row_y), m);
+                    matrix_cells.push((st, props, clay));
+                }
+            }
+            let matrix_row_labels: [(ShapedText, Pos2); 3] =
+                matrix_row_labels.try_into().ok().expect("3 matrix rows");
+            y += 3.0 * checkbox::ROW_HEIGHT + 2.0 * Space::S8.pts() + Space::S16.pts();
+
+            // 3. Compact Checklist Row Example (editor / Import Artifacts pattern)
+            let cl_k_sh = shape_role(m, TextRole::Caption, Some(Weight::Strong), "COMPACT CHECKLIST", width, 1);
+            let checklist_kicker = (cl_k_sh, pos2(origin.x, y));
+            y += checklist_kicker.0.height() + Space::S8.pts();
+
+            let card_top = y;
+            let card_pad_x = Space::S12.pts();
+            let card_pad_y = Space::S8.pts();
+            let row_h = 28.0;
+
+            let checked_cnt = state.cb_list_vals.iter().filter(|&&v| v).count();
+            let parent_state = match checked_cnt {
+                0 => CheckState::Unchecked,
+                3 => CheckState::Checked,
+                _ => CheckState::Indeterminate,
+            };
+            let parent_props = checkbox::Props::new(parent_state).label("Select all artifacts");
+            let parent_rect = Rect::from_min_size(
+                pos2(origin.x + card_pad_x, card_top + card_pad_y),
+                vec2((width - card_pad_x * 2.0 - 44.0).max(96.0), row_h),
+            );
+            let parent_lay = checkbox::layout_in(&parent_props, parent_rect, m);
+            let count_sh = shape_role(
+                m,
+                TextRole::Mono,
+                Some(Weight::Regular),
+                &format!("{checked_cnt} / 3"),
+                40.0,
+                1,
+            );
+            let count_pos = pos2(
+                origin.x + width - card_pad_x - count_sh.width(),
+                count_sh.metrics.box_top_for_optical_center(parent_rect.center().y),
+            );
+
+            let checklist_divider_y = parent_rect.bottom() + Space::S4.pts();
+            let items_top = checklist_divider_y + Space::S4.pts();
+
+            let item_defs: [(&'static str, &'static str); 3] = [
+                ("roadmap.md", "12 KB"),
+                ("architecture.md", "8 KB"),
+                ("scratchpad.md", "3 KB"),
+            ];
+            let checklist_rows: [(Rect, checkbox::Props<'static>, checkbox::Layout, ShapedText, Pos2); 3] =
+                std::array::from_fn(|i| {
+                    let (name, meta) = item_defs[i];
+                    let ry = items_top + i as f32 * row_h;
+                    let row_rect = Rect::from_min_size(
+                        pos2(origin.x + Space::S4.pts(), ry),
+                        vec2(width - Space::S8.pts(), row_h),
+                    );
+                    let meta_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), meta, 56.0, 1);
+                    let meta_pos = pos2(
+                        row_rect.right() - Space::S8.pts() - meta_sh.width(),
+                        meta_sh.metrics.box_top_for_optical_center(row_rect.center().y),
+                    );
+                    let cb_props = checkbox::Props::from_bool(state.cb_list_vals[i]).label(name);
+                    let cb_rect = Rect::from_min_size(
+                        pos2(origin.x + card_pad_x, ry),
+                        vec2((meta_pos.x - (origin.x + card_pad_x) - Space::S8.pts()).max(80.0), row_h),
+                    );
+                    let cb_lay = checkbox::layout_in(&cb_props, cb_rect, m);
+                    (row_rect, cb_props, cb_lay, meta_sh, meta_pos)
+                });
+
+            let card_bot = items_top + 3.0 * row_h + card_pad_y;
+            let checklist_card = Rect::from_min_max(
+                pos2(origin.x, card_top),
+                pos2(origin.x + width, card_bot),
+            );
+
+            (
+                SpecimenLayout::Checkbox(Box::new(CheckboxSpecimenLayout {
+                    live_kicker,
+                    live_items,
+                    matrix_kicker,
+                    matrix_row_labels,
+                    matrix_cells,
+                    checklist_kicker,
+                    checklist_card,
+                    checklist_divider_y,
+                    checklist_parent: (parent_props, parent_lay),
+                    checklist_count: (count_sh, count_pos),
+                    checklist_rows,
+                })),
+                card_bot - origin.y,
+            )
+        }
         ComponentId::Status => {
             let specs = [
                 badge::Props::new("Synced", status::Tone::Success).with_dot(),
@@ -2127,6 +2375,62 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             button::paint(&state.btn_loading, &loading.0, &loading.1, cs, p);
             let focus_st = button::State::preview(0.0, 0.0, true);
             button::paint(&focus_st, &focus_preview.0, &focus_preview.1, cs, p);
+        }
+        SpecimenLayout::Checkbox(cb) => {
+            let CheckboxSpecimenLayout {
+                live_kicker,
+                live_items,
+                matrix_kicker,
+                matrix_row_labels,
+                matrix_cells,
+                checklist_kicker,
+                checklist_card,
+                checklist_divider_y,
+                checklist_parent,
+                checklist_count,
+                checklist_rows,
+            } = cb.as_ref();
+
+            live_kicker.0.paint_at(p, live_kicker.1, Ink::Tertiary.resolve(cs));
+            for (i, (props, clay)) in live_items.iter().enumerate() {
+                checkbox::paint(&state.cb_live_states[i], props, clay, cs, p);
+            }
+
+            matrix_kicker.0.paint_at(p, matrix_kicker.1, Ink::Tertiary.resolve(cs));
+            for (lbl, pos) in matrix_row_labels {
+                lbl.paint_at(p, *pos, Ink::Tertiary.resolve(cs));
+            }
+            for (st, props, clay) in matrix_cells {
+                checkbox::paint(st, props, clay, cs, p);
+            }
+
+            checklist_kicker.0.paint_at(p, checklist_kicker.1, Ink::Tertiary.resolve(cs));
+            let card_r = Radii::inner(Radii::SURFACE, Space::S4.pts());
+            p.rect_filled(*checklist_card, card_r, cs.neutral.subtle);
+            p.rect_stroke(*checklist_card, card_r, hairline(cs), StrokeKind::Inside);
+
+            checkbox::paint(&state.cb_list_parent, &checklist_parent.0, &checklist_parent.1, cs, p);
+            checklist_count.0.paint_at(p, checklist_count.1, Ink::Tertiary.resolve(cs));
+            p.line_segment(
+                [
+                    pos2(checklist_card.left() + Space::S12.pts(), *checklist_divider_y),
+                    pos2(checklist_card.right() - Space::S12.pts(), *checklist_divider_y),
+                ],
+                hairline(cs),
+            );
+
+            for (i, (row_rect, props, clay, meta, meta_pos)) in checklist_rows.iter().enumerate() {
+                let hov_e = p.sample(state.cb_list_items[i].interact.hover_channel());
+                if hov_e > 0.01 {
+                    p.rect_filled(
+                        *row_rect,
+                        Radii::CHIP,
+                        cs.neutral.fill.gamma_multiply(hov_e),
+                    );
+                }
+                checkbox::paint(&state.cb_list_items[i], props, clay, cs, p);
+                meta.paint_at(p, *meta_pos, Ink::Tertiary.resolve(cs));
+            }
         }
         SpecimenLayout::Color {
             neutral_headers,

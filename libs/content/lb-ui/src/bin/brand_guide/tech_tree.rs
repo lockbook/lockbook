@@ -16,6 +16,7 @@ use workspace_rs::style::phosphor;
 use lb_ui::core::{AnimChannel, FrameEffects, FrameInput, MeasureCtx, MotionToken, PaintCtx};
 use lb_ui::primitives::{
     badge, button,
+    checkbox::{self, CheckState},
     status::{self, paint_progress_bar, paint_status_dot},
 };
 use lb_ui::registry::{
@@ -292,6 +293,9 @@ pub struct State {
     pub last_click_time: f64,
     /// Real button::State for the live Button specimen right on the map!
     pub map_button_state: button::State,
+    /// Real checkbox::State for the live Checkbox specimen right on the map!
+    pub map_checkbox_state: checkbox::State,
+    pub map_checkbox_val: CheckState,
 }
 
 impl Default for State {
@@ -308,6 +312,8 @@ impl Default for State {
             drag_moved: 0.0,
             last_click_time: -10.0,
             map_button_state: button::State::new(),
+            map_checkbox_state: checkbox::State::settled(CheckState::Checked),
+            map_checkbox_val: CheckState::Checked,
         }
     }
 }
@@ -381,6 +387,10 @@ pub enum NodeMiniature {
     Button {
         props: button::Props<'static>,
         layout: button::Layout,
+    },
+    Checkbox {
+        props: checkbox::Props<'static>,
+        layout: checkbox::Layout,
     },
     Status {
         badge_props: badge::Props<'static>,
@@ -490,11 +500,20 @@ pub struct Layout {
             out.effects.request_repaint();
         }
 
-        // Forward pointer events to the live Button specimen right on the map node!
+        // Forward pointer events to the live Button & Checkbox specimens right on the map!
         if let Some(btn_node) = lay.nodes.iter().find(|n| n.id == ComponentId::Button) {
             if let NodeMiniature::Button { props, layout: blay } = &btn_node.miniature {
                 let res = button::handle_input(&mut state.map_button_state, props, Some(blay), input);
                 out.effects.merge(res.effects);
+            }
+        }
+        if let Some(cb_node) = lay.nodes.iter().find(|n| n.id == ComponentId::Checkbox) {
+            if let NodeMiniature::Checkbox { props, layout: clay } = &cb_node.miniature {
+                let res = checkbox::handle_input(&mut state.map_checkbox_state, props, Some(clay), input);
+                out.effects.merge(res.effects);
+                if res.toggled {
+                    state.map_checkbox_val = res.next_state;
+                }
             }
         }
 
@@ -588,7 +607,7 @@ pub struct Layout {
                     1,
                     z,
                 );
-                let miniature = layout_node_miniature(spec.id, tile_rect, z, m);
+                let miniature = layout_node_miniature(state, spec.id, tile_rect, z, m);
                 // Edges attach to the visual tile rect for clean alignment.
                 node_rects.insert(spec.id, tile_rect);
                 nodes.push(MapNodeLayout { id: spec.id, rect: full_rect, tile_rect, name, miniature });
@@ -858,7 +877,7 @@ pub struct Layout {
         });
     }
 
-fn layout_node_miniature(id: ComponentId, tile: Rect, z: f32, m: &MeasureCtx<'_>) -> NodeMiniature {
+fn layout_node_miniature(state: &State, id: ComponentId, tile: Rect, z: f32, m: &MeasureCtx<'_>) -> NodeMiniature {
     match id {
         ComponentId::Button => {
             let props = button::Props::primary_accent("Save").compact();
@@ -868,6 +887,15 @@ fn layout_node_miniature(id: ComponentId, tile: Rect, z: f32, m: &MeasureCtx<'_>
                 tile.center().y - measured.rect.height() * 0.5,
             );
             NodeMiniature::Button { props, layout: measured.at(origin) }
+        }
+        ComponentId::Checkbox => {
+            let props = checkbox::Props::new(state.map_checkbox_val).label("Synced");
+            let measured = checkbox::measure_max_width(&props, (tile.width() - Space::S16.pts() * z).max(32.0), m);
+            let origin = pos2(
+                tile.center().x - measured.rect.width() * 0.5,
+                tile.center().y - measured.rect.height() * 0.5,
+            );
+            NodeMiniature::Checkbox { props, layout: measured.at(origin) }
         }
         ComponentId::Status => {
             let badge_props = badge::Props::new("Synced", status::Tone::Success).with_dot();
@@ -940,6 +968,9 @@ fn paint_node_miniature(
     match (node.id, &node.miniature) {
         (ComponentId::Button, NodeMiniature::Button { props, layout }) => {
             button::paint(&state.map_button_state, props, layout, cs, p);
+        }
+        (ComponentId::Checkbox, NodeMiniature::Checkbox { props, layout }) => {
+            checkbox::paint(&state.map_checkbox_state, props, layout, cs, p);
         }
         (ComponentId::Status, NodeMiniature::Status { badge_props, badge_layout }) => {
             badge::paint(badge_props, badge_layout, cs, p);

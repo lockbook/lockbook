@@ -25,6 +25,7 @@ pub enum ComponentId {
     Interact,
     FocusActions,
     Button,
+    Checkbox,
     Status,
 
     // Tier 2 — Inputs & Rows
@@ -67,6 +68,7 @@ impl ComponentId {
         Self::Interact,
         Self::FocusActions,
         Self::Button,
+        Self::Checkbox,
         Self::Status,
         Self::TextInput,
         Self::Controls,
@@ -452,6 +454,37 @@ pub const CATALOG: &[ComponentSpec] = &[
         references: &["macOS Sequoia", "Linear", "Notion", "Things 3", "Raycast"],
     },
     ComponentSpec {
+        id: ComponentId::Checkbox,
+        tier: Tier::Primitive,
+        status: ComponentStatus::Unreviewed,
+        name: "Checkbox",
+        tagline: "Tri-state editor-matched checkbox with spring pop, checkmark draw-in, and focus halo.",
+        module_path: "lb_ui::primitives::checkbox",
+        requires: &[
+            ComponentId::Color,
+            ComponentId::Space,
+            ComponentId::Typography,
+            ComponentId::Surface,
+            ComponentId::Motion,
+            ComponentId::Layout,
+            ComponentId::Interact,
+            ComponentId::FocusActions,
+        ],
+        design: DesignRecord {
+            points: 2,
+            goals: Some(
+                "Checkboxes appear across Lockbook's task lists, artifact import drawers, and settings forms. They should share the exact tactile feel of the markdown editor's task checkbox—press shrink, spring overshoot pop, centered fill bloom, progressive checkmark draw-in, and faint hover ghost preview—while supporting tri-state indeterminate parents, keyboard activation, and crisp High Contrast boundaries.",
+            ),
+            alternatives: None,
+            approach: Some(
+                "Model the checkbox as a strict 3-phase primitive (checkbox::{Props, State, Layout, Output}) with a 16pt box (4pt radius) inside a 24pt hit row. CheckboxAnim stores a closed-form transition timestamp updated only during input and sampled purely during paint via valid_until, so idle checkboxes consume zero frames. Every border, fill, checkmark ink, ghost preview, and disabled token resolves strictly from ColorSystem roles.",
+            ),
+            implementation: "Unchecked boxes draw a crisp 1pt neutral.border_strong outline that shifts toward accent on hover with a faint ghost checkmark. Checking runs the 220ms pop and 140ms fill/draw curves; unchecking collapses the fill over 140ms while preserving the outgoing check or indeterminate dash.",
+            code: "let props = checkbox::Props::new(state).label(\"Sync offline\");\nlet out = checkbox::handle_input_focused(&mut cb, &props, lay.as_ref(), focused, act, input);\nif out.toggled { state = out.next_state; }\ncheckbox::paint(&cb, &props, &lay, cs, p);",
+        },
+        references: &["Lockbook Editor", "Things 3", "Linear", "macOS Sequoia"],
+    },
+    ComponentSpec {
         id: ComponentId::Status,
         tier: Tier::Primitive,
         status: ComponentStatus::Reviewed,
@@ -507,7 +540,7 @@ pub const CATALOG: &[ComponentSpec] = &[
         tier: Tier::Control,
         status: ComponentStatus::Planned,
         name: "Value Controls",
-        tagline: "Switch, checkbox, radio, RaisedThumb segmented control, stepper, and slider.",
+        tagline: "Switch, radio, RaisedThumb segmented control, stepper, and slider.",
         module_path: "lb_ui::controls::value",
         requires: &[
             ComponentId::Color,
@@ -518,6 +551,7 @@ pub const CATALOG: &[ComponentSpec] = &[
             ComponentId::Layout,
             ComponentId::Interact,
             ComponentId::Button,
+            ComponentId::Checkbox,
         ],
         design: DesignRecord::planned("// Planned — Tier 2"),
         references: &[],
