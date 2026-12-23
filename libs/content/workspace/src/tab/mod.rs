@@ -900,6 +900,14 @@ impl Tab {
                     .then(|| self.destination.id()),
                 ..Default::default()
             },
+            ContentState::Failed(TabFailure::Unsupported(unsupported)) => {
+                if crate::open_guard::show_unsupported(ui, unsupported) {
+                    if let Some(path) = &unsupported.local_path {
+                        crate::resolvers::local_link::reveal_host_path(path.clone());
+                    }
+                }
+                Response::default()
+            }
             ContentState::Failed(fail) => {
                 crate::style::message_indicator(
                     ui,
@@ -1185,6 +1193,7 @@ pub enum TabFailure {
     SimpleMisc(String),
     Unexpected(String),
     Refused(crate::open_guard::Refusal),
+    Unsupported(crate::open_guard::UnsupportedFile),
 }
 
 impl From<LbErr> for TabFailure {
@@ -1202,6 +1211,7 @@ impl TabFailure {
             TabFailure::SimpleMisc(msg) => msg.clone(),
             TabFailure::Unexpected(msg) => format!("Unexpected error: {msg}"),
             TabFailure::Refused(r) => format!("{}: {}", r.title, r.detail),
+            TabFailure::Unsupported(u) => format!("{}: {}", u.title, u.detail),
         }
     }
 }

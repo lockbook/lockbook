@@ -14,7 +14,7 @@ use crate::file_cache::{FileCache, FilesExt as _};
 use crate::link_preview::LinkPreviews;
 #[cfg(not(target_family = "wasm"))]
 use crate::mind_map::show::MindMap;
-use crate::open_guard::OpenGuard;
+use crate::open_guard::{NoticeKind, OpenGuard, UnsupportedFile};
 use crate::resolvers::FileCacheLinkResolver;
 use crate::resolvers::image_embed::ImageEmbedResolver;
 use crate::resolvers::local_link::{
@@ -150,11 +150,18 @@ impl TabResources {
                 }
                 _ => TabFailure::SimpleMisc(format!("Could not read {}: {err}", path.display())),
             })?;
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
             if meta.is_dir() {
-                return Err(TabFailure::SimpleMisc(format!(
-                    "Cannot open directory in a tab: {}",
-                    path.display()
-                )));
+                return Err(TabFailure::Unsupported(UnsupportedFile {
+                    title: "Can't preview this folder",
+                    detail: format!("{file_name} is a folder and can't be opened as a tab."),
+                    local_path: Some(path.to_path_buf()),
+                    kind: NoticeKind::Folder,
+                }));
             }
             if !meta.is_file() {
                 return Err(TabFailure::SimpleMisc(format!(
@@ -163,12 +170,16 @@ impl TabResources {
                 )));
             }
             if meta.len() > max_bytes {
-                return Err(TabFailure::SimpleMisc(format!(
-                    "File is too large to open ({} exceeds {} MiB limit): {}",
-                    lb_rs::model::usage::bytes_to_human(meta.len()),
-                    max_bytes / (1024 * 1024),
-                    path.display(),
-                )));
+                return Err(TabFailure::Unsupported(UnsupportedFile {
+                    title: "Too large to open",
+                    detail: format!(
+                        "This file is {}. Opening local files over {} is not supported.",
+                        lb_rs::model::usage::bytes_to_human(meta.len()),
+                        lb_rs::model::usage::bytes_to_human(max_bytes),
+                    ),
+                    local_path: Some(path.to_path_buf()),
+                    kind: NoticeKind::Warning,
+                }));
             }
             let file = std::fs::File::open(path).map_err(|err| {
                 TabFailure::SimpleMisc(format!("Could not read {}: {err}", path.display()))
@@ -189,18 +200,17 @@ impl TabResources {
                     TabFailure::SimpleMisc(format!("Could not read {}: {err}", path.display()))
                 })?;
             if bytes.len() as u64 > max_bytes {
-                return Err(TabFailure::SimpleMisc(format!(
-                    "File is too large to open (exceeds {} MiB limit): {}",
-                    max_bytes / (1024 * 1024),
-                    path.display(),
-                )));
+                return Err(TabFailure::Unsupported(UnsupportedFile {
+                    title: "Too large to open",
+                    detail: format!(
+                        "This file exceeds the {} limit for local files.",
+                        lb_rs::model::usage::bytes_to_human(max_bytes),
+                    ),
+                    local_path: Some(path.to_path_buf()),
+                    kind: NoticeKind::Warning,
+                }));
             }
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            Ok(Doc { name, hmac: None, bytes })
+            Ok(Doc { name: file_name, hmac: None, bytes })
         }
     }
 
@@ -282,7 +292,7 @@ impl TabContent {
         if res.watched {
             res.guard.enter(id);
         }
-        let Doc { hmac, bytes, .. } = doc;
+        let Doc { name, hmac, bytes } = doc;
         let content = match doc_type {
             DocType::Image => Ok(TabContent::Image(ImageViewer::new(id, res.images.clone()))),
             DocType::PDF => {
@@ -329,7 +339,15 @@ impl TabContent {
                 md.edit.renderer.tab_embeds.path = vec![id];
                 Ok(TabContent::Markdown(md))
             }
-            _ => Err(TabFailure::SimpleMisc(format!("Unsupported file extension: {ext}"))),
+            _ => Err(TabFailure::Unsupported(UnsupportedFile {
+                title: "Can't preview this file",
+                detail: format!(
+                    "{name} ({}) isn't supported in Lockbook.",
+                    lb_rs::model::usage::bytes_to_human(bytes.len() as u64),
+                ),
+                local_path: None,
+                kind: NoticeKind::File,
+            })),
         };
         if res.watched {
             res.guard.exit(id);
@@ -361,17 +379,28 @@ impl TabContent {
         }
 
         if !is_text(&doc.bytes) {
-            return Err(TabFailure::SimpleMisc(format!(
-                "Cannot open binary file in Lockbook: {}",
-                doc.name
-            )));
+            return Err(TabFailure::Unsupported(UnsupportedFile {
+                title: "Can't preview this file",
+                detail: format!(
+                    "{} ({}) isn't supported in Lockbook.",
+                    doc.name,
+                    lb_rs::model::usage::bytes_to_human(doc.bytes.len() as u64),
+                ),
+                local_path: Some(path.to_path_buf()),
+                kind: NoticeKind::File,
+            }));
         }
 
         if let Some(refusal) =
             crate::open_guard::text_refusal(&doc.bytes, is_local_markdown_path(path))
         {
             tracing::warn!(path = %path.display(), ?refusal, "refusing to open local text file");
-            return Err(TabFailure::SimpleMisc(format!("{}: {}", refusal.title, refusal.detail)));
+            return Err(TabFailure::Unsupported(UnsupportedFile {
+                title: refusal.title,
+                detail: refusal.detail,
+                local_path: Some(path.to_path_buf()),
+                kind: NoticeKind::Warning,
+            }));
         }
 
         let ext = path
@@ -546,22 +575,53 @@ mod local_file_tab_tests {
             TabContent::open(&img_dest, None, &res, Id::unique("img"), false).unwrap();
         assert!(matches!(img_content, TabContent::Image(_)));
 
-        // 4. Missing file, directory, and unsupported binary fail calmly without panicking.
+        // 4. Missing file fails calmly; directory and unsupported binary return structured
+        //    empty states with the local path for "Reveal in Finder" / "Show in Explorer".
         let missing = Destination::LocalFile(dir.join("does-not-exist.rs"));
         assert!(matches!(
             TabContent::open(&missing, None, &res, Id::unique("missing"), false),
             Err(TabFailure::SimpleMisc(_))
         ));
         let dir_dest = Destination::LocalFile(dir.clone());
-        assert!(matches!(
-            TabContent::open(&dir_dest, None, &res, Id::unique("dir"), false),
-            Err(TabFailure::SimpleMisc(_))
-        ));
-        let bin_dest = Destination::LocalFile(bin_path);
-        assert!(matches!(
-            TabContent::open(&bin_dest, None, &res, Id::unique("bin"), false),
-            Err(TabFailure::SimpleMisc(_))
-        ));
+        match TabContent::open(&dir_dest, None, &res, Id::unique("dir"), false) {
+            Err(TabFailure::Unsupported(u)) => {
+                assert_eq!(u.kind, NoticeKind::Folder);
+                assert_eq!(u.local_path.as_deref(), Some(dir.as_path()));
+            }
+            other => panic!("expected Unsupported(Folder) for dir, got {other:?}"),
+        }
+        let bin_dest = Destination::LocalFile(bin_path.clone());
+        match TabContent::open(&bin_dest, None, &res, Id::unique("bin"), false) {
+            Err(TabFailure::Unsupported(u)) => {
+                assert_eq!(u.kind, NoticeKind::File);
+                assert_eq!(u.title, "Can't preview this file");
+                assert_eq!(u.local_path.as_deref(), Some(bin_path.as_path()));
+                assert!(u.detail.contains("video.mp4"), "{}", u.detail);
+            }
+            other => panic!("expected Unsupported(File) for binary, got {other:?}"),
+        }
+
+        // 5. Unsupported vault binary file also returns a structured empty state without local_path.
+        let vault_zip = Doc {
+            name: "archive.zip".into(),
+            hmac: None,
+            bytes: vec![0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0xff],
+        };
+        match TabContent::open(
+            &Destination::File(Uuid::new_v4()),
+            Some(vault_zip),
+            &res,
+            Id::unique("zip"),
+            false,
+        ) {
+            Err(TabFailure::Unsupported(u)) => {
+                assert_eq!(u.kind, NoticeKind::File);
+                assert_eq!(u.title, "Can't preview this file");
+                assert_eq!(u.local_path, None);
+                assert!(u.detail.contains("archive.zip"), "{}", u.detail);
+            }
+            other => panic!("expected Unsupported(File) for vault zip, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -575,7 +635,7 @@ mod local_file_tab_tests {
         let dir = std::env::temp_dir().join(format!("lb_local_file_caps_{stamp}"));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // 1. Oversized text/code file (> 32 MiB sparse file) is rejected before reading.
+        // 1. Oversized text/code file (> 32 MiB sparse file) returns structured Unsupported(Warning).
         let huge_txt = dir.join("huge.txt");
         let f = std::fs::File::create(&huge_txt).unwrap();
         f.set_len(MAX_LOCAL_FILE_BYTES + 1).unwrap();
@@ -583,9 +643,16 @@ mod local_file_tab_tests {
         let err = TabResources::load_local_file(&huge_txt)
             .err()
             .expect("oversized text file should be rejected");
-        assert!(matches!(err, TabFailure::SimpleMisc(ref msg) if msg.contains("too large")), "{err:?}");
+        match err {
+            TabFailure::Unsupported(u) => {
+                assert_eq!(u.kind, NoticeKind::Warning);
+                assert_eq!(u.title, "Too large to open");
+                assert_eq!(u.local_path.as_deref(), Some(huge_txt.as_path()));
+            }
+            other => panic!("expected Unsupported(Warning), got {other:?}"),
+        }
 
-        // 2. Oversized PDF (> 64 MiB sparse file) is rejected before reading.
+        // 2. Oversized PDF (> 64 MiB sparse file) returns structured Unsupported(Warning).
         let huge_pdf = dir.join("huge.pdf");
         let f = std::fs::File::create(&huge_pdf).unwrap();
         f.set_len(MAX_LOCAL_PDF_BYTES + 1).unwrap();
@@ -593,7 +660,14 @@ mod local_file_tab_tests {
         let err = TabResources::load_local_file(&huge_pdf)
             .err()
             .expect("oversized pdf should be rejected");
-        assert!(matches!(err, TabFailure::SimpleMisc(ref msg) if msg.contains("too large")), "{err:?}");
+        match err {
+            TabFailure::Unsupported(u) => {
+                assert_eq!(u.kind, NoticeKind::Warning);
+                assert_eq!(u.title, "Too large to open");
+                assert_eq!(u.local_path.as_deref(), Some(huge_pdf.as_path()));
+            }
+            other => panic!("expected Unsupported(Warning), got {other:?}"),
+        }
 
         // 3. Non-regular file (/dev/zero on Unix) is rejected immediately without hanging.
         #[cfg(unix)]
@@ -607,17 +681,21 @@ mod local_file_tab_tests {
             );
         }
 
-        // 4. Text file over OpenGuard's 1 MB editor threshold is refused before `Markdown::new`.
+        // 4. Text file over OpenGuard's 1 MB editor threshold returns structured Unsupported(Warning).
         let big_rs = dir.join("big.rs");
         std::fs::write(&big_rs, vec![b'a'; 1_200_000]).unwrap();
         let res = test_resources();
-        let dest = Destination::LocalFile(big_rs);
+        let dest = Destination::LocalFile(big_rs.clone());
         let err = TabContent::open(&dest, None, &res, Id::unique("big"), true)
             .expect_err("OpenGuard must refuse >1MB text file");
-        assert!(
-            matches!(err, TabFailure::SimpleMisc(ref msg) if msg.contains("Too large")),
-            "{err:?}"
-        );
+        match err {
+            TabFailure::Unsupported(u) => {
+                assert_eq!(u.kind, NoticeKind::Warning);
+                assert_eq!(u.title, "Too large to open");
+                assert_eq!(u.local_path.as_deref(), Some(big_rs.as_path()));
+            }
+            other => panic!("expected Unsupported(Warning), got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

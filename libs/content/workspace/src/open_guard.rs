@@ -41,6 +41,26 @@ pub struct Refusal {
     pub detail: String,
 }
 
+/// Visual icon category for a centered file notice empty state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    File,
+    Folder,
+    Warning,
+}
+
+/// Structured empty state for a file Lockbook cannot preview or open in-app (such as an
+/// unsupported binary format or an oversized local file).
+#[derive(Debug)]
+pub struct UnsupportedFile {
+    pub title: &'static str,
+    pub detail: String,
+    /// When present, offers a platform-native "Reveal in Finder" / "Show in Explorer" /
+    /// "Show in Files" button that reveals the file in the OS file manager without executing it.
+    pub local_path: Option<PathBuf>,
+    pub kind: NoticeKind,
+}
+
 /// Why text bound for the editor shouldn't open, if it shouldn't. Markdown
 /// structure is approximated line by line; nothing is parsed.
 pub fn text_refusal(bytes: &[u8], markdown: bool) -> Option<Refusal> {
@@ -158,6 +178,27 @@ fn thousands(n: usize) -> String {
 
 /// Centered explanation with an "Open anyway" button; returns whether it was clicked.
 pub fn show_refusal(ui: &mut Ui, refusal: &Refusal) -> bool {
+    show_notice(ui, phosphor::WARNING, refusal.title, &refusal.detail, Some("Open anyway"))
+}
+
+/// Centered empty state for a file Lockbook cannot preview or open in-app, offering a
+/// platform-native file-manager reveal button when the file lives on the host filesystem.
+/// Returns whether the button was clicked.
+pub fn show_unsupported(ui: &mut Ui, unsupported: &UnsupportedFile) -> bool {
+    let icon = match unsupported.kind {
+        NoticeKind::File => phosphor::FILE,
+        NoticeKind::Folder => phosphor::FOLDER,
+        NoticeKind::Warning => phosphor::WARNING,
+    };
+    let action = (unsupported.local_path.is_some()
+        && cfg!(not(any(target_family = "wasm", target_os = "ios", target_os = "android"))))
+    .then(crate::resolvers::local_link::reveal_in_file_manager_label);
+    show_notice(ui, icon, unsupported.title, &unsupported.detail, action)
+}
+
+fn show_notice(
+    ui: &mut Ui, icon: &'static str, title: &str, detail: &str, action_label: Option<&str>,
+) -> bool {
     let t = ui.ctx().get_lb_theme();
     let rect = ui.available_rect_before_wrap();
     let wrap_w = (rect.width() - Space::Lg.pts() * 2.0).clamp(40.0, 420.0);
@@ -166,17 +207,20 @@ pub fn show_refusal(ui: &mut Ui, refusal: &Refusal) -> bool {
         job.halign = Align::Center;
         ui.painter().layout_job(job)
     };
-    let icon =
-        centered(phosphor::WARNING, crate::style::phosphor_ui_font_id(), t.neutral_fg_secondary());
-    let title = centered(refusal.title, TypeRole::Heading.font_id(), t.neutral_fg());
-    let detail = centered(&refusal.detail, TypeRole::Body.font_id(), t.neutral_fg_secondary());
+    let icon = centered(icon, crate::style::phosphor_ui_font_id(), t.neutral_fg_secondary());
+    let title = centered(title, TypeRole::Heading.font_id(), t.neutral_fg());
+    let detail = centered(detail, TypeRole::Body.font_id(), t.neutral_fg_secondary());
+    let button_block_h = if action_label.is_some() {
+        Space::Md.pts() + control_height()
+    } else {
+        0.0
+    };
     let content_h = icon.size().y
         + Space::Sm.pts()
         + title.size().y
         + Space::Xxs.pts()
         + detail.size().y
-        + Space::Md.pts()
-        + control_height();
+        + button_block_h;
     let y = (rect.center().y - content_h / 2.0).max(rect.top());
     let block = Rect::from_min_size(
         pos2(rect.left(), y),
@@ -184,12 +228,19 @@ pub fn show_refusal(ui: &mut Ui, refusal: &Refusal) -> bool {
     );
 
     let (clicked, _) = crate::style::place_at(ui, block, Layout::top_down(Align::Center), |ui| {
-        for (galley, space) in [(icon, Space::Sm), (title, Space::Xxs), (detail, Space::Md)] {
+        for (galley, space) in [(icon, Space::Sm), (title, Space::Xxs)] {
             let (r, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
             ui.painter().galley(r.center_top(), galley, t.neutral_fg());
             ui.add(Spacer::new(space));
         }
-        Button::secondary(&t, "Open anyway").show(ui).clicked()
+        let (r, _) = ui.allocate_exact_size(detail.size(), egui::Sense::hover());
+        ui.painter().galley(r.center_top(), detail, t.neutral_fg());
+        if let Some(label) = action_label {
+            ui.add(Spacer::new(Space::Md));
+            Button::secondary(&t, label).show(ui).clicked()
+        } else {
+            false
+        }
     });
     crate::style::claim(ui, rect);
     clicked
@@ -398,5 +449,45 @@ mod tests {
         let panic = Local::now() - TimeDelta::milliseconds(900);
         assert_eq!(launch(Some(panic)), vec![Interrupted { id, crashed: true }]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn show_unsupported_renders_vault_and_local_empty_states_cleanly() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::register_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        ctx.set_lb_theme(crate::theme::palette_v2::Theme::default(
+            crate::theme::palette_v2::Mode::Dark,
+        ));
+        crate::register_font_system(&ctx);
+
+        let vault = UnsupportedFile {
+            title: "Can't preview this file",
+            detail: "archive.zip (4.2 MB) isn't supported in Lockbook.".into(),
+            local_path: None,
+            kind: NoticeKind::File,
+        };
+        let local = UnsupportedFile {
+            title: "Too large to open",
+            detail: "This file is 2.4 MB. Opening text files over 1 MB is not supported.".into(),
+            local_path: Some(PathBuf::from("/tmp/big.rs")),
+            kind: NoticeKind::Warning,
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        for (i, notice) in [&vault, &local].into_iter().enumerate() {
+            let mut out = ctx.run_pass(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ctx| {
+                    egui::Area::new(egui::Id::unique(("unsupported_test", i)))
+                        .fixed_pos(egui::Pos2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.set_min_size(screen.size());
+                            assert!(!show_unsupported(ui, notice));
+                        });
+                },
+            );
+            out.textures_delta.clear();
+        }
     }
 }

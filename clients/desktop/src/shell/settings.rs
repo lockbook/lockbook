@@ -466,11 +466,18 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             queue.push(A::SetPrefOpenInNewTab(open_in_new_tab));
         }
         let mut prefer_in_app = app.settings.prefer_in_app_local_files;
+        let local_files_detail = if cfg!(target_os = "macos") {
+            "When off, local file links in threads reveal the file in Finder."
+        } else if cfg!(target_os = "windows") {
+            "When off, local file links in threads show the file in Explorer."
+        } else {
+            "When off, local file links in threads show the file in Files."
+        };
         if form_toggle_detail(
             ui,
             t,
             "Open local files in Lockbook tabs",
-            "When off, local file links in threads open in your default editor or app.",
+            local_files_detail,
             &mut prefer_in_app,
         )
         .changed()

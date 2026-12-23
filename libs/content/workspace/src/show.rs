@@ -190,7 +190,7 @@ impl Workspace {
                     let new_tab = pending.new_tab;
                     if target.require_confirmation {
                         // Standalone/shared note `file://` links must always prompt via the sheet
-                        // before reading or handing off to the OS.
+                        // before reading or revealing in the file manager.
                         crate::resolvers::local_link::push_local_file_sheet(
                             ui.ctx(),
                             crate::resolvers::LocalFileSheet { target, missing_on_host: false },
@@ -205,7 +205,7 @@ impl Workspace {
                             ui.ctx(),
                         );
                     } else {
-                        crate::resolvers::local_link::handoff_local_file_to_os(target, ui.ctx());
+                        crate::resolvers::local_link::reveal_local_file(target, ui.ctx());
                     }
                 }
                 for resolved in crate::resolvers::local_link::pop_resolved_local_file_opens(ui.ctx()) {
@@ -278,7 +278,7 @@ impl Workspace {
     }
 
     /// Explains a local-file link on a remote/mobile device (or when missing on the host),
-    /// offering Open in Lockbook / Open in Editor (when available on host), Copy path, and
+    /// offering Open in Lockbook / Reveal in Finder (when available on host), Copy path, and
     /// optional Open on GitHub.
     fn show_local_file_sheet(&mut self, ctx: &egui::Context) {
         let Some(sheet) = crate::resolvers::local_link::front_local_file_sheet(ctx) else {
@@ -294,8 +294,8 @@ impl Workspace {
                     ctx,
                 );
             }
-            LocalFileSheetAction::OpenInEditor => {
-                crate::resolvers::local_link::handoff_local_file_to_os_confirmed(
+            LocalFileSheetAction::RevealInFileManager => {
+                crate::resolvers::local_link::reveal_local_file_confirmed(
                     sheet.target.clone(),
                     ctx,
                 );
@@ -921,7 +921,7 @@ pub(crate) fn link_sheet_modal(
 enum LocalFileSheetAction {
     None,
     OpenInLockbook,
-    OpenInEditor,
+    RevealInFileManager,
     CopyPath,
     OpenGitHub,
 }
@@ -959,8 +959,8 @@ fn local_file_sheet_modal(
             dismissed = resp.clicked() && !on_sheet();
         });
 
-    let can_open_in_editor = sheet.target.is_host_here && !sheet.missing_on_host;
-    let can_open_in_lockbook = can_open_in_editor
+    let can_reveal_on_host = sheet.target.is_host_here && !sheet.missing_on_host;
+    let can_open_in_lockbook = can_reveal_on_host
         && crate::resolvers::local_link::can_open_target_in_lockbook_tab(&sheet.target);
     let has_github = sheet.target.github_url.is_some();
     let target_width = if can_open_in_lockbook { 490.0 } else { 380.0 };
@@ -969,8 +969,8 @@ fn local_file_sheet_modal(
     let mut action = if open_key {
         if can_open_in_lockbook {
             LocalFileSheetAction::OpenInLockbook
-        } else if can_open_in_editor {
-            LocalFileSheetAction::OpenInEditor
+        } else if can_reveal_on_host {
+            LocalFileSheetAction::RevealInFileManager
         } else if has_github {
             LocalFileSheetAction::OpenGitHub
         } else {
@@ -990,22 +990,11 @@ fn local_file_sheet_modal(
     } else {
         "Local file".to_string()
     };
-    let is_exec = crate::resolvers::local_link::is_executable_local_path(
-        std::path::Path::new(&sheet.target.host_path),
-    );
-    let external_label = if is_exec { "Open in OS" } else { "Open in Editor" };
+    let reveal_label = crate::resolvers::local_link::reveal_in_file_manager_label();
     let explanation = if sheet.missing_on_host {
         "This path no longer exists on this device.".to_string()
-    } else if sheet.target.is_host_here && is_exec {
-        if can_open_in_lockbook {
-            "This file is an executable or script on your computer. Preview safely in Lockbook, or confirm before opening externally."
-                .to_string()
-        } else {
-            "This file is an executable or script on your computer. Confirm before opening externally."
-                .to_string()
-        }
     } else if sheet.target.is_host_here && sheet.target.require_confirmation {
-        "This link points to a file on your computer outside your Lockbook. Confirm before opening it."
+        "This link points to a file on your computer outside your Lockbook. Confirm before opening or revealing it."
             .to_string()
     } else if sheet.target.is_host_here {
         "This file lives on your computer outside your Lockbook.".to_string()
@@ -1070,10 +1059,10 @@ fn local_file_sheet_modal(
                                 if in_app.show(ui).clicked() {
                                     action = LocalFileSheetAction::OpenInLockbook;
                                 }
-                                let editor =
-                                    Button::secondary(&t, external_label).height(button_h);
-                                if editor.show(ui).clicked() {
-                                    action = LocalFileSheetAction::OpenInEditor;
+                                let reveal =
+                                    Button::secondary(&t, reveal_label).height(button_h);
+                                if reveal.show(ui).clicked() {
+                                    action = LocalFileSheetAction::RevealInFileManager;
                                 }
                             });
                             ui.add(Spacer::new(Space::Xs));
@@ -1118,24 +1107,24 @@ fn local_file_sheet_modal(
                                         if in_app.show(ui).clicked() {
                                             action = LocalFileSheetAction::OpenInLockbook;
                                         }
-                                        let editor =
-                                            Button::secondary(&t, external_label).height(button_h);
-                                        if editor.show(ui).clicked() {
-                                            action = LocalFileSheetAction::OpenInEditor;
+                                        let reveal =
+                                            Button::secondary(&t, reveal_label).height(button_h);
+                                        if reveal.show(ui).clicked() {
+                                            action = LocalFileSheetAction::RevealInFileManager;
                                         }
                                         let copy =
                                             Button::secondary(&t, "Copy path").height(button_h);
                                         if copy.show(ui).clicked() {
                                             action = LocalFileSheetAction::CopyPath;
                                         }
-                                    } else if can_open_in_editor {
-                                        let mut editor =
-                                            Button::primary(&t, external_label).height(button_h);
+                                    } else if can_reveal_on_host {
+                                        let mut reveal =
+                                            Button::primary(&t, reveal_label).height(button_h);
                                         if !touch {
-                                            editor = editor.shortcut(shortcut_return());
+                                            reveal = reveal.shortcut(shortcut_return());
                                         }
-                                        if editor.show(ui).clicked() {
-                                            action = LocalFileSheetAction::OpenInEditor;
+                                        if reveal.show(ui).clicked() {
+                                            action = LocalFileSheetAction::RevealInFileManager;
                                         }
                                         let copy =
                                             Button::secondary(&t, "Copy path").height(button_h);

@@ -1441,10 +1441,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             ctx.request_repaint();
         }
         A::RevealLocalFile(path) => {
-            spawn_reveal_local_file(path);
-        }
-        A::OpenLocalFileExternal(path) => {
-            spawn_open_local_file_external(path);
+            workspace_rs::resolvers::local_link::reveal_host_path(path);
         }
         A::SetTextFont(family) => {
             if let Some(s) = &mut app.onboard {
@@ -3480,53 +3477,6 @@ pub(crate) fn poll_export_workers(app: &mut ShellApp) {
             ));
         }
     }
-}
-
-fn spawn_reveal_local_file(path: PathBuf) {
-    let _ = thread::Builder::new()
-        .name("reveal-local-file".into())
-        .spawn(move || {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = std::process::Command::new("open")
-                    .arg("-R")
-                    .arg(&path)
-                    .status();
-            }
-            #[cfg(target_os = "windows")]
-            {
-                let _ = std::process::Command::new("explorer")
-                    .arg(format!("/select,{}", path.display()))
-                    .status();
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let target = path.parent().unwrap_or(path.as_path());
-                let _ = std::process::Command::new("xdg-open").arg(target).status();
-            }
-        });
-}
-
-fn spawn_open_local_file_external(path: PathBuf) {
-    let _ = thread::Builder::new()
-        .name("open-local-file".into())
-        .spawn(move || {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = std::process::Command::new("open").arg(&path).status();
-            }
-            #[cfg(target_os = "windows")]
-            {
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", ""])
-                    .arg(&path)
-                    .status();
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let _ = std::process::Command::new("xdg-open").arg(&path).status();
-            }
-        });
 }
 
 fn import_pick(app: &mut ShellApp, ctx: &Context) {

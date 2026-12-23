@@ -107,25 +107,27 @@ impl LocalFileTarget {
         }
     }
 
-    /// True when opening this target externally must ask for explicit user confirmation
-    /// via [`LocalFileSheet`] rather than auto-handing off to the OS opener.
+    /// True when revealing this target externally must ask for explicit user confirmation
+    /// via [`LocalFileSheet`] rather than immediately revealing it in the file manager.
     pub fn requires_confirmation(&self) -> bool {
-        self.require_confirmation || is_executable_local_path(Path::new(&self.host_path))
+        self.require_confirmation
     }
 }
 
-/// True when `path` has an executable, installer, or script extension that must never be
-/// auto-launched via the OS file opener without explicit user confirmation.
-pub fn is_executable_local_path(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    const EXECUTABLE_EXTS: &[&str] = &[
-        "app", "exe", "bat", "cmd", "command", "vbs", "msi", "pkg", "dmg", "desktop", "jar",
-        "scr", "sh", "ps1",
-    ];
-    let lower = ext.to_ascii_lowercase();
-    EXECUTABLE_EXTS.contains(&lower.as_str())
+/// Platform-native label for revealing a local path in the OS file manager.
+pub const fn reveal_in_file_manager_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Reveal in Finder"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Show in Explorer"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Show in Files"
+    }
 }
 
 /// A calm modal sheet shown when a local-file link can't open directly (non-host, mobile, or
@@ -1089,290 +1091,182 @@ pub fn resolve_existing_host_path(target: &LocalFileTarget) -> Option<PathBuf> {
     }
 }
 
-/// Quote-aware command-line tokenizer supporting `"..."` and `'...'` so editor paths containing
-/// spaces (e.g. `"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"`)
-/// parse cleanly instead of splitting on whitespace. Returns `None` on unclosed quotes.
-fn tokenize_command_line(input: &str) -> Option<Vec<String>> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = input.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if c == '\'' {
-                    quote = None;
-                } else {
-                    current.push(c);
-                }
-            }
-            Some('"') => {
-                if c == '"' {
-                    quote = None;
-                } else if c == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
-                    current.push(chars.next().unwrap());
-                } else {
-                    current.push(c);
-                }
-            }
-            None => match c {
-                '\'' | '"' => {
-                    quote = Some(c);
-                    in_token = true;
-                }
-                c if c.is_whitespace() => {
-                    if in_token {
-                        tokens.push(std::mem::take(&mut current));
-                        in_token = false;
-                    }
-                }
-                '\\' if matches!(chars.peek(), Some('"' | '\'' | ' ' | '\t')) => {
-                    current.push(chars.next().unwrap());
-                    in_token = true;
-                }
-                _ => {
-                    current.push(c);
-                    in_token = true;
-                }
-            },
-            Some(_) => unreachable!(),
-        }
-    }
-
-    if quote.is_some() {
-        return None;
-    }
-    if in_token {
-        tokens.push(current);
-    }
-    Some(tokens)
-}
-
-/// Builds a line-aware GUI editor command from an editor environment variable (`LOCKBOOK_EDITOR`,
-/// `VISUAL`, `EDITOR`). Returns `None` for terminal-only editors (like `vim`/`nano`) unless
-/// `allow_custom` is true (`LOCKBOOK_EDITOR`).
-pub fn build_editor_command(
-    editor_env: &str, path: &Path, line: usize, allow_custom: bool,
-) -> Option<(String, Vec<String>)> {
-    let mut parts = tokenize_command_line(editor_env)?.into_iter();
-    let program = parts.next()?;
-    let extra: Vec<String> = parts.collect();
-    let bin = program
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(&program)
-        .to_ascii_lowercase();
-    let bin = bin
-        .strip_suffix(".exe")
-        .or_else(|| bin.strip_suffix(".cmd"))
-        .unwrap_or(&bin);
-
-    let path_str = path.to_string_lossy().into_owned();
-    let path_line = format!("{path_str}:{line}");
-
-    match bin {
-        "code" | "code-insiders" | "codium" | "cursor" | "windsurf" | "agy" | "antigravity" => {
-            let mut args = extra;
-            args.push("-g".into());
-            args.push("--".into());
-            args.push(path_line);
-            Some((program, args))
-        }
-        "zed" | "zed-preview" | "subl" | "sublime_text" | "mate" | "bbedit" => {
-            let mut args = extra;
-            args.push("--".into());
-            args.push(path_line);
-            Some((program, args))
-        }
-        "idea" | "goland" | "rustrover" | "clion" | "pycharm" | "webstorm" | "rubymine"
-        | "fleet" => {
-            let mut args = extra;
-            args.push("--line".into());
-            args.push(line.to_string());
-            args.push("--".into());
-            args.push(path_str);
-            Some((program, args))
-        }
-        _ if allow_custom => {
-            let has_placeholder = extra
-                .iter()
-                .any(|a| a.contains("{path}") || a.contains("{line}"));
-            let args = if has_placeholder {
-                extra
-                    .into_iter()
-                    .map(|a| {
-                        a.replace("{path}", &path_str)
-                            .replace("{line}", &line.to_string())
-                    })
-                    .collect()
-            } else {
-                let mut args = extra;
-                args.push("--".into());
-                args.push(path_line);
-                args
-            };
-            Some((program, args))
-        }
-        _ => None,
-    }
-}
-
-/// Converts `/` separators to `\` for Windows Win32 APIs and `explorer.exe`.
+/// Converts `/` separators to `\` for Windows `explorer.exe`.
 #[cfg(any(windows, test))]
 fn to_windows_path_string(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\")
 }
 
-/// Opens `target` on the host desktop via a line-aware editor (when configured and `line_range`
-/// is present) or cleanly via the OS file opener (with `#L` / `:line` stripped).
-pub fn open_local_file_on_host(target: &LocalFileTarget) -> Result<PathBuf, String> {
+/// Formats the argument passed to Windows `explorer.exe` to reveal a file (`/select,"..."`)
+/// or open a directory.
+#[cfg(any(windows, test))]
+fn windows_explorer_select_raw_arg(path: &Path) -> String {
+    // `"` is not a valid Windows path character; stripping defends against argument injection.
+    let escaped = to_windows_path_string(path).replace('"', "");
+    format!("/select,\"{escaped}\"")
+}
+
+/// Formats a `file://` URI suitable for FreeDesktop `org.freedesktop.FileManager1.ShowItems`,
+/// percent-encoding every path segment (including spaces and commas, which `dbus-send` splits on).
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+fn file_uri_for_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::from("file://");
+    if raw.starts_with('/') {
+        for seg in raw.split('/').skip(1) {
+            encoded.push('/');
+            encoded.push_str(&urlencoding::encode(seg));
+        }
+    } else {
+        encoded.push('/');
+        encoded.push_str(&urlencoding::encode(&raw));
+    }
+    encoded
+}
+
+/// Reveals `path` in the OS file manager without executing or opening the file in another app:
+/// - macOS: `open -R -- <path>` (selects files, directories, and `.app` bundles in Finder)
+/// - Windows: `explorer /select,"<path>"` for files, `explorer <path>` for directories
+/// - Linux / FreeBSD: FreeDesktop `FileManager1.ShowItems` via `dbus-send`, falling back to
+///   `xdg-open <parent_dir>` (never calling `xdg-open` on a regular file).
+pub fn reveal_path_in_file_manager(path: &Path) -> std::io::Result<()> {
     #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
     {
-        let _ = target;
-        Err("local file handoff is unavailable on this platform".into())
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "local file reveal is unavailable on this platform",
+        ))
     }
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     {
         use std::process::{Command, Stdio};
 
-        let path = resolve_existing_host_path(target)
-            .ok_or_else(|| format!("path does not exist on host: {}", target.host_path))?;
-        let is_dir = path.is_dir();
-
-        if !is_dir {
-            if let Some(lr) = target.line_range {
-                for (var, allow_custom) in
-                    [("LOCKBOOK_EDITOR", true), ("VISUAL", false), ("EDITOR", false)]
-                {
-                    if let Ok(val) = std::env::var(var) {
-                        if let Some((prog, args)) =
-                            build_editor_command(&val, &path, lr.start, allow_custom)
-                        {
-                            if Command::new(&prog)
-                                .args(&args)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn()
-                                .is_ok()
-                            {
-                                return Ok(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        spawn_os_open(&path, is_dir).map_err(|err| err.to_string())?;
-        Ok(path)
-    }
-}
-
-#[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
-fn spawn_os_open(path: &Path, is_dir: bool) -> std::io::Result<()> {
-    use std::process::{Command, Stdio};
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut std::ffi::c_void,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-
-        const SW_SHOWNORMAL: i32 = 1;
-        let win_path = to_windows_path_string(path);
-        if is_dir {
-            let mut c = Command::new("explorer");
-            c.arg(&win_path)
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open")
+                .arg("-R")
+                .arg("--")
+                .arg(path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()?;
-            return Ok(());
+            Ok(())
         }
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let file: Vec<u16> = std::ffi::OsStr::new(&win_path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: `op` and `file` are NUL-terminated UTF-16 buffers valid for the duration of
-        // the Win32 `ShellExecuteW` call; all optional pointers are null.
-        let res = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if res <= 32 {
-            return Err(std::io::Error::other(format!("ShellExecuteW failed with code {res}")));
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+
+            let mut c = Command::new("explorer");
+            if path.is_dir() {
+                c.arg(to_windows_path_string(path));
+            } else {
+                c.raw_arg(windows_explorer_select_raw_arg(path));
+            }
+            c.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            Ok(())
         }
-        return Ok(());
-    }
 
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let _ = is_dir;
-        let mut c = Command::new("open");
-        c.arg("--").arg(path);
-        c
-    };
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    let mut cmd = {
-        let _ = is_dir;
-        let mut c = Command::new("xdg-open");
-        c.arg(path);
-        c
-    };
-
-    #[cfg(not(windows))]
-    {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(())
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            let uri = file_uri_for_path(path);
+            let dbus_ok = Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--dest=org.freedesktop.FileManager1",
+                    "--type=method_call",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{uri}"),
+                    "string:",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if dbus_ok {
+                return Ok(());
+            }
+            let dir = if path.is_dir() {
+                path
+            } else {
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(path)
+            };
+            Command::new("xdg-open")
+                .arg(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            Ok(())
+        }
     }
 }
 
-/// Hands off `target` to the OS / configured external editor off the UI thread.
+/// Reveals an existing on-disk host path in the OS file manager on a background thread.
+/// Safe to call from the UI thread (performs zero UI-thread IO).
+pub fn reveal_host_path(path: PathBuf) {
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    {
+        let _ = std::thread::Builder::new()
+            .name("reveal-local-file".into())
+            .spawn(move || {
+                let _ = reveal_path_in_file_manager(&path);
+            });
+    }
+    #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
+    {
+        let _ = path;
+    }
+}
+
+/// Resolves `target` on the host desktop and reveals it in the OS file manager (Finder / Explorer
+/// / Files) without executing it.
+pub fn reveal_local_file_on_host(target: &LocalFileTarget) -> Result<PathBuf, String> {
+    #[cfg(any(target_family = "wasm", target_os = "ios", target_os = "android"))]
+    {
+        let _ = target;
+        Err("local file reveal is unavailable on this platform".into())
+    }
+    #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
+    {
+        let path = resolve_existing_host_path(target)
+            .ok_or_else(|| format!("path does not exist on host: {}", target.host_path))?;
+        reveal_path_in_file_manager(&path).map_err(|err| err.to_string())?;
+        Ok(path)
+    }
+}
+
+/// Reveals `target` in the OS file manager off the UI thread.
 ///
-/// Targets that require explicit user confirmation (standalone/shared-note `file://` links or
-/// executable extensions) are ALWAYS routed through [`LocalFileSheet`] rather than auto-launched.
-/// On host desktop, opens existing files/dirs on a background thread and shows the calm fallback
-/// sheet if missing on disk; on non-host devices and mobile, immediately opens the calm fallback
-/// sheet.
-pub fn handoff_local_file_to_os(target: LocalFileTarget, ctx: &egui::Context) {
+/// Targets that require explicit user confirmation (standalone/shared-note `file://` links) are
+/// ALWAYS routed through [`LocalFileSheet`] first. On host desktop, reveals existing files/dirs
+/// on a background thread and shows the calm fallback sheet if missing on disk; on non-host
+/// devices and mobile, immediately opens the calm fallback sheet.
+pub fn reveal_local_file(target: LocalFileTarget, ctx: &egui::Context) {
     if target.requires_confirmation() {
         push_local_file_sheet(ctx, LocalFileSheet { target, missing_on_host: false });
         return;
     }
-    handoff_local_file_to_os_confirmed(target, ctx);
+    reveal_local_file_confirmed(target, ctx);
 }
 
-/// Hands off `target` to the OS / configured external editor after explicit user confirmation
-/// (for example, clicking "Open in Editor" / "Open externally" inside [`LocalFileSheet`]).
-pub fn handoff_local_file_to_os_confirmed(target: LocalFileTarget, ctx: &egui::Context) {
+/// Reveals `target` in the OS file manager after explicit user confirmation
+/// (for example, clicking "Reveal in Finder" inside [`LocalFileSheet`]).
+pub fn reveal_local_file_confirmed(target: LocalFileTarget, ctx: &egui::Context) {
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     if target.is_host_here {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            if open_local_file_on_host(&target).is_err() {
+            if reveal_local_file_on_host(&target).is_err() {
                 push_local_file_sheet(&ctx, LocalFileSheet { target, missing_on_host: true });
             }
         });
@@ -1384,8 +1278,8 @@ pub fn handoff_local_file_to_os_confirmed(target: LocalFileTarget, ctx: &egui::C
 
 /// Resolves `target` on a background thread for in-app Lockbook tab opening (re-basing deleted
 /// worktree paths onto `repo_root`). If missing on disk, shows the calm missing-file sheet; if
-/// the resolved path is a directory, hands off to the OS (or prompts if it is an executable
-/// bundle such as `.app`); otherwise queues the resolved path to open in-app honoring `new_tab`.
+/// the resolved path is a directory, reveals it in the OS file manager; otherwise queues the
+/// resolved path to open in-app honoring `new_tab`.
 pub fn resolve_local_file_for_in_app(target: LocalFileTarget, new_tab: bool, ctx: &egui::Context) {
     #[cfg(not(any(target_family = "wasm", target_os = "ios", target_os = "android")))]
     if target.is_host_here {
@@ -1395,9 +1289,7 @@ pub fn resolve_local_file_for_in_app(target: LocalFileTarget, new_tab: bool, ctx
                 push_local_file_sheet(&ctx, LocalFileSheet { target, missing_on_host: true });
             }
             Some(resolved) if resolved.is_dir() => {
-                if is_executable_local_path(&resolved) {
-                    push_local_file_sheet(&ctx, LocalFileSheet { target, missing_on_host: false });
-                } else if spawn_os_open(&resolved, true).is_err() {
+                if reveal_path_in_file_manager(&resolved).is_err() {
                     push_local_file_sheet(&ctx, LocalFileSheet { target, missing_on_host: true });
                 }
             }
@@ -1422,7 +1314,7 @@ pub fn resolve_local_file_for_in_app(target: LocalFileTarget, new_tab: bool, ctx
 ///
 /// Enqueues the target for `Workspace::show_open_tab`, which either opens it directly inside a
 /// read-only Lockbook tab (when `Workspace::prefer_in_app_local_files` is enabled and the file
-/// type is supported) or hands off cleanly to the OS via [`handoff_local_file_to_os`]. Never
+/// type is supported) or reveals it in the OS file manager via [`reveal_local_file`]. Never
 /// performs filesystem IO on the UI thread.
 pub fn open_local_file(target: LocalFileTarget, ctx: &egui::Context) {
     push_open_local_file_in_tab(ctx, target, false);
@@ -2219,96 +2111,27 @@ mod tests {
     }
 
     #[test]
-    fn editor_command_dispatch_formats_line_args() {
-        let p = Path::new("/Users/travis/Code/foo.rs");
+    fn reveal_command_helpers_format_platform_args_safely() {
+        assert!(!reveal_in_file_manager_label().is_empty());
+
+        // Windows path helpers convert `/` to `\` and strip `"` from `/select,"..."`.
         assert_eq!(
-            build_editor_command("code", p, 42, false),
-            Some((
-                "code".into(),
-                vec!["-g".into(), "--".into(), "/Users/travis/Code/foo.rs:42".into()]
-            ))
+            to_windows_path_string(Path::new("C:/Users/alice/foo.txt")),
+            r"C:\Users\alice\foo.txt"
         );
         assert_eq!(
-            build_editor_command("cursor --reuse-window", p, 42, false),
-            Some((
-                "cursor".into(),
-                vec![
-                    "--reuse-window".into(),
-                    "-g".into(),
-                    "--".into(),
-                    "/Users/travis/Code/foo.rs:42".into()
-                ]
-            ))
+            windows_explorer_select_raw_arg(Path::new("C:/Users/alice/my doc.txt")),
+            r#"/select,"C:\Users\alice\my doc.txt""#
         );
         assert_eq!(
-            build_editor_command("zed", p, 42, false),
-            Some(("zed".into(), vec!["--".into(), "/Users/travis/Code/foo.rs:42".into()]))
+            windows_explorer_select_raw_arg(Path::new("C:/Users/alice/bad\"name.txt")),
+            r#"/select,"C:\Users\alice\badname.txt""#
         );
+
+        // Linux DBus FileManager1 URI percent-encodes spaces, commas, and non-ASCII segments.
         assert_eq!(
-            build_editor_command("rustrover", p, 42, false),
-            Some((
-                "rustrover".into(),
-                vec![
-                    "--line".into(),
-                    "42".into(),
-                    "--".into(),
-                    "/Users/travis/Code/foo.rs".into()
-                ]
-            ))
-        );
-        // Quote-aware parsing handles editor paths containing spaces (macOS & Windows).
-        assert_eq!(
-            build_editor_command(
-                "\"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code\" --reuse-window",
-                p,
-                42,
-                false
-            ),
-            Some((
-                "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code".into(),
-                vec![
-                    "--reuse-window".into(),
-                    "-g".into(),
-                    "--".into(),
-                    "/Users/travis/Code/foo.rs:42".into()
-                ]
-            ))
-        );
-        assert_eq!(
-            build_editor_command("'/Applications/My Editor/zed' --wait", p, 42, false),
-            Some((
-                "/Applications/My Editor/zed".into(),
-                vec!["--wait".into(), "--".into(), "/Users/travis/Code/foo.rs:42".into()]
-            ))
-        );
-        assert_eq!(
-            build_editor_command(
-                r#""C:\Program Files\Microsoft VS Code\bin\code.cmd" --reuse-window"#,
-                p,
-                42,
-                false
-            ),
-            Some((
-                r"C:\Program Files\Microsoft VS Code\bin\code.cmd".into(),
-                vec![
-                    "--reuse-window".into(),
-                    "-g".into(),
-                    "--".into(),
-                    "/Users/travis/Code/foo.rs:42".into()
-                ]
-            ))
-        );
-        // Unclosed quotes fail closed.
-        assert_eq!(build_editor_command("\"/Applications/Visual Studio Code", p, 42, true), None);
-        // Terminal editors fall back to OS open when read from VISUAL/EDITOR.
-        assert_eq!(build_editor_command("nvim", p, 42, false), None);
-        // Custom LOCKBOOK_EDITOR with placeholders works.
-        assert_eq!(
-            build_editor_command("my-ide --line {line} {path}", p, 42, true),
-            Some((
-                "my-ide".into(),
-                vec!["--line".into(), "42".into(), "/Users/travis/Code/foo.rs".into()]
-            ))
+            file_uri_for_path(Path::new("/home/alice/my notes/a,b #1.zip")),
+            "file:///home/alice/my%20notes/a%2Cb%20%231.zip"
         );
     }
 
@@ -2427,7 +2250,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_file_urls_and_executables_require_confirmation() {
+    fn standalone_file_urls_require_confirmation_before_reveal() {
         // Standalone FileCacheLinkResolver (including shared notes) marks file:// as requiring confirmation.
         let files = cache(tree("travis", &["/shared.md"]));
         let note = at(&files, "/shared.md");
@@ -2440,33 +2263,14 @@ mod tests {
         assert!(target.require_confirmation);
         assert!(target.requires_confirmation());
 
-        // Executable extensions always require confirmation even in threads.
-        for ext in [
-            "app", "exe", "bat", "cmd", "command", "vbs", "msi", "pkg", "dmg", "desktop", "jar",
-            "scr", "sh", "ps1",
-        ] {
-            let p = format!("/tmp/payload.{ext}");
-            assert!(is_executable_local_path(Path::new(&p)), "expected executable: {p}");
-            let upper = format!("/tmp/PAYLOAD.{}", ext.to_ascii_uppercase());
-            assert!(is_executable_local_path(Path::new(&upper)), "expected executable: {upper}");
-        }
-        assert!(!is_executable_local_path(Path::new("/tmp/main.rs")));
-        assert!(!is_executable_local_path(Path::new("/tmp/report.pdf")));
-
-        // `handoff_local_file_to_os` routes confirmation-required targets to `LocalFileSheet`
-        // synchronously without spawning OS open.
+        // `reveal_local_file` routes confirmation-required targets to `LocalFileSheet`
+        // synchronously without spawning the file manager.
         let ctx = egui::Context::default();
-        handoff_local_file_to_os(target.clone(), &ctx);
+        reveal_local_file(target.clone(), &ctx);
         let sheets = pop_pending_local_file_sheets(&ctx);
         assert_eq!(sheets.len(), 1);
         assert_eq!(sheets[0].target, target);
         assert!(!sheets[0].missing_on_host);
-
-        // Windows path helper converts `/` to `\`.
-        assert_eq!(
-            to_windows_path_string(Path::new("C:/Users/alice/foo.txt")),
-            r"C:\Users\alice\foo.txt"
-        );
     }
 
     #[test]

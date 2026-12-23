@@ -82,7 +82,7 @@ impl ImageEmbedResolver {
                             if target.is_host_here
                                 && !target.is_dir
                                 && !target.host_path.is_empty()
-                                && !crate::resolvers::local_link::is_executable_local_path(
+                                && crate::resolvers::local_link::is_local_image_path(
                                     std::path::Path::new(&target.host_path),
                                 ) =>
                         {

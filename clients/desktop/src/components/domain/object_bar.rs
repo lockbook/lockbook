@@ -398,7 +398,7 @@ pub fn show(
 }
 
 /// Paint a calm read-only Universal Object Bar for an external `Destination::LocalFile`
-/// showing its filename, parent path, Read-only badge, and Reveal / Open in OS buttons.
+/// showing its filename, parent path, Read-only badge, and Reveal in Finder / Explorer / Files.
 pub fn show_local_file(
     ui: &mut Ui, ds: &DesktopDs, rect: Rect, path: &std::path::Path, queue: &mut Vec<Action>,
 ) {
@@ -414,33 +414,7 @@ pub fn show_local_file(
     let gap = 4.0;
     let mut right_x = rect.right() - h_pad;
 
-    let open_label = "Open in OS";
-    let (_, open_resp) = show_bar_button(
-        ui,
-        ds,
-        &mut right_x,
-        cy,
-        gap,
-        Button::ghost(&ds.cs, open_label)
-            .style(ds.btn)
-            .size(ButtonSize::Compact)
-            .ground(SurfaceGround::Canvas)
-            .icon(phosphor::ARROW_SQUARE_OUT)
-            .id(ui.make_persistent_id("obj_local_open_os_btn")),
-        "Open in default application",
-        None,
-    );
-    if activated(&open_resp) {
-        queue.push(A::OpenLocalFileExternal(path.to_path_buf()));
-    }
-
-    let reveal_label = if cfg!(target_os = "macos") {
-        "Reveal in Finder"
-    } else if cfg!(target_os = "windows") {
-        "Show in Explorer"
-    } else {
-        "Reveal in Files"
-    };
+    let reveal_label = workspace_rs::resolvers::reveal_in_file_manager_label();
     let (_, reveal_resp) = show_bar_button(
         ui,
         ds,

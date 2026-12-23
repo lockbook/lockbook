@@ -536,8 +536,6 @@ pub enum Action {
     SetThemeContrast(crate::components::kit::color::Contrast),
     /// Reveal an external local file in the OS file manager (Finder / Explorer / Files).
     RevealLocalFile(PathBuf),
-    /// Open an external local file in the OS default application.
-    OpenLocalFileExternal(PathBuf),
     /// An installed family for notes' text; `None` is the platform's.
     SetTextFont(Option<String>),
     /// Shows a text font without saving it; `None` restores the saved choice.
@@ -795,7 +793,6 @@ impl Action {
             Self::PreviewThemeAccent(_) => "PreviewThemeAccent",
             Self::SetThemeContrast(_) => "SetThemeContrast",
             Self::RevealLocalFile(_) => "RevealLocalFile",
-            Self::OpenLocalFileExternal(_) => "OpenLocalFileExternal",
             Self::SetTextFont(_) => "SetTextFont",
             Self::PreviewTextFont(_) => "PreviewTextFont",
             Self::SetCodeFont(_) => "SetCodeFont",
