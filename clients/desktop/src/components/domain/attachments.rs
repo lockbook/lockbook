@@ -35,7 +35,7 @@ use crate::shell::action::{Action, Action as A};
 use crate::shell::prefs::format_bytes;
 
 const POPOVER_W: f32 = 368.0;
-const THREAD_POPOVER_W: f32 = 392.0;
+const THREAD_POPOVER_W: f32 = 424.0;
 const ROW_H: f32 = 48.0;
 const THREAD_REF_ROW_H: f32 = 46.0;
 const MAX_VISIBLE_ROWS: usize = 6;
@@ -690,6 +690,7 @@ pub enum ThreadRefBadge {
     Embed,
     Updated,
     Conflict,
+    Tracked,
     Missing,
     TooLarge,
 }
@@ -700,6 +701,7 @@ impl ThreadRefBadge {
             Self::Embed => "Embed",
             Self::Updated => "Updated",
             Self::Conflict => "Conflict (creates copy)",
+            Self::Tracked => "Tracked",
             Self::Missing => "Missing",
             Self::TooLarge => "Too large",
         }
@@ -710,6 +712,7 @@ impl ThreadRefBadge {
             Self::Embed => StatusTone::Accent,
             Self::Updated => StatusTone::Info,
             Self::Conflict => StatusTone::Warning,
+            Self::Tracked => StatusTone::Neutral,
             Self::Missing => StatusTone::Neutral,
             Self::TooLarge => StatusTone::Danger,
         }
@@ -737,6 +740,8 @@ pub fn thread_candidate_badges(candidate: &lb_thread::ArtifactCandidate) -> Vec<
     }
     if candidate.is_embed {
         out.push(ThreadRefBadge::Embed);
+    } else if candidate.is_git_tracked && out.is_empty() {
+        out.push(ThreadRefBadge::Tracked);
     }
     out
 }
@@ -1699,8 +1704,9 @@ fn show_thread_attachments_popover(
                             );
                         }
                     };
-                    if referenced_list.len() > 4 {
-                        let list_h = 4.0 * THREAD_REF_ROW_H + 3.0 * row_gap;
+                    if referenced_list.len() > MAX_VISIBLE_ROWS {
+                        let vis = MAX_VISIBLE_ROWS as f32;
+                        let list_h = vis * THREAD_REF_ROW_H + (vis - 1.0) * row_gap;
                         let scroll_id = ui.make_persistent_id(("thread_att_ref_scroll", doc_id));
                         ScrollView::vertical(&ds.cs, el, scroll_id)
                             .extent(Extent::Fixed(list_h))
@@ -3081,6 +3087,7 @@ mod tests {
 
         let mk_cand = |path: &str,
                        is_embed: bool,
+                       is_git_tracked: bool,
                        already_imported: bool,
                        updated: bool,
                        conflict: bool,
@@ -3090,7 +3097,7 @@ mod tests {
             turn,
             is_embed,
             size_bytes,
-            is_git_tracked: false,
+            is_git_tracked,
             already_imported,
             updated_since_import: updated,
             existing_file_id: already_imported.then_some(a2),
@@ -3112,13 +3119,17 @@ mod tests {
 
         let candidates = vec![
             // Up-to-date imported file -> belongs ONLY in Section 1, omitted from Section 2.
-            mk_cand("/tmp/diagram.png", true, true, false, false, Some(4096)),
+            mk_cand("/tmp/diagram.png", true, false, true, false, false, Some(4096)),
             // New inline embed -> Section 2 with Embed badge.
-            mk_cand("/tmp/chart.png", true, false, false, false, Some(2048)),
+            mk_cand("/tmp/chart.png", true, false, false, false, false, Some(2048)),
             // Updated on disk since import -> Section 2 with Updated badge.
-            mk_cand("/tmp/report.pdf", false, true, true, false, Some(9000)),
+            mk_cand("/tmp/report.pdf", false, false, true, true, false, Some(9000)),
             // Vault conflict -> Section 2 with Conflict (creates copy) badge.
-            mk_cand("/tmp/notes.md", false, true, true, true, Some(512)),
+            mk_cand("/tmp/notes.md", false, false, true, true, true, Some(512)),
+            // Git-tracked source file -> Section 2 with Tracked badge (unchecked by default).
+            mk_cand("/tmp/src/parser.rs", false, true, false, false, false, Some(2048)),
+            // Missing on disk -> Section 2 with Missing badge (not selectable).
+            mk_cand("/tmp/tmp/old_trace.json", false, false, false, false, false, None),
         ];
 
         let (attached, referenced) = partition_thread_sections(
@@ -3133,11 +3144,15 @@ mod tests {
         assert_eq!(attached[1].0, a2);
         assert!(!attached.iter().any(|(id, _, _)| *id == archived_id));
 
-        assert_eq!(referenced.len(), 3);
+        assert_eq!(referenced.len(), 5);
         assert_eq!(thread_candidate_badges(&referenced[0]), vec![ThreadRefBadge::Embed]);
         assert_eq!(thread_candidate_badges(&referenced[1]), vec![ThreadRefBadge::Updated]);
         assert_eq!(thread_candidate_badges(&referenced[2]), vec![ThreadRefBadge::Conflict]);
+        assert_eq!(thread_candidate_badges(&referenced[3]), vec![ThreadRefBadge::Tracked]);
+        assert_eq!(thread_candidate_badges(&referenced[4]), vec![ThreadRefBadge::Missing]);
         assert_eq!(ThreadRefBadge::Conflict.label(), "Conflict (creates copy)");
-        assert!(referenced.iter().all(is_thread_candidate_selectable));
+        assert_eq!(ThreadRefBadge::Tracked.label(), "Tracked");
+        assert!(referenced[..4].iter().all(is_thread_candidate_selectable));
+        assert!(!is_thread_candidate_selectable(&referenced[4]));
     }
 }

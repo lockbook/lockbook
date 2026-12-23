@@ -188,14 +188,18 @@ fn format_unsynced_count(n: usize) -> String {
 /// Shorten `"Last synced: 20 minutes ago"` to `"Synced 20m ago"` so the
 /// sidebar footer never truncates at the default `252pt` width (`L14`).
 fn compact_sync_label(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Some(rest) = trimmed
+    let mut rest = raw.trim();
+    let mut stripped_prefix = false;
+    while let Some(next) = rest
         .strip_prefix("Last synced:")
-        .or_else(|| trimmed.strip_prefix("last synced:"))
-    else {
-        return trimmed.to_string();
-    };
-    let rest = rest.trim();
+        .or_else(|| rest.strip_prefix("last synced:"))
+    {
+        stripped_prefix = true;
+        rest = next.trim();
+    }
+    if !stripped_prefix {
+        return rest.to_string();
+    }
     if rest.is_empty() {
         return "Up to date".to_string();
     }
@@ -909,6 +913,10 @@ mod tests {
         assert_eq!(compact_sync_label("Last synced: a few seconds ago"), "Synced just now");
         assert_eq!(compact_sync_label("Last synced: just now"), "Synced just now");
         assert_eq!(compact_sync_label("Last synced: never"), "Never synced");
+        assert_eq!(
+            compact_sync_label("Last synced: Last synced: 2 minutes ago"),
+            "Synced 2m ago"
+        );
         assert_eq!(compact_sync_label("Up to date"), "Up to date");
     }
 }
