@@ -1277,7 +1277,7 @@ impl ShellApp {
         let ws_sheet_open = self
             .session
             .ready()
-            .is_some_and(|r| r.workspace.link_sheet_open());
+            .is_some_and(|r| r.workspace.has_modal_open());
         let any_popup_open = egui::Popup::is_any_open(ctx)
             || ds::is_any_popup_open(ctx)
             || object_bar::is_any_info_popover_open(ctx)

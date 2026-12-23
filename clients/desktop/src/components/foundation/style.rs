@@ -208,14 +208,16 @@ pub fn theme_contrast(ctx: &Context) -> crate::components::kit::color::Contrast 
     })
 }
 
-/// Persist active contrast preference in `ctx` so `DesktopDs::resolve` derives
-/// Standard vs High-Contrast surface/border/button tokens immediately.
+/// Persist active contrast preference in `ctx` so `DesktopDs::resolve` and
+/// `workspace_rs::Theme` derive Standard vs High-Contrast tokens immediately.
 pub fn set_theme_contrast(ctx: &Context, contrast: crate::components::kit::color::Contrast) {
     ctx.data_mut(|d| d.insert_temp(Id::unique(THEME_CONTRAST_ID), contrast));
+    ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
 }
 
 fn build_theme(ctx: &Context, mode: Mode) -> Theme {
-    let theme = theme_family(ctx).build(mode);
+    let high = theme_contrast(ctx) == crate::components::kit::color::Contrast::High;
+    let theme = theme_family(ctx).build(mode).with_high_contrast(high);
     match ctx
         .data(|d| d.get_temp::<Option<Palette>>(Id::unique(THEME_ACCENT_ID)))
         .flatten()
