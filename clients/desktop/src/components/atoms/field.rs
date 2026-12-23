@@ -28,6 +28,7 @@ pub struct Field<'a> {
     clearable: bool,
     trailing_static: Option<String>,
     select_all_on_focus: bool,
+    request_focus: bool,
     completion_suffix: Option<String>,
     completion_full: Option<String>,
     password: bool,
@@ -48,6 +49,7 @@ impl<'a> Field<'a> {
             clearable: false,
             trailing_static: None,
             select_all_on_focus: false,
+            request_focus: false,
             completion_suffix: None,
             completion_full: None,
             password: false,
@@ -94,6 +96,11 @@ impl<'a> Field<'a> {
 
     pub fn select_all_on_focus(mut self, on: bool) -> Self {
         self.select_all_on_focus = on;
+        self
+    }
+
+    pub fn request_focus(mut self, on: bool) -> Self {
+        self.request_focus = on;
         self
     }
 
@@ -163,7 +170,8 @@ impl<'a> Field<'a> {
             .hint(&self.hint)
             .clearable(self.clearable)
             .password(self.password)
-            .select_all_on_focus(self.select_all_on_focus);
+            .select_all_on_focus(self.select_all_on_focus)
+            .request_focus(self.request_focus);
 
         if let Some(icon) = self.leading {
             inp = inp.leading(icon);

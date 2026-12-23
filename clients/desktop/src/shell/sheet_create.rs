@@ -5,9 +5,9 @@ use workspace_rs::file_cache::FilesExt;
 use crate::components::interact::{ControlFills, interact_fill, sense_click};
 use crate::components::{
     Button, EqualCells, FG_HOVER, FG_PRESS, Field, Radius, SheetFooterOpts, Space, Spacer, Theme,
-    TypeRole, display_file_name, measure_file_name, paint_file_name, phosphor, phosphor_ui_font_id,
-    segmented, sheet_band, sheet_band_centered, sheet_dim, sheet_equal_row, sheet_footer,
-    sheet_panel_fixed, sheet_title_muted, shortcut_enter,
+    TypeRole, centered_sheet_origin, display_file_name, measure_file_name, paint_file_name,
+    phosphor, phosphor_ui_font_id, segmented, sheet_band, sheet_band_centered, sheet_dim,
+    sheet_equal_row, sheet_footer, sheet_panel_fixed, sheet_title_muted, shortcut_enter,
 };
 
 use super::ShellApp;
@@ -16,20 +16,9 @@ use super::action::{Action, CreateKind, CreateLoc, Modal};
 
 /// Wide enough for location plates (username · Alongside {note} · Choose…).
 const CREATE_SHEET_W: f32 = 480.0;
-
-fn create_sheet_h_key() -> Id {
-    Id::unique("shell_create_inner_h")
-}
-
-/// The sheet's height before a re-measure.
-fn create_last_h_key() -> Id {
-    Id::unique("shell_create_last_h")
-}
-
-/// The form's own height when the sheet's was locked.
-fn create_form_h_key() -> Id {
-    Id::unique("shell_create_form_h")
-}
+/// Deterministic inner height shared by Form and Location picker so Frame 1 has zero
+/// measurement/position jump and toggling Choose… keeps the plate anchored cleanly.
+const CREATE_SHEET_H: f32 = 324.0;
 
 /// Fixed footer band shared by form + location wizard (Md + control row).
 /// Summary sits in the body with Xl above it; Md groups copy with the actions.
@@ -38,11 +27,6 @@ fn create_footer_band_h() -> f32 {
 }
 
 /// Create sheet: type · name · compact location, or a same-size location wizard.
-///
-/// **Measure / draw:** first form frame lays out naturally and locks that
-/// inner height once. Later frames draw into a fixed slot:
-/// `body (exact residual) · Space::Md · footer (control_height)`.
-/// Form and Choose… swap only the body; plate size stays put.
 pub(crate) fn show_create(
     app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>,
 ) {
@@ -79,91 +63,47 @@ pub(crate) fn show_create(
         });
     }
 
-    let locked_h = ctx.data(|d| d.get_temp::<f32>(create_sheet_h_key()));
+    let pad = Space::Md.pts() * 2.0;
+    let origin = centered_sheet_origin(
+        ctx.content_rect(),
+        CREATE_SHEET_W + pad,
+        CREATE_SHEET_H + pad,
+    );
 
     Area::new(Id::unique("shell_create"))
         .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_pos(origin)
         .fade_in(false)
         .show(ctx, |ui| {
-            // a re-measure keeps the last height for its frame
-            let last_h = ctx.data(|d| d.get_temp::<f32>(create_last_h_key()));
-            let plate_h = locked_h.or(last_h).unwrap_or(280.0);
-            sheet_panel_fixed(ui, t, CREATE_SHEET_W, plate_h, |ui| {
-                match locked_h {
-                    None if !picking => {
-                        // Measure pass: natural form (body + Md + footer).
-                        let measured = ui
-                            .scope(|ui| {
-                                let top = ui.cursor().min.y;
-                                create_form_body(app, ui, t, queue);
-                                let form_h = ui.cursor().min.y - top;
-                                ui.ctx()
-                                    .data_mut(|d| d.insert_temp(create_form_h_key(), form_h));
-                                ui.add(Spacer::new(Space::Md));
-                                create_form_footer(app, ui, t, queue);
-                            })
-                            .response
-                            .rect
-                            .height()
-                            .max(1.0);
-                        ui.ctx()
-                            .data_mut(|d| d.insert_temp(create_sheet_h_key(), measured));
-                    }
-                    Some(h) => {
-                        // Draw pass: fixed plate — body residual + Md + footer.
-                        ui.set_height(h);
-                        let foot_h = crate::components::control_height();
-                        let body_h = (h - create_footer_band_h()).max(1.0);
+            sheet_panel_fixed(ui, t, CREATE_SHEET_W, CREATE_SHEET_H, |ui| {
+                ui.set_height(CREATE_SHEET_H);
+                let foot_h = crate::components::control_height();
+                let body_h = (CREATE_SHEET_H - create_footer_band_h()).max(1.0);
 
-                        let mut form_h = None;
-                        sheet_band(ui, body_h, |ui| {
-                            if picking {
-                                create_location_body(
-                                    app,
-                                    ui,
-                                    t,
-                                    queue,
-                                    parent,
-                                    loc,
-                                    alongside.as_ref(),
-                                    &mut expanded,
-                                );
-                            } else {
-                                let top = ui.cursor().min.y;
-                                create_form_body(app, ui, t, queue);
-                                form_h = Some(ui.cursor().min.y - top);
-                            }
-                        });
-                        // the form grew or shrank (an error, the links line):
-                        // measure it again next frame
-                        let locked_form = ui.ctx().data(|d| d.get_temp::<f32>(create_form_h_key()));
-                        if form_h
-                            .zip(locked_form)
-                            .is_some_and(|(f, l)| (f - l).abs() > 0.5)
-                        {
-                            ui.ctx().data_mut(|d| {
-                                d.remove::<f32>(create_sheet_h_key());
-                                d.insert_temp(create_last_h_key(), h);
-                            });
-                            ui.ctx().request_repaint();
-                        }
-                        ui.add(Spacer::new(Space::Md));
-                        sheet_band(ui, foot_h, |ui| {
-                            if picking {
-                                create_location_footer(ui, t, queue);
-                            } else {
-                                create_form_footer(app, ui, t, queue);
-                            }
-                        });
-                    }
-                    // Picking before measure shouldn't happen; fall back to natural form.
-                    None => {
+                sheet_band(ui, body_h, |ui| {
+                    if picking {
+                        create_location_body(
+                            app,
+                            ui,
+                            t,
+                            queue,
+                            parent,
+                            loc,
+                            alongside.as_ref(),
+                            &mut expanded,
+                        );
+                    } else {
                         create_form_body(app, ui, t, queue);
-                        ui.add(Spacer::new(Space::Md));
+                    }
+                });
+                ui.add(Spacer::new(Space::Md));
+                sheet_band(ui, foot_h, |ui| {
+                    if picking {
+                        create_location_footer(ui, t, queue);
+                    } else {
                         create_form_footer(app, ui, t, queue);
                     }
-                }
+                });
             });
         });
 

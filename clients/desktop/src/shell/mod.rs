@@ -56,7 +56,7 @@ use workspace_rs::search::SearchType;
 
 use crate::components::ds::{self, DesktopDs, kit::button::update_focus_modality};
 use crate::components::{
-    self, Space, Spacer, Theme, ThemeExt, TypeRole, handle_toggle_shortcut, set_mode_preference,
+    self, Space, Spacer, Theme, ThemeExt, TypeRole, centered_sheet_origin, set_mode_preference,
     set_theme_accent, set_theme_contrast, set_theme_family, sheet_panel_fit,
 };
 use crate::settings::Settings;
@@ -154,6 +154,16 @@ pub enum ImportTrayState {
     },
 }
 
+/// Focus zone snapshotted before an overlay (modal, command palette, or inline
+/// rename) claims focus so dismissing it restores the exact prior zone immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusTarget {
+    Sidebar,
+    FolderSearch,
+    Widget(egui::Id),
+    Workspace,
+}
+
 /// Full-window product shell.
 pub struct ShellApp {
     pub session: Session,
@@ -162,6 +172,13 @@ pub struct ShellApp {
     pub workspace_view: Option<action::WorkspaceSmartView>,
     /// True when the sidebar/tree was last interacted with (controls AccentTint vs NeutralWash).
     pub sidebar_focused: bool,
+    /// Saved focus zone restored when the active modal, command palette, or inline rename closes.
+    pub modal_return_focus: Option<FocusTarget>,
+    /// Deferred focus restore queued when an overlay closes post-paint (while `root` was disabled)
+    /// so the target widget reclaims focus cleanly on the next enabled frame.
+    pending_focus_restore: Option<FocusTarget>,
+    /// True while draining post-paint widget actions after the main UI pass.
+    in_post_paint: bool,
     /// Current docked/sliding sidebar width in logical pts (`0.0` when collapsed).
     pub docked_sidebar_w: f32,
     /// Hover-to-expand state for the collapsed rail / left-edge drawer.
@@ -298,6 +315,9 @@ impl Default for ShellApp {
             sidebar_open,
             workspace_view: None,
             sidebar_focused: false,
+            modal_return_focus: None,
+            pending_focus_restore: None,
+            in_post_paint: false,
             docked_sidebar_w: 0.0,
             sidebar_hover: sidebar::SidebarHoverState::default(),
             folder_view: folder_view::FolderViewState::default(),
@@ -488,8 +508,17 @@ impl ShellApp {
         // (Workspace::show isn't running during onboarding, so Choose a look
         // needs this to live-preview text font picks and load fallback glyphs).
         workspace_rs::font::poll(ctx);
-        // F2 = space overlay (rename is context menu, so no conflict).
-        handle_toggle_shortcut(ctx);
+        // Dev-only spacing overlay chord (`Cmd+Shift+Alt+G`) so `F2` is exclusively Rename.
+        if self.is_dev()
+            && ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT | egui::Modifiers::ALT,
+                    egui::Key::G,
+                )
+            })
+        {
+            workspace_rs::style::overlay::toggle(ctx);
+        }
         self.apply_theme_once(ctx);
 
         if matches!(&self.session, Session::Error(s) if s == "not started") {
@@ -558,9 +587,25 @@ impl ShellApp {
         }
 
         update_focus_modality(ctx);
+
+        // Phase 1 (same-frame apply): apply all pre-paint actions (host pushes,
+        // keyboard shortcuts, drops, import events, async pollers) BEFORE painting
+        // modals, sidebar, editor, and command palette so state transitions render
+        // on Frame 1 with zero 1-frame lag.
+        self.in_post_paint = false;
+        let pre_paint = std::mem::take(&mut self.queue);
+        for a in pre_paint {
+            apply::apply(self, ctx, a);
+        }
+        if self.modal.is_none() && !self.command_palette.open && !self.inline_rename_active() {
+            if let Some(target) = self.pending_focus_restore.take() {
+                self.apply_focus_target(ctx, target);
+            }
+        }
+
         let t = ctx.get_lb_theme();
         let ds = DesktopDs::resolve(ctx);
-        let mut queue = std::mem::take(&mut self.queue);
+        let mut queue: Vec<A> = Vec::new();
 
         match &self.session {
             Session::Loading { kind: session::LoadKind::Cold, .. } => {
@@ -725,7 +770,12 @@ impl ShellApp {
         // Render contextual `⌘K` Command Palette above panels & titlebar.
         if self.command_palette.open && self.product_open() {
             let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
-            command_palette::show(ctx, &ds, &mut self.command_palette, &keymap, &mut queue);
+            let still_open =
+                command_palette::show(ctx, &ds, &mut self.command_palette, &keymap, &mut queue);
+            if !still_open {
+                self.in_post_paint = true;
+                self.restore_focus_after_overlay(ctx);
+            }
         }
 
         // Clear any DS popup whose owning widget/row did not render this pass.
@@ -735,9 +785,11 @@ impl ShellApp {
         // (`OutputCommand::OpenUrl`) through the desktop shell on this same frame.
         chatgpt::intercept_open_url_commands(ctx, &mut queue);
 
+        self.in_post_paint = true;
         for a in queue {
             apply::apply(self, ctx, a);
         }
+        self.in_post_paint = false;
 
         self.session_stress_tick(ctx);
 
@@ -1075,9 +1127,124 @@ impl ShellApp {
         egui::Id::unique("shell_sidebar_tree_focus")
     }
 
+    /// Persistent egui focus id of the Folder View search `GlyphonTextEdit`.
+    pub fn folder_search_edit_id() -> egui::Id {
+        egui::Id::unique("folder_tab_search_input").with("edit")
+    }
+
+    /// Surrender keyboard focus from the active workspace Markdown editor or Thread composer.
+    pub fn surrender_active_workspace_focus(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.session.ready_mut() {
+            if let Some(tab) = r.workspace.current_tab_mut() {
+                if let Some(md) = tab.markdown_mut() {
+                    md.surrender_focus(ctx);
+                } else if let Some(thread) = tab.thread_mut() {
+                    let comp_id = egui::Id::unique(thread.composer.file_id).with("thread_composer");
+                    ctx.memory_mut(|m| m.surrender_focus(comp_id));
+                }
+            }
+        }
+    }
+
+    /// Immediately focus the active workspace Markdown editor or Thread composer so zero
+    /// keystrokes are dropped after tab switches, tab closes, or modal dismissals.
+    pub fn focus_active_workspace(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.session.ready_mut() {
+            if let Some(tab) = r.workspace.current_tab_mut() {
+                if let Some(md) = tab.markdown_mut() {
+                    md.focus(ctx);
+                } else if let Some(thread) = tab.thread_mut() {
+                    let comp_id = egui::Id::unique(thread.composer.file_id).with("thread_composer");
+                    ctx.memory_mut(|m| m.request_focus(comp_id));
+                }
+            }
+        }
+    }
+
+    /// Snapshot the current focus zone before opening any modal, command palette, or
+    /// inline rename, and surrender all background focus (including Markdown/Thread
+    /// Tab locks) so the overlay owns keyboard input cleanly on Frame 1.
+    pub fn capture_focus_for_overlay(&mut self, ctx: &egui::Context) {
+        self.pending_focus_restore = None;
+        let folder_search_id = Self::folder_search_edit_id();
+        let sb_id = Self::sidebar_focus_id();
+        let cur_focused = ctx.memory(|m| m.focused());
+        let workspace_editor_id = self.session.ready().and_then(|r| {
+            let tab = r.workspace.current_tab()?;
+            if let Some(md) = tab.markdown() {
+                Some(md.id())
+            } else {
+                tab.thread()
+                    .map(|thread| egui::Id::unique(thread.composer.file_id).with("thread_composer"))
+            }
+        });
+
+        self.modal_return_focus.get_or_insert_with(|| {
+            if self.sidebar_focused {
+                FocusTarget::Sidebar
+            } else if cur_focused == Some(folder_search_id) {
+                FocusTarget::FolderSearch
+            } else if let Some(id) = cur_focused {
+                if id == sb_id {
+                    FocusTarget::Sidebar
+                } else if Some(id) == workspace_editor_id {
+                    FocusTarget::Workspace
+                } else {
+                    FocusTarget::Widget(id)
+                }
+            } else {
+                FocusTarget::Workspace
+            }
+        });
+
+        if let Some(id) = cur_focused {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        self.blur_sidebar(ctx);
+        self.surrender_active_workspace_focus(ctx);
+    }
+
+    /// Immediately surrender any stale closing overlay input Id and restore the
+    /// snapshotted focus zone on the same frame.
+    pub fn restore_focus_after_overlay(&mut self, ctx: &egui::Context) {
+        if let Some(focused) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+        if let Some(target) = self.modal_return_focus.take() {
+            self.apply_focus_target(ctx, target);
+            if self.in_post_paint {
+                // Background panels ran disabled during this pass; re-assert on the
+                // next enabled frame so egui retains focus cleanly.
+                self.pending_focus_restore = Some(target);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn apply_focus_target(&mut self, ctx: &egui::Context, target: FocusTarget) {
+        match target {
+            FocusTarget::Sidebar => {
+                self.focus_sidebar(ctx);
+            }
+            FocusTarget::FolderSearch => {
+                self.blur_sidebar(ctx);
+                self.folder_view.focus_search = true;
+                ctx.memory_mut(|m| m.request_focus(Self::folder_search_edit_id()));
+            }
+            FocusTarget::Widget(id) => {
+                self.blur_sidebar(ctx);
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+            FocusTarget::Workspace => {
+                self.blur_sidebar(ctx);
+                self.focus_active_workspace(ctx);
+            }
+        }
+    }
+
     /// Transfer keyboard focus to the sidebar file tree, surrendering focus from
-    /// any text input or Markdown editor so sidebar navigation and archive keys
-    /// work immediately without leaking into the workspace.
+    /// any text input, Markdown editor, or Thread composer so sidebar navigation
+    /// and archive keys work immediately without leaking into the workspace.
     pub fn focus_sidebar(&mut self, ctx: &egui::Context) {
         self.sidebar_focused = true;
         let sb_id = Self::sidebar_focus_id();
@@ -1086,11 +1253,7 @@ impl ShellApp {
                 ctx.memory_mut(|m| m.surrender_focus(focused));
             }
         }
-        if let Some(r) = self.session.ready_mut() {
-            if let Some(md) = r.workspace.current_tab_markdown_mut() {
-                md.surrender_focus(ctx);
-            }
-        }
+        self.surrender_active_workspace_focus(ctx);
         ctx.memory_mut(|m| m.request_focus(sb_id));
     }
 
@@ -1110,13 +1273,29 @@ impl ShellApp {
     fn process_keys(&mut self, ctx: &egui::Context) {
         const CMD: egui::Modifiers = egui::Modifiers::COMMAND;
 
-        // An open menu, popover, or shortcut capture takes Escape first.
-        let any_overlay_open = egui::Popup::is_any_open(ctx)
+        // An open menu, popover, workspace sheet, or shortcut capture takes Escape & shortcuts first.
+        let ws_sheet_open = self
+            .session
+            .ready()
+            .is_some_and(|r| r.workspace.link_sheet_open());
+        let any_popup_open = egui::Popup::is_any_open(ctx)
             || ds::is_any_popup_open(ctx)
             || object_bar::is_any_info_popover_open(ctx)
             || attachments::is_any_popover_open(ctx)
-            || self.sync_footer.popover_open
-            || settings::shortcuts_capturing(ctx);
+            || self.sync_footer.popover_open;
+        let any_overlay_open =
+            any_popup_open || ws_sheet_open || settings::shortcuts_capturing(ctx);
+
+        // Dismiss open Command Palette on Escape before painting so background panels
+        // re-enable and focus restores on Frame 1.
+        if self.command_palette.open
+            && !any_overlay_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.command_palette.close();
+            self.restore_focus_after_overlay(ctx);
+        }
+
         if ctx.input(|i| i.key_pressed(egui::Key::Escape))
             && (self.modal.is_some() || self.onboard.is_some() || self.workspace_view.is_some())
             && !any_overlay_open
@@ -1278,7 +1457,11 @@ impl ShellApp {
             }
         }
 
-        if self.product_open() && !settings::shortcuts_capturing(ctx) {
+        if self.product_open()
+            && !settings::shortcuts_capturing(ctx)
+            && !any_popup_open
+            && !ws_sheet_open
+        {
             let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
             // `⌘K` Command Palette toggles cleanly whenever no modal sheet is open.
             if self.modal.is_none() && keymap.consume(ctx, commands::CommandId::NavCommandPalette) {
@@ -1311,10 +1494,12 @@ impl ShellApp {
             && !self.command_palette.open
             && self.inline_rename.is_none()
             && self.product_open()
+            && !any_popup_open
+            && !ws_sheet_open
         {
             let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
             // Global chrome shortcuts — safe while editing.
-            // Check shifted chords (e.g. `⌘⇧N` new thread) before unshifted!
+            // Check shifted chords (e.g. `⌘⇧N` new thread, `⌘⇧T` reopen tab) before unshifted!
             if self.is_beta() && keymap.consume(ctx, commands::CommandId::AppNewThread) {
                 self.queue.push(A::OpenCreateKind(action::CreateKind::Thread));
             }
@@ -1326,6 +1511,9 @@ impl ShellApp {
             }
             if keymap.consume(ctx, commands::CommandId::AppNewNote) {
                 self.queue.push(A::Create);
+            }
+            if keymap.consume(ctx, commands::CommandId::TabReopenClosed) {
+                self.queue.push(A::ReopenClosedTab);
             }
             if ctx.input_mut(|i| {
                 i.modifiers.command
@@ -1341,6 +1529,138 @@ impl ShellApp {
                 if let Some(idx) = self.session.ready().and_then(|r| r.workspace.current_slot_index())
                 {
                     self.queue.push(A::CloseTab(idx));
+                }
+            }
+
+            // Universal tab switching across ALL tabs (Folder Home, Recents, Shared, Archive,
+            // Notes, Threads, LocalFile):
+            // - `Ctrl+Tab` / `Ctrl+Shift+Tab` on ALL platforms (including macOS), with wrap-around
+            // - `⌘⇧[` / `⌘⇧]` on macOS, with wrap-around
+            // - `⌘1..9` (and `Alt+1..9` on non-macOS) when not in an active search query or
+            //   markdown completion popup.
+            if let Some(r) = self.session.ready() {
+                let tab_count = r.workspace.tab_strip.len();
+                let cur_idx = r.workspace.current_slot_index().unwrap_or(0);
+                let in_active_search_query = matches!(
+                    r.workspace.current_dest(),
+                    Some(workspace_rs::tab::Destination::Search(st)) if !st.query.trim().is_empty()
+                );
+                let in_md_completions = r.workspace.current_tab_markdown().is_some_and(|md| {
+                    md.edit.emoji_completions.active
+                        || md.edit.link_completions.active
+                        || md.edit.language_completions.active
+                });
+
+                let mut tab_nav: Option<usize> = None;
+                ctx.input_mut(|i| {
+                    let consume_exact_pred =
+                        |events: &mut Vec<egui::Event>, pred: &dyn Fn(&egui::Event) -> bool| {
+                            if let Some(pos) = events.iter().position(pred) {
+                                events.remove(pos);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+
+                    let prev_tab = consume_exact_pred(&mut i.events, &|ev| {
+                        matches!(
+                            ev,
+                            egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers: m, .. }
+                                if m.ctrl && m.shift && !m.alt && !m.mac_cmd
+                        )
+                    }) || (cfg!(target_os = "macos")
+                        && consume_exact_pred(&mut i.events, &|ev| {
+                            matches!(
+                                ev,
+                                egui::Event::Key {
+                                    key: egui::Key::OpenBracket | egui::Key::OpenCurlyBracket,
+                                    pressed: true,
+                                    modifiers: m,
+                                    ..
+                                } if m.command && m.shift && !m.alt && !m.ctrl
+                            )
+                        }));
+
+                    let next_tab = !prev_tab
+                        && (consume_exact_pred(&mut i.events, &|ev| {
+                            matches!(
+                                ev,
+                                egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers: m, .. }
+                                    if m.ctrl && !m.shift && !m.alt && !m.mac_cmd
+                            )
+                        }) || (cfg!(target_os = "macos")
+                            && consume_exact_pred(&mut i.events, &|ev| {
+                                matches!(
+                                    ev,
+                                    egui::Event::Key {
+                                        key: egui::Key::CloseBracket | egui::Key::CloseCurlyBracket,
+                                        pressed: true,
+                                        modifiers: m,
+                                        ..
+                                    } if m.command && m.shift && !m.alt && !m.ctrl
+                                )
+                            })));
+
+                    if tab_count > 1 {
+                        if prev_tab {
+                            tab_nav = Some((cur_idx + tab_count - 1) % tab_count);
+                        } else if next_tab {
+                            tab_nav = Some((cur_idx + 1) % tab_count);
+                        }
+                    }
+
+                    if tab_nav.is_none()
+                        && tab_count > 0
+                        && !in_active_search_query
+                        && !in_md_completions
+                    {
+                        const NUMS: [egui::Key; 9] = [
+                            egui::Key::Num1,
+                            egui::Key::Num2,
+                            egui::Key::Num3,
+                            egui::Key::Num4,
+                            egui::Key::Num5,
+                            egui::Key::Num6,
+                            egui::Key::Num7,
+                            egui::Key::Num8,
+                            egui::Key::Num9,
+                        ];
+                        for (idx, &k) in NUMS.iter().enumerate() {
+                            let cmd_hit = consume_exact_pred(&mut i.events, &|ev| {
+                                matches!(
+                                    ev,
+                                    egui::Event::Key { key, pressed: true, modifiers: m, .. }
+                                        if *key == k && m.command && !m.shift && !m.alt
+                                )
+                            });
+                            let alt_hit = !cmd_hit
+                                && !cfg!(target_os = "macos")
+                                && consume_exact_pred(&mut i.events, &|ev| {
+                                    matches!(
+                                        ev,
+                                        egui::Event::Key { key, pressed: true, modifiers: m, .. }
+                                            if *key == k && m.alt && !m.command && !m.shift
+                                    )
+                                });
+                            if cmd_hit || alt_hit {
+                                tab_nav = Some(if idx == 8 {
+                                    tab_count - 1
+                                } else {
+                                    idx.min(tab_count - 1)
+                                });
+                                if alt_hit {
+                                    let digit = (idx + 1).to_string();
+                                    i.events.retain(|e| !matches!(e, egui::Event::Text(t) if *t == digit));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                if let Some(target) = tab_nav {
+                    self.queue.push(A::SelectTab(target));
                 }
             }
             if keymap.consume(ctx, commands::CommandId::ViewToggleSidebar) {
@@ -2070,9 +2390,12 @@ fn boot_screen(ctx: &egui::Context, t: &Theme, msg: &str, spinner: bool) {
             .show(ui, |_| {});
     });
 
+    let boot_origin =
+        centered_sheet_origin(ctx.content_rect(), 380.0 + Space::Md.pts() * 2.0, 110.0);
     Area::new(Id::unique("shell_boot_plate"))
         .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_pos(boot_origin)
+        .fade_in(false)
         .show(ctx, |ui| {
             // Match onboard form width so the plate doesn’t jump at sign-in.
             sheet_panel_fit(ui, t, 380.0, |ui| {
@@ -2456,6 +2779,398 @@ pub(crate) mod test_harness {
             ren.stem.contains("Renamed"),
             "expected typed text in inline_rename stem, got {:?}",
             ren.stem
+        );
+    }
+
+    #[test]
+    fn phase1_apply_renders_cmdk_and_settings_on_frame1_and_dismisses_on_esc_frame1() {
+        let mut h = HeadlessShell::new();
+
+        let key = |k: Key, modifiers: Modifiers| Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // 1. Cmd+K opens AND renders on Frame 1 (`vis_f1 == true`).
+        assert!(!h.app.command_palette.open);
+        assert!(h.ctx.memory(|m| m.area_rect(Id::unique("shell_cmdk_card"))).is_none());
+        h.step(vec![key(Key::K, Modifiers::COMMAND)]);
+        let vis_f1 = h.app.command_palette.open
+            && h.ctx.memory(|m| m.area_rect(Id::unique("shell_cmdk_card"))).is_some();
+        assert!(vis_f1, "Cmd+K must open and paint command palette on Frame 1");
+
+        // Esc dismisses Command Palette on Frame 1.
+        h.step(vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(!h.app.command_palette.open, "Esc must dismiss Cmd+K on Frame 1");
+
+        // 2. Cmd+, opens AND renders Settings on Frame 1.
+        let _ = super::settings::take_layout_readout(&h.ctx);
+        h.step(vec![key(Key::Comma, Modifiers::COMMAND)]);
+        assert!(matches!(h.app.modal, Some(super::Modal::Settings { .. })));
+        let settings_f1 = super::settings::take_layout_readout(&h.ctx);
+        assert!(settings_f1.is_some(), "Cmd+, must render Settings modal on Frame 1");
+
+        // 3. Pressing Esc on Settings dismisses AND stops rendering it on Frame 1 (`vis_on_esc_frame == false`).
+        h.step(vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(h.app.modal.is_none(), "Esc must clear Settings modal on Frame 1");
+        let vis_on_esc_frame = super::settings::take_layout_readout(&h.ctx).is_some();
+        assert!(!vis_on_esc_frame, "Settings modal must not render on the Esc frame");
+    }
+
+    #[test]
+    fn focus_restoration_f2_rename_folder_search_sidebar_and_move_palette() {
+        let mut h = HeadlessShell::new();
+        let alpha_id = h.vault.alpha_id;
+        let beta_id = h.vault.beta_id;
+
+        // (a) F2 on inactive sidebar row opens Modal::Rename, does NOT toggle debug spacing
+        // overlay, and accepts typed text while Markdown is open.
+        h.app.push(super::action::Action::OpenFile(alpha_id));
+        h.step(vec![]);
+        h.step(vec![]);
+        assert_eq!(h.ready().workspace.current_tab_id(), Some(alpha_id));
+
+        h.ready_mut().select_only(beta_id);
+        h.app.focus_sidebar(&h.ctx);
+        h.step(vec![]);
+        assert!(h.app.sidebar_focused);
+        assert!(h.ctx.memory(|m| m.has_focus(ShellApp::sidebar_focus_id())));
+
+        h.press_key(Key::F2, Modifiers::NONE);
+        assert!(
+            !workspace_rs::style::overlay::is_enabled(&h.ctx),
+            "F2 must never toggle the debug spacing overlay"
+        );
+        assert!(
+            matches!(h.app.modal, Some(super::Modal::Rename { id, .. }) if id == beta_id),
+            "F2 on inactive sidebar row Beta.md must open Modal::Rename"
+        );
+        h.type_text("Gamma");
+        let rename_val = match &h.app.modal {
+            Some(super::Modal::Rename { name, .. }) => name.clone(),
+            other => panic!("expected Modal::Rename, got {other:?}"),
+        };
+        assert!(
+            rename_val.contains("Gamma"),
+            "Modal::Rename must accept typed text while Markdown is open, got {rename_val:?}"
+        );
+        // Esc closes Modal::Rename and restores Sidebar focus.
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(h.app.modal.is_none());
+        assert!(h.app.sidebar_focused, "Esc from Modal::Rename must restore Sidebar focus");
+        assert!(h.ctx.memory(|m| m.has_focus(ShellApp::sidebar_focus_id())));
+
+        // (d) MovePalette (Cmd+Shift+M) from focused Sidebar accepts filter typing while Markdown is open.
+        h.press_key(Key::M, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(matches!(h.app.modal, Some(super::Modal::Move { .. })));
+        h.type_text("Journal");
+        let move_q: String = h
+            .ctx
+            .data(|d| d.get_temp(Id::unique(("shell_move_palette", "query"))))
+            .unwrap_or_default();
+        assert!(
+            move_q.contains("Journal"),
+            "MovePalette opened from focused Sidebar must accept filter typing, got {move_q:?}"
+        );
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(h.app.modal.is_none());
+        assert!(h.app.sidebar_focused, "Esc from MovePalette must restore Sidebar focus");
+
+        // (c) Sidebar on Folder Home retains sidebar_focus_id() across idle frames,
+        // and Sidebar -> Cmd+, -> Esc restores Sidebar focus.
+        h.app.push(super::action::Action::OpenFolder(h.vault.root_id));
+        h.step(vec![]);
+        h.app.focus_sidebar(&h.ctx);
+        for _ in 0..3 {
+            h.step(vec![]);
+            assert!(
+                h.ctx.memory(|m| m.has_focus(ShellApp::sidebar_focus_id())),
+                "sidebar_focus_id must remain registered across frames on Folder Home"
+            );
+        }
+        h.press_key(Key::Comma, Modifiers::COMMAND);
+        assert!(matches!(h.app.modal, Some(super::Modal::Settings { .. })));
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(h.app.modal.is_none());
+        assert!(h.app.sidebar_focused, "Sidebar -> Cmd+, -> Esc must restore sidebar_focused");
+        assert!(
+            h.ctx.memory(|m| m.has_focus(ShellApp::sidebar_focus_id())),
+            "Sidebar -> Cmd+, -> Esc must restore sidebar_focus_id"
+        );
+
+        // (b) Folder Search -> Cmd+K -> Esc restores Folder Search focus and accepts typed text immediately.
+        h.app.blur_sidebar(&h.ctx);
+        let search_edit_id = ShellApp::folder_search_edit_id();
+        h.ctx.memory_mut(|m| m.request_focus(search_edit_id));
+        h.step(vec![]);
+        assert!(h.ctx.memory(|m| m.has_focus(search_edit_id)));
+
+        h.press_key(Key::K, Modifiers::COMMAND);
+        assert!(h.app.command_palette.open);
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(!h.app.command_palette.open);
+        assert!(
+            h.ctx.memory(|m| m.has_focus(search_edit_id)),
+            "Folder Search -> Cmd+K -> Esc must restore Folder Search focus"
+        );
+        h.type_text("spec");
+        let folder_q = match h.ready().workspace.current_dest() {
+            Some(workspace_rs::tab::Destination::Search(st)) => st.query.clone(),
+            _ => String::new(),
+        };
+        assert!(
+            folder_q.contains("spec"),
+            "Folder Search must accept typed text immediately after Cmd+K -> Esc, got {folder_q:?}"
+        );
+    }
+
+    #[test]
+    fn popover_blocks_global_shortcuts_and_markdown_key_leaks() {
+        let mut h = HeadlessShell::new();
+        let alpha_id = h.vault.alpha_id;
+
+        h.app.push(super::action::Action::OpenFile(alpha_id));
+        h.step(vec![]);
+        h.step(vec![]);
+        let before_text = h
+            .ready()
+            .workspace
+            .current_tab_markdown()
+            .unwrap()
+            .edit
+            .renderer
+            .buffer
+            .current
+            .text
+            .clone();
+        let files_before = {
+            use workspace_rs::file_cache::FilesExt;
+            h.ready().workspace.files.read().unwrap().iter_files().count()
+        };
+
+        // Open Sync popover: typing must NOT leak into Markdown, and Cmd+N / Cmd+K must NOT fire.
+        h.app.sync_footer.popover_open = true;
+        h.step(vec![]);
+        h.type_text("LEAKED");
+        h.press_key(Key::N, Modifiers::COMMAND);
+        h.press_key(Key::K, Modifiers::COMMAND);
+
+        let after_text = h
+            .ready()
+            .workspace
+            .current_tab_markdown()
+            .unwrap()
+            .edit
+            .renderer
+            .buffer
+            .current
+            .text
+            .clone();
+        assert_eq!(after_text, before_text, "typing while SyncPopover is open must not leak into Markdown");
+        let files_after = {
+            use workspace_rs::file_cache::FilesExt;
+            h.ready().workspace.files.read().unwrap().iter_files().count()
+        };
+        assert_eq!(
+            files_after,
+            files_before,
+            "Cmd+N must not create a note while SyncPopover is open"
+        );
+        assert!(!h.app.command_palette.open, "Cmd+K must not open while SyncPopover is open");
+    }
+
+    #[test]
+    fn centered_modals_have_zero_frame1_position_jump() {
+        let mut h = HeadlessShell::new();
+        let alpha_id = h.vault.alpha_id;
+
+        // Modal::Delete: Frame 1 origin == Frame 2 origin -> (0.0, 0.0) jump.
+        h.app.push(super::action::Action::OpenDelete(vec![alpha_id]));
+        h.step(vec![]);
+        let r1 = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("shell_delete")))
+            .expect("shell_delete area must exist on Frame 1");
+        h.step(vec![]);
+        let r2 = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("shell_delete")))
+            .expect("shell_delete area must exist on Frame 2");
+        assert_eq!(
+            (r2.min.x - r1.min.x, r2.min.y - r1.min.y),
+            (0.0, 0.0),
+            "Modal::Delete must have (0.0, 0.0) Frame-1 to Frame-2 position jump (f1={r1:?}, f2={r2:?})"
+        );
+        h.press_key(Key::Escape, Modifiers::NONE);
+
+        // Modal::Rename: Frame 1 origin == Frame 2 origin.
+        h.app.push(super::action::Action::OpenRename(alpha_id));
+        h.step(vec![]);
+        let rr1 = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("shell_rename")))
+            .expect("shell_rename area must exist on Frame 1");
+        h.step(vec![]);
+        let rr2 = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("shell_rename")))
+            .expect("shell_rename area must exist on Frame 2");
+        assert_eq!((rr2.min.x - rr1.min.x, rr2.min.y - rr1.min.y), (0.0, 0.0));
+        h.press_key(Key::Escape, Modifiers::NONE);
+
+        // Modal::Move: Frame 1 origin == Frame 2 origin.
+        h.app.push(super::action::Action::OpenMove(vec![alpha_id]));
+        h.step(vec![]);
+        let rm1 = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("shell_move_palette")))
+            .expect("shell_move_palette area must exist on Frame 1");
+        h.step(vec![]);
+        let rm2 = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("shell_move_palette")))
+            .expect("shell_move_palette area must exist on Frame 2");
+        assert_eq!((rm2.min.x - rm1.min.x, rm2.min.y - rm1.min.y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn cmd_w_immediate_typing_and_universal_tab_shortcuts_from_folder_home() {
+        let mut h = HeadlessShell::new();
+        let alpha_id = h.vault.alpha_id;
+        let beta_id = h.vault.beta_id;
+
+        // Open Alpha.md in tab 0, Beta.md in tab 1, Folder Home in tab 2.
+        h.app.push(super::action::Action::OpenFile(alpha_id));
+        h.step(vec![]);
+        h.app.push(super::action::Action::OpenFileNewTab(beta_id));
+        h.step(vec![]);
+        h.step(vec![]);
+        assert_eq!(h.ready().workspace.current_tab_id(), Some(beta_id));
+
+        // Cmd+W closes Beta.md -> Alpha.md becomes active AND focused immediately;
+        // typing on the very next frame lands in Alpha.md without losing the first keystroke!
+        h.step(vec![Event::Key {
+            key: Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        assert_eq!(h.ready().workspace.current_tab_id(), Some(alpha_id));
+        h.type_text("Z");
+        let alpha_text = h
+            .ready()
+            .workspace
+            .current_tab_markdown()
+            .unwrap()
+            .edit
+            .renderer
+            .buffer
+            .current
+            .text
+            .clone();
+        assert!(
+            alpha_text.contains('Z'),
+            "typing immediately after Cmd+W must land in the newly active Markdown tab (got {alpha_text:?})"
+        );
+
+        // Open Folder Home in a second tab and test universal shortcuts from Folder Home:
+        // 1) Cmd+Shift+T reopens closed Beta.md from Folder Home!
+        h.app.push(super::action::Action::OpenFolderNewTab(h.vault.root_id));
+        h.step(vec![]);
+        h.app.blur_sidebar(&h.ctx);
+        h.step(vec![]);
+        assert!(matches!(
+            h.ready().workspace.current_dest(),
+            Some(workspace_rs::tab::Destination::Search(_))
+        ));
+
+        h.press_key(Key::T, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(
+            h.ready().workspace.current_tab_id(),
+            Some(beta_id),
+            "Cmd+Shift+T from Folder Home must reopen closed tab Beta.md"
+        );
+
+        // Switch back to Folder Home (tab index 1), then verify Cmd+1 jumps to tab 0 (Alpha.md).
+        let folder_idx = h
+            .ready()
+            .workspace
+            .tab_strip
+            .iter()
+            .position(|s| matches!(s.place.dest, workspace_rs::tab::Destination::Search(_)))
+            .expect("folder tab present");
+        h.app.push(super::action::Action::SelectTab(folder_idx));
+        h.step(vec![]);
+        assert_eq!(h.ready().workspace.current_slot_index(), Some(folder_idx));
+
+        h.press_key(Key::Num1, Modifiers::COMMAND);
+        assert_eq!(
+            h.ready().workspace.current_slot_index(),
+            Some(0),
+            "Cmd+1 from Folder Home must select tab 0"
+        );
+
+        // Ctrl+Tab cycles forward with wrap-around on ALL platforms (including macOS),
+        // and Ctrl+Shift+Tab cycles backward with wrap-around!
+        let tab_n = h.ready().workspace.tab_strip.len();
+        assert!(tab_n >= 3);
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::NONE };
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Modifiers::NONE };
+
+        h.press_key(Key::Tab, ctrl);
+        assert_eq!(h.ready().workspace.current_slot_index(), Some(1));
+        h.press_key(Key::Tab, ctrl_shift);
+        assert_eq!(h.ready().workspace.current_slot_index(), Some(0));
+        // Wrap backward from 0 -> tab_n - 1
+        h.press_key(Key::Tab, ctrl_shift);
+        assert_eq!(h.ready().workspace.current_slot_index(), Some(tab_n - 1));
+        // Wrap forward from tab_n - 1 -> 0
+        h.press_key(Key::Tab, ctrl);
+        assert_eq!(h.ready().workspace.current_slot_index(), Some(0));
+    }
+
+    #[test]
+    fn cmdk_and_move_palette_lock_tab_focus_on_filter_input() {
+        let mut h = HeadlessShell::new();
+
+        // Cmd+K: Tab / Shift+Tab must keep focus locked on `shell_cmdk_input`.
+        h.press_key(Key::K, Modifiers::COMMAND);
+        assert!(h.app.command_palette.open);
+        let cmdk_edit = Id::unique("shell_cmdk_input").with("edit");
+        assert!(h.ctx.memory(|m| m.has_focus(cmdk_edit)));
+        let idx0 = h.app.command_palette.selected_idx;
+        h.press_key(Key::Tab, Modifiers::NONE);
+        assert!(
+            h.ctx.memory(|m| m.has_focus(cmdk_edit)),
+            "Tab inside Cmd+K must keep focus locked on filter input"
+        );
+        assert_ne!(h.app.command_palette.selected_idx, idx0);
+        h.press_key(Key::Tab, Modifiers::SHIFT);
+        assert!(
+            h.ctx.memory(|m| m.has_focus(cmdk_edit)),
+            "Shift+Tab inside Cmd+K must keep focus locked on filter input"
+        );
+        h.press_key(Key::Escape, Modifiers::NONE);
+
+        // MovePalette: Tab / Shift+Tab must keep focus locked on `shell_move_palette` input.
+        h.app.push(super::action::Action::OpenMove(vec![h.vault.alpha_id]));
+        h.step(vec![]);
+        h.step(vec![]);
+        let move_edit = Id::unique(("shell_move_palette", "input")).with("edit");
+        assert!(h.ctx.memory(|m| m.has_focus(move_edit)));
+        h.press_key(Key::Tab, Modifiers::NONE);
+        assert!(
+            h.ctx.memory(|m| m.has_focus(move_edit)),
+            "Tab inside MovePalette must keep focus locked on filter input"
+        );
+        h.press_key(Key::Tab, Modifiers::SHIFT);
+        assert!(
+            h.ctx.memory(|m| m.has_focus(move_edit)),
+            "Shift+Tab inside MovePalette must keep focus locked on filter input"
         );
     }
 }

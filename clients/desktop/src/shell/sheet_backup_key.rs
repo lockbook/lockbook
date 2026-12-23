@@ -9,15 +9,14 @@
 //! - Clicking a revealed QR or revealed phrase masks it again while keeping `Done` unlocked.
 
 use egui::{
-    Align, Align2, Area, Color32, Id, Layout, Order, Rect, Stroke, StrokeKind, Ui, UiBuilder, pos2,
-    vec2,
+    Align, Area, Color32, Id, Layout, Order, Rect, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use workspace_rs::widgets::GlyphonLabel;
 
 use crate::components::{
-    Button, Radius, STROKE_HAIRLINE, Space, Spacer, Theme, TypeRole, control_height, phosphor,
-    plate_content_shadow, segmented, sense_click, sheet_band_centered, sheet_dim, sheet_panel_fit,
-    sheet_title, shortcut_enter, shortcut_esc, ui_width, with_pad_fit,
+    Button, Radius, STROKE_HAIRLINE, Space, Spacer, Theme, TypeRole, centered_sheet_origin,
+    control_height, phosphor, plate_content_shadow, segmented, sense_click, sheet_band_centered,
+    sheet_dim, sheet_panel_fit, sheet_title, shortcut_enter, shortcut_esc, ui_width, with_pad_fit,
 };
 
 use super::ShellApp;
@@ -54,9 +53,11 @@ pub fn show_backup_key(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue
     };
     let secret_words: Vec<&str> = phrase_owned.split_whitespace().collect();
 
+    let backup_origin =
+        centered_sheet_origin(ctx.content_rect(), SHEET_W + Space::Md.pts() * 2.0, 520.0);
     Area::new(Id::unique("shell_backup_key"))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_pos(backup_origin)
         .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, SHEET_W, |ui| {

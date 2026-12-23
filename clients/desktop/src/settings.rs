@@ -1,5 +1,55 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::{fs, io, path::PathBuf};
+use std::sync::{OnceLock, mpsc};
+use std::{fs, io, path::PathBuf, thread};
+
+enum DiskWriteJob {
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    #[cfg(test)]
+    Flush(mpsc::Sender<()>),
+}
+
+fn disk_writer_tx() -> &'static mpsc::Sender<DiskWriteJob> {
+    static TX: OnceLock<mpsc::Sender<DiskWriteJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<DiskWriteJob>();
+        let _ = thread::Builder::new()
+            .name("desktop-disk-writer".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        DiskWriteJob::Write { path, bytes } => {
+                            if let Some(parent) = path.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            let _ = fs::write(&path, bytes);
+                        }
+                        #[cfg(test)]
+                        DiskWriteJob::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Enqueue a serialized background disk write so UI-thread settings/nudge saves never
+/// block on filesystem flushes while preserving strict FIFO write ordering.
+pub(crate) fn write_file_async(path: PathBuf, bytes: Vec<u8>) {
+    let _ = disk_writer_tx().send(DiskWriteJob::Write { path, bytes });
+}
+
+#[cfg(test)]
+pub(crate) fn flush_async_writes() {
+    let (tx, rx) = mpsc::channel();
+    if disk_writer_tx().send(DiskWriteJob::Flush(tx)).is_ok() {
+        let _ = rx.recv();
+    }
+}
 
 use crate::components::{ModePreference, ThemeFamily};
 use crate::shell::commands::{CommandId, KeyChord};
@@ -97,11 +147,9 @@ impl Settings {
         if self.path.is_empty() {
             return Ok(());
         }
-        if let Some(parent) = PathBuf::from(&self.path).parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let content = serde_json::to_string(self).ok().unwrap();
-        fs::write(&self.path, content)
+        let content = serde_json::to_string(self).map_err(io::Error::other)?;
+        write_file_async(PathBuf::from(&self.path), content.into_bytes());
+        Ok(())
     }
 }
 

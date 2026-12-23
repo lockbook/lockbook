@@ -491,19 +491,10 @@ fn paint_toast_card_alpha(
                 item.tone.ink(cs),
             ),
             ToastSurface::Inverted => {
-                // High-contrast HUD polarity flip
-                let (bg, fg, sub) = match cs.mode {
-                    Mode::Light => (
-                        Color32::from_rgb(24, 25, 29),
-                        Color32::from_rgb(246, 247, 249),
-                        Color32::from_rgb(174, 179, 190),
-                    ),
-                    Mode::Dark => (
-                        Color32::from_rgb(242, 244, 247),
-                        Color32::from_rgb(18, 20, 24),
-                        Color32::from_rgb(88, 94, 106),
-                    ),
-                };
+                // High-contrast HUD polarity flip derived from semantic palette tokens.
+                let bg = cs.neutral.text_high();
+                let fg = cs.neutral.app_bg();
+                let sub = fg.lerp_to_gamma(bg, 0.30);
                 let ic = match item.tone {
                     StatusTone::Neutral => fg,
                     _ => item.tone.solid(cs),
@@ -1024,28 +1015,17 @@ fn paint_tooltip_inline_alpha(
 ) -> Rect {
     let alpha = alpha.clamp(0.0, 1.0);
     let (fill, stroke, ink, kbd_bg, kbd_ink) = match ov.tooltip_surface {
-        TooltipSurface::Inverted => match cs.mode {
-            Mode::Light => {
-                let fg = Color32::from_rgb(246, 247, 249);
-                (
-                    Color32::from_rgb(24, 25, 29),
-                    ov.border.stroke(el.surface, fg.gamma_multiply(0.14)),
-                    fg,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                    Color32::from_rgb(212, 216, 224),
-                )
-            }
-            Mode::Dark => {
-                let fg = Color32::from_rgb(18, 20, 24);
-                (
-                    Color32::from_rgb(240, 242, 246),
-                    ov.border.stroke(el.surface, fg.gamma_multiply(0.14)),
-                    fg,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 22),
-                    Color32::from_rgb(70, 76, 86),
-                )
-            }
-        },
+        TooltipSurface::Inverted => {
+            let bg = cs.neutral.text_high();
+            let fg = cs.neutral.app_bg();
+            (
+                bg,
+                ov.border.stroke(el.surface, fg.gamma_multiply(0.14)),
+                fg,
+                fg.gamma_multiply(0.12),
+                fg.lerp_to_gamma(bg, 0.22),
+            )
+        }
         TooltipSurface::Matched => (
             el.surface.card_fill(cs),
             ov.border.stroke(el.surface, cs.neutral.border()),

@@ -194,6 +194,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
                 r.sync_selection_to_current_tab(true);
             }
+            app.focus_active_workspace(ctx);
         }
         A::CloseTab(i) => {
             surrender_folder_search_focus(ctx);
@@ -203,12 +204,18 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
                 sync_selection_after_tab_close(r);
             }
+            if !app.sidebar_focused {
+                app.focus_active_workspace(ctx);
+            }
         }
         A::CloseOtherTabs(keep) => {
             surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.close_other_tabs(keep);
                 sync_selection_after_tab_close(r);
+            }
+            if !app.sidebar_focused {
+                app.focus_active_workspace(ctx);
             }
         }
         A::CloseTabsToLeft(i) => {
@@ -217,12 +224,18 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 r.workspace.close_tabs_to_left(i);
                 sync_selection_after_tab_close(r);
             }
+            if !app.sidebar_focused {
+                app.focus_active_workspace(ctx);
+            }
         }
         A::CloseTabsToRight(i) => {
             surrender_folder_search_focus(ctx);
             if let Some(r) = app.session.ready_mut() {
                 r.workspace.close_tabs_to_right(i);
                 sync_selection_after_tab_close(r);
+            }
+            if !app.sidebar_focused {
+                app.focus_active_workspace(ctx);
             }
         }
         A::CloseAllTabs => {
@@ -241,6 +254,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 r.workspace.reopen_closed_tab();
                 r.sync_selection_to_current_tab(true);
             }
+            app.focus_active_workspace(ctx);
         }
         A::ReorderTab { src, dst } => {
             if let Some(r) = app.session.ready_mut() {
@@ -257,6 +271,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::OpenSettings => {
+            app.capture_focus_for_overlay(ctx);
             app.modal = Some(Modal::Settings { cat: SettingsCat::Account });
             spawn_billing_refresh(app, ctx);
             super::chatgpt::spawn_status_refresh(app, ctx);
@@ -276,6 +291,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 super::sheet_folder::clear_fuzzy_palette_state(ctx, "shell_accept_palette");
             }
             app.modal = None;
+            app.restore_focus_after_overlay(ctx);
         }
         A::SetSettingsCat(cat) => {
             super::settings::clear_shortcuts_capture(ctx);
@@ -291,6 +307,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::OpenDelete(ids) => {
             if !ids.is_empty() {
+                app.capture_focus_for_overlay(ctx);
                 app.modal = Some(Modal::Delete { ids });
             }
         }
@@ -383,6 +400,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     }
                     app.attachments_cache.clear();
                 }
+                app.restore_focus_after_overlay(ctx);
             }
         }
         A::ArchiveFiles(ids) => {
@@ -556,7 +574,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::OpenArchivedFolder(id) => {
             app.workspace_view = None;
-            app.sidebar_focused = false;
+            app.blur_sidebar(ctx);
             app.folder_view.reset_search_ui();
             if let Some(r) = app.session.ready_mut() {
                 let path = {
@@ -610,6 +628,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if let Some(r) = app.session.ready_mut() {
                 r.refresh_known_usernames();
             }
+            app.capture_focus_for_overlay(ctx);
             app.modal = Some(Modal::Share {
                 id,
                 query: String::new(),
@@ -734,7 +753,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
             }
         }
-        A::ConfirmCreate => confirm_create(app),
+        A::ConfirmCreate => confirm_create(app, ctx),
         A::OpenMove(ids) => {
             if !ids.is_empty() {
                 // Prefer a shared parent as the initial dest so the tree can
@@ -759,6 +778,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     )));
                     d.remove::<bool>(super::tree::folder_tree_scroll_key("shell_move"));
                 });
+                app.capture_focus_for_overlay(ctx);
                 app.modal = Some(Modal::Move { ids, dest });
             }
         }
@@ -785,12 +805,14 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     r.workspace.make_change(Change::Move { ids: move_ids, to: d }, update);
                     r.expanded.insert(d);
                 }
+                app.restore_focus_after_overlay(ctx);
             }
         }
         A::MoveToNewFolder { ids, parent, name } => {
             app.modal = None;
             let trimmed = name.trim();
             if trimmed.is_empty() {
+                app.restore_focus_after_overlay(ctx);
                 return;
             }
             if let Some(r) = app.session.ready_mut() {
@@ -818,6 +840,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     }
                 }
             }
+            app.restore_focus_after_overlay(ctx);
         }
         A::OpenRename(id) => {
             let (stem, ext) = app
@@ -845,17 +868,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
                 false
             });
-            // Drop markdown focus so the rename field can claim keys cleanly.
-            if let Some(r) = app.session.ready_mut() {
-                if let Some(md) = r.workspace.current_tab_markdown_mut() {
-                    md.surrender_focus(ctx);
-                }
-            }
+            app.capture_focus_for_overlay(ctx);
             if is_active_in_object_bar {
                 // R1: Direct inline edit right in the Universal Object Bar leaf crumb.
-                // Release sidebar keyboard focus so `editor.rs` doesn't reclaim focus
-                // away from the inline rename input on the same frame.
-                app.blur_sidebar(ctx);
                 app.inline_rename = Some(super::InlineRenameState {
                     id,
                     stem,
@@ -873,16 +888,29 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if let Some(ren) = app.inline_rename.take() {
                 ctx.memory_mut(|m| m.surrender_focus(super::InlineRenameState::edit_id(ren.id)));
                 commit_rename(app, ctx, ren.id, &ren.stem, ren.ext.as_deref(), ren.from_create);
+                if ren.from_create {
+                    app.modal_return_focus = None;
+                    app.focus_active_workspace(ctx);
+                } else {
+                    app.restore_focus_after_overlay(ctx);
+                }
             }
         }
         A::CancelInlineRename => {
             if let Some(ren) = app.inline_rename.take() {
                 ctx.memory_mut(|m| m.surrender_focus(super::InlineRenameState::edit_id(ren.id)));
+                if ren.from_create {
+                    app.modal_return_focus = None;
+                    app.focus_active_workspace(ctx);
+                } else {
+                    app.restore_focus_after_overlay(ctx);
+                }
             }
         }
         A::ConfirmRename => {
             if let Some(Modal::Rename { id, name, ext }) = app.modal.take() {
                 commit_rename(app, ctx, id, &name, ext.as_deref(), false);
+                app.restore_focus_after_overlay(ctx);
             }
         }
         A::UndoLastRename => {
@@ -900,6 +928,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 )));
                 d.remove::<bool>(super::tree::folder_tree_scroll_key("shell_accept"));
             });
+            app.capture_focus_for_overlay(ctx);
             app.modal = Some(Modal::AcceptShare { id, name, dest });
         }
         A::MarkSharesSeen => {
@@ -928,12 +957,14 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                         }
                     }
                 }
+                app.restore_focus_after_overlay(ctx);
             }
         }
         A::AcceptShareToNewFolder { id, share_name, parent, folder_name } => {
             app.modal = None;
             let trimmed = folder_name.trim();
             if trimmed.is_empty() {
+                app.restore_focus_after_overlay(ctx);
                 return;
             }
             if let Some(r) = app.session.ready_mut() {
@@ -956,8 +987,10 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                     }
                 }
             }
+            app.restore_focus_after_overlay(ctx);
         }
         A::OpenDeclineShare { id, name } => {
+            app.capture_focus_for_overlay(ctx);
             app.modal = Some(Modal::DeclineShare { id, name });
         }
         A::ConfirmDeclineShare(id) => {
@@ -965,6 +998,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 match r.workspace.core.delete_pending_share(&id) {
                     Ok(()) => {
                         app.modal = None;
+                        app.restore_focus_after_overlay(ctx);
                     }
                     Err(e) => {
                         app.toasts.error(format!("Couldn’t decline share: {e}"));
@@ -972,7 +1006,10 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
             }
         }
-        A::OpenHelp => app.modal = Some(Modal::Settings { cat: SettingsCat::Shortcuts }),
+        A::OpenHelp => {
+            app.capture_focus_for_overlay(ctx);
+            app.modal = Some(Modal::Settings { cat: SettingsCat::Shortcuts });
+        }
         A::SetShortcut(cmd, chord) => {
             if chord == cmd.default_chord() {
                 app.settings.keymap.remove(&cmd);
@@ -1037,6 +1074,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::OnboardFinishLook => onboard_finish_look(app, ctx),
         A::OnboardRetryImportSync => onboard_retry_import_sync(app, ctx),
         A::OpenBackupKey => {
+            app.capture_focus_for_overlay(ctx);
             app.modal = Some(Modal::BackupKey(BackupKeyState::default()));
         }
         A::BackupKeySetTab(tab) => {
@@ -1057,17 +1095,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::BackupKeyCopyCompactKey => {
-            if let Some(r) = app.session.ready() {
-                if let Ok(key) = r.workspace.core.export_account_private_key() {
-                    ctx.copy_text(key);
-                    app.clipboard_clear_at =
-                        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-                    app.toasts.info("Key copied — clipboard clears in 60s.");
-                    if let Some(Modal::BackupKey(s)) = &mut app.modal {
-                        s.compact_key_copied = true;
-                    }
-                }
-            }
+            copy_account_secret(app, ctx, SecretCopyKind::BackupCompactKey);
         }
         A::BackupKeyRevealPhrase => {
             if let Some(Modal::BackupKey(s)) = &mut app.modal {
@@ -1083,17 +1111,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             clear_account_phrase(app);
         }
         A::BackupKeyCopyPhrase => {
-            if let Some(r) = app.session.ready() {
-                if let Ok(p) = r.workspace.core.export_account_phrase() {
-                    ctx.copy_text(p);
-                    app.clipboard_clear_at =
-                        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-                    app.toasts.info("Phrase copied — clipboard clears in 60s.");
-                    if let Some(Modal::BackupKey(s)) = &mut app.modal {
-                        s.phrase_copied = true;
-                    }
-                }
-            }
+            copy_account_secret(app, ctx, SecretCopyKind::BackupPhrase);
         }
         A::BackupKeyComplete => {
             let can_complete = matches!(&app.modal, Some(Modal::BackupKey(s)) if s.can_complete());
@@ -1103,6 +1121,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
                 clear_backup_key_secrets(app, ctx);
                 app.modal = None;
+                app.restore_focus_after_overlay(ctx);
             }
         }
         A::RequestSync => request_sync(app, ctx),
@@ -1132,6 +1151,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                         )));
                         d.remove::<bool>(super::tree::folder_tree_scroll_key("shell_move"));
                     });
+                    app.capture_focus_for_overlay(ctx);
                     app.modal = Some(Modal::Move { ids, dest: Some(parent) });
                     return;
                 }
@@ -1219,6 +1239,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             if ready {
                 if let Some(Modal::ImportParent { plan: Some(plan), .. }) = app.modal.take() {
                     import_plan(app, ctx, plan);
+                    app.restore_focus_after_overlay(ctx);
                 }
             }
         }
@@ -1254,12 +1275,14 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::ImportPlanned(Err(e)) => {
             if matches!(app.modal, Some(Modal::ImportParent { .. })) {
                 app.modal = None;
+                app.restore_focus_after_overlay(ctx);
             }
             eprintln!("import plan: {e}");
             app.toasts.error("The import couldn’t be read.");
         }
         A::ImportResume => {
             if let Some((paths, dest, _)) = app.import_after_upgrade.take() {
+                app.capture_focus_for_overlay(ctx);
                 app.modal = Some(Modal::ImportParent {
                     paths,
                     dest: Some(dest),
@@ -1316,7 +1339,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::CancelSubscription => {
-            ensure_settings_account(app);
+            ensure_settings_account(app, ctx);
             app.account_panel = AccountPanel::CancelSub;
         }
         A::SetThemeMode(pref) => {
@@ -1453,12 +1476,12 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::RevealPhrase => {
-            ensure_settings_account(app);
+            ensure_settings_account(app, ctx);
             app.account_panel = AccountPanel::Phrase;
             spawn_account_phrase(app, ctx);
         }
         A::OpenAccountQr => {
-            ensure_settings_account(app);
+            ensure_settings_account(app, ctx);
             app.account_panel = AccountPanel::Qr;
             spawn_account_qr(app, ctx);
         }
@@ -1466,18 +1489,10 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.close_account_panel();
         }
         A::CopyPhrase => {
-            if let Some(r) = app.session.ready() {
-                if let Ok(p) = r.workspace.core.export_account_phrase() {
-                    ctx.copy_text(p);
-                }
-            }
+            copy_account_secret(app, ctx, SecretCopyKind::Phrase);
         }
         A::CopyCompactKey => {
-            if let Some(r) = app.session.ready() {
-                if let Ok(key) = r.workspace.core.export_account_private_key() {
-                    ctx.copy_text(key);
-                }
-            }
+            copy_account_secret(app, ctx, SecretCopyKind::CompactKey);
         }
         A::RevealDebugInfo => {
             app.debug_info_revealed = true;
@@ -1501,7 +1516,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::OpenUpgrade => {
             // Stay in Settings → Account in-content (not a separate sheet).
-            ensure_settings_account(app);
+            ensure_settings_account(app, ctx);
             app.account_panel = AccountPanel::Upgrade { stage: UpgradeStage::Choose };
         }
         A::UpgradeBack => match &mut app.account_panel {
@@ -1516,11 +1531,12 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.close_account_panel();
             if app.import_after_upgrade.is_some() {
                 app.modal = None;
+                app.restore_focus_after_overlay(ctx);
             }
         }
         A::ManageBilling => open_billing_portal(app, ctx),
         A::OpenLogout => {
-            ensure_settings_account(app);
+            ensure_settings_account(app, ctx);
             app.account_panel = AccountPanel::Logout { acked: false };
         }
         A::LogoutAck(on) => {
@@ -1540,7 +1556,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             do_logout(app, ctx);
         }
         A::OpenDeleteAccount => {
-            ensure_settings_account(app);
+            ensure_settings_account(app, ctx);
             app.account_panel = AccountPanel::DeleteAccount { typed: String::new() };
             ctx.data_mut(|d| {
                 d.insert_temp(egui::Id::unique("shell_delete_account_need_focus"), true)
@@ -1562,33 +1578,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             do_delete_account(app, ctx);
         }
         A::ConfirmCancelSub => {
-            // Cancel → refresh usage + sub_info (Stripe standing is cap-based).
-            app.close_account_panel();
-            let Some(r) = app.session.ready_mut() else {
-                return;
-            };
-            match r.workspace.core.cancel_subscription() {
-                Ok(()) => {
-                    if let Ok(usage) = r.workspace.core.get_usage() {
-                        r.status.usage = usage;
-                    }
-                    r.sub_info = r.workspace.core.get_subscription_info().ok().flatten();
-                }
-                Err(e) => {
-                    let msg = format!("{e}");
-                    let lower = msg.to_lowercase();
-                    let already = lower.contains("not premium")
-                        || lower.contains("notpremium")
-                        || lower.contains("already canceled")
-                        || lower.contains("alreadycanceled");
-                    if already {
-                        if let Ok(usage) = r.workspace.core.refresh_usage() {
-                            r.status.usage = usage;
-                        }
-                        r.sub_info = r.workspace.core.get_subscription_info().ok().flatten();
-                    }
-                }
-            }
+            spawn_cancel_subscription(app, ctx);
         }
         A::Create => {
             // C1: Instant Create + Inline Title — creates immediately in the active folder context.
@@ -1655,7 +1645,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.sync_footer.popover_open = false;
             if app.command_palette.open {
                 app.command_palette.close();
+                app.restore_focus_after_overlay(ctx);
             } else {
+                app.capture_focus_for_overlay(ctx);
                 app.command_palette.open_with(ctx, app.command_scopes.clone());
             }
         }
@@ -1666,7 +1658,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.sync_footer.popover_open = false;
             if app.command_palette.open && app.command_palette.anchor.is_some() {
                 app.command_palette.close();
+                app.restore_focus_after_overlay(ctx);
             } else {
+                app.capture_focus_for_overlay(ctx);
                 app.command_palette
                     .open_anchored(ctx, trigger, app.command_scopes.clone());
             }
@@ -2203,6 +2197,7 @@ fn open_create_sheet(
 
     let kind = if prefer_folder { CreateKind::Folder } else { CreateKind::Note };
     let name = suggested_create_name(app, plan.parent, kind);
+    app.capture_focus_for_overlay(ctx);
     app.modal = Some(Modal::Create {
         name,
         kind,
@@ -2329,7 +2324,7 @@ fn suggested_create_name(app: &ShellApp, parent: Option<Uuid>, kind: CreateKind)
 }
 
 #[instrument(level = "trace", skip_all)]
-fn confirm_create(app: &mut ShellApp) {
+fn confirm_create(app: &mut ShellApp, ctx: &Context) {
     let (name, kind, parent) = match &app.modal {
         Some(Modal::Create { name, kind, parent, .. }) => (name.trim().to_owned(), *kind, *parent),
         _ => return,
@@ -2381,6 +2376,10 @@ fn confirm_create(app: &mut ShellApp) {
             app.modal = None;
             if !is_folder {
                 app.workspace_view = None;
+                app.modal_return_focus = None;
+                app.focus_active_workspace(ctx);
+            } else {
+                app.restore_focus_after_overlay(ctx);
             }
         }
         Err(e) => {
@@ -3367,6 +3366,7 @@ pub(crate) fn poll_import_tray(app: &mut ShellApp, ctx: &Context) {
         Ok(plan) => {
             if plan.over_cap().is_some() {
                 // Escalate over-cap imports to the full capacity/skip/upgrade modal.
+                app.capture_focus_for_overlay(ctx);
                 app.modal = Some(Modal::ImportParent {
                     paths,
                     dest: Some(dest),
@@ -3417,6 +3417,7 @@ fn open_import_parent_sheet(app: &mut ShellApp, ctx: &Context, paths: Vec<PathBu
         d.remove::<bool>(super::tree::folder_tree_scroll_key("shell_import_parent"));
     });
     app.import_after_upgrade = None;
+    app.capture_focus_for_overlay(ctx);
     app.modal = Some(Modal::ImportParent { paths, dest, plan: None, planning: None });
     replan_import(app, ctx);
 }

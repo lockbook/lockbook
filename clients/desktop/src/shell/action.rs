@@ -67,7 +67,7 @@ impl SettingsCat {
             Self::Account => phosphor::USER,
             Self::Storage => phosphor::CHART_PIE_SLICE,
             Self::App => phosphor::GEAR,
-            Self::Editor => phosphor::MARKDOWN_LOGO,
+            Self::Editor => phosphor::FILE_TEXT,
             Self::Shortcuts => phosphor::COMMAND,
             Self::Debug => phosphor::CODE,
         }

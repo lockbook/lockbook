@@ -34,7 +34,6 @@ pub use workspace_rs::style::ROW_H;
 pub use workspace_rs::style::Space;
 pub use workspace_rs::style::Spacer;
 pub use workspace_rs::style::TypeRole;
-pub use workspace_rs::style::handle_toggle_shortcut;
 pub use workspace_rs::style::sense_click;
 pub use workspace_rs::style::{FG_HOVER, FG_PRESS, Theme, ThemeExt};
 pub use workspace_rs::style::{

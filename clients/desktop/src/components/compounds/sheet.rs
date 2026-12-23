@@ -1,7 +1,7 @@
 //! Task-sheet chrome backed by Lockbook's Design System (`DesktopDs` +
 //! `design_lab::kit::overlays`, `kit::button`, and `kit::text`).
 
-use egui::{Area, Color32, CornerRadius, Id, Layout, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Area, Color32, CornerRadius, Id, Layout, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use workspace_rs::style::chrome::{control_height, phosphor, shortcut_esc, shortcut_return};
 use workspace_rs::style::color::Theme;
 use workspace_rs::style::layout::{FixedPadContent, PadContent, with_pad, with_pad_fit};
@@ -25,6 +25,20 @@ const FOOTER_GAP: Space = Space::Sm;
 pub struct SheetFooter {
     pub cancel: bool,
     pub primary: bool,
+}
+
+/// Deterministic top-left origin for a centered modal sheet of outer size
+/// `(outer_w, est_h)` inside `screen`. Using `.fixed_pos(centered_sheet_origin(...))`
+/// instead of `Area::anchor(Align2::CENTER_CENTER, ...)` guarantees zero Frame-1 jump.
+pub fn centered_sheet_origin(screen: Rect, outer_w: f32, est_h: f32) -> Pos2 {
+    let min_x = screen.left() + 16.0;
+    let max_x = (screen.right() - outer_w - 16.0).max(min_x);
+    let x = (screen.center().x - outer_w * 0.5).clamp(min_x, max_x).round();
+
+    let min_y = screen.top() + 32.0;
+    let max_y = (screen.bottom() - est_h - 32.0).max(min_y);
+    let y = (screen.center().y - est_h * 0.5).clamp(min_y, max_y).round();
+    pos2(x, y)
 }
 
 /// Full-window scrim using `DesktopDs::overlays.scrim`. Returns `true` if the

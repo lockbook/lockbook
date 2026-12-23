@@ -300,6 +300,7 @@ impl CommandId {
                 }
             }
             Self::TabClose => Some(KeyChord::cmd("W")),
+            Self::TabReopenClosed => Some(KeyChord::cmd_shift("T")),
             Self::AppNewNote => Some(KeyChord::cmd("N")),
             Self::AppNewThread => Some(KeyChord::cmd_shift("N")),
             Self::AppSaveAll => Some(KeyChord::cmd("S")),

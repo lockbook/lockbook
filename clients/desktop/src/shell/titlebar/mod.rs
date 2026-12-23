@@ -268,6 +268,7 @@ fn floating_toolbar(
         .enabled(app.modal.is_none() && !app.command_palette.is_modal())
         .order(Order::Foreground)
         .fixed_pos(pos2(cluster_x, y))
+        .fade_in(false)
         .show(ctx, |ui| {
             // Absolute place: icon slots at fixed x (no horizontal placer).
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -438,6 +439,7 @@ fn window_resize_edges(ctx: &egui::Context) {
         Area::new(Id::unique(id))
             .order(Order::Foreground)
             .fixed_pos(rect.min)
+            .fade_in(false)
             .show(ctx, |ui| {
                 let resp = ui
                     .allocate_response(rect.size(), Sense::drag())

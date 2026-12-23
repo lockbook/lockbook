@@ -606,7 +606,7 @@ fn plural(n: usize, noun: &str) -> String {
 
 fn kind_icon(kind: Kind) -> &'static str {
     match kind {
-        Kind::Notes => phosphor::MARKDOWN_LOGO,
+        Kind::Notes => phosphor::FILE_TEXT,
         Kind::Drawings => phosphor::PENCIL,
         Kind::Images => phosphor::IMAGE_SQUARE,
         Kind::Pdfs => phosphor::FILE_PDF,

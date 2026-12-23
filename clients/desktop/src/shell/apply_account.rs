@@ -32,10 +32,27 @@ enum CheckoutResult {
     Failed(String),
 }
 
-/// Typed state for async billing refreshes, Stripe Checkout, and Billing Portal.
+#[derive(Clone, Copy)]
+pub(crate) enum SecretCopyKind {
+    Phrase,
+    CompactKey,
+    BackupPhrase,
+    BackupCompactKey,
+}
+
+struct SecretCopyResult {
+    kind: SecretCopyKind,
+    secret: Option<String>,
+}
+
+/// Typed state for async billing refreshes, Stripe Checkout, Billing Portal,
+/// subscription cancellation, account deletion, and secret key export.
 #[derive(Default)]
 pub(crate) struct BillingState {
     refresh_rx: Option<mpsc::Receiver<BillingRefreshResult>>,
+    cancel_sub_rx: Option<mpsc::Receiver<BillingRefreshResult>>,
+    delete_account_rx: Option<mpsc::Receiver<()>>,
+    copy_secret_rx: Option<mpsc::Receiver<SecretCopyResult>>,
     checkout_rx: Option<mpsc::Receiver<CheckoutResult>>,
     portal_rx: Option<mpsc::Receiver<Result<String, String>>>,
     portal_awaiting_return: bool,
@@ -51,8 +68,9 @@ impl BillingState {
     }
 }
 
-pub(crate) fn ensure_settings_account(app: &mut ShellApp) {
+pub(crate) fn ensure_settings_account(app: &mut ShellApp, ctx: &Context) {
     if !matches!(app.modal, Some(Modal::Settings { .. })) {
+        app.capture_focus_for_overlay(ctx);
         app.modal = Some(Modal::Settings { cat: SettingsCat::Account });
     } else if let Some(Modal::Settings { cat }) = &mut app.modal {
         *cat = SettingsCat::Account;
@@ -73,19 +91,137 @@ pub(crate) fn do_logout(app: &mut ShellApp, _ctx: &Context) {
     std::process::exit(0);
 }
 
-/// Server delete (best-effort), wipe local data, exit.
-pub(crate) fn do_delete_account(app: &mut ShellApp, _ctx: &Context) {
+/// Server delete (best-effort) + wipe local data off the UI thread, then exit on completion.
+pub(crate) fn do_delete_account(app: &mut ShellApp, ctx: &Context) {
+    if app.billing.delete_account_rx.is_some() {
+        return;
+    }
     app.modal = None;
     app.close_account_panel();
-    if let Some(r) = app.session.ready_mut() {
-        r.workspace.save_all_tabs();
-        let path = r.workspace.core.get_config().writeable_path.clone();
-        let core = r.workspace.core.clone();
-        let _ = core.delete_account();
-        drop(core);
-        let _ = fs::remove_dir_all(path);
+    let Some(r) = app.session.ready_mut() else {
+        std::process::exit(0);
+    };
+    r.workspace.save_all_tabs();
+    let path = r.workspace.core.get_config().writeable_path.clone();
+    let core = r.workspace.core.clone();
+    let (tx, rx) = mpsc::channel();
+    app.billing.delete_account_rx = Some(rx);
+    app.toasts.info("Deleting account…");
+    let ctx = ctx.clone();
+    let _ = thread::Builder::new()
+        .name("delete-account".into())
+        .spawn(move || {
+            let _ = core.delete_account();
+            drop(core);
+            let _ = fs::remove_dir_all(path);
+            let _ = tx.send(());
+            ctx.request_repaint();
+        });
+}
+
+/// Cancel subscription off the UI thread and refresh usage + subscription info.
+pub(crate) fn spawn_cancel_subscription(app: &mut ShellApp, ctx: &Context) {
+    app.close_account_panel();
+    if app.billing.cancel_sub_rx.is_some() {
+        return;
     }
-    std::process::exit(0);
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    app.billing.cancel_sub_rx = Some(rx);
+    let core = r.workspace.core.clone();
+    let ctx = ctx.clone();
+    let _ = thread::Builder::new()
+        .name("cancel-subscription".into())
+        .spawn(move || {
+            let res = match core.cancel_subscription() {
+                Ok(()) => BillingRefreshResult {
+                    usage: core.get_usage().ok(),
+                    sub_info: core.get_subscription_info().ok(),
+                },
+                Err(e) => {
+                    let msg = format!("{e}");
+                    let lower = msg.to_lowercase();
+                    let already = lower.contains("not premium")
+                        || lower.contains("notpremium")
+                        || lower.contains("already canceled")
+                        || lower.contains("alreadycanceled");
+                    if already {
+                        BillingRefreshResult {
+                            usage: core.refresh_usage().ok(),
+                            sub_info: core.get_subscription_info().ok(),
+                        }
+                    } else {
+                        BillingRefreshResult { usage: None, sub_info: None }
+                    }
+                }
+            };
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+}
+
+/// Copy account phrase or compact private key using the cached phrase when available,
+/// otherwise exporting off the UI thread so secret-key actions never block rendering.
+pub(crate) fn copy_account_secret(app: &mut ShellApp, ctx: &Context, kind: SecretCopyKind) {
+    if matches!(kind, SecretCopyKind::Phrase | SecretCopyKind::BackupPhrase) {
+        let cached = app.account_phrase.lock().ok().and_then(|g| match &*g {
+            super::AccountPhraseCache::Ready(p) if !p.is_empty() => Some(p.clone()),
+            _ => None,
+        });
+        if let Some(phrase) = cached {
+            finish_copy_secret(app, ctx, kind, phrase);
+            return;
+        }
+    }
+    if app.billing.copy_secret_rx.is_some() {
+        return;
+    }
+    let Some(r) = app.session.ready() else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    app.billing.copy_secret_rx = Some(rx);
+    let core = r.workspace.core.clone();
+    let ctx = ctx.clone();
+    let _ = thread::Builder::new()
+        .name("copy-account-secret".into())
+        .spawn(move || {
+            let secret = match kind {
+                SecretCopyKind::Phrase | SecretCopyKind::BackupPhrase => {
+                    core.export_account_phrase().ok()
+                }
+                SecretCopyKind::CompactKey | SecretCopyKind::BackupCompactKey => {
+                    core.export_account_private_key().ok()
+                }
+            };
+            let _ = tx.send(SecretCopyResult { kind, secret });
+            ctx.request_repaint();
+        });
+}
+
+fn finish_copy_secret(app: &mut ShellApp, ctx: &Context, kind: SecretCopyKind, secret: String) {
+    ctx.copy_text(secret);
+    match kind {
+        SecretCopyKind::BackupCompactKey => {
+            app.clipboard_clear_at =
+                Some(Instant::now() + Duration::from_secs(60));
+            app.toasts.info("Key copied — clipboard clears in 60s.");
+            if let Some(Modal::BackupKey(s)) = &mut app.modal {
+                s.compact_key_copied = true;
+            }
+        }
+        SecretCopyKind::BackupPhrase => {
+            app.clipboard_clear_at =
+                Some(Instant::now() + Duration::from_secs(60));
+            app.toasts.info("Phrase copied — clipboard clears in 60s.");
+            if let Some(Modal::BackupKey(s)) = &mut app.modal {
+                s.phrase_copied = true;
+            }
+        }
+        SecretCopyKind::Phrase | SecretCopyKind::CompactKey => {}
+    }
 }
 
 pub(crate) fn spawn_account_phrase(app: &mut ShellApp, ctx: &Context) {
@@ -249,6 +385,50 @@ pub(crate) fn open_billing_portal(app: &mut ShellApp, ctx: &Context) {
 /// Applies background billing refreshes, refreshes once on return from the billing portal,
 /// and polls while the Upgrade Browser stage is visible and waiting for Premium.
 pub(crate) fn poll_upgrade(app: &mut ShellApp, ctx: &Context) {
+    // 0a. Drain completed off-thread account deletion.
+    if let Some(rx) = &app.billing.delete_account_rx {
+        match rx.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                app.billing.delete_account_rx = None;
+                std::process::exit(0);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    // 0b. Drain completed off-thread subscription cancellation.
+    if let Some(rx) = &app.billing.cancel_sub_rx {
+        match rx.try_recv() {
+            Ok(res) => {
+                app.billing.cancel_sub_rx = None;
+                if let Some(r) = app.session.ready_mut() {
+                    if let Some(usage) = res.usage {
+                        r.status.usage = usage;
+                    }
+                    if let Some(sub_info) = res.sub_info {
+                        r.sub_info = sub_info;
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => app.billing.cancel_sub_rx = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    // 0c. Drain completed off-thread account secret copy.
+    if let Some(rx) = &app.billing.copy_secret_rx {
+        match rx.try_recv() {
+            Ok(res) => {
+                app.billing.copy_secret_rx = None;
+                if let Some(secret) = res.secret {
+                    finish_copy_secret(app, ctx, res.kind, secret);
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => app.billing.copy_secret_rx = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     // 1. Drain completed billing refresh.
     if let Some(rx) = &app.billing.refresh_rx {
         match rx.try_recv() {

@@ -643,6 +643,7 @@ struct ActivePopup {
     opened_at: f64,
     opened_pass: u64,
     last_rendered_pass: u64,
+    kb_selected: Option<usize>,
 }
 
 impl Default for ActivePopup {
@@ -655,6 +656,7 @@ impl Default for ActivePopup {
             opened_at: 0.0,
             opened_pass: 0,
             last_rendered_pass: 0,
+            kb_selected: None,
         }
     }
 }
@@ -698,6 +700,7 @@ fn open_popup_with_trigger(ctx: &Context, id: Id, anchor: Pos2, trigger_rect: Op
                 opened_at: now,
                 opened_pass: pass,
                 last_rendered_pass: pass,
+                kb_selected: None,
             },
         );
     });
@@ -814,6 +817,49 @@ pub fn show_popup_menu(
         return None;
     }
 
+    // Keyboard navigation (`ArrowDown` / `ArrowUp` / `Enter`) over clickable items.
+    let nav_indices: Vec<usize> = norm
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e, MenuEntry::Item { .. }).then_some(i))
+        .collect();
+    if let Some(cur) = active.kb_selected {
+        if !nav_indices.contains(&cur) {
+            active.kb_selected = None;
+        }
+    }
+    if ctx.input(|i| i.pointer.delta().length_sq() > 0.01) {
+        active.kb_selected = None;
+    }
+    let mut kb_clicked: Option<&'static str> = None;
+    if !nav_indices.is_empty() {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+            let next = match active
+                .kb_selected
+                .and_then(|cur| nav_indices.iter().position(|&idx| idx == cur))
+            {
+                Some(pos) => nav_indices[(pos + 1) % nav_indices.len()],
+                None => nav_indices[0],
+            };
+            active.kb_selected = Some(next);
+        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+            let prev = match active
+                .kb_selected
+                .and_then(|cur| nav_indices.iter().position(|&idx| idx == cur))
+            {
+                Some(pos) => nav_indices[(pos + nav_indices.len() - 1) % nav_indices.len()],
+                None => *nav_indices.last().unwrap(),
+            };
+            active.kb_selected = Some(prev);
+        } else if let Some(sel_idx) = active.kb_selected {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+                if let Some(MenuEntry::Item { id: item_id, .. }) = norm.get(sel_idx) {
+                    kb_clicked = Some(*item_id);
+                }
+            }
+        }
+    }
+
     let now = ctx.input(|i| i.time);
     let motion = ds.controls.menu_motion;
     let dur = motion.duration_secs(ds.el());
@@ -832,7 +878,7 @@ pub fn show_popup_menu(
     let base_origin = compute_popup_origin(active.anchor, active.trigger_rect, est_w, est_h, bounds);
     let origin = pos2(base_origin.x, base_origin.y + dy);
 
-    let mut clicked = None;
+    let mut clicked = kb_clicked;
     let mut root_rect = Rect::NOTHING;
     let mut sub_rect: Option<Rect> = None;
 
@@ -855,11 +901,13 @@ pub fn show_popup_menu(
             if alpha < 0.999 {
                 ui.multiply_opacity(alpha);
             }
-            let out = paint_menu_at(ui, &ctl, id, origin, min_width, &norm, bounds);
+            let out = paint_menu_at(ui, &ctl, id, origin, min_width, &norm, bounds, active.kb_selected);
             if let Some(sr) = out.submenu_rect {
                 ui.allocate_rect(sr, Sense::click_and_drag());
             }
-            clicked = out.clicked_id;
+            if clicked.is_none() {
+                clicked = out.clicked_id;
+            }
             root_rect = out.root_rect;
             sub_rect = out.submenu_rect;
         });
@@ -1381,5 +1429,62 @@ mod tests {
         assert_eq!(hc_light.cs.neutral.app_bg(), Color32::WHITE);
         assert_eq!(hc_light.btn.secondary, SecondaryStyle::Bordered);
         assert_eq!(hc_light.el().surface.border, SurfaceBorder::Hairline);
+    }
+
+    #[test]
+    fn popup_menu_keyboard_arrow_navigation_and_enter_activation() {
+        let ctx = Context::default();
+        crate::components::install(&ctx);
+        let _ = workspace_rs::register_font_system(&ctx);
+        let ds = DesktopDs::from_color_system(ColorSystem::derive(ThemeSeed::mnemonic(), Mode::Dark));
+        let menu_id = Id::unique("test_kb_popup_menu");
+        let entries = [
+            MenuEntry::item("note", None, true, "New Note", None),
+            MenuEntry::item("folder", None, true, "New Folder", None),
+            MenuEntry::Separator,
+            MenuEntry::item("import", None, true, "Import…", None),
+        ];
+
+        let mut time = 0.0;
+        let mut run = |events: Vec<egui::Event>| -> Option<&'static str> {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut chosen = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                chosen = show_popup_menu(ui.ctx(), &ds, menu_id, 160.0, &entries);
+            });
+            out.textures_delta.clear();
+            chosen
+        };
+
+        open_popup(&ctx, menu_id, pos2(40.0, 40.0));
+        assert_eq!(run(vec![]), None);
+        assert!(is_popup_open(&ctx, menu_id));
+
+        let key = |k: Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // ArrowDown -> selects "note" (idx 0)
+        assert_eq!(run(vec![key(Key::ArrowDown)]), None);
+        // ArrowDown -> selects "folder" (idx 1)
+        assert_eq!(run(vec![key(Key::ArrowDown)]), None);
+        // ArrowDown -> skips Separator, selects "import" (idx 3)
+        assert_eq!(run(vec![key(Key::ArrowDown)]), None);
+        // ArrowUp -> steps back to "folder" (idx 1)
+        assert_eq!(run(vec![key(Key::ArrowUp)]), None);
+        // Enter -> activates "folder" and closes menu
+        assert_eq!(run(vec![key(Key::Enter)]), Some("folder"));
+        assert!(!is_popup_open(&ctx, menu_id));
     }
 }

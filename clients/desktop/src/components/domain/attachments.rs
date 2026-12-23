@@ -1056,7 +1056,7 @@ fn show_attachments_popover(
         .unwrap_or(0);
     let pass = ctx.cumulative_pass_nr();
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         close_popover(ctx);
         return;
     }
