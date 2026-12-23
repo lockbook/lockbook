@@ -212,7 +212,7 @@ impl Tools for ThreadTools {
         self.mcp()
             .schemas()
             .into_iter()
-            .filter(|s| s.name != "attach")
+            .filter(|s| s.name != "attach" && s.name != lb_chat::codemode::TOOL_NAME)
             .map(|s| ToolSchema {
                 name: s.name,
                 description: s.description,

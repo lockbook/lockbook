@@ -34,6 +34,7 @@ pub struct ToolSchema {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    pub output_schema: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +175,17 @@ impl Tools {
     pub fn new(lb: Lb, scope: Scope) -> Self {
         let index = shared_search_index(&lb);
         Self { lb, scope, thread: None, host_roots: Vec::new(), index }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn snapshot(&self) -> Self {
+        Self {
+            lb: self.lb.clone(),
+            scope: self.scope.clone(),
+            thread: self.thread,
+            host_roots: Vec::new(),
+            index: self.index.clone(),
+        }
     }
 
     pub(super) fn set_thread(&mut self, thread: Option<Uuid>) {
@@ -1360,6 +1372,7 @@ pub(super) fn schema(name: &str, description: &str, props: Value, required: &[&s
             "required": required,
             "additionalProperties": false,
         }),
+        output_schema: None,
     }
 }
 

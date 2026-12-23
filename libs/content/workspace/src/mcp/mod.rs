@@ -1,4 +1,6 @@
 #[cfg(not(target_family = "wasm"))]
+mod codemode;
+#[cfg(not(target_family = "wasm"))]
 pub mod http;
 mod scope;
 mod text;
@@ -151,6 +153,8 @@ impl Mcp {
         if !self.tools.attach_enabled() {
             schemas.retain(|s| s.name != "attach");
         }
+        #[cfg(not(target_family = "wasm"))]
+        schemas.push(codemode::schema());
         schemas.push(schema(
             "request_access",
             "Request access to a folder or note outside the folders you can work in, or write access to one you can only read. You don't need this before every call: calling a tool on a path outside your folders prompts the user automatically. Use it to ask in advance and give your reason. The user may take a while to answer, so after calling it, end your turn and wait.",
@@ -165,16 +169,28 @@ impl Mcp {
     }
 
     pub fn call(&mut self, name: &str, args: &Value) -> Outcome {
-        let outcome = match name {
-            "request_access" => self
-                .request_access(args)
-                .map_or_else(|refused| refused, Outcome::ok),
-            _ => self.tools.call(name, args),
+        self.call_with_structured(name, args, None).0
+    }
+
+    fn call_with_structured(
+        &mut self, name: &str, args: &Value, #[allow(unused_variables)] read_only: ReadOnly,
+    ) -> (Outcome, Option<Value>) {
+        let (outcome, structured) = match name {
+            "request_access" => (
+                self.request_access(args)
+                    .map_or_else(|refused| refused, Outcome::ok),
+                None,
+            ),
+            #[cfg(not(target_family = "wasm"))]
+            other if codemode::is_run_script(other) => {
+                codemode::run_script(&mut self.tools, args, read_only)
+            }
+            _ => (self.tools.call(name, args), None),
         };
         if let Outcome::Abort { text } = &outcome {
             self.aborted = Some(text.clone());
         }
-        outcome
+        (outcome, structured)
     }
 
     fn request_access(&mut self, args: &Value) -> Answer {
@@ -305,7 +321,21 @@ impl Mcp {
                     s.parameters["properties"]["write"] =
                         json!({"type": "boolean", "const": false});
                 }
-                json!({ "name": s.name, "description": s.description, "inputSchema": s.parameters })
+                #[cfg(not(target_family = "wasm"))]
+                if read_only.is_some() && codemode::is_run_script(&s.name) {
+                    s.description.push_str(
+                        "\n\nNote: This connection is read-only; lb.create and lb.edit are disabled.",
+                    );
+                }
+                let mut tool = json!({
+                    "name": s.name,
+                    "description": s.description,
+                    "inputSchema": s.parameters,
+                });
+                if let Some(output_schema) = s.output_schema {
+                    tool["outputSchema"] = output_schema;
+                }
+                tool
             })
             .collect()
     }
@@ -323,15 +353,19 @@ impl Mcp {
                 ));
             }
         }
-        let result = if self.scope() == &Scope::default() {
-            Outcome::err("The Lockbook workspace no longer has access to this folder.")
+        let (result, structured) = if self.scope() == &Scope::default() {
+            (Outcome::err("The Lockbook workspace no longer has access to this folder."), None)
         } else {
-            self.call(name, args)
+            self.call_with_structured(name, args, read_only)
         };
         let (text, ok) = match result {
             Outcome::Done { text, ok } => (text, ok),
             Outcome::Abort { text } => (text, false),
         };
-        Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": !ok }))
+        let mut out = json!({ "content": [{ "type": "text", "text": text }], "isError": !ok });
+        if let Some(structured) = structured {
+            out["structuredContent"] = structured;
+        }
+        Ok(out)
     }
 }
