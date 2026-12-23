@@ -150,6 +150,21 @@ impl<T> Entries<T> {
         self.rows.push(Row::Header(label.into()));
     }
 
+    /// A boolean toggle row: shows a leading checkmark when `checked`, empty icon slot otherwise.
+    pub fn item_check(&mut self, label: impl Into<String>, checked: bool, value: T) {
+        self.rows.push(Row::Item {
+            icon: checked.then_some(RowIcon::Glyph(crate::style::phosphor::CHECK)),
+            label: label.into(),
+            detail: None,
+            info: None,
+            trailing_logos: None,
+            submenu: false,
+            danger: false,
+            selected: false,
+            value,
+        });
+    }
+
     pub fn item(&mut self, icon: &'static str, label: impl Into<String>, value: T) {
         self.rows.push(Row::Item {
             icon: Some(RowIcon::Glyph(icon)),

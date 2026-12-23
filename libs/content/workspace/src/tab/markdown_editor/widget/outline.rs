@@ -9,14 +9,15 @@
 
 use std::ops::Range;
 
-use egui::{Align2, Area, Color32, Id, Order, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Area, Color32, Id, Order, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use lb_rs::Uuid;
 use lb_rs::model::text::offset_types::Grapheme;
 
 use crate::style::sheet::sheet_dim;
 use crate::style::{
-    CHROME_BAND_GLYPH, EDGE_FADE, FG_HOVER, Radius, Space, ThemeExt as _, TypeRole, context_menu,
-    control_height, icon_button_glyph, overlay_scroll, paint_fade, phosphor, pin_shadow, tip_text,
+    CHROME_BAND_GLYPH, EDGE_FADE, FG_HOVER, Radius, STROKE_HAIRLINE, Space, ThemeExt as _,
+    TypeRole, context_menu, control_height, icon_button_glyph, overlay_scroll, paint_fade,
+    phosphor, pin_shadow, tip_text,
 };
 use crate::theme::palette_v2::Theme;
 use crate::widgets::{GlyphonLabel, ShapedLabel, TextOverflow};
@@ -308,6 +309,14 @@ impl Outline {
                     ui.painter().add(pin_shadow(&t).as_shape(card, radius));
                 }
                 ui.painter().rect_filled(card, radius, ground);
+                if floating {
+                    ui.painter().rect_stroke(
+                        card,
+                        radius,
+                        Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
+                        StrokeKind::Inside,
+                    );
+                }
                 let (left, mut top) = (card.left() + pad, card.top() + pad);
                 paint_title(ui, "Outline", left, top);
                 let title = Rect::from_min_size(pos2(left, top), vec2(inner_w, header));

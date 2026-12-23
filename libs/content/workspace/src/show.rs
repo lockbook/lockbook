@@ -928,9 +928,7 @@ fn local_file_sheet_modal(
     let t = ctx.get_lb_theme();
     let screen = ctx.content_rect();
     let touch = matches!(ctx.os(), OperatingSystem::Android | OperatingSystem::IOS);
-    let compact = touch || screen.width() < 520.0;
     let pad = Space::Md.pts();
-    let width = if compact { (screen.width() - pad * 4.0).min(480.0) } else { 380.0 };
     let button_h = if touch { control_height() * 1.4 } else { control_height() };
     let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("local_file_sheet"));
 
@@ -941,8 +939,9 @@ fn local_file_sheet_modal(
         .fade_in(false)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            let dim_alpha = if t.dark() { 72 } else { 40 };
             ui.painter()
-                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(40));
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(dim_alpha));
             let on_sheet = || {
                 ui.ctx()
                     .pointer_interact_pos()
@@ -955,6 +954,9 @@ fn local_file_sheet_modal(
     let can_open_in_lockbook = can_open_in_editor
         && crate::resolvers::local_link::can_open_target_in_lockbook_tab(&sheet.target);
     let has_github = sheet.target.github_url.is_some();
+    let target_width = if can_open_in_lockbook { 490.0 } else { 380.0 };
+    let width = (screen.width() - pad * 4.0).clamp(240.0, target_width);
+    let stack_actions = can_open_in_lockbook && (touch || width < 460.0);
     let mut action = if open_key {
         if can_open_in_lockbook {
             LocalFileSheetAction::OpenInLockbook
@@ -982,11 +984,17 @@ fn local_file_sheet_modal(
     let is_exec = crate::resolvers::local_link::is_executable_local_path(
         std::path::Path::new(&sheet.target.host_path),
     );
+    let external_label = if is_exec { "Open in OS" } else { "Open in Editor" };
     let explanation = if sheet.missing_on_host {
         "This path no longer exists on this device.".to_string()
     } else if sheet.target.is_host_here && is_exec {
-        "This file is an executable or script on your computer. Confirm before opening it."
-            .to_string()
+        if can_open_in_lockbook {
+            "This file is an executable or script on your computer. Preview safely in Lockbook, or confirm before opening externally."
+                .to_string()
+        } else {
+            "This file is an executable or script on your computer. Confirm before opening externally."
+                .to_string()
+        }
     } else if sheet.target.is_host_here && sheet.target.require_confirmation {
         "This link points to a file on your computer outside your Lockbook. Confirm before opening it."
             .to_string()
@@ -998,14 +1006,20 @@ fn local_file_sheet_modal(
         "This file lives on another device and isn't in your Lockbook.".to_string()
     };
     let shown = sheet.target.display_with_lines();
+    let plate_fill = if t.dark() {
+        t.neutral_bg().lerp_to_gamma(t.neutral_bg_secondary(), 0.45)
+    } else {
+        t.neutral_bg()
+    };
 
     egui::Area::new(layer.id)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fade_in(false)
         .show(ctx, |ui| {
-            crate::style::plate_content_shadow(
+            let plate_resp = crate::style::plate_content_shadow(
                 ui,
-                t.neutral_bg(),
+                plate_fill,
                 crate::style::overlay_shadow(&t),
                 Radius::Surface.corner(),
                 |ui| {
@@ -1031,76 +1045,125 @@ fn local_file_sheet_modal(
                                 .max_width(width),
                         );
                         ui.add(Spacer::new(Space::Md));
-                        ui.horizontal(|ui| {
-                            let dismiss = if touch {
-                                Button::secondary(&t, "Close")
-                            } else {
-                                Button::quiet(&t, "Close").shortcut(shortcut_esc())
-                            }
-                            .height(button_h);
-                            cancel |= dismiss.show(ui).clicked();
-
+                        if stack_actions {
                             let layout = egui::Layout::right_to_left(egui::Align::Center);
                             ui.with_layout(layout, |ui| {
                                 ui.spacing_mut().item_spacing.x = Space::Xs.pts();
-                                if can_open_in_lockbook {
-                                    let mut in_app =
-                                        Button::primary(&t, "Open in Lockbook").height(button_h);
-                                    if !touch {
-                                        in_app = in_app.shortcut(shortcut_return());
-                                    }
-                                    if in_app.show(ui).clicked() {
-                                        action = LocalFileSheetAction::OpenInLockbook;
-                                    }
-                                    let editor =
-                                        Button::secondary(&t, "Open in Editor").height(button_h);
-                                    if editor.show(ui).clicked() {
-                                        action = LocalFileSheetAction::OpenInEditor;
-                                    }
-                                    let copy = Button::secondary(&t, "Copy path").height(button_h);
-                                    if copy.show(ui).clicked() {
-                                        action = LocalFileSheetAction::CopyPath;
-                                    }
-                                } else if can_open_in_editor {
-                                    let mut editor =
-                                        Button::primary(&t, "Open in Editor").height(button_h);
-                                    if !touch {
-                                        editor = editor.shortcut(shortcut_return());
-                                    }
-                                    if editor.show(ui).clicked() {
-                                        action = LocalFileSheetAction::OpenInEditor;
-                                    }
-                                    let copy = Button::secondary(&t, "Copy path").height(button_h);
-                                    if copy.show(ui).clicked() {
-                                        action = LocalFileSheetAction::CopyPath;
-                                    }
-                                } else if has_github {
-                                    let mut gh =
-                                        Button::primary(&t, "Open on GitHub").height(button_h);
-                                    if !touch {
-                                        gh = gh.shortcut(shortcut_return());
-                                    }
-                                    if gh.show(ui).clicked() {
-                                        action = LocalFileSheetAction::OpenGitHub;
-                                    }
-                                    let copy = Button::secondary(&t, "Copy path").height(button_h);
-                                    if copy.show(ui).clicked() {
-                                        action = LocalFileSheetAction::CopyPath;
-                                    }
-                                } else {
-                                    let mut copy =
-                                        Button::primary(&t, "Copy path").height(button_h);
-                                    if !touch {
-                                        copy = copy.shortcut(shortcut_return());
-                                    }
-                                    if copy.show(ui).clicked() {
-                                        action = LocalFileSheetAction::CopyPath;
-                                    }
+                                let mut in_app =
+                                    Button::primary(&t, "Open in Lockbook").height(button_h);
+                                if !touch {
+                                    in_app = in_app.shortcut(shortcut_return());
+                                }
+                                if in_app.show(ui).clicked() {
+                                    action = LocalFileSheetAction::OpenInLockbook;
+                                }
+                                let editor =
+                                    Button::secondary(&t, external_label).height(button_h);
+                                if editor.show(ui).clicked() {
+                                    action = LocalFileSheetAction::OpenInEditor;
                                 }
                             });
-                        });
+                            ui.add(Spacer::new(Space::Xs));
+                            ui.horizontal(|ui| {
+                                let dismiss = if touch {
+                                    Button::secondary(&t, "Close")
+                                } else {
+                                    Button::quiet(&t, "Close")
+                                }
+                                .height(button_h);
+                                cancel |= dismiss.show(ui).clicked();
+                                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                                ui.with_layout(layout, |ui| {
+                                    let copy = Button::secondary(&t, "Copy path").height(button_h);
+                                    if copy.show(ui).clicked() {
+                                        action = LocalFileSheetAction::CopyPath;
+                                    }
+                                });
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                let dismiss = if touch {
+                                    Button::secondary(&t, "Close")
+                                } else if can_open_in_lockbook {
+                                    Button::quiet(&t, "Close")
+                                } else {
+                                    Button::quiet(&t, "Close").shortcut(shortcut_esc())
+                                }
+                                .height(button_h);
+                                cancel |= dismiss.show(ui).clicked();
+
+                                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                                ui.with_layout(layout, |ui| {
+                                    ui.spacing_mut().item_spacing.x = Space::Xs.pts();
+                                    if can_open_in_lockbook {
+                                        let mut in_app =
+                                            Button::primary(&t, "Open in Lockbook")
+                                                .height(button_h);
+                                        if !touch {
+                                            in_app = in_app.shortcut(shortcut_return());
+                                        }
+                                        if in_app.show(ui).clicked() {
+                                            action = LocalFileSheetAction::OpenInLockbook;
+                                        }
+                                        let editor =
+                                            Button::secondary(&t, external_label).height(button_h);
+                                        if editor.show(ui).clicked() {
+                                            action = LocalFileSheetAction::OpenInEditor;
+                                        }
+                                        let copy =
+                                            Button::secondary(&t, "Copy path").height(button_h);
+                                        if copy.show(ui).clicked() {
+                                            action = LocalFileSheetAction::CopyPath;
+                                        }
+                                    } else if can_open_in_editor {
+                                        let mut editor =
+                                            Button::primary(&t, external_label).height(button_h);
+                                        if !touch {
+                                            editor = editor.shortcut(shortcut_return());
+                                        }
+                                        if editor.show(ui).clicked() {
+                                            action = LocalFileSheetAction::OpenInEditor;
+                                        }
+                                        let copy =
+                                            Button::secondary(&t, "Copy path").height(button_h);
+                                        if copy.show(ui).clicked() {
+                                            action = LocalFileSheetAction::CopyPath;
+                                        }
+                                    } else if has_github {
+                                        let mut gh =
+                                            Button::primary(&t, "Open on GitHub").height(button_h);
+                                        if !touch {
+                                            gh = gh.shortcut(shortcut_return());
+                                        }
+                                        if gh.show(ui).clicked() {
+                                            action = LocalFileSheetAction::OpenGitHub;
+                                        }
+                                        let copy =
+                                            Button::secondary(&t, "Copy path").height(button_h);
+                                        if copy.show(ui).clicked() {
+                                            action = LocalFileSheetAction::CopyPath;
+                                        }
+                                    } else {
+                                        let mut copy =
+                                            Button::primary(&t, "Copy path").height(button_h);
+                                        if !touch {
+                                            copy = copy.shortcut(shortcut_return());
+                                        }
+                                        if copy.show(ui).clicked() {
+                                            action = LocalFileSheetAction::CopyPath;
+                                        }
+                                    }
+                                });
+                            });
+                        }
                     });
                 },
+            );
+            crate::style::paint_plate_stroke(
+                ui,
+                plate_resp.rect,
+                Radius::Surface.corner(),
+                t.neutral_bg_tertiary(),
             );
         });
 

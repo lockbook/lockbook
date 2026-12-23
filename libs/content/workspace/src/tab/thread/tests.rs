@@ -2451,7 +2451,7 @@ fn artifact_modal_scans_imports_selected_and_refreshes_link_resolver() {
     });
 
     let selected: Vec<_> = match &thread(&mut t).artifact_modal {
-        Some(ArtifactModal { state: ArtifactModalState::Ready { items } }) => {
+        Some(ArtifactModal { state: ArtifactModalState::Ready { items, .. } }) => {
             assert_eq!(items.len(), 1);
             assert!(items[0].1, "unimported local embed should be pre-checked");
             items
@@ -2657,4 +2657,108 @@ fn chatgpt_auth_generation_change_kicks_config_reload() {
         chat.offering.is_some() || !chat.asked,
         "auth generation change must trigger model/config reload"
     );
+}
+
+#[test]
+fn prompt_box_fit_width_terminates_on_non_integer_max() {
+    let t = TestWs::new();
+    let mut prompt = PromptBox::new(MdEdit::empty(t.ctx.clone()));
+    let md = "Can you summarize the mobile touch ergonomics changes we landed for iPhone?";
+    for max in [186.8f32, 186.3, 186.95, 390.5] {
+        let fitted = prompt.fit_width(md, max);
+        assert!(
+            fitted.is_finite() && fitted > 0.0 && fitted <= max,
+            "expected fitted width in (0, {max}], got {fitted}"
+        );
+        assert_eq!(
+            prompt.height(md, fitted),
+            prompt.height(md, max),
+            "fitted width {fitted} must keep the same wrapped height as {max}"
+        );
+    }
+    assert_eq!(prompt.fit_width(md, 0.0), 0.0);
+    assert_eq!(prompt.fit_width(md, f32::NAN), 0.0);
+}
+
+#[test]
+fn imported_artifact_image_embed_resolves_to_vault_file_when_missing_on_disk() {
+    let mut t = TestWs::new();
+    // Create a vault image file (the imported artifact destination).
+    let vault_img_id = t.doc("latency_p99.png", "not-a-real-png-but-valid-vault-doc");
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let missing_host_path = "/definitely/missing/on/disk/repo/charts/latency_p99.png";
+    assert!(!std::path::Path::new(missing_host_path).exists());
+
+    let mut lines = Buffer::default();
+    lines.push(line(
+        now - 3000,
+        "travis",
+        Body::Session {
+            harness: "claude_code".into(),
+            native: "sess".into(),
+            cwd: "/definitely/missing/on/disk/repo".into(),
+        },
+    ));
+    lines.push(line(now - 2000, "travis", ask(turn, "Plot latency")));
+    lines.push(line(
+        now - 1500,
+        "travis",
+        Body::Item {
+            turn,
+            agent: None,
+            item: said("Here is the chart:\n\n![chart](charts/latency_p99.png)"),
+        },
+    ));
+    lines.push(line(
+        now - 1200,
+        "travis",
+        Body::Artifact {
+            path: missing_host_path.into(),
+            rel_path: Some("charts/latency_p99.png".into()),
+            file_id: vault_img_id,
+            turn: Some(turn),
+            sha256: Some("abc123".into()),
+            version: None,
+        },
+    ));
+    lines.push(line(now - 1000, "travis", Body::End { turn, outcome: Outcome::Done, detail: None }));
+
+    let thread_id = t.doc("artifact-embed.thread", &String::from_utf8(lines.serialize()).unwrap());
+    t.ws.open_file(thread_id, true, true);
+    t.idle(thread_id);
+
+    let chat = thread(&mut t);
+    let resolver = chat.thread_link_resolver(Some(turn));
+    let embeds = ImageEmbedResolver::new(chat.images.clone(), thread_id)
+        .with_thread_links(resolver, chat.embed_gen);
+
+    assert_eq!(
+        embeds.locate_key("charts/latency_p99.png"),
+        Some((crate::widgets::image_cache::ImageKey::File(vault_img_id), false)),
+        "imported Body::Artifact image embed must resolve to ImageKey::File without waiting even when host file is missing on disk"
+    );
+    assert_eq!(
+        embeds.locate_key(missing_host_path),
+        Some((crate::widgets::image_cache::ImageKey::File(vault_img_id), false)),
+        "absolute host path matching Body::Artifact must also resolve to ImageKey::File"
+    );
+}
+
+#[test]
+fn openai_model_display_names_and_minimap_fence_stripping() {
+    assert_eq!(view::display_model_name("o3"), "o3");
+    assert_eq!(view::display_model_name("o3-mini"), "o3 mini");
+    assert_eq!(view::display_model_name("o4-mini"), "o4 mini");
+    assert_eq!(view::display_model_name("o1-preview"), "o1 preview");
+    assert_eq!(view::display_model_name("gpt-5.4-mini"), "GPT-5.4 mini");
+    assert_eq!(view::display_model_name("gpt-5.3-codex"), "GPT-5.3 Codex");
+    assert_eq!(view::display_model_name("gpt-4o-mini"), "GPT-4o mini");
+    assert_eq!(view::display_model_name("claude-sonnet-5-5"), "Sonnet 5.5");
+
+    let fenced = "Fix this panic:\n```rust\nfn main() { panic!(); }\n```\nPlease check tests.";
+    let preview = view::strip_code_fences_for_preview(fenced);
+    assert!(!preview.contains("```"), "preview must strip raw code fence markers: {preview}");
+    assert!(preview.contains("Fix this panic:"));
+    assert!(preview.contains("fn main()"));
 }
