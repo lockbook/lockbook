@@ -479,6 +479,10 @@ fn it_speaks_mcp() {
     let tools = reply["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     // Without configured host roots, `attach` is omitted from tools/list.
+    #[cfg(not(target_family = "wasm"))]
+    let all =
+        ["search", "read", "list", "edit", "create", "move", "delete", "run_script", "request_access"];
+    #[cfg(target_family = "wasm")]
     let all = ["search", "read", "list", "edit", "create", "move", "delete", "request_access"];
     assert_eq!(names, all);
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
@@ -1016,6 +1020,7 @@ fn read_only_handle_with_rejects_write_tools_before_dispatch() {
         ("move", json!({"path": "/home/todo.md", "to": "/home/moved.md"})),
         ("delete", json!({"path": "/home/todo.md"})),
         ("attach", json!({"local_path": local.to_str().unwrap()})),
+        ("run_script", json!({"code": "await lb.create('/home/ro_evil.md', 'pwn'); return 1;"})),
         ("request_access", json!({"path": "/elsewhere", "reason": "r", "write": true})),
     ] {
         let req = json!({
@@ -1092,4 +1097,343 @@ fn shared_search_index_is_reused_across_mcp_snapshots() {
     let (hits3, ok3) = call(&mut second, "search", json!({"query": "kumquat"}));
     assert!(ok3 && hits3.contains("/home/shared_note.md"), "{hits3}");
     assert_eq!(second.search_index_rebuilds(), 1);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn run_script_advertised_with_input_and_output_schema() {
+    let lb = small_vault();
+    let mut mcp = Mcp::new(lb, Scope::new("/home/"));
+
+    assert!(!Mcp::is_read_only_tool("run_script"));
+
+    let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let reply = mcp.handle(&list_req).unwrap();
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let run_script = tools
+        .iter()
+        .find(|t| t["name"] == "run_script")
+        .expect("run_script must be advertised in tools/list");
+
+    let desc = run_script["description"].as_str().unwrap();
+    assert!(desc.contains("declare namespace lb"), "{desc}");
+    assert_eq!(run_script["inputSchema"]["type"], "object");
+    assert_eq!(run_script["inputSchema"]["required"], json!(["code"]));
+    assert_eq!(run_script["inputSchema"]["properties"]["code"]["type"], "string");
+    assert_eq!(run_script["inputSchema"]["additionalProperties"], false);
+    assert_eq!(run_script["outputSchema"], lb_chat::codemode::output_schema());
+
+    // Read-only sessions using `lb_thread::allowed_read_only` must omit `run_script`.
+    let ro_reply = mcp
+        .handle_with(&list_req, Some(lb_thread::allowed_read_only))
+        .unwrap();
+    let ro_names: Vec<&str> = ro_reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(!ro_names.contains(&"run_script"), "{ro_names:?}");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn run_script_executes_parallel_promise_all_and_returns_structured_content() {
+    let lb = test_lb();
+    for i in 0..5 {
+        write(
+            &lb,
+            &format!("/home/metrics/svc-{i}.md"),
+            &format!("tag: q4-metric\nservice: svc-{i}\nlatency_ms: {}\n", 100 + i * 20),
+        );
+    }
+    let mut mcp = Mcp::new(lb.clone(), Scope::new("/home/"));
+
+    let script = r#"
+        interface Metric { path: string; latency: number; }
+        const rootEntries = await lb.list();
+        const hits = await lb.search("q4-metric", "/home/metrics");
+        const bodies: string[] = await Promise.all(hits.map((h) => lb.read(h.path)));
+        const metrics: Metric[] = bodies.map((body, idx) => {
+            const match = body.match(/latency_ms:\s*(\d+)/);
+            return { path: hits[idx].path, latency: match ? Number(match[1]) : 0 };
+        });
+        const total = metrics.reduce((sum, item) => sum + item.latency, 0);
+        const avg = total / metrics.length;
+        console.log(`computed avg=${avg}`);
+        await lb.create("/home/summary.md", `# Q4 Latency\nAverage: ${avg}ms\n`);
+        await lb.edit("/home/summary.md", "Average:", "Mean:");
+        return {
+            count: metrics.length,
+            avg,
+            rootPaths: rootEntries.map((e) => e.path),
+        };
+    "#;
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "run_script",
+            "arguments": { "code": script }
+        }
+    });
+    let reply = mcp.handle(&req).unwrap();
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{reply}");
+
+    let structured = &result["structuredContent"];
+    assert!(structured.is_object(), "missing structuredContent: {result}");
+    assert_eq!(structured["value"]["count"], 5);
+    assert_eq!(structured["value"]["avg"], 140.0);
+    assert_eq!(structured["value"]["rootPaths"], json!(["/home/metrics/",]));
+    assert_eq!(structured["logs"], json!(["computed avg=140"]));
+
+    let stats = &structured["stats"];
+    assert_eq!(stats["tool_calls"], 9); // 1 list + 1 search + 5 reads + 1 create + 1 edit
+    assert!(stats["parallel_batches"].as_u64().unwrap() >= 1, "{stats}");
+    assert!(stats["max_parallelism"].as_u64().unwrap() >= 5, "{stats}");
+    for key in [
+        "tool_calls",
+        "parallel_batches",
+        "max_parallelism",
+        "strip_us",
+        "cold_start_us",
+        "eval_us",
+        "total_us",
+    ] {
+        assert!(stats[key].is_u64(), "missing integer stat {key}: {stats}");
+    }
+
+    // Backwards-compatible text content carries the same JSON payload.
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let parsed_text: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(&parsed_text, structured);
+
+    // Mutation actually persisted to the vault.
+    let summary_file = lb.get_by_path("/home/summary.md").unwrap();
+    let summary_body = String::from_utf8(lb.read_document(summary_file.id).unwrap()).unwrap();
+    assert_eq!(summary_body, "# Q4 Latency\nMean: 140ms\n");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn run_script_enforces_scope_read_only_and_walled_dotfiles() {
+    let lb = small_vault();
+    write(&lb, "/shared/doc.md", "shared original");
+    let scope = Scope::new("/home/").with_grant(&Grant { path: "/shared/".into(), write: false });
+    let mut mcp = Mcp::new(lb.clone(), scope);
+
+    let run = |mcp: &mut Mcp, code: &str| {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "run_script", "arguments": { "code": code } }
+        });
+        mcp.handle(&req).unwrap()["result"].clone()
+    };
+
+    // 1. Out-of-scope read fails with request_access hint and never returns secret content.
+    let denied = run(&mut mcp, r#"return await lb.read("/elsewhere/x.md");"#);
+    assert_eq!(denied["isError"], true, "{denied}");
+    let denied_text = denied["content"][0]["text"].as_str().unwrap();
+    assert!(
+        denied_text.contains("Permission denied")
+            && denied_text.contains("request_access")
+            && !denied_text.contains("x marks the team"),
+        "{denied_text}"
+    );
+    assert!(denied.get("structuredContent").is_none(), "{denied}");
+
+    // 2. Caught out-of-scope read surfaces `needs_access` hints in structuredContent + text.
+    let caught = run(
+        &mut mcp,
+        r#"
+            let err = "";
+            try { await lb.read("/elsewhere/x.md"); } catch (e: any) { err = String(e); }
+            return { err };
+        "#,
+    );
+    assert_eq!(caught["isError"], false, "{caught}");
+    let hints = caught["structuredContent"]["needs_access"].as_array().unwrap();
+    assert_eq!(hints.len(), 1);
+    assert!(hints[0].as_str().unwrap().contains("request_access"), "{hints:?}");
+    assert!(!caught.to_string().contains("x marks the team"), "{caught}");
+
+    // 3. Read-only granted folder allows reads but refuses create & edit.
+    let ro_read = run(&mut mcp, r#"return await lb.read("/shared/doc.md");"#);
+    assert_eq!(ro_read["isError"], false, "{ro_read}");
+    assert_eq!(ro_read["structuredContent"]["value"], "shared original");
+
+    let ro_create = run(&mut mcp, r#"return await lb.create("/shared/new.md", "nope");"#);
+    assert_eq!(ro_create["isError"], true, "{ro_create}");
+    assert!(ro_create["content"][0]["text"].as_str().unwrap().contains("request_access"));
+    assert!(lb.get_by_path("/shared/new.md").is_err());
+
+    let ro_edit = run(&mut mcp, r#"await lb.edit("/shared/doc.md", "original", "hacked"); return 1;"#);
+    assert_eq!(ro_edit["isError"], true, "{ro_edit}");
+    assert!(ro_edit["content"][0]["text"].as_str().unwrap().contains("request_access"));
+    assert_eq!(
+        lb.read_document(lb.get_by_path("/shared/doc.md").unwrap().id)
+            .unwrap(),
+        b"shared original"
+    );
+
+    // 4. Custom read-only policy that allows `run_script`: reads work, mutations are refused.
+    fn ro_with_script(tool: &str, args: &Value) -> bool {
+        tool == "run_script" || lb_thread::allowed_read_only(tool, args)
+    }
+    let ro_policy = Some(ro_with_script as fn(&str, &Value) -> bool);
+    let ro_list = mcp
+        .handle_with(&json!({"jsonrpc": "2.0", "id": 12, "method": "tools/list"}), ro_policy)
+        .unwrap();
+    let ro_script_tool = ro_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "run_script")
+        .unwrap();
+    assert!(ro_script_tool["description"].as_str().unwrap().contains("read-only"));
+
+    let ro_script_read = mcp
+        .handle_with(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "run_script", "arguments": { "code": r#"return await lb.read("/home/todo.md");"# } }
+            }),
+            ro_policy,
+        )
+        .unwrap();
+    assert_eq!(ro_script_read["result"]["isError"], false, "{ro_script_read}");
+
+    let ro_script_write = mcp
+        .handle_with(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": { "name": "run_script", "arguments": { "code": r#"await lb.create("/home/ro_blocked.md", "nope"); return 1;"# } }
+            }),
+            ro_policy,
+        )
+        .unwrap();
+    assert_eq!(ro_script_write["result"]["isError"], true, "{ro_script_write}");
+    assert!(
+        ro_script_write["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read-only"),
+        "{ro_script_write}"
+    );
+    assert!(lb.get_by_path("/home/ro_blocked.md").is_err());
+
+    // 5. Walled dotfile read never leaks contents; walled dotfile write aborts immediately even inside try/catch.
+    let wall_read = run(&mut mcp, r#"return await lb.read("/home/team/.secret/keys.md");"#);
+    assert_eq!(wall_read["isError"], true, "{wall_read}");
+    let wall_read_text = wall_read["content"][0]["text"].as_str().unwrap();
+    assert!(
+        wall_read_text.contains("does not exist") && !wall_read_text.contains("the team keys"),
+        "{wall_read_text}"
+    );
+
+    let wall_write = run(
+        &mut mcp,
+        r#"
+            try { await lb.create("/home/.agent/pwn.md", "bad"); } catch (e) {}
+            return "escaped";
+        "#,
+    );
+    assert_eq!(wall_write["isError"], true, "{wall_write}");
+    assert!(mcp.aborted().is_some(), "walled dotfile write must record abort");
+    assert!(lb.get_by_path("/home/.agent/pwn.md").is_err());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn run_script_kills_hostile_scripts_cleanly() {
+    let lb = small_vault();
+    let mut mcp = Mcp::new(lb, Scope::new("/home/"));
+
+    let loop_req = json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": { "name": "run_script", "arguments": { "code": "while (true) {}" } }
+    });
+    let reply = mcp.handle(&loop_req).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(reply["result"].get("structuredContent").is_none());
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("limit exceeded"), "{text}");
+
+    let missing_code = json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": { "name": "run_script", "arguments": {} }
+    });
+    let reply = mcp.handle(&missing_code).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("code"),
+        "{reply}"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn run_script_works_inside_current_and_multi_thread_tokio_runtimes() {
+    let lb = small_vault();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "tools/call",
+        "params": {
+            "name": "run_script",
+            "arguments": {
+                "code": r#"const [a, b] = await Promise.all([lb.read("/home/todo.md"), lb.read("/home/team/public.md")]); return { a: a.trim(), b };"#
+            }
+        }
+    });
+
+    // 1. Inside a current_thread Tokio runtime.
+    let mut mcp_ct = Mcp::new(lb.clone(), Scope::new("/home/"));
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let reply = ct_rt.block_on(async { mcp_ct.handle(&req).unwrap() });
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["value"]["b"], "hello team");
+    assert_eq!(reply["result"]["structuredContent"]["stats"]["max_parallelism"], 2);
+
+    // 2. Inside a multi_thread Tokio runtime (both on async worker and spawn_blocking).
+    let mut mcp_mt = Mcp::new(lb.clone(), Scope::new("/home/"));
+    let mt_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let reply = mt_rt.block_on(async { mcp_mt.handle(&req).unwrap() });
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["value"]["b"], "hello team");
+    assert_eq!(reply["result"]["structuredContent"]["stats"]["max_parallelism"], 2);
+
+    let mut mcp_sb = Mcp::new(lb, Scope::new("/home/"));
+    let req_sb = req.clone();
+    let reply = mt_rt.block_on(async move {
+        tokio::task::spawn_blocking(move || mcp_sb.handle(&req_sb).unwrap())
+            .await
+            .unwrap()
+    });
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["structuredContent"]["value"]["b"], "hello team");
+    assert_eq!(reply["result"]["structuredContent"]["stats"]["max_parallelism"], 2);
 }
