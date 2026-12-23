@@ -4,7 +4,7 @@
 //! developer instructions (never `system`), flat function tool definitions,
 //! image/PDF tool result parts, and transparent OAuth 401 refresh-and-retry.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -150,21 +150,20 @@ pub(crate) fn body(provider: &Provider, req: &Request) -> Value {
         "store": false,
     });
 
-    if !req.tools.is_empty() {
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                })
+    let mut tools: Vec<Value> = req
+        .tools
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
             })
-            .collect();
-        body["tools"] = Value::Array(tools);
-    }
+        })
+        .collect();
+    tools.push(json!({ "type": "web_search" }));
+    body["tools"] = Value::Array(tools);
 
     if reasons(provider, req) {
         let mut reasoning = json!({ "summary": "auto" });
@@ -199,6 +198,8 @@ struct StreamEvent {
     arguments: Option<String>,
     #[serde(default)]
     item: Option<Value>,
+    #[serde(default)]
+    annotation: Option<Value>,
     #[serde(default)]
     response: Option<Value>,
     #[serde(default)]
@@ -260,6 +261,8 @@ pub async fn complete(
 
     let mut out = Completion::default();
     let mut calls: BTreeMap<usize, PendingCall> = BTreeMap::new();
+    let mut pending_searches: BTreeMap<usize, Value> = BTreeMap::new();
+    let mut citations: Vec<(String, String)> = Vec::new();
     let mut item_to_index: HashMap<String, usize> = HashMap::new();
     let mut reasoning_items: Vec<Value> = Vec::new();
     let mut thinking_key: Option<(usize, usize)> = None;
@@ -283,30 +286,56 @@ pub async fn complete(
             match event.kind.as_str() {
                 "response.output_item.added" => {
                     let Some(item) = event.item else { continue };
-                    let idx = event
-                        .output_index
-                        .unwrap_or_else(|| calls.keys().next_back().map_or(0, |k| k + 1));
+                    let idx = event.output_index.unwrap_or_else(|| {
+                        calls
+                            .keys()
+                            .chain(pending_searches.keys())
+                            .max()
+                            .map_or(0, |k| k + 1)
+                    });
                     if let Some(item_id) = item.get("id").and_then(Value::as_str) {
                         item_to_index.insert(item_id.to_string(), idx);
                     }
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let call_id = item
-                            .get("call_id")
-                            .or_else(|| item.get("id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let arguments = item
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        calls.insert(idx, PendingCall { call_id, name, arguments });
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("function_call") => {
+                            let call_id = item
+                                .get("call_id")
+                                .or_else(|| item.get("id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let name = item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let arguments = item
+                                .get("arguments")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            calls.insert(idx, PendingCall { call_id, name, arguments });
+                        }
+                        Some("web_search_call") => {
+                            pending_searches.insert(idx, item);
+                        }
+                        _ => {}
+                    }
+                }
+                "response.web_search_call.in_progress"
+                | "response.web_search_call.searching"
+                | "response.web_search_call.completed" => {
+                    let idx = resolve_index(&event, &item_to_index);
+                    let status = event.kind.rsplit('.').next().unwrap_or("completed");
+                    let entry = pending_searches.entry(idx).or_insert_with(|| {
+                        let mut obj = json!({ "type": "web_search_call", "status": status });
+                        if let Some(id) = event.item_id.as_deref() {
+                            obj["id"] = json!(id);
+                        }
+                        obj
+                    });
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("status".into(), json!(status));
                     }
                 }
                 "response.output_text.delta" => {
@@ -319,6 +348,11 @@ pub async fn complete(
                         streamed_text = true;
                         out.text.push_str(text);
                         let _ = deltas.send(Piece::Text(text.to_string()));
+                    }
+                }
+                "response.output_text.annotation.added" => {
+                    if let Some(ann) = event.annotation.as_ref() {
+                        collect_citation(ann, &mut citations);
                     }
                 }
                 "response.reasoning_summary_text.delta" => {
@@ -374,7 +408,13 @@ pub async fn complete(
                                 .or(item_id_from_item.as_deref())
                                 .and_then(|id| item_to_index.get(id).copied())
                         })
-                        .unwrap_or_else(|| calls.keys().next_back().map_or(0, |k| k + 1));
+                        .unwrap_or_else(|| {
+                            calls
+                                .keys()
+                                .chain(pending_searches.keys())
+                                .max()
+                                .map_or(0, |k| k + 1)
+                        });
                     let Some(item) = event.item else { continue };
                     if let Some(item_id) = item_id_from_item {
                         item_to_index.insert(item_id, idx);
@@ -382,10 +422,11 @@ pub async fn complete(
                     ingest_done_item(
                         &item,
                         idx,
-                        provider,
                         streamed_text,
                         &mut out,
                         &mut calls,
+                        &mut pending_searches,
+                        &mut citations,
                         &mut reasoning_items,
                         deltas,
                     );
@@ -403,16 +444,17 @@ pub async fn complete(
                             out.cut = Some(INCOMPLETE);
                         }
                         // Fallback if server only included items inside `response.output`.
-                        if calls.is_empty() && out.text.is_empty() {
+                        if calls.is_empty() && out.text.is_empty() && pending_searches.is_empty() {
                             if let Some(items) = response.get("output").and_then(Value::as_array) {
                                 for (idx, item) in items.iter().enumerate() {
                                     ingest_done_item(
                                         item,
                                         idx,
-                                        provider,
                                         streamed_text,
                                         &mut out,
                                         &mut calls,
+                                        &mut pending_searches,
+                                        &mut citations,
                                         &mut reasoning_items,
                                         deltas,
                                     );
@@ -420,6 +462,7 @@ pub async fn complete(
                             }
                         }
                     }
+                    out.served = finalize_served(pending_searches, &citations, provider);
                     out.calls = finalize_calls(
                         calls,
                         reasoning_items,
@@ -464,8 +507,9 @@ fn resolve_index(event: &StreamEvent, item_to_index: &HashMap<String, usize>) ->
 
 #[allow(clippy::too_many_arguments)]
 fn ingest_done_item(
-    item: &Value, idx: usize, provider: &Provider, streamed_text: bool, out: &mut Completion,
-    calls: &mut BTreeMap<usize, PendingCall>, reasoning_items: &mut Vec<Value>,
+    item: &Value, idx: usize, streamed_text: bool, out: &mut Completion,
+    calls: &mut BTreeMap<usize, PendingCall>, pending_searches: &mut BTreeMap<usize, Value>,
+    citations: &mut Vec<(String, String)>, reasoning_items: &mut Vec<Value>,
     deltas: &UnboundedSender<Piece>,
 ) {
     match item.get("type").and_then(Value::as_str) {
@@ -506,11 +550,18 @@ fn ingest_done_item(
             };
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
-                    Some("output_text") if !streamed_text => {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                out.text.push_str(text);
-                                let _ = deltas.send(Piece::Text(text.to_string()));
+                    Some("output_text") => {
+                        if let Some(anns) = part.get("annotations").and_then(Value::as_array) {
+                            for ann in anns {
+                                collect_citation(ann, citations);
+                            }
+                        }
+                        if !streamed_text {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                if !text.is_empty() {
+                                    out.text.push_str(text);
+                                    let _ = deltas.send(Piece::Text(text.to_string()));
+                                }
                             }
                         }
                     }
@@ -552,36 +603,110 @@ fn ingest_done_item(
             }
         }
         Some("web_search_call") => {
-            let query = item
-                .get("action")
-                .and_then(|a| a.get("query"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let sources = item
-                .get("action")
-                .and_then(|a| a.get("sources"))
-                .and_then(Value::as_array);
-            let result: String = sources
-                .into_iter()
-                .flatten()
-                .filter_map(|s| {
-                    let url = s.get("url").and_then(Value::as_str)?;
-                    let title = s.get("title").and_then(Value::as_str).unwrap_or_default();
-                    Some(link(title, url))
-                })
-                .collect();
-            out.served.push(Served {
-                name: "web_search".into(),
-                args: json!({ "query": query }),
-                result,
-                echo: Some(Echo {
-                    provider: provider.name.clone(),
-                    content: json!({ "served": item }),
-                }),
-            });
+            pending_searches.insert(idx, item.clone());
         }
         _ => {}
     }
+}
+
+fn collect_citation(ann: &Value, citations: &mut Vec<(String, String)>) {
+    if ann.get("type").and_then(Value::as_str) != Some("url_citation") {
+        return;
+    }
+    let Some(url) = ann
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+    else {
+        return;
+    };
+    if citations.iter().any(|(_, existing)| existing == url) {
+        return;
+    }
+    let title = ann
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    citations.push((title, url.to_string()));
+}
+
+fn served_web_search(item: Value, provider: &Provider) -> Served {
+    let action = item.get("action");
+    let action_type = action.and_then(|a| a.get("type")).and_then(Value::as_str);
+    let query = action
+        .and_then(|a| {
+            a.get("query")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    a.get("queries")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.iter().find_map(Value::as_str))
+                })
+                .or_else(|| a.get("pattern").and_then(Value::as_str))
+        })
+        .unwrap_or_default();
+    let url = action
+        .and_then(|a| a.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let args = if action_type == Some("open_page") && query.is_empty() && !url.is_empty() {
+        json!({ "url": url })
+    } else if !query.is_empty() {
+        json!({ "query": query })
+    } else if !url.is_empty() {
+        json!({ "url": url })
+    } else {
+        json!({ "query": "" })
+    };
+    let mut seen_urls: HashSet<&str> = HashSet::new();
+    let sources = action
+        .and_then(|a| a.get("sources"))
+        .and_then(Value::as_array);
+    let result: String = sources
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let url = s.get("url").and_then(Value::as_str)?;
+            if !seen_urls.insert(url) {
+                return None;
+            }
+            let title = s.get("title").and_then(Value::as_str).unwrap_or_default();
+            Some(link(title, url))
+        })
+        .collect();
+    Served {
+        name: "web_search".into(),
+        args,
+        result,
+        echo: Some(Echo {
+            provider: provider.name.clone(),
+            content: json!({ "served": item }),
+        }),
+    }
+}
+
+fn finalize_served(
+    searches: BTreeMap<usize, Value>, citations: &[(String, String)], provider: &Provider,
+) -> Vec<Served> {
+    let mut served: Vec<Served> = searches
+        .into_values()
+        .map(|item| served_web_search(item, provider))
+        .collect();
+    if !citations.is_empty() {
+        let cited: String = citations
+            .iter()
+            .map(|(title, url)| link(title, url))
+            .collect();
+        if let Some(last_empty) = served
+            .iter_mut()
+            .rev()
+            .find(|s| s.name == "web_search" && s.result.is_empty())
+        {
+            last_empty.result = cited;
+        }
+    }
+    served
 }
 
 fn incomplete_cut(response: &Value) -> Option<&'static str> {
@@ -704,7 +829,13 @@ mod tests {
         assert_eq!(sent["input"][4]["output"][2]["file_data"], "data:application/pdf;base64,BBBB");
         assert_eq!(sent["tools"][0]["type"], "function");
         assert_eq!(sent["tools"][0]["name"], "read");
+        assert_eq!(sent["tools"][1], json!({ "type": "web_search" }));
         assert_eq!(sent["reasoning"]["effort"], "high");
         assert_eq!(sent["include"], json!(["reasoning.encrypted_content"]));
+
+        // Even with no client function tools, OpenAI Responses advertises server-side web_search.
+        let bare = Request { turns: vec![Turn::User("latest news".into())], ..Default::default() };
+        let bare_sent = body(&provider(), &bare);
+        assert_eq!(bare_sent["tools"], json!([{ "type": "web_search" }]));
     }
 }

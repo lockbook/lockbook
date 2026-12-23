@@ -1341,3 +1341,418 @@ async fn provider_resolve_does_not_send_claude_model_to_chatgpt_and_drops_revoke
     );
     assert!(!chatgpt::is_signed_in(&dir2.0));
 }
+
+#[tokio::test]
+async fn openai_wire_streams_server_side_web_search_calls_and_citations() {
+    let server = StubServer::start(|req, idx| {
+        assert_eq!(req.path, "/v1/responses");
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert!(
+            tools.contains(&json!({ "type": "web_search" })),
+            "expected built-in web_search tool in body[tools]: {tools:?}"
+        );
+        assert!(
+            tools.iter().any(|t| t["type"] == "function" && t["name"] == "read"),
+            "expected client function tools alongside server-side web_search"
+        );
+
+        if idx == 0 {
+            // Round 1: two web_search_calls — first with action.sources, second without
+            // action.sources (filled from output_text url_citation annotations) — plus
+            // in_progress/searching/completed lifecycle SSE events.
+            StubResponse::sse(
+                &[
+                    json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {
+                            "id": "ws_1",
+                            "type": "web_search_call",
+                            "status": "in_progress"
+                        }
+                    }),
+                    json!({
+                        "type": "response.web_search_call.in_progress",
+                        "output_index": 0,
+                        "item_id": "ws_1"
+                    }),
+                    json!({
+                        "type": "response.web_search_call.searching",
+                        "output_index": 0,
+                        "item_id": "ws_1"
+                    }),
+                    json!({
+                        "type": "response.web_search_call.completed",
+                        "output_index": 0,
+                        "item_id": "ws_1"
+                    }),
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {
+                            "id": "ws_1",
+                            "type": "web_search_call",
+                            "status": "completed",
+                            "action": {
+                                "type": "search",
+                                "query": "rust 1.98 release notes",
+                                "sources": [
+                                    { "type": "url", "title": "Rust Blog", "url": "https://blog.rust-lang.org/1.98" },
+                                    { "type": "url", "title": "Rust Blog dup", "url": "https://blog.rust-lang.org/1.98" }
+                                ]
+                            }
+                        }
+                    }),
+                    json!({
+                        "type": "response.output_item.added",
+                        "output_index": 1,
+                        "item": {
+                            "id": "ws_2",
+                            "type": "web_search_call",
+                            "status": "in_progress"
+                        }
+                    }),
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 1,
+                        "item": {
+                            "id": "ws_2",
+                            "type": "web_search_call",
+                            "status": "completed",
+                            "action": {
+                                "type": "search",
+                                "queries": ["boa_engine pure rust"]
+                            }
+                        }
+                    }),
+                    json!({
+                        "type": "response.output_text.delta",
+                        "output_index": 2,
+                        "delta": "Rust 1.98 and Boa are live."
+                    }),
+                    json!({
+                        "type": "response.output_text.annotation.added",
+                        "output_index": 2,
+                        "annotation": {
+                            "type": "url_citation",
+                            "title": "Boa Engine",
+                            "url": "https://boajs.dev/",
+                            "start_index": 14,
+                            "end_index": 17
+                        }
+                    }),
+                    json!({
+                        "type": "response.output_item.done",
+                        "output_index": 2,
+                        "item": {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{
+                                "type": "output_text",
+                                "text": "Rust 1.98 and Boa are live.",
+                                "annotations": [
+                                    {
+                                        "type": "url_citation",
+                                        "title": "Boa Engine",
+                                        "url": "https://boajs.dev/"
+                                    },
+                                    {
+                                        "type": "url_citation",
+                                        "title": "Boa GitHub",
+                                        "url": "https://github.com/boa-dev/boa"
+                                    }
+                                ]
+                            }]
+                        }
+                    }),
+                    json!({
+                        "type": "response.completed",
+                        "response": { "status": "completed" }
+                    }),
+                ],
+                Some(23),
+            )
+        } else {
+            // Round 2: verify echoed served web_search_call items go back in input without
+            // synthetic function_call_output entries.
+            let input = body["input"].as_array().unwrap();
+            assert!(
+                input.iter().any(|i| i["type"] == "web_search_call" && i["id"] == "ws_1"),
+                "expected echoed web_search_call in input: {input:?}"
+            );
+            assert!(
+                !input.iter().any(|i| i["type"] == "function_call_output"),
+                "served web_search_call must not emit synthetic function_call_output: {input:?}"
+            );
+            StubResponse::sse(
+                &[
+                    json!({ "type": "response.output_text.delta", "delta": "Follow-up ok." }),
+                    json!({ "type": "response.completed", "response": { "status": "completed" } }),
+                ],
+                None,
+            )
+        }
+    })
+    .await;
+
+    let provider = Provider {
+        name: chatgpt::PROVIDER_NAME.into(),
+        base_url: format!("{}/v1", server.base_url),
+        api_key: Some("tok".into()),
+        model: "gpt-5.4".into(),
+        effort: None,
+        listed: None,
+    };
+
+    let read_tool = ToolSchema {
+        name: "read".into(),
+        description: "Read a note".into(),
+        parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+    };
+
+    let mut req = Request {
+        system: "Be concise.".into(),
+        turns: vec![Turn::User("Check Rust 1.98 and Boa".into())],
+        tools: vec![read_tool],
+        effort: None,
+    };
+
+    let (tx, _) = unbounded_channel();
+    let client = test_client();
+    let r1 = openai::complete(&client, &provider, &req, &tx)
+        .await
+        .unwrap();
+
+    assert_eq!(r1.text, "Rust 1.98 and Boa are live.");
+    assert_eq!(r1.served.len(), 2, "expected 2 served web_search items: {:?}", r1.served);
+    assert_eq!(r1.served[0].name, "web_search");
+    assert_eq!(r1.served[0].args, json!({ "query": "rust 1.98 release notes" }));
+    assert_eq!(r1.served[0].result, "- [Rust Blog](https://blog.rust-lang.org/1.98)\n");
+    assert!(r1.served[0].echo.is_some());
+
+    assert_eq!(r1.served[1].name, "web_search");
+    assert_eq!(r1.served[1].args, json!({ "query": "boa_engine pure rust" }));
+    assert_eq!(
+        r1.served[1].result,
+        "- [Boa Engine](https://boajs.dev/)\n- [Boa GitHub](https://github.com/boa-dev/boa)\n"
+    );
+
+    // Echo served call back on round 2.
+    req.turns.push(Turn::Assistant {
+        text: String::new(),
+        calls: vec![Call {
+            id: "served_1".into(),
+            name: r1.served[0].name.clone(),
+            args: r1.served[0].args.clone(),
+            echo: r1.served[0].echo.clone(),
+        }],
+    });
+    req.turns.push(Turn::ToolResults(vec![ToolResult {
+        id: "served_1".into(),
+        text: r1.served[0].result.clone(),
+        ok: true,
+        media: vec![],
+    }]));
+    req.turns.push(Turn::Assistant { text: r1.text.clone(), calls: vec![] });
+    req.turns.push(Turn::User("Thanks".into()));
+
+    let r2 = openai::complete(&client, &provider, &req, &tx)
+        .await
+        .unwrap();
+    assert_eq!(r2.text, "Follow-up ok.");
+}
+
+#[tokio::test]
+async fn driver_host_on_openai_uses_server_web_search_and_emits_trace_rows() {
+    use lb_chat::{ToolOutcome, Tools};
+    use lb_rs::model::thread::{Body, Detail, Item, Line, Outcome};
+    use lb_thread::{Command, Event};
+
+    struct VaultStub;
+    impl Tools for VaultStub {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            ["read", "list", "search", "create", "edit", "move", "delete", "request_access"]
+                .into_iter()
+                .map(|name| ToolSchema {
+                    name: name.into(),
+                    description: format!("{name} tool"),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                })
+                .collect()
+        }
+
+        fn call(&mut self, _call: &Call) -> ToolOutcome {
+            ToolOutcome::ok("ok")
+        }
+    }
+
+    let dir = TempDir::new("driver-openai-websearch");
+    let server = StubServer::start(|req, _| match req.path.as_str() {
+        "/v1/models" => StubResponse::json(
+            "200 OK",
+            json!({
+                "models": [{ "slug": "gpt-5.4", "visibility": "list", "context_window": 272000 }]
+            }),
+        ),
+        "/v1/responses" => StubResponse::sse(
+            &[
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {
+                        "id": "ws_host_1",
+                        "type": "web_search_call",
+                        "status": "in_progress"
+                    }
+                }),
+                json!({
+                    "type": "response.web_search_call.searching",
+                    "output_index": 0,
+                    "item_id": "ws_host_1"
+                }),
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "id": "ws_host_1",
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {
+                            "type": "search",
+                            "query": "lockbook encrypted notes",
+                            "sources": [
+                                { "type": "url", "title": "Lockbook", "url": "https://lockbook.net" }
+                            ]
+                        }
+                    }
+                }),
+                json!({
+                    "type": "response.output_text.delta",
+                    "output_index": 1,
+                    "delta": "Lockbook is a private, encrypted note-taking app."
+                }),
+                json!({
+                    "type": "response.completed",
+                    "response": { "status": "completed" }
+                }),
+            ],
+            None,
+        ),
+        other => panic!("unexpected path: {other}"),
+    })
+    .await;
+
+    let creds = Credentials {
+        client_id: "oaiapp_host".into(),
+        ext_agent_host_id: "urn:uuid:88888888-8888-8888-8888-888888888888".into(),
+        access_token: "at-host".into(),
+        refresh_token: Some("rt-host".into()),
+        id_token: None,
+        expires_at: chrono::Utc::now().timestamp() + 3600,
+        email: None,
+        account_name: None,
+        account_id: None,
+        plan_type: None,
+        scope: Some(chatgpt::SCOPES.into()),
+        auth_base: Some(server.base_url.clone()),
+        api_base: Some(format!("{}/v1", server.base_url)),
+    };
+    chatgpt::save_credentials(&dir.0, &creds).unwrap();
+
+    let dir_path = dir.0.clone();
+    let (events, host_res) = tokio::task::spawn_blocking(move || {
+        let lb = offline_lb_at(&dir_path);
+        let thread = lb.create_at_path("/home/search.thread").unwrap();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+
+        cmd_tx
+            .send(Command::Send {
+                prompt: "What is Lockbook?".into(),
+                model: Some("gpt-5.4".into()),
+                effort: None,
+                service_tier: None,
+                permission_mode: None,
+            })
+            .unwrap();
+        cmd_tx.send(Command::Settle).unwrap();
+
+        let res =
+            lb_chat::host(&lb, thread.id, "test-device", Box::new(VaultStub), cmd_rx, move |ev| {
+                sink.lock().unwrap().push(ev);
+            });
+        let collected = events.lock().unwrap().clone();
+        (collected, res)
+    })
+    .await
+    .unwrap();
+
+    host_res.unwrap();
+
+    // Inspect the exact `/v1/responses` payload sent by the driver.
+    let response_reqs: Vec<Value> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1/responses")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(response_reqs.len(), 1);
+    let tools = response_reqs[0]["tools"].as_array().unwrap();
+    assert!(
+        tools.contains(&json!({ "type": "web_search" })),
+        "OpenAI Responses request must include built-in server-side web_search: {tools:?}"
+    );
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t["type"] == "function" && t["name"] == "web_search"),
+        "driver must NOT advertise redundant client-side web_search function on OpenAI Responses: {tools:?}"
+    );
+    for expected in ["read", "list", "search", "create", "edit", "move", "delete", "request_access", "fetch"] {
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["type"] == "function" && t["name"] == expected),
+            "expected client tool {expected:?} alongside server-side web_search: {tools:?}"
+        );
+    }
+
+    // Verify crisp Item::Call (served: true) and Item::Result trace rows emitted by driver.
+    let mut saw_call = false;
+    let mut saw_result = false;
+    let mut saw_done = false;
+    let mut call_id = String::new();
+    for ev in &events {
+        if let Event::Line(Line { body, .. }) = ev {
+            match body {
+                Body::Item {
+                    item: Item::Call { call, name, title, served, .. },
+                    ..
+                } if name == "web_search" => {
+                    assert!(*served, "server-side web_search must have served: true");
+                    assert_eq!(title, "lockbook encrypted notes");
+                    call_id = call.clone();
+                    saw_call = true;
+                }
+                Body::Item {
+                    item: Item::Result { call, ok, detail: Detail::Text { text, .. } },
+                    ..
+                } if *call == call_id => {
+                    assert!(*ok);
+                    assert_eq!(text, "- [Lockbook](https://lockbook.net)\n");
+                    saw_result = true;
+                }
+                Body::End { outcome: Outcome::Done, .. } => {
+                    saw_done = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_call, "expected Item::Call trace row for web_search_call");
+    assert!(saw_result, "expected Item::Result trace row with sources");
+    assert!(saw_done, "expected Outcome::Done");
+}
