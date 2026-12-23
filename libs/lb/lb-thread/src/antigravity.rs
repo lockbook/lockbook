@@ -1,12 +1,13 @@
 use crate::claude::{OUTPUT_MAX, PATCH_MAX, REPORT_MAX, TEXT_MAX, head, one_line, tail, title};
 use crate::harness::{
-    Approval, Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, Turned,
+    Approval, Frame, Lifecycle, Model, Picture, Session, Shot, Spawn, Stream, TaskBegan, TaskEnded,
+    Turned,
 };
 use crate::host::refusal;
 use crate::process::Process;
 use crate::render::DECLINED;
 use crate::{Asked, Error, HttpMcp, Serve, TOOLS, allowed_read_only};
-use lb_rs::model::thread::{Detail, Item};
+use lb_rs::model::thread::{Detail, Item, TaskKind, TaskStatus};
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -775,7 +776,13 @@ impl Machine {
         }
         let Some(update) = params.get("update") else { return };
         let frames = self.import.update(update);
-        self.ready.extend(frames);
+        if frames.is_empty() && self.active.is_none() {
+            // Unsolicited session updates while idle still indicate live ACP activity (e.g.
+            // subagent/task progress) and should reset the host idle countdown.
+            self.ready.push_back(Frame::Other);
+        } else {
+            self.ready.extend(frames);
+        }
     }
 }
 
@@ -954,6 +961,7 @@ struct Import {
     writing: Option<WritingBlock>,
     calls: HashMap<String, ToolState>,
     declined: HashSet<String>,
+    tasks: HashMap<String, TrackedTask>,
     plans: usize,
     shots: Vec<Shot>,
 }
@@ -966,7 +974,16 @@ struct WritingBlock {
 struct ToolState {
     raw_name: String,
     command: Option<String>,
+    title: String,
+    input: Value,
     done: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedTask {
+    call: Option<String>,
+    runs: TaskKind,
+    recurring: bool,
 }
 
 impl Import {
@@ -1022,6 +1039,24 @@ impl Import {
                 }
                 Vec::new()
             }
+            Some(kind @ ("task_started" | "subagent_started" | "background_task_started")) => {
+                self.task_started_update(kind, update)
+            }
+            Some(
+                kind @ ("task_notification"
+                | "task_completed"
+                | "task_ended"
+                | "task_failed"
+                | "task_stopped"
+                | "task_update"
+                | "subagent_completed"
+                | "subagent_ended"
+                | "subagent_failed"
+                | "subagent_stopped"
+                | "subagent_update"
+                | "background_task_update"),
+            ) => self.task_ended_update(kind, update),
+            Some("user_message_chunk" | "system_message") => self.system_message_update(update),
             _ => Vec::new(),
         }
     }
@@ -1067,20 +1102,35 @@ impl Import {
         if !self.calls.contains_key(id) {
             frames.extend(self.flush());
             let (item, command) = self.build_call(id, raw_name, update, input);
+            let call_title = tool_title(raw_name, input, command.as_deref(), update);
             self.calls.insert(
                 id.to_string(),
-                ToolState { raw_name: raw_name.to_string(), command, done: false },
+                ToolState {
+                    raw_name: raw_name.to_string(),
+                    command,
+                    title: call_title,
+                    input: input.clone(),
+                    done: false,
+                },
             );
             frames.push(Frame::Items(vec![(None, item)]));
-        } else if let Some(state) = self.calls.get_mut(id)
-            && state.command.as_deref().is_none_or(str::is_empty)
-            && let Some(cmd) = input
-                .get("CommandLine")
-                .or_else(|| input.get("command"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        {
-            state.command = Some(cmd.to_string());
+        } else if let Some(state) = self.calls.get_mut(id) {
+            if !input.is_null() && !input.as_object().is_some_and(serde_json::Map::is_empty) {
+                state.input = input.clone();
+            }
+            if state.command.as_deref().is_none_or(str::is_empty)
+                && let Some(cmd) = input
+                    .get("CommandLine")
+                    .or_else(|| input.get("command"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                state.command = Some(cmd.to_string());
+            }
+            if state.title.is_empty() {
+                state.title =
+                    tool_title(&state.raw_name, &state.input, state.command.as_deref(), update);
+            }
         }
 
         let status = update.get("status").and_then(Value::as_str);
@@ -1092,9 +1142,20 @@ impl Import {
             state.done = true;
             let raw_name = state.raw_name.clone();
             let command = state.command.clone();
+            let tool_title = state.title.clone();
+            let tool_input = state.input.clone();
             frames.extend(self.flush());
             let result = self.build_result(id, &raw_name, command.as_deref(), update);
+            let ok = matches!(&result, Item::Result { ok: true, .. });
             frames.push(Frame::Items(vec![(None, result)]));
+            frames.extend(self.track_tool_tasks(
+                id,
+                &raw_name,
+                &tool_title,
+                &tool_input,
+                update,
+                ok,
+            ));
         }
         frames
     }
@@ -1440,6 +1501,710 @@ impl Import {
             (None, Item::Result { call, ok: true, detail }),
         ]
     }
+
+    fn begin_task(
+        &mut self, task: String, call: Option<String>, runs: TaskKind, title: String,
+        recurring: bool,
+    ) -> Option<Frame> {
+        if task.is_empty() || self.tasks.contains_key(&task) {
+            return None;
+        }
+        self.tasks
+            .insert(task.clone(), TrackedTask { call: call.clone(), runs, recurring });
+        Some(Frame::TaskBegan(TaskBegan {
+            task,
+            call,
+            runs,
+            title: one_line(&title),
+            background: true,
+        }))
+    }
+
+    fn end_task(&mut self, task: &str, status: TaskStatus, summary: String) -> Option<Frame> {
+        let tracked = self.tasks.remove(task)?;
+        Some(Frame::TaskEnded(TaskEnded {
+            task: task.to_string(),
+            call: tracked.call,
+            status,
+            summary,
+            report: false,
+            output: None,
+        }))
+    }
+
+    fn end_tasks_matching(
+        &mut self, predicate: impl Fn(&str, &TrackedTask) -> bool, status: TaskStatus,
+    ) -> Vec<Frame> {
+        let mut ids: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|(id, tracked)| predicate(id, tracked))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|id| self.end_task(&id, status, String::new()))
+            .collect()
+    }
+
+    fn track_tool_tasks(
+        &mut self, id: &str, raw_name: &str, tool_title: &str, input: &Value, update: &Value,
+        ok: bool,
+    ) -> Vec<Frame> {
+        if !ok {
+            return Vec::new();
+        }
+        let raw_output = update.get("rawOutput");
+        let content = update
+            .get("content")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let content_text = extract_content_text(content);
+
+        match raw_name {
+            "invoke_subagent" => {
+                let Some(conv_id) = extract_subagent_id(raw_output, &content_text) else {
+                    return Vec::new();
+                };
+                let title = if tool_title.is_empty() {
+                    "Subagent".to_string()
+                } else {
+                    tool_title.to_string()
+                };
+                self.begin_task(conv_id, Some(id.to_string()), TaskKind::Agent, title, false)
+                    .into_iter()
+                    .collect()
+            }
+            "manage_subagents" => {
+                let action = input
+                    .get("Action")
+                    .or_else(|| input.get("action"))
+                    .and_then(Value::as_str);
+                match action {
+                    Some("kill") => {
+                        let ids = input
+                            .get("ConversationIds")
+                            .or_else(|| input.get("conversationIds"))
+                            .or_else(|| input.get("conversation_ids"))
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        ids.iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(|conv_id| {
+                                self.end_task(conv_id, TaskStatus::Stopped, String::new())
+                            })
+                            .collect()
+                    }
+                    Some("kill_all") => self.end_tasks_matching(
+                        |_, tracked| tracked.runs == TaskKind::Agent,
+                        TaskStatus::Stopped,
+                    ),
+                    Some("list") => self.reconcile_subagent_list(raw_output, &content_text),
+                    _ => Vec::new(),
+                }
+            }
+            "run_command" => {
+                let Some(task_id) = extract_command_task_id(raw_output, &content_text) else {
+                    return Vec::new();
+                };
+                let title = if tool_title.is_empty() {
+                    "Background command".to_string()
+                } else {
+                    tool_title.to_string()
+                };
+                self.begin_task(task_id, Some(id.to_string()), TaskKind::Command, title, false)
+                    .into_iter()
+                    .collect()
+            }
+            "schedule" => {
+                let Some(task_id) = extract_schedule_task_id(raw_output, &content_text) else {
+                    return Vec::new();
+                };
+                let recurring = input
+                    .get("CronExpression")
+                    .or_else(|| input.get("cronExpression"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|expr| !expr.trim().is_empty());
+                let title = if tool_title.is_empty() {
+                    if recurring { "Scheduled cron".into() } else { "Scheduled timer".into() }
+                } else {
+                    tool_title.to_string()
+                };
+                self.begin_task(task_id, Some(id.to_string()), TaskKind::Other, title, recurring)
+                    .into_iter()
+                    .collect()
+            }
+            "manage_task" => {
+                let action = input
+                    .get("Action")
+                    .or_else(|| input.get("action"))
+                    .and_then(Value::as_str);
+                let task_id = input
+                    .get("TaskId")
+                    .or_else(|| input.get("taskId"))
+                    .or_else(|| input.get("task_id"))
+                    .and_then(Value::as_str);
+                match action {
+                    Some("kill") => task_id
+                        .and_then(|tid| self.end_task(tid, TaskStatus::Stopped, String::new()))
+                        .into_iter()
+                        .collect(),
+                    Some("status") => {
+                        let Some(tid) = task_id else { return Vec::new() };
+                        if !self.tasks.contains_key(tid) {
+                            return Vec::new();
+                        }
+                        match infer_task_status_from_output(raw_output, &content_text) {
+                            Some(status) => {
+                                self.end_task(tid, status, String::new()).into_iter().collect()
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    Some("list") => self.reconcile_task_list(raw_output, &content_text),
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn reconcile_subagent_list(&mut self, raw_output: Option<&Value>, content_text: &str) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        let list = raw_output.and_then(|out| {
+            out.as_array()
+                .or_else(|| out.get("subagents").and_then(Value::as_array))
+                .or_else(|| out.get("items").and_then(Value::as_array))
+        });
+        if let Some(entries) = list {
+            let mut active = HashSet::new();
+            for entry in entries {
+                let Some(id) = extract_json_string(
+                    entry,
+                    &["conversationId", "conversation_id", "subagentId", "id"],
+                ) else {
+                    continue;
+                };
+                let state = entry
+                    .get("state")
+                    .or_else(|| entry.get("status"))
+                    .and_then(Value::as_str);
+                if let Some(status) = state.and_then(parse_terminal_status) {
+                    if let Some(frame) = self.end_task(&id, status, String::new()) {
+                        frames.push(frame);
+                    }
+                } else {
+                    active.insert(id);
+                }
+            }
+            frames.extend(self.end_tasks_matching(
+                |id, tracked| tracked.runs == TaskKind::Agent && !active.contains(id),
+                TaskStatus::Done,
+            ));
+            return frames;
+        }
+        let lower = combined_output_text(raw_output, content_text).to_ascii_lowercase();
+        if lower.contains("no active subagents")
+            || lower.contains("no running subagents")
+            || lower.contains("no direct subagents")
+            || lower.contains("no subagents")
+        {
+            frames.extend(self.end_tasks_matching(
+                |_, tracked| tracked.runs == TaskKind::Agent,
+                TaskStatus::Done,
+            ));
+        }
+        frames
+    }
+
+    fn reconcile_task_list(&mut self, raw_output: Option<&Value>, content_text: &str) -> Vec<Frame> {
+        let list = raw_output.and_then(|out| {
+            out.as_array()
+                .or_else(|| out.get("tasks").and_then(Value::as_array))
+                .or_else(|| out.get("items").and_then(Value::as_array))
+        });
+        if let Some(entries) = list {
+            if entries.is_empty() {
+                return self.end_tasks_matching(
+                    |_, tracked| tracked.runs != TaskKind::Agent,
+                    TaskStatus::Done,
+                );
+            }
+            return Vec::new();
+        }
+        let lower = combined_output_text(raw_output, content_text).to_ascii_lowercase();
+        if lower.contains("no running tasks")
+            || lower.contains("no active tasks")
+            || lower.contains("no background tasks")
+        {
+            return self.end_tasks_matching(
+                |_, tracked| tracked.runs != TaskKind::Agent,
+                TaskStatus::Done,
+            );
+        }
+        Vec::new()
+    }
+
+    fn task_started_update(&mut self, kind: &str, update: &Value) -> Vec<Frame> {
+        let Some(task_id) = extract_json_string(
+            update,
+            &["taskId", "task_id", "conversationId", "conversation_id", "subagentId", "id"],
+        ) else {
+            return Vec::new();
+        };
+        let runs = if kind.starts_with("subagent") {
+            TaskKind::Agent
+        } else {
+            match update
+                .get("taskType")
+                .or_else(|| update.get("task_type"))
+                .or_else(|| update.get("kind"))
+                .and_then(Value::as_str)
+            {
+                Some("agent" | "subagent" | "local_agent" | "remote_agent") => TaskKind::Agent,
+                Some("command" | "shell" | "bash" | "local_bash") => TaskKind::Command,
+                _ => TaskKind::Other,
+            }
+        };
+        let call = extract_json_string(update, &["toolCallId", "tool_call_id", "call"]);
+        let title = extract_json_string(update, &["title", "description", "role"])
+            .unwrap_or_else(|| match runs {
+                TaskKind::Agent => "Subagent".into(),
+                TaskKind::Command => "Background command".into(),
+                TaskKind::Other => "Background task".into(),
+            });
+        let recurring = update
+            .get("recurring")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.begin_task(task_id, call, runs, title, recurring)
+            .into_iter()
+            .collect()
+    }
+
+    fn task_ended_update(&mut self, kind: &str, update: &Value) -> Vec<Frame> {
+        let Some(task_id) = extract_json_string(
+            update,
+            &["taskId", "task_id", "conversationId", "conversation_id", "subagentId", "id"],
+        ) else {
+            return Vec::new();
+        };
+        let status = update
+            .get("status")
+            .or_else(|| update.get("state"))
+            .and_then(Value::as_str)
+            .and_then(parse_terminal_status)
+            .or(match kind {
+                "task_completed" | "task_ended" | "subagent_completed" | "subagent_ended" => {
+                    Some(TaskStatus::Done)
+                }
+                "task_failed" | "subagent_failed" => Some(TaskStatus::Failed),
+                "task_stopped" | "subagent_stopped" => Some(TaskStatus::Stopped),
+                _ => None,
+            });
+        let Some(status) = status else {
+            return Vec::new();
+        };
+        let summary = update
+            .get("summary")
+            .or_else(|| update.get("message"))
+            .or_else(|| update.pointer("/content/text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        self.end_task(&task_id, status, summary).into_iter().collect()
+    }
+
+    fn system_message_update(&mut self, update: &Value) -> Vec<Frame> {
+        if self.tasks.is_empty() {
+            return Vec::new();
+        }
+        let text = update
+            .pointer("/content/text")
+            .or_else(|| update.get("text"))
+            .or_else(|| update.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let lower = text.to_ascii_lowercase();
+        let mut finished: Vec<(String, TaskStatus)> = Vec::new();
+        for (task_id, tracked) in &self.tasks {
+            let status = match tracked.runs {
+                TaskKind::Agent => {
+                    if is_sender_message(text, task_id) {
+                        Some(TaskStatus::Done)
+                    } else if contains_id(text, task_id) {
+                        infer_terminal_status_in_text(&lower, false)
+                    } else {
+                        None
+                    }
+                }
+                TaskKind::Command => {
+                    if contains_id(text, task_id) {
+                        infer_terminal_status_in_text(&lower, false)
+                    } else {
+                        None
+                    }
+                }
+                TaskKind::Other => {
+                    if contains_id(text, task_id) {
+                        infer_terminal_status_in_text(&lower, !tracked.recurring)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(status) = status {
+                finished.push((task_id.clone(), status));
+            }
+        }
+        finished.sort_by(|a, b| a.0.cmp(&b.0));
+        finished
+            .into_iter()
+            .filter_map(|(task_id, status)| self.end_task(&task_id, status, String::new()))
+            .collect()
+    }
+}
+
+fn tool_title(raw_name: &str, input: &Value, command: Option<&str>, update: &Value) -> String {
+    let fallback = update
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let chosen = match raw_name {
+        "invoke_subagent" => input
+            .get("Role")
+            .or_else(|| input.get("role"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback),
+        "run_command" => input
+            .get("toolSummary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| command.filter(|s| !s.trim().is_empty()))
+            .unwrap_or(fallback),
+        "schedule" => input
+            .get("Prompt")
+            .or_else(|| input.get("prompt"))
+            .or_else(|| input.get("CronExpression"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback),
+        _ => fallback,
+    };
+    one_line(chosen)
+}
+
+fn combined_output_text(raw_output: Option<&Value>, content_text: &str) -> String {
+    let mut parts = Vec::new();
+    if let Some(raw) = raw_output
+        && let Some(text) = raw
+            .get("output")
+            .or_else(|| raw.get("message"))
+            .or_else(|| raw.get("error"))
+            .and_then(Value::as_str)
+            .or_else(|| raw.as_str())
+        && !text.is_empty()
+    {
+        parts.push(text);
+    }
+    if !content_text.is_empty() {
+        parts.push(content_text);
+    }
+    parts.join("\n")
+}
+
+fn extract_json_string(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_subagent_id(raw_output: Option<&Value>, content_text: &str) -> Option<String> {
+    const JSON_KEYS: &[&str] =
+        &["conversationId", "conversation_id", "subagentId", "subagent_id", "id"];
+    const TEXT_LABELS: &[&str] = &[
+        "conversationid",
+        "conversation_id",
+        "conversation id",
+        "subagentid",
+        "subagent_id",
+        "subagent id",
+    ];
+    if let Some(raw) = raw_output {
+        if let Some(id) = extract_json_string(raw, JSON_KEYS) {
+            return Some(id);
+        }
+        if let Some(text) = raw.as_str()
+            && let Ok(parsed) = serde_json::from_str::<Value>(text)
+            && let Some(id) = extract_json_string(&parsed, JSON_KEYS)
+        {
+            return Some(id);
+        }
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(content_text.trim())
+        && let Some(id) = extract_json_string(&parsed, JSON_KEYS)
+    {
+        return Some(id);
+    }
+    let text = combined_output_text(raw_output, content_text);
+    extract_labeled_id(&text, TEXT_LABELS)
+}
+
+fn extract_command_task_id(raw_output: Option<&Value>, content_text: &str) -> Option<String> {
+    const JSON_KEYS: &[&str] = &["taskId", "task_id", "backgroundTaskId", "background_task_id"];
+    const TEXT_LABELS: &[&str] = &["background task id", "taskid", "task_id", "task id"];
+
+    if let Some(raw) = raw_output {
+        let exited = raw.get("exit_code").or_else(|| raw.get("exitCode")).is_some();
+        if exited {
+            return None;
+        }
+        if raw
+            .get("status")
+            .or_else(|| raw.get("state"))
+            .and_then(Value::as_str)
+            .and_then(parse_terminal_status)
+            .is_some()
+        {
+            return None;
+        }
+        if let Some(id) = extract_json_string(raw, JSON_KEYS) {
+            return Some(id);
+        }
+    }
+    let text = combined_output_text(raw_output, content_text);
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("exited with code") {
+        return None;
+    }
+    let indicates_background = lower.contains("background")
+        || lower.contains("still running")
+        || lower.contains("running asynchronously")
+        || lower.contains("daemon");
+    if !indicates_background {
+        return None;
+    }
+    extract_labeled_id(&text, TEXT_LABELS)
+}
+
+fn extract_schedule_task_id(raw_output: Option<&Value>, content_text: &str) -> Option<String> {
+    const JSON_KEYS: &[&str] = &["taskId", "task_id", "scheduleId", "schedule_id", "id"];
+    const TEXT_LABELS: &[&str] = &[
+        "taskid",
+        "task_id",
+        "task id",
+        "scheduleid",
+        "schedule_id",
+        "schedule id",
+        "id",
+    ];
+    if let Some(raw) = raw_output {
+        if let Some(id) = extract_json_string(raw, JSON_KEYS) {
+            return Some(id);
+        }
+        if let Some(text) = raw.as_str()
+            && let Ok(parsed) = serde_json::from_str::<Value>(text)
+            && let Some(id) = extract_json_string(&parsed, JSON_KEYS)
+        {
+            return Some(id);
+        }
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(content_text.trim())
+        && let Some(id) = extract_json_string(&parsed, JSON_KEYS)
+    {
+        return Some(id);
+    }
+    let text = combined_output_text(raw_output, content_text);
+    extract_labeled_id(&text, TEXT_LABELS)
+}
+
+fn extract_labeled_id(text: &str, labels: &[&str]) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    for label in labels {
+        let mut offset = 0;
+        while let Some(rel) = lower[offset..].find(label) {
+            let start = offset + rel;
+            let after_label = start + label.len();
+            offset = after_label;
+
+            let boundary_before = start == 0 || {
+                let prev = bytes[start - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'_'
+            };
+            if !boundary_before {
+                continue;
+            }
+
+            let mut idx = after_label;
+            while idx < bytes.len() && matches!(bytes[idx], b'"' | b'\'' | b'`' | b' ' | b'\t') {
+                idx += 1;
+            }
+            if idx >= bytes.len() || !matches!(bytes[idx], b':' | b'=') {
+                continue;
+            }
+            idx += 1;
+            while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t' | b'"' | b'\'' | b'`') {
+                idx += 1;
+            }
+            let token_start = idx;
+            while idx < bytes.len()
+                && (bytes[idx].is_ascii_alphanumeric()
+                    || matches!(bytes[idx], b'-' | b'_' | b'/' | b'.'))
+            {
+                idx += 1;
+            }
+            let token = text[token_start..idx].trim_end_matches('.');
+            if !token.is_empty()
+                && token.len() <= 128
+                && token.bytes().any(|b| b.is_ascii_alphanumeric())
+                && !matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "none" | "null" | "unknown" | "true" | "false"
+                )
+            {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_terminal_status(raw: &str) -> Option<TaskStatus> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "finished" | "succeeded" | "exited" => Some(TaskStatus::Done),
+        "failed" | "error" | "errored" | "crashed" => Some(TaskStatus::Failed),
+        "stopped" | "killed" | "cancelled" | "canceled" | "terminated" => {
+            Some(TaskStatus::Stopped)
+        }
+        "not_found" | "not found" | "gone" | "lost" => Some(TaskStatus::Lost),
+        _ => None,
+    }
+}
+
+fn infer_task_status_from_output(
+    raw_output: Option<&Value>, content_text: &str,
+) -> Option<TaskStatus> {
+    if let Some(raw) = raw_output {
+        if let Some(status) = raw
+            .get("status")
+            .or_else(|| raw.get("state"))
+            .and_then(Value::as_str)
+            .and_then(parse_terminal_status)
+        {
+            return Some(status);
+        }
+        if let Some(code) = raw
+            .get("exit_code")
+            .or_else(|| raw.get("exitCode"))
+            .and_then(Value::as_i64)
+        {
+            return Some(if code == 0 { TaskStatus::Done } else { TaskStatus::Failed });
+        }
+    }
+    let lower = combined_output_text(raw_output, content_text).to_ascii_lowercase();
+    if lower.contains("not found") || lower.contains("no longer running") {
+        return Some(TaskStatus::Done);
+    }
+    infer_terminal_status_in_text(&lower, false)
+}
+
+fn infer_terminal_status_in_text(lower: &str, one_shot_timer: bool) -> Option<TaskStatus> {
+    if lower.contains("exited with code") {
+        return Some(if lower.contains("exited with code 0") {
+            TaskStatus::Done
+        } else {
+            TaskStatus::Failed
+        });
+    }
+    if lower.contains("finished with result") {
+        return Some(TaskStatus::Done);
+    }
+    if contains_any_word(lower, &["stopped", "killed", "cancelled", "canceled", "terminated"]) {
+        return Some(TaskStatus::Stopped);
+    }
+    if contains_any_word(lower, &["failed", "crashed", "errored"]) {
+        return Some(TaskStatus::Failed);
+    }
+    if contains_any_word(lower, &["completed", "finished", "exited", "idle", "done"]) {
+        return Some(TaskStatus::Done);
+    }
+    if one_shot_timer
+        && contains_any_word(lower, &["fired", "triggered", "expired", "elapsed"])
+    {
+        return Some(TaskStatus::Done);
+    }
+    None
+}
+
+fn contains_id(text: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(id) {
+        let start = offset + rel;
+        let end = start + id.len();
+        let before_ok = start == 0
+            || (!bytes[start - 1].is_ascii_alphanumeric()
+                && !matches!(bytes[start - 1], b'_' | b'-' | b'/'));
+        let after_ok = end == bytes.len()
+            || (!bytes[end].is_ascii_alphanumeric() && !matches!(bytes[end], b'_' | b'-' | b'/'));
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn is_sender_message(text: &str, id: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let id_lower = id.to_ascii_lowercase();
+    for prefix in ["sender=", "sender: ", "\"sender\":\"", "\"sender\": \""] {
+        let needle = format!("{prefix}{id_lower}");
+        let mut offset = 0;
+        while let Some(rel) = lower[offset..].find(&needle) {
+            let end = offset + rel + needle.len();
+            let after_ok = end == lower.len()
+                || (!lower.as_bytes()[end].is_ascii_alphanumeric()
+                    && !matches!(lower.as_bytes()[end], b'_' | b'-' | b'/'));
+            if after_ok {
+                return true;
+            }
+            offset = end;
+        }
+    }
+    false
+}
+
+fn contains_any_word(lower: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| contains_word(lower, word))
+}
+
+fn contains_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(word) {
+        let start = offset + rel;
+        let end = start + word.len();
+        let before_ok = start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        let after_ok = end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
 }
 
 fn extract_content_text(content: &[Value]) -> String {
@@ -2083,5 +2848,335 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["method"], "session/close");
         assert!(out[0]["id"].is_u64(), "session/close must be a request with id: {}", out[0]);
+    }
+
+    #[test]
+    fn invoke_subagent_and_manage_subagents_emit_task_lifecycle_frames() {
+        let mut import = import();
+
+        // 1. Async subagent returning structured rawOutput.conversationId emits TaskBegan.
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sub-1",
+            "name": "invoke_subagent",
+            "status": "in_progress",
+            "rawInput": {"TypeName": "research", "Role": "Codebase Researcher", "Prompt": "inspect"}
+        }));
+        let started = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sub-1",
+            "name": "invoke_subagent",
+            "status": "completed",
+            "rawOutput": {"conversationId": "conv-aaa"}
+        }));
+        assert!(
+            started.contains(&Frame::TaskBegan(TaskBegan {
+                task: "conv-aaa".into(),
+                call: Some("sub-1".into()),
+                runs: TaskKind::Agent,
+                title: "Codebase Researcher".into(),
+                background: true,
+            })),
+            "{started:?}"
+        );
+
+        // 2. Async subagent returning conversationId in text content also emits TaskBegan.
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sub-2",
+            "name": "invoke_subagent",
+            "status": "in_progress",
+            "rawInput": {"TypeName": "self", "Role": "Fixer", "Prompt": "fix"}
+        }));
+        let started2 = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sub-2",
+            "name": "invoke_subagent",
+            "status": "completed",
+            "content": [{"type": "text", "text": "Subagent launched with conversationId: conv-bbb."}]
+        }));
+        assert!(
+            started2.contains(&Frame::TaskBegan(TaskBegan {
+                task: "conv-bbb".into(),
+                call: Some("sub-2".into()),
+                runs: TaskKind::Agent,
+                title: "Fixer".into(),
+                background: true,
+            })),
+            "{started2:?}"
+        );
+
+        // 3. Failed or synchronous invoke_subagent without conversationId leaks NO phantom task.
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sub-fail",
+            "name": "invoke_subagent",
+            "status": "in_progress",
+            "rawInput": {"Role": "Broken"}
+        }));
+        let failed = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sub-fail",
+            "name": "invoke_subagent",
+            "status": "failed",
+            "rawOutput": {"conversationId": "conv-should-not-track", "isError": true}
+        }));
+        assert!(!failed.iter().any(|f| matches!(f, Frame::TaskBegan(_))), "{failed:?}");
+
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sub-sync",
+            "name": "invoke_subagent",
+            "status": "in_progress",
+            "rawInput": {"Role": "Sync"}
+        }));
+        let sync_done = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sub-sync",
+            "name": "invoke_subagent",
+            "status": "completed",
+            "content": [{"type": "text", "text": "All done with report."}]
+        }));
+        assert!(!sync_done.iter().any(|f| matches!(f, Frame::TaskBegan(_))), "{sync_done:?}");
+
+        // Active tasks survive across turns (`finish_turn()`).
+        let _ = import.finish_turn();
+        assert_eq!(import.tasks.len(), 2);
+
+        // 4. Completion via system message (`sender=conv-aaa`) ends conv-aaa cleanly as Done.
+        let completed = import.update(&json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": {
+                "type": "text",
+                "text": "[Message] timestamp=2026-12-23T06:00:00Z sender=conv-aaa content=Tests previously failed, now fixed!"
+            }
+        }));
+        assert_eq!(
+            completed,
+            vec![Frame::TaskEnded(TaskEnded {
+                task: "conv-aaa".into(),
+                call: Some("sub-1".into()),
+                status: TaskStatus::Done,
+                summary: String::new(),
+                report: false,
+                output: None,
+            })]
+        );
+
+        // 5. `manage_subagents(kill)` ends conv-bbb cleanly as Stopped (even when tool_call_update omits rawInput).
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "kill-1",
+            "name": "manage_subagents",
+            "status": "in_progress",
+            "rawInput": {"Action": "kill", "ConversationIds": ["conv-bbb"]}
+        }));
+        let killed = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "kill-1",
+            "name": "manage_subagents",
+            "status": "completed",
+            "rawOutput": {"output": "killed"}
+        }));
+        assert!(
+            killed.contains(&Frame::TaskEnded(TaskEnded {
+                task: "conv-bbb".into(),
+                call: Some("sub-2".into()),
+                status: TaskStatus::Stopped,
+                summary: String::new(),
+                report: false,
+                output: None,
+            })),
+            "{killed:?}"
+        );
+        assert!(import.tasks.is_empty());
+
+        // 6. `manage_subagents(kill_all)` ends all tracked agents.
+        let _ = import.update(&json!({
+            "sessionUpdate": "subagent_started",
+            "conversationId": "conv-ccc",
+            "role": "Worker"
+        }));
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "kill-all",
+            "name": "manage_subagents",
+            "status": "in_progress",
+            "rawInput": {"Action": "kill_all"}
+        }));
+        let killed_all = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "kill-all",
+            "name": "manage_subagents",
+            "status": "completed"
+        }));
+        assert!(
+            killed_all.contains(&Frame::TaskEnded(TaskEnded {
+                task: "conv-ccc".into(),
+                call: None,
+                status: TaskStatus::Stopped,
+                summary: String::new(),
+                report: false,
+                output: None,
+            })),
+            "{killed_all:?}"
+        );
+        assert!(import.tasks.is_empty());
+    }
+
+    #[test]
+    fn async_run_command_and_schedule_track_and_clean_up_without_false_positives() {
+        let mut import = import();
+
+        // Synchronous `run_command` with exit_code=0 must NOT emit TaskBegan even if output mentions task id.
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sync-cmd",
+            "name": "run_command",
+            "status": "in_progress",
+            "rawInput": {"CommandLine": "echo 'task id: bogus'"}
+        }));
+        let sync_res = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sync-cmd",
+            "name": "run_command",
+            "status": "completed",
+            "rawOutput": {"output": "task id: bogus\nCommand exited with code 0.", "exit_code": 0}
+        }));
+        assert!(!sync_res.iter().any(|f| matches!(f, Frame::TaskBegan(_))));
+
+        // Backgrounded `run_command` matching real agy format emits TaskBegan.
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "bg-cmd",
+            "name": "run_command",
+            "status": "in_progress",
+            "rawInput": {"CommandLine": "cargo test", "toolSummary": "Run tests"}
+        }));
+        let bg_res = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bg-cmd",
+            "name": "run_command",
+            "status": "completed",
+            "content": [{"type": "text", "text": "Tool is running as a background task with task id: sess-1/task-39\nLog output:\ncompiling..."}]
+        }));
+        assert!(
+            bg_res.contains(&Frame::TaskBegan(TaskBegan {
+                task: "sess-1/task-39".into(),
+                call: Some("bg-cmd".into()),
+                runs: TaskKind::Command,
+                title: "Run tests".into(),
+                background: true,
+            })),
+            "{bg_res:?}"
+        );
+
+        // Completion message containing "0 failed" and "Command exited with code 0." marks Done (not Failed).
+        let bg_done = import.update(&json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": {
+                "type": "text",
+                "text": "[Message] sender=sess-1/task-39 content=Task id \"sess-1/task-39\" finished with result:\nCommand exited with code 0.\ntest result: ok. 11 passed; 0 failed"
+            }
+        }));
+        assert_eq!(
+            bg_done,
+            vec![Frame::TaskEnded(TaskEnded {
+                task: "sess-1/task-39".into(),
+                call: Some("bg-cmd".into()),
+                status: TaskStatus::Done,
+                summary: String::new(),
+                report: false,
+                output: None,
+            })]
+        );
+
+        // One-shot timer `schedule` ends when it fires; recurring cron stays tracked until killed.
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sched-one",
+            "name": "schedule",
+            "status": "in_progress",
+            "rawInput": {"DurationSeconds": 600, "Prompt": "Check build"}
+        }));
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sched-one",
+            "name": "schedule",
+            "status": "completed",
+            "rawOutput": {"taskId": "timer-1"}
+        }));
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sched-cron",
+            "name": "schedule",
+            "status": "in_progress",
+            "rawInput": {"CronExpression": "*/5 * * * *", "Prompt": "Poll CI"}
+        }));
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sched-cron",
+            "name": "schedule",
+            "status": "completed",
+            "rawOutput": {"taskId": "cron-1"}
+        }));
+        assert_eq!(import.tasks.len(), 2);
+
+        // Firing the recurring cron does NOT end it.
+        let cron_tick = import.update(&json!({
+            "sessionUpdate": "system_message",
+            "text": "Schedule cron-1 triggered: Poll CI"
+        }));
+        assert!(cron_tick.is_empty());
+        assert!(import.tasks.contains_key("cron-1"));
+
+        // Firing the one-shot timer DOES end it.
+        let timer_fired = import.update(&json!({
+            "sessionUpdate": "system_message",
+            "text": "Timer timer-1 fired: Check build"
+        }));
+        assert_eq!(timer_fired.len(), 1);
+        assert!(matches!(&timer_fired[0], Frame::TaskEnded(e) if e.task == "timer-1" && e.status == TaskStatus::Done));
+
+        // Killing the cron via `manage_task(kill)` ends it as Stopped.
+        let _ = import.update(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "kill-cron",
+            "name": "manage_task",
+            "status": "in_progress",
+            "rawInput": {"Action": "kill", "TaskId": "cron-1"}
+        }));
+        let cron_killed = import.update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "kill-cron",
+            "name": "manage_task",
+            "status": "completed"
+        }));
+        assert!(
+            cron_killed.iter().any(|f| matches!(f, Frame::TaskEnded(e) if e.task == "cron-1" && e.status == TaskStatus::Stopped)),
+            "{cron_killed:?}"
+        );
+        assert!(import.tasks.is_empty());
+    }
+
+    #[test]
+    fn unsolicited_idle_session_update_emits_other_frame() {
+        let mut m = attached_machine(false);
+        assert!(m.active.is_none());
+        m.receive(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-1",
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": []
+                    }
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(m.drain_frames(), vec![Frame::Other]);
     }
 }

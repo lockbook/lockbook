@@ -363,6 +363,69 @@ def run_prompt(req_id, record, params):
             }],
         })
 
+    sub_match = re.search(r"subagent:(\d+)", text)
+    if sub_match:
+        delay_ms = int(sub_match.group(1))
+        sub_call_id = f"sub-{turn_idx}"
+        conv_id = f"sub-conv-{turn_idx}"
+        update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": sub_call_id,
+            "name": "invoke_subagent",
+            "kind": "other",
+            "title": "Background Researcher",
+            "status": "in_progress",
+            "rawInput": {
+                "TypeName": "research",
+                "Role": "Background Researcher",
+                "Prompt": "Investigate asynchronously",
+            },
+        })
+        update(session_id, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": sub_call_id,
+            "name": "invoke_subagent",
+            "status": "completed",
+            "rawOutput": {"conversationId": conv_id},
+            "content": [{
+                "type": "text",
+                "text": f"Subagent launched with conversationId: {conv_id}",
+            }],
+        })
+
+        def finish_subagent(sid=session_id, cid=conv_id, ms=delay_ms):
+            time.sleep(ms / 1000.0)
+            update(sid, {
+                "sessionUpdate": "user_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": f"[Message] sender={cid} content=Finished research.",
+                },
+            })
+
+        threading.Thread(target=finish_subagent, daemon=True).start()
+
+    kill_sub = re.search(r"kill-subagent:([^\s]+)", text)
+    if kill_sub:
+        target_cid = kill_sub.group(1)
+        kill_call_id = f"ksub-{turn_idx}"
+        update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": kill_call_id,
+            "name": "manage_subagents",
+            "kind": "other",
+            "title": "Kill subagent",
+            "status": "in_progress",
+            "rawInput": {"Action": "kill", "ConversationIds": [target_cid]},
+        })
+        update(session_id, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": kill_call_id,
+            "name": "manage_subagents",
+            "status": "completed",
+            "rawOutput": {"output": f"Killed {target_cid}"},
+        })
+
     said = text.strip().splitlines()[-1] if text.strip() else ""
     history = " with a record" if "<thread-history>" in text else ""
     answer = f"heard {earlier} earlier{history}: {said}"

@@ -152,6 +152,7 @@ async fn host_inner<S: Server, D: LocalDocuments>(
             rewind: None,
             answered: None,
             quiet_since: None,
+            rest_after: REST_AFTER,
             settling: false,
             closing: false,
             wrote: false,
@@ -230,6 +231,7 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     rewind: Option<Uuid>,
     answered: Option<Uuid>,
     quiet_since: Option<Instant>,
+    rest_after: Duration,
     settling: bool,
     closing: bool,
     wrote: bool,
@@ -243,11 +245,19 @@ async fn next(running: &mut Option<Running>) -> std::io::Result<Option<Vec<Frame
 }
 
 impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
+    fn is_idle(&self) -> bool {
+        self.current.is_none() && self.waiting.is_empty()
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.is_idle() && self.tasks.is_empty() && self.held.is_empty()
+    }
+
     async fn run(&mut self, commands: &mut UnboundedReceiver<Command>) -> Result<(), Error> {
         let mut listening = true;
         loop {
-            let idle = self.current.is_none() && self.waiting.is_empty();
-            let quiet = idle && self.tasks.is_empty() && self.held.is_empty();
+            let idle = self.is_idle();
+            let quiet = self.is_quiet();
             match (quiet, self.quiet_since) {
                 (true, None) => self.quiet_since = Some(Instant::now()),
                 (false, _) => self.quiet_since = None,
@@ -265,7 +275,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             let deadline = match (&self.stopping, self.news_due, self.quiet_since) {
                 (Some(stopping), _, _) => stopping.since + STOP_GRACE,
                 (None, Some(due), _) => due,
-                (None, None, Some(since)) if self.running.is_some() => since + REST_AFTER,
+                (None, None, Some(since)) if self.running.is_some() => since + self.rest_after,
                 _ => now + Duration::from_secs(60 * 60),
             };
             let holding = self
@@ -795,8 +805,16 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             Ok(Some(frames)) => frames,
             Ok(None) | Err(_) => return self.exited().await,
         };
+        let had_frames = !frames.is_empty();
         for frame in frames {
             self.frame(frame).await?;
+        }
+        if had_frames {
+            if self.is_quiet() {
+                self.quiet_since = Some(Instant::now());
+            } else {
+                self.quiet_since = None;
+            }
         }
         Ok(())
     }
@@ -1493,6 +1511,7 @@ mod tests {
             rewind: None,
             answered: None,
             quiet_since: None,
+            rest_after: REST_AFTER,
             settling: false,
             closing: false,
             wrote: false,
@@ -1503,6 +1522,192 @@ mod tests {
         assert!(events.is_empty(), "non-git dir must not emit git_checkpoint.json artifact");
         let saved = read(&lb, thread).await.unwrap();
         assert!(saved.artifacts().is_empty(), "no null checkpoint artifact should be written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)>(
+        lb: &'a Lb<S, D>, thread: Uuid, opts: &'a Options, dirty: &'a Notify, on_event: F,
+    ) -> Host<'a, S, D, F> {
+        let me = Me { by: lb.get_account().unwrap().username.clone(), device: "mac".into() };
+        Host {
+            lb,
+            thread,
+            me,
+            opts,
+            on_event,
+            dirty,
+            harness: opts.harness,
+            running: None,
+            spawned: Settings::default(),
+            ran: None,
+            checked: true,
+            native: Some("sess-test".into()),
+            dir: opts.dir.clone(),
+            seed: None,
+            pending_handoff: None,
+            current: None,
+            waiting: Vec::new(),
+            writing: None,
+            owners: HashMap::new(),
+            seen: HashMap::new(),
+            listed: Vec::new(),
+            tasks: HashMap::new(),
+            news: Vec::new(),
+            news_due: None,
+            approvals: Vec::new(),
+            held: Vec::new(),
+            stopping: None,
+            passing: None,
+            rewind: None,
+            answered: None,
+            quiet_since: None,
+            rest_after: REST_AFTER,
+            settling: false,
+            closing: false,
+            wrote: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn incoming_frames_while_quiet_reset_quiet_since() {
+        let lb = test_utils::test_core_with_account().await;
+        let thread = lb.create_at_path("quiet-reset.thread").await.unwrap().id;
+        let dir = std::env::temp_dir().join(format!("lb-quiet-reset-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = Options::new(dir.clone());
+        let dirty = Notify::new();
+        let mut host = make_test_host(&lb, thread, &opts, &dirty, |_| {});
+
+        let start = Instant::now();
+        host.quiet_since = Some(start);
+        assert!(host.is_quiet());
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Empty batch must not move `quiet_since`.
+        host.frames(Ok(Some(Vec::new()))).await.unwrap();
+        assert_eq!(host.quiet_since, Some(start));
+
+        // Any non-empty frame batch resets `quiet_since` to now, pushing out `REST_AFTER`.
+        host.frames(Ok(Some(vec![Frame::Other]))).await.unwrap();
+        let refreshed = host.quiet_since.expect("still quiet after Frame::Other");
+        assert!(refreshed > start, "incoming frame must refresh quiet_since");
+
+        // Starting a background task transitions `is_quiet()` to false and clears `quiet_since`.
+        host.frames(Ok(Some(vec![Frame::TaskBegan(TaskBegan {
+            task: "subagent-1".into(),
+            call: None,
+            runs: TaskKind::Agent,
+            title: "Researcher".into(),
+            background: true,
+        })])))
+        .await
+        .unwrap();
+        assert!(!host.is_quiet());
+        assert_eq!(host.quiet_since, None);
+
+        // Ending the background task restores `is_quiet()` and restarts the quiet timer.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        host.frames(Ok(Some(vec![Frame::TaskEnded(TaskEnded {
+            task: "subagent-1".into(),
+            call: None,
+            status: TaskStatus::Stopped,
+            summary: String::new(),
+            report: false,
+            output: None,
+        })])))
+        .await
+        .unwrap();
+        assert!(host.is_quiet());
+        assert!(
+            host.quiet_since.is_some_and(|t| t > refreshed),
+            "ending last task must restart quiet_since"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_antigravity_subagent_keeps_host_alive_past_rest_after_until_ended() {
+        let python = std::process::Command::new("python3")
+            .arg("--version")
+            .output();
+        if !python.is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: fake_agy.py needs python3");
+            return;
+        }
+        let lb = test_utils::test_core_with_account().await;
+        let thread = lb.create_at_path("agy-rest.thread").await.unwrap().id;
+        let dir = std::env::temp_dir().join(format!("lb-agy-rest-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = Options::new(dir.clone());
+        opts.harness = Harness::Antigravity;
+        opts.antigravity = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_agy.py"));
+        let dirty = Notify::new();
+
+        let (cmd_tx, mut cmd_rx) = unbounded_channel();
+        let (ev_tx, mut ev_rx) = unbounded_channel();
+        let mut host = make_test_host(&lb, thread, &opts, &dirty, |e| {
+            let _ = ev_tx.send(e);
+        });
+        host.checked = false;
+        host.native = None;
+        // Short rest timeout so we prove the subprocess survives well past `rest_after` while
+        // the async subagent is alive, then rests cleanly once the subagent finishes.
+        host.rest_after = Duration::from_millis(120);
+
+        let drive = async move {
+            cmd_tx
+                .send(Command::Send {
+                    prompt: "subagent:450 research".into(),
+                    model: None,
+                    effort: None,
+                    service_tier: None,
+                    permission_mode: None,
+                })
+                .unwrap();
+
+            let mut saw_running_task = false;
+            let mut saw_turn_end = false;
+            let mut saw_done_task = false;
+            let mut rested_early = false;
+
+            let deadline = tokio::time::sleep(Duration::from_secs(10));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    Some(ev) = ev_rx.recv() => match ev {
+                        Event::Line(line) => match line.body {
+                            Body::Task { status: TaskStatus::Running, runs: TaskKind::Agent, .. } => {
+                                saw_running_task = true;
+                            }
+                            Body::End { .. } => {
+                                saw_turn_end = true;
+                            }
+                            Body::Task { status: TaskStatus::Done, runs: TaskKind::Agent, .. } => {
+                                saw_done_task = true;
+                            }
+                            _ => {}
+                        },
+                        Event::Process(None) => {
+                            if !saw_done_task {
+                                rested_early = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    },
+                    _ = &mut deadline => panic!("timed out waiting for rest after subagent finished"),
+                }
+            }
+            assert!(saw_running_task, "async subagent should be tracked as Running");
+            assert!(saw_turn_end, "parent turn should finish before subagent completes");
+            assert!(saw_done_task, "subagent should complete before host rests");
+            assert!(!rested_early, "host must NOT kill subprocess while async subagent is running");
+            cmd_tx.send(Command::Close).unwrap();
+        };
+
+        let (res, ()) = tokio::join!(host.run(&mut cmd_rx), drive);
+        res.unwrap();
+        host.shut(false).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

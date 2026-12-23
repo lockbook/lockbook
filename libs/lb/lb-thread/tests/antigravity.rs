@@ -523,3 +523,61 @@ async fn fork_passes_history_and_edit_reports_unsupported() {
         ended(&after)
     );
 }
+
+#[tokio::test]
+async fn async_subagent_is_tracked_and_settles_on_completion_or_kill() {
+    let Some(opts) = device("mac") else { return };
+    let lb = test_core_with_account().await;
+    let id = thread(&lb).await;
+
+    // 1. Subagent finishes asynchronously after the parent turn ends; `send` (Settle) waits for it.
+    assert_eq!(say(&lb, id, "subagent:250 work", &opts).await, Outcome::Done);
+    let buffer = read(&lb, id).await.unwrap();
+    let tasks = buffer.tasks();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_eq!(tasks[0].id, "sub-conv-1");
+    assert_eq!(tasks[0].runs, lb_rs::model::thread::TaskKind::Agent);
+    assert_eq!(tasks[0].status, lb_rs::model::thread::TaskStatus::Done);
+    assert_eq!(tasks[0].title, "Background Researcher");
+
+    // 2. Killing a long-running subagent via `manage_subagents(kill)` ends it as Stopped and settles cleanly.
+    let id2 = lb.create_at_path("subagent-kill.thread").await.unwrap().id;
+    hosted(&lb, id2, &opts, |commands, mut events| async move {
+        commands.send(message("subagent:60000 long")).unwrap();
+        let began = line(&mut events, "subagent running", |body| {
+            matches!(body, Body::Task { status: lb_rs::model::thread::TaskStatus::Running, .. })
+        })
+        .await;
+        let Body::Task { task, .. } = began.body else { unreachable!() };
+        line(&mut events, "turn ended", |body| matches!(body, Body::End { .. })).await;
+        commands.send(message(&format!("kill-subagent:{task}"))).unwrap();
+        line(&mut events, "subagent stopped", |body| {
+            matches!(body, Body::Task { status: lb_rs::model::thread::TaskStatus::Stopped, .. })
+        })
+        .await;
+        commands.send(Command::Settle).unwrap();
+    })
+    .await;
+
+    let buffer2 = read(&lb, id2).await.unwrap();
+    let tasks2 = buffer2.tasks();
+    assert_eq!(tasks2.len(), 1, "{tasks2:?}");
+    assert_eq!(tasks2[0].status, lb_rs::model::thread::TaskStatus::Stopped);
+
+    // 3. Explicit Close immediately stops a thread even with an active subagent (no hang).
+    let id3 = lb.create_at_path("subagent-close.thread").await.unwrap().id;
+    hosted(&lb, id3, &opts, |commands, mut events| async move {
+        commands.send(message("subagent:60000 forever")).unwrap();
+        line(&mut events, "subagent running", |body| {
+            matches!(body, Body::Task { status: lb_rs::model::thread::TaskStatus::Running, .. })
+        })
+        .await;
+        line(&mut events, "turn ended", |body| matches!(body, Body::End { .. })).await;
+        commands.send(Command::Close).unwrap();
+    })
+    .await;
+
+    let buffer3 = read(&lb, id3).await.unwrap();
+    assert_eq!(buffer3.tasks().len(), 1);
+    assert_eq!(buffer3.tasks()[0].status, lb_rs::model::thread::TaskStatus::Stopped);
+}
