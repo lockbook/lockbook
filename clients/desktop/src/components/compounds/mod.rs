@@ -7,7 +7,7 @@ pub mod scroll;
 pub mod sheet;
 pub use form::{
     ack_row, footnote, form_group, form_picker, form_row, form_row_detail, form_segmented,
-    form_toggle, form_toggle_detail, form_value, section_label,
+    form_segmented_detail, form_toggle, form_toggle_detail, form_value, section_label,
 };
 pub use list_chrome::LIST_PAD;
 pub use scroll::fixed_height_list;

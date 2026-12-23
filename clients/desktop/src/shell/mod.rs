@@ -263,9 +263,6 @@ pub struct ShellApp {
     pub attachments_cache: attachments::AttachmentsPopoverCache,
     /// In-flight background attachment worker threads (file drops, pastes, picker).
     pub(crate) attach_workers: Vec<mpsc::Receiver<attachments::AttachWorkerResult>>,
-    /// In-flight background attachment-backup captures prior to deletion (`M10` Undo toast).
-    pub(crate) delete_attachment_workers:
-        Vec<mpsc::Receiver<attachments::DeleteAttachmentsBackupResult>>,
     /// Last rendered open-document canvas rect `(doc_id, rect)` for OS drop disambiguation.
     pub(crate) last_doc_canvas_rect: Option<(Uuid, egui::Rect)>,
     /// Last rendered folder browse tab rect `(folder_id, rect)` for OS drop disambiguation.
@@ -370,7 +367,6 @@ impl Default for ShellApp {
             info_stats: object_bar::InfoStatsCache::default(),
             attachments_cache: attachments::AttachmentsPopoverCache::default(),
             attach_workers: Vec::new(),
-            delete_attachment_workers: Vec::new(),
             last_doc_canvas_rect: None,
             last_folder_canvas_rect: None,
             last_sidebar_rect: None,
@@ -528,6 +524,7 @@ impl ShellApp {
         apply_onboard::poll_onboard_worker(self, ctx);
         if let Some(r) = self.session.ready_mut() {
             r.workspace.prefer_in_app_local_files = self.settings.prefer_in_app_local_files;
+            // TODO(threads-send-shortcut): sync `self.settings.composer_send_with_cmd_enter` to `r.workspace.cfg` once the parallel workspace field merges.
         }
         if let Some(r) = self.session.ready() {
             self.nudges.get_or_insert_with(|| nudge::Nudges::load(r));
@@ -535,7 +532,6 @@ impl ShellApp {
         }
         apply::poll_native_dialog(self, ctx);
         apply::poll_attach_workers(self, ctx);
-        apply::poll_delete_attachment_workers(self, ctx);
         apply::poll_export_workers(self);
         apply::poll_rename_workers(self, ctx);
         apply::poll_pdf_export(self);
@@ -559,8 +555,11 @@ impl ShellApp {
         self.last_folder_canvas_rect = None;
         self.toast_bottom_clearance = 0.0;
 
-        // Close window: save workspace tabs cleanly.
+        // Close window: finalize any pending deferred deletes and save workspace tabs cleanly.
         if ctx.input(|i| i.viewport().close_requested()) {
+            for a in self.toasts.drain_pending_expirations() {
+                apply::apply(self, ctx, a);
+            }
             if let Some(r) = self.session.ready_mut() {
                 r.workspace.save_all_tabs();
             }
@@ -821,16 +820,13 @@ impl ShellApp {
 
         // After apply so same-frame failures (rename, share, …) paint this pass.
         let toast_left_inset = if self.product_open() { self.docked_sidebar_w } else { 0.0 };
-        let restores = self.toasts.show(
+        self.toasts.show(
             ctx,
             &t,
             self.toast_bottom_clearance,
             toast_left_inset,
             &mut self.queue,
         );
-        for backups in restores {
-            apply::spawn_restore_attachments(self, ctx, backups);
-        }
     }
 
     fn push_app_command_scope(&mut self) {
@@ -1283,8 +1279,9 @@ impl ShellApp {
             || object_bar::is_any_info_popover_open(ctx)
             || attachments::is_any_popover_open(ctx)
             || self.sync_footer.popover_open;
-        let any_overlay_open =
-            any_popup_open || ws_sheet_open || settings::shortcuts_capturing(ctx);
+        let capturing_shortcut =
+            settings::shortcuts_capturing(ctx) || self.command_palette.is_capturing();
+        let any_overlay_open = any_popup_open || ws_sheet_open || capturing_shortcut;
 
         // Dismiss open Command Palette on Escape before painting so background panels
         // re-enable and focus restores on Frame 1.
@@ -1458,7 +1455,7 @@ impl ShellApp {
         }
 
         if self.product_open()
-            && !settings::shortcuts_capturing(ctx)
+            && !capturing_shortcut
             && !any_popup_open
             && !ws_sheet_open
         {
@@ -2593,6 +2590,10 @@ pub(crate) mod test_harness {
         pub fn ready_mut(&mut self) -> &mut Ready {
             self.app.session.ready_mut().expect("ready session")
         }
+
+        pub fn apply(&mut self, action: super::action::Action) {
+            super::apply::apply(&mut self.app, &self.ctx, action);
+        }
     }
 
     #[test]
@@ -3172,5 +3173,39 @@ pub(crate) mod test_harness {
             h.ctx.memory(|m| m.has_focus(move_edit)),
             "Shift+Tab inside MovePalette must keep focus locked on filter input"
         );
+    }
+
+    #[test]
+    fn cmdk_inline_shortcut_capture_end_to_end_in_shell_keeps_palette_open_on_esc_and_bind() {
+        let mut h = HeadlessShell::new();
+        h.press_key(Key::K, Modifiers::COMMAND);
+        assert!(h.app.command_palette.open);
+
+        // Opt+Enter starts capture on the selected command without closing the palette.
+        h.press_key(Key::Enter, Modifiers::ALT);
+        let target_cmd = h
+            .app
+            .command_palette
+            .capturing
+            .expect("Opt+Enter must arm inline shortcut capture");
+        assert!(h.app.command_palette.open);
+
+        // Escape cancels capture WITHOUT process_keys closing the Command Palette.
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(h.app.command_palette.open, "Esc during capture must keep Cmd+K open");
+        assert!(h.app.command_palette.capturing.is_none());
+
+        // Re-arm and bind Cmd+Shift+Y -> updates app.settings.keymap, keeps palette open & focused.
+        h.press_key(Key::Enter, Modifiers::ALT);
+        assert_eq!(h.app.command_palette.capturing, Some(target_cmd));
+        h.press_key(Key::Y, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(h.app.command_palette.open);
+        assert!(h.app.command_palette.capturing.is_none());
+        let km = super::commands::Keymap::with_overrides(&h.app.settings.keymap);
+        assert_eq!(km.chord(target_cmd), Some(super::commands::KeyChord::cmd_shift("Y")));
+
+        // Second Escape (outside capture) closes the palette cleanly.
+        h.press_key(Key::Escape, Modifiers::NONE);
+        assert!(!h.app.command_palette.open);
     }
 }

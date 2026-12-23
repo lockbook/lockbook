@@ -1011,16 +1011,68 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.modal = Some(Modal::Settings { cat: SettingsCat::Shortcuts });
         }
         A::SetShortcut(cmd, chord) => {
+            let mut reassigned_from: Option<super::commands::CommandId> = None;
+            if let Some(ref c) = chord {
+                let km = super::commands::Keymap::with_overrides(&app.settings.keymap);
+                if let Some(other) = km.conflicting_command(c, cmd) {
+                    if other.default_chord().is_some() {
+                        app.settings.keymap.insert(other, None);
+                    } else {
+                        app.settings.keymap.remove(&other);
+                    }
+                    reassigned_from = Some(other);
+                }
+            }
             if chord == cmd.default_chord() {
                 app.settings.keymap.remove(&cmd);
             } else {
-                app.settings.keymap.insert(cmd, chord);
+                app.settings.keymap.insert(cmd, chord.clone());
             }
             let _ = app.settings.to_file();
+            match (&chord, reassigned_from) {
+                (Some(c), Some(other)) => app.toasts.info(format!(
+                    "Assigned {} to {} (reassigned from {})",
+                    c.display_label(),
+                    cmd.title(),
+                    other.title(),
+                )),
+                (Some(c), None) => app
+                    .toasts
+                    .info(format!("Assigned {} to {}", c.display_label(), cmd.title())),
+                (None, _) => app
+                    .toasts
+                    .info(format!("Cleared shortcut for {}", cmd.title())),
+            }
         }
         A::ResetShortcut(cmd) => {
+            let mut reassigned_from: Option<super::commands::CommandId> = None;
+            if let Some(def) = cmd.default_chord() {
+                let km = super::commands::Keymap::with_overrides(&app.settings.keymap);
+                if let Some(other) = km.conflicting_command(&def, cmd) {
+                    if other.default_chord().is_some() {
+                        app.settings.keymap.insert(other, None);
+                    } else {
+                        app.settings.keymap.remove(&other);
+                    }
+                    reassigned_from = Some(other);
+                }
+            }
             app.settings.keymap.remove(&cmd);
             let _ = app.settings.to_file();
+            match (cmd.default_chord(), reassigned_from) {
+                (Some(def), Some(other)) => app.toasts.info(format!(
+                    "Reset {} to {} (reassigned from {})",
+                    cmd.title(),
+                    def.display_label(),
+                    other.title(),
+                )),
+                (Some(def), None) => app
+                    .toasts
+                    .info(format!("Reset {} to {}", cmd.title(), def.display_label())),
+                (None, _) => app
+                    .toasts
+                    .info(format!("Cleared shortcut for {}", cmd.title())),
+            }
         }
         A::ResetAllShortcuts => {
             app.settings.keymap.clear();
@@ -1449,6 +1501,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             let _ = app.settings.to_file();
         }
+        A::SetPrefComposerSendWithCmdEnter(v) => {
+            app.settings.composer_send_with_cmd_enter = v;
+            // TODO(threads-send-shortcut): wire `r.workspace.cfg` setter once the parallel workspace SendShortcut field merges.
+            let _ = app.settings.to_file();
+        }
         A::SetPrefSidebarUsage(v) => {
             app.settings.sidebar_usage = v;
             let _ = app.settings.to_file();
@@ -1695,13 +1752,19 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::DeleteAttachment { doc_id, attachment_id } => {
-            spawn_delete_attachments(app, ctx, doc_id, vec![attachment_id], false);
+            soft_archive_attachments(app, ctx, doc_id, vec![attachment_id], false);
         }
         A::RemoveUnusedAttachments { doc_id, ids } => {
             if ids.is_empty() {
                 return;
             }
-            spawn_delete_attachments(app, ctx, doc_id, ids, true);
+            soft_archive_attachments(app, ctx, doc_id, ids, true);
+        }
+        A::RestoreAttachments { doc_id, ids } => {
+            restore_soft_archived_attachments(app, ctx, doc_id, ids);
+        }
+        A::FinalizeDeletedAttachments { doc_id, ids } => {
+            finalize_soft_archived_attachments(app, ctx, doc_id, ids);
         }
         A::ToggleAttachmentsPopover(doc_id) => {
             crate::components::ds::close_popup(ctx);
@@ -2929,122 +2992,137 @@ pub(crate) fn poll_attach_workers(app: &mut ShellApp, ctx: &Context) {
     }
 }
 
-/// Capture attachment bytes off-thread before deleting them so `[Undo]` on the toast
-/// can losslessly restore the removed file(s) (`M10`).
-fn spawn_delete_attachments(
+/// Soft-archive removed attachments in `local_archived` during the Undo toast window so
+/// clicking `[Undo]` restores the exact original `Uuid` and intact Meta v3 `doc_history`
+/// with zero byte copying or re-creation. Permanent deletion runs only when the Undo toast
+/// expires (`FinalizeDeletedAttachments`), since `lb-rs` `Meta::V3` does not expose a
+/// metadata undelete API after `Lb::delete`.
+fn soft_archive_attachments(
     app: &mut ShellApp, ctx: &Context, doc_id: Uuid, ids: Vec<Uuid>, is_unused_batch: bool,
 ) {
     if ids.is_empty() {
         return;
     }
-    let Some(r) = app.session.ready() else {
-        return;
+    let first_name = app
+        .session
+        .ready()
+        .and_then(|r| {
+            let files = r.workspace.files.read().unwrap();
+            ids.first()
+                .and_then(|id| files.get_by_id(*id))
+                .map(|f| f.name.clone())
+        })
+        .unwrap_or_else(|| "attachment".to_string());
+
+    let mut local_changed = false;
+    for &att_id in &ids {
+        if app.settings.local_archived.insert(att_id) {
+            local_changed = true;
+        }
+    }
+    if let Some(r) = app.session.ready_mut() {
+        for &att_id in &ids {
+            r.workspace.close_tabs_for_dest(att_id);
+        }
+        note_files_changed(r);
+    }
+    if local_changed {
+        let _ = app.settings.to_file();
+    }
+    app.attachments_cache.invalidate_doc(doc_id);
+
+    let count = ids.len();
+    let msg = if is_unused_batch {
+        if count == 1 {
+            "Removed 1 unused attachment".to_string()
+        } else {
+            format!("Removed {count} unused attachments")
+        }
+    } else {
+        format!("Removed \"{first_name}\"")
     };
-    let core = r.workspace.core.clone();
-    let ctx = ctx.clone();
-    let (tx, rx) = mpsc::channel();
-    app.delete_attachment_workers.push(rx);
-    let _ = thread::Builder::new()
-        .name("delete-attachments".into())
-        .spawn(move || {
-            let res = super::attachments::capture_attachment_backups(
-                &core,
-                doc_id,
-                &ids,
-                is_unused_batch,
-            );
-            let _ = tx.send(res);
-            ctx.request_repaint();
-        });
+
+    app.toasts.info_action_with_expire(
+        msg,
+        "Undo",
+        A::RestoreAttachments { doc_id, ids: ids.clone() },
+        A::FinalizeDeletedAttachments { doc_id, ids },
+    );
+    ctx.request_repaint();
 }
 
-/// Poll finished attachment-backup capture jobs, perform the delete, and show a calm
-/// `[Undo]` toast holding the captured restore payload (`M10`).
-pub(crate) fn poll_delete_attachment_workers(app: &mut ShellApp, ctx: &Context) {
-    if app.delete_attachment_workers.is_empty() {
-        return;
-    }
-    let mut completed = Vec::new();
-    let mut still_running = Vec::new();
-    for rx in app.delete_attachment_workers.drain(..) {
-        match rx.try_recv() {
-            Ok(res) => completed.push(res),
-            Err(mpsc::TryRecvError::Empty) => still_running.push(rx),
-            Err(mpsc::TryRecvError::Disconnected) => {}
-        }
-    }
-    app.delete_attachment_workers = still_running;
-
-    for res in completed {
-        let fallback_name = app
-            .session
-            .ready()
-            .and_then(|r| {
-                let files = r.workspace.files.read().unwrap();
-                res.ids
-                    .first()
-                    .and_then(|id| files.get_by_id(*id))
-                    .map(|f| f.name.clone())
-            })
-            .unwrap_or_else(|| "attachment".to_string());
-
-        let count = res.ids.len();
-        if let Some(r) = app.session.ready_mut() {
-            for &att_id in &res.ids {
-                r.workspace.close_tabs_for_dest(att_id);
-            }
-            r.workspace
-                .make_change(Change::Delete { ids: res.ids }, false);
-            note_files_changed(r);
-        }
-        app.attachments_cache.invalidate_doc(res.doc_id);
-
-        let msg = if res.is_unused_batch {
-            if count == 1 {
-                "Removed 1 unused attachment".to_string()
-            } else {
-                format!("Removed {count} unused attachments")
-            }
-        } else {
-            let name = res
-                .backups
-                .first()
-                .map(|b| b.name.as_str())
-                .unwrap_or(fallback_name.as_str());
-            format!("Removed \"{name}\"")
-        };
-
-        if !res.backups.is_empty() {
-            app.toasts
-                .info_restore_attachments(msg, "Undo", res.backups);
-        } else {
-            app.toasts.info(msg);
-        }
-        ctx.request_repaint();
-    }
-}
-
-/// Recreate deleted attachment file(s) off-thread from an `[Undo]` toast payload (`M10`).
-pub(crate) fn spawn_restore_attachments(
-    app: &mut ShellApp, ctx: &Context, backups: Vec<super::attachments::DeletedAttachmentBackup>,
+/// Restore soft-archived attachment(s) in place with their original `Uuid` and v3 history intact.
+fn restore_soft_archived_attachments(
+    app: &mut ShellApp, ctx: &Context, doc_id: Uuid, ids: Vec<Uuid>,
 ) {
-    if backups.is_empty() {
+    if ids.is_empty() {
         return;
     }
-    let Some(r) = app.session.ready() else {
+    let mut restored_names: Vec<String> = Vec::with_capacity(ids.len());
+    let mut local_changed = false;
+    for &att_id in &ids {
+        if app.settings.local_archived.remove(&att_id) {
+            local_changed = true;
+            if let Some(name) = app.session.ready().and_then(|r| {
+                r.workspace
+                    .files
+                    .read()
+                    .unwrap()
+                    .get_by_id(att_id)
+                    .map(|f| f.name.clone())
+            }) {
+                restored_names.push(name);
+            }
+        }
+    }
+    if local_changed {
+        let _ = app.settings.to_file();
+    }
+    if let Some(r) = app.session.ready_mut() {
+        note_files_changed(r);
+    }
+    app.attachments_cache.invalidate_doc(doc_id);
+
+    if local_changed {
+        let msg = match restored_names.as_slice() {
+            [one] => format!("Restored \"{one}\""),
+            many if !many.is_empty() => format!("Restored {} attachments", many.len()),
+            _ => match ids.len() {
+                1 => "Restored 1 attachment".to_string(),
+                n => format!("Restored {n} attachments"),
+            },
+        };
+        app.toasts.info(msg);
+    }
+    ctx.request_repaint();
+}
+
+/// Commit permanent deletion for soft-archived attachment(s) whose Undo toast expired.
+/// Any attachment already restored by `[Undo]` is skipped safely.
+fn finalize_soft_archived_attachments(
+    app: &mut ShellApp, ctx: &Context, doc_id: Uuid, ids: Vec<Uuid>,
+) {
+    let still_archived: Vec<Uuid> = ids
+        .into_iter()
+        .filter(|id| app.settings.local_archived.contains(id))
+        .collect();
+    if still_archived.is_empty() {
         return;
-    };
-    let core = r.workspace.core.clone();
-    let ctx = ctx.clone();
-    let (tx, rx) = mpsc::channel();
-    app.attach_workers.push(rx);
-    let _ = thread::Builder::new()
-        .name("restore-attachments".into())
-        .spawn(move || {
-            let res = super::attachments::restore_deleted_attachments(&core, &backups);
-            let _ = tx.send(res);
-            ctx.request_repaint();
-        });
+    }
+    for &id in &still_archived {
+        app.settings.local_archived.remove(&id);
+    }
+    let _ = app.settings.to_file();
+    if let Some(r) = app.session.ready_mut() {
+        for &att_id in &still_archived {
+            r.workspace.close_tabs_for_dest(att_id);
+        }
+        r.workspace
+            .make_change(Change::Delete { ids: still_archived }, false);
+        note_files_changed(r);
+    }
+    app.attachments_cache.invalidate_doc(doc_id);
+    ctx.request_repaint();
 }
 
 /// Push a Markdown text insertion into `doc_id` if it is the active writable Markdown or Thread tab.

@@ -18,7 +18,7 @@ use crate::components::ds::{
 };
 use crate::components::phosphor;
 use crate::shell::action::Action;
-use crate::shell::commands::{CommandId, CommandScopeStack, Keymap, RankedCommand};
+use crate::shell::commands::{CommandId, CommandScopeStack, KeyChord, Keymap, RankedCommand};
 
 const PALETTE_W: f32 = 468.0;
 const ANCHORED_W: f32 = 296.0;
@@ -42,6 +42,12 @@ pub struct CommandPaletteState {
     pub query: String,
     pub selected_idx: usize,
     pub snapshot: CommandScopeStack,
+    /// Active row currently capturing a new keyboard shortcut (`Opt+Enter` or clicking badge).
+    pub capturing: Option<CommandId>,
+    /// Inline guidance shown in the capture pill if the user presses a non-shortcut key.
+    capture_hint: Option<String>,
+    /// Transient footer notice after assigning/reassignment/clearing a shortcut `(text, set_at)`.
+    status_notice: Option<(String, f64)>,
     opened_at: f64,
     opened_pass: u64,
     need_focus: bool,
@@ -54,11 +60,17 @@ pub struct CommandPaletteState {
     last_scroll_view: Option<Rect>,
     #[cfg(test)]
     last_card_rect: Option<Rect>,
+    #[cfg(test)]
+    last_badge_rects: std::collections::HashMap<usize, Rect>,
 }
 
 impl CommandPaletteState {
     pub fn is_modal(&self) -> bool {
         self.open && self.anchor.is_none()
+    }
+
+    pub fn is_capturing(&self) -> bool {
+        self.open && self.capturing.is_some()
     }
 
     pub fn open_with(&mut self, ctx: &Context, scopes: CommandScopeStack) {
@@ -67,6 +79,9 @@ impl CommandPaletteState {
         self.query.clear();
         self.selected_idx = 0;
         self.snapshot = scopes;
+        self.capturing = None;
+        self.capture_hint = None;
+        self.status_notice = None;
         self.opened_at = ctx.input(|i| i.time);
         self.opened_pass = ctx.cumulative_pass_nr();
         self.need_focus = true;
@@ -80,6 +95,9 @@ impl CommandPaletteState {
         self.query.clear();
         self.selected_idx = 0;
         self.snapshot = scopes;
+        self.capturing = None;
+        self.capture_hint = None;
+        self.status_notice = None;
         self.opened_at = ctx.input(|i| i.time);
         self.opened_pass = ctx.cumulative_pass_nr();
         self.need_focus = true;
@@ -93,6 +111,9 @@ impl CommandPaletteState {
         self.query.clear();
         self.selected_idx = 0;
         self.snapshot.clear();
+        self.capturing = None;
+        self.capture_hint = None;
+        self.status_notice = None;
         self.need_focus = false;
         self.reset_scroll = false;
     }
@@ -193,51 +214,162 @@ pub fn show(
     }
 
     let max_list_h = if anchored.is_some() { ANCHORED_MAX_LIST_H } else { PALETTE_MAX_LIST_H };
-
-    // Keyboard navigation while palette is open (resolved before input & scroll
-    // layout so the selected row's reveal offset settles in the same frame).
-    // Check `Shift+Tab` BEFORE plain `Tab` because egui's `consume_key(NONE, Tab)`
-    // matches logically even when `Shift` is held.
+    let now = ctx.input(|i| i.time);
     let mut reveal_selected = false;
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-        state.close();
-        return false;
-    }
-    let shift_tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::Tab));
-    let plain_tab = !shift_tab && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
-    if !matches.is_empty() {
-        let page_step = (max_list_h / (ROW_H + ROW_GAP)).floor().max(1.0) as usize;
-        if plain_tab || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
-            state.selected_idx = (state.selected_idx + 1) % matches.len();
-            reveal_selected = true;
-        }
-        if shift_tab || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
-            state.selected_idx = (state.selected_idx + matches.len() - 1) % matches.len();
-            reveal_selected = true;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::PageDown)) {
-            state.selected_idx = (state.selected_idx + page_step).min(matches.len() - 1);
-            reveal_selected = true;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::PageUp)) {
-            state.selected_idx = state.selected_idx.saturating_sub(page_step);
-            reveal_selected = true;
-        }
-        if query_empty {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Home)) {
-                state.selected_idx = 0;
-                reveal_selected = true;
+
+    // Inline shortcut capture mode: intercept all pressed keys & text events BEFORE
+    // navigation or filter input so typing is suppressed and `Esc` cancels capture
+    // without closing the Command Palette.
+    let was_capturing = state.capturing.is_some();
+    if let Some(target_cmd) = state.capturing {
+        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+        for ev in events {
+            if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = ev {
+                if key == Key::Escape {
+                    state.capturing = None;
+                    state.capture_hint = None;
+                    state.need_focus = true;
+                    ctx.request_repaint();
+                    break;
+                }
+                if (key == Key::Backspace || key == Key::Delete)
+                    && !modifiers.command
+                    && !modifiers.shift
+                    && !modifiers.alt
+                {
+                    if keymap.is_customized(target_cmd) {
+                        queue.push(Action::ResetShortcut(target_cmd));
+                        let msg = match target_cmd.default_chord() {
+                            Some(def) => format!("Reset to {}", def.display_label()),
+                            None => "Shortcut cleared".to_string(),
+                        };
+                        state.status_notice = Some((msg, now));
+                    } else if keymap.chord(target_cmd).is_some() {
+                        queue.push(Action::SetShortcut(target_cmd, None));
+                        state.status_notice = Some(("Shortcut cleared".to_string(), now));
+                    }
+                    state.capturing = None;
+                    state.capture_hint = None;
+                    state.need_focus = true;
+                    ctx.request_repaint();
+                    break;
+                }
+                if KeyChord::is_valid_binding(key, modifiers) {
+                    let chord = KeyChord::from_egui_key(key, modifiers);
+                    let lbl = chord.display_label();
+                    let msg = if let Some(other) = keymap.conflicting_command(&chord, target_cmd) {
+                        format!("Reassigned {lbl} from {}", other.title())
+                    } else {
+                        format!("Assigned {lbl}")
+                    };
+                    state.status_notice = Some((msg, now));
+                    queue.push(Action::SetShortcut(target_cmd, Some(chord)));
+                    state.capturing = None;
+                    state.capture_hint = None;
+                    state.need_focus = true;
+                    ctx.request_repaint();
+                    break;
+                } else {
+                    state.capture_hint = Some(if cfg!(target_os = "macos") {
+                        "Use ⌘ / ⌥ or F1–F12 (Esc, ⌫)".to_string()
+                    } else {
+                        "Use Ctrl / Alt or F1–F12 (Esc, ⌫)".to_string()
+                    });
+                    ctx.request_repaint();
+                    break;
+                }
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::End)) {
-                state.selected_idx = matches.len() - 1;
-                reveal_selected = true;
-            }
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
-            let action = matches[state.selected_idx].command.action.clone();
+        // Strip all key presses & text events while capturing so the filter input never
+        // receives stray characters and Escape/Enter never propagate.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                !matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::Text(_))
+            });
+        });
+    } else {
+        // Keyboard navigation while palette is open (resolved before input & scroll
+        // layout so the selected row's reveal offset settles in the same frame).
+        // Check `Shift+Tab` BEFORE plain `Tab` and `Opt+Enter` / `Alt+Enter` BEFORE
+        // plain `Enter` because egui's `consume_key(NONE, ...)` matches with modifiers held.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             state.close();
-            queue.push(action);
             return false;
+        }
+        let shift_tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::Tab));
+        let plain_tab =
+            !shift_tab && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
+        if !matches.is_empty() {
+            let opt_enter = ctx.input_mut(|i| {
+                let pos = i.events.iter().position(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key { key: Key::Enter, pressed: true, modifiers: m, .. }
+                            if m.alt && !m.command && !m.ctrl
+                    )
+                });
+                if let Some(idx) = pos {
+                    i.events.remove(idx);
+                    i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                    true
+                } else {
+                    false
+                }
+            });
+            if opt_enter {
+                let sel_cmd = matches[state.selected_idx].command.id;
+                if sel_cmd.is_rebindable() {
+                    state.capturing = Some(sel_cmd);
+                    state.capture_hint = None;
+                    state.status_notice = None;
+                    reveal_selected = true;
+                    ctx.request_repaint();
+                }
+            } else {
+                let page_step = (max_list_h / (ROW_H + ROW_GAP)).floor().max(1.0) as usize;
+                if plain_tab || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+                    state.selected_idx = (state.selected_idx + 1) % matches.len();
+                    reveal_selected = true;
+                }
+                if shift_tab || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+                    state.selected_idx = (state.selected_idx + matches.len() - 1) % matches.len();
+                    reveal_selected = true;
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::PageDown)) {
+                    state.selected_idx = (state.selected_idx + page_step).min(matches.len() - 1);
+                    reveal_selected = true;
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::PageUp)) {
+                    state.selected_idx = state.selected_idx.saturating_sub(page_step);
+                    reveal_selected = true;
+                }
+                if query_empty {
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Home)) {
+                        state.selected_idx = 0;
+                        reveal_selected = true;
+                    }
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::End)) {
+                        state.selected_idx = matches.len() - 1;
+                        reveal_selected = true;
+                    }
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+                    let action = matches[state.selected_idx].command.action.clone();
+                    state.close();
+                    queue.push(action);
+                    return false;
+                }
+            }
+        }
+    }
+    let _ = was_capturing;
+
+    // Expire transient status notice after 3.5 seconds.
+    if let Some((_, set_at)) = &state.status_notice {
+        if now - *set_at > 3.5 {
+            state.status_notice = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 
@@ -255,7 +387,6 @@ pub fn show(
     };
 
     let el = ds.el();
-    let now = ctx.input(|i| i.time);
     let pass = ctx.cumulative_pass_nr();
     let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     let dur = ds.overlays.motion.duration_secs(el);
@@ -272,6 +403,9 @@ pub fn show(
     let screen = ctx.content_rect();
     let mut dismiss = false;
     let mut chosen: Option<Action> = None;
+    let mut start_capture: Option<(usize, CommandId)> = None;
+    #[cfg(test)]
+    state.last_badge_rects.clear();
 
     let card_id = Id::unique("shell_cmdk_card");
     let card_layer = egui::LayerId::new(Order::Foreground, card_id);
@@ -357,11 +491,12 @@ pub fn show(
                     let prev_query = state.query.clone();
                     // Wait until the opening click has finished before claiming focus so egui
                     // does not drop focus on the same pass as the mouse click on `•••`.
-                    let req_focus = state.need_focus
+                    let req_focus = state.capturing.is_none()
+                        && state.need_focus
                         && !ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
                     if req_focus {
                         state.need_focus = false;
-                    } else if state.need_focus {
+                    } else if state.need_focus && state.capturing.is_none() {
                         ctx.request_repaint();
                     }
 
@@ -522,20 +657,36 @@ pub fn show(
                                                     );
                                                 }
                                                 let selected = idx == state.selected_idx;
-                                                let (clicked, hovered) = paint_command_row(
+                                                let capturing_this =
+                                                    state.capturing == Some(item.command.id)
+                                                        && selected;
+                                                let row_out = paint_command_row(
                                                     ui,
                                                     ds,
                                                     list_w,
+                                                    idx,
                                                     item,
                                                     selected,
+                                                    capturing_this,
+                                                    state.capture_hint.as_deref(),
+                                                    anchored.is_some(),
                                                     !query_empty,
                                                     &state.query,
                                                     keymap,
                                                 );
-                                                if hovered && pointer_moved {
+                                                #[cfg(test)]
+                                                if let Some(br) = row_out.badge_rect {
+                                                    state.last_badge_rects.insert(idx, br);
+                                                }
+                                                if row_out.hovered
+                                                    && pointer_moved
+                                                    && state.capturing.is_none()
+                                                {
                                                     state.selected_idx = idx;
                                                 }
-                                                if clicked {
+                                                if row_out.shortcut_clicked {
+                                                    start_capture = Some((idx, item.command.id));
+                                                } else if row_out.row_clicked {
                                                     chosen = Some(item.command.action.clone());
                                                 }
                                             }
@@ -560,19 +711,75 @@ pub fn show(
                         );
                         let (foot_r, _) =
                             ui.allocate_exact_size(vec2(card_w, 28.0), Sense::hover());
-                        let footer_txt = format!(
-                            "↑↓ Navigate  ·  ⏎ Run  ·  Esc Close     {} action{}",
+                        let count_txt = format!(
+                            "{} action{}",
                             matches.len(),
                             if matches.len() == 1 { "" } else { "s" }
                         );
-                        let (sh, m) = prepare_custom(
+                        let (csh, cm) = prepare_custom(
                             ui.ctx(),
-                            &footer_txt,
+                            &count_txt,
                             TextRole::Kicker.size(),
                             TextRole::Kicker.line_height(),
                             Weight::Regular,
                             ds.cs.muted_text,
-                            (card_w - 24.0).max(60.0),
+                            96.0,
+                            1,
+                            false,
+                            false,
+                        );
+                        let count_w = cm.box_rect.width();
+                        paint_on_baseline(
+                            ui.painter(),
+                            csh,
+                            cm,
+                            foot_r.right() - 12.0 - count_w,
+                            foot_r.center().y + cm.ascender_h * 0.5,
+                        );
+
+                        let (left_txt, left_ink) = if state.capturing.is_some() {
+                            (
+                                "Press shortcut  ·  ⌫ Clear/reset  ·  Esc Cancel".to_string(),
+                                ds.cs.accent().text_low(),
+                            )
+                        } else if let Some((notice, _)) = &state.status_notice {
+                            (notice.clone(), ds.cs.accent().text_low())
+                        } else {
+                            let selected_cmd = matches.get(state.selected_idx).map(|m| m.command.id);
+                            let shortcut_legend = selected_cmd
+                                .filter(|id| id.is_rebindable())
+                                .map(|id| {
+                                    let verb = if keymap.chord(id).is_some() {
+                                        "Edit shortcut"
+                                    } else {
+                                        "Assign shortcut"
+                                    };
+                                    if cfg!(target_os = "macos") {
+                                        format!("  ·  ⌥↵ {verb}")
+                                    } else {
+                                        format!("  ·  Alt+Enter {verb}")
+                                    }
+                                })
+                                .unwrap_or_default();
+                            (
+                                format!(
+                                    "↑↓ Navigate  ·  ⏎ Run{shortcut_legend}  ·  Esc Close"
+                                ),
+                                ds.cs.muted_text,
+                            )
+                        };
+                        let (sh, m) = prepare_custom(
+                            ui.ctx(),
+                            &left_txt,
+                            TextRole::Kicker.size(),
+                            TextRole::Kicker.line_height(),
+                            if state.capturing.is_some() || state.status_notice.is_some() {
+                                Weight::Strong
+                            } else {
+                                Weight::Regular
+                            },
+                            left_ink,
+                            (card_w - 32.0 - count_w).max(60.0),
                             1,
                             false,
                             false,
@@ -628,6 +835,14 @@ pub fn show(
         }
     }
 
+    if let Some((idx, cmd_id)) = start_capture {
+        state.selected_idx = idx;
+        state.capturing = Some(cmd_id);
+        state.capture_hint = None;
+        state.status_notice = None;
+        ctx.request_repaint();
+        return true;
+    }
     if let Some(action) = chosen {
         state.close();
         queue.push(action);
@@ -692,15 +907,22 @@ fn paint_group_header(ui: &mut Ui, ds: &DesktopDs, width: f32, title: &str) {
     );
 }
 
+struct RowInteraction {
+    row_clicked: bool,
+    shortcut_clicked: bool,
+    hovered: bool,
+    #[cfg(test)]
+    badge_rect: Option<Rect>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_command_row(
-    ui: &mut Ui, ds: &DesktopDs, width: f32, item: &RankedCommand, selected: bool,
-    show_scope_tag: bool, query: &str, keymap: &Keymap<'_>,
-) -> (bool, bool) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    ui: &mut Ui, ds: &DesktopDs, width: f32, idx: usize, item: &RankedCommand, selected: bool,
+    capturing_this: bool, capture_hint: Option<&str>, anchored: bool, show_scope_tag: bool,
+    query: &str, keymap: &Keymap<'_>,
+) -> RowInteraction {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
+    let row_hovered_raw = ui.rect_contains_pointer(rect);
     let radius = ds.el().corner.control_radius(ROW_H);
     let fill = if selected {
         if item.command.destructive {
@@ -708,7 +930,7 @@ fn paint_command_row(
         } else {
             ds.cs.accent().ui_bg()
         }
-    } else if resp.hovered() {
+    } else if row_hovered_raw {
         ds.cs.neutral.ui_bg()
     } else {
         Color32::TRANSPARENT
@@ -744,11 +966,100 @@ fn paint_command_row(
         x += 24.0;
     }
 
-    // Reserve right edge for shortcut hint obeying the DS `KbdStyle` (`Inline` in production).
+    // Reserve right edge for inline shortcut capture pill, clickable shortcut badge,
+    // or subtle hover `+ Shortcut` affordance on rebindable rows.
     let mut right_x = rect.right() - 10.0;
-    if let Some(kbd) = keymap.label(item.command.id) {
+    let mut shortcut_clicked = false;
+    let mut badge_hovered = false;
+    let mut trailing_rect: Option<Rect> = None;
+
+    if capturing_this {
+        let prompt = if anchored {
+            "Press keys… (Esc, ⌫)"
+        } else {
+            capture_hint.unwrap_or("Press shortcut… (Esc cancel, ⌫ clear)")
+        };
+        let max_pill_w = (width - (x - rect.left()) - 64.0).clamp(110.0, 260.0);
+        let (psh, pm) = prepare_custom(
+            ui.ctx(),
+            prompt,
+            11.0,
+            14.0,
+            Weight::Strong,
+            ds.cs.accent().text_high(),
+            max_pill_w,
+            1,
+            false,
+            false,
+        );
+        let pad_x = 8.0;
+        let pill_w = (pm.box_rect.width() + pad_x * 2.0).min(max_pill_w + pad_x * 2.0);
+        let pill_h = 22.0;
+        let pill_r = Rect::from_min_size(
+            pos2(right_x - pill_w, rect.center().y - pill_h * 0.5),
+            vec2(pill_w, pill_h),
+        );
+        ui.painter()
+            .rect_filled(pill_r, CornerRadius::same(5), ds.cs.accent().ui_bg_hover());
+        ui.painter().rect_stroke(
+            pill_r,
+            CornerRadius::same(5),
+            Stroke::new(1.0, ds.cs.accent().solid()),
+            StrokeKind::Inside,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            psh,
+            pm,
+            pill_r.left() + pad_x,
+            pill_r.center().y + pm.ascender_h * 0.5,
+        );
+        trailing_rect = Some(pill_r);
+        right_x = pill_r.left() - 8.0;
+    } else if let Some(kbd) = keymap.label(item.command.id) {
         let tokens = crate::components::ds::kit::button::shortcut_tokens(&kbd);
-        let kbd_ink = if selected {
+        let kbd_w = crate::components::ds::kit::input::measure_kbd(ui, ds.el().kbd, &tokens, ROW_H);
+        let pad_x = 5.0;
+        let badge_w = kbd_w + pad_x * 2.0;
+        let badge_h = 22.0;
+        let badge_r = Rect::from_min_size(
+            pos2(right_x + pad_x - badge_w, rect.center().y - badge_h * 0.5),
+            vec2(badge_w, badge_h),
+        );
+        let mut badge_is_hot = false;
+        if item.command.id.is_rebindable() {
+            let badge_resp = ui.interact(
+                badge_r,
+                ui.scope_id().with(("cmdk_kbd", idx, item.command.id.as_str())),
+                Sense::click(),
+            );
+            badge_is_hot = badge_resp.hovered();
+            if badge_is_hot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                let hot_bg = if selected {
+                    ds.cs.accent().ui_bg_hover()
+                } else {
+                    ds.cs.neutral.ui_bg_hover()
+                };
+                ui.painter()
+                    .rect_filled(badge_r, CornerRadius::same(5), hot_bg);
+                crate::components::ds::show_tooltip(
+                    ui.ctx(),
+                    ds,
+                    &badge_resp,
+                    "Click to edit shortcut",
+                    None,
+                );
+            }
+            if badge_resp.clicked() {
+                shortcut_clicked = true;
+            }
+            badge_hovered = badge_is_hot;
+            trailing_rect = Some(badge_r);
+        }
+        let kbd_ink = if badge_is_hot {
+            ds.cs.accent().text_high()
+        } else if selected {
             if item.command.destructive {
                 ds.cs.danger().text_low()
             } else {
@@ -757,7 +1068,7 @@ fn paint_command_row(
         } else {
             ds.cs.muted_text
         };
-        let kbd_w = crate::components::ds::kit::input::paint_kbd_right(
+        let painted_w = crate::components::ds::kit::input::paint_kbd_right(
             ui,
             &ds.cs,
             ds.el().kbd,
@@ -767,8 +1078,83 @@ fn paint_command_row(
             ROW_H,
             kbd_ink,
         );
-        if kbd_w > 0.0 {
-            right_x -= kbd_w + 10.0;
+        if painted_w > 0.0 {
+            right_x = badge_r.left() - 8.0;
+        }
+    } else if item.command.id.is_rebindable() && (selected || row_hovered_raw) {
+        let lbl = "+ Shortcut";
+        let (ash, am) = prepare_custom(
+            ui.ctx(),
+            lbl,
+            11.0,
+            14.0,
+            Weight::Regular,
+            ds.cs.muted_text,
+            84.0,
+            1,
+            false,
+            false,
+        );
+        let pad_x = 6.0;
+        let pill_w = am.box_rect.width() + pad_x * 2.0;
+        let pill_h = 20.0;
+        let pill_r = Rect::from_min_size(
+            pos2(right_x - pill_w, rect.center().y - pill_h * 0.5),
+            vec2(pill_w, pill_h),
+        );
+        if pill_r.left() > x + 64.0 {
+            let add_resp = ui.interact(
+                pill_r,
+                ui.scope_id().with(("cmdk_add_kbd", idx, item.command.id.as_str())),
+                Sense::click(),
+            );
+            let is_hot = add_resp.hovered();
+            if is_hot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let bg = if is_hot {
+                ds.cs.accent().ui_bg_hover()
+            } else if selected {
+                ds.cs.accent().ui_bg()
+            } else {
+                ds.cs.neutral.subtle_bg()
+            };
+            ui.painter().rect_filled(pill_r, CornerRadius::same(4), bg);
+            if is_hot {
+                let (hsh, hm) = prepare_custom(
+                    ui.ctx(),
+                    lbl,
+                    11.0,
+                    14.0,
+                    Weight::Strong,
+                    ds.cs.accent().text_high(),
+                    84.0,
+                    1,
+                    false,
+                    false,
+                );
+                paint_on_baseline(
+                    ui.painter(),
+                    hsh,
+                    hm,
+                    pill_r.left() + pad_x,
+                    pill_r.center().y + hm.ascender_h * 0.5,
+                );
+            } else {
+                paint_on_baseline(
+                    ui.painter(),
+                    ash,
+                    am,
+                    pill_r.left() + pad_x,
+                    pill_r.center().y + am.ascender_h * 0.5,
+                );
+            }
+            if add_resp.clicked() {
+                shortcut_clicked = true;
+            }
+            badge_hovered = is_hot;
+            trailing_rect = Some(pill_r);
+            right_x = pill_r.left() - 8.0;
         }
     }
 
@@ -882,7 +1268,24 @@ fn paint_command_row(
         );
     }
 
-    (resp.clicked(), resp.hovered())
+    let body_right = trailing_rect.map_or(rect.right(), |r| r.left().max(rect.left()));
+    let body_rect = Rect::from_min_max(rect.min, pos2(body_right, rect.bottom()));
+    let body_resp = ui.interact(
+        body_rect,
+        ui.scope_id().with(("cmdk_row", idx, item.command.id.as_str())),
+        Sense::click(),
+    );
+    if body_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    RowInteraction {
+        row_clicked: body_resp.clicked() && !shortcut_clicked && !capturing_this,
+        shortcut_clicked,
+        hovered: body_resp.hovered() || badge_hovered,
+        #[cfg(test)]
+        badge_rect: trailing_rect,
+    }
 }
 
 #[cfg(test)]
@@ -1406,5 +1809,380 @@ mod tests {
         st.open_with(&ctx, many_command_scopes(4));
         let modal_ds = resolve_effective_ds(&ds, &st);
         assert_eq!(modal_ds.cs.seed.accent, ds.cs.seed.accent);
+    }
+
+    fn key_mod_event(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn step_frame_with_overrides(
+        ctx: &Context, st: &mut CommandPaletteState,
+        overrides: &BTreeMap<CommandId, Option<KeyChord>>, queue: &mut Vec<Action>, time: f64,
+        events: Vec<egui::Event>,
+    ) {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let keymap = Keymap::with_overrides(overrides);
+        let mut out = ctx.run_ui(raw, |ui| {
+            let ds = DesktopDs::resolve(ui.ctx());
+            show(ui.ctx(), &ds, st, &keymap, queue);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn shortcut_test_scopes() -> CommandScopeStack {
+        let mut scopes = CommandScopeStack::default();
+        scopes.push_inner(CommandScope {
+            title: "App".into(),
+            tag: "App".into(),
+            commands: vec![
+                Command::new(
+                    CommandId::AppSaveAll,
+                    "Save All",
+                    Some(crate::components::phosphor::FLOPPY_DISK),
+                    true,
+                    "save",
+                    Action::SaveAll,
+                ),
+                Command::new(
+                    CommandId::FileDuplicate,
+                    "Duplicate Note",
+                    Some(crate::components::phosphor::COPY),
+                    false,
+                    "duplicate",
+                    Action::SaveAll,
+                ),
+                Command::new(
+                    CommandId::AppNewNote,
+                    "New Note",
+                    Some(crate::components::phosphor::NOTE_PENCIL),
+                    true,
+                    "new",
+                    Action::Create,
+                ),
+            ],
+        });
+        scopes
+    }
+
+    #[test]
+    fn opt_enter_captures_binds_handles_conflicts_resets_and_esc_keeps_palette_open() {
+        let ctx = test_ctx();
+        let mut st = CommandPaletteState::default();
+        let mut overrides: BTreeMap<CommandId, Option<KeyChord>> = BTreeMap::new();
+        let mut queue = Vec::new();
+        let mut t = 0.0;
+
+        st.open_with(&ctx, shortcut_test_scopes());
+        for _ in 0..3 {
+            t += 0.2;
+            step_frame_with_overrides(&ctx, &mut st, &overrides, &mut queue, t, vec![]);
+        }
+        assert!(st.open);
+        assert_eq!(st.selected_idx, 0);
+        assert_eq!(st.capturing, None);
+
+        // 1. Enter inline shortcut capture on row 0 (`AppSaveAll`) via Opt+Enter / Alt+Enter.
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_mod_event(Key::Enter, egui::Modifiers::ALT)],
+        );
+        assert!(st.open, "Opt+Enter must keep palette open");
+        assert_eq!(st.capturing, Some(CommandId::AppSaveAll));
+        assert!(queue.is_empty(), "Opt+Enter must not execute the selected command");
+
+        // 2. Typing a plain letter while capturing must NOT pollute query and keeps capturing.
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_event(Key::A), egui::Event::Text("a".into())],
+        );
+        assert_eq!(st.query, "", "filter typing must be suppressed during shortcut capture");
+        assert_eq!(st.capturing, Some(CommandId::AppSaveAll));
+        assert!(st.capture_hint.is_some());
+
+        // 3. Esc cancels capture WITHOUT closing the Command Palette!
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_event(Key::Escape)],
+        );
+        assert!(st.open, "Esc during capture must keep Command Palette open");
+        assert_eq!(st.capturing, None);
+        assert!(st.need_focus || ctx.memory(|m| m.has_focus(Id::unique("shell_cmdk_input").with("edit"))));
+
+        // 4. Re-enter capture via Opt+Enter and bind a new chord (`Cmd+Shift+J`).
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_mod_event(Key::Enter, egui::Modifiers::ALT)],
+        );
+        assert_eq!(st.capturing, Some(CommandId::AppSaveAll));
+
+        t += 0.05;
+        let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_mod_event(Key::J, cmd_shift)],
+        );
+        assert!(st.open, "binding shortcut must return to open palette");
+        assert_eq!(st.capturing, None);
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(
+            &queue[0],
+            Action::SetShortcut(CommandId::AppSaveAll, Some(c)) if *c == KeyChord::cmd_shift("J")
+        ));
+        overrides.insert(CommandId::AppSaveAll, Some(KeyChord::cmd_shift("J")));
+        queue.clear();
+
+        // 5. Enter capture again and press Backspace -> resets customized chord back to default.
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_mod_event(Key::Enter, egui::Modifiers::ALT)],
+        );
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_event(Key::Backspace)],
+        );
+        assert!(st.open);
+        assert_eq!(st.capturing, None);
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(&queue[0], Action::ResetShortcut(CommandId::AppSaveAll)));
+        overrides.remove(&CommandId::AppSaveAll);
+        queue.clear();
+
+        // 6. Conflict handling: bind `FileDuplicate` (row 1) to `Cmd+N` (owned by `AppNewNote`).
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_event(Key::ArrowDown)],
+        );
+        assert_eq!(st.selected_idx, 1);
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_mod_event(Key::Enter, egui::Modifiers::ALT)],
+        );
+        assert_eq!(st.capturing, Some(CommandId::FileDuplicate));
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_mod_event(Key::N, egui::Modifiers::COMMAND)],
+        );
+        assert_eq!(st.capturing, None);
+        assert!(
+            st.status_notice
+                .as_ref()
+                .is_some_and(|(msg, _)| msg.contains("Reassigned") && msg.contains("New note")),
+            "expected conflict reassignment notice, got {:?}",
+            st.status_notice
+        );
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(
+            &queue[0],
+            Action::SetShortcut(CommandId::FileDuplicate, Some(c)) if *c == KeyChord::cmd("N")
+        ));
+
+        // 7. Second Esc (when not capturing) closes the Command Palette.
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_event(Key::Escape)],
+        );
+        assert!(!st.open, "Esc outside capture mode must close Command Palette");
+    }
+
+    #[test]
+    fn clicking_shortcut_badge_or_add_shortcut_enters_capture_without_running_command() {
+        let ctx = test_ctx();
+        let mut st = CommandPaletteState::default();
+        let overrides = BTreeMap::new();
+        let mut queue = Vec::new();
+        let mut t = 0.0;
+
+        st.open_with(&ctx, shortcut_test_scopes());
+        for _ in 0..3 {
+            t += 0.2;
+            step_frame_with_overrides(&ctx, &mut st, &overrides, &mut queue, t, vec![]);
+        }
+
+        // Row 0 (`AppSaveAll`) has default shortcut `⌘S` / `Ctrl+S` -> click its trailing badge.
+        let badge0 = *st
+            .last_badge_rects
+            .get(&0)
+            .expect("row 0 shortcut badge rect recorded");
+        let p0 = badge0.center();
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![egui::Event::PointerButton {
+                pos: p0,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(st.open);
+        assert_eq!(st.capturing, Some(CommandId::AppSaveAll));
+        assert!(queue.is_empty(), "clicking shortcut badge must not run the command");
+
+        // Cancel capture, select row 1 (`FileDuplicate`, unbound) -> `+ Shortcut` pill appears.
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_event(Key::Escape)],
+        );
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![key_event(Key::ArrowDown)],
+        );
+        t += 0.05;
+        step_frame_with_overrides(&ctx, &mut st, &overrides, &mut queue, t, vec![]);
+        let add_pill = *st
+            .last_badge_rects
+            .get(&1)
+            .expect("selected unbound rebindable row must show + Shortcut pill");
+        let p1 = add_pill.center();
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![
+                egui::Event::PointerMoved(p1),
+                egui::Event::PointerButton {
+                    pos: p1,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        t += 0.05;
+        step_frame_with_overrides(
+            &ctx,
+            &mut st,
+            &overrides,
+            &mut queue,
+            t,
+            vec![egui::Event::PointerButton {
+                pos: p1,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(st.open);
+        assert_eq!(st.capturing, Some(CommandId::FileDuplicate));
+        assert!(queue.is_empty(), "clicking + Shortcut pill must not run the command");
+    }
+
+    #[test]
+    fn shell_apply_resolves_shortcut_conflicts_and_persists_overrides() {
+        let mut h = crate::shell::test_harness::HeadlessShell::new();
+        // `AppNewNote` defaults to Cmd+N; assign Cmd+N to `FileDuplicate` -> reassigns cleanly!
+        h.apply(Action::SetShortcut(CommandId::FileDuplicate, Some(KeyChord::cmd("N"))));
+        let km = Keymap::with_overrides(&h.app.settings.keymap);
+        assert_eq!(km.chord(CommandId::FileDuplicate), Some(KeyChord::cmd("N")));
+        assert_eq!(
+            km.chord(CommandId::AppNewNote),
+            None,
+            "conflicting previous owner must be unbound cleanly"
+        );
+
+        // Reset `AppNewNote` back to default Cmd+N -> unbinds `FileDuplicate` cleanly!
+        h.apply(Action::ResetShortcut(CommandId::AppNewNote));
+        let km2 = Keymap::with_overrides(&h.app.settings.keymap);
+        assert_eq!(km2.chord(CommandId::AppNewNote), Some(KeyChord::cmd("N")));
+        assert_eq!(km2.chord(CommandId::FileDuplicate), None);
     }
 }
