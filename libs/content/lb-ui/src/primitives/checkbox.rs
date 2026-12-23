@@ -639,18 +639,28 @@ pub fn paint(
         } else {
             &CHECK_POLYLINE
         };
+        // Blend opaquely against `checked_fill` rather than using partial alpha so
+        // egui's 2-segment `Shape::line` never double-blends at the checkmark elbow.
+        let mark_color = lerp_color(palette.checked_fill, palette.mark, look.fill);
         paint_mark(
             p,
             box_rect,
             mark_pts,
             look.draw,
             look.check_scale,
-            palette.mark.gamma_multiply(look.fill),
+            mark_color,
         );
     }
 
     if !props.disabled && !props.state.is_on() && hover_e > 0.01 && look.fill < 0.99 {
-        let ghost = palette.ghost_mark.gamma_multiply(GHOST_ALPHA * hover_e * (1.0 - look.fill));
+        // Resolve an opaque color against the hovered box fill instead of using partial
+        // opacity so the 2-segment checkmark never stacks darker at its bottom corner.
+        let interior = lerp_color(cs.neutral.subtle, cs.neutral.fill, hover_e);
+        let ghost = lerp_color(
+            interior,
+            palette.ghost_mark,
+            GHOST_ALPHA * hover_e * (1.0 - look.fill),
+        );
         paint_mark(p, box_rect, &CHECK_POLYLINE, 1.0, 1.0, ghost);
     }
 
