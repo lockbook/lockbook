@@ -272,6 +272,11 @@ impl CommandId {
         }
     }
 
+    /// Whether this command supports assigning/rebinding a keyboard shortcut.
+    pub const fn is_rebindable(self) -> bool {
+        !matches!(self, Self::FileSetColor)
+    }
+
     pub fn default_chord(self) -> Option<KeyChord> {
         match self {
             Self::FilePin => Some(KeyChord::cmd_shift("P")),
@@ -338,6 +343,55 @@ impl KeyChord {
 
     pub fn alt(key: &str) -> Self {
         Self { key: key.to_string(), cmd: false, shift: false, alt: true }
+    }
+
+    /// True when `(key, modifiers)` forms a valid bindable shortcut chord
+    /// (requires `Cmd`/`Ctrl` or `Alt`/`Opt`, or a function key `F1`–`F35`).
+    pub fn is_valid_binding(key: Key, modifiers: Modifiers) -> bool {
+        if key == Key::Escape {
+            return false;
+        }
+        if modifiers.command || modifiers.alt {
+            return true;
+        }
+        matches!(
+            key,
+            Key::F1
+                | Key::F2
+                | Key::F3
+                | Key::F4
+                | Key::F5
+                | Key::F6
+                | Key::F7
+                | Key::F8
+                | Key::F9
+                | Key::F10
+                | Key::F11
+                | Key::F12
+                | Key::F13
+                | Key::F14
+                | Key::F15
+                | Key::F16
+                | Key::F17
+                | Key::F18
+                | Key::F19
+                | Key::F20
+                | Key::F21
+                | Key::F22
+                | Key::F23
+                | Key::F24
+                | Key::F25
+                | Key::F26
+                | Key::F27
+                | Key::F28
+                | Key::F29
+                | Key::F30
+                | Key::F31
+                | Key::F32
+                | Key::F33
+                | Key::F34
+                | Key::F35
+        )
     }
 
     /// Capture a pressed key + modifiers into a serializable `KeyChord`.
@@ -430,6 +484,19 @@ impl<'a> Keymap<'a> {
 
     pub fn label(&self, id: CommandId) -> Option<String> {
         self.chord(id).map(|c| c.display_label())
+    }
+
+    /// True when `id`'s active binding differs from its built-in default chord.
+    pub fn is_customized(&self, id: CommandId) -> bool {
+        self.chord(id) != id.default_chord()
+    }
+
+    /// Find another command currently bound to `chord` (excluding `ignore`).
+    pub fn conflicting_command(&self, chord: &KeyChord, ignore: CommandId) -> Option<CommandId> {
+        CommandId::ALL
+            .iter()
+            .copied()
+            .find(|&id| id != ignore && self.chord(id).as_ref() == Some(chord))
     }
 
     /// Consume the bound shortcut for `id` from `ctx` if pressed this frame.

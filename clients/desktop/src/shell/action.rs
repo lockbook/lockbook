@@ -547,6 +547,7 @@ pub enum Action {
     SetPrefUpdateLinks(bool),
     SetPrefOpenInNewTab(bool),
     SetPrefPreferInAppLocalFiles(bool),
+    SetPrefComposerSendWithCmdEnter(bool),
     SetPrefSidebarUsage(bool),
     SetPrefCollapsedSidebar(crate::settings::CollapsedSidebarStyle),
 
@@ -627,13 +628,23 @@ pub enum Action {
         doc_id: Uuid,
         attachment_id: Uuid,
     },
-    /// Delete a single attachment file from `doc_id`'s attachments folder.
+    /// Delete a single attachment file from `doc_id`'s attachments folder (soft-archived during Undo window).
     DeleteAttachment {
         doc_id: Uuid,
         attachment_id: Uuid,
     },
-    /// Delete all unreferenced attachment files for `doc_id`.
+    /// Delete all unreferenced attachment files for `doc_id` (soft-archived during Undo window).
     RemoveUnusedAttachments {
+        doc_id: Uuid,
+        ids: Vec<Uuid>,
+    },
+    /// Undo soft-archived attachment removal in place, preserving original `Uuid` and v3 history.
+    RestoreAttachments {
+        doc_id: Uuid,
+        ids: Vec<Uuid>,
+    },
+    /// Permanently commit soft-archived attachment deletion once the Undo toast expires.
+    FinalizeDeletedAttachments {
         doc_id: Uuid,
         ids: Vec<Uuid>,
     },
@@ -777,6 +788,7 @@ impl Action {
             Self::SetPrefUpdateLinks(_) => "SetPrefUpdateLinks",
             Self::SetPrefOpenInNewTab(_) => "SetPrefOpenInNewTab",
             Self::SetPrefPreferInAppLocalFiles(_) => "SetPrefPreferInAppLocalFiles",
+            Self::SetPrefComposerSendWithCmdEnter(_) => "SetPrefComposerSendWithCmdEnter",
             Self::SetPrefSidebarUsage(_) => "SetPrefSidebarUsage",
             Self::SetPrefCollapsedSidebar(_) => "SetPrefCollapsedSidebar",
             Self::SetPrefAllowWayland(_) => "SetPrefAllowWayland",
@@ -819,6 +831,8 @@ impl Action {
             Self::InsertAttachmentLink { .. } => "InsertAttachmentLink",
             Self::DeleteAttachment { .. } => "DeleteAttachment",
             Self::RemoveUnusedAttachments { .. } => "RemoveUnusedAttachments",
+            Self::RestoreAttachments { .. } => "RestoreAttachments",
+            Self::FinalizeDeletedAttachments { .. } => "FinalizeDeletedAttachments",
             Self::ToggleAttachmentsPopover(_) => "ToggleAttachmentsPopover",
             Self::SaveAll => "SaveAll",
         }

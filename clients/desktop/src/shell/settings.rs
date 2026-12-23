@@ -26,9 +26,9 @@ use crate::components::ds::{
 };
 use crate::components::{
     Button, FixedPadContent, NavItem, STROKE_HAIRLINE, Space, Spacer, Theme, ThemeFamily,
-    TypeRole, control_height, form_group, form_picker, form_row, form_segmented, form_toggle,
-    form_toggle_detail, form_value, icon_button, phosphor, section_label, sheet_dim, theme_family,
-    ui_width, with_h_pad,
+    TypeRole, control_height, form_group, form_picker, form_row, form_segmented,
+    form_segmented_detail, form_toggle, form_toggle_detail, form_value, icon_button, phosphor,
+    section_label, sheet_dim, theme_family, ui_width, with_h_pad,
 };
 use egui::{
     Align, Area, CornerRadius, Id, Label, Layout, Order, Pos2, Rect, Sense, Shape, Stroke,
@@ -476,6 +476,32 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
         .changed()
         {
             queue.push(A::SetPrefPreferInAppLocalFiles(prefer_in_app));
+        }
+    });
+
+    ui.add(Spacer::new(Space::Lg));
+    section_label(ui, t, "Threads");
+    form_group(ui, t, |ui| {
+        let mut send_idx = usize::from(app.settings.composer_send_with_cmd_enter);
+        #[cfg(target_os = "macos")]
+        let options = ["Return", "⌘ Return"];
+        #[cfg(not(target_os = "macos"))]
+        let options = ["Enter", "Ctrl+Enter"];
+        #[cfg(target_os = "macos")]
+        let detail = if send_idx == 0 {
+            "Press Return to send. Shift+Return behaves like Return in the editor."
+        } else {
+            "Press ⌘ Return to send. Plain Return behaves like Return in the editor."
+        };
+        #[cfg(not(target_os = "macos"))]
+        let detail = if send_idx == 0 {
+            "Press Enter to send. Shift+Enter behaves like Enter in the editor."
+        } else {
+            "Press Ctrl+Enter to send. Plain Enter behaves like Enter in the editor."
+        };
+        if form_segmented_detail(ui, t, "Send shortcut", detail, &options, &mut send_idx).changed()
+        {
+            queue.push(A::SetPrefComposerSendWithCmdEnter(send_idx == 1));
         }
     });
 
@@ -1278,5 +1304,40 @@ mod tests {
             let r = take_layout_readout(&ctx).expect("settings readout recorded");
             assert_plate_sane(&r, 760.0);
         }
+    }
+
+    #[test]
+    fn settings_app_renders_composer_send_shortcut_in_both_modes_and_apply_updates_setting() {
+        for cmd_enter in [false, true] {
+            let mut app = ShellApp {
+                modal: Some(Modal::Settings { cat: SettingsCat::App }),
+                ..Default::default()
+            };
+            app.settings.composer_send_with_cmd_enter = cmd_enter;
+            let ctx = Context::default();
+            workspace_rs::register_font_system(&ctx);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0))),
+                ..Default::default()
+            };
+            ctx.run_pass(input.clone(), install).textures_delta.clear();
+            ctx.run_pass(input, |ctx| {
+                install(ctx);
+                let t = ctx.get_lb_theme();
+                let mut q = Vec::new();
+                show(&mut app, ctx, &t, &mut q);
+            })
+            .textures_delta
+            .clear();
+            let r = take_layout_readout(&ctx).expect("settings readout recorded");
+            assert_plate_sane(&r, 760.0);
+        }
+
+        let mut h = crate::shell::test_harness::HeadlessShell::new();
+        assert!(!h.app.settings.composer_send_with_cmd_enter);
+        h.apply(A::SetPrefComposerSendWithCmdEnter(true));
+        assert!(h.app.settings.composer_send_with_cmd_enter);
+        h.apply(A::SetPrefComposerSendWithCmdEnter(false));
+        assert!(!h.app.settings.composer_send_with_cmd_enter);
     }
 }

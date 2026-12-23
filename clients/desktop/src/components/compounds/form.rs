@@ -289,6 +289,16 @@ pub fn form_segmented(
     out.expect("form_row always runs trailing")
 }
 
+pub fn form_segmented_detail(
+    ui: &mut Ui, t: &Theme, label: &str, detail: &str, options: &[&str], selected: &mut usize,
+) -> Response {
+    let mut out = None;
+    form_row_detail(ui, t, label, detail, |ui| {
+        out = Some(crate::components::atoms::segmented::segmented(ui, t, options, selected));
+    });
+    out.expect("form_row_detail always runs trailing")
+}
+
 pub fn form_picker(
     ui: &mut Ui, t: &Theme, label: &str, options: &[&str], selected: &mut usize,
 ) -> egui::InnerResponse<Option<usize>> {

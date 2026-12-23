@@ -81,6 +81,10 @@ pub struct Settings {
     pub collapsed_sidebar: CollapsedSidebarStyle,
     /// Open local file links in threads inside Lockbook tabs instead of handing off to the OS.
     pub prefer_in_app_local_files: bool,
+    /// Thread composer send shortcut: `false` = plain Enter sends (`Shift+Enter` newline);
+    /// `true` = `Cmd+Enter` / `Ctrl+Enter` sends (plain `Enter` newline).
+    #[serde(default)]
+    pub composer_send_with_cmd_enter: bool,
     /// Desktop-pinned folder ids (merged with `lb-rs`'s document pins in the sidebar).
     pub pinned_folders: Vec<lb::Uuid>,
     /// Local archive fallback for legacy v1/v2 metas (v3 metas persist `is_archived` natively).
@@ -163,6 +167,7 @@ impl Default for Settings {
             sidebar_usage: true,
             collapsed_sidebar: CollapsedSidebarStyle::default(),
             prefer_in_app_local_files: false,
+            composer_send_with_cmd_enter: false,
             pinned_folders: Vec::new(),
             local_archived: BTreeSet::new(),
             local_file_colors: BTreeMap::new(),
@@ -282,5 +287,18 @@ mod tests {
         let json = serde_json::to_string(&enabled).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
         assert!(loaded.prefer_in_app_local_files);
+    }
+
+    #[test]
+    fn composer_send_with_cmd_enter_defaults_false_and_round_trips() {
+        assert!(!Settings::default().composer_send_with_cmd_enter);
+
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.composer_send_with_cmd_enter);
+
+        let enabled = Settings { composer_send_with_cmd_enter: true, ..Default::default() };
+        let json = serde_json::to_string(&enabled).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert!(loaded.composer_send_with_cmd_enter);
     }
 }

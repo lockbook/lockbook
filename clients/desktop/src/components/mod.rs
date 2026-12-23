@@ -33,7 +33,8 @@ pub use atoms::{
 
 pub use compounds::{
     LIST_PAD, SheetFooterOpts, ack_row, centered_sheet_origin, fixed_height_list, footnote,
-    form_group, form_picker, form_row, form_row_detail, form_segmented, form_toggle,
+    form_group, form_picker, form_row, form_row_detail, form_segmented, form_segmented_detail,
+    form_toggle,
     form_toggle_detail, form_value, section_label, sheet_band, sheet_band_centered, sheet_dim,
     sheet_equal_row, sheet_footer, sheet_panel_fit, sheet_panel_fixed, sheet_title,
     sheet_title_muted,

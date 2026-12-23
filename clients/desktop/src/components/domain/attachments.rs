@@ -2,7 +2,7 @@
 //! off-thread attachment IO & metadata cache, companion folder lifecycle helpers,
 //! and OS drag-and-drop disambiguation (`Attach to <NoteName>` vs. `Import to <FolderName>`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -194,83 +194,6 @@ pub struct AttachWorkerResult {
     pub errors: Vec<String>,
 }
 
-/// Snapshot of a deleted attachment captured off-thread before removal so the
-/// `[Undo]` toast can restore the file with its original name, bytes, and folder.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeletedAttachmentBackup {
-    pub doc_id: Uuid,
-    pub parent_folder_id: Option<Uuid>,
-    pub name: String,
-    pub bytes: Vec<u8>,
-}
-
-/// Result of capturing off-thread attachment backups prior to deleting them.
-#[derive(Clone, Debug)]
-pub struct DeleteAttachmentsBackupResult {
-    pub doc_id: Uuid,
-    pub ids: Vec<Uuid>,
-    pub backups: Vec<DeletedAttachmentBackup>,
-    pub is_unused_batch: bool,
-}
-
-/// Capture filename, parent folder, and bytes for each attachment id off the UI thread
-/// before deletion so an `[Undo]` toast can restore them losslessly.
-///
-/// Must ONLY be called off the UI thread.
-pub fn capture_attachment_backups(
-    core: &Lb, doc_id: Uuid, ids: &[Uuid], is_unused_batch: bool,
-) -> DeleteAttachmentsBackupResult {
-    let mut backups = Vec::with_capacity(ids.len());
-    for &id in ids {
-        let Ok(file) = core.get_file_by_id(id) else {
-            continue;
-        };
-        let Ok(bytes) = core.read_document(id) else {
-            continue;
-        };
-        backups.push(DeletedAttachmentBackup {
-            doc_id,
-            parent_folder_id: Some(file.parent),
-            name: file.name,
-            bytes,
-        });
-    }
-    DeleteAttachmentsBackupResult { doc_id, ids: ids.to_vec(), backups, is_unused_batch }
-}
-
-/// Restore previously deleted attachments off the UI thread into their original
-/// companion folder (recreating it if needed).
-///
-/// Must ONLY be called off the UI thread.
-pub fn restore_deleted_attachments(
-    core: &Lb, backups: &[DeletedAttachmentBackup],
-) -> AttachWorkerResult {
-    let doc_id = backups.first().map(|b| b.doc_id).unwrap_or_else(Uuid::nil);
-    let mut attached = Vec::with_capacity(backups.len());
-    let mut errors = Vec::new();
-    let mut folder_id: Option<Uuid> = None;
-
-    for backup in backups {
-        let target_folder = backup.parent_folder_id.or(folder_id);
-        match attach_bytes_to_doc(core, backup.doc_id, &backup.name, &backup.bytes, target_folder) {
-            Ok(res) => {
-                folder_id = Some(res.folder.id);
-                attached.push(res);
-            }
-            Err(err) => errors.push(err),
-        }
-    }
-
-    AttachWorkerResult {
-        doc_id,
-        insert_link: false,
-        restored: true,
-        attached,
-        skipped_dirs: 0,
-        errors,
-    }
-}
-
 /// Prepend a separating space (for inline links) or newline (for image embeds) when
 /// inserting an attachment link immediately after non-whitespace text.
 pub fn format_attachment_insertion(doc_text: &str, start_byte: usize, markdown: &str) -> String {
@@ -389,11 +312,16 @@ pub fn attach_paths_to_doc(
 // Companion Attachment Folder Lifecycle Helpers
 // ---------------------------------------------------------------------------
 
-/// User-facing attachment files for `doc_id`.
+/// User-facing attachment files for `doc_id` (excluding soft-archived attachments
+/// awaiting Undo toast expiry, while keeping an archived note's attachments visible).
 pub fn user_attachment_files<'a>(
-    files: &'a FileCache, local_folders: &HashMap<Uuid, Uuid>, doc_id: Uuid,
+    files: &'a FileCache, local_folders: &HashMap<Uuid, Uuid>, local_archived: &BTreeSet<Uuid>,
+    doc_id: Uuid,
 ) -> Vec<&'a File> {
     crate::shell::ws_compat::attachment_files(files, local_folders, doc_id)
+        .into_iter()
+        .filter(|f| !local_archived.contains(&f.id))
+        .collect()
 }
 
 /// Find `doc_id`'s companion attachment folder from `FileCache` or the persisted local map.
@@ -829,8 +757,13 @@ impl AttachmentsPopoverCache {
         // Snapshot attachment list strictly from in-memory FileCache (zero UI-thread IO).
         let inputs: Vec<LoadAttachmentInput> = {
             let files = ready.workspace.files.read().unwrap();
-            user_attachment_files(&files, &app.settings.local_attachment_folders, doc_id)
-                .into_iter()
+            user_attachment_files(
+                &files,
+                &app.settings.local_attachment_folders,
+                &app.settings.local_archived,
+                doc_id,
+            )
+            .into_iter()
                 .map(|f| LoadAttachmentInput {
                     id: f.id,
                     name: f.name.clone(),
@@ -991,6 +924,7 @@ pub fn show_object_bar_control(
             user_attachment_files(
                 &r.workspace.files.read().unwrap(),
                 &app.settings.local_attachment_folders,
+                &app.settings.local_archived,
                 doc_id,
             )
             .len()
@@ -1081,6 +1015,7 @@ fn show_attachments_popover(
                 user_attachment_files(
                     &r.workspace.files.read().unwrap(),
                     &app.settings.local_attachment_folders,
+                    &app.settings.local_archived,
                     doc_id,
                 )
                 .into_iter()
@@ -1782,13 +1717,25 @@ mod tests {
         // Attachment folder and child are hidden via desktop attachment lookup.
         assert!(crate::shell::ws_compat::is_attachment_hidden(&cache, &local_map, att_dir));
         assert!(crate::shell::ws_compat::is_attachment_hidden(&cache, &local_map, att_file));
+        let empty_archived = BTreeSet::new();
         assert_eq!(
-            user_attachment_files(&cache, &local_map, note)
+            user_attachment_files(&cache, &local_map, &empty_archived, note)
                 .iter()
                 .map(|f| f.id)
                 .collect::<Vec<_>>(),
             vec![att_file]
         );
+        // Archiving the companion folder (when note is archived) keeps its attachments visible,
+        // while soft-archiving an individual attachment hides only that attachment.
+        let mut archived_folder_only = BTreeSet::new();
+        archived_folder_only.insert(att_dir);
+        assert_eq!(
+            user_attachment_files(&cache, &local_map, &archived_folder_only, note).len(),
+            1
+        );
+        let mut archived_att = BTreeSet::new();
+        archived_att.insert(att_file);
+        assert!(user_attachment_files(&cache, &local_map, &archived_att, note).is_empty());
 
         // Moving `note` to `design` brings `att_dir` along.
         assert_eq!(companion_folders_for_move(&cache, &local_map, &[note], design), vec![att_dir]);
@@ -1940,35 +1887,80 @@ mod tests {
     }
 
     #[test]
-    fn deleted_attachment_undo_restore_payload_round_trips_in_vault() {
-        let h = crate::shell::test_harness::HeadlessShell::new();
+    fn soft_archive_attachment_undo_preserves_uuid_and_expiry_finalizes_delete() {
+        let mut h = crate::shell::test_harness::HeadlessShell::new();
         let core = h.ready().workspace.core.clone();
         let note_id = h.vault.spec_id;
         let original_bytes = b"threat model notes payload\n".to_vec();
         let attached =
             attach_bytes_to_doc(&core, note_id, "threat-model-notes.txt", &original_bytes, None)
                 .expect("attach file");
+        let orig_id = attached.file.id;
+        let folder_id = attached.folder.id;
 
-        // Capture undo restore payload off-thread before deletion (`M10`).
-        let captured = capture_attachment_backups(&core, note_id, &[attached.file.id], false);
-        assert_eq!(captured.backups.len(), 1);
-        assert_eq!(captured.backups[0].doc_id, note_id);
-        assert_eq!(captured.backups[0].parent_folder_id, Some(attached.folder.id));
-        assert_eq!(captured.backups[0].name, "threat-model-notes.txt");
-        assert_eq!(captured.backups[0].bytes, original_bytes);
+        // Register companion folder and populate workspace cache (matching `poll_attach_workers`).
+        h.app.settings.local_attachment_folders.insert(folder_id, note_id);
+        {
+            let mut files = h.ready().workspace.files.write().unwrap();
+            files.insert_created_file(attached.folder.clone());
+            files.insert_created_file(attached.file.clone());
+        }
+        h.ready_mut().files_epoch = h.ready().files_epoch.wrapping_add(1);
 
-        // Delete the file, then restore from the captured undo payload.
-        core.delete_file(&attached.file.id).expect("delete attachment");
-        assert!(core.get_children(&attached.folder.id).unwrap().is_empty());
+        // 1. Delete attachment -> soft-archived immediately, hidden from UI, UUID & bytes still intact!
+        h.apply(A::DeleteAttachment { doc_id: note_id, attachment_id: orig_id });
+        assert!(h.app.settings.local_archived.contains(&orig_id));
+        {
+            let files = h.ready().workspace.files.read().unwrap();
+            assert!(
+                user_attachment_files(
+                    &files,
+                    &h.app.settings.local_attachment_folders,
+                    &h.app.settings.local_archived,
+                    note_id,
+                )
+                .is_empty(),
+                "soft-archived attachment must disappear immediately from attachment listings"
+            );
+        }
+        assert_eq!(
+            core.get_file_by_id(orig_id).expect("original UUID still live during undo window").id,
+            orig_id
+        );
+        assert_eq!(core.read_document(orig_id).unwrap(), original_bytes);
 
-        let restored = restore_deleted_attachments(&core, &captured.backups);
-        assert!(restored.restored);
-        assert!(restored.errors.is_empty());
-        assert_eq!(restored.attached.len(), 1);
-        let recreated = &restored.attached[0];
-        assert_eq!(recreated.folder.id, attached.folder.id);
-        assert_eq!(recreated.file.name, "threat-model-notes.txt");
-        assert_eq!(core.read_document(recreated.file.id).unwrap(), original_bytes);
+        // 2. Undo -> restores EXACT original UUID (no new UUID created!) and bytes/history intact.
+        h.apply(A::RestoreAttachments { doc_id: note_id, ids: vec![orig_id] });
+        assert!(!h.app.settings.local_archived.contains(&orig_id));
+        {
+            let files = h.ready().workspace.files.read().unwrap();
+            let list = user_attachment_files(
+                &files,
+                &h.app.settings.local_attachment_folders,
+                &h.app.settings.local_archived,
+                note_id,
+            );
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].id, orig_id, "Undo must preserve exact original Uuid");
+        }
+        assert_eq!(core.read_document(orig_id).unwrap(), original_bytes);
+
+        // 3. A stale FinalizeDeletedAttachments after Undo must be a safe no-op!
+        h.apply(A::FinalizeDeletedAttachments { doc_id: note_id, ids: vec![orig_id] });
+        assert!(
+            core.get_file_by_id(orig_id).is_ok(),
+            "stale finalize after Undo must not delete restored attachment"
+        );
+
+        // 4. Delete again and let Undo expire -> FinalizeDeletedAttachments permanently deletes it.
+        h.apply(A::DeleteAttachment { doc_id: note_id, attachment_id: orig_id });
+        assert!(h.app.settings.local_archived.contains(&orig_id));
+        h.apply(A::FinalizeDeletedAttachments { doc_id: note_id, ids: vec![orig_id] });
+        assert!(!h.app.settings.local_archived.contains(&orig_id));
+        assert!(
+            core.get_file_by_id(orig_id).is_err(),
+            "finalizing expired attachment delete must remove it from core"
+        );
     }
 
     #[test]

@@ -20,7 +20,6 @@ use crate::components::ds::{
     kit::space::Space as DsSpace,
     kit::text::{Ink, TextRole, paint_on_baseline, prepare_custom},
 };
-use crate::components::domain::attachments::DeletedAttachmentBackup;
 use super::action::Action;
 
 const LIFETIME: Duration = Duration::from_secs(4);
@@ -53,14 +52,9 @@ pub enum ToastKind {
     Info,
 }
 
-enum ToastCallback {
-    Action(Action),
-    RestoreAttachments(Vec<DeletedAttachmentBackup>),
-}
-
 struct ToastAction {
     label: String,
-    callback: ToastCallback,
+    action: Action,
 }
 
 struct ToastItem {
@@ -68,6 +62,8 @@ struct ToastItem {
     kind: ToastKind,
     message: String,
     action: Option<ToastAction>,
+    /// Optional action fired if this toast expires or is evicted WITHOUT its action button being clicked.
+    on_expire: Option<Action>,
     elapsed: Duration,
     last_tick: Instant,
     hovered: bool,
@@ -107,23 +103,30 @@ impl ToastInbox {
 pub struct ToastHost {
     next_id: u64,
     items: VecDeque<ToastItem>,
+    /// Actions queued when an `on_expire` toast is evicted by `MAX_VISIBLE` before `show()`.
+    pending_expired: Vec<Action>,
     /// Clone into workers; drain each frame in [`Self::show`].
     pub inbox: ToastInbox,
 }
 
 impl Default for ToastHost {
     fn default() -> Self {
-        Self { next_id: 1, items: VecDeque::new(), inbox: ToastInbox::default() }
+        Self {
+            next_id: 1,
+            items: VecDeque::new(),
+            pending_expired: Vec::new(),
+            inbox: ToastInbox::default(),
+        }
     }
 }
 
 impl ToastHost {
     pub fn error(&mut self, message: impl Into<String>) {
-        self.push(ToastKind::Error, message.into(), None);
+        self.push(ToastKind::Error, message.into(), None, None);
     }
 
     pub fn info(&mut self, message: impl Into<String>) {
-        self.push(ToastKind::Info, message.into(), None);
+        self.push(ToastKind::Info, message.into(), None, None);
     }
 
     pub fn info_action(
@@ -132,31 +135,50 @@ impl ToastHost {
         self.push(
             ToastKind::Info,
             message.into(),
-            Some(ToastAction { label: label.into(), callback: ToastCallback::Action(action) }),
+            Some(ToastAction { label: label.into(), action }),
+            None,
         );
     }
 
-    pub fn info_restore_attachments(
-        &mut self, message: impl Into<String>, label: impl Into<String>,
-        backups: Vec<DeletedAttachmentBackup>,
+    /// Show an info toast with an action button (e.g. `"Undo"`) and a deferred `on_expire`
+    /// action that fires if the toast expires or is evicted without the button being clicked.
+    pub fn info_action_with_expire(
+        &mut self, message: impl Into<String>, label: impl Into<String>, action: Action,
+        on_expire: Action,
     ) {
         self.push(
             ToastKind::Info,
             message.into(),
-            Some(ToastAction {
-                label: label.into(),
-                callback: ToastCallback::RestoreAttachments(backups),
-            }),
+            Some(ToastAction { label: label.into(), action }),
+            Some(on_expire),
         );
     }
 
-    fn push(&mut self, kind: ToastKind, message: String, action: Option<ToastAction>) {
+    /// Drain all pending `on_expire` actions (used on clean app exit so deferred deletes commit).
+    pub fn drain_pending_expirations(&mut self) -> Vec<Action> {
+        let mut out = std::mem::take(&mut self.pending_expired);
+        for it in &mut self.items {
+            if let Some(a) = it.on_expire.take() {
+                out.push(a);
+            }
+        }
+        out
+    }
+
+    fn push(
+        &mut self, kind: ToastKind, message: String, action: Option<ToastAction>,
+        on_expire: Option<Action>,
+    ) {
         let message = message.trim();
         if message.is_empty() {
             return;
         }
         while self.items.len() >= MAX_VISIBLE {
-            self.items.pop_front();
+            if let Some(evicted) = self.items.pop_front() {
+                if let Some(exp) = evicted.on_expire {
+                    self.pending_expired.push(exp);
+                }
+            }
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -167,6 +189,7 @@ impl ToastHost {
             kind,
             message: message.to_owned(),
             action,
+            on_expire,
             elapsed: Duration::ZERO,
             last_tick: now,
             hovered: false,
@@ -182,10 +205,10 @@ impl ToastHost {
     pub fn show(
         &mut self, ctx: &egui::Context, _t: &Theme, bottom_clearance: f32, left_inset: f32,
         queue: &mut Vec<Action>,
-    ) -> Vec<Vec<DeletedAttachmentBackup>> {
-        let mut restores = Vec::new();
+    ) {
+        queue.append(&mut self.pending_expired);
         for (kind, message) in self.inbox.drain() {
-            self.push(kind, message, None);
+            self.push(kind, message, None, None);
         }
 
         let now = Instant::now();
@@ -196,10 +219,18 @@ impl ToastHost {
                 it.elapsed = it.elapsed.saturating_add(dt);
             }
         }
-        self.items.retain(|it| it.elapsed < it.lifetime);
+        let mut kept = VecDeque::with_capacity(self.items.len());
+        for it in self.items.drain(..) {
+            if it.elapsed < it.lifetime {
+                kept.push_back(it);
+            } else if let Some(exp) = it.on_expire {
+                queue.push(exp);
+            }
+        }
+        self.items = kept;
         if self.items.is_empty() {
             set_hit_rects(ctx, Vec::new());
-            return restores;
+            return;
         }
 
         ctx.request_repaint_after(Duration::from_millis(60));
@@ -331,12 +362,7 @@ impl ToastHost {
                                         .id(ui.make_persistent_id(("toast_act", it.id)))
                                         .show(ui);
                                     if activated(&btn) {
-                                        match &act.callback {
-                                            ToastCallback::Action(a) => queue.push(a.clone()),
-                                            ToastCallback::RestoreAttachments(backups) => {
-                                                restores.push(backups.clone());
-                                            }
-                                        }
+                                        queue.push(act.action.clone());
                                         dismiss_ids.push(it.id);
                                     }
                                 }
@@ -376,7 +402,6 @@ impl ToastHost {
             self.items.retain(|it| !dismiss_ids.contains(&it.id));
         }
         set_hit_rects(ctx, rendered_rects);
-        restores
     }
 }
 
@@ -401,7 +426,7 @@ mod tests {
         ctx.run_pass(input.clone(), |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
+            host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -416,7 +441,7 @@ mod tests {
         ctx.run_pass(input, |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
+            host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -439,7 +464,7 @@ mod tests {
             ctx.run_pass(input.clone(), |ctx| {
                 install(ctx);
                 let mut q = Vec::new();
-                let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
+                host.show(ctx, &theme, 0.0, 0.0, &mut q);
             })
             .textures_delta
             .clear();
@@ -451,7 +476,7 @@ mod tests {
         ctx.run_pass(input.clone(), |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
+            host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -463,7 +488,7 @@ mod tests {
         ctx.run_pass(input, |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
+            host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -479,7 +504,7 @@ mod tests {
         ctx.run_pass(away.clone(), |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
+            host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -488,7 +513,7 @@ mod tests {
         ctx.run_pass(away, |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
+            host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -510,7 +535,7 @@ mod tests {
             ctx.run_pass(input.clone(), |ctx| {
                 install(ctx);
                 let mut q = Vec::new();
-                let _ = host.show(ctx, &theme, 0.0, sidebar_w, &mut q);
+                host.show(ctx, &theme, 0.0, sidebar_w, &mut q);
             })
             .textures_delta
             .clear();
@@ -522,5 +547,60 @@ mod tests {
             "toast center x={:.1} should align with workspace canvas center {expected_cx:.1}",
             rect.center().x
         );
+    }
+
+    #[test]
+    fn expiring_toast_fires_on_expire_and_undo_dismissal_suppresses_it() {
+        let ctx = Context::default();
+        let _ = workspace_rs::register_font_system(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0));
+        let input = RawInput { screen_rect: Some(screen), ..Default::default() };
+        let theme = Theme::default(workspace_rs::theme::palette_v2::Mode::Dark);
+        let doc_id = lb::Uuid::new_v4();
+        let att_id = lb::Uuid::new_v4();
+
+        let mut host = ToastHost::default();
+        host.info_action_with_expire(
+            "Removed \"hero.png\"",
+            "Undo",
+            Action::RestoreAttachments { doc_id, ids: vec![att_id] },
+            Action::FinalizeDeletedAttachments { doc_id, ids: vec![att_id] },
+        );
+
+        // Expire the toast -> on_expire fires into queue.
+        host.items[0].last_tick = Instant::now() - Duration::from_secs(10);
+        let mut q = Vec::new();
+        ctx.run_pass(input.clone(), |ctx| {
+            install(ctx);
+            host.show(ctx, &theme, 0.0, 0.0, &mut q);
+        })
+        .textures_delta
+        .clear();
+        assert!(host.items.is_empty());
+        assert_eq!(q.len(), 1);
+        assert!(matches!(
+            &q[0],
+            Action::FinalizeDeletedAttachments { doc_id: d, ids } if *d == doc_id && ids == &vec![att_id]
+        ));
+
+        // Eviction by > MAX_VISIBLE toasts also flushes on_expire cleanly.
+        host.info_action_with_expire(
+            "Removed \"a.png\"",
+            "Undo",
+            Action::RestoreAttachments { doc_id, ids: vec![att_id] },
+            Action::FinalizeDeletedAttachments { doc_id, ids: vec![att_id] },
+        );
+        for i in 0..MAX_VISIBLE {
+            host.info(format!("Notice {i}"));
+        }
+        let mut q2 = Vec::new();
+        ctx.run_pass(input, |ctx| {
+            install(ctx);
+            host.show(ctx, &theme, 0.0, 0.0, &mut q2);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(q2.len(), 1);
+        assert!(matches!(&q2[0], Action::FinalizeDeletedAttachments { .. }));
     }
 }
