@@ -3157,6 +3157,7 @@ impl Thread {
 
         let area = egui::Area::new(salt.with("thread_touch_menu"))
             .order(Order::Foreground)
+            .default_size(vec2(menu_w + 2.0 * Space::Xs.pts(), max_h + 2.0 * Space::Xs.pts()))
             .fixed_pos(pos2(anchor.left(), bounds.bottom()))
             .pivot(Align2::LEFT_BOTTOM)
             .constrain_to(bounds)
@@ -3168,6 +3169,7 @@ impl Thread {
                     .stroke(Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()))
                     .show(ui, |ui| {
                         ui.set_width(menu_w);
+                        ui.set_max_height(max_h);
                         ScrollArea::vertical()
                             .id_salt(salt.with(("thread_touch_menu_scroll", kind as u8)))
                             .max_height(max_h)
