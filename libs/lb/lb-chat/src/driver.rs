@@ -718,7 +718,12 @@ impl<'a> Worker<'a> {
         let mut tools = self.tools.schemas();
         if self.web.is_some() {
             tools.push(fetch::schema());
-            tools.push(search::schema());
+            // OpenAI Responses provides its own server-side `web_search` tool
+            // (added in `wire/openai.rs`), so avoid advertising Lockbook's
+            // client-side DuckDuckGo `web_search` function alongside it.
+            if !wire::openai::is(provider) {
+                tools.push(search::schema());
+            }
         }
         // The conversation gets three quarters of the window, at four bytes
         // a token, less the prompt and the schemas; the rest is the reply's.
