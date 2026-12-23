@@ -1308,8 +1308,10 @@ mod tests {
     fn anchored_actions_menu_uses_folder_accent_while_modal_stays_global() {
         let ctx = test_ctx();
         let ds = DesktopDs::resolve(&ctx);
-        let mut st = CommandPaletteState::default();
-        st.anchored_color = Some(lb::model::meta::FileColor::Cyan);
+        let mut st = CommandPaletteState {
+            anchored_color: Some(lb::model::meta::FileColor::Cyan),
+            ..Default::default()
+        };
 
         // Anchored mode resolves its effective DS to the active folder color (`N16`).
         let trigger = Rect::from_min_size(pos2(720.0, 44.0), vec2(28.0, 28.0));

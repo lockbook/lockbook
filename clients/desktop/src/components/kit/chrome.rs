@@ -373,8 +373,7 @@ mod tests {
                 SelectionSurface::NeutralStep,
                 SelectionSurface::AccentSolid,
             ] {
-                let mut el = DesignElements::default();
-                el.selection_surface = surf;
+                let el = DesignElements { selection_surface: surf, ..Default::default() };
                 let sc =
                     SelectionChrome::resolve(&cs, el, SurfaceGround::Chrome, cs.accent(), 0.5, 0.0);
                 assert_ne!(sc.fill, Color32::TRANSPARENT);

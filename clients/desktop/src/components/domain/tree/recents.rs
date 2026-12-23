@@ -206,7 +206,8 @@ pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut
 
                         if ds::is_popup_open(ui.ctx(), menu_id) {
                             let saved_share = saved_shares.get(id).copied().unwrap_or(false);
-                            let entries = build_recent_menu(*pinned, saved_share);
+                            let is_beta = app.is_beta();
+                            let entries = build_recent_menu(*pinned, saved_share, is_beta);
                             if let Some(cmd) =
                                 ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries)
                             {
@@ -218,7 +219,7 @@ pub fn show_recents(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut
                                         alongside: Some(*id),
                                         kind: crate::shell::action::CreateKind::Note,
                                     }),
-                                    "new_thread" => queue.push(Action::CreateAt {
+                                    "new_thread" if is_beta => queue.push(Action::CreateAt {
                                         folder: None,
                                         alongside: Some(*id),
                                         kind: crate::shell::action::CreateKind::Thread,
@@ -263,13 +264,17 @@ fn paint_bucket_heading(
     paint_on_baseline(ui.painter(), sh, m, left + Space::S8.pts(), baseline_y);
 }
 
-fn build_recent_menu(pinned: bool, saved_share: bool) -> Vec<MenuEntry> {
-    vec![
+fn build_recent_menu(pinned: bool, saved_share: bool, is_beta: bool) -> Vec<MenuEntry> {
+    let mut entries = vec![
         MenuEntry::item("open", Some(phosphor::ARROW_SQUARE_OUT), true, "Open", None),
         MenuEntry::item("open_tab", Some(phosphor::APP_WINDOW), false, "Open in New Tab", None),
         MenuEntry::Separator,
         MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
-        MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+    ];
+    if is_beta {
+        entries.push(MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None));
+    }
+    entries.extend([
         MenuEntry::Separator,
         MenuEntry::item("rename", Some(phosphor::PENCIL), true, "Rename…", None),
         MenuEntry::item(
@@ -297,7 +302,8 @@ fn build_recent_menu(pinned: bool, saved_share: bool) -> Vec<MenuEntry> {
         } else {
             MenuEntry::danger("delete", Some(phosphor::TRASH), "Delete…", None)
         },
-    ]
+    ]);
+    entries
 }
 
 #[derive(Clone, Copy)]

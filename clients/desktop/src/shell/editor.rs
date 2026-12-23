@@ -22,6 +22,10 @@ use super::action::{Action, Action as A};
 use super::ws_compat::{self, BrowseMode};
 use super::{sidebar, tabs};
 
+/// Extra bottom clearance for toasts when an active `.thread` tab is open so
+/// toasts float cleanly above the bottom composer dock instead of overlapping it.
+const THREAD_COMPOSER_TOAST_CLEARANCE: f32 = 140.0;
+
 pub fn show(
     app: &mut ShellApp, ui: &mut Ui, _t: &Theme, ds: &DesktopDs, queue: &mut Vec<Action>,
 ) {
@@ -199,13 +203,14 @@ pub fn show(
         return;
     }
 
-    // ── Case 2: Document, Thread (Pretty Threads), Mind Map, or Empty Welcome ──
+    // ── Case 2: Document, Thread (Pretty Threads), Mind Map, LocalFile, or Empty Welcome ──
     let mut workspace_rect = rest;
     let mut force_read_only: Option<bool> = None;
+    let mut is_thread_tab = false;
     if let Some(Destination::File(file_id) | Destination::MindMap(file_id)) = active_dest {
         let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
         workspace_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
-        let is_doc = app
+        let (is_doc, is_thread) = app
             .session
             .ready()
             .and_then(|r| {
@@ -214,9 +219,17 @@ pub fn show(
                     .read()
                     .unwrap()
                     .get_by_id(file_id)
-                    .map(|f| f.is_document())
+                    .map(|f| {
+                        (
+                            f.is_document(),
+                            f.is_document()
+                                && workspace_rs::show::DocType::from_name(&f.name)
+                                    == workspace_rs::show::DocType::Thread,
+                        )
+                    })
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
+        is_thread_tab = is_thread;
         if is_doc {
             app.last_doc_canvas_rect = Some((file_id, workspace_rect));
         }
@@ -253,6 +266,20 @@ pub fn show(
                 && files.access(file_id, &ready.workspace.account) == UserAccessMode::Read;
             force_read_only = Some(ro);
         }
+    } else if let Some(Destination::LocalFile(ref local_path)) = active_dest {
+        let bar_rect = Rect::from_min_size(rest.min, vec2(rest.width(), object_bar::OBJECT_BAR_H));
+        workspace_rect = Rect::from_min_max(pos2(rest.left(), bar_rect.bottom()), rest.max);
+        object_bar::show_local_file(ui, ds, bar_rect, local_path, queue);
+    }
+
+    if is_thread_tab
+        || app
+            .session
+            .ready()
+            .and_then(|r| r.workspace.current_tab())
+            .is_some_and(|tab| tab.thread().is_some())
+    {
+        app.toast_bottom_clearance = THREAD_COMPOSER_TOAST_CLEARANCE;
     }
 
     let sidebar_open = app.sidebar_open;

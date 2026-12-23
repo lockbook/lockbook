@@ -233,8 +233,8 @@ pub fn measure_ch_width(ctx: &egui::Context, size: f32, line_height: f32, mono: 
 
 /// Shape any text through Lockbook's real `GlyphonLabel` pipeline.
 #[allow(clippy::too_many_arguments)]
-pub fn shape_label<'a>(
-    ctx: &egui::Context, text: &'a str, size: f32, line_height: f32, weight: Weight,
+pub fn shape_label(
+    ctx: &egui::Context, text: &str, size: f32, line_height: f32, weight: Weight,
     color: Color32, max_width: f32, max_lines: usize, mono: bool, voice: bool,
 ) -> ShapedLabel {
     let bold = weight == Weight::Strong;
@@ -268,8 +268,8 @@ pub fn shape_label<'a>(
 
 /// Shape and measure a text block without painting yet.
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_custom<'a>(
-    ctx: &egui::Context, text: &'a str, size: f32, line_height: f32, weight: Weight,
+pub fn prepare_custom(
+    ctx: &egui::Context, text: &str, size: f32, line_height: f32, weight: Weight,
     color: Color32, max_width: f32, max_lines: usize, mono: bool, voice: bool,
 ) -> (ShapedLabel, MeasuredText) {
     let metrics = if mono {

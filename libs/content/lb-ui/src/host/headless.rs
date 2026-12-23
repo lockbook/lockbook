@@ -156,8 +156,9 @@ impl HeadlessHost {
 
             // ── Phase 2: Measure & Layout ────────────────────────────────
             let t1 = Instant::now();
+            let app_ref: &A = app;
             let m = MeasureCtx::new(ctx, input.time);
-            let layout = (&*app).layout(viewport, &m);
+            let layout = app_ref.layout(viewport, &m);
             let layout_valid = m.valid_until();
             let layout_us = t1.elapsed().as_micros() as u32;
 
@@ -165,9 +166,9 @@ impl HeadlessHost {
             let t2 = Instant::now();
             let painter =
                 ctx.layer_painter(LayerId::new(Order::Background, Id::unique("lb_ui_root")));
-            painter.rect_filled(viewport, 0.0, (&*app).clear_color());
+            painter.rect_filled(viewport, 0.0, app_ref.clear_color());
             let mut paint_ctx = PaintCtx::new(painter, input.time);
-            (&*app).paint(&layout, &mut paint_ctx);
+            app_ref.paint(&layout, &mut paint_ctx);
             let paint_us = t2.elapsed().as_micros() as u32;
 
             valid_until = earliest_time(layout_valid, paint_ctx.valid_until);

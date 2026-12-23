@@ -391,6 +391,191 @@ pub fn show(
     claim(ui, rect);
 }
 
+/// Paint a calm read-only Universal Object Bar for an external `Destination::LocalFile`
+/// showing its filename, parent path, Read-only badge, and Reveal / Open in OS buttons.
+pub fn show_local_file(
+    ui: &mut Ui, ds: &DesktopDs, rect: Rect, path: &std::path::Path, queue: &mut Vec<Action>,
+) {
+    ui.painter().rect_filled(rect, 0.0, ds.cs.neutral.app_bg());
+    ui.painter().hline(
+        rect.left()..=rect.right(),
+        rect.bottom() - 0.5,
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+    );
+
+    let h_pad = DsSpace::S12.pts();
+    let cy = rect.center().y;
+    let gap = 4.0;
+    let mut right_x = rect.right() - h_pad;
+
+    let open_label = "Open in OS";
+    let (_, open_resp) = show_bar_button(
+        ui,
+        ds,
+        &mut right_x,
+        cy,
+        gap,
+        Button::ghost(&ds.cs, open_label)
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(SurfaceGround::Canvas)
+            .icon(phosphor::ARROW_SQUARE_OUT)
+            .id(ui.make_persistent_id("obj_local_open_os_btn")),
+        "Open in default application",
+        None,
+    );
+    if activated(&open_resp) {
+        queue.push(A::OpenLocalFileExternal(path.to_path_buf()));
+    }
+
+    let reveal_label = if cfg!(target_os = "macos") {
+        "Reveal in Finder"
+    } else if cfg!(target_os = "windows") {
+        "Show in Explorer"
+    } else {
+        "Reveal in Files"
+    };
+    let (_, reveal_resp) = show_bar_button(
+        ui,
+        ds,
+        &mut right_x,
+        cy,
+        gap,
+        Button::ghost(&ds.cs, reveal_label)
+            .style(ds.btn)
+            .size(ButtonSize::Compact)
+            .ground(SurfaceGround::Canvas)
+            .icon(phosphor::FOLDER_OPEN)
+            .id(ui.make_persistent_id("obj_local_reveal_btn")),
+        reveal_label,
+        None,
+    );
+    if activated(&reveal_resp) {
+        queue.push(A::RevealLocalFile(path.to_path_buf()));
+    }
+
+    // Subtle "Read-only" badge pill before the action buttons.
+    let badge_text = "Read-only";
+    let (badge_sh, badge_m) = prepare_custom(
+        ui.ctx(),
+        badge_text,
+        11.0,
+        14.0,
+        Weight::Strong,
+        ds.cs.neutral.text_low(),
+        90.0,
+        1,
+        false,
+        false,
+    );
+    let badge_w = badge_m.box_rect.width() + 14.0;
+    let badge_h = 20.0;
+    let badge_r = Rect::from_center_size(pos2(right_x - badge_w * 0.5 - 4.0, cy), vec2(badge_w, badge_h));
+    ui.painter().rect_filled(badge_r, CornerRadius::same(10), ds.cs.neutral.ui_bg());
+    ui.painter().rect_stroke(
+        badge_r,
+        CornerRadius::same(10),
+        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+        egui::StrokeKind::Inside,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        badge_sh,
+        badge_m,
+        badge_r.left() + 7.0,
+        cy + badge_m.ascender_h * 0.5,
+    );
+    right_x = badge_r.left() - 10.0;
+
+    // Left cluster: parent path (muted) + caret + filename (strong).
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.display().to_string());
+    let parent_display = path
+        .parent()
+        .map(|p| p.display().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut x = rect.left() + h_pad;
+    let max_right = (right_x - 4.0).max(x + 40.0);
+    let el = ds.el();
+
+    let (leaf_sh, leaf_m) = prepare_custom(
+        ui.ctx(),
+        &file_name,
+        13.0,
+        18.0,
+        Weight::Strong,
+        ds.cs.neutral.text_high(),
+        (max_right - x).max(40.0),
+        1,
+        false,
+        false,
+    );
+    let leaf_w = leaf_m.box_rect.width();
+
+    if let Some(parent_str) = parent_display {
+        let sep_w = 15.0;
+        let avail_parent_w = (max_right - x - leaf_w - sep_w - 8.0).max(0.0);
+        if avail_parent_w >= 48.0 {
+            let (par_sh, par_m) = prepare_custom(
+                ui.ctx(),
+                &parent_str,
+                12.5,
+                18.0,
+                Weight::Regular,
+                ds.cs.neutral.text_low(),
+                avail_parent_w,
+                1,
+                false,
+                false,
+            );
+            let par_w = par_m.box_rect.width().min(avail_parent_w);
+            paint_on_baseline(ui.painter(), par_sh, par_m, x, cy + par_m.ascender_h * 0.5);
+            x += par_w;
+
+            ds::kit::elements::paint_icon_centered(
+                ui.painter(),
+                pos2(x + sep_w * 0.5, cy),
+                phosphor::CARET_RIGHT,
+                11.0,
+                el.icon_style,
+                ds.cs.muted_text,
+            );
+            x += sep_w;
+        }
+    }
+
+    let rem_leaf_w = (max_right - x).max(24.0);
+    let (final_leaf_sh, final_leaf_m) = if leaf_w > rem_leaf_w {
+        prepare_custom(
+            ui.ctx(),
+            &file_name,
+            13.0,
+            18.0,
+            Weight::Strong,
+            ds.cs.neutral.text_high(),
+            rem_leaf_w,
+            1,
+            false,
+            false,
+        )
+    } else {
+        (leaf_sh, leaf_m)
+    };
+    paint_on_baseline(
+        ui.painter(),
+        final_leaf_sh,
+        final_leaf_m,
+        x,
+        cy + final_leaf_m.ascender_h * 0.5,
+    );
+
+    claim(ui, rect);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_breadcrumbs(
     inline_rename: &mut Option<crate::shell::InlineRenameState>, ui: &mut Ui,
@@ -806,8 +991,12 @@ impl InfoStatsCache {
         let req = {
             let files = ready.workspace.files.read().unwrap();
             if is_folder {
+                let local_att = &app.settings.local_attachment_folders;
                 let (total_docs, total_bytes) =
-                    collect_folder_descendant_stats(&*files, id, |f| app.is_archived_file(f));
+                    collect_folder_descendant_stats(&*files, id, |f| {
+                        app.is_archived_file(f)
+                            || crate::shell::ws_compat::is_attachment_hidden(&files, local_att, f.id)
+                    });
                 InfoStatsRequest::Folder { total_docs, total_bytes }
             } else {
                 InfoStatsRequest::Document { id, name: name.to_owned() }
@@ -948,7 +1137,7 @@ fn format_count(n: usize) -> String {
     }
     let mut out = String::with_capacity(len + (len - 1) / 3);
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -1519,15 +1708,12 @@ fn paint_popover_collaborators(
         let r = 9.5;
         let step = r * 1.45;
         let mut cx = row.left() + r + 1.5;
-        let mut painted = 0usize;
-
-        for person in &offline_people {
+        for (painted, person) in offline_people.iter().enumerate() {
             if painted >= 3 {
                 break;
             }
             paint_offline_avatar_circle(ui, ds, pos2(cx, cy), r, &person.username, card_fill);
             cx += step;
-            painted += 1;
         }
         if total > 3 {
             paint_overflow_avatar_circle(ui, ds, pos2(cx, cy), r, total - 3, card_fill);
@@ -2013,7 +2199,12 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             } else {
                 String::new()
             };
-            let direct_items = files.children(f.id).len();
+            let local_att = &app.settings.local_attachment_folders;
+            let direct_items = files
+                .children(f.id)
+                .into_iter()
+                .filter(|c| !crate::shell::ws_compat::is_attachment_hidden(&files, local_att, c.id))
+                .count();
             Some(ObjectMeta {
                 id: Some(f.id),
                 name: f.name.clone(),
@@ -2168,11 +2359,17 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 });
             }
 
+            let local_att = &app.settings.local_attachment_folders;
             let direct_items = if is_folder {
                 files
                     .children(id)
                     .into_iter()
-                    .filter(|c| c.id != id && !c.is_root() && !app.is_archived_file(c))
+                    .filter(|c| {
+                        c.id != id
+                            && !c.is_root()
+                            && !app.is_archived_file(c)
+                            && !crate::shell::ws_compat::is_attachment_hidden(&files, local_att, c.id)
+                    })
                     .count()
             } else {
                 0
@@ -2219,7 +2416,7 @@ fn build_object_commands(
             .ready()
             .map(|r| {
                 let files = r.workspace.files.read().unwrap();
-                app.top_level_archived_ids(&*files)
+                app.top_level_archived_ids(&files)
             })
             .unwrap_or_default();
         if all_ids.is_empty() {
@@ -2293,20 +2490,20 @@ fn build_object_commands(
         return cmds;
     }
     if meta.is_root {
-        return vec![
-            Command::new(
-                CommandId::FolderNewNote,
-                "New Note",
-                Some(phosphor::NOTE_PENCIL),
-                true,
-                "create note document",
-                A::CreateAt {
-                    folder: Some(id),
-                    alongside: None,
-                    kind: crate::shell::action::CreateKind::Note,
-                },
-            ),
-            Command::new(
+        let mut root_cmds = vec![Command::new(
+            CommandId::FolderNewNote,
+            "New Note",
+            Some(phosphor::NOTE_PENCIL),
+            true,
+            "create note document",
+            A::CreateAt {
+                folder: Some(id),
+                alongside: None,
+                kind: crate::shell::action::CreateKind::Note,
+            },
+        )];
+        if app.is_beta() {
+            root_cmds.push(Command::new(
                 CommandId::FolderNewThread,
                 "New Thread",
                 Some(phosphor::CHATS),
@@ -2317,7 +2514,9 @@ fn build_object_commands(
                     alongside: None,
                     kind: crate::shell::action::CreateKind::Thread,
                 },
-            ),
+            ));
+        }
+        root_cmds.extend([
             Command::new(
                 CommandId::FolderNewFolder,
                 "New Folder",
@@ -2350,7 +2549,8 @@ fn build_object_commands(
                 "import upload file",
                 A::Import,
             ),
-        ];
+        ]);
+        return root_cmds;
     }
 
     let parent_id = meta
@@ -2369,6 +2569,7 @@ fn build_object_commands(
         meta.in_files,
         false,
         parent_id,
+        app.is_beta(),
     );
 
     let mut added_view_sep = false;

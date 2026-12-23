@@ -528,6 +528,11 @@ pub enum Action {
     SetThemeAccent(workspace_rs::theme::palette_v2::Palette),
     /// Shows an accent hue without saving it; `None` restores the saved theme.
     PreviewThemeAccent(Option<workspace_rs::theme::palette_v2::Palette>),
+    SetThemeContrast(crate::components::kit::color::Contrast),
+    /// Reveal an external local file in the OS file manager (Finder / Explorer / Files).
+    RevealLocalFile(PathBuf),
+    /// Open an external local file in the OS default application.
+    OpenLocalFileExternal(PathBuf),
     /// An installed family for notes' text; `None` is the platform's.
     SetTextFont(Option<String>),
     /// Shows a text font without saving it; `None` restores the saved choice.
@@ -760,6 +765,9 @@ impl Action {
             Self::PreviewThemeFamily(_) => "PreviewThemeFamily",
             Self::SetThemeAccent(_) => "SetThemeAccent",
             Self::PreviewThemeAccent(_) => "PreviewThemeAccent",
+            Self::SetThemeContrast(_) => "SetThemeContrast",
+            Self::RevealLocalFile(_) => "RevealLocalFile",
+            Self::OpenLocalFileExternal(_) => "OpenLocalFileExternal",
             Self::SetTextFont(_) => "SetTextFont",
             Self::PreviewTextFont(_) => "PreviewTextFont",
             Self::SetCodeFont(_) => "SetCodeFont",

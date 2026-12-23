@@ -2,8 +2,8 @@
 //!
 //! All network, socket, browser-launch, and credential-file IO runs strictly off the UI thread.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +21,7 @@ use super::action::Action;
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 const LOOPBACK_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_READ_TICK: Duration = Duration::from_millis(200);
 const MAX_HTTP_REQUEST_BYTES: usize = 16 * 1024;
 
 /// ChatGPT deep-link action parsed from an `lb://chatgpt/...` URL.
@@ -61,22 +62,32 @@ pub fn parse_link(url: &str) -> Option<ChatGptLink> {
     }
 }
 
-/// Strips any `lb://chatgpt/...` `OutputCommand::OpenUrl` commands from `ctx`'s
-/// current frame output and queues them as `Action::OpenLink` so they are handled
-/// inside the desktop shell and never reach the OS browser handler.
+/// Strips any `lb://chatgpt/...` `OutputCommand::OpenUrl` commands emitted by
+/// workspace (e.g. thread model picker sign-in/sign-out controls) from `ctx`'s
+/// current frame output and queues dedicated internal `Action::ChatGptSignIn` /
+/// `Action::ChatGptSignOut` actions so they never reach the OS browser handler
+/// and cannot be spoofed through external `Action::OpenLink`.
 pub fn intercept_open_url_commands(ctx: &Context, queue: &mut Vec<Action>) {
     let mut intercepted = Vec::new();
     ctx.output_mut(|out| {
         out.commands.retain(|cmd| match cmd {
-            egui::OutputCommand::OpenUrl(open) if parse_link(&open.url).is_some() => {
-                intercepted.push(open.url.clone());
-                false
+            egui::OutputCommand::OpenUrl(open) => {
+                if let Some(link) = parse_link(&open.url) {
+                    intercepted.push(link);
+                    false
+                } else {
+                    true
+                }
             }
             _ => true,
         });
     });
-    for url in intercepted {
-        queue.push(Action::OpenLink(url));
+    for link in intercepted {
+        match link {
+            ChatGptLink::SignIn => queue.push(Action::ChatGptSignIn),
+            ChatGptLink::SignOut => queue.push(Action::ChatGptSignOut),
+            ChatGptLink::Callback => {}
+        }
     }
 }
 
@@ -125,6 +136,7 @@ impl ChatGptState {
     }
 
     pub(crate) fn cancel_active_sign_in(&mut self) {
+        self.attempt = self.attempt.wrapping_add(1);
         if let Some(flag) = self.cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -342,6 +354,9 @@ fn run_sign_in_flow(
     };
 
     let authorize_url = pending.authorize_url();
+    if cancel.load(Ordering::Relaxed) {
+        return ChatGptEvent::SignInCancelled { attempt };
+    }
     if let Err(err) = webbrowser::open(&authorize_url) {
         return ChatGptEvent::SignInFailed {
             attempt,
@@ -349,21 +364,46 @@ fn run_sign_in_flow(
         };
     }
 
-    let (mut stream, callback_url) =
-        match wait_for_loopback_callback(&listener, &redirect_uri, &cancel, timeout) {
-            LoopbackWait::Callback { stream, callback_url } => (stream, callback_url),
-            LoopbackWait::Cancelled => return ChatGptEvent::SignInCancelled { attempt },
-            LoopbackWait::TimedOut => {
-                return ChatGptEvent::SignInFailed {
-                    attempt,
-                    error: "ChatGPT sign-in timed out; please try again.".into(),
-                };
-            }
-            LoopbackWait::Error(err) => return ChatGptEvent::SignInFailed { attempt, error: err },
-        };
+    let (mut stream, callback_url) = match wait_for_loopback_callback(
+        &listener,
+        &redirect_uri,
+        &pending.state,
+        &cancel,
+        timeout,
+    ) {
+        LoopbackWait::Callback { stream, callback_url } => (stream, callback_url),
+        LoopbackWait::Cancelled => return ChatGptEvent::SignInCancelled { attempt },
+        LoopbackWait::TimedOut => {
+            return ChatGptEvent::SignInFailed {
+                attempt,
+                error: "ChatGPT sign-in timed out; please try again.".into(),
+            };
+        }
+        LoopbackWait::Error(err) => return ChatGptEvent::SignInFailed { attempt, error: err },
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        write_html_response(
+            &mut stream,
+            "200 OK",
+            "ChatGPT Sign-In Cancelled",
+            "ChatGPT sign-in was cancelled — you can close this tab.",
+        );
+        return ChatGptEvent::SignInCancelled { attempt };
+    }
 
     match chatgpt::exchange_code_blocking(&data_dir, &pending, &callback_url) {
         Ok(creds) => {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = chatgpt::sign_out(&data_dir);
+                write_html_response(
+                    &mut stream,
+                    "200 OK",
+                    "ChatGPT Sign-In Cancelled",
+                    "ChatGPT sign-in was cancelled — you can close this tab.",
+                );
+                return ChatGptEvent::SignInCancelled { attempt };
+            }
             write_html_response(
                 &mut stream,
                 "200 OK",
@@ -400,8 +440,15 @@ enum LoopbackWait {
     Error(String),
 }
 
+enum ReadCallbackOutcome {
+    Matched(String),
+    Ignored,
+    Cancelled,
+}
+
 fn wait_for_loopback_callback(
-    listener: &TcpListener, redirect_uri: &str, cancel: &AtomicBool, timeout: Duration,
+    listener: &TcpListener, redirect_uri: &str, expected_state: &str, cancel: &AtomicBool,
+    timeout: Duration,
 ) -> LoopbackWait {
     let deadline = Instant::now() + timeout;
     loop {
@@ -414,13 +461,22 @@ fn wait_for_loopback_callback(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(STREAM_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(STREAM_IO_TIMEOUT));
-                if let Some(callback_url) = read_callback_request(&mut stream, redirect_uri) {
-                    return LoopbackWait::Callback { stream, callback_url };
+                match read_callback_request(
+                    &mut stream,
+                    redirect_uri,
+                    expected_state,
+                    cancel,
+                    deadline,
+                ) {
+                    ReadCallbackOutcome::Matched(callback_url) => {
+                        return LoopbackWait::Callback { stream, callback_url };
+                    }
+                    ReadCallbackOutcome::Ignored => {}
+                    ReadCallbackOutcome::Cancelled => return LoopbackWait::Cancelled,
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(LOOPBACK_POLL_INTERVAL);
             }
             Err(err) => {
@@ -430,52 +486,148 @@ fn wait_for_loopback_callback(
     }
 }
 
-/// Reads an HTTP request from `stream`. If it is a `GET /callback...`, returns
-/// the reconstructed full callback URL and leaves `stream` open for the caller
-/// to write the confirmation response; otherwise replies `404 Not Found` and
-/// returns `None`.
-fn read_callback_request(stream: &mut TcpStream, redirect_uri: &str) -> Option<String> {
+fn write_empty_status(stream: &mut TcpStream, status_line: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Content-Length: 0\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
+fn percent_decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(val) = u8::from_str_radix(hex, 16) {
+                        out.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode_query_component(k) == name {
+            return Some(percent_decode_query_component(v));
+        }
+    }
+    None
+}
+
+/// Reads an HTTP request from `stream` under a single overall deadline while
+/// polling `cancel` between short read ticks (defending against Slowloris /
+/// cancel DoS). Only accepts `GET /callback` (or `/callback?...`) whose query
+/// `state` matches `expected_state`; mismatched or non-callback requests get
+/// `400`/`404` and the listener continues waiting.
+fn read_callback_request(
+    stream: &mut TcpStream, redirect_uri: &str, expected_state: &str, cancel: &AtomicBool,
+    overall_deadline: Instant,
+) -> ReadCallbackOutcome {
+    let read_deadline = (Instant::now() + STREAM_IO_TIMEOUT).min(overall_deadline);
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
+    let mut headers_complete = false;
     while buf.len() < MAX_HTTP_REQUEST_BYTES {
-        match stream.read(&mut chunk) {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return ReadCallbackOutcome::Cancelled;
+        }
+        let now = Instant::now();
+        if now >= read_deadline {
+            break;
+        }
+        let tick = read_deadline
+            .saturating_duration_since(now)
+            .min(STREAM_READ_TICK);
+        let _ = stream.set_read_timeout(Some(tick.max(Duration::from_millis(1))));
+        let max_read = (MAX_HTTP_REQUEST_BYTES - buf.len()).min(chunk.len());
+        match stream.read(&mut chunk[..max_read]) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
                 {
+                    headers_complete = true;
                     break;
                 }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
             }
             Err(_) => break,
         }
     }
-    if buf.is_empty() {
-        return None;
+    if cancel.load(Ordering::Relaxed) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return ReadCallbackOutcome::Cancelled;
+    }
+    if buf.is_empty() || !headers_complete {
+        write_empty_status(stream, "400 Bad Request");
+        return ReadCallbackOutcome::Ignored;
     }
     let req = String::from_utf8_lossy(&buf);
-    let first_line = req.lines().next()?;
+    let Some(first_line) = req.lines().next() else {
+        write_empty_status(stream, "400 Bad Request");
+        return ReadCallbackOutcome::Ignored;
+    };
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
     let is_callback = target == "/callback" || target.starts_with("/callback?");
     if method != "GET" || !is_callback {
-        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(resp.as_bytes());
-        let _ = stream.flush();
-        return None;
+        write_empty_status(stream, "404 Not Found");
+        return ReadCallbackOutcome::Ignored;
     }
     let query = target
         .split_once('?')
         .map(|(_, q)| q)
         .unwrap_or_default()
         .replace(['\r', '\n'], "");
+    let state_matches = extract_query_param(&query, "state")
+        .as_deref()
+        .is_some_and(|s| s == expected_state);
+    if !state_matches {
+        write_empty_status(stream, "400 Bad Request");
+        return ReadCallbackOutcome::Ignored;
+    }
     let callback_url = if query.is_empty() {
         redirect_uri.to_string()
     } else {
         format!("{redirect_uri}?{query}")
     };
-    Some(callback_url)
+    ReadCallbackOutcome::Matched(callback_url)
 }
 
 fn write_html_response(stream: &mut TcpStream, status_line: &str, title: &str, message: &str) {
@@ -501,6 +653,7 @@ fn write_html_response(stream: &mut TcpStream, status_line: &str, title: &str, m
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 #[cfg(test)]
@@ -545,8 +698,8 @@ mod tests {
         intercept_open_url_commands(&ctx, &mut queue);
 
         assert_eq!(queue.len(), 2);
-        assert!(matches!(&queue[0], Action::OpenLink(u) if u == "lb://chatgpt/signin"));
-        assert!(matches!(&queue[1], Action::OpenLink(u) if u == "lb://chatgpt/signout"));
+        assert!(matches!(&queue[0], Action::ChatGptSignIn));
+        assert!(matches!(&queue[1], Action::ChatGptSignOut));
 
         let remaining: Vec<String> = ctx.output(|out| {
             out.commands
@@ -561,12 +714,13 @@ mod tests {
     }
 
     #[test]
-    fn loopback_listener_ignores_favicon_captures_callback_and_sends_friendly_html() {
+    fn loopback_listener_filters_state_ignores_favicon_and_sends_friendly_html() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
         let cancel = Arc::new(AtomicBool::new(false));
+        let expected_state = "expected-csrf-state";
 
         let server = {
             let redirect_uri = redirect_uri.clone();
@@ -575,6 +729,7 @@ mod tests {
                 match wait_for_loopback_callback(
                     &listener,
                     &redirect_uri,
+                    expected_state,
                     &cancel,
                     Duration::from_secs(5),
                 ) {
@@ -602,10 +757,23 @@ mod tests {
         fav.read_to_string(&mut fav_resp).unwrap();
         assert!(fav_resp.starts_with("HTTP/1.1 404 Not Found"), "{fav_resp}");
 
-        // 2. OAuth provider redirects to /callback?code=abc&state=xyz -> friendly 200 HTML.
-        let mut cb = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        cb.write_all(b"GET /callback?code=abc&state=xyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        // 2. Spoofed/stale callback with wrong state -> gets 400 and listener keeps waiting.
+        let mut bad = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        bad.write_all(b"GET /callback?code=evil&state=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .unwrap();
+        let mut bad_resp = String::new();
+        bad.read_to_string(&mut bad_resp).unwrap();
+        assert!(bad_resp.starts_with("HTTP/1.1 400 Bad Request"), "{bad_resp}");
+
+        // 3. OAuth provider redirects to /callback?code=abc&state=expected-csrf-state -> 200 HTML.
+        let mut cb = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        cb.write_all(
+            format!(
+                "GET /callback?code=abc&state={expected_state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         let mut cb_resp = String::new();
         cb.read_to_string(&mut cb_resp).unwrap();
         assert!(cb_resp.starts_with("HTTP/1.1 200 OK"), "{cb_resp}");
@@ -615,7 +783,7 @@ mod tests {
         );
 
         let captured = server.join().unwrap().unwrap();
-        assert_eq!(captured, format!("{redirect_uri}?code=abc&state=xyz"));
+        assert_eq!(captured, format!("{redirect_uri}?code=abc&state={expected_state}"));
     }
 
     #[test]
@@ -632,6 +800,7 @@ mod tests {
                 wait_for_loopback_callback(
                     &listener,
                     &redirect_uri,
+                    "state-1",
                     &cancel_bg,
                     Duration::from_secs(5),
                 ),
@@ -645,6 +814,63 @@ mod tests {
     }
 
     #[test]
+    fn loopback_listener_cancels_promptly_during_slowloris_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+
+        let handle = thread::spawn(move || {
+            matches!(
+                wait_for_loopback_callback(
+                    &listener,
+                    &redirect_uri,
+                    "state-slow",
+                    &cancel_bg,
+                    Duration::from_secs(10),
+                ),
+                LoopbackWait::Cancelled
+            )
+        });
+
+        // Hold socket open with partial headers (no \r\n\r\n).
+        let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        slow.write_all(b"GET /callback?code=abc").unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        let start = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(handle.join().unwrap());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancel should interrupt Slowloris reader promptly, took {:?}",
+            start.elapsed()
+        );
+        drop(slow);
+    }
+
+    #[test]
+    fn cancel_active_sign_in_bumps_attempt_and_ignores_stale_signed_in_event() {
+        let mut app = ShellApp::default();
+        let ctx = Context::default();
+        app.chatgpt.attempt = 1;
+        app.chatgpt.signing_in = true;
+        let stale_attempt = app.chatgpt.attempt;
+        app.chatgpt.cancel_active_sign_in();
+        assert!(!app.chatgpt.signing_in);
+        assert_ne!(app.chatgpt.attempt, stale_attempt);
+
+        let _ = app.chatgpt.tx.send(ChatGptEvent::SignedIn {
+            attempt: stale_attempt,
+            status: Status { signed_in: true, ..Default::default() },
+        });
+        poll(&mut app, &ctx);
+        assert!(!app.chatgpt.status.signed_in);
+    }
+
+    #[test]
     fn format_plan_capitalizes_slug() {
         assert_eq!(format_plan(Some("plus")).as_deref(), Some("Plus"));
         assert_eq!(format_plan(Some("pro")).as_deref(), Some("Pro"));
@@ -653,14 +879,18 @@ mod tests {
     }
 
     #[test]
-    fn open_link_chatgpt_callback_is_handled_without_queuing_incoming_link() {
-        let mut app = ShellApp::default();
+    fn open_link_chatgpt_urls_do_not_queue_or_trigger_oauth() {
         let ctx = Context::default();
-        super::super::apply::apply(
-            &mut app,
-            &ctx,
-            Action::OpenLink("lb://chatgpt/callback?code=abc&state=xyz".into()),
-        );
-        assert!(app.incoming_link.is_none());
+        for url in [
+            "lb://chatgpt/callback?code=abc&state=xyz",
+            "lb://chatgpt/signin",
+            "lb://chatgpt/signout",
+        ] {
+            let mut app = ShellApp::default();
+            super::super::apply::apply(&mut app, &ctx, Action::OpenLink(url.into()));
+            assert!(app.incoming_link.is_none(), "{url} must not queue incoming_link");
+            assert!(!app.chatgpt.signing_in, "{url} must not start sign-in from OpenLink");
+            assert!(!app.chatgpt.signing_out, "{url} must not start sign-out from OpenLink");
+        }
     }
 }

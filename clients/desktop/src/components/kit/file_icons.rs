@@ -178,31 +178,41 @@ pub fn paint_file_icon_alpha(
     );
 }
 
-/// Paint a crisp ~6pt unseen-response notification dot tucked at the top-right
-/// corner of a `.thread` icon with a ~1.5pt cutout halo in `ground` so it reads
-/// cleanly in both Light and Dark themes on any surface.
-///
-/// Only painted once an agent's turn has finished (`ThreadBadge::Unseen`), never
-/// while a turn is still running (`ThreadBadge::Running`).
+/// Paint a crisp thread status indicator tucked at the top-right corner of a
+/// `.thread` icon with a cutout halo in `ground` so it reads cleanly in both
+/// Light and Dark themes on any surface:
+/// - `ThreadBadge::Unseen`: solid accent dot (an agent turn finished).
+/// - `ThreadBadge::Running`: hollow accent ring (an agent turn is in progress).
 pub fn paint_thread_badge_dot(
     ui: &Ui, icon_center: Pos2, icon_size: f32, badge: ThreadBadge, ground: Color32,
     cs: &ColorSystem,
 ) {
-    if badge != ThreadBadge::Unseen {
+    if badge == ThreadBadge::None {
         return;
     }
 
     let half = icon_size * 0.5;
     let dot_center = pos2(icon_center.x + half * 0.72, icon_center.y - half * 0.68);
-    let dot_r = 3.0_f32;
-    let halo_w = 1.5_f32;
-
     let dot_col =
         if ground == cs.accent().solid() { cs.accent().on_solid } else { cs.accent().solid() };
-
     let painter = ui.painter();
-    painter.circle_filled(dot_center, dot_r + halo_w, ground);
-    painter.circle_filled(dot_center, dot_r, dot_col);
+
+    match badge {
+        ThreadBadge::None => {}
+        ThreadBadge::Unseen => {
+            let dot_r = 3.0_f32;
+            let halo_w = 1.5_f32;
+            painter.circle_filled(dot_center, dot_r + halo_w, ground);
+            painter.circle_filled(dot_center, dot_r, dot_col);
+        }
+        ThreadBadge::Running => {
+            let ring_r = 2.5_f32;
+            let stroke_w = 1.5_f32;
+            let halo_w = 1.25_f32;
+            painter.circle_filled(dot_center, ring_r + stroke_w * 0.5 + halo_w, ground);
+            painter.circle_stroke(dot_center, ring_r, egui::Stroke::new(stroke_w, dot_col));
+        }
+    }
 }
 
 fn get_or_rasterize(

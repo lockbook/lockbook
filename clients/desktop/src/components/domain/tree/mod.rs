@@ -541,15 +541,18 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             .into_iter()
             .filter(|id| !app.is_effectively_archived(&*files, *id))
             .collect();
+        let is_beta = app.is_beta();
         pins_focused_sidebar = pins::show(
             ui,
             ds,
-            &*files,
+            &files,
             &app.settings.local_file_colors,
+            &app.settings.local_attachment_folders,
             &active_pins,
             &ready.selected,
             ready.cursor,
             accent_sel,
+            is_beta,
             &ready.workspace.account.username,
             |id| ready.workspace.thread_badge(id),
             queue,
@@ -685,7 +688,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         if let Some(id) = intent {
             if let Some(i) = flat.iter().position(|r| r.id == id) {
                 let from = cur_y;
-                let to = offset_reveal_row(&flat, &geom, i, band_h, max_off, from, max_slots);
+                let to = offset_reveal_row(flat, &geom, i, band_h, max_off, from, max_slots);
                 let dist = (to - from).abs();
                 if dist >= SCROLL_SNAP_PX {
                     let duration = scroll_duration(dist);
@@ -713,7 +716,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
             .data(|d| d.get_temp::<TreeScrollAnim>(tree_scroll_anim_id()));
         if let Some(mut anim) = anim {
             if let Some(i) = flat.iter().position(|r| r.id == anim.id) {
-                anim.to = offset_reveal_row(&flat, &geom, i, band_h, max_off, anim.from, max_slots);
+                anim.to = offset_reveal_row(flat, &geom, i, band_h, max_off, anim.from, max_slots);
                 let y = if anim.duration <= 0.0 {
                     anim.to
                 } else {
@@ -761,7 +764,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         ds.file,
         "shell_tree_scroll",
         band_w,
-        &sticky_rows,
+        sticky_rows,
         &geom,
         StickyViewportOpts {
             height: band_h,
@@ -850,12 +853,27 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
         ds::open_popup(ui.ctx(), bg_menu_id, anchor);
     }
     if ds::is_popup_open(ui.ctx(), bg_menu_id) {
-        let mut bg_entries = vec![
-            MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
-            MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+        let is_beta = app.is_beta();
+        let mut bg_entries = vec![MenuEntry::item(
+            "new_note",
+            Some(phosphor::NOTE_PENCIL),
+            true,
+            "New Note",
+            None,
+        )];
+        if is_beta {
+            bg_entries.push(MenuEntry::item(
+                "new_thread",
+                Some(phosphor::CHATS),
+                true,
+                "New Thread",
+                None,
+            ));
+        }
+        bg_entries.extend([
             MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), false, "New Folder", None),
             MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), false, "New Drawing", None),
-        ];
+        ]);
         if flat.iter().any(|r| r.is_folder) {
             bg_entries.push(MenuEntry::Separator);
             bg_entries.push(MenuEntry::item(
@@ -880,7 +898,7 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
                     alongside: None,
                     kind: crate::shell::action::CreateKind::Note,
                 }),
-                "new_thread" => queue.push(Action::CreateAt {
+                "new_thread" if is_beta => queue.push(Action::CreateAt {
                     folder: Some(root),
                     alongside: None,
                     kind: crate::shell::action::CreateKind::Thread,
@@ -904,21 +922,30 @@ pub fn show_tree(app: &mut ShellApp, ui: &mut Ui, t: &Theme, ds: &DesktopDs, que
 }
 
 fn show_folder_create_popup(
-    ctx: &egui::Context, ds: &DesktopDs, popup_id: Id, folder_id: Uuid, queue: &mut Vec<Action>,
+    ctx: &egui::Context, ds: &DesktopDs, popup_id: Id, folder_id: Uuid, is_beta: bool,
+    queue: &mut Vec<Action>,
 ) {
     if !ds::is_popup_open(ctx, popup_id) {
         return;
     }
-    let entries = [
-        MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
-        MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+    let mut entries = vec![MenuEntry::item(
+        "new_note",
+        Some(phosphor::NOTE_PENCIL),
+        true,
+        "New Note",
+        None,
+    )];
+    if is_beta {
+        entries.push(MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None));
+    }
+    entries.extend([
         MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), false, "New Folder", None),
         MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), false, "New Drawing", None),
-    ];
+    ]);
     if let Some(cmd) = ds::show_popup_menu(ctx, ds, popup_id, 172.0, &entries) {
         let kind = match cmd {
             "new_note" => Some(crate::shell::action::CreateKind::Note),
-            "new_thread" => Some(crate::shell::action::CreateKind::Thread),
+            "new_thread" if is_beta => Some(crate::shell::action::CreateKind::Thread),
             "new_folder" => Some(crate::shell::action::CreateKind::Folder),
             "new_drawing" => Some(crate::shell::action::CreateKind::Drawing),
             _ => None,
@@ -1202,12 +1229,14 @@ fn paint_row(
     }
 
     if row.is_folder {
-        show_folder_create_popup(ui.ctx(), ds, plus_menu_id, row.id, queue);
+        let is_beta = app.is_beta();
+        show_folder_create_popup(ui.ctx(), ds, plus_menu_id, row.id, is_beta, queue);
     }
 
     if ds::is_popup_open(ui.ctx(), menu_id) {
         if is_root {
-            let entries = build_home_row_menu(kids_empty);
+            let is_beta = app.is_beta();
+            let entries = build_home_row_menu(kids_empty, is_beta);
             if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 184.0, &entries) {
                 match cmd {
                     "open_home" => queue.push(Action::OpenFolder(row.id)),
@@ -1217,7 +1246,7 @@ fn paint_row(
                         alongside: None,
                         kind: crate::shell::action::CreateKind::Note,
                     }),
-                    "new_thread" => queue.push(Action::CreateAt {
+                    "new_thread" if is_beta => queue.push(Action::CreateAt {
                         folder: Some(row.id),
                         alongside: None,
                         kind: crate::shell::action::CreateKind::Thread,
@@ -1242,6 +1271,7 @@ fn paint_row(
         let targets =
             if multi.len() > 1 && multi.contains(&row.id) { multi.clone() } else { vec![row.id] };
         let multi_targets = targets.len() > 1;
+        let is_beta = app.is_beta();
         let entries = build_tree_row_menu(
             ds,
             row.is_folder,
@@ -1249,6 +1279,7 @@ fn paint_row(
             multi_targets,
             pinned,
             targets_are_saved_shares,
+            is_beta,
             menu_explicit_color,
             menu_can_clear,
             menu_inherited_from.as_deref(),
@@ -1267,7 +1298,8 @@ fn paint_row(
                     }
                     "new_note" | "new_thread" | "new_folder" | "new_drawing" => {
                         let kind = match cmd {
-                            "new_thread" => crate::shell::action::CreateKind::Thread,
+                            "new_thread" if is_beta => crate::shell::action::CreateKind::Thread,
+                            "new_thread" => return,
                             "new_folder" => crate::shell::action::CreateKind::Folder,
                             "new_drawing" => crate::shell::action::CreateKind::Drawing,
                             _ => crate::shell::action::CreateKind::Note,
@@ -1312,7 +1344,7 @@ fn paint_row(
     }
 }
 
-fn build_home_row_menu(kids_empty: bool) -> Vec<MenuEntry> {
+fn build_home_row_menu(kids_empty: bool, is_beta: bool) -> Vec<MenuEntry> {
     let mut entries = vec![
         MenuEntry::item("open_home", Some(phosphor::FOLDER_OPEN), true, "Open Home", None),
         MenuEntry::item(
@@ -1324,10 +1356,14 @@ fn build_home_row_menu(kids_empty: bool) -> Vec<MenuEntry> {
         ),
         MenuEntry::Separator,
         MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
-        MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
+    ];
+    if is_beta {
+        entries.push(MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None));
+    }
+    entries.extend([
         MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), false, "New Folder", None),
         MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), false, "New Drawing", None),
-    ];
+    ]);
     if !kids_empty {
         entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::item(
@@ -1351,7 +1387,7 @@ fn build_home_row_menu(kids_empty: bool) -> Vec<MenuEntry> {
 #[allow(clippy::too_many_arguments)]
 fn build_tree_row_menu(
     ds: &DesktopDs, is_folder: bool, kids_empty: bool, multi_sel: bool, pinned: bool,
-    saved_share: bool, explicit_color: Option<FileColor>, can_clear_color: bool,
+    saved_share: bool, is_beta: bool, explicit_color: Option<FileColor>, can_clear_color: bool,
     inherited_from: Option<&str>,
 ) -> Vec<MenuEntry> {
     let mut entries = Vec::new();
@@ -1376,7 +1412,9 @@ fn build_tree_row_menu(
         entries.push(MenuEntry::Separator);
     }
     entries.push(MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None));
-    entries.push(MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None));
+    if is_beta {
+        entries.push(MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None));
+    }
     if is_folder {
         entries.push(MenuEntry::item(
             "new_folder",

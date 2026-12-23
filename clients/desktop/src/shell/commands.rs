@@ -591,7 +591,7 @@ impl CommandScopeStack {
             }
         }
         if !q.is_empty() {
-            out.sort_by(|a, b| b.score.cmp(&a.score));
+            out.sort_by_key(|a| std::cmp::Reverse(a.score));
         }
         out
     }
@@ -669,7 +669,7 @@ pub fn action_for_menu_id(cmds: &[Command], menu_id: &str) -> Option<Action> {
 #[allow(clippy::too_many_arguments)]
 pub fn file_lifecycle_commands(
     id: Uuid, name: &str, is_folder: bool, is_root: bool, is_note: bool, pinned: bool,
-    in_files: bool, is_saved_share: bool, parent_id: Option<Uuid>,
+    in_files: bool, is_saved_share: bool, parent_id: Option<Uuid>, is_beta: bool,
 ) -> Vec<Command> {
     let mut cmds = Vec::new();
 
@@ -697,18 +697,20 @@ pub fn file_lifecycle_commands(
                 kind: crate::shell::action::CreateKind::Note,
             },
         ));
-        cmds.push(Command::new(
-            CommandId::FolderNewThread,
-            "New Thread Here",
-            Some(phosphor::CHATS),
-            true,
-            "create agent chat thread session",
-            Action::CreateAt {
-                folder: Some(id),
-                alongside: None,
-                kind: crate::shell::action::CreateKind::Thread,
-            },
-        ));
+        if is_beta {
+            cmds.push(Command::new(
+                CommandId::FolderNewThread,
+                "New Thread Here",
+                Some(phosphor::CHATS),
+                true,
+                "create agent chat thread session",
+                Action::CreateAt {
+                    folder: Some(id),
+                    alongside: None,
+                    kind: crate::shell::action::CreateKind::Thread,
+                },
+            ));
+        }
         cmds.push(Command::new(
             CommandId::FolderNewFolder,
             "New Folder Here",
@@ -968,6 +970,7 @@ mod tests {
             true,
             false,
             None,
+            true,
         );
         let rename = cmds.iter().find(|c| c.id == CommandId::FileRename).unwrap();
         assert_eq!(rename.label, "Rename \"New Architecture Review\"…");
@@ -993,6 +996,25 @@ mod tests {
         assert!(
             !hit_ids.contains(&CommandId::FileDelete),
             "query 'new' must not match Delete via interpolated filename"
+        );
+    }
+
+    #[test]
+    fn file_lifecycle_commands_gate_new_thread_behind_beta() {
+        let folder_id = Uuid::new_v4();
+        let non_beta = file_lifecycle_commands(
+            folder_id, "Projects", true, false, false, false, true, false, None, false,
+        );
+        assert!(
+            !non_beta.iter().any(|c| c.id == CommandId::FolderNewThread),
+            "non-beta accounts must not see New Thread in folder commands"
+        );
+        let beta = file_lifecycle_commands(
+            folder_id, "Projects", true, false, false, false, true, false, None, true,
+        );
+        assert!(
+            beta.iter().any(|c| c.id == CommandId::FolderNewThread),
+            "beta accounts must see New Thread in folder commands"
         );
     }
 }

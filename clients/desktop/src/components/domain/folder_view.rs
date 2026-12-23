@@ -191,6 +191,12 @@ fn browse_state_fingerprint(app: &ShellApp, ready: &crate::shell::session::Ready
     for id in &app.settings.local_archived {
         id.hash(&mut h);
     }
+    app.settings.local_attachment_folders.len().hash(&mut h);
+    let mut att_ids: Vec<Uuid> = app.settings.local_attachment_folders.keys().copied().collect();
+    att_ids.sort_unstable();
+    for id in att_ids {
+        id.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -629,24 +635,44 @@ fn paint_split_new_button(
         );
     }
     if ds::is_popup_open(ui.ctx(), menu_id) {
+        let is_beta = app.is_beta();
         let thread_kbd =
             Keymap::with_overrides(&app.settings.keymap).label(CommandId::AppNewThread);
-        let entries = vec![
-            MenuEntry::item(
+        let mut entries = Vec::with_capacity(5);
+        if is_beta {
+            entries.push(MenuEntry::item(
                 "new_thread",
                 Some(phosphor::CHATS),
                 true,
                 "New Thread",
                 thread_kbd.as_deref(),
-            ),
-            MenuEntry::item("new_folder", Some(phosphor::FOLDER_PLUS), true, "New Folder", None),
-            MenuEntry::item("new_drawing", Some(phosphor::PAINT_BRUSH), true, "New Drawing", None),
-            MenuEntry::Separator,
-            MenuEntry::item("import", Some(phosphor::DOWNLOAD_SIMPLE), false, "Import…", None),
-        ];
+            ));
+        }
+        entries.push(MenuEntry::item(
+            "new_folder",
+            Some(phosphor::FOLDER_PLUS),
+            true,
+            "New Folder",
+            None,
+        ));
+        entries.push(MenuEntry::item(
+            "new_drawing",
+            Some(phosphor::PAINT_BRUSH),
+            true,
+            "New Drawing",
+            None,
+        ));
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::item(
+            "import",
+            Some(phosphor::DOWNLOAD_SIMPLE),
+            false,
+            "Import…",
+            None,
+        ));
         if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
             match cmd {
-                "new_thread" => queue.push(A::CreateAt {
+                "new_thread" if is_beta => queue.push(A::CreateAt {
                     folder: Some(folder_id),
                     alongside: None,
                     kind: crate::shell::action::CreateKind::Thread,
@@ -709,7 +735,7 @@ fn paint_single_horizon_header(
             .ready()
             .map(|r| {
                 let files = r.workspace.files.read().unwrap();
-                app.top_level_archived_ids(&*files)
+                app.top_level_archived_ids(&files)
             })
             .unwrap_or_default();
         let has_archived = !all_archived_ids.is_empty();
@@ -1229,11 +1255,18 @@ fn show_folder_browse(
         } else {
             let files = ready.workspace.files.read().unwrap();
             let local = &app.settings.local_file_colors;
+            let local_hidden = crate::shell::ws_compat::local_hidden_set(
+                &files,
+                &app.settings.local_attachment_folders,
+            );
             let mut subs = Vec::new();
             let mut docs = Vec::new();
             let mut readme = None;
             for f in files.children(folder_id) {
-                if app.is_effectively_archived(&*files, f.id) {
+                if files.is_hidden(f.id)
+                    || local_hidden.contains(&f.id)
+                    || app.is_effectively_archived(&*files, f.id)
+                {
                     continue;
                 }
                 let pinned = is_pinned_item(app, f.id);
@@ -1242,7 +1275,11 @@ fn show_folder_browse(
                     files
                         .children(f.id)
                         .into_iter()
-                        .filter(|c| !app.is_effectively_archived(&*files, c.id))
+                        .filter(|c| {
+                            !files.is_hidden(c.id)
+                                && !local_hidden.contains(&c.id)
+                                && !app.is_effectively_archived(&*files, c.id)
+                        })
                         .count()
                 } else {
                     0
@@ -1268,10 +1305,10 @@ fn show_folder_browse(
                     docs.push(entry);
                 }
             }
-            subs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            subs.sort_by_key(|a| a.name.to_ascii_lowercase());
             match sort {
                 FolderSort::Alphabetical => {
-                    docs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                    docs.sort_by_key(|a| a.name.to_ascii_lowercase());
                 }
                 FolderSort::Recent => {
                     docs.sort_by_key(|d| std::cmp::Reverse(d.last_modified));
@@ -1303,7 +1340,7 @@ fn show_folder_browse(
         .collect();
     let mut nav_rows: Vec<Vec<(Uuid, bool)>> = Vec::new();
     if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
-        push_chunked_rows(&mut nav_rows, &subfolders, folder_chip_cols(inner_w));
+        push_chunked_rows(&mut nav_rows, subfolders, folder_chip_cols(inner_w));
     }
     if let Some(rid) = readme_id {
         if layout == FolderLayout::Grid {
@@ -1318,11 +1355,11 @@ fn show_folder_browse(
                 }
             }
             FolderLayout::List => {
-                push_chunked_rows(&mut nav_rows, &docs, 1);
+                push_chunked_rows(&mut nav_rows, docs, 1);
             }
         }
     } else if sort == FolderSort::Recent && !subfolders.is_empty() {
-        push_chunked_rows(&mut nav_rows, &subfolders, folder_chip_cols(inner_w));
+        push_chunked_rows(&mut nav_rows, subfolders, folder_chip_cols(inner_w));
     }
     process_browse_keys(app, ui, search_edit_id, &nav_rows, queue);
 
@@ -1357,7 +1394,7 @@ fn show_folder_browse(
                                 // Soft 3-column subfolder tiles above files in A–Z mode
                                 if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
                                     paint_folder_chips(
-                                        app, ui, port, global_ds, ds, inner_w, &subfolders, queue,
+                                        app, ui, port, global_ds, ds, inner_w, subfolders, queue,
                                     );
                                     painted_any = true;
                                 }
@@ -1393,7 +1430,7 @@ fn show_folder_browse(
                                         ui.add_space(section_gap);
                                     }
                                     paint_folder_chips(
-                                        app, ui, port, global_ds, ds, inner_w, &subfolders, queue,
+                                        app, ui, port, global_ds, ds, inner_w, subfolders, queue,
                                     );
                                 }
                             }
@@ -1704,7 +1741,7 @@ fn paint_folder_chips(
                 A::OpenFolder(f.id),
             )];
             cmds.extend(file_lifecycle_commands(
-                f.id, &f.name, true, false, false, f.pinned, true, false, None,
+                f.id, &f.name, true, false, false, f.pinned, true, false, None, app.is_beta(),
             ));
             let mut entries = commands_to_menu_entries(&cmds, &keymap);
             ds::insert_color_swatches_before(
@@ -2427,7 +2464,16 @@ fn paint_card_grid(
                 );
             } else {
                 let unfiled = extra.is_some_and(|e| e.unfiled_share);
-                show_item_context_menu(ui, global_ds, &keymap, menu_id, item, unfiled, queue);
+                show_item_context_menu(
+                    ui,
+                    global_ds,
+                    &keymap,
+                    menu_id,
+                    item,
+                    unfiled,
+                    app.is_beta(),
+                    queue,
+                );
             }
         }
     }
@@ -2470,8 +2516,8 @@ fn paint_file_list(
     let first_idx = (((clip.top() - list_r.top()) / pitch).floor().max(0.0) as usize).min(items.len());
     let last_idx = (((clip.bottom() - list_r.top()) / pitch).ceil().max(0.0) as usize).min(items.len());
 
-    for idx in first_idx..last_idx {
-        let item = &items[idx];
+    for (offset, item) in items[first_idx..last_idx].iter().enumerate() {
+        let idx = first_idx + offset;
         let r = Rect::from_min_size(
             pos2(list_r.left(), list_r.top() + idx as f32 * pitch),
             vec2(max_w, row_h),
@@ -2811,7 +2857,16 @@ fn paint_file_list(
                 );
             } else {
                 let unfiled = extra.is_some_and(|e| e.unfiled_share);
-                show_item_context_menu(ui, global_ds, &keymap, menu_id, item, unfiled, queue);
+                show_item_context_menu(
+                    ui,
+                    global_ds,
+                    &keymap,
+                    menu_id,
+                    item,
+                    unfiled,
+                    app.is_beta(),
+                    queue,
+                );
             }
         }
     }
@@ -2912,9 +2967,10 @@ fn show_archived_item_context_menu(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_item_context_menu(
     ui: &Ui, ds: &DesktopDs, keymap: &Keymap<'_>, menu_id: Id, item: &FolderEntry,
-    unfiled_share: bool, queue: &mut Vec<Action>,
+    unfiled_share: bool, is_beta: bool, queue: &mut Vec<Action>,
 ) {
     if unfiled_share {
         let entries = vec![
@@ -2952,6 +3008,7 @@ fn show_item_context_menu(
         true,
         false,
         None,
+        is_beta,
     );
     let mut entries = commands_to_menu_entries(&cmds, keymap);
     ds::insert_color_swatches_before(
@@ -3025,6 +3082,10 @@ fn show_recents_browse(
         } else {
             let files = ready.workspace.files.read().unwrap();
             let local = &app.settings.local_file_colors;
+            let local_hidden = crate::shell::ws_compat::local_hidden_set(
+                &files,
+                &app.settings.local_attachment_folders,
+            );
 
             // Fast first pass: collect lightweight (id, sort_ts) for all non-archived docs
             // and pick the top 60 BEFORE formatting paths or resolving colors/pins.
@@ -3033,6 +3094,8 @@ fn show_recents_browse(
                 .iter_files()
                 .filter(|f| {
                     f.file_type == FileType::Document
+                        && !files.is_hidden(f.id)
+                        && !local_hidden.contains(&f.id)
                         && (!has_any_archived || !app.is_effectively_archived(&*files, f.id))
                 })
                 .map(|f| {
@@ -3045,7 +3108,7 @@ fn show_recents_browse(
                 ranked.select_nth_unstable_by(60, |a, b| b.1.cmp(&a.1));
                 ranked.truncate(60);
             }
-            ranked.sort_by(|a, b| b.1.cmp(&a.1));
+            ranked.sort_by_key(|item| std::cmp::Reverse(item.1));
 
             let mut b_today = Vec::new();
             let mut b_yest = Vec::new();
@@ -3233,8 +3296,16 @@ fn show_shared_browse(
             match dir {
                 SharedDirection::WithMe => {
                     // 1) Unfiled incoming shares (`shared_roots`) — openable immediately!
+                    let local_hidden = crate::shell::ws_compat::local_hidden_set(
+                        &files,
+                        &app.settings.local_attachment_folders,
+                    );
                     for f in &files.shared_roots {
-                        if app.is_effectively_archived(&*files, f.id) || !seen_entry_ids.insert(f.id) {
+                        if files.is_hidden(f.id)
+                            || local_hidden.contains(&f.id)
+                            || app.is_effectively_archived(&*files, f.id)
+                            || !seen_entry_ids.insert(f.id)
+                        {
                             continue;
                         }
                         let share = f.shares.iter().find(|s| s.shared_with == me).or(f.shares.first());
@@ -3249,7 +3320,15 @@ fn show_shared_browse(
                             last_modified: f.last_modified as i64,
                             pinned: is_pinned_item(app, f.id),
                             shared: true,
-                            child_count: if f.is_folder() { files.children(f.id).len() } else { 0 },
+                            child_count: if f.is_folder() {
+                                files
+                                    .children(f.id)
+                                    .into_iter()
+                                    .filter(|c| !files.is_hidden(c.id) && !local_hidden.contains(&c.id))
+                                    .count()
+                            } else {
+                                0
+                            },
                             effective_color: ds::effective_file_color(&*files, local, f.id),
                             explicit_color: ds::own_file_color(f, local),
                             inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
@@ -3276,13 +3355,18 @@ fn show_shared_browse(
                         let FileType::Link { target } = link.file_type else {
                             continue;
                         };
-                        if app.is_effectively_archived(&*files, link.id) {
+                        if files.is_hidden(link.id)
+                            || local_hidden.contains(&link.id)
+                            || app.is_effectively_archived(&*files, link.id)
+                        {
                             continue;
                         }
                         let Some(tfile) = files.get_by_id(target) else {
                             continue;
                         };
-                        if app.is_effectively_archived(&*files, tfile.id)
+                        if files.is_hidden(tfile.id)
+                            || local_hidden.contains(&tfile.id)
+                            || app.is_effectively_archived(&*files, tfile.id)
                             || !seen_entry_ids.insert(tfile.id)
                         {
                             continue;
@@ -3304,7 +3388,15 @@ fn show_shared_browse(
                             last_modified: tfile.last_modified as i64,
                             pinned: is_pinned_item(app, tfile.id),
                             shared: true,
-                            child_count: if tfile.is_folder() { files.children(tfile.id).len() } else { 0 },
+                            child_count: if tfile.is_folder() {
+                                files
+                                    .children(tfile.id)
+                                    .into_iter()
+                                    .filter(|c| !files.is_hidden(c.id) && !local_hidden.contains(&c.id))
+                                    .count()
+                            } else {
+                                0
+                            },
                             effective_color: ds::effective_file_color(&*files, local, tfile.id),
                             explicit_color: ds::own_file_color(tfile, local),
                             inherited_from: ds::inherited_color_source_name(&*files, local, tfile.id),
@@ -3327,9 +3419,15 @@ fn show_shared_browse(
                     }
                 }
                 SharedDirection::ByMe => {
+                    let local_hidden = crate::shell::ws_compat::local_hidden_set(
+                        &files,
+                        &app.settings.local_attachment_folders,
+                    );
                     for f in files.iter_files() {
                         if f.is_root()
                             || f.shares.is_empty()
+                            || files.is_hidden(f.id)
+                            || local_hidden.contains(&f.id)
                             || app.is_effectively_archived(&*files, f.id)
                         {
                             continue;
@@ -3350,7 +3448,15 @@ fn show_shared_browse(
                             last_modified: f.last_modified as i64,
                             pinned: is_pinned_item(app, f.id),
                             shared: true,
-                            child_count: if f.is_folder() { files.children(f.id).len() } else { 0 },
+                            child_count: if f.is_folder() {
+                                files
+                                    .children(f.id)
+                                    .into_iter()
+                                    .filter(|c| !files.is_hidden(c.id) && !local_hidden.contains(&c.id))
+                                    .count()
+                            } else {
+                                0
+                            },
                             effective_color: ds::effective_file_color(&*files, local, f.id),
                             explicit_color: ds::own_file_color(f, local),
                             inherited_from: ds::inherited_color_source_name(&*files, local, f.id),
@@ -3378,7 +3484,7 @@ fn show_shared_browse(
             }
 
             docs.sort_by_key(|d| std::cmp::Reverse(d.last_modified));
-            folders.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            folders.sort_by_key(|a| a.name.to_ascii_lowercase());
             let built = Arc::new(CachedSharedBrowse { key, folders, docs, extras: ex_map });
             app.folder_view.shared_cache = Some(Arc::clone(&built));
             built
@@ -3426,8 +3532,8 @@ fn show_shared_browse(
             push_chunked_rows(&mut nav_rows, &p_docs, doc_cols);
         }
     } else {
-        push_chunked_rows(&mut nav_rows, &folders, chip_cols);
-        push_chunked_rows(&mut nav_rows, &files_list, doc_cols);
+        push_chunked_rows(&mut nav_rows, folders, chip_cols);
+        push_chunked_rows(&mut nav_rows, files_list, doc_cols);
     }
     process_browse_keys(app, ui, search_edit_id, &nav_rows, queue);
 
@@ -3562,7 +3668,7 @@ fn show_shared_browse(
                             FolderLayout::Grid => {
                                 if !folders.is_empty() {
                                     paint_folder_chips(
-                                        app, ui, port, global_ds, ds, inner_w, &folders, queue,
+                                        app, ui, port, global_ds, ds, inner_w, folders, queue,
                                     );
                                     if !files_list.is_empty() {
                                         ui.add_space(18.0);
@@ -3576,7 +3682,7 @@ fn show_shared_browse(
                                         global_ds,
                                         ds,
                                         inner_w,
-                                        &files_list,
+                                        files_list,
                                         Some(extras),
                                         None,
                                         queue,
@@ -3726,23 +3832,35 @@ fn archive_parent_path(
 /// - Top-level non-empty query: all effectively archived items matching name or path.
 /// - Inside an archived folder (`scoped_folder = Some(fid)`): direct children of `fid`.
 fn collect_archive_specs(
-    files: &impl FilesExt, local_archived: &BTreeSet<Uuid>, root_id: Uuid,
-    scoped_folder: Option<Uuid>, query: &str,
+    files: &impl FilesExt, local_archived: &BTreeSet<Uuid>, local_att: &HashMap<Uuid, Uuid>,
+    root_id: Uuid, scoped_folder: Option<Uuid>, query: &str,
 ) -> Vec<ArchivedItemSpec> {
     let q_low = query.trim().to_ascii_lowercase();
     let mut specs = Vec::new();
 
     let candidates: Vec<&lb::model::file::File> = if let Some(fid) = scoped_folder {
-        files.children(fid)
+        files
+            .children(fid)
+            .into_iter()
+            .filter(|f| !crate::shell::ws_compat::is_attachment_hidden_in(files, local_att, f.id))
+            .collect()
     } else if !q_low.is_empty() {
         files
             .iter_files()
-            .filter(|f| !f.is_root() && is_effectively_archived_in(files, local_archived, f.id))
+            .filter(|f| {
+                !f.is_root()
+                    && !crate::shell::ws_compat::is_attachment_hidden_in(files, local_att, f.id)
+                    && is_effectively_archived_in(files, local_archived, f.id)
+            })
             .collect()
     } else {
         files
             .iter_files()
-            .filter(|f| !f.is_root() && is_explicitly_archived_in(f, local_archived))
+            .filter(|f| {
+                !f.is_root()
+                    && !crate::shell::ws_compat::is_attachment_hidden_in(files, local_att, f.id)
+                    && is_explicitly_archived_in(f, local_archived)
+            })
             .collect()
     };
 
@@ -3763,7 +3881,13 @@ fn collect_archive_specs(
             }
         }
         let descendant_count = if f.is_folder() {
-            files.descendents(f.id).len()
+            files
+                .descendents(f.id)
+                .into_iter()
+                .filter(|c| {
+                    !crate::shell::ws_compat::is_attachment_hidden_in(files, local_att, c.id)
+                })
+                .count()
         } else {
             0
         };
@@ -3864,6 +3988,7 @@ fn show_archive_browse(
             let specs = collect_archive_specs(
                 &*files,
                 &app.settings.local_archived,
+                &app.settings.local_attachment_folders,
                 root_id,
                 scoped_folder,
                 &query,
@@ -4437,7 +4562,16 @@ fn show_mixed_search_stage(
             let pinned = is_pinned_item(app, tid);
             let is_note = !is_folder && DocType::from_name(&title) == DocType::Markdown;
             let mut cmds = file_lifecycle_commands(
-                tid, &title, is_folder, false, is_note, pinned, true, false, None,
+                tid,
+                &title,
+                is_folder,
+                false,
+                is_note,
+                pinned,
+                true,
+                false,
+                None,
+                app.is_beta(),
             );
             if !is_folder {
                 cmds.insert(
@@ -4517,6 +4651,7 @@ fn show_mixed_search_stage(
                 let specs = collect_archive_specs(
                     &*files,
                     &app.settings.local_archived,
+                    &app.settings.local_attachment_folders,
                     root_id,
                     None,
                     &query,
@@ -4720,7 +4855,7 @@ fn show_mixed_search_stage(
                             let files = r.workspace.files.read().unwrap();
                             let c = files
                                 .get_by_id(id)
-                                .map(|f| parent_crumb_label(&*files, f.parent, root_id))
+                                .map(|f| parent_crumb_label(&files, f.parent, root_id))
                                 .unwrap_or_default();
                             let col = ds::effective_file_color(
                                 &*files,
@@ -4809,9 +4944,18 @@ fn paint_folder_mini_preview(
                 .get_by_id(fid)
                 .map(|f| f.name.clone())
                 .unwrap_or_else(|| "Folder".into());
+            let local_hidden = crate::shell::ws_compat::local_hidden_set(
+                &files,
+                &app.settings.local_attachment_folders,
+            );
             let mut kids: Vec<(Uuid, String, bool, Option<FileColor>)> = files
                 .children(fid)
                 .into_iter()
+                .filter(|f| {
+                    !files.is_hidden(f.id)
+                        && !local_hidden.contains(&f.id)
+                        && !app.is_effectively_archived(&*files, f.id)
+                })
                 .map(|f| {
                     (
                         f.id,
@@ -5478,7 +5622,20 @@ fn sync_mixed_search(app: &mut ShellApp, ctx: &egui::Context, query: &str, scope
     let need_dispatch = need_rebuild || engine.last_query != query || engine.last_scope != scope_path;
 
     if need_rebuild {
-        engine.path_searcher = Some(core.path_searcher());
+        // Build PathSearcher strictly from the in-memory FileCache so search
+        // never performs blocking DB IO on the UI thread, and exclude hidden
+        // companion attachment folders right at index time.
+        let files = ready.workspace.files.read().unwrap();
+        let local_hidden = crate::shell::ws_compat::local_hidden_set(
+            &files,
+            &app.settings.local_attachment_folders,
+        );
+        let entries: Vec<(lb::model::file::File, String)> = files
+            .iter_files()
+            .filter(|f| !files.is_hidden(f.id) && !local_hidden.contains(&f.id))
+            .map(|f| (f.clone(), files.path(f.id)))
+            .collect();
+        engine.path_searcher = Some(PathSearcher::from_files(entries));
         engine.epoch = epoch;
     }
 
@@ -5574,7 +5731,7 @@ fn clean_snippet_fragment(s: &str, strip_leading_md: bool) -> String {
         .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
         .collect();
     let trimmed = if strip_leading_md {
-        flat.trim_start_matches(|c: char| matches!(c, '#' | '*' | '>' | '-' | ' '))
+        flat.trim_start_matches(['#', '*', '>', '-', ' '])
     } else {
         flat.as_str()
     };
@@ -5602,6 +5759,7 @@ fn collect_mixed_hits(app: &ShellApp, query: &str) -> (Vec<MixedFolderHit>, Vec<
         return (Vec::new(), Vec::new());
     };
     let files = ready.workspace.files.read().unwrap();
+    let local_att = &app.settings.local_attachment_folders;
 
     let path_hits: Vec<(Uuid, String, String, bool)> = app
         .folder_view
@@ -5614,7 +5772,8 @@ fn collect_mixed_hits(app: &ShellApp, query: &str) -> (Vec<MixedFolderHit>, Vec<
                 .take(40)
                 .map(|r| (r.id, r.filename.clone(), r.parent_path.clone(), r.is_folder))
                 .filter(|(id, _, _, _)| {
-                    !files.is_hidden(*id) && !app.is_effectively_archived(&*files, *id)
+                    !crate::shell::ws_compat::is_attachment_hidden(&files, local_att, *id)
+                        && !app.is_effectively_archived(&*files, *id)
                 })
                 .collect()
         })
@@ -5627,7 +5786,10 @@ fn collect_mixed_hits(app: &ShellApp, query: &str) -> (Vec<MixedFolderHit>, Vec<
         .lock()
         .map(|g| {
             g.1.iter()
-                .filter(|c| !files.is_hidden(c.id) && !app.is_effectively_archived(&*files, c.id))
+                .filter(|c| {
+                    !crate::shell::ws_compat::is_attachment_hidden(&files, local_att, c.id)
+                        && !app.is_effectively_archived(&*files, c.id)
+                })
                 .cloned()
                 .collect()
         })
@@ -6217,10 +6379,11 @@ mod tests {
         local_archived.insert(explicit_child_id);
         local_archived.insert(solo_doc_id);
 
+        let no_att = HashMap::new();
         // Top-level Archive (empty query): includes explicitly archived items only
         // (`Sync Engine v1.md`, `Q3 Migration`, and explicitly archived `Legacy Auth.md`),
         // NOT implicit `Checklist.md` and NOT active `Active Roadmap.md`.
-        let top = collect_archive_specs(&files, &local_archived, root_id, None, "");
+        let top = collect_archive_specs(&files, &local_archived, &no_att, root_id, None, "");
         let top_ids: Vec<Uuid> = top.iter().map(|s| s.id).collect();
         assert_eq!(top_ids, vec![solo_doc_id, q3_id, explicit_child_id]);
 
@@ -6233,7 +6396,7 @@ mod tests {
         assert_eq!(top[2].archived_ancestor, Some((q3_id, "Q3 Migration".into())));
 
         // Browsing inside archived folder `Q3 Migration` shows both its direct children.
-        let inside = collect_archive_specs(&files, &local_archived, root_id, Some(q3_id), "");
+        let inside = collect_archive_specs(&files, &local_archived, &no_att, root_id, Some(q3_id), "");
         let inside_ids: HashSet<Uuid> = inside.iter().map(|s| s.id).collect();
         assert!(inside_ids.contains(&implicit_child_id));
         assert!(inside_ids.contains(&explicit_child_id));
@@ -6274,9 +6437,10 @@ mod tests {
         local_archived.insert(old_folder_id);
         local_archived.insert(archived_doc_id);
 
+        let no_att = HashMap::new();
         // Searching "sync" finds archived folder, archived file, AND implicit nested doc inside
         // archived folder — never the active `Sync Live.md`.
-        let hits = collect_archive_specs(&files, &local_archived, root_id, None, "sync");
+        let hits = collect_archive_specs(&files, &local_archived, &no_att, root_id, None, "sync");
         let hit_ids: HashSet<Uuid> = hits.iter().map(|h| h.id).collect();
         assert_eq!(hit_ids.len(), 3);
         assert!(hit_ids.contains(&old_folder_id));
@@ -6285,12 +6449,62 @@ mod tests {
         assert!(!hit_ids.contains(&active_doc_id));
 
         // Path match also works ("engineering" matches archived items under Engineering).
-        let path_hits = collect_archive_specs(&files, &local_archived, root_id, None, "engineering");
+        let path_hits =
+            collect_archive_specs(&files, &local_archived, &no_att, root_id, None, "engineering");
         assert_eq!(path_hits.len(), 3);
 
         // Non-matching query returns 0 archived matches.
-        let miss = collect_archive_specs(&files, &local_archived, root_id, None, "zzzz-nonexistent");
+        let miss = collect_archive_specs(
+            &files,
+            &local_archived,
+            &no_att,
+            root_id,
+            None,
+            "zzzz-nonexistent",
+        );
         assert!(miss.is_empty());
+    }
+
+    #[test]
+    fn archive_specs_hide_companion_attachment_folders_and_descendants() {
+        let root_id = Uuid::new_v4();
+        let folder_id = Uuid::new_v4();
+        let note_id = Uuid::new_v4();
+        let att_dir_id = Uuid::new_v4();
+        let att_img_id = Uuid::new_v4();
+
+        let files = vec![
+            test_file(root_id, root_id, "root", true, 100),
+            test_file(folder_id, root_id, "Old Project", true, 200),
+            test_file(note_id, folder_id, "Brief.md", false, 300),
+            test_file(att_dir_id, folder_id, ".lb-attachments-a1b2c3d4", true, 310),
+            test_file(att_img_id, att_dir_id, "hero.png", false, 320),
+        ];
+        let mut local_archived = BTreeSet::new();
+        local_archived.insert(folder_id);
+        local_archived.insert(att_dir_id);
+        let mut local_att = HashMap::new();
+        local_att.insert(att_dir_id, note_id);
+
+        let top = collect_archive_specs(&files, &local_archived, &local_att, root_id, None, "");
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].id, folder_id);
+        // Descendant count excludes companion attachment folder and its image.
+        assert_eq!(top[0].descendant_count, 1);
+
+        let inside = collect_archive_specs(
+            &files,
+            &local_archived,
+            &local_att,
+            root_id,
+            Some(folder_id),
+            "",
+        );
+        assert_eq!(inside.iter().map(|s| s.id).collect::<Vec<_>>(), vec![note_id]);
+
+        let search_hits =
+            collect_archive_specs(&files, &local_archived, &local_att, root_id, None, "hero");
+        assert!(search_hits.is_empty());
     }
 
     #[test]

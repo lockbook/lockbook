@@ -195,7 +195,10 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
 
     const TAB_GAP: f32 = 2.0;
     let mid_left = top_left.x + left;
-    let preferred_widths: Vec<f32> = tabs.iter().map(|tab| measure_tab_w(ui, &tab.title)).collect();
+    let preferred_widths: Vec<f32> = tabs
+        .iter()
+        .map(|tab| measure_tab_w(ui, tab_display_label(tab)))
+        .collect();
     let reserve_add = if app.product_open() { NEW_TAB_BTN_SLOT + 4.0 } else { 0.0 };
 
     // Shrink tabs gracefully before overflowing; if they still exceed the strip,
@@ -361,12 +364,11 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
     } else {
         ui.ctx().data_mut(|d| d.insert_temp(tab_last_scroll_off_id(), 0.0_f32));
     }
-    drop(keymap);
     if any_tab_clicked {
         app.blur_sidebar(ui.ctx());
     }
 
-    // Compact overflow menu button (`▾`) with Unseen dot when tabs overflow (`M18`).
+    // Compact overflow menu button (`▾`) with Unseen dot / Running ring when tabs overflow (`M18`).
     let mut trailing_x = mid_left + if tab_count > 0 { scroll_w + 2.0 } else { 0.0 };
     if is_overflowing {
         let ov_slot = Rect::from_min_size(
@@ -378,6 +380,7 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
         block_window_drag(ui.ctx(), ov_slot);
 
         let mut has_hidden_unseen = false;
+        let mut has_hidden_running = false;
         let mut tx = 0.0_f32;
         for (i, (tab, &w)) in tabs.iter().zip(tab_widths.iter()).enumerate() {
             if i > 0 {
@@ -385,8 +388,12 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
             }
             let hidden =
                 tx + w < current_scroll_off + 8.0 || tx > current_scroll_off + scroll_w - 8.0;
-            if hidden && tab.thread_badge == ThreadBadge::Unseen {
-                has_hidden_unseen = true;
+            if hidden {
+                match tab.thread_badge {
+                    ThreadBadge::Unseen => has_hidden_unseen = true,
+                    ThreadBadge::Running => has_hidden_running = true,
+                    ThreadBadge::None => {}
+                }
             }
             tx += w;
         }
@@ -409,11 +416,17 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
             let dot_c = pos2(ov_slot.right() - 5.5, ov_slot.top() + 5.5);
             ui.painter().circle_filled(dot_c, 4.2, chrome_bg);
             ui.painter().circle_filled(dot_c, 3.0, ds.cs.accent().solid());
+        } else if has_hidden_running {
+            let dot_c = pos2(ov_slot.right() - 5.5, ov_slot.top() + 5.5);
+            ui.painter().circle_filled(dot_c, 4.2, chrome_bg);
+            ui.painter()
+                .circle_stroke(dot_c, 2.5, Stroke::new(1.5, ds.cs.accent().solid()));
         }
-        let ov_tip = if has_hidden_unseen {
-            format!("All open tabs ({tab_count}) · unseen activity")
-        } else {
-            format!("All open tabs ({tab_count})")
+        let ov_tip = match (has_hidden_unseen, has_hidden_running) {
+            (true, true) => format!("All open tabs ({tab_count}) · unseen & running threads"),
+            (true, false) => format!("All open tabs ({tab_count}) · unseen activity"),
+            (false, true) => format!("All open tabs ({tab_count}) · running thread"),
+            (false, false) => format!("All open tabs ({tab_count})"),
         };
         ds::show_tooltip(ui.ctx(), ds, &ov_resp, &ov_tip, None);
         if activated(&ov_resp) {
@@ -429,13 +442,13 @@ pub fn show(app: &mut ShellApp, ui: &mut Ui, ds: &DesktopDs, queue: &mut Vec<Act
                 .iter()
                 .take(TAB_OVERFLOW_IDS.len())
                 .map(|tab| {
-                    let lbl = if matches!(tab.place.dest, Destination::File(_)) {
-                        display_file_name(&tab.title).to_string()
-                    } else {
-                        tab.title.clone()
-                    };
+                    let lbl = tab_display_label(tab).to_string();
                     let icon = overflow_menu_icon(tab);
-                    let badge = (tab.thread_badge == ThreadBadge::Unseen).then_some("Unseen");
+                    let badge = match tab.thread_badge {
+                        ThreadBadge::Unseen => Some("Unseen"),
+                        ThreadBadge::Running => Some("Running"),
+                        ThreadBadge::None => None,
+                    };
                     MenuEntry::toggle(TAB_OVERFLOW_IDS[tab.idx], Some(icon), lbl, badge, tab.active)
                 })
                 .collect();
@@ -567,8 +580,16 @@ pub fn tab_label(files: &FileCache, dest: &Destination) -> String {
     }
 }
 
-fn measure_tab_w(ui: &Ui, name: &str) -> f32 {
-    let nw = crate::components::measure_file_name(ui, display_file_name(name));
+fn tab_display_label(tab: &TabInfo) -> &str {
+    if matches!(tab.place.dest, Destination::File(_)) {
+        display_file_name(&tab.title)
+    } else {
+        tab.title.as_str()
+    }
+}
+
+fn measure_tab_w(ui: &Ui, display_label: &str) -> f32 {
+    let nw = crate::components::measure_file_name(ui, display_label);
     let icon_w = TAB_ICON_W + TAB_ICON_GAP;
     (TAB_PAD_X + icon_w + nw + Space::Xs.pts() + CLOSE_SLOT + TAB_PAD_X + 2.0)
         .ceil()
@@ -953,11 +974,7 @@ fn tab_button(
     }
     cx += icon_w + TAB_ICON_GAP;
 
-    let label = if matches!(tab.place.dest, Destination::File(_)) {
-        display_file_name(name)
-    } else {
-        name.as_str()
-    };
+    let label = tab_display_label(tab);
     let show_close = over || active;
     let text_max = tab_label_max_width(body, cx);
     let name_lh = TypeRole::Body.line_height();
@@ -1413,6 +1430,45 @@ mod tests {
         assert!(
             text_start_x + w_rest <= close_left + 0.01,
             "label must stay clear of the reserved close button slot at rest and hover"
+        );
+    }
+
+    #[test]
+    fn local_file_tab_display_label_preserves_extension_for_measurement_and_render() {
+        let make_tab = |title: &str, dest: Destination| TabInfo {
+            idx: 0,
+            slot_id: SessionId::new(),
+            title: title.to_string(),
+            tooltip: title.to_string(),
+            active: false,
+            file_id: None,
+            folder_id: None,
+            pinned: false,
+            in_files: false,
+            note: false,
+            thread_badge: ThreadBadge::None,
+            is_root_browse: false,
+            effective_color: None,
+            explicit_color: None,
+            inherited_from: None,
+            place: Place::new(dest),
+        };
+
+        let local_tab = make_tab(
+            "notes.md",
+            Destination::LocalFile(std::path::PathBuf::from("/tmp/notes.md")),
+        );
+        assert_eq!(
+            tab_display_label(&local_tab),
+            "notes.md",
+            "LocalFile tabs must keep their extension in the shared display/measurement label"
+        );
+
+        let vault_tab = make_tab("notes.md", Destination::File(Uuid::new_v4()));
+        assert_eq!(
+            tab_display_label(&vault_tab),
+            "notes",
+            "vault markdown tabs must strip .md in the shared display/measurement label"
         );
     }
 }

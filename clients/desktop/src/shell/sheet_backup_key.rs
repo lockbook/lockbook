@@ -39,11 +39,15 @@ pub fn show_backup_key(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue
         queue.push(A::CloseModal);
     }
 
-    // Export the phrase only as a local temporary while actually revealed on screen.
+    // Read the off-thread cached phrase while actually revealed on screen (zero UI-thread DB IO).
     let phrase_owned = if state.tab == BackupKeyTab::Phrase && state.phrase_revealed {
-        app.session
-            .ready()
-            .and_then(|r| r.workspace.core.export_account_phrase().ok())
+        app.account_phrase
+            .lock()
+            .ok()
+            .and_then(|g| match &*g {
+                super::AccountPhraseCache::Ready(s) => Some(s.clone()),
+                _ => None,
+            })
             .unwrap_or_default()
     } else {
         String::new()

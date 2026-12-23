@@ -97,6 +97,8 @@ pub fn begin_host_frame(ws: &mut Workspace, ctx: &egui::Context) {
     DiagramCache::of(ctx).begin_frame();
     MathCache::of(ctx).begin_frame();
     ws.tabs.begin_frame();
+    #[cfg(not(target_family = "wasm"))]
+    ws.poll_threads();
     for slot in &ws.tab_strip {
         ws.tabs.promote(&slot.id);
     }
@@ -251,23 +253,30 @@ pub fn attachment_files<'a>(
         .collect()
 }
 
-/// True when `id` is a native hidden attachment or inside a desktop local
-/// companion attachment folder.
-pub fn is_attachment_hidden(
-    files: &FileCache, local_folders: &HashMap<Uuid, Uuid>, id: Uuid,
+/// True when `name` matches desktop's hidden companion attachment folder naming
+/// convention (`.lb-attachments-<hex>`).
+pub fn is_companion_attachment_folder_name(name: &str) -> bool {
+    name.strip_prefix(".lb-attachments-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Generic `FilesExt` check for desktop companion attachment folders and their
+/// descendants (matches both `local_folders` and `.lb-attachments-<hex>` names).
+pub fn is_attachment_hidden_in(
+    files: &impl FilesExt, local_folders: &HashMap<Uuid, Uuid>, id: Uuid,
 ) -> bool {
-    if files.is_hidden(id) || local_folders.contains_key(&id) {
+    if local_folders.contains_key(&id) {
         return true;
-    }
-    if local_folders.is_empty() {
-        return false;
     }
     let mut cur = id;
     for _ in 0..32 {
         let Some(f) = files.get_by_id(cur) else {
             return false;
         };
-        if local_folders.contains_key(&f.parent) {
+        if (f.is_folder() && is_companion_attachment_folder_name(&f.name))
+            || local_folders.contains_key(&f.id)
+            || local_folders.contains_key(&f.parent)
+        {
             return true;
         }
         if f.parent == f.id {
@@ -278,14 +287,30 @@ pub fn is_attachment_hidden(
     false
 }
 
-/// Collect all folder + child ids belonging to `local_folders` so tree/folder
-/// listings skip them cleanly in O(1).
+/// True when `id` is a native hidden attachment or inside a desktop local
+/// companion attachment folder.
+pub fn is_attachment_hidden(
+    files: &FileCache, local_folders: &HashMap<Uuid, Uuid>, id: Uuid,
+) -> bool {
+    files.is_hidden(id) || is_attachment_hidden_in(files, local_folders, id)
+}
+
+/// Collect all folder + descendant ids belonging to desktop companion
+/// attachment folders (`local_folders` or `.lb-attachments-<hex>` folders) so
+/// tree/folder listings skip them cleanly in O(1).
 pub fn local_hidden_set(files: &FileCache, local_folders: &HashMap<Uuid, Uuid>) -> HashSet<Uuid> {
     let mut out = HashSet::new();
     for &folder_id in local_folders.keys() {
         out.insert(folder_id);
-        for child in files.contents(folder_id) {
+        for child in files.descendents(folder_id) {
             out.insert(child.id);
+        }
+    }
+    for f in files.iter_files() {
+        if f.is_folder() && is_companion_attachment_folder_name(&f.name) && out.insert(f.id) {
+            for child in files.descendents(f.id) {
+                out.insert(child.id);
+            }
         }
     }
     out
@@ -295,10 +320,88 @@ pub fn local_hidden_set(files: &FileCache, local_folders: &HashMap<Uuid, Uuid>) 
 // Live `Presentation::Card` Grid Preview Cache (Desktop-Side)
 // ---------------------------------------------------------------------------
 
+enum CardPreviewLoaded {
+    Doc(Doc),
+    Pdf(Vec<u8>),
+    /// Pure in-memory `(is_prompt, excerpt)` pairs extracted from a `.thread`
+    /// without invoking `Thread::new` (zero harness `$PATH` or DB probes).
+    Thread(Vec<(bool, String)>),
+}
+
 enum CardPreviewState {
-    Loading(mpsc::Receiver<Result<Doc, String>>),
+    Loading(mpsc::Receiver<Result<CardPreviewLoaded, String>>),
     Open(Box<Tab>),
+    Thread(Vec<(bool, String)>),
     Failed,
+}
+
+fn extract_thread_preview_lines(bytes: &[u8]) -> Vec<(bool, String)> {
+    use lb::model::thread::{Body, Buffer, Item};
+
+    let buf = Buffer::new(bytes);
+    let mut entries: Vec<(bool, String)> = Vec::new();
+    for line in buf.lines() {
+        match &line.body {
+            Body::Start { prompt, .. } => {
+                let t = prompt.trim();
+                if !t.is_empty() {
+                    entries.push((true, t.chars().take(180).collect()));
+                }
+            }
+            Body::Item { item: Item::Said { text, .. }, .. } => {
+                let t = text.trim();
+                if !t.is_empty() {
+                    entries.push((false, t.chars().take(220).collect()));
+                }
+            }
+            _ => {}
+        }
+    }
+    if entries.len() > 3 {
+        entries.drain(0..entries.len() - 3);
+    }
+    entries
+}
+
+fn paint_thread_card_preview(ui: &mut egui::Ui, lines: &[(bool, String)]) -> bool {
+    use crate::components::ds::{
+        DesktopDs,
+        kit::text::{Weight, paint_on_baseline, prepare_custom},
+    };
+
+    if lines.is_empty() {
+        return false;
+    }
+    let ds = DesktopDs::resolve(ui.ctx());
+    let rect = ui.max_rect();
+    let max_w = rect.width().max(24.0);
+    let mut y = rect.top();
+    for (is_prompt, text) in lines {
+        if y + 14.0 > rect.bottom() {
+            break;
+        }
+        let clean = text.replace(['\r', '\n'], " ");
+        let (weight, ink, max_lines) = if *is_prompt {
+            (Weight::Strong, ds.cs.neutral.text_high(), 2)
+        } else {
+            (Weight::Regular, ds.cs.neutral.text_low(), 3)
+        };
+        let (sh, m) = prepare_custom(
+            ui.ctx(),
+            &clean,
+            11.0,
+            15.0,
+            weight,
+            ink,
+            max_w,
+            max_lines,
+            true,
+            false,
+        );
+        paint_on_baseline(ui.painter(), sh, m, rect.left(), y + m.ascender_h);
+        y += m.box_rect.height() + 6.0;
+    }
+    true
 }
 
 struct CardPreviewEntry {
@@ -402,16 +505,25 @@ impl CardPreviewCache {
                 std::thread::spawn(move || {
                     let loaded = res.load(id).map_err(|e| format!("{e:?}")).map(|mut doc| {
                         let dt = DocType::from_name(&doc.name);
-                        if matches!(dt, DocType::Markdown | DocType::PlainText | DocType::Code)
-                            && doc.bytes.len() > MAX_TEXT_PREVIEW_BYTES
-                        {
-                            let mut cut = MAX_TEXT_PREVIEW_BYTES;
-                            while cut > 0 && !std::str::from_utf8(&doc.bytes[..cut]).is_ok() {
-                                cut -= 1;
+                        match dt {
+                            DocType::Thread => {
+                                CardPreviewLoaded::Thread(extract_thread_preview_lines(&doc.bytes))
                             }
-                            doc.bytes.truncate(cut);
+                            DocType::PDF => CardPreviewLoaded::Pdf(doc.bytes),
+                            DocType::Markdown | DocType::PlainText | DocType::Code => {
+                                if doc.bytes.len() > MAX_TEXT_PREVIEW_BYTES {
+                                    let mut cut = MAX_TEXT_PREVIEW_BYTES;
+                                    while cut > 0
+                                        && std::str::from_utf8(&doc.bytes[..cut]).is_err()
+                                    {
+                                        cut -= 1;
+                                    }
+                                    doc.bytes.truncate(cut);
+                                }
+                                CardPreviewLoaded::Doc(doc)
+                            }
+                            _ => CardPreviewLoaded::Doc(doc),
                         }
-                        doc
                     });
                     let _ = tx.send(loaded);
                     ctx.request_repaint();
@@ -436,15 +548,40 @@ impl CardPreviewCache {
                         let res = ws.resources();
                         let dest = Destination::File(id);
                         let salt = egui::Id::unique(("card_preview", id));
-                        entry.state = match result.and_then(|doc| {
-                            TabContent::open(&dest, Some(doc), &res, salt, true)
-                                .map_err(|e| format!("{e:?}"))
-                        }) {
-                            Ok(content) => {
-                                let mut tab =
-                                    Tab::new(dest, ContentState::Open(content), salt, true);
+                        entry.state = match result {
+                            Ok(CardPreviewLoaded::Thread(lines)) => {
+                                if lines.is_empty() {
+                                    CardPreviewState::Failed
+                                } else {
+                                    CardPreviewState::Thread(lines)
+                                }
+                            }
+                            Ok(CardPreviewLoaded::Pdf(bytes)) => {
+                                // Construct PdfViewer directly so card previews skip
+                                // `TabContent::open`'s blocking `core.get_file_link_url` DB call.
+                                let mut pdf = workspace_rs::tab::pdf_viewer::PdfViewer::new(
+                                    id, bytes, &res.ctx,
+                                );
+                                pdf.salt = salt;
+                                let mut tab = Tab::new(
+                                    dest,
+                                    ContentState::Open(TabContent::Pdf(pdf)),
+                                    salt,
+                                    true,
+                                );
                                 tab.presentation = Presentation::Card;
                                 CardPreviewState::Open(Box::new(tab))
+                            }
+                            Ok(CardPreviewLoaded::Doc(doc)) => {
+                                match TabContent::open(&dest, Some(doc), &res, salt, true) {
+                                    Ok(content) => {
+                                        let mut tab =
+                                            Tab::new(dest, ContentState::Open(content), salt, true);
+                                        tab.presentation = Presentation::Card;
+                                        CardPreviewState::Open(Box::new(tab))
+                                    }
+                                    Err(_) => CardPreviewState::Failed,
+                                }
                             }
                             Err(_) => CardPreviewState::Failed,
                         };
@@ -454,11 +591,115 @@ impl CardPreviewCache {
                 }
             }
 
-            if let CardPreviewState::Open(tab) = &mut entry.state {
-                tab.show(ui);
-                return true;
+            match &mut entry.state {
+                CardPreviewState::Open(tab) => {
+                    tab.show(ui);
+                    return true;
+                }
+                CardPreviewState::Thread(lines) => {
+                    return paint_thread_card_preview(ui, lines);
+                }
+                CardPreviewState::Loading(_) | CardPreviewState::Failed => {}
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lb::model::file_metadata::FileType;
+
+    fn mk_file(id: Uuid, parent: Uuid, name: &str, file_type: FileType) -> File {
+        File {
+            id,
+            parent,
+            name: name.to_string(),
+            file_type,
+            last_modified: 0,
+            last_modified_by: "tester".to_string(),
+            owner: "tester".to_string(),
+            shares: Vec::new(),
+            size_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn extract_thread_preview_lines_parses_in_memory_without_db() {
+        let turn_id = Uuid::new_v4();
+        let start = lb::model::thread::Line {
+            id: Uuid::new_v4(),
+            ts: 1,
+            by: "alice".to_string(),
+            device: "mac".to_string(),
+            body: lb::model::thread::Body::Start {
+                turn: turn_id,
+                prompt: "Summarize the Q4 rollout plan".to_string(),
+                checkout: None,
+                model: None,
+                effort: None,
+                permission: None,
+                from: None,
+            },
+        };
+        let said = lb::model::thread::Line {
+            id: Uuid::new_v4(),
+            ts: 2,
+            by: "alice".to_string(),
+            device: "mac".to_string(),
+            body: lb::model::thread::Body::Item {
+                turn: turn_id,
+                agent: None,
+                item: lb::model::thread::Item::Said {
+                    text: "Here are the three milestones for Q4.".to_string(),
+                    model: "test-model".to_string(),
+                },
+            },
+        };
+        let jsonl = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&start).unwrap(),
+            serde_json::to_string(&said).unwrap()
+        );
+        let lines = extract_thread_preview_lines(jsonl.as_bytes());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], (true, "Summarize the Q4 rollout plan".to_string()));
+        assert_eq!(lines[1], (false, "Here are the three milestones for Q4.".to_string()));
+    }
+
+    #[test]
+    fn is_attachment_hidden_matches_companion_folder_and_descendants_even_unmapped() {
+        let root = Uuid::new_v4();
+        let note = Uuid::new_v4();
+        let att_dir = Uuid::new_v4();
+        let nested_dir = Uuid::new_v4();
+        let att_file = Uuid::new_v4();
+        let normal_dir = Uuid::new_v4();
+
+        let cache = FileCache::from_owned_and_shared(
+            mk_file(root, root, "root", FileType::Folder),
+            [
+                mk_file(note, root, "Spec.md", FileType::Document),
+                mk_file(att_dir, root, ".lb-attachments-1234abcd", FileType::Folder),
+                mk_file(nested_dir, att_dir, "nested", FileType::Folder),
+                mk_file(att_file, nested_dir, "diagram.png", FileType::Document),
+                mk_file(normal_dir, root, "Design", FileType::Folder),
+            ],
+            [],
+        );
+        let empty_local = HashMap::new();
+
+        assert!(is_attachment_hidden(&cache, &empty_local, att_dir));
+        assert!(is_attachment_hidden(&cache, &empty_local, nested_dir));
+        assert!(is_attachment_hidden(&cache, &empty_local, att_file));
+        assert!(!is_attachment_hidden(&cache, &empty_local, note));
+        assert!(!is_attachment_hidden(&cache, &empty_local, normal_dir));
+
+        let hidden = local_hidden_set(&cache, &empty_local);
+        assert!(hidden.contains(&att_dir));
+        assert!(hidden.contains(&nested_dir));
+        assert!(hidden.contains(&att_file));
+        assert!(!hidden.contains(&note));
     }
 }

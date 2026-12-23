@@ -88,6 +88,51 @@ pub(crate) fn do_delete_account(app: &mut ShellApp, _ctx: &Context) {
     std::process::exit(0);
 }
 
+pub(crate) fn spawn_account_phrase(app: &mut ShellApp, ctx: &Context) {
+    {
+        let Ok(mut g) = app.account_phrase.lock() else {
+            return;
+        };
+        if matches!(&*g, super::AccountPhraseCache::Loading | super::AccountPhraseCache::Ready(_)) {
+            return;
+        }
+        *g = super::AccountPhraseCache::Loading;
+    }
+    let Some(r) = app.session.ready() else {
+        if let Ok(mut g) = app.account_phrase.lock() {
+            *g = super::AccountPhraseCache::Err("Not signed in".into());
+        }
+        return;
+    };
+    let core = r.workspace.core.clone();
+    let slot = app.account_phrase.clone();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let result = core
+            .export_account_phrase()
+            .map_err(|e| format!("Couldn’t load phrase: {e}"));
+        if let Ok(mut g) = slot.lock() {
+            // Only populate if the caller hasn't already closed/cleared the panel.
+            if matches!(&*g, super::AccountPhraseCache::Loading) {
+                *g = match result {
+                    Ok(phrase) => super::AccountPhraseCache::Ready(phrase),
+                    Err(e) => super::AccountPhraseCache::Err(e),
+                };
+            }
+        }
+        ctx.request_repaint();
+    });
+}
+
+pub(crate) fn clear_account_phrase(app: &ShellApp) {
+    if let Ok(mut g) = app.account_phrase.lock() {
+        if let super::AccountPhraseCache::Ready(s) = &mut *g {
+            s.clear();
+        }
+        *g = super::AccountPhraseCache::Idle;
+    }
+}
+
 pub(crate) fn spawn_account_qr(app: &mut ShellApp, ctx: &Context) {
     {
         let Ok(mut g) = app.account_qr.lock() else {

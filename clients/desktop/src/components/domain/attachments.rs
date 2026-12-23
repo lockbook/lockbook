@@ -743,13 +743,15 @@ struct LoadAttachmentInput {
     cached_size_bytes: u64,
 }
 
+type AttachmentEntriesMap = HashMap<(Uuid, u64, u64), CacheEntry>;
+
 /// Off-thread metadata + thumbnail loader for the `AT1` Attachments popover.
 ///
 /// Keyed by `(doc_id, files_epoch, text_seq)` so `core.read_document` and image
 /// decoding NEVER execute on the UI thread.
 #[derive(Clone, Default)]
 pub struct AttachmentsPopoverCache {
-    entries: Arc<Mutex<HashMap<(Uuid, u64, u64), CacheEntry>>>,
+    entries: Arc<Mutex<AttachmentEntriesMap>>,
     textures: Arc<Mutex<HashMap<Uuid, TextureHandle>>>,
 }
 

@@ -57,7 +57,7 @@ use workspace_rs::search::SearchType;
 use crate::components::ds::{self, DesktopDs, kit::button::update_focus_modality};
 use crate::components::{
     self, Space, Spacer, Theme, ThemeExt, TypeRole, handle_toggle_shortcut, set_mode_preference,
-    set_theme_accent, set_theme_family, sheet_panel_fit,
+    set_theme_accent, set_theme_contrast, set_theme_family, sheet_panel_fit,
 };
 use crate::settings::Settings;
 
@@ -82,6 +82,17 @@ pub enum AccountQrCache {
     Idle,
     Loading,
     Ready(Vec<u8>),
+    Err(String),
+}
+
+/// Background `export_account_phrase` cache for Settings → Account / BackupKey sheet.
+/// Loaded once off-thread on reveal and cleared immediately on exit.
+#[derive(Clone, Default)]
+pub enum AccountPhraseCache {
+    #[default]
+    Idle,
+    Loading,
+    Ready(String),
     Err(String),
 }
 
@@ -174,6 +185,8 @@ pub struct ShellApp {
     pub debug_info: Arc<Mutex<DebugInfoCache>>,
     /// Shared with the account-QR worker (mobile sign-in).
     pub account_qr: Arc<Mutex<AccountQrCache>>,
+    /// Shared with the account-phrase worker (cleared on panel/sheet exit).
+    pub account_phrase: Arc<Mutex<AccountPhraseCache>>,
     queue: Vec<A>,
     lb_rx: Option<events::Receiver<Event>>,
     /// Derived Recents rows; rebuilt when [`Ready::files_epoch`] changes.
@@ -196,6 +209,12 @@ pub struct ShellApp {
     pub(crate) native_dialog_rx: Option<mpsc::Receiver<apply::NativeDialogResult>>,
     /// In-flight PDF export, once its destination is picked.
     pub(crate) pdf_export_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    /// In-flight file/folder export worker threads (`finish_export` off UI thread).
+    pub(crate) export_workers: Vec<mpsc::Receiver<apply::ExportWorkerResult>>,
+    /// In-flight pre-rename backlink snapshot workers (`commit_rename` undo reads off UI thread).
+    pub(crate) rename_prepare_workers: Vec<mpsc::Receiver<apply::RenamePrepareResult>>,
+    /// In-flight rename-undo backlink restore workers (`undo_last_rename` writes off UI thread).
+    pub(crate) rename_undo_workers: Vec<mpsc::Receiver<apply::RenameUndoResult>>,
     /// Full-window onboarding state while signed out (Welcome / Create / Import / Look).
     pub onboard: Option<onboard::OnboardState>,
     /// Cached Markdown preview renderer for the `Choose a look` experiment step.
@@ -291,6 +310,7 @@ impl Default for ShellApp {
             debug_info_revealed: false,
             debug_info: Arc::new(Mutex::new(DebugInfoCache::Idle)),
             account_qr: Arc::new(Mutex::new(AccountQrCache::Idle)),
+            account_phrase: Arc::new(Mutex::new(AccountPhraseCache::Idle)),
             queue: Vec::new(),
             lb_rx: None,
             recents_cache: RecentsCache::default(),
@@ -310,6 +330,9 @@ impl Default for ShellApp {
             toasts: ToastHost::default(),
             native_dialog_rx: None,
             pdf_export_rx: None,
+            export_workers: Vec::new(),
+            rename_prepare_workers: Vec::new(),
+            rename_undo_workers: Vec::new(),
             onboard: None,
             onboard_look_label: None,
             onboard_worker_rx: None,
@@ -345,6 +368,7 @@ impl ShellApp {
     pub fn close_account_panel(&mut self) {
         self.account_panel = AccountPanel::Closed;
         self.billing.stop_browser_poll();
+        apply_account::clear_account_phrase(self);
     }
 
     /// Dev-gated renderer extras.
@@ -352,6 +376,13 @@ impl ShellApp {
         self.session
             .ready()
             .is_some_and(|r| r.workspace.account.is_dev())
+    }
+
+    /// Beta-gated product features (such as creating `.thread` sessions).
+    pub fn is_beta(&self) -> bool {
+        self.session
+            .ready()
+            .is_some_and(|r| r.workspace.account.is_beta())
     }
 
     /// Sidebar, editor, pane toggles. Hidden while full-window onboarding is active.
@@ -476,6 +507,8 @@ impl ShellApp {
         apply::poll_native_dialog(self, ctx);
         apply::poll_attach_workers(self, ctx);
         apply::poll_delete_attachment_workers(self, ctx);
+        apply::poll_export_workers(self);
+        apply::poll_rename_workers(self, ctx);
         apply::poll_pdf_export(self);
         apply::poll_incoming_link(self, ctx);
         apply::poll_upgrade(self, ctx);
@@ -746,7 +779,7 @@ impl ShellApp {
     fn push_app_command_scope(&mut self) {
         use crate::components::phosphor;
         use commands::{Command, CommandId, CommandScope};
-        let cmds = vec![
+        let mut cmds = vec![
             Command::new(
                 CommandId::NavSearch,
                 "Search Vault…",
@@ -763,14 +796,18 @@ impl ShellApp {
                 "create new note document markdown",
                 A::Create,
             ),
-            Command::new(
+        ];
+        if self.is_beta() {
+            cmds.push(Command::new(
                 CommandId::AppNewThread,
                 "New Thread",
                 Some(phosphor::CHATS),
                 true,
                 "create new thread agent chat session",
                 A::OpenCreateKind(action::CreateKind::Thread),
-            ),
+            ));
+        }
+        cmds.extend([
             Command::new(
                 CommandId::AppNewFolder,
                 "New Folder",
@@ -851,7 +888,7 @@ impl ShellApp {
                 "help shortcuts keymap keys rebind",
                 A::OpenHelp,
             ),
-        ];
+        ]);
         self.command_scopes.push_outer(CommandScope {
             title: "Lockbook".to_string(),
             tag: "App".to_string(),
@@ -878,12 +915,18 @@ impl ShellApp {
         is_effectively_archived_in(files, &self.settings.local_archived, id)
     }
 
-    /// All top-level explicitly archived item IDs (excluding root and items whose
-    /// ancestor is also archived, so `Empty archive…` deletes the minimal root set).
+    /// All top-level explicitly archived item IDs (excluding root, companion
+    /// attachment folders, and items whose ancestor is also archived, so
+    /// `Empty archive…` deletes the minimal root set).
     pub(crate) fn top_level_archived_ids(
-        &self, files: &impl workspace_rs::file_cache::FilesExt,
+        &self, files: &workspace_rs::file_cache::FileCache,
     ) -> Vec<Uuid> {
+        let local_hidden =
+            ws_compat::local_hidden_set(files, &self.settings.local_attachment_folders);
         top_level_archived_ids_in(files, &self.settings.local_archived)
+            .into_iter()
+            .filter(|id| !files.is_hidden(*id) && !local_hidden.contains(id))
+            .collect()
     }
 
     /// Rebuild Recents rows only when the file cache epoch advanced.
@@ -897,8 +940,10 @@ impl ShellApp {
         }
         let pinned = ready.pinned.clone();
         let local_archived = &self.settings.local_archived;
+        let local_att = &self.settings.local_attachment_folders;
         let mut rows = {
             let files = ready.workspace.files.read().unwrap();
+            let local_hidden = ws_compat::local_hidden_set(&files, local_att);
             let mut pending_share_ids: std::collections::HashSet<Uuid> =
                 std::collections::HashSet::new();
             for root in &files.shared_roots {
@@ -911,6 +956,8 @@ impl ShellApp {
                 .iter_files()
                 .filter(|f| {
                     f.file_type == lb::model::file_metadata::FileType::Document
+                        && !files.is_hidden(f.id)
+                        && !local_hidden.contains(&f.id)
                         && !is_effectively_archived_in(&*files, local_archived, f.id)
                         && !pending_share_ids.contains(&f.id)
                 })
@@ -948,13 +995,14 @@ impl ShellApp {
         if self.shared_cache.epoch == epoch {
             return;
         }
+        let local_att = &self.settings.local_attachment_folders;
         let mut pending = {
             let files = ready.workspace.files.read().unwrap();
             // Pending share roots only — not yet organized into the user's tree.
             files
                 .shared_roots
                 .iter()
-                .filter(|f| !files.is_hidden(f.id))
+                .filter(|f| !ws_compat::is_attachment_hidden(&files, local_att, f.id))
                 .map(|f| {
                     let from = f
                         .shares
@@ -980,6 +1028,7 @@ impl ShellApp {
         }
         self.theme_applied = true;
         set_mode_preference(ctx, self.settings.theme_mode);
+        set_theme_contrast(ctx, self.settings.contrast);
         self.show_saved_theme(ctx);
     }
 
@@ -1261,7 +1310,7 @@ impl ShellApp {
             let keymap = commands::Keymap::with_overrides(&self.settings.keymap);
             // Global chrome shortcuts — safe while editing.
             // Check shifted chords (e.g. `⌘⇧N` new thread) before unshifted!
-            if keymap.consume(ctx, commands::CommandId::AppNewThread) {
+            if self.is_beta() && keymap.consume(ctx, commands::CommandId::AppNewThread) {
                 self.queue.push(A::OpenCreateKind(action::CreateKind::Thread));
             }
             if keymap.consume(ctx, commands::CommandId::AppNewFolder) {
@@ -1398,15 +1447,15 @@ impl ShellApp {
                         if keymap.consume(ctx, commands::CommandId::FileArchive) {
                             self.queue.push(A::ArchiveFiles(active_targets.clone()));
                         }
-                    } else if self.sidebar_focused && !text_editing {
-                        if keymap.consume(ctx, commands::CommandId::FileArchive)
+                    } else if self.sidebar_focused
+                        && !text_editing
+                        && (keymap.consume(ctx, commands::CommandId::FileArchive)
                             || ctx.input_mut(|i| {
                                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
                                     || i.consume_key(CMD, egui::Key::Backspace)
-                            })
-                        {
-                            self.queue.push(A::ArchiveFiles(active_targets.clone()));
-                        }
+                            }))
+                    {
+                        self.queue.push(A::ArchiveFiles(active_targets.clone()));
                     }
                 }
             }

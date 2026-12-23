@@ -488,10 +488,13 @@ impl<'a> TextInput<'a> {
         }
 
         let mut chip_dismissed = false;
-        if !passive && real_focused && self.leading_chip.is_some() && self.text.is_empty() {
-            if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Backspace)) {
-                chip_dismissed = true;
-            }
+        if !passive
+            && real_focused
+            && self.leading_chip.is_some()
+            && self.text.is_empty()
+            && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Backspace))
+        {
+            chip_dismissed = true;
         }
 
         // 1. Pre-drain keyboard events when active (post-event ghost stays flicker-free)

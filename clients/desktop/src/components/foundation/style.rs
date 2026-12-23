@@ -10,6 +10,7 @@ use super::typography;
 const MODE_PREF_ID: &str = "design_mode_preference";
 const THEME_FAMILY_ID: &str = "design_theme_family";
 const THEME_ACCENT_ID: &str = "design_theme_accent";
+const THEME_CONTRAST_ID: &str = "design_theme_contrast";
 const DETECTED_MODE_ID: &str = "design_detected_system_mode";
 const OS_PROBE_TTL_SECS: f64 = 1.0;
 
@@ -197,6 +198,20 @@ pub fn theme_accent(ctx: &Context) -> Option<Palette> {
 pub fn set_theme_accent(ctx: &Context, accent: Palette) {
     ctx.data_mut(|d| d.insert_temp(Id::unique(THEME_ACCENT_ID), Some(accent)));
     ctx.set_lb_theme(build_theme(ctx, resolved_mode(ctx)));
+}
+
+/// Active visual contrast tier (`Standard` vs `High`).
+pub fn theme_contrast(ctx: &Context) -> crate::components::kit::color::Contrast {
+    ctx.data(|d| {
+        d.get_temp::<crate::components::kit::color::Contrast>(Id::unique(THEME_CONTRAST_ID))
+            .unwrap_or_default()
+    })
+}
+
+/// Persist active contrast preference in `ctx` so `DesktopDs::resolve` derives
+/// Standard vs High-Contrast surface/border/button tokens immediately.
+pub fn set_theme_contrast(ctx: &Context, contrast: crate::components::kit::color::Contrast) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique(THEME_CONTRAST_ID), contrast));
 }
 
 fn build_theme(ctx: &Context, mode: Mode) -> Theme {
