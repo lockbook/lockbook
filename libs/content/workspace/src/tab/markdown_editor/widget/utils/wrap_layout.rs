@@ -2147,6 +2147,9 @@ impl MdRender {
                 if ui.clip_rect().intersects(bg_rect) {
                     let rounding = egui::CornerRadius::same(radius as u8);
                     ui.painter().rect_filled(bg_rect, rounding, bg);
+                    if mono && chip.is_none() {
+                        self.reserve_selection(ui, bg_rect, Some(bg));
+                    }
                 }
                 i = chain_end;
             }

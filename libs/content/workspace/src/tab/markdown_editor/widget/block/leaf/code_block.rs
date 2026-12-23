@@ -305,6 +305,7 @@ impl<'ast> MdRender {
             .unwrap_or_else(|| theme.neutral_bg_secondary());
         ui.painter()
             .rect_filled(rect, Radius::Control.corner(), fill);
+        self.reserve_selection(ui, rect, Some(fill));
 
         let padding = self.layout.block_padding;
         let row_height = self.layout.row_height;

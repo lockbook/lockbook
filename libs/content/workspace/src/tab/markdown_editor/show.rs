@@ -583,7 +583,7 @@ impl MdEdit {
         self.renderer.table_cell_boxes.clear();
         self.renderer.unbreakable.clear();
         self.renderer.print_heading_top = None;
-        self.renderer.table_header_slots.clear();
+        self.renderer.selection_slots.clear();
         self.renderer.in_progress_block_drag = self.in_progress_block_drag;
         self.renderer.bounds.wrap_lines.clear();
         self.renderer.text_areas.clear();
@@ -892,7 +892,6 @@ impl MdEdit {
         let frag_len = self.renderer.fragments.len();
         let box_len = self.renderer.block_boxes.len();
         let cell_box_len = self.renderer.table_cell_boxes.len();
-        let header_slot_len = self.renderer.table_header_slots.len();
         self.renderer.painting_drag_float = true;
         ui.push_id("md_block_drag_float", |ui| {
             ui.multiply_opacity(crate::style::DRAG_OPACITY);
@@ -911,7 +910,6 @@ impl MdEdit {
         self.renderer.fragments.truncate(frag_len);
         self.renderer.block_boxes.truncate(box_len);
         self.renderer.table_cell_boxes.truncate(cell_box_len);
-        self.renderer.table_header_slots.truncate(header_slot_len);
 
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(crate::style::DRAG_OPACITY);
@@ -1402,25 +1400,29 @@ impl MdEdit {
                 .in_progress_selection
                 .unwrap_or(self.renderer.buffer.current.selection);
             let theme = self.renderer.ctx.get_lb_theme();
-            let color = theme.accent_bg();
+            let color = theme.accent_bg().lerp_to_gamma(theme.neutral_bg(), 0.7);
 
             // Fill the reserved slot so the highlight paints behind the
             // markers (drawn during block render); the cursor stays on top.
-            let sel_color = color.lerp_to_gamma(theme.neutral_bg(), 0.7);
             let mut rects = self.range_rects(selection);
             rects.extend(self.renderer.table_cell_rects_taken_whole(selection));
-            let highlight = |rects: &mut dyn Iterator<Item = Rect>| {
-                egui::Shape::Vec(
-                    rects
-                        .map(|r| egui::Shape::rect_filled(r, 2.0, sel_color))
-                        .collect(),
-                )
+            let highlight = |slot, clip: Rect, fill| {
+                let shapes = rects
+                    .iter()
+                    .copied()
+                    .filter(|r| clip.intersect(*r).is_positive())
+                    .map(|r| egui::Shape::rect_filled(r, 2.0, fill))
+                    .collect();
+                ui.painter()
+                    .with_clip_rect(clip)
+                    .set(slot, egui::Shape::Vec(shapes));
             };
-            ui.painter()
-                .set(pre.selection_shape, highlight(&mut rects.iter().copied()));
-            for (slot, row) in std::mem::take(&mut self.renderer.table_header_slots) {
-                let in_row = &mut rects.iter().copied().filter(|r| row.intersects(*r));
-                ui.painter().set(slot, highlight(in_row));
+            highlight(pre.selection_shape, ui.clip_rect(), color);
+            for (slot, clip, code_background) in self.renderer.selection_slots.drain(..) {
+                let fill = code_background
+                    .map(|bg| theme.selection_on(theme.neutral_bg().blend(bg)))
+                    .unwrap_or(color);
+                highlight(slot, clip, fill);
             }
 
             let now = ui.ctx().input(|i| i.time);

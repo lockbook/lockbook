@@ -379,6 +379,20 @@ impl MdEdit {
 }
 
 impl MdRender {
+    pub(in crate::tab::markdown_editor) fn reserve_selection(
+        &mut self, ui: &Ui, rect: Rect, code_background: Option<Color32>,
+    ) {
+        let selection = self
+            .in_progress_selection
+            .unwrap_or(self.buffer.current.selection);
+        if self.painting_drag_float || selection.is_empty() || !ui.is_rect_visible(rect) {
+            return;
+        }
+        let slot = ui.painter().add(egui::Shape::Noop);
+        self.selection_slots
+            .push((slot, rect.intersect(ui.clip_rect()), code_background));
+    }
+
     /// Highlights the provided range with a faded version of the provided accent color.
     pub fn show_range(&self, ui: &mut Ui, highlight_range: (Grapheme, Grapheme), color: Color32) {
         for rect in self.range_rects(highlight_range) {

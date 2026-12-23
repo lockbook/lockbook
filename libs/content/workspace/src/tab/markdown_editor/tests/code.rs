@@ -60,6 +60,35 @@ fn typed(text: &str) -> Event {
 }
 
 #[test]
+fn selection_paints_above_code_backgrounds() {
+    use crate::theme::palette_v2::ThemeExt as _;
+
+    fn fill_at(shape: &egui::Shape, at: egui::Pos2) -> Option<(egui::Rect, egui::Color32)> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|s| fill_at(s, at)),
+            egui::Shape::Rect(r) if r.rect.contains(at) && r.fill.a() > 0 => Some((r.rect, r.fill)),
+            _ => None,
+        }
+    }
+
+    for doc in ["A `let |value| = 1`", "```rust\nlet |value| = 1;\n```", "    let |value| = 1;"] {
+        let mut ws = editor(doc, None);
+        let shapes = ws.enter_frame();
+        let edit = &ws.editor.edit;
+        let theme = edit.renderer.ctx.get_lb_theme();
+        let rect = edit.range_rects(edit.renderer.buffer.current.selection)[0];
+        let (painted, fill) = shapes
+            .iter()
+            .rev()
+            .filter(|s| s.clip_rect.contains(rect.center()))
+            .find_map(|s| fill_at(&s.shape, rect.center()))
+            .unwrap();
+        assert_eq!(painted, rect, "{doc}");
+        assert_ne!(fill, theme.neutral_bg_secondary(), "{doc}");
+    }
+}
+
+#[test]
 fn enter_keeps_indent() {
     let doc = "```rust\nfn f() {\n    let x = 1;|\n}\n```";
     let want = "```rust\nfn f() {\n    let x = 1;\n    |\n}\n```";

@@ -562,6 +562,10 @@ impl ThemeExt for egui::Context {
 }
 
 impl Theme {
+    pub(crate) fn selection_on(&self, background: Color32) -> Color32 {
+        background.lerp_to_gamma(self.accent(), 0.25)
+    }
+
     fn base_visuals(&self) -> egui::Visuals {
         let mut base = egui::Visuals {
             dark_mode: self.current == Mode::Dark,
@@ -569,10 +573,9 @@ impl Theme {
             window_fill: self.neutral_bg_secondary(),
             extreme_bg_color: self.neutral_bg(),
             selection: {
-                let accent = self.accent();
-                let paper = self.neutral_bg();
+                let bg_fill = self.selection_on(self.neutral_bg());
                 style::Selection {
-                    bg_fill: paper.lerp_to_gamma(accent, 0.25),
+                    bg_fill,
                     // In egui, `selection.stroke.color` is painted as the
                     // selected text color (and TextEdit caret), so it needs
                     // full foreground contrast over `bg_fill`.
