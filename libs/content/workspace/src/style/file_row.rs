@@ -53,6 +53,7 @@ pub struct FileRow<'a> {
     pinned: bool,
     /// Trailing people mark (Files tree: this file has share metadata).
     shared: bool,
+    active_users: Option<String>,
     /// Optional sync status dot (caller debounces).
     sync_dot: Option<Color32>,
     elevated: bool,
@@ -106,6 +107,7 @@ impl<'a> FileRow<'a> {
             depth: 0,
             pinned: false,
             shared: false,
+            active_users: None,
             sync_dot: None,
             elevated: false,
             elevated_top_radius: 0,
@@ -168,6 +170,11 @@ impl<'a> FileRow<'a> {
     /// Trailing muted people glyph — file participates in a share (Files tree).
     pub fn shared(mut self, on: bool) -> Self {
         self.shared = on;
+        self
+    }
+
+    pub fn active_users(mut self, users: Option<&str>) -> Self {
+        self.active_users = users.map(str::to_owned);
         self
     }
 
@@ -370,7 +377,7 @@ impl<'a> FileRow<'a> {
         if self.pinned {
             trail_w += trail_slot;
         }
-        if self.shared {
+        if self.shared || self.active_users.is_some() {
             trail_w += trail_slot;
         }
         const SYNC_R: f32 = 4.0;
@@ -467,13 +474,18 @@ impl<'a> FileRow<'a> {
             pin_g.paint(&painter, pos);
             tx -= Space::Xs.pts();
         }
-        if self.shared {
-            let g = icon_glyph(ui.ctx(), phosphor::USERS, t.neutral_fg_secondary());
+        if self.shared || self.active_users.is_some() {
+            let color =
+                if self.active_users.is_some() { t.fg().green } else { t.neutral_fg_secondary() };
+            let g = icon_glyph(ui.ctx(), phosphor::USERS, color);
             tx -= g.size.x;
             let pos = pos2(tx.max(text_x), name_cy - g.size.y / 2.0);
             g.paint(&painter, pos);
         }
 
+        if let Some(users) = self.active_users {
+            return resp.on_hover_text(format!("Active here — {users}"));
+        }
         resp
     }
 }

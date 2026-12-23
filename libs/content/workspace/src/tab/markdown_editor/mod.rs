@@ -676,6 +676,7 @@ pub struct Editor {
     moved_unpainted: bool,
     /// Something drawn this frame was still loading.
     loads_pending: bool,
+    pub(crate) peers: Vec<crate::presence::PeerCursor>,
 
     // change detection
     pub unprocessed_scroll: Option<Instant>,
@@ -1430,6 +1431,7 @@ impl Editor {
             user_scrolled_by: 0.0,
             moved_unpainted: false,
             loads_pending: false,
+            peers: Vec::new(),
             embeds_seq: (0, 0),
             link_seq: 0,
 
@@ -1592,6 +1594,27 @@ impl Editor {
     pub fn saved(&mut self, hmac: DocumentHmac, content: String) {
         self.edit.renderer.buffer.saved(content);
         self.hmac = Some(hmac);
+    }
+
+    fn show_peer_carets(&self, ui: &Ui, canvas: Rect) {
+        let painter = ui
+            .painter()
+            .with_clip_rect(canvas.intersect(ui.clip_rect()));
+        for peer in &self.peers {
+            let head = peer.selection.1;
+            if self.edit.renderer.caret_scrolled_out(head) {
+                continue;
+            }
+            let Some([top, bottom]) = self.edit.cursor_line(head) else { continue };
+            painter.line_segment([top, bottom], Stroke::new(2.0, peer.color));
+            let tab = Rect::from_min_size(top - egui::vec2(1.0, 2.0), Vec2::splat(6.0));
+            painter.rect_filled(tab, 1.5, peer.color);
+            let target = Rect::from_two_pos(top, bottom).expand(6.0);
+            if ui.rect_contains_pointer(target) {
+                ui.interact(target, ui.scope_id().with(("peer", &peer.name)), egui::Sense::hover())
+                    .on_hover_text(&peer.name);
+            }
+        }
     }
 
     pub fn focus(&self, ctx: &Context) {
@@ -2672,6 +2695,14 @@ impl Editor {
                             self.edit.show_range(ui, range, color);
                         }
 
+                        for peer in &self.peers {
+                            self.edit.show_range(
+                                ui,
+                                peer.selection,
+                                peer.color.gamma_multiply(0.25),
+                            );
+                        }
+
                         // List-item drag-to-reorder: detect the touch
                         // long-press, then consume the handle action and
                         // commit on release (visuals are drawn after
@@ -2697,6 +2728,7 @@ impl Editor {
                     .show_capsule_overlays(ui, root, canvas_rect, 0);
 
                 self.edit.post_render(ui, canvas_rect, scroll_id, pre);
+                self.show_peer_carets(ui, canvas_rect);
                 // what a drag draws stays inside the note, under the toolbar
                 let mut overlay = ui.new_child(UiBuilder::new().max_rect(canvas_rect));
                 if !self.edit.clip_to_host {

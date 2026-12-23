@@ -63,6 +63,7 @@ struct ClosedTab {
 pub struct Workspace {
     // User activity
     pub tabs: TabCache,
+    pub(crate) live: crate::presence::Live,
     pub tab_strip: Vec<Session>,
     /// Active session (not its destination — two sessions may share a dest).
     pub current_tab: Option<SessionId>,
@@ -179,8 +180,11 @@ impl Workspace {
 
         #[cfg(not(target_family = "wasm"))]
         FileCache::keep(&files, core, ctx);
+        let repaint = ctx.clone();
+        core.on_presence(Arc::new(move || repaint.request_repaint()));
         let mut ws = Self {
             tabs: TabCache::new(),
+            live: Default::default(),
             tab_strip: Vec::new(),
             current_tab: None,
             activation_history: Vec::new(),

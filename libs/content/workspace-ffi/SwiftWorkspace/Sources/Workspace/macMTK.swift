@@ -537,6 +537,7 @@
                 if imeMarked != nil { inputContext?.invalidateCharacterCoordinates() }
             }
 
+            workspaceOutput?.updateActivity(wsHandle)
             if output.tabs_changed {
                 workspaceOutput?.tabCount = Int(tab_count(wsHandle))
             }

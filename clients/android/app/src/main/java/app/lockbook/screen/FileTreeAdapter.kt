@@ -20,6 +20,18 @@ class FileTreeAdapter(
     private val precedingItemCount: Int = 0,
 ) : ListAdapter<FileViewHolderInfo, RecyclerView.ViewHolder>(FileTreeDiffCallback()) {
     private var selectedFileIds: Set<String> = emptySet()
+    private var activeUsers: Map<String, String> = emptyMap()
+
+    fun updateActivity(users: Map<String, String>) {
+        val previous = activeUsers
+        activeUsers = users
+        currentList.forEachIndexed { index, item ->
+            val id = item.fileMetadata.id
+            if (previous[id] != users[id]) {
+                notifyItemChanged(index)
+            }
+        }
+    }
 
     fun refreshSegmentedAppearance() {
         if (itemCount == 0) {
@@ -145,11 +157,12 @@ class FileTreeAdapter(
                     is FileViewHolderInfo.FolderViewHolderInfo -> fileMetadata.name
                 },
             subtitle =
-                if (this is FileViewHolderInfo.DocumentViewHolderInfo && fileMetadata.lastModified != 0L) {
-                    Lb.getTimestampHumanString(fileMetadata.lastModified)
-                } else {
-                    null
-                },
+                activeUsers[fileMetadata.id]?.let { "● $it" }
+                    ?: if (this is FileViewHolderInfo.DocumentViewHolderInfo && fileMetadata.lastModified != 0L) {
+                        Lb.getTimestampHumanString(fileMetadata.lastModified)
+                    } else {
+                        null
+                    },
             iconRes = fileMetadata.getIconResource(),
             statusIcon = if (isSelected) FileMetadataStatusIcon(R.drawable.ic_baseline_check_small_24) else statusIcon,
             isSelected = isSelected,

@@ -416,6 +416,7 @@
             guard let mtkView else { return }
             let wsHandle = mtkView.wsHandle
 
+            mtkView.workspaceOutput?.updateActivity(wsHandle)
             if output.tabs_changed {
                 mtkView.workspaceOutput?.tabCount = Int(tab_count(wsHandle))
             }
@@ -703,6 +704,7 @@
         }
 
         @objc private func appDidBecomeActive() {
+            if let wsHandle { window_focused(wsHandle, true) }
             self.isPaused = false
         }
 
@@ -712,6 +714,7 @@
         }
 
         @objc private func appDidEnterBackground() {
+            if let wsHandle { window_focused(wsHandle, false) }
             self.isPaused = true
         }
 
