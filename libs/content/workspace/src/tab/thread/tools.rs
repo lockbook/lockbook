@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,13 +24,22 @@ const PICTURE_PIXELS: f32 = 1024.0 * 1024.0;
 pub struct ThreadTools {
     lb: Lb,
     thread: Uuid,
+    host_roots: Vec<PathBuf>,
     mcp: Arc<Mutex<Mcp>>,
 }
 
 impl ThreadTools {
     pub fn new(lb: Lb, thread: Uuid) -> Self {
         let mcp = Arc::new(Mutex::new(Mcp::new(lb.clone(), Scope::default()).with_thread(thread)));
-        Self { lb, thread, mcp }
+        Self { lb, thread, host_roots: Vec::new(), mcp }
+    }
+
+    /// Confines the local-file `attach` MCP tool to the given host directory root(s).
+    /// Leaving this empty (the default, used by cloud `lb_chat`) disables `attach` completely.
+    pub fn with_host_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.host_roots = roots.clone();
+        self.mcp().set_host_roots(roots);
+        self
     }
 
     pub fn mcp(&self) -> MutexGuard<'_, Mcp> {
@@ -64,7 +74,9 @@ impl ThreadTools {
         };
         if concurrent_ok {
             let scope = self.scoped().scope().clone();
-            let mut snapshot = Mcp::new(self.lb.clone(), scope).with_thread(self.thread);
+            let mut snapshot = Mcp::new(self.lb.clone(), scope)
+                .with_thread(self.thread)
+                .with_host_roots(self.host_roots.clone());
             snapshot.handle_with(message, ro_fn)
         } else {
             self.scoped().handle_with(message, ro_fn)
@@ -88,7 +100,9 @@ impl ThreadTools {
         if scope.working_dir().is_some() {
             mcp.rescope(scope);
         } else {
-            *mcp = Mcp::new(self.lb.clone(), Scope::default()).with_thread(self.thread);
+            *mcp = Mcp::new(self.lb.clone(), Scope::default())
+                .with_thread(self.thread)
+                .with_host_roots(self.host_roots.clone());
         }
         mcp
     }

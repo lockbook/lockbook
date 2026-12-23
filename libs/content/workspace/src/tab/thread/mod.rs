@@ -1742,6 +1742,7 @@ impl Thread {
                     if needs_scratch_dir {
                         let _ = std::fs::create_dir_all(&dir);
                     }
+                    let host_root = dir.clone();
                     let mut opts = Options::new(dir);
                     opts.harness = harness;
                     opts.claude = claude;
@@ -1753,7 +1754,8 @@ impl Thread {
                     opts.device = device;
                     opts.auto_attach_embeds = auto_attach_embeds;
                     opts.capture_git_checkpoint = capture_git_checkpoint;
-                    let tools = tools::ThreadTools::new(lb.clone(), id);
+                    let tools = tools::ThreadTools::new(lb.clone(), id)
+                        .with_host_roots(vec![host_root]);
                     opts.serve = Some(tools.into_serve());
                     block_on(lb_thread::host(lb.async_lb(), id, &opts, taken, on_event))
                 }
