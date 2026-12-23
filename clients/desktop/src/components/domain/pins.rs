@@ -4,7 +4,7 @@
 //!
 //! Hidden completely when no documents are pinned.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use egui::{Id, Rect, Sense, Ui, pos2, vec2};
 use lb::Uuid;
@@ -48,15 +48,17 @@ struct PinRow {
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui, ds: &DesktopDs, files: &workspace_rs::file_cache::FileCache,
-    local_colors: &BTreeMap<Uuid, FileColor>, pinned: &[Uuid], selected_ids: &HashSet<Uuid>,
-    cursor: Option<Uuid>, accent_sel: bool, me: &str, badge_for: impl Fn(Uuid) -> ThreadBadge,
-    queue: &mut Vec<Action>,
+    local_colors: &BTreeMap<Uuid, FileColor>, local_attachment_folders: &HashMap<Uuid, Uuid>,
+    pinned: &[Uuid], selected_ids: &HashSet<Uuid>, cursor: Option<Uuid>, accent_sel: bool,
+    is_beta: bool, me: &str, badge_for: impl Fn(Uuid) -> ThreadBadge, queue: &mut Vec<Action>,
 ) -> bool {
     let mut rows: Vec<PinRow> = pinned
         .iter()
         .filter_map(|id| {
             let f = files.get_by_id(*id)?;
-            if f.is_root() || files.is_hidden(*id) {
+            if f.is_root()
+                || crate::shell::ws_compat::is_attachment_hidden(files, local_attachment_folders, *id)
+            {
                 return None;
             }
             Some(PinRow {
@@ -118,7 +120,17 @@ pub fn show(
             let (outer, _) = ui.allocate_exact_size(vec2(full_w, row_h), Sense::hover());
             let rect = Rect::from_min_size(pos2(outer.left() + pad, outer.top()), vec2(inner_w, row_h));
             let selected = selected_ids.contains(&row.id) || cursor == Some(row.id);
-            paint_pin_row(ui, ds, row, rect, selected, accent_sel, &mut focused_sidebar, queue);
+            paint_pin_row(
+                ui,
+                ds,
+                row,
+                rect,
+                selected,
+                accent_sel,
+                is_beta,
+                &mut focused_sidebar,
+                queue,
+            );
         }
     };
 
@@ -145,7 +157,7 @@ pub fn show(
 #[allow(clippy::too_many_arguments)]
 fn paint_pin_row(
     ui: &mut Ui, ds: &DesktopDs, row: &PinRow, rect: Rect, selected: bool, accent_sel: bool,
-    sidebar_focused: &mut bool, queue: &mut Vec<Action>,
+    is_beta: bool, sidebar_focused: &mut bool, queue: &mut Vec<Action>,
 ) {
     let row_id = ui.make_persistent_id(("shell_pin_row", row.id));
     let menu_id = Id::unique(("shell_pin_menu", row.id));
@@ -223,7 +235,7 @@ fn paint_pin_row(
     }
 
     if ds::is_popup_open(ui.ctx(), menu_id) {
-        let entries = build_pin_menu_entries(ds, row);
+        let entries = build_pin_menu_entries(ds, row, is_beta);
         if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
             if let Some(color) = ds::parse_file_color_menu_cmd(cmd) {
                 queue.push(A::SetFileColor(vec![row.id], color));
@@ -245,7 +257,8 @@ fn paint_pin_row(
                     }
                     "new_note" | "new_thread" | "new_folder" | "new_drawing" => {
                         let kind = match cmd {
-                            "new_thread" => crate::shell::action::CreateKind::Thread,
+                            "new_thread" if is_beta => crate::shell::action::CreateKind::Thread,
+                            "new_thread" => return,
                             "new_folder" => crate::shell::action::CreateKind::Folder,
                             "new_drawing" => crate::shell::action::CreateKind::Drawing,
                             _ => crate::shell::action::CreateKind::Note,
@@ -271,14 +284,16 @@ fn paint_pin_row(
     }
 }
 
-fn build_pin_menu_entries(ds: &DesktopDs, row: &PinRow) -> Vec<MenuEntry> {
+fn build_pin_menu_entries(ds: &DesktopDs, row: &PinRow, is_beta: bool) -> Vec<MenuEntry> {
     let mut entries = vec![
         MenuEntry::item("open", Some(phosphor::ARROW_SQUARE_OUT), true, "Open", None),
         MenuEntry::item("open_tab", Some(phosphor::APP_WINDOW), false, "Open in New Tab", None),
         MenuEntry::Separator,
         MenuEntry::item("new_note", Some(phosphor::NOTE_PENCIL), true, "New Note", None),
-        MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None),
     ];
+    if is_beta {
+        entries.push(MenuEntry::item("new_thread", Some(phosphor::CHATS), true, "New Thread", None));
+    }
     if row.is_folder {
         entries.push(MenuEntry::item(
             "new_folder",

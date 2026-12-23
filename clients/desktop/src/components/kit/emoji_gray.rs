@@ -141,7 +141,7 @@ pub fn is_emoji_codepoint(c: char) -> bool {
 /// neutral `R == G == B` pixels while preserving the exact alpha channel.
 pub fn rgba_to_grayscale(rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let a = px[3];
         let y = if a == 0 {
             0
@@ -165,7 +165,7 @@ fn swash_rgba_to_inactive_image(
     let inactive_alpha_scale = 0.78_f32;
 
     let mut pixels = Vec::with_capacity(width * height);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let a = px[3];
         if a == 0 {
             pixels.push(Color32::TRANSPARENT);
@@ -617,8 +617,8 @@ mod tests {
         let out = rgba_to_grayscale(&input);
         assert_eq!(out.len(), input.len());
 
-        let px: Vec<&[u8]> = out.chunks_exact(4).collect();
-        for p in &px {
+        let px = out.as_chunks::<4>().0;
+        for p in px {
             assert_eq!(p[0], p[1], "pixel must be neutral R == G");
             assert_eq!(p[1], p[2], "pixel must be neutral G == B");
         }
@@ -650,7 +650,7 @@ mod tests {
             let key = GrayEmojiKey {
                 grapheme: format!("emoji_{i}"),
                 px_size: 28,
-                is_dark: i % 2 == 0,
+                is_dark: i.is_multiple_of(2),
             };
             cache.insert(key, i as u32);
             assert!(
@@ -668,7 +668,7 @@ mod tests {
         let latest = GrayEmojiKey {
             grapheme: format!("emoji_{latest_idx}"),
             px_size: 28,
-            is_dark: latest_idx % 2 == 0,
+            is_dark: latest_idx.is_multiple_of(2),
         };
         assert_eq!(cache.get(&latest), Some(&(latest_idx as u32)));
     }

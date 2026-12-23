@@ -928,9 +928,11 @@ mod tests {
 
         let run_pass = |surface: StickySurface| -> (Vec<(usize, f32)>, f32) {
             let ctx = egui::Context::default();
-            let mut file_style = FileStyle::default();
-            file_style.sticky_folders = StickyFolders::Max3;
-            file_style.sticky_surface = surface;
+            let file_style = FileStyle {
+                sticky_folders: StickyFolders::Max3,
+                sticky_surface: surface,
+                ..Default::default()
+            };
             let mut inflow_clips = Vec::new();
             let mut view_top = 0.0;
             let mut full = ctx.run_ui(

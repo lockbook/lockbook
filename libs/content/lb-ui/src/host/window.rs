@@ -254,13 +254,14 @@ impl<A: ThreePhaseApp> HostState<A> {
             }
 
             // ── Phase 2: Measure & Layout (skipped on paint-only frames!) ─
+            let app_ref: &A = app;
             let viewport_changed = *last_viewport != Some(viewport);
             let layout_due = layout_valid_until.is_some_and(|at| now >= at);
             let need_layout = ran_input || last_layout.is_none() || viewport_changed || layout_due;
             let layout_us = if need_layout {
                 let t1 = Instant::now();
                 let m = MeasureCtx::new(ctx, now);
-                let lay = (&*app).layout(viewport, &m);
+                let lay = app_ref.layout(viewport, &m);
                 *layout_valid_until = m.valid_until();
                 *last_layout = Some(lay);
                 *last_viewport = Some(viewport);
@@ -273,10 +274,10 @@ impl<A: ThreePhaseApp> HostState<A> {
             let t2 = Instant::now();
             let painter =
                 ctx.layer_painter(LayerId::new(Order::Background, Id::unique("lb_ui_root")));
-            painter.rect_filled(viewport, 0.0, (&*app).clear_color());
+            painter.rect_filled(viewport, 0.0, app_ref.clear_color());
             let mut paint_ctx = PaintCtx::new(painter, now);
             if let Some(layout) = last_layout.as_ref() {
-                (&*app).paint(layout, &mut paint_ctx);
+                app_ref.paint(layout, &mut paint_ctx);
             }
             let paint_us = t2.elapsed().as_micros() as u32;
             let paint_stats = paint_ctx.stats;

@@ -17,7 +17,7 @@ By default, Lockbook Desktop launches against an isolated vault at
 ~/.lockbook-dogfood so it never collides with your daily Lockbook app.
 
 Options:
-  --live        Run Lockbook Desktop against your live ~/.lockbook vault
+  --live        Run Lockbook Desktop against your live ~/.lockbook/egui vault
   --guide       Build and launch the lb-ui Brand Guide (brand-guide)
   --release     Build with --release optimizations
   -h, --help    Show this help message and exit
@@ -27,7 +27,7 @@ Environment:
   CARGO_TARGET_DIR        Honored when locating the built binary
 
 Notes:
-  When `lab` is in PATH, builds automatically run via `lab run --on macbook`
+  On macOS, when `lab` is in PATH, builds automatically run via `lab run --on macbook`
   so heavy compiles coordinate with other threads, then the binary launches
   directly in your local GUI session without holding a lab build slot.
 EOF
@@ -68,6 +68,41 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+normalize_path() {
+    local p="$1"
+    if [[ "$p" == "~" ]]; then
+        p="$HOME"
+    elif [[ "$p" == "~/"* ]]; then
+        p="$HOME/${p#\~/}"
+    fi
+    while [[ "$p" != "/" && "$p" == */ ]]; do
+        p="${p%/}"
+    done
+    if [[ -e "$p" ]]; then
+        (cd "$p" 2>/dev/null && pwd -P) || printf '%s\n' "$p"
+    elif [[ -d "$(dirname "$p")" ]]; then
+        local parent
+        parent="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || parent="$(dirname "$p")"
+        printf '%s/%s\n' "${parent%/}" "$(basename "$p")"
+    else
+        printf '%s\n' "$p"
+    fi
+}
+
+TARGET_LOCKBOOK_PATH=""
+if [[ "$MODE" == "desktop" && "$DATA_MODE" == "isolated" ]]; then
+    TARGET_LOCKBOOK_PATH="${LOCKBOOK_DOGFOOD_PATH:-$HOME/.lockbook-dogfood}"
+    NORM_TARGET="$(normalize_path "$TARGET_LOCKBOOK_PATH")"
+    NORM_LIVE_ROOT="$(normalize_path "$HOME/.lockbook")"
+    NORM_LIVE_EGUI="$(normalize_path "$HOME/.lockbook/egui")"
+
+    if [[ "$NORM_TARGET" == "$NORM_LIVE_ROOT" || "$NORM_TARGET" == "$NORM_LIVE_EGUI" ]]; then
+        echo "error: LOCKBOOK_DOGFOOD_PATH ($TARGET_LOCKBOOK_PATH) must not point to your live Lockbook vault ($HOME/.lockbook or $HOME/.lockbook/egui)." >&2
+        echo "Use './scripts/dogfood --live' to launch against your live vault safely." >&2
+        exit 2
+    fi
+fi
+
 BUILD_FLAGS=()
 if [[ "$PROFILE" == "release" ]]; then
     BUILD_FLAGS+=(--release)
@@ -89,7 +124,8 @@ fi
 
 cd "$REPO_ROOT"
 
-if command -v lab >/dev/null 2>&1; then
+HOST_OS="$(uname -s)"
+if [[ "$HOST_OS" == "Darwin" ]] && command -v lab >/dev/null 2>&1; then
     echo "Building ${BIN_NAME} (${PROFILE}) via lab run --on macbook..."
     lab run --on macbook -- "${BUILD_CMD[@]}"
 else
@@ -111,12 +147,10 @@ if [[ "$MODE" == "guide" ]]; then
 fi
 
 if [[ "$DATA_MODE" == "live" ]]; then
-    TARGET_LOCKBOOK_PATH="$HOME/.lockbook"
-    echo "Launching Lockbook Desktop against LIVE vault: $TARGET_LOCKBOOK_PATH"
-else
-    TARGET_LOCKBOOK_PATH="${LOCKBOOK_DOGFOOD_PATH:-$HOME/.lockbook-dogfood}"
-    mkdir -p "$TARGET_LOCKBOOK_PATH"
-    echo "Launching Lockbook Desktop against ISOLATED dogfood vault: $TARGET_LOCKBOOK_PATH"
+    echo "Launching Lockbook Desktop against LIVE vault: $HOME/.lockbook/egui (default)"
+    exec env -u LOCKBOOK_PATH "$BIN_PATH" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
 fi
 
+mkdir -p "$TARGET_LOCKBOOK_PATH"
+echo "Launching Lockbook Desktop against ISOLATED dogfood vault: $TARGET_LOCKBOOK_PATH"
 exec env LOCKBOOK_PATH="$TARGET_LOCKBOOK_PATH" "$BIN_PATH" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"

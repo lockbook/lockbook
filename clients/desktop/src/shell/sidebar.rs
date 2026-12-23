@@ -415,13 +415,12 @@ fn paint_n4_action_row(
                 .show(ui)
         },
     );
-    ds::show_tooltip(
-        ui.ctx(),
-        ds,
-        &plus_resp,
-        "New note, thread, folder, drawing, or import",
-        None,
-    );
+    let plus_tip = if app.is_beta() {
+        "New note, thread, folder, drawing, or import"
+    } else {
+        "New note, folder, drawing, or import"
+    };
+    ds::show_tooltip(ui.ctx(), ds, &plus_resp, plus_tip, None);
     if activated(&plus_resp) {
         ds::toggle_popup(
             ui.ctx(),
@@ -443,24 +442,32 @@ fn show_new_menu(
     let keymap = Keymap::with_overrides(&app.settings.keymap);
     let note_kbd = keymap.label(CommandId::AppNewNote);
     let thread_kbd = keymap.label(CommandId::AppNewThread);
-    let entries = [
-        MenuEntry::item("note", Some(phosphor::NOTE_PENCIL), true, "New Note", note_kbd.as_deref()),
-        MenuEntry::item(
+    let mut entries = vec![MenuEntry::item(
+        "note",
+        Some(phosphor::NOTE_PENCIL),
+        true,
+        "New Note",
+        note_kbd.as_deref(),
+    )];
+    if app.is_beta() {
+        entries.push(MenuEntry::item(
             "thread",
             Some(phosphor::CHATS),
             true,
             "New Thread",
             thread_kbd.as_deref(),
-        ),
+        ));
+    }
+    entries.extend([
         MenuEntry::item("folder", Some(phosphor::FOLDER_PLUS), true, "New Folder", None),
         MenuEntry::item("drawing", Some(phosphor::PAINT_BRUSH), true, "New Drawing", None),
         MenuEntry::Separator,
         MenuEntry::item("import", Some(phosphor::DOWNLOAD_SIMPLE), true, "Import…", None),
-    ];
+    ]);
     if let Some(cmd) = ds::show_popup_menu(ctx, ds, menu_id, 188.0, &entries) {
         match cmd {
             "note" => queue.push(A::OpenCreateKind(CreateKind::Note)),
-            "thread" => queue.push(A::OpenCreateKind(CreateKind::Thread)),
+            "thread" if app.is_beta() => queue.push(A::OpenCreateKind(CreateKind::Thread)),
             "folder" => queue.push(A::OpenCreateKind(CreateKind::Folder)),
             "drawing" => queue.push(A::OpenCreateKind(CreateKind::Drawing)),
             "import" => queue.push(A::Import),

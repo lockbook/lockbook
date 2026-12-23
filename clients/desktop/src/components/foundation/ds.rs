@@ -18,7 +18,7 @@ use workspace_rs::theme::palette_v2::{Mode, Palette};
 pub use crate::components::kit;
 
 use kit::button::{ButtonStyle, CornerStyle, KbdStyle, PrimaryFill, SecondaryStyle, SurfaceGround};
-use kit::color::{Accent, ColorSystem, Hue, ThemeSeed};
+use kit::color::{Accent, ColorSystem, Contrast, Hue, ThemeSeed};
 use kit::controls::{
     ControlStyle, Ctl, MenuEntry, MenuIconStyle, MenuMotion, MenuSwatch, SettingsGroup, SwatchCue,
     SwatchLayout, SwatchShape, ValueInk, measure_menu_height, menu_width, normalize_menu_entries,
@@ -47,7 +47,7 @@ use kit::sidebar::{CollapsedAccess, SidebarGround, SidebarStyle};
 use kit::space::Space;
 use kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom};
 
-use super::style::{ThemeFamily, resolved_mode, theme_accent, theme_family};
+use super::style::{ThemeFamily, resolved_mode, theme_accent, theme_contrast, theme_family};
 
 /// Resolved Lockbook Design System snapshot for one frame.
 ///
@@ -73,6 +73,7 @@ struct ColorCacheKey {
     family: ThemeFamily,
     accent: Option<Palette>,
     mode: Mode,
+    contrast: Contrast,
 }
 
 #[derive(Clone, Copy)]
@@ -88,7 +89,8 @@ impl DesktopDs {
         let family = theme_family(ctx);
         let accent = theme_accent(ctx);
         let mode = resolved_mode(ctx);
-        let key = ColorCacheKey { family, accent, mode };
+        let contrast = theme_contrast(ctx);
+        let key = ColorCacheKey { family, accent, mode, contrast };
 
         let cache_id = Id::unique("desktop_ds_color_cache");
         let cs = if let Some(cached) = ctx
@@ -101,7 +103,7 @@ impl DesktopDs {
             if let Some(p) = accent {
                 seed.accent = accent_from_palette(p);
             }
-            let derived = ColorSystem::derive(seed, mode);
+            let derived = ColorSystem::derive_with_contrast(seed, mode, contrast);
             ctx.data_mut(|d| {
                 d.insert_temp(cache_id, CachedColorSystem { key, cs: derived });
             });
@@ -152,6 +154,12 @@ impl DesktopDs {
         let scroll = ScrollStyle { bar: Scrollbar::OnHover, ..ScrollStyle::default() };
         let dnd = DndStyle { glow: DragGlowStyle::AmbientShadow, ..DndStyle::default() };
 
+        let high_contrast = cs.contrast == Contrast::High;
+        let surface_border =
+            if high_contrast { SurfaceBorder::Hairline } else { SurfaceBorder::None };
+        let secondary_style =
+            if high_contrast { SecondaryStyle::Bordered } else { SecondaryStyle::Plate };
+
         let elements = DesignElements {
             corner: CornerStyle::Soft,
             kbd: KbdStyle::Inline,
@@ -162,10 +170,7 @@ impl DesktopDs {
             file_icon_palette: FileIconPalette::Accent,
             selection_border: SelectionBorder::None,
             glow_lift: GlowLift::Classic,
-            surface: SurfaceStyle {
-                border: SurfaceBorder::None,
-                shadow: SurfaceShadow::Contact,
-            },
+            surface: SurfaceStyle { border: surface_border, shadow: SurfaceShadow::Contact },
             list_grouping: controls.settings_group,
             overlay_border: overlays.border,
             scroll,
@@ -175,7 +180,7 @@ impl DesktopDs {
 
         let btn = ButtonStyle {
             primary: PrimaryFill::Restrained,
-            secondary: SecondaryStyle::Plate,
+            secondary: secondary_style,
             elements,
             ..ButtonStyle::default()
         };
@@ -1339,5 +1344,40 @@ mod tests {
         assert!(should_show_tooltip_for_layer(&ctx, sync_layer));
         assert!(!should_show_tooltip_for_layer(&ctx, bg_layer));
         set_sync_popover_open(&ctx, false);
+    }
+
+    #[test]
+    fn contrast_high_switches_secondary_buttons_to_bordered_and_poles_to_pure() {
+        let ctx = Context::default();
+
+        crate::components::foundation::style::set_theme_contrast(&ctx, Contrast::Standard);
+        let std_ds = DesktopDs::resolve(&ctx);
+        assert_eq!(std_ds.cs.contrast, Contrast::Standard);
+        assert_eq!(std_ds.btn.secondary, SecondaryStyle::Plate);
+        assert_eq!(std_ds.el().surface.border, SurfaceBorder::None);
+
+        crate::components::foundation::style::set_theme_contrast(&ctx, Contrast::High);
+        let hc_ds = DesktopDs::resolve(&ctx);
+        assert_eq!(hc_ds.cs.contrast, Contrast::High);
+        assert_eq!(hc_ds.btn.secondary, SecondaryStyle::Bordered);
+        assert_eq!(hc_ds.el().surface.border, SurfaceBorder::Hairline);
+
+        let hc_dark = DesktopDs::from_color_system(ColorSystem::derive_with_contrast(
+            ThemeSeed::mnemonic(),
+            Mode::Dark,
+            Contrast::High,
+        ));
+        assert_eq!(hc_dark.cs.neutral.app_bg(), Color32::BLACK);
+        assert_eq!(hc_dark.btn.secondary, SecondaryStyle::Bordered);
+        assert_eq!(hc_dark.el().surface.border, SurfaceBorder::Hairline);
+
+        let hc_light = DesktopDs::from_color_system(ColorSystem::derive_with_contrast(
+            ThemeSeed::mnemonic(),
+            Mode::Light,
+            Contrast::High,
+        ));
+        assert_eq!(hc_light.cs.neutral.app_bg(), Color32::WHITE);
+        assert_eq!(hc_light.btn.secondary, SecondaryStyle::Bordered);
+        assert_eq!(hc_light.el().surface.border, SurfaceBorder::Hairline);
     }
 }

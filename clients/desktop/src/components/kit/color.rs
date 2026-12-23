@@ -13,15 +13,50 @@ use workspace_rs::theme::palette_v2::{Mode, Palette, Theme, apca, translucent_ov
 
 /// Minimum APCA contrast for neutral Step 12 (`text_high`) on Step 1.
 pub const TARGET_HIGH_TEXT_LC: f32 = 90.0;
+pub const TARGET_HIGH_TEXT_HIGH_LC: f32 = 100.0;
 /// Minimum APCA contrast for neutral Step 11 (`text_low`) on Step 2 (Dark).
 pub const TARGET_LOW_TEXT_LC: f32 = 60.0;
+pub const TARGET_LOW_TEXT_HIGH_LC: f32 = 78.0;
 /// Minimum APCA contrast for neutral Step 11 (`text_low`) on Step 2 (Light),
 /// keeping secondary text clearly darker than WCAG-AA `muted_text`.
 pub const TARGET_LOW_TEXT_LIGHT_LC: f32 = 82.0;
+pub const TARGET_LOW_TEXT_LIGHT_HIGH_LC: f32 = 92.0;
 /// Target APCA contrast for quiet metadata / eyebrow captions (Dark).
 pub const TARGET_MUTED_TEXT_LC: f32 = 44.0;
+pub const TARGET_MUTED_TEXT_HIGH_LC: f32 = 60.0;
 /// Target APCA contrast for quiet metadata / eyebrow captions (Light).
 pub const TARGET_MUTED_TEXT_LIGHT_LC: f32 = 72.0;
+pub const TARGET_MUTED_TEXT_LIGHT_HIGH_LC: f32 = 82.0;
+
+/// User-facing contrast preference (orthogonal to theme flavor and light/dark mode).
+///
+/// - [`Contrast::Standard`]: comfortable modern desktop dynamic range with quiet
+///   borderless tonal plates.
+/// - [`Contrast::High`]: OLED-grade deep blacks / crisp pure ink, raised APCA
+///   floors across text & border steps, and explicit `1pt` borders on secondary
+///   buttons and cards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Contrast {
+    #[default]
+    Standard,
+    High,
+}
+
+impl Contrast {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::High => "High",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Standard => Self::High,
+            Self::High => Self::Standard,
+        }
+    }
+}
 /// Minimum WCAG 2.1 AA contrast for Light `muted_text` over `app_bg`,
 /// `subtle_bg`, and `ui_bg` tinted surfaces.
 pub const TARGET_MUTED_TEXT_LIGHT_WCAG: f32 = 4.5;
@@ -306,11 +341,12 @@ pub const STEP_ROLES: [&str; 12] = [
     "High text",
 ];
 
-/// Complete 12-step color system resolved for one [`ThemeSeed`] + [`Mode`].
+/// Complete 12-step color system resolved for one [`ThemeSeed`] + [`Mode`] + [`Contrast`].
 #[derive(Clone, Copy)]
 pub struct ColorSystem {
     pub seed: ThemeSeed,
     pub mode: Mode,
+    pub contrast: Contrast,
     pub neutral: Scale12,
     /// Dedicated monochrome accent scale derived from theme ink (`Accent::Ink`).
     pub ink_accent: Scale12,
@@ -321,27 +357,80 @@ pub struct ColorSystem {
 
 impl ColorSystem {
     pub fn derive(seed: ThemeSeed, mode: Mode) -> Self {
-        let pole = match mode {
+        Self::derive_with_contrast(seed, mode, Contrast::Standard)
+    }
+
+    pub fn derive_with_contrast(seed: ThemeSeed, mode: Mode, contrast: Contrast) -> Self {
+        let raw_pole = match mode {
             Mode::Light => seed.light,
             Mode::Dark => seed.dark,
         };
-        let canvas_lch = srgb_to_oklch(pole.canvas);
-        let ink_lch = srgb_to_oklch(pole.ink);
+        let raw_canvas_lch = srgb_to_oklch(raw_pole.canvas);
+        let raw_ink_lch = srgb_to_oklch(raw_pole.ink);
 
         // Preserve neutral tint for tinted themes (Catppuccin, Darcula),
         // keep strictly achromatic (C = 0) when canvas is neutral (Mnemonic),
         // and cap derived UI-step chroma so warm-paper canvases (e.g. Alucard
         // `#FFFBEB`) keep their authentic Step 1 canvas without turning Steps
         // 2–8 khaki/mustard.
-        let neutral_c = if canvas_lch.c < 0.005 { 0.0 } else { canvas_lch.c.min(0.009) };
-        let neutral_h = canvas_lch.h;
-        let ink_c = if ink_lch.c < 0.005 { 0.0 } else { ink_lch.c.min(0.03) };
-        let ink_h = if ink_c > 0.0 { ink_lch.h } else { neutral_h };
+        let neutral_c = if raw_canvas_lch.c < 0.005 { 0.0 } else { raw_canvas_lch.c.min(0.009) };
+        let neutral_h = raw_canvas_lch.h;
+        let ink_c = if raw_ink_lch.c < 0.005 { 0.0 } else { raw_ink_lch.c.min(0.03) };
+        let ink_h = if ink_c > 0.0 { raw_ink_lch.h } else { neutral_h };
 
-        let mut neutral =
-            derive_neutral_scale(mode, pole, canvas_lch.l, neutral_c, neutral_h, ink_c, ink_h);
+        // High Contrast deepens Dark canvases toward pitch-black OLED and pushes
+        // Light/Dark poles to full dynamic range (matching `lb-ui`).
+        let pole = match (mode, contrast) {
+            (_, Contrast::Standard) => raw_pole,
+            (Mode::Dark, Contrast::High) => {
+                let canvas = if neutral_c == 0.0 {
+                    Color32::BLACK
+                } else {
+                    oklch_to_srgb_gamut((raw_canvas_lch.l - 0.14).max(0.06), neutral_c, neutral_h)
+                };
+                let ink = if ink_c == 0.0 {
+                    Color32::WHITE
+                } else {
+                    oklch_to_srgb_gamut(0.985, ink_c * 0.5, ink_h)
+                };
+                ModePole { canvas, ink }
+            }
+            (Mode::Light, Contrast::High) => {
+                let canvas = if neutral_c == 0.0 {
+                    Color32::WHITE
+                } else {
+                    oklch_to_srgb_gamut((raw_canvas_lch.l + 0.03).min(0.995), neutral_c, neutral_h)
+                };
+                let ink = if ink_c == 0.0 {
+                    Color32::BLACK
+                } else {
+                    oklch_to_srgb_gamut(0.06, ink_c * 0.5, ink_h)
+                };
+                ModePole { canvas, ink }
+            }
+        };
+        let canvas_lch = srgb_to_oklch(pole.canvas);
+
+        let mut neutral = derive_neutral_scale(
+            mode,
+            contrast,
+            pole,
+            canvas_lch.l,
+            neutral_c,
+            neutral_h,
+            ink_c,
+            ink_h,
+        );
 
         let primary_l = srgb_to_oklch(neutral.text_high()).l;
+        let muted_dark_lc = match contrast {
+            Contrast::Standard => TARGET_MUTED_TEXT_LC,
+            Contrast::High => TARGET_MUTED_TEXT_HIGH_LC,
+        };
+        let muted_light_lc = match contrast {
+            Contrast::Standard => TARGET_MUTED_TEXT_LIGHT_LC,
+            Contrast::High => TARGET_MUTED_TEXT_LIGHT_HIGH_LC,
+        };
         let muted_text = match mode {
             Mode::Dark => solve_neutral_ink(
                 canvas_lch.l,
@@ -349,7 +438,7 @@ impl ColorSystem {
                 ink_c * 0.5,
                 ink_h,
                 neutral.app_bg(),
-                TARGET_MUTED_TEXT_LC,
+                muted_dark_lc,
             ),
             Mode::Light => solve_neutral_ink_where(
                 canvas_lch.l,
@@ -357,7 +446,7 @@ impl ColorSystem {
                 ink_c * 0.5,
                 ink_h,
                 |c| {
-                    apca(c, neutral.app_bg()) >= TARGET_MUTED_TEXT_LIGHT_LC
+                    apca(c, neutral.app_bg()) >= muted_light_lc
                         && wcag_contrast(c, neutral.app_bg()) >= TARGET_MUTED_TEXT_LIGHT_WCAG
                         && wcag_contrast(c, neutral.subtle_bg()) >= TARGET_MUTED_TEXT_LIGHT_WCAG
                         && wcag_contrast(c, neutral.ui_bg()) >= TARGET_MUTED_TEXT_LIGHT_WCAG
@@ -381,17 +470,22 @@ impl ColorSystem {
             derive_hue_scale(
                 seed.hues[hue.index()],
                 mode,
+                contrast,
                 neutral.app_bg(),
                 neutral.subtle_bg(),
                 canvas_lch.l,
             )
         });
 
-        Self { seed, mode, neutral, ink_accent, muted_text, scales }
+        Self { seed, mode, contrast, neutral, ink_accent, muted_text, scales }
     }
 
     pub fn with_mode(&self, mode: Mode) -> Self {
-        Self::derive(self.seed, mode)
+        Self::derive_with_contrast(self.seed, mode, self.contrast)
+    }
+
+    pub fn with_contrast(&self, contrast: Contrast) -> Self {
+        Self::derive_with_contrast(self.seed, self.mode, contrast)
     }
 
     /// Zero-cost copy with a different active accent (all 6 chromatic scales
@@ -506,12 +600,14 @@ fn derive_ink_accent_scale(neutral: Scale12, mode: Mode, nc: f32, nh: f32) -> Sc
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_neutral_scale(
-    mode: Mode, pole: ModePole, canvas_l: f32, nc: f32, nh: f32, ink_c: f32, ink_h: f32,
+    mode: Mode, contrast: Contrast, pole: ModePole, canvas_l: f32, nc: f32, nh: f32, ink_c: f32,
+    ink_h: f32,
 ) -> Scale12 {
     let make = |l: f32| oklch_to_srgb_gamut(l, nc, nh);
-    let (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10) = match mode {
-        Mode::Dark => {
+    let (s1, s2, s3, s4, s5, s6, s7, s8, s9, s10) = match (mode, contrast) {
+        (Mode::Dark, Contrast::Standard) => {
             // Floor base at L = 0.15 so pitch-black (#000000) themes step cleanly
             // out of sRGB's near-black quantization dead zone.
             let b = canvas_l.max(0.15);
@@ -528,7 +624,23 @@ fn derive_neutral_scale(
                 make(0.585),     // 10: Neutral solid hover
             )
         }
-        Mode::Light => (
+        (Mode::Dark, Contrast::High) => {
+            // High Contrast shifts border steps (6, 7, 8) outward for crisp OLED outlines.
+            let b = canvas_l.max(0.14);
+            (
+                pole.canvas,     // 1: App bg (pitch black on neutral themes)
+                make(b + 0.042), // 2: Subtle bg
+                make(b + 0.082), // 3: UI rest
+                make(b + 0.120), // 4: UI hover
+                make(b + 0.158), // 5: UI active
+                make(b + 0.215), // 6: Subtle border (sharper)
+                make(b + 0.290), // 7: UI border (crisp 1pt button/card boundary)
+                make(b + 0.375), // 8: Focus/hover border
+                make(0.570),     // 9: Neutral solid
+                make(0.625),     // 10: Neutral solid hover
+            )
+        }
+        (Mode::Light, Contrast::Standard) => (
             pole.canvas,            // 1: App bg
             make(canvas_l - 0.024), // 2: Subtle bg (sidebar)
             make(canvas_l - 0.048), // 3: UI rest
@@ -540,13 +652,35 @@ fn derive_neutral_scale(
             make(0.535),            // 9: Neutral solid
             make(0.480),            // 10: Neutral solid hover
         ),
+        (Mode::Light, Contrast::High) => (
+            pole.canvas,            // 1: App bg (pure white on neutral themes)
+            make(canvas_l - 0.030), // 2: Subtle bg
+            make(canvas_l - 0.062), // 3: UI rest
+            make(canvas_l - 0.095), // 4: UI hover
+            make(canvas_l - 0.128), // 5: UI active
+            make(canvas_l - 0.185), // 6: Subtle border (sharper)
+            make(canvas_l - 0.265), // 7: UI border (crisp 1pt button/card boundary)
+            make(canvas_l - 0.355), // 8: Focus/hover border
+            make(0.490),            // 9: Neutral solid
+            make(0.430),            // 10: Neutral solid hover
+        ),
     };
 
-    let s12 = ensure_neutral_contrast(pole.ink, s1, mode, TARGET_HIGH_TEXT_LC, ink_c, ink_h);
+    let high_lc = match contrast {
+        Contrast::Standard => TARGET_HIGH_TEXT_LC,
+        Contrast::High => TARGET_HIGH_TEXT_HIGH_LC,
+    };
+    let s12 = if contrast == Contrast::High && ink_c == 0.0 {
+        if mode == Mode::Dark { Color32::WHITE } else { Color32::BLACK }
+    } else {
+        ensure_neutral_contrast(pole.ink, s1, mode, high_lc, ink_c, ink_h)
+    };
     let high_l = srgb_to_oklch(s12).l;
-    let low_target_lc = match mode {
-        Mode::Dark => TARGET_LOW_TEXT_LC,
-        Mode::Light => TARGET_LOW_TEXT_LIGHT_LC,
+    let low_target_lc = match (mode, contrast) {
+        (Mode::Dark, Contrast::Standard) => TARGET_LOW_TEXT_LC,
+        (Mode::Dark, Contrast::High) => TARGET_LOW_TEXT_HIGH_LC,
+        (Mode::Light, Contrast::Standard) => TARGET_LOW_TEXT_LIGHT_LC,
+        (Mode::Light, Contrast::High) => TARGET_LOW_TEXT_LIGHT_HIGH_LC,
     };
     let s11 = solve_neutral_ink(canvas_l, high_l, ink_c * 0.7, ink_h, s2, low_target_lc);
 
@@ -554,31 +688,33 @@ fn derive_neutral_scale(
 }
 
 fn derive_hue_scale(
-    h_deg: f32, mode: Mode, neutral_1: Color32, neutral_2: Color32, canvas_l: f32,
+    h_deg: f32, mode: Mode, contrast: Contrast, neutral_1: Color32, neutral_2: Color32,
+    canvas_l: f32,
 ) -> Scale12 {
+    let border_boost = if contrast == Contrast::High { 0.055 } else { 0.0 };
     let spec: [(f32, f32); 8] = match mode {
         Mode::Dark => {
             let b = canvas_l.max(0.15);
             [
-                (b + 0.012, 0.020), // 1: Tinted app bg
-                (b + 0.044, 0.034), // 2: Tinted subtle bg / card
-                (b + 0.082, 0.054), // 3: UI rest (chip / selected row)
-                (b + 0.118, 0.072), // 4: UI hover
-                (b + 0.154, 0.088), // 5: UI active / press
-                (b + 0.192, 0.095), // 6: Subtle border
-                (b + 0.242, 0.112), // 7: UI border
-                (b + 0.305, 0.138), // 8: Focus / hover border
+                (b + 0.012, 0.020),                  // 1: Tinted app bg
+                (b + 0.044, 0.034),                  // 2: Tinted subtle bg / card
+                (b + 0.082, 0.054),                  // 3: UI rest (chip / selected row)
+                (b + 0.118, 0.072),                  // 4: UI hover
+                (b + 0.154, 0.088),                  // 5: UI active / press
+                (b + 0.192 + border_boost, 0.095),   // 6: Subtle border
+                (b + 0.242 + border_boost, 0.112),   // 7: UI border
+                (b + 0.305 + border_boost, 0.138),   // 8: Focus / hover border
             ]
         }
         Mode::Light => [
-            (canvas_l - 0.008, 0.008), // 1: Tinted app bg
-            (canvas_l - 0.026, 0.020), // 2: Tinted subtle bg / card
-            (canvas_l - 0.052, 0.042), // 3: UI rest (chip / selected row)
-            (canvas_l - 0.082, 0.062), // 4: UI hover
-            (canvas_l - 0.114, 0.080), // 5: UI active / press
-            (canvas_l - 0.148, 0.092), // 6: Subtle border
-            (canvas_l - 0.195, 0.110), // 7: UI border
-            (canvas_l - 0.258, 0.138), // 8: Focus / hover border
+            (canvas_l - 0.008, 0.008),                // 1: Tinted app bg
+            (canvas_l - 0.026, 0.020),                // 2: Tinted subtle bg / card
+            (canvas_l - 0.052, 0.042),                // 3: UI rest (chip / selected row)
+            (canvas_l - 0.082, 0.062),                // 4: UI hover
+            (canvas_l - 0.114, 0.080),                // 5: UI active / press
+            (canvas_l - 0.148 - border_boost, 0.092), // 6: Subtle border
+            (canvas_l - 0.195 - border_boost, 0.110), // 7: UI border
+            (canvas_l - 0.258 - border_boost, 0.138), // 8: Focus / hover border
         ],
     };
 
@@ -595,7 +731,7 @@ fn derive_hue_scale(
     let (s9, s10, on_solid) = solve_chromatic_solid(h_deg, mode);
 
     // Step 11: Low-contrast chromatic text (links, icons, secondary text on tinted bg)
-    let s11 = solve_chromatic_text_low(h_deg, mode, neutral_1, neutral_2, s2, s3);
+    let s11 = solve_chromatic_text_low(h_deg, mode, contrast, neutral_1, neutral_2, s2, s3);
 
     // Step 12: High-contrast hue-matched text on tinted backgrounds (1, 2, 3)
     let s12 = solve_chromatic_text_high(h_deg, mode, s2, s3);
@@ -604,15 +740,16 @@ fn derive_hue_scale(
 }
 
 fn solve_chromatic_text_low(
-    h_deg: f32, mode: Mode, neutral_1: Color32, neutral_2: Color32, subtle_2: Color32,
-    ui_3: Color32,
+    h_deg: f32, mode: Mode, contrast: Contrast, neutral_1: Color32, neutral_2: Color32,
+    subtle_2: Color32, ui_3: Color32,
 ) -> Color32 {
+    let lc_boost = if contrast == Contrast::High { 12.0 } else { 0.0 };
     let passes = |l: f32| {
         let c = oklch_to_srgb_gamut(l, TARGET_TEXT_CHROMA, h_deg);
-        let apca_ok = apca(c, neutral_1) >= TARGET_HUE_TEXT_CANVAS_LC
-            && apca(c, neutral_2) >= TARGET_HUE_TEXT_SUBTLE_LC
-            && apca(c, subtle_2) >= TARGET_HUE_TEXT_SUBTLE_LC
-            && apca(c, ui_3) >= TARGET_HUE_TEXT_UI_LC;
+        let apca_ok = apca(c, neutral_1) >= TARGET_HUE_TEXT_CANVAS_LC + lc_boost
+            && apca(c, neutral_2) >= TARGET_HUE_TEXT_SUBTLE_LC + lc_boost
+            && apca(c, subtle_2) >= TARGET_HUE_TEXT_SUBTLE_LC + lc_boost
+            && apca(c, ui_3) >= TARGET_HUE_TEXT_UI_LC + lc_boost;
         match mode {
             Mode::Dark => apca_ok,
             Mode::Light => {

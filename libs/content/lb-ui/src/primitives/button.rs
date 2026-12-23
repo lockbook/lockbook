@@ -323,7 +323,7 @@ impl State {
     pub fn feedback_frac_at(&self, now: f64) -> Option<f32> {
         let started = self.feedback_started?;
         let elapsed = now - started;
-        if elapsed >= 0.0 && elapsed < FEEDBACK_SECS {
+        if (0.0..FEEDBACK_SECS).contains(&elapsed) {
             Some((elapsed / FEEDBACK_SECS) as f32)
         } else {
             None
@@ -676,7 +676,7 @@ pub fn paint(
     p.with_clip(rect, |p| {
         if let Some(started) = state.feedback_started {
             let elapsed = p.time - started;
-            if elapsed >= 0.0 && elapsed < FEEDBACK_SECS {
+            if (0.0..FEEDBACK_SECS).contains(&elapsed) {
                 let frac = (elapsed / FEEDBACK_SECS) as f32;
                 let (alpha, pop) = if frac < 0.16 {
                     p.needs_next_frame();

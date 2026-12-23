@@ -376,6 +376,18 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
             };
             queue.push(A::SetThemeMode(pref));
         }
+        let mut contrast_idx = match app.settings.contrast {
+            crate::components::kit::color::Contrast::Standard => 0,
+            crate::components::kit::color::Contrast::High => 1,
+        };
+        if form_segmented(ui, t, "Contrast", &["Standard", "High"], &mut contrast_idx).changed() {
+            let next = if contrast_idx == 1 {
+                crate::components::kit::color::Contrast::High
+            } else {
+                crate::components::kit::color::Contrast::Standard
+            };
+            queue.push(A::SetThemeContrast(next));
+        }
         let names: Vec<&str> = ThemeFamily::ALL.iter().map(|f| f.label()).collect();
         let saved = app.settings.theme_family;
         let mut fam = ThemeFamily::ALL
@@ -927,11 +939,15 @@ fn page_shortcuts(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Ac
     let categories = ["Navigation & App", "Files", "Folder", "View"];
     let mut any_shown = false;
 
+    let is_beta = app.is_beta();
     for cat in categories {
         let rows: Vec<CommandId> = CommandId::ALL
             .iter()
             .copied()
             .filter(|cmd| cmd.category() == cat)
+            .filter(|cmd| {
+                is_beta || !matches!(cmd, CommandId::AppNewThread | CommandId::FolderNewThread)
+            })
             .filter(|cmd| {
                 if q.is_empty() {
                     return true;
@@ -1014,15 +1030,14 @@ fn debug_snapshot(app: &ShellApp) -> DebugSnapshot {
         };
     };
 
-    let account = r.workspace.core.get_account().ok();
-    let username = account
-        .as_ref()
-        .map(|a| a.username.clone())
-        .unwrap_or_else(|| r.workspace.account.username.clone());
-    let server = account
-        .as_ref()
-        .map(|a| a.api_url.clone())
-        .unwrap_or_else(|| "—".into());
+    // Read cached in-memory account metadata rather than calling `core.get_account()`
+    // (which hits the DB) every frame on the UI thread.
+    let username = r.workspace.account.username.clone();
+    let server = if r.workspace.account.api_url.is_empty() {
+        "—".into()
+    } else {
+        r.workspace.account.api_url.clone()
+    };
     let data_dir = r.workspace.core.get_config().writeable_path.clone();
 
     DebugSnapshot { username, server, data_dir }

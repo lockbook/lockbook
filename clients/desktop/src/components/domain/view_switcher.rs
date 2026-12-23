@@ -199,7 +199,7 @@ pub fn show_in_bar(
     // Interact & paint each segment's icon + smoothly fading label.
     for (i, (mode, (sh, m))) in FolderViewMode::ALL
         .into_iter()
-        .zip(shaped_labels.into_iter())
+        .zip(shaped_labels)
         .enumerate()
     {
         let seg_r = seg_rects[i];

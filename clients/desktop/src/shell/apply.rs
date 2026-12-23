@@ -28,7 +28,9 @@ use super::action::{
 use super::ops::{is_pinned, note_files_changed, refresh_pinned};
 use super::prefs::AccountPanel;
 use super::session::Ready;
-use crate::components::{set_mode_preference, set_theme_accent, set_theme_family};
+use crate::components::{
+    set_mode_preference, set_theme_accent, set_theme_contrast, set_theme_family,
+};
 use tracing::instrument;
 
 #[instrument(level = "trace", skip_all, fields(action = action.name()))]
@@ -141,12 +143,11 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::OpenLink(url) => {
-            if let Some(link) = super::chatgpt::parse_link(&url) {
-                match link {
-                    super::chatgpt::ChatGptLink::SignIn => super::chatgpt::begin_sign_in(app, ctx),
-                    super::chatgpt::ChatGptLink::SignOut => super::chatgpt::sign_out(app, ctx),
-                    super::chatgpt::ChatGptLink::Callback => {}
-                }
+            // Trust boundary: never trigger ChatGPT OAuth sign-in or sign-out from
+            // external/note `Action::OpenLink` URLs. Workspace thread controls emit
+            // dedicated `Action::ChatGptSignIn` / `Action::ChatGptSignOut` via
+            // `chatgpt::intercept_open_url_commands`, and Settings UI emits them directly.
+            if super::chatgpt::parse_link(&url).is_some() {
                 return;
             }
             app.workspace_view = None;
@@ -882,7 +883,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
         }
         A::UndoLastRename => {
-            undo_last_rename(app);
+            undo_last_rename(app, ctx);
         }
         A::OpenAcceptShare { id, name } => {
             let dest = app
@@ -1070,11 +1071,13 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 s.phrase_revealed = true;
                 s.phrase_ever_revealed = true;
             }
+            spawn_account_phrase(app, ctx);
         }
         A::BackupKeyHidePhrase => {
             if let Some(Modal::BackupKey(s)) = &mut app.modal {
                 s.phrase_revealed = false;
             }
+            clear_account_phrase(app);
         }
         A::BackupKeyCopyPhrase => {
             if let Some(r) = app.session.ready() {
@@ -1349,6 +1352,18 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             ctx.request_repaint();
         }
+        A::SetThemeContrast(contrast) => {
+            app.settings.contrast = contrast;
+            set_theme_contrast(ctx, contrast);
+            let _ = app.settings.to_file();
+            ctx.request_repaint();
+        }
+        A::RevealLocalFile(path) => {
+            spawn_reveal_local_file(path);
+        }
+        A::OpenLocalFileExternal(path) => {
+            spawn_open_local_file_external(path);
+        }
         A::SetTextFont(family) => {
             if let Some(s) = &mut app.onboard {
                 s.preview_font = None;
@@ -1437,6 +1452,7 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         A::RevealPhrase => {
             ensure_settings_account(app);
             app.account_panel = AccountPanel::Phrase;
+            spawn_account_phrase(app, ctx);
         }
         A::OpenAccountQr => {
             ensure_settings_account(app);
@@ -1806,6 +1822,9 @@ fn instant_create(
     app: &mut ShellApp, ctx: &Context, explicit_folder: Option<Uuid>, alongside_file: Option<Uuid>,
     kind: CreateKind,
 ) {
+    if kind == CreateKind::Thread && !app.is_beta() {
+        return;
+    }
     let (parent_id, parent_label, in_explicit_folder) = {
         let Some(r) = app.session.ready() else {
             return;
@@ -1916,9 +1935,31 @@ fn instant_create(
     }
 }
 
-/// Commit a rename (`R1`), snapshotting any rewritten wiki-link documents (preferring v3
-/// `DocHistory` entry counts with byte-snapshot fallback for v1/v2 docs) and popping a
-/// calm `[Undo]` toast.
+/// Result of capturing pre-rename document snapshots off the UI thread (`R1` Undo).
+pub(crate) struct RenamePrepareResult {
+    id: Uuid,
+    full_name: String,
+    old_name: String,
+    update_links: bool,
+    mended_count: usize,
+    from_create: bool,
+    rewritten_docs: Vec<super::RenameUndoDoc>,
+}
+
+/// Result of restoring pre-rename backlink documents off the UI thread (`R1` Undo).
+pub(crate) struct RenameUndoResult {
+    display: String,
+    failed: usize,
+}
+
+/// Result of exporting vault files to disk off the UI thread.
+pub(crate) struct ExportWorkerResult {
+    total: usize,
+    failed: usize,
+}
+
+/// Commit a rename (`R1`), snapshotting any rewritten wiki-link documents off the UI thread
+/// and popping a calm `[Undo]` toast.
 fn commit_rename(
     app: &mut ShellApp, ctx: &Context, id: Uuid, raw_stem: &str, ext: Option<&str>,
     from_create: bool,
@@ -1931,7 +1972,7 @@ fn commit_rename(
         return;
     }
 
-    let rename_result = {
+    let prep = {
         let Some(r) = app.session.ready_mut() else {
             return;
         };
@@ -1946,8 +1987,6 @@ fn commit_rename(
             return;
         };
         if old_name == full {
-            // Focus drops cleanly into the new note body after accepting default name.
-            let _ = ctx;
             return;
         }
         if rename_name_taken(r, id, &full) {
@@ -1959,58 +1998,188 @@ fn commit_rename(
         let change = Change::Rename { id, name: full.clone() };
         let plan = r.workspace.link_plan(&change);
         let mended_count = if update { plan.mends.len() } else { 0 };
-        let rewritten_docs: Vec<super::RenameUndoDoc> = if update {
-            plan.mended_notes()
-                .into_iter()
-                .map(|doc_id| {
-                    let fallback_bytes = r
-                        .workspace
-                        .core
-                        .read_document(doc_id)
-                        .unwrap_or_default();
-                    super::RenameUndoDoc { id: doc_id, prev_v3_entries: None, fallback_bytes }
-                })
-                .collect()
+        let mended_notes = if update { plan.mended_notes() } else { Vec::new() };
+        if mended_notes.is_empty() {
+            r.workspace.make_change(change, update);
+            note_files_changed(r);
+            Ok((old_name, mended_count))
         } else {
-            Vec::new()
-        };
-
-        r.workspace.make_change(change, update);
-        note_files_changed(r);
-        Some((old_name, mended_count, rewritten_docs))
+            Err((r.workspace.core.clone(), old_name, update, mended_count, mended_notes))
+        }
     };
 
-    if let Some((old_name, mended_count, rewritten_docs)) = rename_result {
-        app.last_rename_undo = Some(super::RenameUndo { id, old_name, rewritten_docs });
-        if !from_create || mended_count > 0 {
-            let msg = if mended_count > 0 {
-                format!(
-                    "Renamed · updated {} {}",
-                    mended_count,
-                    if mended_count == 1 { "link" } else { "links" }
-                )
-            } else {
-                format!("Renamed to \"{}\"", crate::components::display_file_name(&full))
-            };
-            app.toasts.info_action(msg, "Undo", A::UndoLastRename);
+    match prep {
+        Ok((old_name, mended_count)) => {
+            finalize_rename_toast(app, id, &full, old_name, mended_count, Vec::new(), from_create);
+        }
+        Err((core, old_name, update_links, mended_count, mended_notes)) => {
+            let (tx, rx) = mpsc::channel();
+            app.rename_prepare_workers.push(rx);
+            let ctx = ctx.clone();
+            let full_name = full;
+            let _ = thread::Builder::new()
+                .name("rename-undo-snapshot".into())
+                .spawn(move || {
+                    let rewritten_docs = mended_notes
+                        .into_iter()
+                        .map(|doc_id| {
+                            let fallback_bytes = core.read_document(doc_id).unwrap_or_default();
+                            super::RenameUndoDoc {
+                                id: doc_id,
+                                prev_v3_entries: None,
+                                fallback_bytes,
+                            }
+                        })
+                        .collect();
+                    let _ = tx.send(RenamePrepareResult {
+                        id,
+                        full_name,
+                        old_name,
+                        update_links,
+                        mended_count,
+                        from_create,
+                        rewritten_docs,
+                    });
+                    ctx.request_repaint();
+                });
         }
     }
 }
 
-fn undo_last_rename(app: &mut ShellApp) {
+fn finalize_rename_toast(
+    app: &mut ShellApp, id: Uuid, full: &str, old_name: String, mended_count: usize,
+    rewritten_docs: Vec<super::RenameUndoDoc>, from_create: bool,
+) {
+    app.last_rename_undo = Some(super::RenameUndo { id, old_name, rewritten_docs });
+    if !from_create || mended_count > 0 {
+        let msg = if mended_count > 0 {
+            format!(
+                "Renamed · updated {} {}",
+                mended_count,
+                if mended_count == 1 { "link" } else { "links" }
+            )
+        } else {
+            format!("Renamed to \"{}\"", crate::components::display_file_name(full))
+        };
+        app.toasts.info_action(msg, "Undo", A::UndoLastRename);
+    }
+}
+
+fn undo_last_rename(app: &mut ShellApp, ctx: &Context) {
     let Some(undo) = app.last_rename_undo.take() else {
         return;
     };
     let display = crate::components::display_file_name(&undo.old_name).to_owned();
-    if let Some(r) = app.session.ready_mut() {
+    let core_for_restore = if let Some(r) = app.session.ready_mut() {
         r.workspace
             .make_change(Change::Rename { id: undo.id, name: undo.old_name.clone() }, false);
-        for doc in &undo.rewritten_docs {
-            let _ = r.workspace.core.write_document(doc.id, &doc.fallback_bytes);
-        }
         note_files_changed(r);
+        (!undo.rewritten_docs.is_empty()).then(|| r.workspace.core.clone())
+    } else {
+        None
+    };
+
+    if let Some(core) = core_for_restore {
+        let (tx, rx) = mpsc::channel();
+        app.rename_undo_workers.push(rx);
+        let ctx = ctx.clone();
+        let docs = undo.rewritten_docs;
+        let _ = thread::Builder::new()
+            .name("rename-undo-restore".into())
+            .spawn(move || {
+                let mut failed = 0usize;
+                for doc in docs {
+                    if core.write_document(doc.id, &doc.fallback_bytes).is_err() {
+                        failed += 1;
+                    }
+                }
+                let _ = tx.send(RenameUndoResult { display, failed });
+                ctx.request_repaint();
+            });
+    } else {
+        app.toasts.info(format!("Restored \"{display}\""));
     }
-    app.toasts.info(format!("Restored \"{display}\""));
+}
+
+pub(crate) fn poll_rename_workers(app: &mut ShellApp, ctx: &Context) {
+    if !app.rename_prepare_workers.is_empty() {
+        let mut completed = Vec::new();
+        let mut still_running = Vec::new();
+        for rx in app.rename_prepare_workers.drain(..) {
+            match rx.try_recv() {
+                Ok(res) => completed.push(res),
+                Err(mpsc::TryRecvError::Empty) => still_running.push(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        app.rename_prepare_workers = still_running;
+
+        for prep in completed {
+            let applied = if let Some(r) = app.session.ready_mut() {
+                let still_exists = r
+                    .workspace
+                    .files
+                    .read()
+                    .unwrap()
+                    .get_by_id(prep.id)
+                    .is_some();
+                if !still_exists {
+                    false
+                } else if rename_name_taken(r, prep.id, &prep.full_name) {
+                    app.toasts.error("A file with that name already exists");
+                    false
+                } else {
+                    let change = Change::Rename { id: prep.id, name: prep.full_name.clone() };
+                    r.workspace.make_change(change, prep.update_links);
+                    note_files_changed(r);
+                    true
+                }
+            } else {
+                false
+            };
+            if applied {
+                finalize_rename_toast(
+                    app,
+                    prep.id,
+                    &prep.full_name,
+                    prep.old_name,
+                    prep.mended_count,
+                    prep.rewritten_docs,
+                    prep.from_create,
+                );
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    if !app.rename_undo_workers.is_empty() {
+        let mut completed = Vec::new();
+        let mut still_running = Vec::new();
+        for rx in app.rename_undo_workers.drain(..) {
+            match rx.try_recv() {
+                Ok(res) => completed.push(res),
+                Err(mpsc::TryRecvError::Empty) => still_running.push(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        app.rename_undo_workers = still_running;
+
+        for res in completed {
+            if let Some(r) = app.session.ready_mut() {
+                note_files_changed(r);
+            }
+            if res.failed > 0 {
+                app.toasts.error(format!(
+                    "Restored \"{}\", but couldn’t revert {} linked {}",
+                    res.display,
+                    res.failed,
+                    if res.failed == 1 { "note" } else { "notes" }
+                ));
+            } else {
+                app.toasts.info(format!("Restored \"{}\"", res.display));
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -2161,6 +2330,9 @@ fn confirm_create(app: &mut ShellApp) {
         Some(Modal::Create { name, kind, parent, .. }) => (name.trim().to_owned(), *kind, *parent),
         _ => return,
     };
+    if kind == CreateKind::Thread && !app.is_beta() {
+        return;
+    }
     if name.is_empty() {
         if let Some(Modal::Create { error, .. }) = &mut app.modal {
             *error = Some("Name required".into());
@@ -2472,12 +2644,7 @@ pub(crate) fn poll_incoming_link(app: &mut ShellApp, ctx: &Context) {
                 spawn_billing_refresh(app, ctx);
                 return;
             }
-            if let Some(link) = super::chatgpt::parse_link(trimmed) {
-                match link {
-                    super::chatgpt::ChatGptLink::SignIn => super::chatgpt::begin_sign_in(app, ctx),
-                    super::chatgpt::ChatGptLink::SignOut => super::chatgpt::sign_out(app, ctx),
-                    super::chatgpt::ChatGptLink::Callback => {}
-                }
+            if super::chatgpt::parse_link(trimmed).is_some() {
                 return;
             }
             match Place::from_url(&url) {
@@ -2569,7 +2736,7 @@ pub(crate) fn poll_native_dialog(app: &mut ShellApp, ctx: &Context) {
             spawn_attach_paths(app, ctx, doc_id, paths, true);
         }
         NativeDialogResult::Export { files, dest: Some(dest) } => {
-            finish_export(app, files, dest);
+            finish_export(app, ctx, files, dest);
         }
         NativeDialogResult::ExportPdf { id, text, dest: Some(dest) } => {
             write_pdf(app, ctx, id, text, dest);
@@ -3031,32 +3198,108 @@ pub(crate) fn poll_pdf_export(app: &mut ShellApp) {
     }
 }
 
-fn finish_export(app: &mut ShellApp, files: Vec<File>, dest: PathBuf) {
+fn finish_export(app: &mut ShellApp, ctx: &Context, files: Vec<File>, dest: PathBuf) {
     let Some(r) = app.session.ready() else {
         return;
     };
     let core = r.workspace.core.clone();
-    let mut failed = 0usize;
-    for f in &files {
-        if let Err(e) = core.export_files(f.id, dest.clone(), true, &None) {
-            failed += 1;
-            eprintln!("export {}: {e:?}", f.name);
+    let (tx, rx) = mpsc::channel();
+    app.export_workers.push(rx);
+    let ctx = ctx.clone();
+    let _ = thread::Builder::new()
+        .name("export-files".into())
+        .spawn(move || {
+            let total = files.len();
+            let mut failed = 0usize;
+            for f in &files {
+                if let Err(e) = core.export_files(f.id, dest.clone(), true, &None) {
+                    failed += 1;
+                    eprintln!("export {}: {e:?}", f.name);
+                }
+            }
+            let _ = tx.send(ExportWorkerResult { total, failed });
+            ctx.request_repaint();
+        });
+}
+
+pub(crate) fn poll_export_workers(app: &mut ShellApp) {
+    if app.export_workers.is_empty() {
+        return;
+    }
+    let mut completed = Vec::new();
+    let mut still_running = Vec::new();
+    for rx in app.export_workers.drain(..) {
+        match rx.try_recv() {
+            Ok(res) => completed.push(res),
+            Err(mpsc::TryRecvError::Empty) => still_running.push(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {}
         }
     }
-    if failed > 0 {
-        let msg = if failed == 1 {
-            "Couldn’t export 1 file".into()
+    app.export_workers = still_running;
+
+    for res in completed {
+        if res.failed > 0 {
+            let msg = if res.failed == 1 {
+                "Couldn’t export 1 file".into()
+            } else {
+                format!("Couldn’t export {} files", res.failed)
+            };
+            app.toasts.error(msg);
         } else {
-            format!("Couldn’t export {failed} files")
-        };
-        app.toasts.error(msg);
-    } else {
-        app.toasts.info(format!(
-            "Exported {} {}",
-            files.len(),
-            if files.len() == 1 { "item" } else { "items" }
-        ));
+            app.toasts.info(format!(
+                "Exported {} {}",
+                res.total,
+                if res.total == 1 { "item" } else { "items" }
+            ));
+        }
     }
+}
+
+fn spawn_reveal_local_file(path: PathBuf) {
+    let _ = thread::Builder::new()
+        .name("reveal-local-file".into())
+        .spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("open")
+                    .arg("-R")
+                    .arg(&path)
+                    .status();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", path.display()))
+                    .status();
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let target = path.parent().unwrap_or(path.as_path());
+                let _ = std::process::Command::new("xdg-open").arg(target).status();
+            }
+        });
+}
+
+fn spawn_open_local_file_external(path: PathBuf) {
+    let _ = thread::Builder::new()
+        .name("open-local-file".into())
+        .spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("open").arg(&path).status();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", ""])
+                    .arg(&path)
+                    .status();
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let _ = std::process::Command::new("xdg-open").arg(&path).status();
+            }
+        });
 }
 
 fn import_pick(app: &mut ShellApp, ctx: &Context) {
@@ -3345,5 +3588,6 @@ fn clear_backup_key_secrets(app: &mut ShellApp, ctx: &Context) {
     if let Ok(mut g) = app.account_qr.lock() {
         *g = super::AccountQrCache::Idle;
     }
+    clear_account_phrase(app);
     super::settings_account::clear_account_qr_texture(ctx);
 }

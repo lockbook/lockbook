@@ -332,24 +332,65 @@ pub struct Layout {
     // Optional X-Ray footer (only painted when X-Ray is ON)
 }
 
+pub struct ButtonSpecimenLayout {
+    pub row_labels: Vec<(ShapedText, Pos2)>,
+    pub variants: Vec<(button::Props<'static>, button::Layout)>,
+    pub compact: (button::Props<'static>, button::Layout),
+    pub default_btn: (button::Props<'static>, button::Layout),
+    pub copy: (button::Props<'static>, button::Layout),
+    pub shortcut: (button::Props<'static>, button::Layout),
+    pub patterns_kicker: (ShapedText, Pos2),
+    pub sb_search: (button::Props<'static>, button::Layout),
+    pub sb_new: (button::Props<'static>, button::Layout),
+    pub split_btn: (button::split::Props<'static>, button::split::Layout),
+    pub send_pill: (button::Props<'static>, button::Layout),
+    pub pin: (button::Props<'static>, button::Layout),
+    pub disabled: (button::Props<'static>, button::Layout),
+    pub loading: (button::Props<'static>, button::Layout),
+    pub focus_preview: (button::Props<'static>, button::Layout),
+}
+
+pub struct MotionSpecimenLayout {
+    pub trigger: (button::Props<'static>, button::Layout),
+    pub fade_btn: (button::Props<'static>, button::Layout),
+    pub anchored_btn: (button::Props<'static>, button::Layout),
+    pub quick_label: (ShapedText, Pos2),
+    pub quick_track: Rect,
+    pub smooth_label: (ShapedText, Pos2),
+    pub smooth_track: Rect,
+    pub gentle_label: (ShapedText, Pos2),
+    pub gentle_track: Rect,
+    pub fade_caption: (ShapedText, Pos2),
+    pub fade_stage: Rect,
+    pub fade_card: Rect,
+    pub fade_badge: (badge::Props<'static>, badge::Layout),
+    pub fade_child_btn: (button::Props<'static>, button::Layout),
+    pub anchored_caption: (ShapedText, Pos2),
+    pub anchored_stage: Rect,
+    pub anchored_card: Rect,
+    pub anchored_badge: (badge::Props<'static>, badge::Layout),
+    pub anchored_child_btn: (button::Props<'static>, button::Layout),
+}
+
+pub struct FocusActionsDemoLayout {
+    pub path_rect: Rect,
+    pub path_label: ShapedText,
+    pub stage_rect: Rect,
+    pub tree_card: Rect,
+    pub tree_title: (ShapedText, Pos2),
+    pub tree_btns: [(button::Props<'static>, button::Layout); 2],
+    pub editor_card: Rect,
+    pub editor_title: (ShapedText, Pos2),
+    pub editor_btns: [(button::Props<'static>, button::Layout); 2],
+    pub modal_trigger: (button::Props<'static>, button::Layout),
+    pub modal_overlay: Option<FocusDemoModalLayout>,
+    pub palette_heading: (ShapedText, Pos2),
+    pub palette_rows: Vec<FocusDemoActionRow>,
+    pub last_line: (ShapedText, Pos2),
+}
+
 pub enum SpecimenLayout {
-    Button {
-        row_labels: Vec<(ShapedText, Pos2)>,
-        variants: Vec<(button::Props<'static>, button::Layout)>,
-        compact: (button::Props<'static>, button::Layout),
-        default_btn: (button::Props<'static>, button::Layout),
-        copy: (button::Props<'static>, button::Layout),
-        shortcut: (button::Props<'static>, button::Layout),
-        patterns_kicker: (ShapedText, Pos2),
-        sb_search: (button::Props<'static>, button::Layout),
-        sb_new: (button::Props<'static>, button::Layout),
-        split_btn: (button::split::Props<'static>, button::split::Layout),
-        send_pill: (button::Props<'static>, button::Layout),
-        pin: (button::Props<'static>, button::Layout),
-        disabled: (button::Props<'static>, button::Layout),
-        loading: (button::Props<'static>, button::Layout),
-        focus_preview: (button::Props<'static>, button::Layout),
-    },
+    Button(Box<ButtonSpecimenLayout>),
     Color {
         neutral_headers: Vec<(ShapedText, Pos2)>,
         neutral_label: (ShapedText, Pos2),
@@ -379,27 +420,7 @@ pub enum SpecimenLayout {
         elev_stage: Rect,
         elev_cards: Vec<(Rect, ShapedText, ShapedText, bool)>,
     },
-    Motion {
-        trigger: (button::Props<'static>, button::Layout),
-        fade_btn: (button::Props<'static>, button::Layout),
-        anchored_btn: (button::Props<'static>, button::Layout),
-        quick_label: (ShapedText, Pos2),
-        quick_track: Rect,
-        smooth_label: (ShapedText, Pos2),
-        smooth_track: Rect,
-        gentle_label: (ShapedText, Pos2),
-        gentle_track: Rect,
-        fade_caption: (ShapedText, Pos2),
-        fade_stage: Rect,
-        fade_card: Rect,
-        fade_badge: (badge::Props<'static>, badge::Layout),
-        fade_child_btn: (button::Props<'static>, button::Layout),
-        anchored_caption: (ShapedText, Pos2),
-        anchored_stage: Rect,
-        anchored_card: Rect,
-        anchored_badge: (badge::Props<'static>, badge::Layout),
-        anchored_child_btn: (button::Props<'static>, button::Layout),
-    },
+    Motion(Box<MotionSpecimenLayout>),
     LayoutDemo {
         budget: Rect,
         row_rects: Vec<(Rect, ShapedText)>,
@@ -410,22 +431,7 @@ pub enum SpecimenLayout {
         pad_label: ShapedText,
         stats_line: (ShapedText, Pos2),
     },
-    FocusActionsDemo {
-        path_rect: Rect,
-        path_label: ShapedText,
-        stage_rect: Rect,
-        tree_card: Rect,
-        tree_title: (ShapedText, Pos2),
-        tree_btns: [(button::Props<'static>, button::Layout); 2],
-        editor_card: Rect,
-        editor_title: (ShapedText, Pos2),
-        editor_btns: [(button::Props<'static>, button::Layout); 2],
-        modal_trigger: (button::Props<'static>, button::Layout),
-        modal_overlay: Option<FocusDemoModalLayout>,
-        palette_heading: (ShapedText, Pos2),
-        palette_rows: Vec<FocusDemoActionRow>,
-        last_line: (ShapedText, Pos2),
-    },
+    FocusActionsDemo(Box<FocusActionsDemoLayout>),
     Status {
         badges: Vec<(badge::Props<'static>, badge::Layout)>,
         progress_rects: Vec<(ShapedText, Pos2, Rect, f32, status::Tone)>,
@@ -521,21 +527,22 @@ pub struct FocusDemoActionRow {
         let panel_input = input.occlude_outside(lay.scroll_viewport);
 
         match &lay.specimen {
-            SpecimenLayout::Button {
-                variants,
-                compact,
-                default_btn,
-                copy,
-                shortcut,
-                sb_search,
-                sb_new,
-                split_btn,
-                send_pill,
-                pin,
-                disabled,
-                loading,
-                ..
-            } => {
+            SpecimenLayout::Button(btn) => {
+                let ButtonSpecimenLayout {
+                    variants,
+                    compact,
+                    default_btn,
+                    copy,
+                    shortcut,
+                    sb_search,
+                    sb_new,
+                    split_btn,
+                    send_pill,
+                    pin,
+                    disabled,
+                    loading,
+                    ..
+                } = btn.as_ref();
                 for (idx, (props, blay)) in variants.iter().enumerate() {
                     let res = button::handle_input(&mut state.btn_variants[idx], props, Some(blay), &panel_input);
                     out.effects.merge(res.effects);
@@ -591,14 +598,15 @@ pub struct FocusDemoActionRow {
                     state.push_event(format!("Pin -> {}", state.pin_selected));
                 }
             }
-            SpecimenLayout::Motion {
-                trigger,
-                fade_btn,
-                anchored_btn,
-                fade_child_btn,
-                anchored_child_btn,
-                ..
-            } => {
+            SpecimenLayout::Motion(mot) => {
+                let MotionSpecimenLayout {
+                    trigger,
+                    fade_btn,
+                    anchored_btn,
+                    fade_child_btn,
+                    anchored_child_btn,
+                    ..
+                } = mot.as_ref();
                 let res = button::handle_input(&mut state.motion_trigger, &trigger.0, Some(&trigger.1), &panel_input);
                 out.effects.merge(res.effects);
                 if res.clicked {
@@ -666,16 +674,17 @@ pub struct FocusDemoActionRow {
                     state.push_event(format!("Interact click #{}", state.interact_clicks));
                 }
             }
-            SpecimenLayout::FocusActionsDemo {
-                tree_card,
-                tree_btns,
-                editor_card,
-                editor_btns,
-                modal_trigger,
-                modal_overlay,
-                palette_rows,
-                ..
-            } => {
+            SpecimenLayout::FocusActionsDemo(fad) => {
+                let FocusActionsDemoLayout {
+                    tree_card,
+                    tree_btns,
+                    editor_card,
+                    editor_btns,
+                    modal_trigger,
+                    modal_overlay,
+                    palette_rows,
+                    ..
+                } = fad.as_ref();
                 let demo = &mut state.focus_demo;
                 let catalog = demo.build_catalog();
                 let activate = is_activate_key(input);
@@ -1376,7 +1385,7 @@ fn layout_specimen(
             let l_sc = button::layout(&p_sc, pos2(x3, y), m);
 
             (
-                SpecimenLayout::Button {
+                SpecimenLayout::Button(Box::new(ButtonSpecimenLayout {
                     row_labels,
                     variants,
                     compact: (p_compact, l_compact),
@@ -1392,7 +1401,7 @@ fn layout_specimen(
                     disabled: (p_dis, l_dis),
                     loading: (p_load, l_load),
                     focus_preview: (p_focus, l_focus),
-                },
+                })),
                 (y + 30.0) - origin.y,
             )
         }
@@ -1429,7 +1438,7 @@ fn layout_specimen(
             let mut y = n_row_y + swatch_h + Space::S12.pts();
             let hue_headers = Vec::new();
             let mut hue_rows = Vec::with_capacity(6);
-            for (r_idx, name) in ["Red", "Green", "Yellow", "Blue", "Magenta", "Cyan"].into_iter().enumerate() {
+            for name in ["Red", "Green", "Yellow", "Blue", "Magenta", "Cyan"] {
                 let row_y = y;
                 let lbl = shape_role(m, TextRole::Caption, Some(Weight::Regular), name, label_w - Space::S4.pts(), 1);
                 let lbl_y = lbl.metrics.box_top_for_optical_center(row_y + swatch_h * 0.5);
@@ -1437,8 +1446,6 @@ fn layout_specimen(
                 for i in 0..cols {
                     let x = origin.x + label_w + i as f32 * (sw + cell_gap);
                     let r = Rect::from_min_size(pos2(x, row_y), vec2(sw, swatch_h));
-                    if r_idx == 0 {
-                    }
                     cells.push(r);
                 }
                 hue_rows.push((lbl, pos2(origin.x, lbl_y), cells));
@@ -1703,7 +1710,7 @@ fn layout_specimen(
             let (anchored_card, anchored_badge, anchored_child_btn) =
                 layout_pair(anchored_stage, "Saved", status::Tone::Accent, "Undo");
             (
-                SpecimenLayout::Motion {
+                SpecimenLayout::Motion(Box::new(MotionSpecimenLayout {
                     trigger: (p_trig, l_trig),
                     fade_btn: (p_fade, l_fade),
                     anchored_btn: (p_anc, l_anc),
@@ -1723,7 +1730,7 @@ fn layout_specimen(
                     anchored_card,
                     anchored_badge,
                     anchored_child_btn,
-                },
+                })),
                 stage_rect.bottom() - origin.y,
             )
         }
@@ -1954,7 +1961,7 @@ fn layout_specimen(
             let last_line = (last_sh, pos2(origin.x, last_y));
 
             (
-                SpecimenLayout::FocusActionsDemo {
+                SpecimenLayout::FocusActionsDemo(Box::new(FocusActionsDemoLayout {
                     path_rect,
                     path_label,
                     stage_rect,
@@ -1969,7 +1976,7 @@ fn layout_specimen(
                     palette_heading,
                     palette_rows,
                     last_line,
-                },
+                })),
                 total_h,
             )
         }
@@ -2080,23 +2087,24 @@ fn layout_specimen(
 
 fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p: &mut PaintCtx<'_>) {
     match specimen {
-        SpecimenLayout::Button {
-            row_labels,
-            variants,
-            compact,
-            default_btn,
-            copy,
-            shortcut,
-            patterns_kicker,
-            sb_search,
-            sb_new,
-            split_btn,
-            send_pill,
-            pin,
-            disabled,
-            loading,
-            focus_preview,
-        } => {
+        SpecimenLayout::Button(btn) => {
+            let ButtonSpecimenLayout {
+                row_labels,
+                variants,
+                compact,
+                default_btn,
+                copy,
+                shortcut,
+                patterns_kicker,
+                sb_search,
+                sb_new,
+                split_btn,
+                send_pill,
+                pin,
+                disabled,
+                loading,
+                focus_preview,
+            } = btn.as_ref();
             for (lbl, pos) in row_labels {
                 lbl.paint_at(p, *pos, cs.neutral.text_muted);
             }
@@ -2262,27 +2270,28 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
                 sub.paint_at(p, pos2(tx, ty + title.height() + Space::S4.pts()), Ink::Tertiary.resolve(cs));
             }
         }
-        SpecimenLayout::Motion {
-            trigger,
-            fade_btn,
-            anchored_btn,
-            quick_label,
-            quick_track,
-            smooth_label,
-            smooth_track,
-            gentle_label,
-            gentle_track,
-            fade_caption,
-            fade_stage,
-            fade_card,
-            fade_badge,
-            fade_child_btn,
-            anchored_caption,
-            anchored_stage,
-            anchored_card,
-            anchored_badge,
-            anchored_child_btn,
-        } => {
+        SpecimenLayout::Motion(mot) => {
+            let MotionSpecimenLayout {
+                trigger,
+                fade_btn,
+                anchored_btn,
+                quick_label,
+                quick_track,
+                smooth_label,
+                smooth_track,
+                gentle_label,
+                gentle_track,
+                fade_caption,
+                fade_stage,
+                fade_card,
+                fade_badge,
+                fade_child_btn,
+                anchored_caption,
+                anchored_stage,
+                anchored_card,
+                anchored_badge,
+                anchored_child_btn,
+            } = mot.as_ref();
             button::paint(&state.motion_trigger, &trigger.0, &trigger.1, cs, p);
             button::paint(&state.motion_fade_btn, &fade_btn.0, &fade_btn.1, cs, p);
             button::paint(&state.motion_anchored_btn, &anchored_btn.0, &anchored_btn.1, cs, p);
@@ -2356,22 +2365,23 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             pad_label.paint_centered(p, *pad_rect, Ink::Primary.resolve(cs));
             stats_line.0.paint_at(p, stats_line.1, Ink::Tertiary.resolve(cs));
         }
-        SpecimenLayout::FocusActionsDemo {
-            path_rect,
-            path_label,
-            stage_rect,
-            tree_card,
-            tree_title,
-            tree_btns,
-            editor_card,
-            editor_title,
-            editor_btns,
-            modal_trigger,
-            modal_overlay,
-            palette_heading,
-            palette_rows,
-            last_line,
-        } => {
+        SpecimenLayout::FocusActionsDemo(fad) => {
+            let FocusActionsDemoLayout {
+                path_rect,
+                path_label,
+                stage_rect,
+                tree_card,
+                tree_title,
+                tree_btns,
+                editor_card,
+                editor_title,
+                editor_btns,
+                modal_trigger,
+                modal_overlay,
+                palette_heading,
+                palette_rows,
+                last_line,
+            } = fad.as_ref();
             let demo = &state.focus_demo;
 
             // 1. Active Focus Path bar

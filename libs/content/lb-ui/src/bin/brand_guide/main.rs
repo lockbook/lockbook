@@ -50,12 +50,14 @@ fn main() {
     );
 }
 
+type SnapshotSpec = (&'static str, Option<ComponentId>, Mode, Contrast, Option<ComponentId>);
+
 fn run_snapshots(out_dir: &Path) {
     let mut host = HeadlessHost::new(4);
     let size = vec2(1380.0, 860.0);
     let ppp = 2.0;
 
-    let shots: Vec<(&str, Option<ComponentId>, Mode, Contrast, Option<ComponentId>)> = vec![
+    let shots: Vec<SnapshotSpec> = vec![
         ("01_map_full_dark.png", None, Mode::Dark, Contrast::Standard, None),
         ("02_map_full_light.png", None, Mode::Light, Contrast::Standard, None),
         ("03_split_button_dark.png", Some(ComponentId::Button), Mode::Dark, Contrast::Standard, None),

@@ -513,7 +513,10 @@ impl ColorSystem {
 
         let canvas_l = srgb_to_oklch(pole.canvas).l;
         let neutral = derive_neutral_palette(
-            mode, contrast, pole, canvas_l, neutral_c, neutral_h, ink_c, ink_h,
+            mode,
+            contrast,
+            pole,
+            NeutralTint { canvas_l, nc: neutral_c, nh: neutral_h, ink_c, ink_h },
         );
         let ink_accent = derive_ink_accent_palette(neutral, mode);
         let hues = Hue::ALL.map(|hue| {
@@ -638,10 +641,19 @@ fn derive_ink_accent_palette(neutral: NeutralPalette, mode: Mode) -> HuePalette 
     }
 }
 
-fn derive_neutral_palette(
-    mode: Mode, contrast: Contrast, pole: ModePole, canvas_l: f32, nc: f32, nh: f32, ink_c: f32,
+#[derive(Clone, Copy)]
+struct NeutralTint {
+    canvas_l: f32,
+    nc: f32,
+    nh: f32,
+    ink_c: f32,
     ink_h: f32,
+}
+
+fn derive_neutral_palette(
+    mode: Mode, contrast: Contrast, pole: ModePole, tint: NeutralTint,
 ) -> NeutralPalette {
+    let NeutralTint { canvas_l, nc, nh, ink_c, ink_h } = tint;
     let make_n = |l: f32| oklch_to_srgb_gamut(l.clamp(0.0, 1.0), nc, nh);
     let make_ink = |l: f32, c_scale: f32| oklch_to_srgb_gamut(l.clamp(0.0, 1.0), ink_c * c_scale, ink_h);
 

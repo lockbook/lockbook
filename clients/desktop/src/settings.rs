@@ -24,6 +24,9 @@ pub struct Settings {
     pub theme_family: ThemeFamily,
     /// Overrides the theme's accent; cleared when the theme changes.
     pub theme_accent: Option<Palette>,
+    /// Visual contrast tier (`Standard` = borderless tonal plates; `High` = OLED poles + `1pt` borders).
+    #[serde(default)]
+    pub contrast: crate::components::kit::color::Contrast,
     pub sidebar_usage: bool,
     pub collapsed_sidebar: CollapsedSidebarStyle,
     /// Persisted `Aa` formatting bar toggle (off by default for quiet prose canvas).
@@ -110,6 +113,7 @@ impl Default for Settings {
             theme_mode: ModePreference::System,
             theme_family: ThemeFamily::default(),
             theme_accent: None,
+            contrast: crate::components::kit::color::Contrast::Standard,
             sidebar_usage: true,
             collapsed_sidebar: CollapsedSidebarStyle::default(),
             show_formatting_bar: false,

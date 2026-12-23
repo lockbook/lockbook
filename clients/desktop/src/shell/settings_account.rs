@@ -119,11 +119,19 @@ fn page_account_phrase(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<A
     );
     ui.add(Spacer::new(Space::Md));
 
-    let phrase = app
-        .session
-        .ready()
-        .and_then(|r| r.workspace.core.export_account_phrase().ok());
-    let phrase = phrase.as_deref().unwrap_or("Preparing phrase…");
+    let phrase_cache = app
+        .account_phrase
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let phrase = match &phrase_cache {
+        super::AccountPhraseCache::Ready(s) => s.as_str(),
+        super::AccountPhraseCache::Err(e) => e.as_str(),
+        super::AccountPhraseCache::Idle | super::AccountPhraseCache::Loading => {
+            "Preparing phrase…"
+        }
+    };
     // Elevated plate + pad — natural height, no tight form_group squeeze.
     crate::components::plate_content_shadow(
         ui,
