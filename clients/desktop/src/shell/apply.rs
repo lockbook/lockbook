@@ -1223,6 +1223,10 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
                 }
             }
         }
+        A::CopyText { text, toast } => {
+            ctx.copy_text(text);
+            app.toasts.info(toast);
+        }
         A::RevealInFiles(id) => {
             app.workspace_view = None;
             app.sidebar_open = true;
@@ -1609,6 +1613,8 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.info_stats.clear();
             app.attachments_cache.clear();
             app.attach_workers.clear();
+            app.thread_import_workers.clear();
+            app.importing_thread_artifacts.clear();
             app.card_previews.clear();
             do_logout(app, ctx);
         }
@@ -1772,6 +1778,16 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             app.command_palette.close();
             app.sync_footer.popover_open = false;
             crate::components::domain::attachments::toggle_popover(ctx, doc_id);
+        }
+        A::ImportThreadArtifacts { doc_id, candidates } => {
+            spawn_thread_artifact_import(app, ctx, doc_id, candidates);
+        }
+        A::SetThreadAutoAttachEmbeds { doc_id, enabled } => {
+            if let Some(r) = app.session.ready_mut() {
+                let mut prefs = r.workspace.cfg.get_thread_prefs(doc_id);
+                prefs.auto_attach_embeds = enabled;
+                r.workspace.cfg.set_thread_prefs(doc_id, &prefs);
+            }
         }
         A::SaveAll => {
             if let Some(r) = app.session.ready_mut() {
@@ -2989,6 +3005,121 @@ pub(crate) fn poll_attach_workers(app: &mut ShellApp, ctx: &Context) {
         for err in batch.errors {
             app.toasts.error(err);
         }
+    }
+}
+
+fn spawn_thread_artifact_import(
+    app: &mut ShellApp, ctx: &Context, doc_id: Uuid,
+    candidates: Vec<lb_thread::ArtifactCandidate>,
+) {
+    if candidates.is_empty() || app.importing_thread_artifacts.contains(&doc_id) {
+        return;
+    }
+    let Some(r) = app.session.ready() else { return };
+    let core = r.workspace.core.clone();
+    let async_lb = core.async_lb().clone();
+    app.importing_thread_artifacts.insert(doc_id);
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    app.thread_import_workers.push(rx);
+    let _ = std::thread::Builder::new()
+        .name("thread-artifact-import".into())
+        .spawn(move || {
+            let mut imported = 0usize;
+            let mut reused = 0usize;
+            let mut conflicts = 0usize;
+            let mut errors = Vec::new();
+
+            match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    let results = rt.block_on(lb_thread::import_selected_artifacts(
+                        &async_lb,
+                        doc_id,
+                        &candidates,
+                        lb_thread::ConflictPolicy::NewSnapshot,
+                    ));
+                    for (cand, outcome) in results {
+                        match outcome {
+                            Ok(lb_thread::ImportOutcome::Reused { .. }) => reused += 1,
+                            Ok(lb_thread::ImportOutcome::CreatedConflictSnapshot { .. }) => {
+                                imported += 1;
+                                conflicts += 1;
+                            }
+                            Ok(_) => imported += 1,
+                            Err(err) => {
+                                let name = cand
+                                    .rel_path
+                                    .unwrap_or_else(|| cand.local_path.display().to_string());
+                                errors.push(format!("Could not import \"{name}\": {err}"));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!("Could not start artifact importer: {err}"));
+                }
+            }
+
+            let refreshed_cache = workspace_rs::file_cache::FileCache::new(&core).ok();
+            let _ = tx.send(super::attachments::ThreadImportWorkerResult {
+                doc_id,
+                refreshed_cache,
+                imported,
+                reused,
+                conflicts,
+                errors,
+            });
+            ctx.request_repaint();
+        });
+}
+
+pub(crate) fn poll_thread_import_workers(app: &mut ShellApp, ctx: &Context) {
+    if app.thread_import_workers.is_empty() {
+        return;
+    }
+    let mut completed = Vec::new();
+    let mut still_running = Vec::new();
+    for rx in app.thread_import_workers.drain(..) {
+        match rx.try_recv() {
+            Ok(res) => completed.push(res),
+            Err(mpsc::TryRecvError::Empty) => still_running.push(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+    app.thread_import_workers = still_running;
+
+    for batch in completed {
+        app.importing_thread_artifacts.remove(&batch.doc_id);
+        if let Some(cache) = batch.refreshed_cache {
+            if let Some(r) = app.session.ready_mut() {
+                if let Ok(mut guard) = r.workspace.files.write() {
+                    guard.replace(cache);
+                }
+                note_files_changed(r);
+            }
+        }
+        app.attachments_cache.invalidate_doc(batch.doc_id);
+
+        if batch.imported > 0 {
+            let noun = if batch.imported == 1 { "artifact" } else { "artifacts" };
+            let msg = if batch.conflicts > 0 {
+                format!("Imported {} {noun} ({} saved as copy)", batch.imported, batch.conflicts)
+            } else {
+                format!("Imported {} {noun}", batch.imported)
+            };
+            app.toasts.info(msg);
+        } else if batch.reused > 0 {
+            let noun = if batch.reused == 1 { "artifact" } else { "artifacts" };
+            app.toasts.info(format!("{} {noun} already up to date", batch.reused));
+        }
+        for err in batch.errors {
+            app.toasts.error(err);
+        }
+        ctx.request_repaint();
     }
 }
 

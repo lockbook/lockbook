@@ -22,18 +22,22 @@ use workspace_rs::tab::{Destination, Place};
 
 use crate::components::ds::{
     self, DesktopDs,
-    kit::button::{Button, ButtonSize, SurfaceGround, activated},
+    kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
+    kit::controls::{CheckState, checkbox, switch},
+    kit::feedback::{Badge, StatusTone},
     kit::file_icons::{FileIconVariant, paint_file_icon},
     kit::scroll::{Edge, Extent, ScrollView},
-    kit::text::{Weight, paint_on_baseline, prepare_custom},
+    kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
 };
-use crate::components::{STROKE_HAIRLINE, phosphor};
+use crate::components::{STROKE_HAIRLINE, phosphor, place_at};
 use crate::shell::ShellApp;
 use crate::shell::action::{Action, Action as A};
 use crate::shell::prefs::format_bytes;
 
 const POPOVER_W: f32 = 368.0;
+const THREAD_POPOVER_W: f32 = 392.0;
 const ROW_H: f32 = 48.0;
+const THREAD_REF_ROW_H: f32 = 46.0;
 const MAX_VISIBLE_ROWS: usize = 6;
 const MAX_THUMB_BYTES: usize = 8 * 1024 * 1024;
 const THUMB_PX: u32 = 72;
@@ -191,6 +195,16 @@ pub struct AttachWorkerResult {
     pub restored: bool,
     pub attached: Vec<AttachResult>,
     pub skipped_dirs: usize,
+    pub errors: Vec<String>,
+}
+
+/// Batch completion emitted from background `.thread` artifact import workers back to `ShellApp`.
+pub struct ThreadImportWorkerResult {
+    pub doc_id: Uuid,
+    pub refreshed_cache: Option<FileCache>,
+    pub imported: usize,
+    pub reused: usize,
+    pub conflicts: usize,
     pub errors: Vec<String>,
 }
 
@@ -644,6 +658,207 @@ pub fn paint_os_drop_overlay(
 // Off-Thread Popover Metadata & Thumbnail Cache (Zero UI-Thread IO)
 // ---------------------------------------------------------------------------
 
+/// Collect direct files from `<thread-stem>-attachments` sibling folder in `FileCache` (if present).
+pub fn thread_sibling_attachment_files<'a>(
+    files: &'a FileCache, local_archived: &BTreeSet<Uuid>, doc_id: Uuid,
+) -> Vec<&'a File> {
+    let Some(doc) = files.get_by_id(doc_id) else {
+        return Vec::new();
+    };
+    let stem = doc.name.strip_suffix(".thread").unwrap_or(&doc.name);
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    let target_name = format!("{stem}-attachments");
+    let Some(folder) = files
+        .children(doc.parent)
+        .into_iter()
+        .find(|f| f.is_folder() && f.name == target_name)
+    else {
+        return Vec::new();
+    };
+    files
+        .children(folder.id)
+        .into_iter()
+        .filter(|f| f.is_document() && !local_archived.contains(&f.id))
+        .collect()
+}
+
+/// Semantic DS status badge classification for a local file referenced in a `.thread`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadRefBadge {
+    Embed,
+    Updated,
+    Conflict,
+    Missing,
+    TooLarge,
+}
+
+impl ThreadRefBadge {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Embed => "Embed",
+            Self::Updated => "Updated",
+            Self::Conflict => "Conflict (creates copy)",
+            Self::Missing => "Missing",
+            Self::TooLarge => "Too large",
+        }
+    }
+
+    pub const fn tone(self) -> StatusTone {
+        match self {
+            Self::Embed => StatusTone::Accent,
+            Self::Updated => StatusTone::Info,
+            Self::Conflict => StatusTone::Warning,
+            Self::Missing => StatusTone::Neutral,
+            Self::TooLarge => StatusTone::Danger,
+        }
+    }
+}
+
+/// Determine the primary semantic DS badge(s) for a referenced local artifact candidate.
+pub fn thread_candidate_badges(candidate: &lb_thread::ArtifactCandidate) -> Vec<ThreadRefBadge> {
+    let mut out = Vec::new();
+    if candidate.size_bytes.is_none() {
+        out.push(ThreadRefBadge::Missing);
+        return out;
+    }
+    if candidate
+        .size_bytes
+        .is_some_and(|b| b > lb_thread::MAX_ARTIFACT_BYTES)
+    {
+        out.push(ThreadRefBadge::TooLarge);
+        return out;
+    }
+    if candidate.vault_conflict {
+        out.push(ThreadRefBadge::Conflict);
+    } else if candidate.updated_since_import {
+        out.push(ThreadRefBadge::Updated);
+    }
+    if candidate.is_embed {
+        out.push(ThreadRefBadge::Embed);
+    }
+    out
+}
+
+/// True when a local candidate can be checked and imported into the vault.
+pub fn is_thread_candidate_selectable(candidate: &lb_thread::ArtifactCandidate) -> bool {
+    let too_large = candidate
+        .size_bytes
+        .is_some_and(|b| b > lb_thread::MAX_ARTIFACT_BYTES);
+    let up_to_date =
+        candidate.already_imported && !candidate.updated_since_import && !candidate.vault_conflict;
+    candidate.size_bytes.is_some() && !too_large && !up_to_date
+}
+
+/// Partition thread vault attachments and scanned local candidates into the two
+/// unified popover sections:
+/// 1. **Attached to this thread** — deduplicated live vault files (companion folder +
+///    `<stem>-attachments` + recorded `Body::Artifact` file IDs), excluding soft-archived IDs.
+/// 2. **Referenced on this device** — local files that are unimported, updated on disk, or
+///    conflicting with vault edits (omitting already up-to-date imported files so there is zero
+///    duplication between the two sections).
+pub fn partition_thread_sections(
+    folder_files: Vec<(Uuid, String, u64)>,
+    artifact_vault_files: Vec<(Uuid, String, u64)>,
+    local_archived: &BTreeSet<Uuid>,
+    candidates: Vec<lb_thread::ArtifactCandidate>,
+) -> (Vec<(Uuid, String, u64)>, Vec<lb_thread::ArtifactCandidate>) {
+    let mut attached = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for item in folder_files.into_iter().chain(artifact_vault_files) {
+        if !local_archived.contains(&item.0) && seen_ids.insert(item.0) {
+            attached.push(item);
+        }
+    }
+    attached.sort_by_key(|a| a.1.to_ascii_lowercase());
+
+    let referenced: Vec<lb_thread::ArtifactCandidate> = candidates
+        .into_iter()
+        .filter(|c| {
+            let up_to_date = c.already_imported && !c.updated_since_import && !c.vault_conflict;
+            !up_to_date
+        })
+        .collect();
+
+    (attached, referenced)
+}
+
+/// Visual state of the Object Bar `[ 📎 N ]` Attachments pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentPillMode {
+    /// Hide the pill completely (0 attachments on a non-thread note with popover closed).
+    Hidden,
+    /// Anchor popover without a visible pill (opened via `⌘K` on an attachment-free note).
+    PopoverOnly,
+    /// Quiet icon-only paperclip pill (`📎`, shown on `.thread` tabs when 0 attached & 0 local).
+    IconOnly,
+    /// Paperclip + count pill (`📎 N`).
+    Count(usize),
+}
+
+/// Resolve how the Object Bar Attachments control should render for a document tab.
+pub fn resolve_object_bar_pill_mode(
+    is_thread: bool, attached_count: usize, referenced_local_count: usize, popover_open: bool,
+) -> AttachmentPillMode {
+    if is_thread {
+        if attached_count > 0 {
+            AttachmentPillMode::Count(attached_count)
+        } else if referenced_local_count > 0 {
+            AttachmentPillMode::Count(referenced_local_count)
+        } else {
+            AttachmentPillMode::IconOnly
+        }
+    } else if attached_count > 0 {
+        AttachmentPillMode::Count(attached_count)
+    } else if popover_open {
+        AttachmentPillMode::PopoverOnly
+    } else {
+        AttachmentPillMode::Hidden
+    }
+}
+
+/// Snapshot produced off-thread for a `.thread` document's unified Attachments popover.
+#[derive(Clone)]
+pub struct ThreadAttachmentsSnapshot {
+    pub scan_id: u64,
+    pub attached: Vec<AttachmentRowMeta>,
+    pub total_attached_bytes: u64,
+    pub referenced: Vec<lb_thread::ArtifactCandidate>,
+}
+
+#[derive(Clone)]
+enum ThreadCacheEntry {
+    Loading,
+    Ready(ThreadAttachmentsSnapshot),
+}
+
+type ThreadEntriesMap = HashMap<(Uuid, u64), ThreadCacheEntry>;
+
+/// Unified attachment count for Info Popover / Object Bar (zero UI-thread IO).
+pub fn attachment_count_for_doc_in(
+    files: &FileCache, local_folders: &HashMap<Uuid, Uuid>, local_archived: &BTreeSet<Uuid>,
+    cache: &AttachmentsPopoverCache, doc_id: Uuid, is_thread: bool,
+) -> usize {
+    let mut ids: HashSet<Uuid> = user_attachment_files(files, local_folders, local_archived, doc_id)
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    if is_thread {
+        for f in thread_sibling_attachment_files(files, local_archived, doc_id) {
+            ids.insert(f.id);
+        }
+        if let Some(snap) = cache.cached_thread_snapshot(doc_id) {
+            for row in &snap.attached {
+                if !local_archived.contains(&row.id) {
+                    ids.insert(row.id);
+                }
+            }
+        }
+    }
+    ids.len()
+}
+
 #[derive(Clone)]
 pub struct AttachmentRowMeta {
     pub id: Uuid,
@@ -674,19 +889,26 @@ struct LoadAttachmentInput {
 
 type AttachmentEntriesMap = HashMap<(Uuid, u64, u64), CacheEntry>;
 
-/// Off-thread metadata + thumbnail loader for the `AT1` Attachments popover.
+/// Off-thread metadata + thumbnail + `.thread` artifact scanner cache for the `AT1` Attachments popover.
 ///
-/// Keyed by `(doc_id, files_epoch, text_seq)` so `core.read_document` and image
-/// decoding NEVER execute on the UI thread.
+/// Keyed by `(doc_id, files_epoch, text_seq)` for notes and `(doc_id, files_epoch)` for threads
+/// so `core.read_document`, `lb_thread::scan_thread_artifacts_with_vault`, and image decoding
+/// NEVER execute on the UI thread.
 #[derive(Clone, Default)]
 pub struct AttachmentsPopoverCache {
     entries: Arc<Mutex<AttachmentEntriesMap>>,
+    thread_entries: Arc<Mutex<ThreadEntriesMap>>,
+    thread_scan_seq: Arc<std::sync::atomic::AtomicU64>,
     textures: Arc<Mutex<HashMap<Uuid, TextureHandle>>>,
 }
 
 impl AttachmentsPopoverCache {
     pub fn clear(&self) {
         self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.thread_entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -701,6 +923,122 @@ impl AttachmentsPopoverCache {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|&(id, _, _), _| id != doc_id);
+        self.thread_entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(id, _), _| id != doc_id);
+    }
+
+    pub fn cached_thread_snapshot(&self, doc_id: Uuid) -> Option<ThreadAttachmentsSnapshot> {
+        let guard = self.thread_entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().find_map(|(&(id, _), v)| {
+            if id == doc_id {
+                match v {
+                    ThreadCacheEntry::Ready(snap) => Some(snap.clone()),
+                    ThreadCacheEntry::Loading => None,
+                }
+            } else {
+                None
+            }
+        })
+    }
+
+    fn get_or_spawn_thread(
+        &self, app: &ShellApp, ctx: &egui::Context, doc_id: Uuid,
+    ) -> (Option<ThreadAttachmentsSnapshot>, bool) {
+        let Some(ready) = app.session.ready() else {
+            return (None, false);
+        };
+        let epoch = ready.files_epoch;
+        let key = (doc_id, epoch);
+
+        {
+            let mut guard = self.thread_entries.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.get(&key) {
+                Some(ThreadCacheEntry::Ready(snap)) => return (Some(snap.clone()), false),
+                Some(ThreadCacheEntry::Loading) => {
+                    let prev = guard
+                        .iter()
+                        .filter(|(&(id, _), _)| id == doc_id)
+                        .find_map(|(_, v)| match v {
+                            ThreadCacheEntry::Ready(snap) => Some(snap.clone()),
+                            ThreadCacheEntry::Loading => None,
+                        });
+                    return (prev, true);
+                }
+                None => {
+                    if guard.len() >= 24 {
+                        guard.clear();
+                    }
+                    guard.insert(key, ThreadCacheEntry::Loading);
+                }
+            }
+        }
+
+        // Snapshot folder files & lookup table strictly from in-memory FileCache (zero UI-thread IO).
+        let (folder_files, file_lookup) = {
+            let files = ready.workspace.files.read().unwrap();
+            let mut list: Vec<(Uuid, String, u64)> = user_attachment_files(
+                &files,
+                &app.settings.local_attachment_folders,
+                &app.settings.local_archived,
+                doc_id,
+            )
+            .into_iter()
+            .map(|f| (f.id, f.name.clone(), f.size_bytes))
+            .collect();
+            for f in thread_sibling_attachment_files(&files, &app.settings.local_archived, doc_id) {
+                if !list.iter().any(|(id, _, _)| *id == f.id) {
+                    list.push((f.id, f.name.clone(), f.size_bytes));
+                }
+            }
+            let lookup: HashMap<Uuid, (String, u64)> = files
+                .all_files()
+                .filter(|f| f.is_document())
+                .map(|f| (f.id, (f.name.clone(), f.size_bytes)))
+                .collect();
+            (list, lookup)
+        };
+
+        let local_archived = app.settings.local_archived.clone();
+        let cwd = ready.workspace.cfg.get_thread_prefs(doc_id).dir;
+        let core = ready.workspace.core.clone();
+        let thread_entries = Arc::clone(&self.thread_entries);
+        let scan_id = self
+            .thread_scan_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        let ctx = ctx.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("thread-attachments-scan".into())
+            .spawn(move || {
+                let snap = load_thread_attachments_snapshot(
+                    &core,
+                    doc_id,
+                    scan_id,
+                    cwd,
+                    folder_files,
+                    file_lookup,
+                    &local_archived,
+                );
+                {
+                    let mut guard = thread_entries.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.retain(|&(id, ep), _| id != doc_id || ep == epoch);
+                    guard.insert(key, ThreadCacheEntry::Ready(snap));
+                }
+                ctx.request_repaint();
+            });
+
+        if spawned.is_err() {
+            self.thread_entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            return (None, false);
+        }
+
+        (None, true)
     }
 
     fn texture_for(
@@ -858,6 +1196,74 @@ fn decode_square_thumbnail(bytes: &[u8]) -> Option<Arc<ColorImage>> {
     Some(Arc::new(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw())))
 }
 
+fn load_thread_attachments_snapshot(
+    core: &Lb, doc_id: Uuid, scan_id: u64, cwd: Option<PathBuf>,
+    folder_files: Vec<(Uuid, String, u64)>, file_lookup: HashMap<Uuid, (String, u64)>,
+    local_archived: &BTreeSet<Uuid>,
+) -> ThreadAttachmentsSnapshot {
+    let bytes = core.read_document(doc_id).unwrap_or_default();
+    let buffer = lb::model::thread::Buffer::new(&bytes);
+
+    let active_turns: HashSet<Uuid> = buffer.turns().into_iter().map(|t| t.id).collect();
+    let artifact_vault_files: Vec<(Uuid, String, u64)> = buffer
+        .artifacts()
+        .into_iter()
+        .filter(|a| a.turn.is_none_or(|t| active_turns.contains(&t)))
+        .filter_map(|a| {
+            let (name, cached_sz) = file_lookup.get(&a.file_id)?;
+            Some((a.file_id, name.clone(), *cached_sz))
+        })
+        .collect();
+
+    let async_lb = core.async_lb().clone();
+    let candidates = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(lb_thread::scan_thread_artifacts_with_vault(
+            &async_lb,
+            &buffer,
+            cwd.as_deref(),
+        )),
+        Err(_) => lb_thread::scan_thread_artifacts(&buffer, cwd.as_deref()),
+    };
+
+    let (attached_inputs, referenced) =
+        partition_thread_sections(folder_files, artifact_vault_files, local_archived, candidates);
+
+    let mut attached = Vec::with_capacity(attached_inputs.len());
+    let mut total_attached_bytes = 0u64;
+    for (id, name, cached_size_bytes) in attached_inputs {
+        let is_img = is_image_attachment(&name);
+        let need_bytes =
+            cached_size_bytes == 0 || (is_img && cached_size_bytes as usize <= MAX_THUMB_BYTES);
+        let raw = if need_bytes { core.read_document(id).ok() } else { None };
+        let size_bytes = raw
+            .as_ref()
+            .map(|b| b.len() as u64)
+            .filter(|&n| n > 0)
+            .unwrap_or(cached_size_bytes);
+        let thumbnail = if is_img {
+            raw.as_deref()
+                .filter(|b| !b.is_empty() && b.len() <= MAX_THUMB_BYTES)
+                .and_then(decode_square_thumbnail)
+        } else {
+            None
+        };
+        total_attached_bytes = total_attached_bytes.saturating_add(size_bytes);
+        attached.push(AttachmentRowMeta {
+            id,
+            name,
+            size_bytes,
+            referenced: true,
+            thumbnail,
+        });
+    }
+
+    ThreadAttachmentsSnapshot { scan_id, attached, total_attached_bytes, referenced }
+}
+
 // ---------------------------------------------------------------------------
 // `AT1` Conditional Paperclip Pill & Airy Popover State + UI
 // ---------------------------------------------------------------------------
@@ -908,73 +1314,748 @@ pub fn close_popover(ctx: &egui::Context) {
 
 /// Conditional Object Bar `[ 📎 N ]` pill and anchored `AT1` popover.
 ///
-/// Renders ZERO chrome when `doc_id` has 0 attachments (unless the popover was
-/// explicitly opened via `Attachments…` in `⌘K` / `•••`).
+/// For Markdown/other documents, renders ZERO chrome when `doc_id` has 0 attachments
+/// (unless explicitly opened via `Attachments…` in `⌘K` / `•••`).
+/// For `.thread` tabs, always surfaces the unified Attachments & Artifacts pill (`📎` or `📎 N`).
 ///
 /// Returns `true` if a visible control was painted in the Object Bar.
 #[allow(clippy::too_many_arguments)]
 pub fn show_object_bar_control(
-    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, is_markdown: bool,
+    app: &ShellApp, ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, is_markdown: bool, is_thread: bool,
     right_x: &mut f32, cy: f32, gap: f32, bar_bottom: f32, queue: &mut Vec<Action>,
 ) -> bool {
-    let count = app
+    let thread_scan = if is_thread {
+        Some(app.attachments_cache.get_or_spawn_thread(app, ui.ctx(), doc_id))
+    } else {
+        None
+    };
+
+    let attached_count = app
         .session
         .ready()
         .map(|r| {
-            user_attachment_files(
-                &r.workspace.files.read().unwrap(),
+            let files = r.workspace.files.read().unwrap();
+            attachment_count_for_doc_in(
+                &files,
                 &app.settings.local_attachment_folders,
                 &app.settings.local_archived,
+                &app.attachments_cache,
                 doc_id,
+                is_thread,
             )
-            .len()
         })
+        .unwrap_or(0);
+    let referenced_local_count = thread_scan
+        .as_ref()
+        .and_then(|(snap, _)| snap.as_ref())
+        .map(|s| s.referenced.iter().filter(|c| is_thread_candidate_selectable(c)).count())
         .unwrap_or(0);
     let open = is_popover_open(ui.ctx(), doc_id);
 
-    if count == 0 && !open {
+    let mode =
+        resolve_object_bar_pill_mode(is_thread, attached_count, referenced_local_count, open);
+    if mode == AttachmentPillMode::Hidden {
         return false;
     }
 
-    let (trigger_rect, anchor) = if count > 0 {
-        let label = count.to_string();
-        let btn = Button::ghost(&ds.cs, &label)
-            .style(ds.btn)
-            .size(ButtonSize::Compact)
-            .ground(SurfaceGround::Canvas)
-            .icon(phosphor::PAPERCLIP)
-            .selected(open)
-            .icon_morph(true)
-            .id(ui.make_persistent_id(("obj_attachments_pill", doc_id)));
-        let sz = btn.measure_size(ui);
-        let h = ButtonSize::Compact.height();
-        let slot = Rect::from_center_size(pos2(*right_x - sz.x * 0.5, cy), vec2(sz.x, h));
-        let resp = btn.show_in(ui, slot);
-        let tip = if count == 1 {
-            "1 attachment".to_string()
-        } else {
-            format!("{count} attachments")
-        };
-        if !open {
-            ds::show_tooltip_below(ui.ctx(), ds, &resp, &tip, None);
+    let mut painted_control = false;
+    let (trigger_rect, anchor) = match mode {
+        AttachmentPillMode::Count(n) => {
+            painted_control = true;
+            let label = n.to_string();
+            let btn = Button::ghost(&ds.cs, &label)
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(SurfaceGround::Canvas)
+                .icon(phosphor::PAPERCLIP)
+                .selected(open)
+                .icon_morph(true)
+                .id(ui.make_persistent_id(("obj_attachments_pill", doc_id)));
+            let sz = btn.measure_size(ui);
+            let h = ButtonSize::Compact.height();
+            let slot = Rect::from_center_size(pos2(*right_x - sz.x * 0.5, cy), vec2(sz.x, h));
+            let resp = btn.show_in(ui, slot);
+            let tip = if is_thread {
+                if attached_count > 0 && referenced_local_count > 0 {
+                    format!(
+                        "{attached_count} attached · {referenced_local_count} referenced on this device"
+                    )
+                } else if attached_count > 0 {
+                    if attached_count == 1 {
+                        "1 attachment".to_string()
+                    } else {
+                        format!("{attached_count} attachments")
+                    }
+                } else if referenced_local_count == 1 {
+                    "1 local file referenced · Import".to_string()
+                } else {
+                    format!("{referenced_local_count} local files referenced · Import")
+                }
+            } else if n == 1 {
+                "1 attachment".to_string()
+            } else {
+                format!("{n} attachments")
+            };
+            if !open {
+                ds::show_tooltip_below(ui.ctx(), ds, &resp, &tip, None);
+            }
+            if activated(&resp) {
+                crate::components::domain::object_bar::close_info_popover(ui.ctx());
+                toggle_popover(ui.ctx(), doc_id);
+            }
+            *right_x = slot.left() - gap;
+            (slot, pos2(slot.right(), slot.bottom() + 6.0))
         }
-        if activated(&resp) {
-            crate::components::domain::object_bar::close_info_popover(ui.ctx());
-            toggle_popover(ui.ctx(), doc_id);
+        AttachmentPillMode::IconOnly => {
+            painted_control = true;
+            let btn = Button::icon_only(&ds.cs, Emphasis::Ghost, phosphor::PAPERCLIP)
+                .style(ds.btn)
+                .size(ButtonSize::Compact)
+                .ground(SurfaceGround::Canvas)
+                .selected(open)
+                .icon_morph(true)
+                .id(ui.make_persistent_id(("obj_attachments_pill", doc_id)));
+            let sz = btn.measure_size(ui);
+            let h = ButtonSize::Compact.height();
+            let slot = Rect::from_center_size(pos2(*right_x - sz.x * 0.5, cy), vec2(sz.x, h));
+            let resp = btn.show_in(ui, slot);
+            if !open {
+                ds::show_tooltip_below(ui.ctx(), ds, &resp, "Attachments & artifacts", None);
+            }
+            if activated(&resp) {
+                crate::components::domain::object_bar::close_info_popover(ui.ctx());
+                toggle_popover(ui.ctx(), doc_id);
+            }
+            *right_x = slot.left() - gap;
+            (slot, pos2(slot.right(), slot.bottom() + 6.0))
         }
-        *right_x = slot.left() - gap;
-        (slot, pos2(slot.right(), slot.bottom() + 6.0))
-    } else {
-        // Opened via `⌘K` / `•••` on an attachment-free note: anchor cleanly below right edge.
-        let anchor_rect = Rect::from_min_size(pos2(*right_x - 28.0, bar_bottom - 28.0), vec2(28.0, 28.0));
-        (anchor_rect, pos2(*right_x, bar_bottom + 6.0))
+        AttachmentPillMode::PopoverOnly => {
+            let anchor_rect =
+                Rect::from_min_size(pos2(*right_x - 28.0, bar_bottom - 28.0), vec2(28.0, 28.0));
+            (anchor_rect, pos2(*right_x, bar_bottom + 6.0))
+        }
+        AttachmentPillMode::Hidden => unreachable!(),
     };
 
     if is_popover_open(ui.ctx(), doc_id) {
-        show_attachments_popover(app, ui.ctx(), ds, doc_id, is_markdown, anchor, trigger_rect, queue);
+        if is_thread {
+            let (snap, scanning) = thread_scan.unwrap_or((None, false));
+            show_thread_attachments_popover(
+                app,
+                ui.ctx(),
+                ds,
+                doc_id,
+                snap,
+                scanning,
+                anchor,
+                trigger_rect,
+                queue,
+            );
+        } else {
+            show_attachments_popover(
+                app,
+                ui.ctx(),
+                ds,
+                doc_id,
+                is_markdown,
+                anchor,
+                trigger_rect,
+                queue,
+            );
+        }
     }
 
-    count > 0
+    painted_control
+}
+
+#[derive(Clone, Default)]
+struct ThreadRefSelectionState {
+    scan_id: u64,
+    selected: HashSet<PathBuf>,
+}
+
+fn thread_ref_selection_id(doc_id: Uuid) -> Id {
+    Id::unique(("thread_att_ref_sel", doc_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_thread_attachments_popover(
+    app: &ShellApp, ctx: &egui::Context, ds: &DesktopDs, doc_id: Uuid,
+    snap: Option<ThreadAttachmentsSnapshot>, scanning: bool, anchor: Pos2, trigger: Rect,
+    queue: &mut Vec<Action>,
+) {
+    let opened_pass = ctx
+        .data(|d| {
+            d.get_temp::<OpenAttachmentsPopover>(attachments_popover_id())
+                .map(|p| p.opened_pass)
+        })
+        .unwrap_or(0);
+    let pass = ctx.cumulative_pass_nr();
+
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        close_popover(ctx);
+        return;
+    }
+
+    let fallback_attached: Vec<AttachmentRowMeta> = if snap.is_none() {
+        app.session
+            .ready()
+            .map(|r| {
+                let files = r.workspace.files.read().unwrap();
+                let mut rows = Vec::new();
+                let mut seen = HashSet::new();
+                for f in user_attachment_files(
+                    &files,
+                    &app.settings.local_attachment_folders,
+                    &app.settings.local_archived,
+                    doc_id,
+                )
+                .into_iter()
+                .chain(thread_sibling_attachment_files(
+                    &files,
+                    &app.settings.local_archived,
+                    doc_id,
+                )) {
+                    if seen.insert(f.id) {
+                        rows.push(AttachmentRowMeta {
+                            id: f.id,
+                            name: f.name.clone(),
+                            size_bytes: f.size_bytes,
+                            referenced: true,
+                            thumbnail: None,
+                        });
+                    }
+                }
+                rows
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let attached_rows: Vec<AttachmentRowMeta> = match &snap {
+        Some(s) => s
+            .attached
+            .iter()
+            .filter(|r| !app.settings.local_archived.contains(&r.id))
+            .cloned()
+            .collect(),
+        None => fallback_attached,
+    };
+    let total_attached_bytes: u64 = attached_rows.iter().map(|r| r.size_bytes).sum();
+    let referenced_list: Vec<lb_thread::ArtifactCandidate> =
+        snap.as_ref().map(|s| s.referenced.clone()).unwrap_or_default();
+    let scan_id = snap.as_ref().map(|s| s.scan_id).unwrap_or(0);
+
+    // Sync checkbox selection state whenever a fresh scan completes.
+    let sel_id = thread_ref_selection_id(doc_id);
+    let mut sel_state = ctx
+        .data(|d| d.get_temp::<ThreadRefSelectionState>(sel_id))
+        .unwrap_or_default();
+    if scan_id != 0 && sel_state.scan_id != scan_id {
+        let mut init = HashSet::new();
+        for c in &referenced_list {
+            if is_thread_candidate_selectable(c) && c.recommended() {
+                init.insert(c.local_path.clone());
+            }
+        }
+        sel_state = ThreadRefSelectionState { scan_id, selected: init };
+    }
+    // Prune any non-selectable paths.
+    let selectable_paths: HashSet<&PathBuf> = referenced_list
+        .iter()
+        .filter(|c| is_thread_candidate_selectable(c))
+        .map(|c| &c.local_path)
+        .collect();
+    sel_state
+        .selected
+        .retain(|p| selectable_paths.contains(p));
+
+    let auto_attach_embeds = app
+        .session
+        .ready()
+        .map(|r| r.workspace.cfg.get_thread_prefs(doc_id).auto_attach_embeds)
+        .unwrap_or(true);
+    let importing = app.importing_thread_artifacts.contains(&doc_id);
+
+    let pad = 14.0;
+    let inner_w = THREAD_POPOVER_W - pad * 2.0;
+    let screen = ctx.content_rect();
+    let left = (anchor.x - THREAD_POPOVER_W)
+        .clamp(screen.left() + 8.0, (screen.right() - THREAD_POPOVER_W - 8.0).max(8.0));
+    let top = anchor
+        .y
+        .clamp(screen.top() + 8.0, (screen.bottom() - 280.0).max(8.0));
+
+    let el = ds.el();
+    let card_fill = el.surface.card_fill(&ds.cs);
+    let pop_radius = ds::kit::controls::overlay_radius(el);
+
+    let area_resp = Area::new(Id::unique("shell_attachments_popover_area"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2(left, top))
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let bg_idx = ui.painter().add(egui::Shape::Noop);
+            let frame = egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::same(pad as i8));
+
+            let inner = frame.show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
+                // ── Section 1: Attached to this thread ──
+                let att_summary = if attached_rows.is_empty() {
+                    "0 files".to_string()
+                } else {
+                    let noun = if attached_rows.len() == 1 { "file" } else { "files" };
+                    if total_attached_bytes > 0 {
+                        format!("{} {noun} · {}", attached_rows.len(), format_bytes(total_attached_bytes))
+                    } else {
+                        format!("{} {noun}", attached_rows.len())
+                    }
+                };
+                paint_section_header(ui, ds, inner_w, "Attached to this thread", &att_summary);
+                ui.add_space(6.0);
+
+                if attached_rows.is_empty() {
+                    paint_quiet_empty_line(ui, ds, inner_w, "No files attached yet");
+                } else {
+                    let row_gap = 2.0;
+                    let mut paint_attached = |ui: &mut Ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        for (idx, row) in attached_rows.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(row_gap);
+                            }
+                            paint_attachment_row(app, ui, ds, doc_id, false, row, inner_w, queue);
+                        }
+                    };
+                    if attached_rows.len() > 4 {
+                        let list_h = 4.0 * ROW_H + 3.0 * row_gap;
+                        let scroll_id = ui.make_persistent_id(("thread_att_attached_scroll", doc_id));
+                        ScrollView::vertical(&ds.cs, el, scroll_id)
+                            .extent(Extent::Fixed(list_h))
+                            .cross(inner_w)
+                            .ground(card_fill)
+                            .edges(Edge::Bare, Edge::Open)
+                            .tail(false)
+                            .row(ROW_H)
+                            .show(ui, |ui, _| paint_attached(ui));
+                    } else {
+                        paint_attached(ui);
+                    }
+                }
+
+                // ── Hairline separator between sections ──
+                ui.add_space(10.0);
+                let (hr1, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+                ui.painter().hline(
+                    hr1.left()..=hr1.right(),
+                    hr1.center().y,
+                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                );
+                ui.add_space(10.0);
+
+                // ── Section 2: Referenced on this device ──
+                let ref_summary = if scanning && snap.is_none() {
+                    "Scanning…".to_string()
+                } else if referenced_list.is_empty() {
+                    "All synced".to_string()
+                } else if referenced_list.len() == 1 {
+                    "1 file".to_string()
+                } else {
+                    format!("{} files", referenced_list.len())
+                };
+                paint_section_header(ui, ds, inner_w, "Referenced on this device", &ref_summary);
+                ui.add_space(6.0);
+
+                if scanning && snap.is_none() {
+                    paint_quiet_empty_line(ui, ds, inner_w, "Scanning referenced local files…");
+                } else if referenced_list.is_empty() {
+                    paint_quiet_empty_line(
+                        ui,
+                        ds,
+                        inner_w,
+                        "No unimported local files referenced",
+                    );
+                } else {
+                    let row_gap = 2.0;
+                    let mut paint_refs = |ui: &mut Ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        for (idx, cand) in referenced_list.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(row_gap);
+                            }
+                            paint_thread_referenced_row(
+                                ui,
+                                ds,
+                                doc_id,
+                                idx,
+                                cand,
+                                &mut sel_state.selected,
+                                inner_w,
+                            );
+                        }
+                    };
+                    if referenced_list.len() > 4 {
+                        let list_h = 4.0 * THREAD_REF_ROW_H + 3.0 * row_gap;
+                        let scroll_id = ui.make_persistent_id(("thread_att_ref_scroll", doc_id));
+                        ScrollView::vertical(&ds.cs, el, scroll_id)
+                            .extent(Extent::Fixed(list_h))
+                            .cross(inner_w)
+                            .ground(card_fill)
+                            .edges(Edge::Bare, Edge::Open)
+                            .tail(false)
+                            .row(THREAD_REF_ROW_H)
+                            .show(ui, |ui, _| paint_refs(ui));
+                    } else {
+                        paint_refs(ui);
+                    }
+                }
+
+                // ── Footer: Auto-attach embeds toggle + Attach file… + Primary Import selected ──
+                ui.add_space(10.0);
+                let (hr2, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+                ui.painter().hline(
+                    hr2.left()..=hr2.right(),
+                    hr2.center().y,
+                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
+                );
+                ui.add_space(8.0);
+
+                // Row 1: Auto-attach embeds switch
+                let (toggle_rect, _) = ui.allocate_exact_size(vec2(inner_w, 28.0), Sense::hover());
+                let tcy = toggle_rect.center().y;
+                let (tsh, tm) = prepare_custom(
+                    ctx,
+                    "Auto-attach embeds",
+                    12.5,
+                    16.0,
+                    Weight::Regular,
+                    ds.cs.neutral.text_high(),
+                    inner_w - 52.0,
+                    1,
+                    false,
+                    false,
+                );
+                paint_on_baseline(
+                    ui.painter(),
+                    tsh,
+                    tm,
+                    toggle_rect.left(),
+                    tcy + tm.ascender_h * 0.5,
+                );
+                let mut auto_on = auto_attach_embeds;
+                let sw_rect = Rect::from_center_size(
+                    pos2(toggle_rect.right() - 20.0, tcy),
+                    vec2(40.0, 26.0),
+                );
+                let ctl = ds.ctl();
+                let (sw_changed, _) = place_at(
+                    ui,
+                    sw_rect,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        switch(
+                            ui,
+                            &ctl,
+                            ui.make_persistent_id(("thread_auto_attach_sw", doc_id)),
+                            &mut auto_on,
+                        )
+                    },
+                );
+                if sw_changed {
+                    queue.push(A::SetThreadAutoAttachEmbeds { doc_id, enabled: auto_on });
+                }
+
+                ui.add_space(8.0);
+
+                // Row 2: Quiet `Attach file…` left, Primary `Import selected` right
+                let footer_h = ButtonSize::Compact.height();
+                let (footer_rect, _) =
+                    ui.allocate_exact_size(vec2(inner_w, footer_h), Sense::hover());
+                let fcy = footer_rect.center().y;
+
+                let attach_btn = Button::ghost(&ds.cs, "Attach file…")
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Chrome)
+                    .icon(phosphor::PLUS)
+                    .id(ui.make_persistent_id(("att_thread_footer_attach", doc_id)));
+                let attach_sz = attach_btn.measure_size(ui);
+                let attach_slot = Rect::from_min_size(
+                    pos2(footer_rect.left(), fcy - footer_h * 0.5),
+                    vec2(attach_sz.x, footer_h),
+                );
+                let attach_resp = attach_btn.show_in(ui, attach_slot);
+                if activated(&attach_resp) {
+                    close_popover(ctx);
+                    queue.push(A::AttachFilePick(doc_id));
+                }
+
+                let selected_candidates: Vec<lb_thread::ArtifactCandidate> = referenced_list
+                    .iter()
+                    .filter(|c| sel_state.selected.contains(&c.local_path))
+                    .cloned()
+                    .collect();
+                let sel_count = selected_candidates.len();
+                let import_label = if importing {
+                    "Importing…".to_string()
+                } else if sel_count > 0 {
+                    format!("Import selected ({sel_count})")
+                } else {
+                    "Import selected".to_string()
+                };
+                let import_btn = Button::primary(&ds.cs, &import_label)
+                    .style(ds.btn)
+                    .size(ButtonSize::Compact)
+                    .ground(SurfaceGround::Chrome)
+                    .disabled(importing || sel_count == 0)
+                    .id(ui.make_persistent_id(("att_thread_import_selected", doc_id)));
+                let import_sz = import_btn.measure_size(ui);
+                let import_slot = Rect::from_min_size(
+                    pos2(footer_rect.right() - import_sz.x, fcy - footer_h * 0.5),
+                    vec2(import_sz.x, footer_h),
+                );
+                let import_resp = import_btn.show_in(ui, import_slot);
+                if !importing && sel_count > 0 && activated(&import_resp) {
+                    queue.push(A::ImportThreadArtifacts {
+                        doc_id,
+                        candidates: selected_candidates,
+                    });
+                }
+            });
+
+            let pop_rect = inner.response.rect;
+            let corners = CornerRadius::same(pop_radius.round() as u8);
+            let card_stroke = el.overlay_stroke(&ds.cs);
+            let mut shapes = vec![
+                el.surface.overlay_shadow_shape(pop_rect, pop_radius, &ds.cs),
+                egui::Shape::rect_filled(pop_rect, corners, card_fill),
+            ];
+            if card_stroke != Stroke::NONE {
+                shapes.push(egui::Shape::rect_stroke(
+                    pop_rect,
+                    corners,
+                    card_stroke,
+                    egui::StrokeKind::Inside,
+                ));
+            }
+            ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+        });
+
+    ctx.data_mut(|d| d.insert_temp(sel_id, sel_state));
+
+    if pass > opened_pass && ctx.input(|i| i.pointer.any_pressed()) {
+        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+            if !area_resp.response.rect.contains(pos)
+                && !trigger.contains(pos)
+                && !crate::shell::toasts::point_in_toast(ctx, pos)
+            {
+                close_popover(ctx);
+            }
+        }
+    }
+}
+
+fn paint_section_header(
+    ui: &mut Ui, ds: &DesktopDs, inner_w: f32, title: &str, right_summary: &str,
+) {
+    let (hdr_rect, _) = ui.allocate_exact_size(vec2(inner_w, 20.0), Sense::hover());
+    let cy = hdr_rect.center().y;
+    let (t_sh, t_m) = prepare_custom(
+        ui.ctx(),
+        title,
+        TextRole::Kicker.size(),
+        TextRole::Kicker.line_height(),
+        Weight::Strong,
+        ds.cs.neutral.text_low(),
+        inner_w * 0.65,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), t_sh, t_m, hdr_rect.left(), cy + t_m.ascender_h * 0.5);
+
+    let (s_sh, s_m) = prepare_custom(
+        ui.ctx(),
+        right_summary,
+        11.5,
+        15.0,
+        Weight::Regular,
+        ds.cs.muted_text,
+        inner_w * 0.4,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        s_sh,
+        s_m,
+        hdr_rect.right() - s_m.box_rect.width(),
+        cy + s_m.ascender_h * 0.5,
+    );
+}
+
+fn paint_quiet_empty_line(ui: &mut Ui, ds: &DesktopDs, inner_w: f32, msg: &str) {
+    let (er, _) = ui.allocate_exact_size(vec2(inner_w, 30.0), Sense::hover());
+    let (esh, em) = prepare_custom(
+        ui.ctx(),
+        msg,
+        12.5,
+        16.0,
+        Weight::Regular,
+        ds.cs.neutral.text_low(),
+        inner_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), esh, em, er.left(), er.center().y + em.ascender_h * 0.5);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_thread_referenced_row(
+    ui: &mut Ui, ds: &DesktopDs, doc_id: Uuid, idx: usize,
+    cand: &lb_thread::ArtifactCandidate, selected: &mut HashSet<PathBuf>, inner_w: f32,
+) {
+    let selectable = is_thread_candidate_selectable(cand);
+    let is_checked = selectable && selected.contains(&cand.local_path);
+    let (rect, _) = ui.allocate_exact_size(vec2(inner_w, THREAD_REF_ROW_H), Sense::hover());
+    let hovered = selectable
+        && ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), ds.cs.neutral.ui_bg_hover());
+    }
+
+    let cy = rect.center().y;
+    let pad_x = 6.0;
+    let cb_rect = Rect::from_center_size(pos2(rect.left() + pad_x + 10.0, cy), vec2(20.0, 26.0));
+    let mut ctl = ds.ctl();
+    ctl.disabled = !selectable;
+    let cb_state = if is_checked { CheckState::Checked } else { CheckState::Unchecked };
+    let (cb_clicked, _) = place_at(
+        ui,
+        cb_rect,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            checkbox(
+                ui,
+                &ctl,
+                ui.make_persistent_id(("thread_ref_cb", doc_id, idx)),
+                cb_state,
+                "",
+            )
+        },
+    );
+
+    // Semantic DS status badge(s) on the right.
+    let badges = thread_candidate_badges(cand);
+    let mut rx = rect.right() - pad_x;
+    for badge_kind in badges.iter().rev() {
+        let b = Badge::new(badge_kind.label())
+            .tone(badge_kind.tone())
+            .style(ds.feedback);
+        let bw = b.measure_width(ui, &ds.cs);
+        let bh = Badge::height();
+        let br = Rect::from_center_size(pos2(rx - bw * 0.5, cy), vec2(bw, bh));
+        let _ = place_at(
+            ui,
+            br,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| b.show(ui, &ds.cs, ds.el()),
+        );
+        rx = br.left() - 6.0;
+    }
+
+    // Two-line file path & size metadata in the middle.
+    let text_left = cb_rect.right() + 6.0;
+    let text_w = (rx - text_left).max(40.0);
+    let display_name = cand
+        .rel_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            cand.local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| cand.local_path.display().to_string())
+        });
+    let name_ink = if selectable { ds.cs.neutral.text_high() } else { ds.cs.muted_text };
+    let (nsh, nm) = prepare_custom(
+        ui.ctx(),
+        &display_name,
+        12.5,
+        16.0,
+        Weight::Strong,
+        name_ink,
+        text_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        nsh,
+        nm,
+        text_left,
+        rect.top() + 7.0 + nm.first_baseline_offset,
+    );
+
+    let sub = match cand.size_bytes {
+        Some(bytes) => format!(
+            "{} · {}",
+            format_bytes(bytes),
+            attachment_kind_label(&display_name)
+        ),
+        None => "File not found on this device".to_string(),
+    };
+    let (ssh, sm) = prepare_custom(
+        ui.ctx(),
+        &sub,
+        11.5,
+        14.0,
+        Weight::Regular,
+        ds.cs.neutral.text_low(),
+        text_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        ssh,
+        sm,
+        text_left,
+        rect.top() + 25.0 + sm.first_baseline_offset,
+    );
+
+    let body_rect = Rect::from_min_max(pos2(text_left, rect.top()), pos2(rect.right(), rect.bottom()));
+    let body_resp = ui.interact(
+        body_rect,
+        ui.scope_id().with(("thread_ref_row", doc_id, idx)),
+        if selectable { Sense::click() } else { Sense::hover() },
+    );
+    if selectable && body_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let full_path = cand.local_path.display().to_string();
+    ds::show_tooltip(ui.ctx(), ds, &body_resp, &full_path, None);
+
+    if selectable
+        && (cb_clicked || body_resp.clicked())
+        && !selected.remove(&cand.local_path)
+    {
+        selected.insert(cand.local_path.clone());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1976,5 +3057,87 @@ mod tests {
             pill_rect.bottom(),
             standard_footer_top
         );
+    }
+
+    #[test]
+    fn thread_object_bar_always_shows_attachments_pill_while_markdown_hides_at_zero() {
+        // Markdown: zero chrome when 0 and closed; count pill when > 0; PopoverOnly when opened via ⌘K.
+        assert_eq!(resolve_object_bar_pill_mode(false, 0, 0, false), AttachmentPillMode::Hidden);
+        assert_eq!(resolve_object_bar_pill_mode(false, 0, 0, true), AttachmentPillMode::PopoverOnly);
+        assert_eq!(resolve_object_bar_pill_mode(false, 3, 0, false), AttachmentPillMode::Count(3));
+
+        // Thread: ALWAYS visible in the Object Bar!
+        assert_eq!(resolve_object_bar_pill_mode(true, 0, 0, false), AttachmentPillMode::IconOnly);
+        assert_eq!(resolve_object_bar_pill_mode(true, 0, 2, false), AttachmentPillMode::Count(2));
+        assert_eq!(resolve_object_bar_pill_mode(true, 4, 2, false), AttachmentPillMode::Count(4));
+    }
+
+    #[test]
+    fn thread_attachments_popover_partitions_attached_and_referenced_sections_cleanly() {
+        let a1 = Uuid::new_v4();
+        let a2 = Uuid::new_v4();
+        let archived_id = Uuid::new_v4();
+        let turn = Uuid::new_v4();
+
+        let mk_cand = |path: &str,
+                       is_embed: bool,
+                       already_imported: bool,
+                       updated: bool,
+                       conflict: bool,
+                       size_bytes: Option<u64>| lb_thread::ArtifactCandidate {
+            local_path: PathBuf::from(path),
+            rel_path: Some(path.trim_start_matches("/tmp/").to_string()),
+            turn,
+            is_embed,
+            size_bytes,
+            is_git_tracked: false,
+            already_imported,
+            updated_since_import: updated,
+            existing_file_id: already_imported.then_some(a2),
+            recorded_sha256: already_imported.then_some("deadbeef".into()),
+            vault_conflict: conflict,
+        };
+
+        let folder_files = vec![
+            (a1, "diagram.png".to_string(), 4096),
+            (archived_id, "deleted.png".to_string(), 1024),
+        ];
+        // `a1` appears in both folder and Body::Artifact -> must deduplicate cleanly.
+        let artifact_vault_files = vec![
+            (a1, "diagram.png".to_string(), 4096),
+            (a2, "report.pdf".to_string(), 8192),
+        ];
+        let mut local_archived = BTreeSet::new();
+        local_archived.insert(archived_id);
+
+        let candidates = vec![
+            // Up-to-date imported file -> belongs ONLY in Section 1, omitted from Section 2.
+            mk_cand("/tmp/diagram.png", true, true, false, false, Some(4096)),
+            // New inline embed -> Section 2 with Embed badge.
+            mk_cand("/tmp/chart.png", true, false, false, false, Some(2048)),
+            // Updated on disk since import -> Section 2 with Updated badge.
+            mk_cand("/tmp/report.pdf", false, true, true, false, Some(9000)),
+            // Vault conflict -> Section 2 with Conflict (creates copy) badge.
+            mk_cand("/tmp/notes.md", false, true, true, true, Some(512)),
+        ];
+
+        let (attached, referenced) = partition_thread_sections(
+            folder_files,
+            artifact_vault_files,
+            &local_archived,
+            candidates,
+        );
+
+        assert_eq!(attached.len(), 2);
+        assert_eq!(attached[0].0, a1);
+        assert_eq!(attached[1].0, a2);
+        assert!(!attached.iter().any(|(id, _, _)| *id == archived_id));
+
+        assert_eq!(referenced.len(), 3);
+        assert_eq!(thread_candidate_badges(&referenced[0]), vec![ThreadRefBadge::Embed]);
+        assert_eq!(thread_candidate_badges(&referenced[1]), vec![ThreadRefBadge::Updated]);
+        assert_eq!(thread_candidate_badges(&referenced[2]), vec![ThreadRefBadge::Conflict]);
+        assert_eq!(ThreadRefBadge::Conflict.label(), "Conflict (creates copy)");
+        assert!(referenced.iter().all(is_thread_candidate_selectable));
     }
 }

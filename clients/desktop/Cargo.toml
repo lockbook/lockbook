@@ -22,7 +22,9 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 lb = { package = "lb-rs", path = "../../libs/lb/lb-rs", default-features = false }
 lb-chat = { path = "../../libs/lb/lb-chat" }
+lb-thread = { path = "../../libs/lb/lb-thread" }
 log = "0.4"
+tokio = { version = "1.0", features = ["rt", "rt-multi-thread"] }
 tracing = "0.1"
 rfd = { version = "0.15.4", default-features = false, features = ["xdg-portal", "async-std"] }
 resvg = "0.47.0"
