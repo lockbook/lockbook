@@ -466,6 +466,7 @@ impl Sandbox {
         .map_err(classify_js_error)?;
 
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(u64, u64, ToolOutcome)>();
+        let mut tasks = tokio::task::JoinSet::new();
         let mut in_flight: HashMap<u64, InFlightOp> = HashMap::new();
         let mut sub_calls: Vec<SubCall> = Vec::new();
         let mut needs_access: Vec<Wanted> = Vec::new();
@@ -495,8 +496,9 @@ impl Sandbox {
                     // Enforce Lockbook's Scope / approval boundary before executing.
                     if let Some(wanted) = tools.wants(&item.call) {
                         let msg = format!(
-                            "Permission denied: {} (request_access required)",
-                            wanted.asks
+                            "Permission denied: {} ({})",
+                            wanted.asks,
+                            wanted.unanswered()
                         );
                         needs_access.push(wanted);
                         sub_calls.push(SubCall {
@@ -525,7 +527,7 @@ impl Sandbox {
                                 resolvers: item.resolvers,
                             },
                         );
-                        tokio::spawn(async move {
+                        tasks.spawn(async move {
                             let started = Instant::now();
                             let outcome = fut.await;
                             let elapsed_us = started.elapsed().as_micros() as u64;
@@ -644,6 +646,7 @@ impl Sandbox {
                     settle_op(op, outcome, elapsed_us, true, &mut sub_calls, &mut context)?;
                 }
             }
+            while tasks.try_join_next().is_some() {}
         }
     }
 }

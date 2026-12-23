@@ -6,7 +6,6 @@
 //! through commands and watches it through events.
 
 pub mod chatgpt;
-#[cfg(feature = "codemode")]
 pub mod codemode;
 mod context;
 mod driver;
@@ -21,7 +20,7 @@ pub mod wire;
 #[cfg(test)]
 mod mock;
 
-pub use driver::{HARNESS, host};
+pub use driver::{HARNESS, HostOptions, host, host_with_options};
 pub use models::ModelInfo;
 pub use provider::Provider;
 pub use tools::{ToolFuture, ToolOutcome, Tools, shown};

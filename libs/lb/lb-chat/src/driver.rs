@@ -6,6 +6,8 @@
 //! store and the tools may block freely.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lb_rs::Uuid;
@@ -17,6 +19,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+use crate::codemode;
 use crate::context::{self, truncate};
 use crate::provider::Provider;
 use crate::store::{LbStore, Store};
@@ -33,12 +36,46 @@ pub const TOOL_RESULT_CAP: usize = 16 * 1024;
 const REPEATED: &str = "you have made this call twice already and it answered the same; \
     do something else or answer the user";
 
+/// Tools replaced by `run_script` when TypeScript Code Mode is enabled.
+const CODE_MODE_REPLACED_TOOLS: &[&str] = &["list", "read", "search", "create", "edit"];
+
+/// Appended to the system prompt when TypeScript Code Mode is enabled.
+const CODE_MODE_PROMPT: &str = "\n\nTypeScript Code Mode is enabled: instead of individual list, \
+    read, search, create, and edit tools, call `run_script` with an async TypeScript body using \
+    the `lb` vault SDK (`lb.list`, `lb.read`, `lb.search`, `lb.create`, `lb.edit`). Combine \
+    multi-step reads, filtering, and edits into a single script, use `await Promise.all(...)` \
+    for parallel reads, and `return` the final value. Call `request_access` directly if a script \
+    reports permission denied; `move` and `delete` remain direct tools.";
+
 type Commands = UnboundedReceiver<Command>;
 type Ended = (Outcome, Option<String>);
 
+/// Runtime options for [`host_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct HostOptions {
+    /// When `true`, replaces individual vault tools (`list`, `read`, `search`,
+    /// `create`, `edit`) with the sandboxed `run_script` TypeScript tool runner.
+    /// Read on each completion round so toggling takes effect on the next turn
+    /// without restarting an idle host.
+    pub code_mode: Arc<AtomicBool>,
+}
+
+impl HostOptions {
+    pub fn with_code_mode(code_mode: Arc<AtomicBool>) -> Self {
+        Self { code_mode }
+    }
+}
+
 pub fn host(
     lb: &Lb, thread: Uuid, device: &str, tools: Box<dyn Tools + '_>, commands: Commands,
-    mut on_event: impl FnMut(Event),
+    on_event: impl FnMut(Event),
+) -> Result<(), String> {
+    host_with_options(lb, thread, device, tools, commands, HostOptions::default(), on_event)
+}
+
+pub fn host_with_options(
+    lb: &Lb, thread: Uuid, device: &str, tools: Box<dyn Tools + '_>, commands: Commands,
+    options: HostOptions, mut on_event: impl FnMut(Event),
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -67,6 +104,7 @@ pub fn host(
         working_dir: normalize(&format!("{folder}/")),
         provider: Box::new(|model, effort| Provider::resolve(lb, model, effort)),
         hold: HOLD,
+        code_mode: options.code_mode,
     };
     let store = LbStore::new(lb.clone(), thread, &rt);
     let mut worker = Worker::new(&rt, Box::new(store), tools, config, &mut on_event);
@@ -85,6 +123,7 @@ pub struct Config<'a> {
     pub working_dir: String,
     pub provider: Box<Resolve<'a>>,
     pub hold: Duration,
+    pub code_mode: Arc<AtomicBool>,
 }
 
 struct Worker<'a> {
@@ -480,8 +519,10 @@ impl<'a> Worker<'a> {
 
                 let is_web_fetch = self.web.is_some() && call.name == fetch::NAME;
                 let is_web_search = self.web.is_some() && call.name == search::NAME;
+                let is_run_script = call.name == codemode::TOOL_NAME;
                 let is_custom_concurrent = !is_web_fetch
                     && !is_web_search
+                    && !is_run_script
                     && self.tools.is_concurrent_safe(call)
                     && self.tools.wants(call).is_none();
 
@@ -547,7 +588,13 @@ impl<'a> Worker<'a> {
             if batch.is_empty() {
                 let call = &calls[idx];
                 idx += 1;
-                let (text, ok) = match self.run_call(call, commands)? {
+                let Some(outcome) = self.run_call(call, commands)? else {
+                    if let Some(outcome) = self.cut {
+                        return Ok(Some((outcome, None)));
+                    }
+                    continue;
+                };
+                let (text, ok) = match outcome {
                     ToolOutcome::Done { text, ok } => (text, ok),
                     ToolOutcome::Abort { text } => {
                         return Ok(Some(failed(format!("stopped: {text}"))));
@@ -626,22 +673,115 @@ impl<'a> Worker<'a> {
         Ok(None)
     }
 
-    fn run_call(&mut self, call: &Call, commands: &mut Commands) -> Result<ToolOutcome, String> {
+    fn code_mode(&self) -> bool {
+        self.config.code_mode.load(Ordering::Relaxed)
+    }
+
+    fn run_call(
+        &mut self, call: &Call, commands: &mut Commands,
+    ) -> Result<Option<ToolOutcome>, String> {
         let at = match self.made.begin(call) {
             Ok(at) => at,
-            Err(refused) => return Ok(refused),
+            Err(refused) => return Ok(Some(refused)),
         };
-        let outcome = match (self.web, self.tools.wants(call)) {
-            (Some(most), _) if call.name == fetch::NAME => self.fetch(call, most)?,
-            (Some(_), _) if call.name == search::NAME => {
-                let query = call.args["query"].as_str().unwrap_or_default();
-                self.rt.block_on(search::search(&self.client, query))
+        let outcome = if call.name == codemode::TOOL_NAME {
+            match self.run_script(call, commands)? {
+                Some(outcome) => outcome,
+                None => return Ok(None),
             }
-            (_, Some(wanted)) => self.allowed(call, &wanted, commands)?,
-            (_, None) => self.tools.call(call),
+        } else {
+            match (self.web, self.tools.wants(call)) {
+                (Some(most), _) if call.name == fetch::NAME => self.fetch(call, most)?,
+                (Some(_), _) if call.name == search::NAME => {
+                    let query = call.args["query"].as_str().unwrap_or_default();
+                    self.rt.block_on(search::search(&self.client, query))
+                }
+                (_, Some(wanted)) => self.allowed(call, &wanted, commands)?,
+                (_, None) => self.tools.call(call),
+            }
         };
         self.made.end(at, &outcome);
-        Ok(outcome)
+        Ok(Some(outcome))
+    }
+
+    /// Executes a `run_script` TypeScript sandbox call as a sequential barrier,
+    /// racing against `commands.recv()` so Stop / Close / SendNow cancels an
+    /// in-flight script immediately.
+    fn run_script(
+        &mut self, call: &Call, commands: &mut Commands,
+    ) -> Result<Option<ToolOutcome>, String> {
+        let Some(code) = call.args.get("code").and_then(Value::as_str) else {
+            return Ok(Some(ToolOutcome::err("run_script requires a `code` string argument")));
+        };
+        let sandbox = codemode::Sandbox::default();
+        let tools = self.tools.as_mut();
+        let rt = self.rt;
+        let mut has_queued = !self.queue.is_empty();
+        let mut pending_commands: Vec<Command> = Vec::new();
+        let mut disconnected = false;
+
+        let result = rt.block_on(async {
+            let mut script = std::pin::pin!(sandbox.run_async(tools, code));
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut script => break Some(res),
+                    cmd = commands.recv() => match cmd {
+                        Some(cmd @ (Command::Stop | Command::Close)) => {
+                            pending_commands.push(cmd);
+                            break None;
+                        }
+                        Some(Command::SendNow) if has_queued => {
+                            pending_commands.push(Command::SendNow);
+                            break None;
+                        }
+                        Some(other) => {
+                            if matches!(other, Command::Send { .. }) {
+                                has_queued = true;
+                            }
+                            pending_commands.push(other);
+                        }
+                        None => {
+                            disconnected = true;
+                            break None;
+                        }
+                    }
+                }
+            }
+        });
+
+        for cmd in pending_commands {
+            self.heed(cmd)?;
+        }
+        if disconnected {
+            self.close()?;
+        }
+
+        let Some(result) = result else {
+            return Ok(None);
+        };
+
+        let outcome = match result {
+            Ok(report) => {
+                let mut payload = json!({
+                    "value": report.value,
+                    "logs": report.logs,
+                    "stats": report.stats,
+                });
+                if !report.needs_access.is_empty() {
+                    let hints: Vec<String> = report
+                        .needs_access
+                        .iter()
+                        .map(Wanted::unanswered)
+                        .collect();
+                    payload["needs_access"] = json!(hints);
+                }
+                ToolOutcome::ok(payload.to_string())
+            }
+            Err(codemode::ScriptError::Aborted(text)) => ToolOutcome::Abort { text },
+            Err(err) => ToolOutcome::err(err.to_string()),
+        };
+        Ok(Some(outcome))
     }
 
     fn fetch(&mut self, call: &Call, most: usize) -> Result<ToolOutcome, String> {
@@ -714,8 +854,13 @@ impl<'a> Worker<'a> {
         self.tools.prepare(dir);
         let instructions = self.tools.instructions(dir);
         let thread = self.tools.thread();
-        let system = context::system_prompt(dir, thread.as_deref(), &instructions);
+        let mut system = context::system_prompt(dir, thread.as_deref(), &instructions);
         let mut tools = self.tools.schemas();
+        if self.code_mode() {
+            tools.retain(|s| !CODE_MODE_REPLACED_TOOLS.contains(&s.name.as_str()));
+            tools.push(codemode::tool_schema());
+            system.push_str(CODE_MODE_PROMPT);
+        }
         if self.web.is_some() {
             tools.push(fetch::schema());
             // OpenAI Responses provides its own server-side `web_search` tool
@@ -784,7 +929,11 @@ impl<'a> Worker<'a> {
                         echo: Value::Null,
                     };
                     self.item(turn, item)?;
-                    let (text, ok) = match self.run_call(&call, commands)? {
+                    let Some(outcome) = self.run_call(&call, commands)? else {
+                        let outcome = self.cut.unwrap_or(Outcome::Stopped);
+                        return Ok((heard, Err((outcome, None))));
+                    };
+                    let (text, ok) = match outcome {
                         ToolOutcome::Done { text, ok } => (text, ok),
                         ToolOutcome::Abort { text } => {
                             return Ok((heard, Err(failed(format!("stopped: {text}")))));
@@ -928,12 +1077,19 @@ mod tests {
     fn hosted_on(
         store: MemStore, tools: impl Tools + Send + 'static, provider: Provider,
     ) -> Hosted {
+        hosted_with_code_mode(store, tools, provider, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn hosted_with_code_mode(
+        store: MemStore, tools: impl Tools + Send + 'static, provider: Provider,
+        code_mode: Arc<AtomicBool>,
+    ) -> Hosted {
         let (commands, asked) = unbounded_channel();
         let (said, events) = channel();
         let kept = store.clone();
         let host = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+                .worker_threads(2)
                 .enable_all()
                 .build()
                 .unwrap();
@@ -943,6 +1099,7 @@ mod tests {
                 working_dir: "/".into(),
                 provider: Box::new(move |_, _| Ok(provider.clone())),
                 hold: Duration::from_millis(300),
+                code_mode,
             };
             let mut on_event = |event| {
                 let _ = said.send(event);
@@ -1749,5 +1906,374 @@ mod tests {
         let hosted2 = hosted_on(store2, Shelf(0), Provider::at("http://unused", "m"));
         hosted2.send("hello");
         assert!(hosted2.host.join().unwrap().is_err());
+    }
+
+    struct VaultTools {
+        notes: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+        read_delay: Duration,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        allowed_prefix: String,
+    }
+
+    impl VaultTools {
+        fn new(notes: &[(&str, &str)], read_delay: Duration) -> Self {
+            let map = notes
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            Self {
+                notes: Arc::new(Mutex::new(map)),
+                read_delay,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                max_in_flight: Arc::new(AtomicUsize::new(0)),
+                allowed_prefix: "/".into(),
+            }
+        }
+
+        fn with_scope(mut self, prefix: &str) -> Self {
+            self.allowed_prefix = prefix.into();
+            self
+        }
+
+        fn exec(
+            notes: &Mutex<std::collections::BTreeMap<String, String>>, call: &Call,
+        ) -> ToolOutcome {
+            match call.name.as_str() {
+                "list" => {
+                    let map = notes.lock().unwrap();
+                    let names: Vec<String> = map
+                        .keys()
+                        .map(|p| p.trim_start_matches('/').to_string())
+                        .collect();
+                    ToolOutcome::ok(names.join("\n"))
+                }
+                "read" => {
+                    let path = call.args["path"].as_str().unwrap_or("");
+                    if path.contains("/.agent/") {
+                        return ToolOutcome::Abort { text: format!("walled dotfile: {path}") };
+                    }
+                    match notes.lock().unwrap().get(path) {
+                        Some(body) => ToolOutcome::ok(body.clone()),
+                        None => ToolOutcome::err(format!("missing {path}")),
+                    }
+                }
+                "search" => {
+                    let q = call.args["query"].as_str().unwrap_or("");
+                    let map = notes.lock().unwrap();
+                    let hits: Vec<String> = map
+                        .iter()
+                        .filter(|(_, body)| body.contains(q))
+                        .map(|(path, body)| format!("{path}\n  {body}"))
+                        .collect();
+                    ToolOutcome::ok(hits.join("\n"))
+                }
+                "create" => {
+                    let path = call.args["path"].as_str().unwrap_or("").to_string();
+                    let text = call.args["text"].as_str().unwrap_or("").to_string();
+                    notes.lock().unwrap().insert(path.clone(), text);
+                    ToolOutcome::ok(format!("created {path}"))
+                }
+                "edit" => {
+                    let path = call.args["path"].as_str().unwrap_or("");
+                    let old = call.args["old"].as_str().unwrap_or("");
+                    let new = call.args["new"].as_str().unwrap_or("");
+                    let mut map = notes.lock().unwrap();
+                    if let Some(body) = map.get_mut(path) {
+                        *body = body.replacen(old, new, 1);
+                        ToolOutcome::ok(format!("edited {path}"))
+                    } else {
+                        ToolOutcome::err("missing")
+                    }
+                }
+                _ => ToolOutcome::ok("ok"),
+            }
+        }
+    }
+
+    impl Tools for VaultTools {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            ["search", "read", "list", "edit", "create", "move", "delete", "request_access"]
+                .iter()
+                .map(|name| ToolSchema {
+                    name: (*name).into(),
+                    description: (*name).into(),
+                    parameters: json!({"type": "object", "properties": {}}),
+                })
+                .collect()
+        }
+
+        fn is_concurrent_safe(&self, call: &Call) -> bool {
+            matches!(call.name.as_str(), "read" | "list" | "search")
+        }
+
+        fn call_async(&mut self, call: &Call) -> Option<ToolFuture> {
+            if !self.is_concurrent_safe(call) {
+                return None;
+            }
+            let notes = self.notes.clone();
+            let call = call.clone();
+            let delay = self.read_delay;
+            let in_flight = self.in_flight.clone();
+            let max_in_flight = self.max_in_flight.clone();
+            Some(Box::pin(async move {
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let out = Self::exec(&notes, &call);
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                out
+            }))
+        }
+
+        fn call(&mut self, call: &Call) -> ToolOutcome {
+            Self::exec(&self.notes, call)
+        }
+
+        fn wants(&mut self, call: &Call) -> Option<Wanted> {
+            let path = call.args["path"].as_str()?;
+            if path.starts_with(&self.allowed_prefix) || path.contains("/.agent/") {
+                return None;
+            }
+            Some(Wanted {
+                asks: format!("{} {path}", call.name),
+                grants: vec![Access { path: path.into(), write: false }],
+                folders: vec![Access { path: "/".into(), write: false }],
+            })
+        }
+    }
+
+    fn advertised_tool_names(request: &Value) -> Vec<String> {
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn code_mode_off_advertises_classic_vault_tools_without_run_script() {
+        let (url, bodies) = mock::serve(vec![sse_text("hi")]);
+        let code_mode = Arc::new(AtomicBool::new(false));
+        let hosted = hosted_with_code_mode(
+            MemStore::default(),
+            VaultTools::new(&[("/a.md", "alpha")], Duration::ZERO),
+            Provider::at(&url, "m"),
+            code_mode,
+        );
+        hosted.send("hello");
+        let _ = hosted.settle();
+
+        let reqs = sent(&bodies);
+        let names = advertised_tool_names(&reqs[0]);
+        for expected in ["search", "read", "list", "edit", "create", "move", "delete", "request_access"] {
+            assert!(names.contains(&expected.to_string()), "missing {expected} in {names:?}");
+        }
+        assert!(!names.contains(&codemode::TOOL_NAME.to_string()), "unexpected run_script: {names:?}");
+        assert!(!reqs[0]["system"].as_str().unwrap().contains("TypeScript Code Mode"));
+    }
+
+    #[test]
+    fn code_mode_on_replaces_vault_tools_and_executes_promise_all_script() {
+        let script = r#"
+            const vals: string[] = await Promise.all([
+                lb.read("/a.md"),
+                lb.read("/b.md"),
+                lb.read("/c.md"),
+            ]);
+            const nums: number[] = vals.map((s) => Number(s.trim()));
+            const sum = nums.reduce((a, b) => a + b, 0);
+            await lb.create("/sum.md", `total=${sum}`);
+            return { sum, count: nums.length };
+        "#;
+        let call_args = json!({ "code": script }).to_string();
+        let (url, bodies) = mock::serve(vec![
+            sse_call(codemode::TOOL_NAME, &call_args),
+            sse_text("Total is 60."),
+        ]);
+        let tools = VaultTools::new(
+            &[("/a.md", "10"), ("/b.md", "20"), ("/c.md", "30")],
+            Duration::from_millis(30),
+        );
+        let notes = tools.notes.clone();
+        let max_in_flight = tools.max_in_flight.clone();
+        let code_mode = Arc::new(AtomicBool::new(true));
+
+        let hosted = hosted_with_code_mode(
+            MemStore::default(),
+            tools,
+            Provider::at(&url, "m"),
+            code_mode,
+        );
+        hosted.send("sum all notes");
+        let (thread, _) = hosted.settle();
+
+        let reqs = sent(&bodies);
+        assert_eq!(reqs.len(), 2);
+        let names = advertised_tool_names(&reqs[0]);
+        for removed in ["list", "read", "search", "create", "edit"] {
+            assert!(!names.contains(&removed.to_string()), "{removed} should be filtered out: {names:?}");
+        }
+        for kept in [codemode::TOOL_NAME, "move", "delete", "request_access"] {
+            assert!(names.contains(&kept.to_string()), "missing {kept} in {names:?}");
+        }
+        assert!(reqs[0]["system"].as_str().unwrap().contains("TypeScript Code Mode"));
+
+        // Also verify web_fetch & web_search remain advertised alongside run_script when web tools are active.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut on_event = |_| {};
+        let provider = Provider::at(&url, "m");
+        let config = Config {
+            user: "u".into(),
+            device: "d".into(),
+            working_dir: "/".into(),
+            provider: Box::new(|_, _| Err("unused".into())),
+            hold: Duration::from_millis(100),
+            code_mode: Arc::new(AtomicBool::new(true)),
+        };
+        let mut worker = Worker::new(
+            &rt,
+            Box::new(MemStore::default()),
+            Box::new(VaultTools::new(&[], Duration::ZERO)),
+            config,
+            &mut on_event,
+        );
+        worker.web = Some(TOOL_RESULT_CAP);
+        let req = worker.prepare(&provider).unwrap();
+        let web_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        for expected in [codemode::TOOL_NAME, "request_access", fetch::NAME, search::NAME] {
+            assert!(web_names.contains(&expected), "missing {expected} in {web_names:?}");
+        }
+        for removed in ["list", "read", "search", "create", "edit"] {
+            assert!(!web_names.contains(&removed), "{removed} should be removed in {web_names:?}");
+        }
+
+        assert_eq!(said(&thread), ["Total is 60."]);
+        assert_eq!(notes.lock().unwrap().get("/sum.md").map(String::as_str), Some("total=60"));
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected Promise.all reads to run concurrently, max_in_flight={}",
+            max_in_flight.load(Ordering::SeqCst)
+        );
+        let (res_text, ok) = results(&thread)[0];
+        assert!(ok, "{res_text}");
+        let res_json: Value = serde_json::from_str(res_text).unwrap();
+        assert_eq!(res_json["value"], json!({ "sum": 60, "count": 3 }));
+        assert_eq!(res_json["stats"]["tool_calls"], 4);
+    }
+
+    #[test]
+    fn flipping_code_mode_live_switches_next_turn_tools() {
+        let (url, bodies) = mock::serve(vec![sse_text("turn 1"), sse_text("turn 2"), sse_text("turn 3")]);
+        let code_mode = Arc::new(AtomicBool::new(false));
+        let hosted = hosted_with_code_mode(
+            MemStore::default(),
+            VaultTools::new(&[], Duration::ZERO),
+            Provider::at(&url, "m"),
+            code_mode.clone(),
+        );
+
+        hosted.send("classic turn");
+        hosted.ended();
+
+        code_mode.store(true, Ordering::Relaxed);
+        hosted.send("code mode turn");
+        hosted.ended();
+
+        code_mode.store(false, Ordering::Relaxed);
+        hosted.send("back to classic");
+        hosted.ended();
+
+        let _ = hosted.settle();
+        let reqs = sent(&bodies);
+        assert_eq!(reqs.len(), 3);
+
+        let t0 = advertised_tool_names(&reqs[0]);
+        let t1 = advertised_tool_names(&reqs[1]);
+        let t2 = advertised_tool_names(&reqs[2]);
+
+        assert!(t0.contains(&"read".to_string()) && !t0.contains(&"run_script".to_string()));
+        assert!(!t1.contains(&"read".to_string()) && t1.contains(&"run_script".to_string()));
+        assert!(t2.contains(&"read".to_string()) && !t2.contains(&"run_script".to_string()));
+    }
+
+    #[test]
+    fn stop_cancels_in_flight_run_script_promptly() {
+        let script = r#"return await Promise.all([lb.read("/a.md"), lb.read("/b.md")]);"#;
+        let call_args = json!({ "code": script }).to_string();
+        let (url, bodies) = mock::serve(vec![
+            sse_call(codemode::TOOL_NAME, &call_args),
+            sse_text("never"),
+        ]);
+        let code_mode = Arc::new(AtomicBool::new(true));
+        let hosted = hosted_with_code_mode(
+            MemStore::default(),
+            VaultTools::new(&[("/a.md", "1"), ("/b.md", "2")], Duration::from_secs(5)),
+            Provider::at(&url, "m"),
+            code_mode,
+        );
+        hosted.send("slow script");
+        hosted.until(|ev| {
+            matches!(
+                ev,
+                Event::Line(Line { body: Body::Item { item: Item::Call { .. }, .. }, .. })
+            )
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let stopped_at = std::time::Instant::now();
+        hosted.tell(Command::Stop);
+        hosted.ended();
+        let elapsed = stopped_at.elapsed();
+
+        let (thread, _) = hosted.settle();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Stop should cancel 5s run_script promptly, took {elapsed:?}"
+        );
+        assert_eq!(kinds(&thread).last(), Some(&"stopped"));
+        assert_eq!(bodies.try_iter().count(), 1, "model should not be called again after Stop");
+    }
+
+    #[test]
+    fn code_mode_aborts_on_walled_dotfile_and_surfaces_permission_hint() {
+        // 1. Out-of-scope note -> error with request_access hint so model can ask.
+        let denied_args =
+            json!({ "code": r#"return await lb.read("/private/secret.md");"# }).to_string();
+        let (url, _) = mock::serve(vec![
+            sse_call(codemode::TOOL_NAME, &denied_args),
+            sse_text("need access"),
+        ]);
+        let hosted = hosted_with_code_mode(
+            MemStore::default(),
+            VaultTools::new(&[("/private/secret.md", "shh")], Duration::ZERO).with_scope("/home/"),
+            Provider::at(&url, "m"),
+            Arc::new(AtomicBool::new(true)),
+        );
+        hosted.send("read secret");
+        let (thread, _) = hosted.settle();
+        let (text, ok) = results(&thread)[0];
+        assert!(!ok && text.contains("Permission denied") && text.contains("request_access"), "{text}");
+
+        // 2. Walled dotfile -> ToolOutcome::Abort ends the turn immediately.
+        let wall_args =
+            json!({ "code": r#"return await lb.read("/.agent/key.json");"# }).to_string();
+        let (url2, bodies2) = mock::serve(vec![
+            sse_call(codemode::TOOL_NAME, &wall_args),
+            sse_text("never"),
+        ]);
+        let hosted2 = hosted_with_code_mode(
+            MemStore::default(),
+            VaultTools::new(&[], Duration::ZERO),
+            Provider::at(&url2, "m"),
+            Arc::new(AtomicBool::new(true)),
+        );
+        hosted2.send("read wall");
+        let (thread2, _) = hosted2.settle();
+        assert_eq!(kinds(&thread2).last(), Some(&"failed"));
+        assert!(why(&thread2).contains("walled dotfile"), "{}", why(&thread2));
+        assert_eq!(bodies2.try_iter().count(), 1);
     }
 }
