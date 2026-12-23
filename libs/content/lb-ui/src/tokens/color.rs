@@ -409,9 +409,9 @@ impl NeutralPalette {
 pub struct HuePalette {
     /// Underlying monotonic 12-step ladder (`1` = subtle tint → `12` = foreground pole).
     pub scale: Scale12,
-    /// 1-based step index assigned to `solid` (for brand-guide visualization).
+    /// 1-based step index assigned to `solid` (for component-library visualization).
     pub solid_step: usize,
-    /// 1-based step index assigned to `ink` (for brand-guide visualization).
+    /// 1-based step index assigned to `ink` (for component-library visualization).
     pub ink_step: usize,
     // Tinted surfaces & controls (Steps 1–4)
     pub tint_bg: Color32,

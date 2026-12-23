@@ -1,4 +1,4 @@
-//! Lockbook Component Index (`brand-guide`).
+//! Lockbook Component Library (`component-library`).
 //!
 //! Modes:
 //! - Default: launches the native interactive winit + wgpu window.
@@ -21,7 +21,7 @@ use lb_ui::host::window::{self, WindowConfig};
 use lb_ui::registry::{ComponentId, export_graph};
 use lb_ui::tokens::Contrast;
 
-use crate::app::BrandGuideApp;
+use crate::app::ComponentLibraryApp;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,20 +33,26 @@ fn main() {
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--snapshot") {
-        let dir = args.get(pos + 1).map(String::as_str).unwrap_or("brand_guide_shots");
+        let dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("component_library_shots");
         run_snapshots(Path::new(dir));
         return;
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--record") {
-        let dir = args.get(pos + 1).map(String::as_str).unwrap_or("brand_guide_rec");
+        let dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("component_library_rec");
         run_recording(Path::new(dir));
         return;
     }
 
     window::run(
-        BrandGuideApp::default(),
-        WindowConfig { title: "Lockbook Component Index", width: 1380.0, height: 860.0 },
+        ComponentLibraryApp::default(),
+        WindowConfig { title: "Lockbook Component Library", width: 1380.0, height: 860.0 },
     );
 }
 
@@ -85,7 +91,7 @@ fn run_snapshots(out_dir: &Path) {
     ];
 
     for (name, selected, mode, contrast, hover_node) in shots {
-        let mut app = BrandGuideApp::default();
+        let mut app = ComponentLibraryApp::default();
         app.selected = selected;
         app.mode = mode;
         app.contrast = contrast;
@@ -121,7 +127,7 @@ fn run_recording(out_dir: &Path) {
     let mut host = HeadlessHost::new(4);
     let size = vec2(1280.0, 800.0);
     let ppp = 1.0;
-    let mut app = BrandGuideApp::default();
+    let mut app = ComponentLibraryApp::default();
     app.selected = None;
     let mut last_layout: Option<app::Layout> = None;
 

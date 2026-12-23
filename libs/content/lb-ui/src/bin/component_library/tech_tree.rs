@@ -428,6 +428,18 @@ pub enum NodeMiniature {
         trigger: ShapedText,
         item: ShapedText,
     },
+    Disclosure {
+        title: ShapedText,
+        meta: ShapedText,
+    },
+    Composer {
+        prompt: ShapedText,
+        pill: ShapedText,
+    },
+    ToolActivity {
+        header: ShapedText,
+        badge: ShapedText,
+    },
 }
 
 pub struct MapNodeLayout {
@@ -1033,6 +1045,53 @@ fn layout_node_miniature(state: &State, id: ComponentId, tile: Rect, z: f32, m: 
             );
             NodeMiniature::Picker { trigger, item }
         }
+        ComponentId::Disclosure => {
+            let title = shape_role_scaled(
+                m,
+                TextRole::Caption,
+                Some(Weight::Strong),
+                "4 tool calls",
+                (tile.width() - Space::S48.pts() * z).max(28.0),
+                1,
+                z,
+            );
+            let meta = shape_role_scaled(m, TextRole::Mono, Some(Weight::Regular), "4×", 24.0 * z, 1, z);
+            NodeMiniature::Disclosure { title, meta }
+        }
+        ComponentId::Composer => {
+            let prompt = shape_role_scaled(
+                m,
+                TextRole::Caption,
+                Some(Weight::Regular),
+                "Message…",
+                (tile.width() - Space::S32.pts() * z).max(28.0),
+                1,
+                z,
+            );
+            let pill = shape_role_scaled(
+                m,
+                TextRole::Caption,
+                Some(Weight::Strong),
+                "TS",
+                28.0 * z,
+                1,
+                z,
+            );
+            NodeMiniature::Composer { prompt, pill }
+        }
+        ComponentId::ToolActivity => {
+            let header = shape_role_scaled(
+                m,
+                TextRole::Caption,
+                Some(Weight::Strong),
+                "Parallel",
+                (tile.width() - Space::S48.pts() * z).max(28.0),
+                1,
+                z,
+            );
+            let badge = shape_role_scaled(m, TextRole::Mono, Some(Weight::Regular), "4×", 24.0 * z, 1, z);
+            NodeMiniature::ToolActivity { header, badge }
+        }
         _ => NodeMiniature::None,
     }
 }
@@ -1407,6 +1466,105 @@ fn paint_node_miniature(
                     Radii::pill(bar_h),
                     cs.accent().solid,
                 );
+            });
+        }
+        (ComponentId::Disclosure, NodeMiniature::Disclosure { title, meta }) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S8.pts() * z));
+            p.with_opacity(alpha, |p| {
+                let row_h = (16.0 * z).clamp(11.0, 20.0);
+                let row = Rect::from_min_size(inner.min, vec2(inner.width(), row_h));
+                p.rect_filled(row, (Radii::CHIP * z).max(3.0), cs.neutral.fill);
+                paint_icon_centered(
+                    p,
+                    pos2(row.left() + 7.0 * z, row.center().y),
+                    phosphor::CARET_DOWN,
+                    (9.0 * z).clamp(6.0, 12.0),
+                    IconVariant::Regular,
+                    Ink::Secondary.resolve(cs),
+                );
+                let ty = title.metrics.box_top_for_optical_center(row.center().y);
+                title.paint_at(p, pos2(row.left() + 14.0 * z, ty), Ink::Primary.resolve(cs));
+                let my = meta.metrics.box_top_for_optical_center(row.center().y);
+                meta.paint_at(p, pos2(row.right() - meta.width() - 5.0 * z, my), cs.accent().ink);
+                // Guide line + 2 indented skeleton lines
+                let gx = row.left() + 7.0 * z;
+                p.line_segment(
+                    [pos2(gx, row.bottom() + 3.0 * z), pos2(gx, inner.bottom() - 2.0 * z)],
+                    Stroke::new(1.0, cs.neutral.border),
+                );
+                for (i, frac) in [(0, 0.72_f32), (1, 0.52_f32)] {
+                    let ly = row.bottom() + (6.0 + i as f32 * 8.0) * z;
+                    let lh = (4.0 * z).clamp(2.5, 5.0);
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            pos2(gx + 8.0 * z, ly),
+                            vec2((inner.width() - 18.0 * z) * frac, lh),
+                        ),
+                        Radii::pill(lh),
+                        cs.neutral.border,
+                    );
+                }
+            });
+        }
+        (ComponentId::Composer, NodeMiniature::Composer { prompt, pill }) => {
+            let card = tile.shrink2(vec2(Space::S8.pts() * z, Space::S8.pts() * z));
+            let rad = (Radii::CHIP * z).max(4.0);
+            p.with_opacity(alpha, |p| {
+                paint_card(p, card, rad, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), false, cs);
+                prompt.paint_at(
+                    p,
+                    pos2(card.left() + 7.0 * z, card.top() + 5.0 * z),
+                    Ink::Tertiary.resolve(cs),
+                );
+                // Bottom toolbar row: pill on left, accent send square on right
+                let bar_y = card.bottom() - 15.0 * z;
+                let pill_h = (11.0 * z).clamp(8.0, 14.0);
+                let pill_w = (pill.width() + 10.0 * z).max(20.0 * z);
+                let pill_r = Rect::from_min_size(pos2(card.left() + 6.0 * z, bar_y), vec2(pill_w, pill_h));
+                p.rect_filled(pill_r, (3.0 * z).max(2.0), cs.accent().tint_fill);
+                pill.paint_centered(p, pill_r, cs.accent().ink);
+                let btn_s = pill_h;
+                let send_r = Rect::from_min_size(pos2(card.right() - btn_s - 5.0 * z, bar_y), vec2(btn_s, btn_s));
+                p.rect_filled(send_r, (3.0 * z).max(2.0), cs.accent().solid);
+            });
+        }
+        (ComponentId::ToolActivity, NodeMiniature::ToolActivity { header, badge }) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S8.pts() * z));
+            p.with_opacity(alpha, |p| {
+                let top_h = (13.0 * z).clamp(9.0, 16.0);
+                let ty = header.metrics.box_top_for_optical_center(inner.top() + top_h * 0.5);
+                header.paint_at(p, pos2(inner.left(), ty), Ink::Primary.resolve(cs));
+                let bw = (badge.width() + 8.0 * z).max(16.0 * z);
+                let br = Rect::from_min_size(pos2(inner.right() - bw, inner.top()), vec2(bw, top_h));
+                p.rect_filled(br, Radii::pill(top_h), cs.accent().tint_fill);
+                badge.paint_centered(p, br, cs.accent().ink);
+                // Accent parallel rail + 3 concurrent lane bars with status dots
+                let rail_top = inner.top() + top_h + 4.0 * z;
+                let rail_x = inner.left() + 3.0 * z;
+                p.line_segment(
+                    [pos2(rail_x, rail_top), pos2(rail_x, inner.bottom() - 2.0 * z)],
+                    Stroke::new((2.0 * z).clamp(1.5, 3.0), cs.accent().border_strong),
+                );
+                for (i, (done, frac)) in [(true, 0.72_f32), (false, 0.84), (false, 0.58)].into_iter().enumerate() {
+                    let ly = rail_top + (3.0 + i as f32 * 8.0) * z;
+                    let dot_r = (2.2 * z).clamp(1.5, 3.0);
+                    paint_status_dot(
+                        p,
+                        pos2(rail_x + 8.0 * z, ly + dot_r),
+                        dot_r,
+                        if done { status::Tone::Success } else { status::Tone::Accent },
+                        cs,
+                    );
+                    let bh = (4.0 * z).clamp(2.5, 5.0);
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            pos2(rail_x + 15.0 * z, ly + dot_r - bh * 0.5),
+                            vec2((inner.width() - 20.0 * z) * frac, bh),
+                        ),
+                        Radii::pill(bh),
+                        if done { cs.neutral.border } else { cs.accent().tint_fill },
+                    );
+                }
             });
         }
         _ => {}

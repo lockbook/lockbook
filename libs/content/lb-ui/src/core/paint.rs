@@ -4,7 +4,7 @@
 //! sampling (`valid_until`) ONLY — no painter, no input.
 //! `PaintCtx` exposes painting primitives and paint-time animation sampling
 //! (`valid_until`) ONLY — no input, no layout mutation — and tracks lightweight
-//! draw counts so the Brand Guide's X-Ray strip can show live frame telemetry.
+//! draw counts so the Component Library can inspect live frame telemetry.
 
 use std::cell::Cell;
 

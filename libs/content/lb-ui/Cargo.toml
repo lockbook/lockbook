@@ -8,8 +8,8 @@ name = "lb_ui"
 path = "src/lib.rs"
 
 [[bin]]
-name = "brand-guide"
-path = "src/bin/brand_guide/main.rs"
+name = "component-library"
+path = "src/bin/component_library/main.rs"
 
 [dependencies]
 egui = "0.37.0"

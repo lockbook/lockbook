@@ -48,7 +48,7 @@ impl Interact {
         }
     }
 
-    /// Construct a static preview state (for brand-guide state matrices).
+    /// Construct a static preview state (for component-library state matrices).
     pub const fn preview(hover: f32, press: f32) -> Self {
         Self {
             hovered: hover > 0.5,

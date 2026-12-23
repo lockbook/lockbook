@@ -24,7 +24,7 @@ pub struct WindowConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { title: "Lockbook Brand Guide", width: 1320.0, height: 860.0 }
+        Self { title: "Lockbook Component Library", width: 1320.0, height: 860.0 }
     }
 }
 

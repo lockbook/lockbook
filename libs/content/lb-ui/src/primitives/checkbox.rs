@@ -326,7 +326,7 @@ impl State {
         }
     }
 
-    /// Static preview snapshot (for brand-guide state matrices).
+    /// Static preview snapshot (for component-library state matrices).
     pub const fn preview(hover: f32, press: f32, show_focus_ring: bool) -> Self {
         Self {
             interact: Interact::preview(hover, press),

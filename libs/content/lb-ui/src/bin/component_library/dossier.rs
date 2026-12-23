@@ -11,7 +11,9 @@ use std::collections::VecDeque;
 use egui::{CursorIcon, Key, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use workspace_rs::style::phosphor;
 
+use lb_ui::compositions::{composer, tool_activity};
 use lb_ui::containers::{
+    disclosure,
     overlay::{dialog, option_list, popover, tooltip},
     picker, scroll,
 };
@@ -370,6 +372,98 @@ impl Default for PickerDemoState {
     }
 }
 
+pub struct DisclosureDemoState {
+    pub d_settled: disclosure::State,
+    pub d_settled_open: bool,
+    pub d_running: disclosure::State,
+    pub d_running_open: bool,
+    pub d_advanced: disclosure::State,
+    pub d_advanced_open: bool,
+    pub last_event: String,
+}
+
+impl Default for DisclosureDemoState {
+    fn default() -> Self {
+        Self {
+            d_settled: disclosure::State::new(),
+            d_settled_open: true,
+            d_running: disclosure::State::new(),
+            d_running_open: false,
+            d_advanced: disclosure::State::new(),
+            d_advanced_open: false,
+            last_event: "Click any header to expand or collapse".to_owned(),
+        }
+    }
+}
+
+pub struct ComposerDemoState {
+    pub state_seg: segmented::State,
+    /// 0 = Idle, 1 = Draft, 2 = Code, 3 = Running, 4 = Queue
+    pub state_idx: usize,
+    pub agent_seg: segmented::State,
+    /// 0 = Lockbook, 1 = Coding Harness
+    pub agent_idx: usize,
+    pub composer: composer::State,
+    pub selected_model: usize,
+    pub effort: usize,
+    pub ultrafast: bool,
+    pub ts_runner_on: bool,
+    pub web_search_on: bool,
+    pub auto_attach_on: bool,
+    pub selected_scope: usize,
+    pub show_attachments: bool,
+    pub restore_att_btn: button::State,
+    pub last_event: String,
+}
+
+impl Default for ComposerDemoState {
+    fn default() -> Self {
+        Self {
+            state_seg: segmented::State::new(),
+            state_idx: 1,
+            agent_seg: segmented::State::new(),
+            agent_idx: 0,
+            composer: composer::State::new(),
+            selected_model: 1,
+            effort: 2,
+            ultrafast: false,
+            ts_runner_on: true,
+            web_search_on: false,
+            auto_attach_on: true,
+            selected_scope: 1,
+            show_attachments: true,
+            restore_att_btn: button::State::new(),
+            last_event: "Click Tools, Model, or Permissions · switch states above".to_owned(),
+        }
+    }
+}
+
+pub struct ToolActivityDemoState {
+    pub scenario_seg: segmented::State,
+    /// 0 = In-Flight 4×, 1 = Settled, 2 = TS Script, 3 = Barrier
+    pub scenario_idx: usize,
+    pub activity: tool_activity::State,
+    /// How many of the 4 parallel lanes have already settled in scenario 0 (0..=4).
+    pub settled_lanes: usize,
+    pub step_btn: button::State,
+    pub reset_btn: button::State,
+    pub last_event: String,
+}
+
+impl Default for ToolActivityDemoState {
+    fn default() -> Self {
+        Self {
+            scenario_seg: segmented::State::new(),
+            scenario_idx: 0,
+            activity: tool_activity::State::expanded(),
+            settled_lanes: 1,
+            step_btn: button::State::new(),
+            reset_btn: button::State::new(),
+            last_event: "Parallel wave: 1 settled early, 3 still in flight".to_owned(),
+        }
+    }
+}
+
 pub struct State {
     pub scroll_y: f32,
     pub recipe_hovered: Option<ComponentId>,
@@ -424,6 +518,9 @@ pub struct State {
     pub scroll_demo: ScrollDemoState,
     pub overlay_demo: OverlayDemoState,
     pub picker_demo: PickerDemoState,
+    pub disclosure_demo: DisclosureDemoState,
+    pub composer_demo: ComposerDemoState,
+    pub tool_activity_demo: ToolActivityDemoState,
 
     pub event_log: VecDeque<String>,
 }
@@ -486,6 +583,9 @@ impl Default for State {
             scroll_demo: ScrollDemoState::default(),
             overlay_demo: OverlayDemoState::default(),
             picker_demo: PickerDemoState::default(),
+            disclosure_demo: DisclosureDemoState::default(),
+            composer_demo: ComposerDemoState::default(),
+            tool_activity_demo: ToolActivityDemoState::default(),
             event_log,
         }
     }
@@ -725,6 +825,39 @@ pub struct PickerSpecimenLayout {
     pub status_line: (ShapedText, Pos2),
 }
 
+pub struct DisclosureSpecimenLayout {
+    pub kicker: (ShapedText, Pos2),
+    pub d_settled: disclosure::Layout,
+    pub settled_lines: Vec<(ShapedText, Pos2)>,
+    pub d_running: disclosure::Layout,
+    pub running_line: Option<(ShapedText, Pos2)>,
+    pub d_advanced: disclosure::Layout,
+    pub advanced_line: Option<(ShapedText, Pos2)>,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct ComposerSpecimenLayout {
+    pub overlay_viewport: Rect,
+    pub mode_kicker: (ShapedText, Pos2),
+    pub state_seg: segmented::Layout,
+    pub agent_seg: segmented::Layout,
+    pub restore_att_btn: Option<(button::Props<'static>, button::Layout)>,
+    pub composer: composer::Layout,
+    pub breakdown_kicker: (ShapedText, Pos2),
+    pub breakdown_rows: Vec<(ShapedText, Pos2, ShapedText, Pos2)>,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct ToolActivitySpecimenLayout {
+    pub scenario_kicker: (ShapedText, Pos2),
+    pub scenario_seg: segmented::Layout,
+    pub step_btn: Option<(button::Props<'static>, button::Layout)>,
+    pub reset_btn: Option<(button::Props<'static>, button::Layout)>,
+    pub stage_card: Rect,
+    pub activity: tool_activity::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
 pub enum SpecimenLayout {
     Button(Box<ButtonSpecimenLayout>),
     Checkbox(Box<CheckboxSpecimenLayout>),
@@ -734,6 +867,9 @@ pub enum SpecimenLayout {
     ScrollView(Box<ScrollViewSpecimenLayout>),
     Overlay(Box<OverlaySpecimenLayout>),
     Picker(Box<PickerSpecimenLayout>),
+    Disclosure(Box<DisclosureSpecimenLayout>),
+    Composer(Box<ComposerSpecimenLayout>),
+    ToolActivity(Box<ToolActivitySpecimenLayout>),
     Color {
         neutral_headers: Vec<(ShapedText, Pos2)>,
         neutral_label: (ShapedText, Pos2),
@@ -803,6 +939,265 @@ pub struct FocusDemoActionRow {
     pub scope: (ShapedText, Pos2),
     pub title: (ShapedText, Pos2),
     pub shortcut: Option<(ShapedText, Pos2)>,
+}
+
+const COMPOSER_STATES: [&str; 5] = ["Idle", "Draft", "Code", "Running", "Queue"];
+const COMPOSER_AGENTS: [&str; 2] = ["Lockbook", "Harness"];
+const TOOL_SCENARIOS: [&str; 4] = ["In-Flight 4×", "Settled", "TS Script", "Barrier"];
+
+const COMPOSER_ATT_CHIPS: [composer::AttachmentChip<'static>; 2] = [
+    composer::AttachmentChip { id: 1, label: "sync-architecture.md", icon: phosphor::FILE_TEXT },
+    composer::AttachmentChip { id: 2, label: "q4-metrics.csv", icon: phosphor::CODE },
+];
+
+const TS_SCRIPT_SAMPLE: &str = "const hits = await lb.search(\"p99_ms\", \"/engineering/q4\");\nconst notes = await Promise.all(hits.map(h => lb.read(h.path)));\nconst vals = notes.map(n => Number(n.match(/p99_ms:\\s*([\\d.]+)/)?.[1]));\nreturn { count: vals.length, mean_p99_ms: mean(vals) };";
+
+const TS_OUTPUT_ROWS: [(&str, &str); 4] = [
+    ("Matching notes", "10 notes (20 decoys skipped)"),
+    ("Mean p99 latency", "147.6 ms"),
+    ("Parallel fan-out", "10× Promise.all · 12 calls"),
+    ("Sandbox runtime", "0.71 ms"),
+];
+
+fn composer_capabilities(d: &ComposerDemoState) -> [composer::ToolCapability; 3] {
+    [
+        composer::ToolCapability {
+            id: 1,
+            label: "TypeScript tool runner",
+            detail: "Batch vault reads & edits via Promise.all",
+            enabled: d.ts_runner_on,
+        },
+        composer::ToolCapability {
+            id: 2,
+            label: "Web search",
+            detail: "Look up live docs and references",
+            enabled: d.web_search_on,
+        },
+        composer::ToolCapability {
+            id: 3,
+            label: "Auto-attach embeds",
+            detail: "Import referenced local media on settle",
+            enabled: d.auto_attach_on,
+        },
+    ]
+}
+
+fn composer_model_items(agent_idx: usize, selected: usize) -> Vec<option_list::Item<'static>> {
+    if agent_idx == 0 {
+        vec![
+            option_list::Item::Header("CHATGPT"),
+            option_list::Item::Option(option_list::OptionRow::new(1, "GPT-5.4").checked(selected == 1)),
+            option_list::Item::Option(option_list::OptionRow::new(2, "GPT-5.3 Codex").checked(selected == 2)),
+            option_list::Item::Separator,
+            option_list::Item::Header("ANTHROPIC"),
+            option_list::Item::Option(option_list::OptionRow::new(3, "Claude Sonnet 4.6").checked(selected == 3)),
+            option_list::Item::Option(option_list::OptionRow::new(4, "Claude Opus 4.6").checked(selected == 4)),
+        ]
+    } else {
+        vec![
+            option_list::Item::Header("CLAUDE CODE"),
+            option_list::Item::Option(option_list::OptionRow::new(3, "Claude Sonnet 4.6").checked(selected == 3)),
+            option_list::Item::Option(option_list::OptionRow::new(4, "Claude Opus 4.6").checked(selected == 4)),
+        ]
+    }
+}
+
+fn composer_model_name(selected: usize) -> &'static str {
+    match selected {
+        1 => "GPT-5.4",
+        2 => "GPT-5.3 Codex",
+        3 => "Sonnet 4.6",
+        4 => "Opus 4.6",
+        _ => "GPT-5.4",
+    }
+}
+
+fn composer_scope_items(agent_idx: usize, selected: usize) -> Vec<option_list::Item<'static>> {
+    if agent_idx == 0 {
+        vec![
+            option_list::Item::Header("VAULT PERMISSIONS"),
+            option_list::Item::Option(
+                option_list::OptionRow::new(1, "Ask on new folder")
+                    .icon(phosphor::LOCK_SIMPLE)
+                    .checked(selected == 1),
+            ),
+            option_list::Item::Option(
+                option_list::OptionRow::new(2, "Current folder only")
+                    .icon(phosphor::FOLDER)
+                    .checked(selected == 2),
+            ),
+        ]
+    } else {
+        vec![
+            option_list::Item::Header("HARNESS PERMISSIONS"),
+            option_list::Item::Option(
+                option_list::OptionRow::new(1, "Default permissions").checked(selected == 1),
+            ),
+            option_list::Item::Option(
+                option_list::OptionRow::new(2, "Accept edits").checked(selected == 2),
+            ),
+            option_list::Item::Separator,
+            option_list::Item::Header("WORKSPACE"),
+            option_list::Item::Option(
+                option_list::OptionRow::new(3, "New worktree · lockbook")
+                    .icon(phosphor::GIT_BRANCH)
+                    .checked(selected == 3),
+            ),
+        ]
+    }
+}
+
+fn build_composer_props<'a>(
+    d: &ComposerDemoState,
+    models: &'a [option_list::Item<'a>],
+    caps: &'a [composer::ToolCapability],
+    scopes: &'a [option_list::Item<'a>],
+    overlay_viewport: Rect,
+) -> composer::Props<'a> {
+    let agent_mode = if d.agent_idx == 0 {
+        composer::AgentMode::Lockbook
+    } else {
+        composer::AgentMode::CodingHarness
+    };
+    let (draft, code_fence_active, action_mode) = match d.state_idx {
+        0 => ("", false, composer::ActionMode::IdleEmpty),
+        1 => (
+            "Compare our Q4 sync architecture notes and summarize p99 latency.",
+            false,
+            composer::ActionMode::IdleReady,
+        ),
+        2 => (
+            "```rust\nassert_eq!(winner_device(&lines), Some(\"macbook\"));",
+            true,
+            composer::ActionMode::IdleReady,
+        ),
+        3 => ("", false, composer::ActionMode::RunningEmpty),
+        _ => (
+            "Also include the 30-second search cache TTL rationale.",
+            false,
+            composer::ActionMode::RunningQueued,
+        ),
+    };
+    let (scope_label, scope_icon) = if d.agent_idx == 0 {
+        ("Vault access", Some(phosphor::LOCK_SIMPLE))
+    } else if d.selected_scope == 3 {
+        ("lockbook · worktree", Some(phosphor::GIT_BRANCH))
+    } else {
+        ("Default · lockbook", Some(phosphor::FOLDER))
+    };
+    let attachments: &[composer::AttachmentChip<'static>] =
+        if d.show_attachments { &COMPOSER_ATT_CHIPS } else { &[] };
+    composer::Props {
+        agent_mode,
+        draft,
+        placeholder: "Message this thread",
+        code_fence_active,
+        attachments,
+        model_label: composer_model_name(d.selected_model),
+        effort_label: Some(EFFORT_STEPS[d.effort]),
+        model_items: models,
+        effort_steps: &EFFORT_STEPS,
+        selected_effort: d.effort,
+        ultrafast: d.ultrafast,
+        capabilities: caps,
+        scope_label,
+        scope_icon,
+        scope_items: scopes,
+        action_mode,
+        overlay_viewport,
+    }
+}
+
+fn tool_activity_items(d: &ToolActivityDemoState) -> Vec<tool_activity::ToolCallItem<'static>> {
+    use tool_activity::{CallStatus, ToolCallItem};
+    match d.scenario_idx {
+        0 => {
+            let lane = |idx: usize, active_verb: &'static str, done_verb: &'static str, target: &'static str, dur: &'static str| {
+                if idx < d.settled_lanes {
+                    ToolCallItem::new(done_verb, target, CallStatus::Done).duration(dur)
+                } else {
+                    ToolCallItem::new(active_verb, target, CallStatus::Running).duration("…")
+                }
+            };
+            vec![
+                lane(0, "Reading", "Read", "/engineering/q4/sync-architecture.md", "18 ms"),
+                lane(1, "Reading", "Read", "/engineering/q4/conflict-resolution.md", "24 ms"),
+                lane(2, "Searching", "Searched", "INDEX_TTL search cache", "31 ms"),
+                lane(3, "Listing", "Listed", "/engineering/rfcs", "42 ms"),
+            ]
+        }
+        1 => vec![
+            ToolCallItem::new("Read", "/engineering/q4/sync-architecture.md", CallStatus::Done)
+                .duration("18 ms"),
+            ToolCallItem::new("Read", "/engineering/q4/conflict-resolution.md", CallStatus::Done)
+                .duration("24 ms"),
+            ToolCallItem::new("Searched", "INDEX_TTL search cache", CallStatus::Done)
+                .duration("31 ms"),
+            ToolCallItem::new("Listed", "/engineering/rfcs", CallStatus::Done)
+                .duration("42 ms"),
+        ],
+        2 => vec![ToolCallItem::new(
+            "Ran script",
+            "Promise.all(10 notes) → /reports/q4-latency.md",
+            CallStatus::Done,
+        )
+        .duration("0.71 ms")
+        .script(TS_SCRIPT_SAMPLE)
+        .output_rows(&TS_OUTPUT_ROWS)],
+        _ => vec![
+            ToolCallItem::new("Read", "/engineering/q4/sync-architecture.md", CallStatus::Done)
+                .duration("18 ms"),
+            ToolCallItem::new("Searched", "INDEX_TTL search cache", CallStatus::Done)
+                .duration("29 ms"),
+            ToolCallItem::new("Reading", "/engineering/rfcs/015-ts-runner.md", CallStatus::Running)
+                .duration("…"),
+        ],
+    }
+}
+
+fn build_tool_activity_props<'a>(
+    d: &ToolActivityDemoState,
+    items: &'a [tool_activity::ToolCallItem<'a>],
+) -> tool_activity::Props<'a> {
+    match d.scenario_idx {
+        0 => {
+            let still_running = d.settled_lanes < 4;
+            let header = if still_running { "Working for 6s" } else { "Worked for 6s" };
+            let mut p = tool_activity::Props::new(header, items)
+                .running(still_running)
+                .parallel_rail(true);
+            if !still_running {
+                p = p.turn_meta("2:41 PM").batch(
+                    "4 tool calls",
+                    Some("Read 2, Searched 1, Listed 1"),
+                    Some("82 ms · 4×"),
+                );
+            }
+            p
+        }
+        1 => tool_activity::Props::new("Worked for 10s", items)
+            .turn_meta("2:41 PM")
+            .batch(
+                "4 tool calls",
+                Some("Read 2, Searched 1, Listed 1"),
+                Some("82 ms · 4×"),
+            ),
+        2 => tool_activity::Props::new("Worked for 11s", items)
+            .turn_meta("2:41 PM")
+            .parallel_rail(false),
+        _ => tool_activity::Props::new("Working for 4s", items)
+            .running(true)
+            .parallel_rail(true)
+            .batch_meta_only("3 reads in parallel")
+            .barrier_item(
+                tool_activity::ToolCallItem::new(
+                    "Edit",
+                    "/reports/q4-latency-summary.md",
+                    tool_activity::CallStatus::WaitingApproval,
+                )
+                .duration("queued"),
+            ),
+    }
 }
 
 const EFFORT_STEPS: [&str; 4] = ["Low", "Medium", "High", "Max"];
@@ -1064,6 +1459,7 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
         let mut overlay_occludes_pointer = false;
         let mut overlay_handled_select = false;
         let mut overlay_handled_combo = false;
+        let mut overlay_handled_composer = false;
         let mut slash_input_override: Option<FrameInput> = None;
 
         match &lay.specimen {
@@ -1237,6 +1633,49 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                     if i_out.consumed_keyboard {
                         slash_input_override = Some(picker::inline::strip_consumed_keys(input));
                     }
+                }
+            }
+            SpecimenLayout::Composer(comp) if state.composer_demo.composer.has_open_overlay() => {
+                overlay_handled_composer = true;
+                let d = &mut state.composer_demo;
+                let models = composer_model_items(d.agent_idx, d.selected_model);
+                let caps = composer_capabilities(d);
+                let scopes = composer_scope_items(d.agent_idx, d.selected_scope);
+                let c_props = build_composer_props(d, &models, &caps, &scopes, comp.overlay_viewport);
+                let c_out = composer::handle_input(&mut d.composer, &c_props, Some(&comp.composer), input);
+                out.effects.merge(c_out.effects);
+                overlay_occludes_pointer |= c_out.occludes_pointer;
+                if let Some(m_id) = c_out.selected_model {
+                    d.selected_model = m_id;
+                    d.last_event = format!("Model -> {}", composer_model_name(m_id));
+                }
+                if let Some(e) = c_out.selected_effort {
+                    d.effort = e;
+                    d.last_event = format!("Thinking -> {}", EFFORT_STEPS[e]);
+                }
+                if c_out.toggled_ultrafast {
+                    d.ultrafast = !d.ultrafast;
+                    d.last_event = format!("Ultrafast -> {}", d.ultrafast);
+                }
+                if let Some(cap_id) = c_out.toggled_capability {
+                    match cap_id {
+                        1 => {
+                            d.ts_runner_on = !d.ts_runner_on;
+                            d.last_event = format!("TypeScript tool runner -> {}", d.ts_runner_on);
+                        }
+                        2 => {
+                            d.web_search_on = !d.web_search_on;
+                            d.last_event = format!("Web search -> {}", d.web_search_on);
+                        }
+                        _ => {
+                            d.auto_attach_on = !d.auto_attach_on;
+                            d.last_event = format!("Auto-attach embeds -> {}", d.auto_attach_on);
+                        }
+                    }
+                }
+                if let Some(sc_id) = c_out.selected_scope {
+                    d.selected_scope = sc_id;
+                    d.last_event = format!("Scope option #{sc_id}");
                 }
             }
             _ => {}
@@ -2119,6 +2558,159 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                 }
                 if d.slash_input.focused && (!input.keys.is_empty() || !input.text.is_empty()) {
                     out.consumed_keyboard = true;
+                }
+            }
+            SpecimenLayout::Disclosure(disc) => {
+                let d = &mut state.disclosure_demo;
+                let p1 = disclosure::Props::new("4 tool calls", d.d_settled_open)
+                    .summary("Read 2, Searched 1, Listed 1")
+                    .meta_badge("82 ms · 4×", status::Tone::Neutral)
+                    .guide_line(true);
+                let r1 = disclosure::handle_input(&mut d.d_settled, &p1, Some(&disc.d_settled), &panel_input);
+                out.effects.merge(r1.effects);
+                if r1.toggled {
+                    d.d_settled_open = r1.next_open;
+                    d.last_event = format!("Settled batch -> {}", if d.d_settled_open { "open" } else { "closed" });
+                }
+
+                let p2 = disclosure::Props::new("Working for 6s", d.d_running_open)
+                    .leading(disclosure::Leading::Spinner(status::Tone::Accent))
+                    .meta_badge("4 parallel", status::Tone::Accent)
+                    .guide_line(true);
+                let r2 = disclosure::handle_input(&mut d.d_running, &p2, Some(&disc.d_running), &panel_input);
+                out.effects.merge(r2.effects);
+                if r2.toggled {
+                    d.d_running_open = r2.next_open;
+                    d.last_event = format!("Active trace -> {}", if d.d_running_open { "open" } else { "closed" });
+                }
+
+                let p3 = disclosure::Props::new("Advanced sandbox limits", d.d_advanced_open)
+                    .leading(disclosure::Leading::Icon(phosphor::GEAR, status::Tone::Neutral))
+                    .meta("4 defaults")
+                    .compact();
+                let r3 = disclosure::handle_input(&mut d.d_advanced, &p3, Some(&disc.d_advanced), &panel_input);
+                out.effects.merge(r3.effects);
+                if r3.toggled {
+                    d.d_advanced_open = r3.next_open;
+                    d.last_event = format!("Advanced -> {}", if d.d_advanced_open { "open" } else { "closed" });
+                }
+            }
+            SpecimenLayout::Composer(comp) => {
+                let d = &mut state.composer_demo;
+                let st_props = segmented::Props::new(&COMPOSER_STATES)
+                    .selected(d.state_idx)
+                    .compact(true);
+                let r_st = segmented::handle_input(&mut d.state_seg, &st_props, Some(&comp.state_seg), &panel_input);
+                out.effects.merge(r_st.effects);
+                if r_st.changed {
+                    d.state_idx = r_st.selected;
+                    d.last_event = format!("Composer state -> {}", COMPOSER_STATES[d.state_idx]);
+                }
+
+                let ag_props = segmented::Props::new(&COMPOSER_AGENTS)
+                    .selected(d.agent_idx)
+                    .compact(true);
+                let r_ag = segmented::handle_input(&mut d.agent_seg, &ag_props, Some(&comp.agent_seg), &panel_input);
+                out.effects.merge(r_ag.effects);
+                if r_ag.changed {
+                    d.agent_idx = r_ag.selected;
+                    d.selected_scope = 1;
+                    d.last_event = format!("Agent -> {}", COMPOSER_AGENTS[d.agent_idx]);
+                }
+
+                if let Some((rp, rl)) = &comp.restore_att_btn {
+                    let r = button::handle_input(&mut d.restore_att_btn, rp, Some(rl), &panel_input);
+                    out.effects.merge(r.effects);
+                    if r.clicked {
+                        d.show_attachments = true;
+                        d.last_event = "Restored attachment chips".to_owned();
+                    }
+                }
+
+                if !overlay_handled_composer {
+                    let models = composer_model_items(d.agent_idx, d.selected_model);
+                    let caps = composer_capabilities(d);
+                    let scopes = composer_scope_items(d.agent_idx, d.selected_scope);
+                    let c_props = build_composer_props(d, &models, &caps, &scopes, comp.overlay_viewport);
+                    let c_out = composer::handle_input(&mut d.composer, &c_props, Some(&comp.composer), &panel_input);
+                    out.effects.merge(c_out.effects);
+                    if c_out.removed_attachment.is_some() {
+                        d.show_attachments = false;
+                        d.last_event = "Dismissed attachment chips".to_owned();
+                    }
+                    if c_out.send_clicked {
+                        d.state_idx = 3; // Jump into Running to showcase Stop!
+                        d.last_event = "Sent turn -> switched to Running (single Stop button)".to_owned();
+                    }
+                    if c_out.stop_clicked {
+                        d.state_idx = 1;
+                        d.last_event = "Stopped turn -> back to Draft".to_owned();
+                    }
+                }
+            }
+            SpecimenLayout::ToolActivity(ta) => {
+                let d = &mut state.tool_activity_demo;
+                let sc_props = segmented::Props::new(&TOOL_SCENARIOS)
+                    .selected(d.scenario_idx)
+                    .compact(true);
+                let r_sc = segmented::handle_input(&mut d.scenario_seg, &sc_props, Some(&ta.scenario_seg), &panel_input);
+                out.effects.merge(r_sc.effects);
+                if r_sc.changed {
+                    d.scenario_idx = r_sc.selected;
+                    match d.scenario_idx {
+                        0 => {
+                            d.settled_lanes = 1;
+                            d.activity = tool_activity::State::expanded();
+                            d.last_event = "In-Flight 4×: click 'Settle next lane' to watch out-of-order completion".to_owned();
+                        }
+                        1 => {
+                            d.activity = tool_activity::State::settled_collapsed();
+                            d.last_event = "Settled batch collapsed -> click '4 tool calls' to expand".to_owned();
+                        }
+                        2 => {
+                            d.activity = tool_activity::State::with_item_expanded(0);
+                            d.last_event = "Expanded run_script card: clean Script + structured Output rows".to_owned();
+                        }
+                        _ => {
+                            d.activity = tool_activity::State::expanded();
+                            d.last_event = "Mixed barrier: 3 parallel reads above a sequential write waiting for approval".to_owned();
+                        }
+                    }
+                }
+
+                if let Some((sp, sl)) = &ta.step_btn {
+                    let r = button::handle_input(&mut d.step_btn, sp, Some(sl), &panel_input);
+                    out.effects.merge(r.effects);
+                    if r.clicked {
+                        d.settled_lanes = (d.settled_lanes + 1).min(4);
+                        if d.settled_lanes == 4 {
+                            d.activity.batch_open = false;
+                            d.last_event = "All 4 parallel lanes settled -> collapsed into batch summary".to_owned();
+                        } else {
+                            d.last_event = format!("{} / 4 parallel lanes settled", d.settled_lanes);
+                        }
+                    }
+                }
+                if let Some((rp, rl)) = &ta.reset_btn {
+                    let r = button::handle_input(&mut d.reset_btn, rp, Some(rl), &panel_input);
+                    out.effects.merge(r.effects);
+                    if r.clicked {
+                        d.settled_lanes = 0;
+                        d.activity = tool_activity::State::expanded();
+                        d.last_event = "Reset: all 4 lanes running concurrently".to_owned();
+                    }
+                }
+
+                let items = tool_activity_items(d);
+                let props = build_tool_activity_props(d, &items);
+                let a_out = tool_activity::handle_input(&mut d.activity, &props, Some(&ta.activity), &panel_input);
+                out.effects.merge(a_out.effects);
+                if a_out.turn_toggled {
+                    d.last_event = format!("Turn trace -> {}", if d.activity.turn_open { "open" } else { "collapsed" });
+                } else if a_out.batch_toggled {
+                    d.last_event = format!("Parallel batch -> {}", if d.activity.batch_open { "expanded" } else { "collapsed" });
+                } else if let Some(idx) = a_out.toggled_item {
+                    d.last_event = format!("Toggled tool row #{idx} detail");
                 }
             }
             _ => {}
@@ -4019,6 +4611,255 @@ fn layout_specimen(
                 y - origin.y,
             )
         }
+        ComponentId::Disclosure => {
+            let d = &state.disclosure_demo;
+            let mut y = origin.y;
+            let k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "COLLAPSIBLE SECTIONS & GUIDE RAILS", width, 1);
+            let kicker = (k, pos2(origin.x, y));
+            y += kicker.0.height() + Space::S8.pts();
+
+            // 1. Settled tool batch disclosure with badge + guide rail
+            let body_w = (width - disclosure::BODY_INDENT).max(80.0);
+            let mut settled_lines = Vec::new();
+            let settled_body_h = if d.d_settled_open {
+                let rows = [
+                    "Read  /engineering/q4/sync-architecture.md · 18 ms",
+                    "Read  /engineering/q4/conflict-resolution.md · 24 ms",
+                    "Searched  INDEX_TTL search cache · 31 ms",
+                ];
+                let mut ly = y + disclosure::HEADER_HEIGHT + Space::S4.pts();
+                let start_ly = ly;
+                for row in rows {
+                    let sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), row, body_w, 1);
+                    let pos = pos2(origin.x + disclosure::BODY_INDENT, ly);
+                    ly += sh.height() + Space::S4.pts();
+                    settled_lines.push((sh, pos));
+                }
+                (ly - start_ly - Space::S4.pts()).max(0.0)
+            } else {
+                0.0
+            };
+            let p1 = disclosure::Props::new("4 tool calls", d.d_settled_open)
+                .summary("Read 2, Searched 1, Listed 1")
+                .meta_badge("82 ms · 4×", status::Tone::Neutral)
+                .guide_line(true);
+            let d_settled = disclosure::layout(&p1, pos2(origin.x, y), width, settled_body_h, m);
+            y = d_settled.rect.bottom() + Space::S8.pts();
+
+            // 2. Active running trace disclosure with live spinner
+            let running_line = if d.d_running_open {
+                let sh = shape_role(
+                    m,
+                    TextRole::Caption,
+                    Some(Weight::Regular),
+                    "4 concurrent read-only vault calls in flight…",
+                    body_w,
+                    2,
+                );
+                let pos = pos2(origin.x + disclosure::BODY_INDENT, y + disclosure::HEADER_HEIGHT + Space::S4.pts());
+                Some((sh, pos))
+            } else {
+                None
+            };
+            let p2 = disclosure::Props::new("Working for 6s", d.d_running_open)
+                .leading(disclosure::Leading::Spinner(status::Tone::Accent))
+                .meta_badge("4 parallel", status::Tone::Accent)
+                .guide_line(true);
+            let d_running = disclosure::layout(
+                &p2,
+                pos2(origin.x, y),
+                width,
+                running_line.as_ref().map_or(0.0, |(s, _)| s.height()),
+                m,
+            );
+            y = d_running.rect.bottom() + Space::S8.pts();
+
+            // 3. Compact settings disclosure
+            let advanced_line = if d.d_advanced_open {
+                let sh = shape_role(
+                    m,
+                    TextRole::Caption,
+                    Some(Weight::Regular),
+                    "Sandbox: 250k loop ops · 64 MiB heap · 15s wall-clock timeout.",
+                    body_w,
+                    2,
+                );
+                let pos = pos2(origin.x + disclosure::BODY_INDENT, y + disclosure::COMPACT_HEADER_HEIGHT + Space::S4.pts());
+                Some((sh, pos))
+            } else {
+                None
+            };
+            let p3 = disclosure::Props::new("Advanced sandbox limits", d.d_advanced_open)
+                .leading(disclosure::Leading::Icon(phosphor::GEAR, status::Tone::Neutral))
+                .meta("4 defaults")
+                .compact();
+            let d_advanced = disclosure::layout(
+                &p3,
+                pos2(origin.x, y),
+                width,
+                advanced_line.as_ref().map_or(0.0, |(s, _)| s.height()),
+                m,
+            );
+            y = d_advanced.rect.bottom() + Space::S12.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 1);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::Disclosure(Box::new(DisclosureSpecimenLayout {
+                    kicker,
+                    d_settled,
+                    settled_lines,
+                    d_running,
+                    running_line,
+                    d_advanced,
+                    advanced_line,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::Composer => {
+            let d = &state.composer_demo;
+            let mut y = origin.y;
+
+            let mk = shape_role(m, TextRole::Caption, Some(Weight::Strong), "INTERACTIVE COMPOSER DECK", width, 1);
+            let mode_kicker = (mk, pos2(origin.x, y));
+            y += mode_kicker.0.height() + Space::S8.pts();
+
+            let st_props = segmented::Props::new(&COMPOSER_STATES)
+                .selected(d.state_idx)
+                .compact(true);
+            let state_seg = segmented::layout(&st_props, pos2(origin.x, y), m);
+            y = state_seg.rect.bottom() + Space::S8.pts();
+
+            let ag_props = segmented::Props::new(&COMPOSER_AGENTS)
+                .selected(d.agent_idx)
+                .compact(true);
+            let agent_seg = segmented::layout(&ag_props, pos2(origin.x, y), m);
+            let restore_att_btn = if !d.show_attachments {
+                let p = button::Props::ghost("Restore chips").compact();
+                let ms = button::measure(&p, m);
+                let bx = origin.x + width - ms.rect.width();
+                let by = agent_seg.rect.center().y - ms.rect.height() * 0.5;
+                Some((p, ms.at(pos2(bx, by.round()))))
+            } else {
+                None
+            };
+            y = agent_seg.rect.bottom() + Space::S12.pts();
+
+            let models = composer_model_items(d.agent_idx, d.selected_model);
+            let caps = composer_capabilities(d);
+            let scopes = composer_scope_items(d.agent_idx, d.selected_scope);
+            let c_props = build_composer_props(d, &models, &caps, &scopes, overlay_viewport);
+            let composer = composer::layout(&d.composer, &c_props, pos2(origin.x, y), width, m);
+            y = composer.rect.bottom() + Space::S16.pts();
+
+            // Component anatomy breakdown right underneath for side-by-side review
+            let bk = shape_role(m, TextRole::Caption, Some(Weight::Strong), "COMPOSER SUB-COMPONENTS", width, 1);
+            let breakdown_kicker = (bk, pos2(origin.x, y));
+            y += breakdown_kicker.0.height() + Space::S8.pts();
+
+            let specs = [
+                ("1 · Attachments", "Top removable Chip strip"),
+                ("2 · Model & Effort", "picker::select + Thinking slider"),
+                ("3 · Tools button", "Dedicated Popover + Switch rows (off Permissions)"),
+                ("4 · Scope / Perms", "Permissions + Folder / Worktree only"),
+                ("5 · Shortcut cue", "Keycap (⌘ Return) only in code block / CmdEnter"),
+                ("6 · Send / Stop", "Single Stop while running; Stop + Queue if typed"),
+            ];
+            let mut breakdown_rows = Vec::with_capacity(specs.len());
+            for (left_s, right_s) in specs {
+                let ls = shape_role(m, TextRole::Caption, Some(Weight::Strong), left_s, width * 0.38, 1);
+                let rs = shape_role(m, TextRole::Caption, Some(Weight::Regular), right_s, width * 0.60, 1);
+                let rh = ls.height().max(rs.height());
+                breakdown_rows.push((ls, pos2(origin.x, y), rs, pos2(origin.x + width * 0.39, y)));
+                y += rh + Space::S4.pts();
+            }
+            y += Space::S8.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::Composer(Box::new(ComposerSpecimenLayout {
+                    overlay_viewport,
+                    mode_kicker,
+                    state_seg,
+                    agent_seg,
+                    restore_att_btn,
+                    composer,
+                    breakdown_kicker,
+                    breakdown_rows,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::ToolActivity => {
+            let d = &state.tool_activity_demo;
+            let mut y = origin.y;
+
+            let sk = shape_role(m, TextRole::Caption, Some(Weight::Strong), "PARALLEL TOOL EXECUTION SCENARIOS", width, 1);
+            let scenario_kicker = (sk, pos2(origin.x, y));
+            y += scenario_kicker.0.height() + Space::S8.pts();
+
+            let sc_props = segmented::Props::new(&TOOL_SCENARIOS)
+                .selected(d.scenario_idx)
+                .compact(true);
+            let scenario_seg = segmented::layout(&sc_props, pos2(origin.x, y), m);
+            y = scenario_seg.rect.bottom() + Space::S8.pts();
+
+            let (step_btn, reset_btn) = if d.scenario_idx == 0 {
+                let p_step = button::Props::secondary("Settle next lane")
+                    .compact()
+                    .disabled(d.settled_lanes >= 4);
+                let l_step = button::measure(&p_step, m).at(pos2(origin.x, y));
+                let p_reset = button::Props::ghost("Reset wave").compact();
+                let l_reset = button::measure(&p_reset, m)
+                    .at(pos2(l_step.rect.right() + Space::S4.pts(), y));
+                y = l_step.rect.bottom() + Space::S8.pts();
+                (Some((p_step, l_step)), Some((p_reset, l_reset)))
+            } else {
+                y += Space::S4.pts();
+                (None, None)
+            };
+
+            let stage_pad = Space::S12.pts();
+            let items = tool_activity_items(d);
+            let props = build_tool_activity_props(d, &items);
+            let activity = tool_activity::layout(
+                &d.activity,
+                &props,
+                pos2(origin.x + stage_pad, y + stage_pad),
+                (width - stage_pad * 2.0).max(160.0),
+                m,
+            );
+            let stage_card = Rect::from_min_size(
+                pos2(origin.x, y),
+                vec2(width, activity.rect.height() + stage_pad * 2.0),
+            );
+            y = stage_card.bottom() + Space::S12.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 2);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::ToolActivity(Box::new(ToolActivitySpecimenLayout {
+                    scenario_kicker,
+                    scenario_seg,
+                    step_btn,
+                    reset_btn,
+                    stage_card,
+                    activity,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
         _ => {
             let reqs = reduced_built_from(selected);
             let ready = reqs.iter().filter(|id| id.spec().status.is_built()).count();
@@ -4675,6 +5516,91 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
 
             pk.status_line.0.paint_at(p, pk.status_line.1, Ink::Tertiary.resolve(cs));
         }
+        SpecimenLayout::Disclosure(disc) => {
+            let d = &state.disclosure_demo;
+            disc.kicker.0.paint_at(p, disc.kicker.1, Ink::Tertiary.resolve(cs));
+
+            let p1 = disclosure::Props::new("4 tool calls", d.d_settled_open)
+                .summary("Read 2, Searched 1, Listed 1")
+                .meta_badge("82 ms · 4×", status::Tone::Neutral)
+                .guide_line(true);
+            disclosure::paint_with_body(&d.d_settled, &p1, &disc.d_settled, cs, p, |_, p| {
+                for (sh, pos) in &disc.settled_lines {
+                    sh.paint_at(p, *pos, Ink::Secondary.resolve(cs));
+                }
+            });
+
+            let p2 = disclosure::Props::new("Working for 6s", d.d_running_open)
+                .leading(disclosure::Leading::Spinner(status::Tone::Accent))
+                .meta_badge("4 parallel", status::Tone::Accent)
+                .guide_line(true);
+            disclosure::paint_with_body(&d.d_running, &p2, &disc.d_running, cs, p, |_, p| {
+                if let Some((sh, pos)) = &disc.running_line {
+                    sh.paint_at(p, *pos, Ink::Secondary.resolve(cs));
+                }
+            });
+
+            let p3 = disclosure::Props::new("Advanced sandbox limits", d.d_advanced_open)
+                .leading(disclosure::Leading::Icon(phosphor::GEAR, status::Tone::Neutral))
+                .meta("4 defaults")
+                .compact();
+            disclosure::paint_with_body(&d.d_advanced, &p3, &disc.d_advanced, cs, p, |_, p| {
+                if let Some((sh, pos)) = &disc.advanced_line {
+                    sh.paint_at(p, *pos, Ink::Secondary.resolve(cs));
+                }
+            });
+
+            disc.status_line.0.paint_at(p, disc.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::Composer(comp) => {
+            let d = &state.composer_demo;
+            comp.mode_kicker.0.paint_at(p, comp.mode_kicker.1, Ink::Tertiary.resolve(cs));
+            let st_props = segmented::Props::new(&COMPOSER_STATES)
+                .selected(d.state_idx)
+                .compact(true);
+            segmented::paint(&d.state_seg, &st_props, &comp.state_seg, cs, p);
+
+            let ag_props = segmented::Props::new(&COMPOSER_AGENTS)
+                .selected(d.agent_idx)
+                .compact(true);
+            segmented::paint(&d.agent_seg, &ag_props, &comp.agent_seg, cs, p);
+            if let Some((rp, rl)) = &comp.restore_att_btn {
+                button::paint(&d.restore_att_btn, rp, rl, cs, p);
+            }
+
+            let models = composer_model_items(d.agent_idx, d.selected_model);
+            let caps = composer_capabilities(d);
+            let scopes = composer_scope_items(d.agent_idx, d.selected_scope);
+            let c_props = build_composer_props(d, &models, &caps, &scopes, comp.overlay_viewport);
+            composer::paint_body(&d.composer, &c_props, &comp.composer, cs, p);
+
+            comp.breakdown_kicker.0.paint_at(p, comp.breakdown_kicker.1, Ink::Tertiary.resolve(cs));
+            for (ls, lp, rs, rp) in &comp.breakdown_rows {
+                ls.paint_at(p, *lp, Ink::Primary.resolve(cs));
+                rs.paint_at(p, *rp, Ink::Secondary.resolve(cs));
+            }
+            comp.status_line.0.paint_at(p, comp.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::ToolActivity(ta) => {
+            let d = &state.tool_activity_demo;
+            ta.scenario_kicker.0.paint_at(p, ta.scenario_kicker.1, Ink::Tertiary.resolve(cs));
+            let sc_props = segmented::Props::new(&TOOL_SCENARIOS)
+                .selected(d.scenario_idx)
+                .compact(true);
+            segmented::paint(&d.scenario_seg, &sc_props, &ta.scenario_seg, cs, p);
+            if let Some((sp, sl)) = &ta.step_btn {
+                button::paint(&d.step_btn, sp, sl, cs, p);
+            }
+            if let Some((rp, rl)) = &ta.reset_btn {
+                button::paint(&d.reset_btn, rp, rl, cs, p);
+            }
+
+            paint_card(p, ta.stage_card, Radii::SURFACE, SurfaceGround::Canvas.fill(cs), true, cs);
+            let items = tool_activity_items(d);
+            let props = build_tool_activity_props(d, &items);
+            tool_activity::paint(&d.activity, &props, &ta.activity, cs, p);
+            ta.status_line.0.paint_at(p, ta.status_line.1, Ink::Tertiary.resolve(cs));
+        }
         SpecimenLayout::Planned { title, rows } => {
             title.0.paint_at(p, title.1, Ink::Primary.resolve(cs));
             for (name, bp, bl, pos) in rows {
@@ -4760,6 +5686,14 @@ fn paint_specimen_overlay(
                 picker::inline::paint(&d.slash_picker, &in_props, in_lay, cs, p);
             }
         }
+        SpecimenLayout::Composer(comp) => {
+            let d = &state.composer_demo;
+            let models = composer_model_items(d.agent_idx, d.selected_model);
+            let caps = composer_capabilities(d);
+            let scopes = composer_scope_items(d.agent_idx, d.selected_scope);
+            let c_props = build_composer_props(d, &models, &caps, &scopes, comp.overlay_viewport);
+            composer::paint_overlays(&d.composer, &c_props, &comp.composer, cs, p);
+        }
         _ => {}
     }
 }
@@ -4792,20 +5726,25 @@ mod tests {
             ComponentId::TextInput,
             ComponentId::Controls,
             ComponentId::Callout,
+            ComponentId::Disclosure,
             ComponentId::ScrollView,
             ComponentId::Overlay,
             ComponentId::Picker,
+            ComponentId::Composer,
+            ComponentId::ToolActivity,
         ];
 
         for id in targets {
             assert_eq!(id.spec().status, ComponentStatus::Unreviewed, "{id:?} must stay Unreviewed");
             let mut st = State::default();
-            // Exercise open floating overlays on Overlay & Picker too.
+            // Exercise open floating overlays on Overlay, Picker, & Composer too.
             if id == ComponentId::Overlay {
                 st.overlay_demo.pop.open_instant();
             } else if id == ComponentId::Picker {
                 st.picker_demo.model_select.open(1.0);
                 st.picker_demo.model_select.popover.open_instant();
+            } else if id == ComponentId::Composer {
+                st.composer_demo.composer.tools_popover.open_instant();
             }
 
             for mode in [Mode::Dark, Mode::Light] {
@@ -4836,9 +5775,12 @@ mod tests {
             ("text_input", ComponentId::TextInput),
             ("controls", ComponentId::Controls),
             ("callout", ComponentId::Callout),
+            ("disclosure", ComponentId::Disclosure),
             ("scroll_view", ComponentId::ScrollView),
             ("overlay", ComponentId::Overlay),
             ("picker", ComponentId::Picker),
+            ("composer", ComponentId::Composer),
+            ("tool_activity", ComponentId::ToolActivity),
         ];
 
         for (slug, id) in targets {
@@ -4847,7 +5789,7 @@ mod tests {
                 ("light", Mode::Light, Contrast::Standard),
                 ("hc_dark", Mode::Dark, Contrast::High),
             ] {
-                let mut app = crate::app::BrandGuideApp::default();
+                let mut app = crate::app::ComponentLibraryApp::default();
                 app.selected = Some(id);
                 app.mode = mode;
                 app.contrast = contrast;
@@ -4857,6 +5799,8 @@ mod tests {
                     app.index.picker_demo.model_select.popover.open_instant();
                 } else if id == ComponentId::Overlay && tag == "dark" {
                     app.index.overlay_demo.pop.open_instant();
+                } else if id == ComponentId::Composer && tag == "dark" {
+                    app.index.composer_demo.composer.tools_popover.open_instant();
                 }
                 let mut last_layout: Option<crate::app::Layout> = None;
                 let _ = host.render_frame(

@@ -1,7 +1,7 @@
-//! Unified side-by-side Brand Guide workspace (`ThreePhaseApp`).
+//! Unified side-by-side Component Library workspace (`ThreePhaseApp`).
 //!
 //! Left: organic dependency-shaped pan/zoom Map Canvas.
-//! Right (when a node is selected): Pokédex-style Component Index.
+//! Right (when a node is selected): Pokédex-style Component Inspector.
 
 use egui::{Color32, Key, Rect, pos2};
 use workspace_rs::style::phosphor;
@@ -37,7 +37,7 @@ const ACCENT_ORDER: [Accent; 7] = [
     Accent::Red,
 ];
 
-pub struct BrandGuideApp {
+pub struct ComponentLibraryApp {
     /// Currently inspected component in the side Index (`None` = full-width map).
     pub selected: Option<ComponentId>,
 
@@ -59,7 +59,7 @@ pub struct BrandGuideApp {
     pub telemetry: FrameTelemetry,
 }
 
-impl Default for BrandGuideApp {
+impl Default for ComponentLibraryApp {
     fn default() -> Self {
         let mut seed = ThemeSeed::mnemonic();
         seed.accent = ACCENT_ORDER[0];
@@ -85,18 +85,18 @@ impl Default for BrandGuideApp {
     }
 }
 
-const S_APP: ScopeId = ScopeId("brand_guide.app");
-const S_INDEX: ScopeId = ScopeId("brand_guide.index");
+const S_APP: ScopeId = ScopeId("component_library.app");
+const S_INDEX: ScopeId = ScopeId("component_library.index");
 
-const A_CLOSE_INDEX: ActionId = ActionId("brand_guide.close_index");
-const A_TOGGLE_MODE: ActionId = ActionId("brand_guide.toggle_mode");
-const A_TOGGLE_CONTRAST: ActionId = ActionId("brand_guide.toggle_contrast");
-const A_CYCLE_THEME: ActionId = ActionId("brand_guide.cycle_theme");
+const A_CLOSE_INDEX: ActionId = ActionId("component_library.close_index");
+const A_TOGGLE_MODE: ActionId = ActionId("component_library.toggle_mode");
+const A_TOGGLE_CONTRAST: ActionId = ActionId("component_library.toggle_contrast");
+const A_CYCLE_THEME: ActionId = ActionId("component_library.cycle_theme");
 
-impl BrandGuideApp {
+impl ComponentLibraryApp {
     fn build_action_catalog(&self) -> ActionCatalog {
         let mut cat = ActionCatalog::new();
-        cat.scope(S_APP, "Brand Guide")
+        cat.scope(S_APP, "Component Library")
             .action(A_TOGGLE_MODE, "Toggle Dark / Light", Some(KeyChord::key(Key::M)))
             .action(A_TOGGLE_CONTRAST, "Toggle High Contrast", Some(KeyChord::key(Key::C)))
             .action(A_CYCLE_THEME, "Cycle Theme", Some(KeyChord::key(Key::T)));
@@ -173,7 +173,7 @@ pub struct Layout {
     pub index: Option<dossier::Layout>,
 }
 
-impl ThreePhaseApp for BrandGuideApp {
+impl ThreePhaseApp for ComponentLibraryApp {
     type Layout = Layout;
 
     fn handle_input(&mut self, layout: Option<&Self::Layout>, input: &FrameInput) -> FrameEffects {
@@ -301,7 +301,7 @@ impl ThreePhaseApp for BrandGuideApp {
 
         let props = self.top_bar_props();
 
-        let brand_label = shape_role(m, TextRole::Body, Some(Weight::Strong), "Lockbook UI", 160.0, 1);
+        let brand_label = shape_role(m, TextRole::Body, Some(Weight::Strong), "Component Library", 180.0, 1);
         let reviewed = CATALOG.iter().filter(|s| s.status == ComponentStatus::Reviewed).count();
         let unreviewed = CATALOG.iter().filter(|s| s.status == ComponentStatus::Unreviewed).count();
         let progress_txt = format!("{reviewed} / {} reviewed · {unreviewed} unreviewed", CATALOG.len());

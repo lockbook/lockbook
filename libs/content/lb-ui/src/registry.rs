@@ -35,6 +35,7 @@ pub enum ComponentId {
     FileRow,
 
     // Tier 3 — Containers & Overlays
+    Disclosure,
     ScrollView,
     StickyViewport,
     Overlay,
@@ -42,6 +43,8 @@ pub enum ComponentId {
     Dnd,
 
     // Tier 4 — Compositions
+    Composer,
+    ToolActivity,
     FileTree,
     Sidebar,
     CommandPalette,
@@ -74,11 +77,14 @@ impl ComponentId {
         Self::Controls,
         Self::Callout,
         Self::FileRow,
+        Self::Disclosure,
         Self::ScrollView,
         Self::StickyViewport,
         Self::Overlay,
         Self::Picker,
         Self::Dnd,
+        Self::Composer,
+        Self::ToolActivity,
         Self::FileTree,
         Self::Sidebar,
         Self::CommandPalette,
@@ -634,6 +640,37 @@ pub const CATALOG: &[ComponentSpec] = &[
 
     // ── Tier 3 · Containers & Overlays ───────────────────────────────────
     ComponentSpec {
+        id: ComponentId::Disclosure,
+        tier: Tier::Container,
+        status: ComponentStatus::Unreviewed,
+        name: "Disclosure",
+        tagline: "Collapsible section header with leading status atom, guide rail, and metadata slot.",
+        module_path: "lb_ui::containers::disclosure",
+        requires: &[
+            ComponentId::Color,
+            ComponentId::Space,
+            ComponentId::Typography,
+            ComponentId::Icon,
+            ComponentId::Surface,
+            ComponentId::Layout,
+            ComponentId::Interact,
+            ComponentId::Status,
+        ],
+        design: DesignRecord {
+            points: 2,
+            goals: Some(
+                "Thread work traces, collapsed tool batches, script inspectors, and advanced settings all need a quiet collapsible header that reveals indented details without hand-rolling chevrons, hover fills, and guide lines in every view.",
+            ),
+            alternatives: None,
+            approach: Some(
+                "Pair a compact single-row header (chevron, optional leading dot/spinner/icon, title, muted inline summary, and right-aligned mono caption or pill badge) with an indented body slot and optional hairline guide rail. Hover fills and keyboard focus halos follow standard SurfaceGround and Contrast rules.",
+            ),
+            implementation: "handle_input / handle_input_focused step pointer and Space/Enter activation; layout computes header geometry and optional body_rect; paint_with_body draws header, guide rail, and caller body content.",
+            code: "let props = disclosure::Props::new(\"4 tool calls\", open)\n    .summary(\"Read 2, Searched 1, Listed 1\")\n    .meta_badge(\"82 ms · 4×\", Tone::Neutral)\n    .guide_line(true);\nlet lay = disclosure::layout(&props, origin, width, body_h, m);\ndisclosure::paint_with_body(&state, &props, &lay, cs, p, |rect, p| paint_rows(rect, p));",
+        },
+        references: &["Linear", "Zed", "Xcode", "Claude Desktop"],
+    },
+    ComponentSpec {
         id: ComponentId::ScrollView,
         tier: Tier::Container,
         status: ComponentStatus::Unreviewed,
@@ -762,7 +799,70 @@ pub const CATALOG: &[ComponentSpec] = &[
         references: &[],
     },
 
-    // ── Tier 4 · Compositions (Planned) ──────────────────────────────────
+    // ── Tier 4 · Compositions ────────────────────────────────────────────
+    ComponentSpec {
+        id: ComponentId::Composer,
+        tier: Tier::Composition,
+        status: ComponentStatus::Unreviewed,
+        name: "Composer",
+        tagline: "Thread prompt deck separating model picker, Tools switch popover, scope trigger, keycaps, and Send/Stop/Queue.",
+        module_path: "lb_ui::compositions::composer",
+        requires: &[
+            ComponentId::Surface,
+            ComponentId::Layout,
+            ComponentId::Button,
+            ComponentId::TextInput,
+            ComponentId::Controls,
+            ComponentId::Overlay,
+            ComponentId::Picker,
+            ComponentId::Status,
+        ],
+        design: DesignRecord {
+            points: 3,
+            goals: Some(
+                "The Thread composer packs prompt authoring, attachment chips, model/effort selection, tool capabilities (like the TypeScript tool runner), workspace permissions, and Send/Stop/Queue controls into one compact card. Overloading the permissions trigger with tool toggles or showing a grey spinner box beside Stop makes the bar harder to scan.",
+            ),
+            alternatives: Some(
+                "Folding tool toggles inside the permissions menu keeps the toolbar to two triggers, but mixes unrelated concerns (access permissions vs. execution capabilities) and hides active tool modes behind a permissions label.\n\nGiving Tools its own compact trigger with switch rows and collapsing Stop + Send into a single contextual action cluster keeps every control honest to one job.",
+            ),
+            approach: Some(
+                "Structure the composer into four clear zones: an optional top Chip strip for attachments, a borderless tonal draft well (gaining a 1pt border under High Contrast and a subtle code-block well when inside an open fence), a left toolbar pairing the Model picker with a dedicated Tools & Capabilities switch popover, and a right toolbar pairing Scope/Permissions, live Keycap cues when Cmd+Return is required, and a unified action cluster (disabled Send, active Send, single Stop while running, or Stop + Queue when typing mid-turn).",
+            ),
+            implementation: "Split paint_body and paint_overlays let anchored Model, Tools, and Scope popovers float cleanly above scroll viewports while keeping strict 3-phase input occlusion.",
+            code: "let out = composer::handle_input(&mut state, &props, lay.as_ref(), input);\nlet lay = composer::layout(&state, &props, origin, width, m);\ncomposer::paint_body(&state, &props, &lay, cs, p);\ncomposer::paint_overlays(&state, &props, &lay, cs, p);",
+        },
+        references: &["Claude Desktop", "Cursor", "Linear", "ChatGPT"],
+    },
+    ComponentSpec {
+        id: ComponentId::ToolActivity,
+        tier: Tier::Composition,
+        status: ComponentStatus::Unreviewed,
+        name: "Tool Activity",
+        tagline: "Parallel tool wave lanes, collapsible verb-counted batch summaries, and structured run_script inspectors.",
+        module_path: "lb_ui::compositions::tool_activity",
+        requires: &[
+            ComponentId::Surface,
+            ComponentId::Typography,
+            ComponentId::Status,
+            ComponentId::Disclosure,
+            ComponentId::Callout,
+        ],
+        design: DesignRecord {
+            points: 3,
+            goals: Some(
+                "When an agent fans out four read-only vault calls in parallel or executes a batched TypeScript script, flat lines with identical pulsing dots hide which calls run concurrently, which finished early, where write barriers wait, and what a script actually returned.",
+            ),
+            alternatives: Some(
+                "Rendering every tool call as an independent flat line works for serial runs but loses wave structure during concurrent fan-out and dumps unreadable single-line JSON for run_script output.\n\nGrouping concurrent calls behind a parallel rail with independent per-lane completion states, collapsing settled waves into one disclosure badge, and formatting script output as clean key/value rows makes parallelism immediately legible.",
+            ),
+            approach: Some(
+                "Compose Disclosure, Status spinners/dots, and Badges into three progressive views: an in-flight parallel wave bound by a 2pt accent rail where each lane flips from spinner to green check + exact millisecond timing as it settles, a settled collapsed Disclosure summary (`4 tool calls · Read 2, Searched 1, Listed 1` + `82 ms · 4×`), and an expandable detail card separating Script source from structured Output rows and sequential write barriers.",
+            ),
+            implementation: "Strict 3-phase handle_input -> layout -> paint owns turn fold, batch fold, and per-call detail expansion with zero ad-hoc color mixing.",
+            code: "let props = tool_activity::Props::new(\"Working for 6s\", &items)\n    .running(true)\n    .parallel_rail(true);\nlet lay = tool_activity::layout(&state, &props, origin, width, m);\ntool_activity::paint(&state, &props, &lay, cs, p);",
+        },
+        references: &["Claude Desktop", "Linear", "Zed", "GitHub Actions"],
+    },
     ComponentSpec {
         id: ComponentId::FileTree,
         tier: Tier::Composition,
@@ -878,14 +978,12 @@ pub const CATALOG: &[ComponentSpec] = &[
         tier: Tier::Product,
         status: ComponentStatus::Planned,
         name: "Threads",
-        tagline: "Agent thread timeline, approval cards, model/speed pickers, and composer.",
+        tagline: "Agent thread timeline, approval cards, tool activity waves, and prompt composer.",
         module_path: "desktop::threads",
         requires: &[
-            ComponentId::Button,
-            ComponentId::Status,
+            ComponentId::Composer,
+            ComponentId::ToolActivity,
             ComponentId::Callout,
-            ComponentId::TextInput,
-            ComponentId::Picker,
             ComponentId::ScrollView,
             ComponentId::Overlay,
         ],
