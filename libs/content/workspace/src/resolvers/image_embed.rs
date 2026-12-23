@@ -68,21 +68,36 @@ impl ImageEmbedResolver {
             }
             None => {
                 if let Some(thread_links) = &self.thread_links {
-                    if let Some(ResolvedLink::File(id)) = thread_links.resolve_link(url) {
-                        let files = self.images.files();
-                        let files = files.read().unwrap();
-                        let reach = match files.locate_link(url, self.file_id) {
-                            Some((located, reach)) if located == id => reach,
-                            _ => Reach::Scope,
-                        };
-                        (ImageKey::File(id), reach)
-                    } else {
-                        let files = self.images.files();
-                        let files = files.read().unwrap();
-                        match files.locate_link(url, self.file_id) {
-                            Some((id, reach)) => (ImageKey::File(id), reach),
-                            None if web_link(url) => (ImageKey::Web(url.into()), Reach::Scope),
-                            None => return None,
+                    match thread_links.resolve_link(url) {
+                        Some(ResolvedLink::File(id)) => {
+                            let files = self.images.files();
+                            let files = files.read().unwrap();
+                            let reach = match files.locate_link(url, self.file_id) {
+                                Some((located, reach)) if located == id => reach,
+                                _ => Reach::Scope,
+                            };
+                            (ImageKey::File(id), reach)
+                        }
+                        Some(ResolvedLink::LocalFile(target))
+                            if target.is_host_here
+                                && !target.is_dir
+                                && !target.host_path.is_empty()
+                                && !crate::resolvers::local_link::is_executable_local_path(
+                                    std::path::Path::new(&target.host_path),
+                                ) =>
+                        {
+                            let path =
+                                crate::resolvers::local_link::expand_tilde(&target.host_path);
+                            (ImageKey::LocalFile(path), Reach::Scope)
+                        }
+                        _ => {
+                            let files = self.images.files();
+                            let files = files.read().unwrap();
+                            match files.locate_link(url, self.file_id) {
+                                Some((id, reach)) => (ImageKey::File(id), reach),
+                                None if web_link(url) => (ImageKey::Web(url.into()), Reach::Scope),
+                                None => return None,
+                            }
                         }
                     }
                 } else {

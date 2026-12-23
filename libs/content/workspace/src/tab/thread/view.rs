@@ -25,6 +25,7 @@ use crate::style::{
     phosphor_font_id, plate_content_shadow, sense_click, tip_card_placed, tip_text, with_pad_fit,
 };
 use crate::tab::ExtendedOutput as _;
+use crate::tab::markdown_editor::widget::block::container::task_item::show_animated_checkbox;
 use crate::theme::palette_v2::Palette;
 use crate::widgets::GlyphonLabel;
 use crate::widgets::glyphon_label::TextOverflow;
@@ -189,10 +190,60 @@ pub(super) fn is_touch(ctx: &egui::Context) -> bool {
     matches!(ctx.os(), egui::os::OperatingSystem::IOS | egui::os::OperatingSystem::Android)
 }
 
-fn field_in_open_code_fence(field: &MdEdit) -> bool {
-    let cursor = field.renderer.buffer.current.selection.1;
-    let byte = field.renderer.offset_to_byte(cursor).0;
-    in_open_code_fence(&field.renderer.buffer.current.text, byte)
+/// Consumes Enter / Shift+Enter / Cmd+Enter for a composer or inline-edit field
+/// according to `shortcut`. Returns `true` when the chord should submit the message.
+fn consume_send_or_newline(
+    ctx: &egui::Context, field: &mut MdEdit, shortcut: SendShortcut, completing: bool,
+    composing: bool,
+) -> bool {
+    if composing {
+        return false;
+    }
+    match shortcut {
+        SendShortcut::Enter => {
+            let in_code_block = field.cursor_in_code_block();
+            let sent = ctx.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND, Key::Enter)
+                    || (!completing
+                        && !in_code_block
+                        && i.consume_key_exact(Modifiers::NONE, Key::Enter))
+            });
+            if sent {
+                return true;
+            }
+            if !completing
+                && ctx.input_mut(|i| {
+                    i.consume_key_exact(Modifiers::SHIFT, Key::Enter)
+                        || (in_code_block && i.consume_key_exact(Modifiers::NONE, Key::Enter))
+                })
+            {
+                field
+                    .event
+                    .internal_events
+                    .push(crate::tab::markdown_editor::input::Event::Newline { shift: false });
+            }
+            false
+        }
+        SendShortcut::CmdEnter => {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+                return true;
+            }
+            if !completing {
+                if ctx.input_mut(|i| i.consume_key_exact(Modifiers::NONE, Key::Enter)) {
+                    field
+                        .event
+                        .internal_events
+                        .push(crate::tab::markdown_editor::input::Event::Newline { shift: false });
+                } else if ctx.input_mut(|i| i.consume_key_exact(Modifiers::SHIFT, Key::Enter)) {
+                    field
+                        .event
+                        .internal_events
+                        .push(crate::tab::markdown_editor::input::Event::Newline { shift: true });
+                }
+            }
+            false
+        }
+    }
 }
 
 fn has_ime_event(ctx: &egui::Context) -> bool {
@@ -319,6 +370,7 @@ impl Thread {
             }
         }
         let ime_event = has_ime_event(ui.ctx());
+        let send_shortcut = self.persistence.get_composer_send_shortcut();
         if let Some(edit) = &mut self.editing {
             edit.rect = Rect::NOTHING;
             let id = self.salt.with(edit.turn).with("edit_prompt");
@@ -327,31 +379,18 @@ impl Thread {
                 let completing = edit.field.emoji_completions.active
                     || edit.field.link_completions.active
                     || edit.field.language_completions.active;
-                let in_fence = field_in_open_code_fence(&edit.field);
                 if !composing && ui.input_mut(|i| i.consume_key_exact(Modifiers::NONE, Key::Escape))
                 {
                     self.keep();
-                } else if !composing
-                    && ui.input_mut(|i| {
-                        i.consume_key(Modifiers::COMMAND, Key::Enter)
-                            || (!completing
-                                && !in_fence
-                                && i.consume_key_exact(Modifiers::NONE, Key::Enter))
-                    })
-                {
+                } else if consume_send_or_newline(
+                    ui.ctx(),
+                    &mut edit.field,
+                    send_shortcut,
+                    completing,
+                    composing,
+                ) {
                     self.save_edit();
                 } else {
-                    if !composing
-                        && !completing
-                        && ui.input_mut(|i| {
-                            i.consume_key_exact(Modifiers::SHIFT, Key::Enter)
-                                || (in_fence && i.consume_key_exact(Modifiers::NONE, Key::Enter))
-                        })
-                    {
-                        edit.field.event.internal_events.push(
-                            crate::tab::markdown_editor::input::Event::Newline { shift: false },
-                        );
-                    }
                     let events = edit.field.drain_workspace_events(ui.ctx());
                     edit.field.event.internal_events.extend(events);
                     let _ = edit.field.handle_input(ui.ctx(), id);
@@ -373,29 +412,18 @@ impl Thread {
             let completing = self.composer.emoji_completions.active
                 || self.composer.link_completions.active
                 || self.composer.language_completions.active;
-            // Enter sends outside open code fences; Shift+Enter inserts a newline and continues lists
             let focused = ui.memory(|m| m.has_focus(composer_id));
             let composing = self.composer.renderer.ime_marked.is_some() || ime_event;
-            let in_fence = field_in_open_code_fence(&self.composer);
             send = focused
                 && self.editing.is_none()
-                && !composing
-                && ui.ctx().input_mut(|i| {
-                    i.consume_key(Modifiers::COMMAND, Key::Enter)
-                        || (!completing
-                            && !in_fence
-                            && i.consume_key_exact(Modifiers::NONE, Key::Enter))
-                });
+                && consume_send_or_newline(
+                    ui.ctx(),
+                    &mut self.composer,
+                    send_shortcut,
+                    completing,
+                    composing,
+                );
             if focused && self.editing.is_none() && !completing && !composing {
-                if ui.ctx().input_mut(|i| {
-                    i.consume_key_exact(Modifiers::SHIFT, Key::Enter)
-                        || (in_fence && i.consume_key_exact(Modifiers::NONE, Key::Enter))
-                }) {
-                    self.composer
-                        .event
-                        .internal_events
-                        .push(crate::tab::markdown_editor::input::Event::Newline { shift: false });
-                }
                 let pressed =
                     |key: Key| ui.input(|i| i.key_pressed(key) && i.modifiers == Modifiers::NONE);
                 let running = self.run.as_ref().is_some_and(|run| !run.open.is_empty());
@@ -1466,7 +1494,12 @@ impl Thread {
         } else {
             t.wash_toward_neutral_fg(t.neutral_bg_secondary(), 0.03)
         };
-        paint_plate(ui, row, Radius::Control.corner(), fill, t.neutral_bg_tertiary());
+        if t.high_contrast {
+            paint_plate(ui, row, Radius::Control.corner(), fill, t.neutral_bg_tertiary());
+        } else {
+            ui.painter()
+                .rect_filled(row, Radius::Control.corner(), fill);
+        }
         let inner_row = row.shrink2(vec2(Space::Md.pts(), Space::Xxs.pts()));
         let btn_pad_x = if touch { Space::Md.pts() } else { Space::Sm.pts() };
         let btn_h = if touch { TOUCH_BUTTON_HEIGHT } else { 26.0 };
@@ -1757,7 +1790,7 @@ impl Thread {
             corners,
             t.neutral_bg_secondary().gamma_multiply(panel_opacity),
         );
-        if t.light() {
+        if t.high_contrast {
             ui.painter().rect_stroke(
                 rect,
                 corners,
@@ -1968,7 +2001,7 @@ impl Thread {
         settings_height: f32, composer_id: Id, send_key: bool, touch: bool,
     ) {
         let composer_fill = composer_fill(t);
-        if t.light() {
+        if t.high_contrast {
             paint_plate(ui, rect, Radius::Surface.corner(), composer_fill, t.neutral_bg_tertiary());
         } else {
             ui.painter()
@@ -3708,14 +3741,23 @@ impl Thread {
                                                                 *checked
                                                             };
                                                             ui.vertical(|ui| {
-                                                                ui.add_space(5.0);
-                                                                let cb = ui.add_enabled(
+                                                                let cb_id = self
+                                                                    .salt
+                                                                    .with(("artifact_cb", idx));
+                                                                let hit =
+                                                                    if touch { 24.0 } else { 20.0 };
+                                                                let prev = visual_checked;
+                                                                show_animated_checkbox(
+                                                                    ui,
+                                                                    cb_id,
+                                                                    &mut visual_checked,
                                                                     selectable,
-                                                                    egui::Checkbox::without_text(
-                                                                        &mut visual_checked,
-                                                                    ),
+                                                                    15.0,
+                                                                    hit,
                                                                 );
-                                                                if selectable && cb.changed() {
+                                                                if selectable
+                                                                    && visual_checked != prev
+                                                                {
                                                                     *checked = visual_checked;
                                                                 }
                                                             });
@@ -3758,59 +3800,56 @@ impl Thread {
                                                                                 ),
                                                                             ),
                                                                         );
+                                                                        let tint_amount =
+                                                                            if t.light() {
+                                                                                0.12
+                                                                            } else {
+                                                                                0.18
+                                                                            };
                                                                         if candidate.is_embed {
+                                                                            let ink = t.accent();
+                                                                            let fill = t
+                                                                                .neutral_bg_secondary()
+                                                                                .lerp_to_gamma(
+                                                                                    ink,
+                                                                                    tint_amount,
+                                                                                );
                                                                             artifact_badge(
-                                                                                ui,
-                                                                                "Embed",
-                                                                                t.accent(),
-                                                                                t.neutral_bg_tertiary(),
+                                                                                ui, t, "Embed",
+                                                                                ink, fill,
                                                                             );
                                                                         }
                                                                         if has_conflict {
+                                                                            let ink = t.danger();
                                                                             let fill = t
-                                                                                .neutral_bg_tertiary()
+                                                                                .neutral_bg_secondary()
                                                                                 .lerp_to_gamma(
-                                                                                    t.danger(),
-                                                                                    0.14,
+                                                                                    ink,
+                                                                                    tint_amount,
                                                                                 );
                                                                             artifact_badge(
                                                                                 ui,
+                                                                                t,
                                                                                 "Conflict (creates copy)",
-                                                                                t.danger(),
+                                                                                ink,
                                                                                 fill,
                                                                             );
                                                                         } else if candidate
                                                                             .updated_since_import
                                                                         {
-                                                                            let (ink, fill) = if t
-                                                                                .light()
-                                                                            {
-                                                                                (
-                                                                                    Color32::from_rgb(
-                                                                                        146, 90, 0,
-                                                                                    ),
-                                                                                    Color32::from_rgb(
-                                                                                        254, 243,
-                                                                                        199,
-                                                                                    ),
-                                                                                )
-                                                                            } else {
-                                                                                let yellow = t
-                                                                                    .fg()
-                                                                                    .get_color(
-                                                                                        Palette::Yellow,
-                                                                                    );
-                                                                                (
-                                                                                    yellow,
-                                                                                    t.neutral_bg_tertiary()
-                                                                                        .lerp_to_gamma(
-                                                                                            yellow,
-                                                                                            0.16,
-                                                                                        ),
-                                                                                )
-                                                                            };
+                                                                            let ink = t
+                                                                                .fg()
+                                                                                .get_color(
+                                                                                    Palette::Yellow,
+                                                                                );
+                                                                            let fill = t
+                                                                                .neutral_bg_secondary()
+                                                                                .lerp_to_gamma(
+                                                                                    ink,
+                                                                                    tint_amount,
+                                                                                );
                                                                             artifact_badge(
-                                                                                ui, "Updated",
+                                                                                ui, t, "Updated",
                                                                                 ink, fill,
                                                                             );
                                                                         } else if candidate
@@ -3818,6 +3857,7 @@ impl Thread {
                                                                         {
                                                                             artifact_badge(
                                                                                 ui,
+                                                                                t,
                                                                                 "Already imported",
                                                                                 t.neutral_fg_secondary(),
                                                                                 t.neutral_bg_tertiary(),
@@ -3827,6 +3867,7 @@ impl Thread {
                                                                         {
                                                                             artifact_badge(
                                                                                 ui,
+                                                                                t,
                                                                                 "Tracked",
                                                                                 t.neutral_fg_secondary(),
                                                                                 t.neutral_bg_tertiary(),
@@ -3971,14 +4012,22 @@ fn paint_modal_action_button(
     (enabled && resp.clicked(), button.left())
 }
 
-fn artifact_badge(ui: &mut Ui, label: &str, ink: Color32, fill: Color32) {
+fn artifact_badge(ui: &mut Ui, t: &Theme, label: &str, ink: Color32, fill: Color32) {
     let galley = ui
         .painter()
         .layout_no_wrap(label.into(), FontId::proportional(STAMP_SIZE), ink);
-    let pad = vec2(Space::Xs.pts(), 1.5);
+    let pad = vec2(Space::Xs.pts(), 2.0);
     let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
-    ui.painter()
-        .rect_filled(rect, Radius::Control.corner(), fill);
+    let radius = Radius::Sm.corner();
+    ui.painter().rect_filled(rect, radius, fill);
+    if t.high_contrast {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(STROKE_HAIRLINE, ink.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+    }
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, ink);
 }
@@ -4158,7 +4207,7 @@ enum Click {
 
 fn blocky(text: &str) -> bool {
     let led = |line: &str| line.trim_start().starts_with('|');
-    text.contains("```") || text.lines().any(led)
+    text.contains("```") || text.contains("![") || text.lines().any(led)
 }
 
 #[derive(Clone, Copy)]
@@ -4421,7 +4470,7 @@ impl Turn<'_> {
             let rect = Rect::from_min_size(pos2(lay.left, y), vec2(lay.width, height));
             if focused || ui.is_rect_visible(rect) {
                 let _ = reader.handle_input(ui.ctx(), id);
-                reader.show(ui, rect, id);
+                ui.push_id(id, |ui| reader.show(ui, rect, id));
             }
             y = rect.bottom();
             if view.ended.is_some() {
@@ -4542,9 +4591,8 @@ impl Turn<'_> {
         );
         let plate = Rect::from_min_size(pos2(right - plate_size.x, y), plate_size);
         let hit = ui.interact(plate, self.salt.with("message"), Sense::hover());
-        if t.light() {
-            let border = t.neutral_bg_tertiary().lerp_to_gamma(t.neutral_bg(), 0.25);
-            paint_plate(ui, plate, Radius::Surface.corner(), message_fill(t), border);
+        if t.high_contrast {
+            paint_plate(ui, plate, Radius::Surface.corner(), message_fill(t), t.neutral_bg_tertiary());
         } else {
             ui.painter()
                 .rect_filled(plate, Radius::Surface.corner(), message_fill(t));
@@ -4552,7 +4600,7 @@ impl Turn<'_> {
         let content_rect = Rect::from_min_size(plate.min + PLATE_PAD, vec2(text_w, text_h));
         if focused || ui.is_rect_visible(plate) {
             let _ = prompt.edit.handle_input(ui.ctx(), id);
-            prompt.edit.show(ui, content_rect, id);
+            ui.push_id(id, |ui| prompt.edit.show(ui, content_rect, id));
         }
         self.card(ui, &hit, plate, view);
         y = plate.bottom();
@@ -4850,7 +4898,7 @@ impl Turn<'_> {
             pos2(at.x, at.y + height + Space::Xs.pts()),
             vec2(width, tall + 2.0 * pad),
         );
-        if t.light() {
+        if t.high_contrast {
             paint_plate(
                 ui,
                 plate,

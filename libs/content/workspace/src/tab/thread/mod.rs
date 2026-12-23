@@ -28,7 +28,7 @@ use crate::resolvers::{LinkResolver, ResolvedLink, ThreadLinkResolver};
 use crate::tab::TabResources;
 use crate::tab::markdown_editor::{MdEdit, MdLabel, MdRender};
 use crate::widgets::image_cache::ImageCache;
-use crate::workspace::{ThreadPrefs, WsPersistentStore};
+use crate::workspace::{SendShortcut, ThreadPrefs, WsPersistentStore};
 
 pub mod supervisor;
 #[cfg(test)]
@@ -2330,132 +2330,6 @@ fn message(text: &str) -> String {
     let lead = body.len() - body.trim_start().len();
     let from = body[..lead].rfind('\n').map_or(0, |at| at + 1);
     body[from..].to_string()
-}
-
-/// Strips leading indentation, blockquote markers (`> `), and list item markers
-/// (`- `, `* `, `+ `, `1. `, `1) `) so fenced code blocks nested inside quotes or
-/// lists are detected reliably.
-fn strip_fence_container_prefix(mut line: &str) -> &str {
-    loop {
-        line = line.trim_start_matches([' ', '\t']);
-        if let Some(rest) = line.strip_prefix('>') {
-            line = rest
-                .strip_prefix(' ')
-                .or_else(|| rest.strip_prefix('\t'))
-                .unwrap_or(rest);
-            continue;
-        }
-        let bytes = line.as_bytes();
-        if bytes.len() >= 2
-            && matches!(bytes[0], b'-' | b'*' | b'+')
-            && matches!(bytes[1], b' ' | b'\t')
-        {
-            line = &line[2..];
-            continue;
-        }
-        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-        if (1..=9).contains(&digits)
-            && bytes.len() >= digits + 2
-            && matches!(bytes[digits], b'.' | b')')
-            && matches!(bytes[digits + 1], b' ' | b'\t')
-        {
-            line = &line[digits + 2..];
-            continue;
-        }
-        break;
-    }
-    line
-}
-
-fn parse_fence_line(line: &str) -> Option<(char, usize, &str)> {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let rest = strip_fence_container_prefix(line);
-    let mut chars = rest.chars();
-    let marker = chars.next().filter(|&c| c == '`' || c == '~')?;
-    let run = 1 + chars.take_while(|&c| c == marker).count();
-    if run < 3 {
-        return None;
-    }
-    Some((marker, run, &rest[run..]))
-}
-
-/// True when `cursor_byte` sits inside an unclosed fenced code block (` ``` ` or `~~~`)
-/// in `text`, including at the end of an opening fence line so pressing Enter breaks onto
-/// the first line of code instead of sending the message.
-pub(super) fn in_open_code_fence(text: &str, cursor_byte: usize) -> bool {
-    let mut end = cursor_byte.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let line_start = text[..end].rfind('\n').map_or(0, |at| at + 1);
-    let line_end = text[end..]
-        .find('\n')
-        .map_or(text.len(), |offset| end + offset);
-
-    let mut open: Option<(char, usize)> = None;
-    if line_start > 0 {
-        for line in text[..line_start - 1].split('\n') {
-            let Some((marker, run, after)) = parse_fence_line(line) else {
-                continue;
-            };
-            match open {
-                None => {
-                    // CommonMark: backtick fence info strings cannot contain backticks.
-                    if marker == '`' && after.contains('`') {
-                        continue;
-                    }
-                    open = Some((marker, run));
-                }
-                Some((open_marker, open_run)) => {
-                    if marker == open_marker
-                        && run >= open_run
-                        && after.bytes().all(|b| b == b' ' || b == b'\t')
-                    {
-                        open = None;
-                    }
-                }
-            }
-        }
-    }
-
-    let before_cursor = &text[line_start..end];
-    let full_line = &text[line_start..line_end];
-    match open {
-        None => {
-            // Only open a fence if the cursor is at/after the fence marker itself AND the
-            // full line does not form an inline triple-backtick span (e.g. ```foo|```).
-            if let (Some((before_marker, _, _)), Some((full_marker, _, full_after))) =
-                (parse_fence_line(before_cursor), parse_fence_line(full_line))
-            {
-                if before_marker == full_marker {
-                    if full_marker == '`' && full_after.contains('`') {
-                        return false;
-                    }
-                    return true;
-                }
-            }
-            false
-        }
-        Some((open_marker, open_run)) => {
-            // Only close the fence if the text before the cursor already completes the
-            // closing fence and the remainder of the line is trailing spaces/tabs.
-            if let (
-                Some((before_marker, before_run, _)),
-                Some((full_marker, full_run, full_after)),
-            ) = (parse_fence_line(before_cursor), parse_fence_line(full_line))
-            {
-                if before_marker == open_marker
-                    && full_marker == open_marker
-                    && before_run >= open_run
-                    && full_run >= open_run
-                    && full_after.bytes().all(|b| b == b' ' || b == b'\t')
-                {
-                    return false;
-                }
-            }
-            true
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

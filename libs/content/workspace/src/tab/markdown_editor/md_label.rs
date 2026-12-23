@@ -111,6 +111,7 @@ impl MdLabel {
             self.renderer.interact_fragments(ui);
             self.renderer.handle_link_interactions(root, ui, false);
             self.renderer.handle_link_interactions(root, ui, true);
+            self.renderer.handle_readonly_image_interactions(root, ui);
         });
 
         for event in std::mem::take(&mut self.renderer.render_events) {

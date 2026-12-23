@@ -1660,36 +1660,51 @@ fn cmd_enter() -> egui::Event {
     }
 }
 
+fn cursor_in_code_block_at(text: &str, cursor_byte: usize) -> bool {
+    let mut edit = MdEdit::empty(egui::Context::default());
+    edit.set_text(text);
+    let offset = edit
+        .renderer
+        .offset_to_char(lb_rs::model::text::offset_types::Byte(cursor_byte));
+    edit.renderer.buffer.current.selection = (offset, offset);
+    edit.cursor_in_code_block()
+}
+
 #[test]
 fn open_code_fence_detection_matches_commonmark() {
-    assert!(!in_open_code_fence("hello", 5));
-    assert!(in_open_code_fence("```", 3));
-    assert!(in_open_code_fence("```rust", 7));
-    assert!(in_open_code_fence("```rust\nlet x = 1;", 18));
-    assert!(!in_open_code_fence("```rust\nlet x = 1;\n```", 22));
-    // Cursor moved back inside an already-closed code block stays inside the fence.
-    assert!(in_open_code_fence("```rust\nlet x = 1;\n```", 18));
+    assert!(!cursor_in_code_block_at("hello", 5));
+    assert!(cursor_in_code_block_at("```", 3));
+    assert!(cursor_in_code_block_at("```rust", 7));
+    assert!(cursor_in_code_block_at("```rust\n", 8));
+    assert!(cursor_in_code_block_at("```rust\nlet x = 1;", 18));
+    assert!(!cursor_in_code_block_at("```rust\nlet x = 1;\n```", 22));
+    // Cursor moved back inside an already-closed code block stays inside the block.
+    assert!(cursor_in_code_block_at("```rust\nlet x = 1;\n```", 18));
     // Tilde fences and longer backtick fences.
-    assert!(in_open_code_fence("~~~\n```", 7));
-    assert!(!in_open_code_fence("~~~\n```\n~~~", 11));
-    assert!(in_open_code_fence("````\n```", 8));
-    assert!(!in_open_code_fence("````\n```\n````", 13));
-    // Inline code on a single line is not a fenced block (even with cursor in the middle).
-    assert!(!in_open_code_fence("```inline```", 12));
-    assert!(!in_open_code_fence("```inline```", 6));
-    assert!(!in_open_code_fence("Run ```echo hi``` now", 21));
-    assert!(!in_open_code_fence("```rust", 0));
+    assert!(cursor_in_code_block_at("~~~\n```", 7));
+    assert!(!cursor_in_code_block_at("~~~\n```\n~~~", 11));
+    assert!(cursor_in_code_block_at("````\n```", 8));
+    assert!(!cursor_in_code_block_at("````\n```\n````", 13));
+    // Indented code block (handled natively by the GFM AST).
+    assert!(cursor_in_code_block_at("    let x = 1;", 14));
+    assert!(!cursor_in_code_block_at("    let x = 1;", 0));
+    // Inline code on a single line is not a code block (even with cursor in the middle).
+    assert!(!cursor_in_code_block_at("```inline```", 12));
+    assert!(!cursor_in_code_block_at("```inline```", 6));
+    assert!(!cursor_in_code_block_at("Run ```echo hi``` now", 21));
+    assert!(!cursor_in_code_block_at("```rust", 0));
     // Cursor at start of closing fence line is still inside the block.
-    assert!(in_open_code_fence("```rust\n```", 8));
+    assert!(cursor_in_code_block_at("```rust\n```", 8));
     // Trailing tabs and spaces on a closing fence still close it.
-    assert!(!in_open_code_fence("```rust\nlet x = 1;\n```\t ", 24));
+    assert!(!cursor_in_code_block_at("```rust\nlet x = 1;\n```\t ", 24));
     // Blockquote and list-indented (> 3 spaces) fenced code blocks.
-    assert!(in_open_code_fence("> ```rust\n> let x = 1;", 22));
-    assert!(!in_open_code_fence("> ```rust\n> let x = 1;\n> ```", 28));
-    assert!(in_open_code_fence("- item\n    ```rust\n    let x = 1;", 33));
-    assert!(!in_open_code_fence("- item\n    ```rust\n    let x = 1;\n    ```", 41));
-    assert!(in_open_code_fence("1. ```python\n   x = 1", 21));
-    assert!(!in_open_code_fence("> ```inline```", 8));
+    assert!(cursor_in_code_block_at("> ```rust\n> let x = 1;", 22));
+    assert!(!cursor_in_code_block_at("> ```rust\n> let x = 1;\n> ```", 28));
+    assert!(!cursor_in_code_block_at("> ```rust\n> let x = 1;\n", 23));
+    assert!(cursor_in_code_block_at("- item\n    ```rust\n    let x = 1;", 33));
+    assert!(!cursor_in_code_block_at("- item\n    ```rust\n    let x = 1;\n    ```", 41));
+    assert!(cursor_in_code_block_at("1. ```python\n   x = 1", 21));
+    assert!(!cursor_in_code_block_at("> ```inline```", 8));
 }
 
 #[test]
@@ -1748,6 +1763,51 @@ fn composer_shift_enter_continues_markdown_lists() {
     t.frame();
     t.frame_with(vec![shift_enter()]);
     assert_eq!(thread(&mut t).draft(), "1. one\n1. ");
+
+    // Task checkbox `- [ ] ` continuation and empty-item exit via real MdEdit Enter.
+    thread(&mut t).write("- [ ] buy milk");
+    t.frame();
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).draft(), "- [ ] buy milk\n- [ ] ");
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).draft(), "- [ ] buy milk\n");
+
+    // Blockquote `> ` continuation and empty-quote exit via real MdEdit Enter.
+    thread(&mut t).write("> quoted line");
+    t.frame();
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).draft(), "> quoted line\n> ");
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).draft(), "> quoted line\n");
+}
+
+#[test]
+fn composer_send_shortcut_cmd_enter_mode() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    assert_eq!(t.ws.composer_send_shortcut(), SendShortcut::Enter);
+    t.ws.set_composer_send_shortcut(SendShortcut::CmdEnter);
+    assert_eq!(t.ws.composer_send_shortcut(), SendShortcut::CmdEnter);
+    assert_eq!(t.ws.cfg.get_composer_send_shortcut(), SendShortcut::CmdEnter);
+    t.frame();
+    t.frame();
+
+    // Plain Enter inserts a newline and continues lists instead of sending.
+    t.frame_with(vec![egui::Event::Text("- first".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+    assert_eq!(thread(&mut t).draft(), "- first\n- ");
+
+    // Shift+Enter acts as soft break (extends list item without a new bullet marker).
+    t.frame_with(vec![egui::Event::Text("second".into())]);
+    t.frame_with(vec![shift_enter()]);
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+    assert_eq!(thread(&mut t).draft(), "- first\n- second\n  ");
+
+    // Cmd+Enter sends the message.
+    t.frame_with(vec![cmd_enter()]);
+    assert_eq!(thread(&mut t).draft(), "");
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 1);
+    until(&mut t, "cmd+enter turn ends", |a| all_ended(a, 1));
 }
 
 #[test]
@@ -2895,4 +2955,354 @@ fn touch_menu_consumes_escape_key() {
 
     assert!(thread(&mut t).touch_menu.is_none(), "Escape must close touch menu");
     assert!(!escape_remaining, "touch menu must consume Escape so it never leaks");
+}
+
+#[test]
+fn host_local_image_embed_resolves_before_import_and_switches_to_artifact_after_import() {
+    use crate::widgets::image_cache::ImageKey;
+
+    let mut t = TestWs::new();
+    let vault_img_id = t.doc("latency_p99.png", "not-a-real-png-but-valid-vault-doc");
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let repo_dir = "/tmp/test-host-repo";
+    let expected_local = std::path::PathBuf::from(format!("{repo_dir}/charts/latency_p99.png"));
+    let me = t.ws.core.get_account().unwrap().username.clone();
+    let my_device = cached_device_name();
+
+    let mut lines = Buffer::default();
+    let mut session = line(
+        now - 3000,
+        &me,
+        Body::Session {
+            harness: "claude_code".into(),
+            native: "sess".into(),
+            cwd: repo_dir.into(),
+        },
+    );
+    session.device = my_device.clone();
+    lines.push(session);
+    let mut start = line(now - 2000, &me, ask(turn, "Plot latency"));
+    start.device = my_device.clone();
+    lines.push(start);
+    lines.push(line(
+        now - 1500,
+        &me,
+        Body::Item {
+            turn,
+            agent: None,
+            item: said("Here is the chart:\n\n![chart](charts/latency_p99.png)"),
+        },
+    ));
+    lines.push(line(now - 1000, &me, Body::End { turn, outcome: Outcome::Done, detail: None }));
+
+    let thread_id =
+        t.doc("host-local-embed.thread", &String::from_utf8(lines.serialize()).unwrap());
+    t.ws.open_file(thread_id, true, true);
+    t.idle(thread_id);
+
+    // 1. On the host machine BEFORE import, relative local image resolves to ImageKey::LocalFile.
+    {
+        let chat = thread(&mut t);
+        assert_eq!(chat.host(), Host::Here);
+        let resolver = chat.thread_link_resolver(Some(turn));
+        let embeds = ImageEmbedResolver::new(chat.images.clone(), thread_id)
+            .with_thread_links(resolver, chat.embed_gen);
+
+        assert_eq!(
+            embeds.locate_key("charts/latency_p99.png"),
+            Some((ImageKey::LocalFile(expected_local.clone()), false)),
+            "host-local image embed must resolve to ImageKey::LocalFile before import on host"
+        );
+        assert_eq!(
+            embeds.locate_key("scripts/run.sh"),
+            None,
+            "executable local paths must never resolve as image embeds"
+        );
+    }
+
+    // 2. After Body::Artifact is recorded, the same embed resolves to ImageKey::File(vault_img_id).
+    lines.push(line(
+        now - 500,
+        "travis",
+        Body::Artifact {
+            path: expected_local.to_string_lossy().into_owned(),
+            rel_path: Some("charts/latency_p99.png".into()),
+            file_id: vault_img_id,
+            turn: Some(turn),
+            sha256: Some("abc123".into()),
+            version: None,
+        },
+    ));
+    {
+        let chat = thread(&mut t);
+        chat.reload(&lines.serialize());
+        let resolver = chat.thread_link_resolver(Some(turn));
+        let embeds = ImageEmbedResolver::new(chat.images.clone(), thread_id)
+            .with_thread_links(resolver, chat.embed_gen);
+
+        assert_eq!(
+            embeds.locate_key("charts/latency_p99.png"),
+            Some((ImageKey::File(vault_img_id), false)),
+            "after import, Body::Artifact must take precedence and resolve to ImageKey::File"
+        );
+    }
+
+    // 3. On a different device (Host::Elsewhere), an unimported local image must NOT resolve to LocalFile.
+    let mut remote_lines = Buffer::default();
+    let mut remote_session = line(
+        now - 3000,
+        "other-user",
+        Body::Session {
+            harness: "claude_code".into(),
+            native: "sess".into(),
+            cwd: repo_dir.into(),
+        },
+    );
+    remote_session.device = "other-machine".into();
+    remote_lines.push(remote_session);
+    let mut remote_start = line(now - 2000, "other-user", ask(turn, "Plot latency"));
+    remote_start.device = "other-machine".into();
+    remote_lines.push(remote_start);
+    remote_lines.push(line(
+        now - 1000,
+        "other-user",
+        Body::End { turn, outcome: Outcome::Done, detail: None },
+    ));
+    let remote_thread_id = t.doc(
+        "remote-local-embed.thread",
+        &String::from_utf8(remote_lines.serialize()).unwrap(),
+    );
+    t.ws.open_file(remote_thread_id, true, true);
+    t.idle(remote_thread_id);
+    {
+        let chat = thread(&mut t);
+        assert!(matches!(chat.host(), Host::Elsewhere { .. }));
+        let resolver = chat.thread_link_resolver(Some(turn));
+        let embeds = ImageEmbedResolver::new(chat.images.clone(), remote_thread_id)
+            .with_thread_links(resolver, chat.embed_gen);
+        assert_eq!(
+            embeds.locate_key("charts/latency_p99.png"),
+            None,
+            "unimported host-local image must not resolve to LocalFile on a non-host device"
+        );
+    }
+}
+
+#[test]
+fn clicking_embedded_images_in_thread_opens_vault_and_local_targets() {
+    use crate::tab::markdown_editor::widget::utils::wrap_layout::FragmentContent;
+    use crate::widgets::image_cache::encode_png as png;
+    use lb_rs::model::file_metadata::FileType;
+
+    let mut t = TestWs::new();
+    t.size = egui::vec2(900.0, 1200.0);
+    let root = t.ws.core.get_root().unwrap().id;
+    let shot = t
+        .ws
+        .create_file_at(root, "shot.png", FileType::Document, false)
+        .unwrap();
+    let picture = egui::ColorImage::filled([120, 80], egui::Color32::BLUE);
+    t.ws.core
+        .write_document(shot.id, &png(&picture).unwrap())
+        .unwrap();
+
+    // Create a real host-local PNG on disk so clicking it opens in-app (`prefer_in_app_local_files`).
+    let tmp_dir = std::env::temp_dir().join(format!("lb-thread-img-click-{}", Uuid::new_v4()));
+    let charts_dir = tmp_dir.join("charts");
+    std::fs::create_dir_all(&charts_dir).unwrap();
+    let local_png = charts_dir.join("latency_p99.png");
+    std::fs::write(&local_png, png(&picture).unwrap()).unwrap();
+    t.ws.prefer_in_app_local_files = true;
+
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let me = t.ws.core.get_account().unwrap().username.clone();
+    let my_device = cached_device_name();
+
+    let mut lines = Buffer::default();
+    let mut session = line(
+        now - 4000,
+        &me,
+        Body::Session {
+            harness: "claude_code".into(),
+            native: "sess".into(),
+            cwd: tmp_dir.to_string_lossy().into_owned(),
+        },
+    );
+    session.device = my_device.clone();
+    lines.push(session);
+    let mut start = line(now - 3000, &me, ask(turn, "Check ![prompt shot](shot.png)"));
+    start.device = my_device;
+    lines.push(start);
+    lines.push(line(
+        now - 2500,
+        &me,
+        Body::Item { turn, agent: None, item: call("c_img", "screenshot", "screen") },
+    ));
+    lines.push(line(
+        now - 2450,
+        &me,
+        Body::Item {
+            turn,
+            agent: None,
+            item: Item::Picture { call: "c_img".into(), path: "shot.png".into() },
+        },
+    ));
+    lines.push(line(
+        now - 2400,
+        &me,
+        Body::Item { turn, agent: None, item: result("c_img", Detail::None) },
+    ));
+    lines.push(line(
+        now - 2000,
+        &me,
+        Body::Item {
+            turn,
+            agent: None,
+            item: said("Answer vault:\n\n![answer shot](shot.png)\n\nLocal chart:\n\n![chart](charts/latency_p99.png)"),
+        },
+    ));
+    lines.push(line(now - 1000, &me, Body::End { turn, outcome: Outcome::Done, detail: None }));
+
+    let thread_id = t.doc("img-click.thread", &String::from_utf8(lines.serialize()).unwrap());
+    let embed_rects = |fragments: &[crate::tab::markdown_editor::widget::utils::wrap_layout::Fragment]| -> Vec<egui::Rect> {
+        fragments
+            .iter()
+            .filter(|f| matches!(f.content, FragmentContent::Embed { .. }))
+            .map(|f| f.rect)
+            .collect()
+    };
+
+    let reopen_thread = |t: &mut TestWs, step: &str| {
+        t.ws.open_file(thread_id, true, false);
+        t.idle(thread_id);
+        thread(t).rows[0].fold.chosen = Some(true);
+        for _ in 0..40 {
+            t.frame();
+            if let Some(chat) = opened(t) {
+                let row = &chat.rows[0];
+                if !embed_rects(&row.prompt.edit.renderer.fragments).is_empty()
+                    && row
+                        .shots
+                        .values()
+                        .next()
+                        .is_some_and(|s| !embed_rects(&s.renderer.fragments).is_empty())
+                    && embed_rects(&row.answer.renderer.fragments).len() >= 2
+                {
+                    // One more frame so pre_render's `interact_fragments` registers
+                    // the newly laid-out image rects in egui's hit-test cache.
+                    t.frame();
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dest = t.ws.current_dest().cloned();
+        let details = opened(t).map(|chat| {
+            let row = &chat.rows[0];
+            (
+                embed_rects(&row.prompt.edit.renderer.fragments).len(),
+                row.shots
+                    .values()
+                    .next()
+                    .map(|s| embed_rects(&s.renderer.fragments).len()),
+                embed_rects(&row.answer.renderer.fragments).len(),
+                row.fold.chosen,
+            )
+        });
+        panic!("step {step}: images not laid out; dest={dest:?}, details={details:?}");
+    };
+
+    let hover_cursor = |t: &mut TestWs, pos: Pos2| -> egui::CursorIcon {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, t.size)),
+            events: vec![egui::Event::PointerMoved(pos)],
+            ..Default::default()
+        };
+        let mut full = t.ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = t.ws.show(ui);
+                });
+            });
+        });
+        full.textures_delta.clear();
+        full.platform_output.cursor_icon
+    };
+
+    reopen_thread(&mut t, "1-answer-vault");
+
+    // 1. Hovering and clicking embedded vault image in assistant answer opens shot.png as a Lockbook tab.
+    let answer_imgs = embed_rects(&thread(&mut t).rows[0].answer.renderer.fragments);
+    assert_eq!(
+        hover_cursor(&mut t, answer_imgs[0].center()),
+        egui::CursorIcon::PointingHand,
+        "hovering a clickable embedded image in a thread must show pointing hand"
+    );
+    click(&mut t, answer_imgs[0].center());
+    t.frame();
+    assert_eq!(
+        t.ws.current_dest().cloned(),
+        Some(crate::tab::Destination::File(shot.id)),
+        "clicking embedded vault image in answer must open its Lockbook tab"
+    );
+
+    // 2. Return to thread tab and click the host-local embedded image in assistant answer.
+    reopen_thread(&mut t, "2-answer-local");
+    let answer_imgs = embed_rects(&thread(&mut t).rows[0].answer.renderer.fragments);
+    click(&mut t, answer_imgs[1].center());
+    // Local file resolution runs off the UI thread before opening the tab.
+    let started = Instant::now();
+    loop {
+        t.frame();
+        if matches!(
+            t.ws.current_dest(),
+            Some(crate::tab::Destination::LocalFile(p))
+                if p == &local_png || p.canonicalize().ok() == local_png.canonicalize().ok()
+        ) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "clicking embedded host-local image in answer must open via LocalFile pipeline; got {:?}",
+            t.ws.current_dest()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 3. Return to thread tab and click the embedded vault image in the user prompt bubble.
+    reopen_thread(&mut t, "3-prompt-vault");
+    let prompt_imgs = embed_rects(&thread(&mut t).rows[0].prompt.edit.renderer.fragments);
+    click(&mut t, prompt_imgs[0].center());
+    t.frame();
+    assert_eq!(
+        t.ws.current_dest().cloned(),
+        Some(crate::tab::Destination::File(shot.id)),
+        "clicking embedded vault image in prompt bubble must open its Lockbook tab"
+    );
+
+    // 4. Return to thread tab and click the tool-returned picture (`shots` MdLabel).
+    reopen_thread(&mut t, "4-tool-shot");
+    let shot_img = thread(&mut t)
+        .rows[0]
+        .shots
+        .values()
+        .next()
+        .and_then(|s| embed_rects(&s.renderer.fragments).into_iter().next())
+        .unwrap();
+    assert_eq!(
+        hover_cursor(&mut t, shot_img.center()),
+        egui::CursorIcon::PointingHand,
+        "hovering a tool-returned picture in a thread must show pointing hand"
+    );
+    click(&mut t, shot_img.center());
+    t.frame();
+    assert_eq!(
+        t.ws.current_dest().cloned(),
+        Some(crate::tab::Destination::File(shot.id)),
+        "clicking tool-returned picture in thread trace must open its Lockbook tab"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

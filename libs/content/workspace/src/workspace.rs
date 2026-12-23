@@ -2270,6 +2270,24 @@ impl Workspace {
         let ids = self.pending_share_ids();
         self.cfg.set_seen_pending_shares(ids);
     }
+
+    pub fn composer_send_shortcut(&self) -> SendShortcut {
+        self.cfg.get_composer_send_shortcut()
+    }
+
+    pub fn set_composer_send_shortcut(&mut self, shortcut: SendShortcut) {
+        self.cfg.set_composer_send_shortcut(shortcut);
+    }
+}
+
+/// Which key chord sends a thread composer (or inline edit) message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SendShortcut {
+    /// Plain `Enter` sends (outside code blocks); `Shift+Enter` acts as real editor `Enter`.
+    #[default]
+    Enter,
+    /// `Cmd+Enter` (macOS/iOS) / `Ctrl+Enter` (Linux/Windows) sends; plain `Enter` inserts a newline.
+    CmdEnter,
 }
 
 #[derive(Clone)]
@@ -2417,6 +2435,9 @@ pub struct WsPresistentData {
     device: Option<String>,
     #[serde(default)]
     downloaded_harnesses: HashMap<String, DownloadedHarness>,
+    /// Key chord that sends a thread composer / inline-edit message.
+    #[serde(default)]
+    composer_send_shortcut: SendShortcut,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2534,6 +2555,7 @@ impl Default for WsPresistentData {
             model_efforts: HashMap::new(),
             device: None,
             downloaded_harnesses: HashMap::new(),
+            composer_send_shortcut: SendShortcut::default(),
         }
     }
 }
@@ -2840,6 +2862,20 @@ impl WsPersistentStore {
         }
         data.threads.insert(thread, prefs.clone());
         data.threads.insert(Uuid::nil(), prefs.clone());
+        drop(data);
+        self.write_to_file();
+    }
+
+    pub fn get_composer_send_shortcut(&self) -> SendShortcut {
+        self.data.read().unwrap().composer_send_shortcut
+    }
+
+    pub fn set_composer_send_shortcut(&mut self, shortcut: SendShortcut) {
+        let mut data = self.data.write().unwrap();
+        if data.composer_send_shortcut == shortcut {
+            return;
+        }
+        data.composer_send_shortcut = shortcut;
         drop(data);
         self.write_to_file();
     }
