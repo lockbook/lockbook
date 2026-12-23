@@ -282,10 +282,7 @@ impl Thread {
         // the message box takes its keys before anything is laid out, so it grows this frame
         let composer_id = self.salt.with("thread_composer");
         let mut send = false;
-        if self.reviewing.as_ref().is_some_and(|id| {
-            let is_access = id == "access" && self.asking.is_some();
-            !is_access && !self.approvals().iter().any(|a| a.id == *id)
-        }) {
+        if elsewhere || self.reviewing != self.asking {
             self.reviewing = None;
         }
         let mut settings_open = self.touch_menu.is_some()
@@ -343,7 +340,10 @@ impl Thread {
                 } else {
                     if !composing
                         && !completing
-                        && ui.input_mut(|i| i.consume_key_exact(Modifiers::SHIFT, Key::Enter))
+                        && ui.input_mut(|i| {
+                            i.consume_key_exact(Modifiers::SHIFT, Key::Enter)
+                                || (in_fence && i.consume_key_exact(Modifiers::NONE, Key::Enter))
+                        })
                     {
                         edit.field.event.internal_events.push(
                             crate::tab::markdown_editor::input::Event::Newline { shift: false },
@@ -377,10 +377,10 @@ impl Thread {
                             && i.consume_key_exact(Modifiers::NONE, Key::Enter))
                 });
             if focused && self.editing.is_none() && !completing && !composing {
-                if ui
-                    .ctx()
-                    .input_mut(|i| i.consume_key_exact(Modifiers::SHIFT, Key::Enter))
-                {
+                if ui.ctx().input_mut(|i| {
+                    i.consume_key_exact(Modifiers::SHIFT, Key::Enter)
+                        || (in_fence && i.consume_key_exact(Modifiers::NONE, Key::Enter))
+                }) {
                     self.composer
                         .event
                         .internal_events
@@ -520,7 +520,7 @@ impl Thread {
             pos2(lay.left + APPROVAL_SIDE_INSET, box_rect.top() - visible_approval_h),
             vec2(approval_width, visible_approval_h),
         );
-        let notes_height = self.measure_notes_height(ui, lay.width, touch);
+        let notes_height = self.measure_notes_height(ui, lay.width, touch, elsewhere);
         let turns = match self.embedded {
             true => full,
             false => {
@@ -533,7 +533,7 @@ impl Thread {
         if !self.embedded {
             let notes =
                 Rect::from_min_size(pos2(lay.left, turns.bottom()), vec2(lay.width, notes_height));
-            self.show_notes(ui, &t, notes, touch);
+            self.show_notes(ui, &t, notes, touch, elsewhere);
             if has_approval_panel {
                 if let Some(approval) = shown_approval {
                     let slide_x = swap_dir * (1.0 - page_t) * 16.0;
@@ -588,6 +588,9 @@ impl Thread {
                 field_id = id;
             }
         }
+        if self.touch_menu.is_some() || self.reviewing.is_some() || self.artifact_modal.is_some() {
+            self.text_rect = Rect::NOTHING;
+        }
         let seqs = (field_id, field.renderer.buffer.current.seq, field.renderer.text_seq);
         let reported = std::mem::replace(&mut self.reported, seqs);
         let field_changed = seqs.0 != reported.0;
@@ -611,8 +614,16 @@ impl Thread {
                 .sum()
         });
         let pointer_in_rect = ui.rect_contains_pointer(rect);
-        self.user_scrolled = pointer_in_rect && scroll_delta != egui::Vec2::ZERO;
+        let overlay_open = self.touch_menu.is_some()
+            || self.reviewing.is_some()
+            || self.artifact_modal.is_some()
+            || ["thread_model", "thread_authorization"]
+                .into_iter()
+                .any(|name| context_menu::is_open_id(ui.ctx(), self.salt.with(name)));
         let steps = if touch { 0 } else { self.marker_steps(ui, rect) };
+        let no_hover = ui.input(|i| i.pointer.hover_pos().is_none());
+        let wheel_in_turns = pointer_in_rect || (no_hover && !overlay_open && steps == 0);
+        self.user_scrolled = wheel_in_turns && scroll_delta != egui::Vec2::ZERO;
         let frame = ui.ctx().cumulative_frame_nr();
         let seek = self
             .seek
@@ -621,18 +632,20 @@ impl Thread {
 
         // Stay pinned to the bottom through streaming layout growth until the user
         // explicitly scrolls or drags up, or navigates via a marker.
-        let wheel_up = pointer_in_rect && (scroll_delta.y > 0.5 || wheel_event_y > 0.0);
-        let wheel_down = pointer_in_rect && (scroll_delta.y < -0.5 || wheel_event_y < 0.0);
-        let drag_up = ui.input(|i| {
-            i.pointer.primary_down()
-                && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
-                && i.pointer.delta().y > 0.5
-        });
-        let drag_down = ui.input(|i| {
-            i.pointer.primary_down()
-                && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
-                && i.pointer.delta().y < -0.5
-        });
+        let wheel_up = wheel_in_turns && (scroll_delta.y > 0.0 || wheel_event_y > 0.0);
+        let wheel_down = wheel_in_turns && (scroll_delta.y < 0.0 || wheel_event_y < 0.0);
+        let drag_up = !overlay_open
+            && ui.input(|i| {
+                (i.pointer.primary_down() || i.any_touches())
+                    && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
+                    && i.pointer.delta().y > 0.0
+            });
+        let drag_down = !overlay_open
+            && ui.input(|i| {
+                (i.pointer.primary_down() || i.any_touches())
+                    && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
+                    && i.pointer.delta().y < 0.0
+            });
         if wheel_up || drag_up || seek.is_some() || steps != 0 {
             self.following = false;
         }
@@ -791,7 +804,7 @@ impl Thread {
                             Rect::from_min_max(origin, pos2(origin.x + ui.available_width(), y)),
                             Sense::hover(),
                         );
-                        if following {
+                        if jumping {
                             let end = Rect::from_min_size(
                                 pos2(origin.x, (y - 1.0).max(origin.y)),
                                 vec2(1.0, 1.0),
@@ -1016,8 +1029,9 @@ impl Thread {
                         });
                     }
                     rule(ui);
+                    let hint_ink = if t.light() { t.neutral_fg_secondary() } else { t.neutral() };
                     for hint in hints.into_iter().flatten() {
-                        ui.label(TypeRole::Body.rich(hint).color(t.neutral()));
+                        ui.label(TypeRole::Body.rich(hint).color(hint_ink));
                     }
                 });
             });
@@ -1040,7 +1054,7 @@ impl Thread {
         pad + body_h + Space::Xs.pts() + btn_h + pad + Space::Xs.pts()
     }
 
-    fn measure_notes_height(&self, ui: &Ui, width: f32, touch: bool) -> f32 {
+    fn measure_notes_height(&self, ui: &Ui, width: f32, touch: bool, elsewhere: bool) -> f32 {
         let row_h = if touch { TOUCH_WAITING_ROW } else { WAITING_ROW };
         let behind = self
             .tasks
@@ -1056,7 +1070,7 @@ impl Thread {
         if self.signing_row() {
             h += row_h;
         }
-        if self.asking.is_some() {
+        if !elsewhere && self.asking.is_some() {
             h += if touch { ACCESS_ROW_TOUCH } else { ACCESS_ROW_DESKTOP } + Space::Xs.pts();
         }
         if behind {
@@ -1065,7 +1079,7 @@ impl Thread {
         h
     }
 
-    fn show_notes(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, touch: bool) {
+    fn show_notes(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, touch: bool, elsewhere: bool) {
         let row_h = if touch { TOUCH_WAITING_ROW } else { WAITING_ROW };
         let mut y = rect.top();
         if let Some(error) = self.error.clone() {
@@ -1080,7 +1094,7 @@ impl Thread {
 
         if let Some(updated) = self.updated.clone() {
             let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_h));
-            if self.note(ui, t, row, &updated, t.neutral_fg_secondary(), "Hide", touch) {
+            if self.note(ui, t, row, &updated, t.neutral_fg_secondary(), "Hide") {
                 self.updated = None;
             }
             y += row_h;
@@ -1088,19 +1102,19 @@ impl Thread {
 
         if self.signing_row() {
             let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_h));
-            self.show_signing(ui, t, row, touch);
+            self.show_signing(ui, t, row);
             y += row_h;
         }
 
-        if let Some(asking) = self.asking.clone() {
-            let card_h = if touch { ACCESS_ROW_TOUCH } else { ACCESS_ROW_DESKTOP };
-            let card = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), card_h));
-            let how = if asking.write { "read and write in" } else { "read" };
-            let text = format!("Lockbook asks to {how} {}: {}", asking.path, asking.reason);
-            if let Some(answer) = self.ask(ui, t, card, &text, "access", None) {
-                self.answer(answer.allows());
+        if !elsewhere {
+            if let Some(asking) = self.asking.clone() {
+                let card_h = if touch { ACCESS_ROW_TOUCH } else { ACCESS_ROW_DESKTOP };
+                let card = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), card_h));
+                if let Some(answer) = self.ask(ui, t, card, &asking) {
+                    self.answer(answer.allows());
+                }
+                y += card_h + Space::Xs.pts();
             }
-            y += card_h + Space::Xs.pts();
         }
 
         let row = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), row_h));
@@ -1267,9 +1281,8 @@ impl Thread {
         dismissed
     }
 
-    fn note(
-        &self, ui: &Ui, t: &Theme, row: Rect, text: &str, ink: Color32, tip: &str, touch: bool,
-    ) -> bool {
+    fn note(&self, ui: &Ui, t: &Theme, row: Rect, text: &str, ink: Color32, tip: &str) -> bool {
+        let touch = is_touch(ui.ctx());
         let close_w = if touch { TOUCH_ACTION_SIZE } else { WAITING_ROW };
         let label = GlyphonLabel::new(&text.replace('\n', " "), ink)
             .font_size(TRACE_SIZE)
@@ -1296,7 +1309,7 @@ impl Thread {
         !matches!(self.account, None | Some((_, Signed::Checking(_) | Signed::In)))
     }
 
-    fn show_signing(&mut self, ui: &Ui, t: &Theme, row: Rect, touch: bool) {
+    fn show_signing(&mut self, ui: &Ui, t: &Theme, row: Rect) {
         let Some((harness, signed)) = &self.account else { return };
         let (harness, title) = (*harness, harness.title());
         let now = match signed {
@@ -1335,7 +1348,7 @@ impl Thread {
             }
             _ => return,
         };
-        let clicked = self.buttons(ui, t, row, &text, "signing", &buttons, touch);
+        let clicked = self.buttons(ui, t, row, &text, "signing", &buttons);
         let methods = match signed {
             Signed::Out(methods) => methods.clone(),
             _ => Vec::new(),
@@ -1381,8 +1394,9 @@ impl Thread {
     }
 
     fn buttons(
-        &self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str, labels: &[&str], touch: bool,
+        &self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str, labels: &[&str],
     ) -> Vec<Response> {
+        let touch = is_touch(ui.ctx());
         let btn_h = if touch { TOUCH_BUTTON_HEIGHT } else { WAITING_ROW - Space::Xs.pts() };
         let mut right = row.right();
         let mut placed = Vec::new();
@@ -1424,30 +1438,21 @@ impl Thread {
         placed
     }
 
-    fn ask(
-        &mut self, ui: &Ui, t: &Theme, row: Rect, text: &str, key: &str, wider: Option<&str>,
-    ) -> Option<Answer> {
+    fn ask(&mut self, ui: &Ui, t: &Theme, row: Rect, asking: &Asking) -> Option<Answer> {
+        let key = "access";
         let touch = is_touch(ui.ctx());
+        let how = if asking.write { "read and write in" } else { "read" };
+        let text = format!("Lockbook asks to {how} {}: {}", asking.path, asking.reason);
         // Render access requests inside a calm, padded surface card so they read cleanly.
-        let inner_row = if key == "access" {
-            let fill = if t.light() {
-                t.neutral_bg_secondary()
-            } else {
-                t.wash_toward_neutral_fg(t.neutral_bg_secondary(), 0.03)
-            };
-            paint_plate(ui, row, Radius::Control.corner(), fill, t.neutral_bg_tertiary());
-            row.shrink2(vec2(Space::Md.pts(), Space::Xxs.pts()))
+        let fill = if t.light() {
+            t.neutral_bg_secondary()
         } else {
-            row
+            t.wash_toward_neutral_fg(t.neutral_bg_secondary(), 0.03)
         };
+        paint_plate(ui, row, Radius::Control.corner(), fill, t.neutral_bg_tertiary());
+        let inner_row = row.shrink2(vec2(Space::Md.pts(), Space::Xxs.pts()));
         let btn_pad_x = if touch { Space::Md.pts() } else { Space::Sm.pts() };
-        let btn_h = if touch {
-            TOUCH_BUTTON_HEIGHT
-        } else if key == "access" {
-            26.0
-        } else {
-            WAITING_ROW - Space::Xs.pts()
-        };
+        let btn_h = if touch { TOUCH_BUTTON_HEIGHT } else { 26.0 };
         let button_text = |label: &str| {
             ui.painter().layout_no_wrap(
                 label.into(),
@@ -1456,32 +1461,21 @@ impl Thread {
             )
         };
         let button_width = |label: &str| button_text(label).size().x + 2.0 * btn_pad_x;
-        let widening = wider.map_or(0.0, |_| button_width(ALLOW_FOLDER) + Space::Xs.pts());
         let room = inner_row.width()
             - button_width("Deny")
             - button_width("Review…").max(button_width("Allow"))
             - 2.0 * Space::Xs.pts()
             - Space::Sm.pts();
-        let layout = |room: f32| {
-            GlyphonLabel::new(&text.replace(['\r', '\n'], " "), t.neutral_fg())
-                .font_size(TRACE_SIZE)
-                .max_width(room.max(1.0))
-                .text_overflow(TextOverflow::EndEllipsis)
-                .build(ui.ctx())
-        };
-        let mut label = layout(room - widening);
-        // Never allow a command directly from a shortened preview; on touch also require
-        // review when an access request's reason is truncated (no hover tooltip on touch).
-        let truncated = label.elided || room - widening <= 0.0 || text.contains(['\n', '\r']);
-        let review = (key != "access" || touch) && truncated;
-        if review && widening > 0.0 {
-            label = layout(room);
-        }
+        let label = GlyphonLabel::new(&text.replace(['\r', '\n'], " "), t.neutral_fg())
+            .font_size(TRACE_SIZE)
+            .max_width(room.max(1.0))
+            .text_overflow(TextOverflow::EndEllipsis)
+            .build(ui.ctx());
+        // On touch, require review when an access request's reason is truncated (no hover tooltip on touch).
+        let truncated = label.elided || room <= 0.0 || text.contains(['\n', '\r']);
+        let review = touch && truncated;
         let positive = if review { "Review…" } else { "Allow" };
-        let mut buttons = vec![("Deny", Answer::Deny), (positive, Answer::Allow)];
-        if wider.is_some() && !review {
-            buttons.push((ALLOW_FOLDER, Answer::AllowWider));
-        }
+        let buttons = [("Deny", Answer::Deny), (positive, Answer::Allow)];
         let mut right = inner_row.right();
         let mut answer = None;
         for (label, chosen) in buttons {
@@ -1505,12 +1499,11 @@ impl Thread {
                 .rect_filled(button, Radius::Control.corner(), fill);
             ui.painter()
                 .galley(button.center() - said.size() / 2.0, said, ink);
-            if let (Answer::AllowWider, Some(wider)) = (chosen, wider) {
-                tip_text(ui.ctx(), &resp, format!("Allow it to {wider} from now on"));
-            }
             if resp.clicked() {
                 if review && chosen == Answer::Allow {
-                    self.reviewing = Some(key.to_owned());
+                    self.reviewing = Some(asking.clone());
+                    self.touch_menu = None;
+                    context_menu::close(ui.ctx());
                 } else {
                     answer = Some(chosen);
                 }
@@ -1529,58 +1522,44 @@ impl Thread {
             ui.interact(said, self.salt.with(("thread_ask_said", key)), Sense::hover())
         };
         if touch && whole.clicked() {
-            self.reviewing = Some(key.to_owned());
+            self.reviewing = Some(asking.clone());
+            self.touch_menu = None;
+            context_menu::close(ui.ctx());
         } else if !touch && !review {
             tip_text(ui.ctx(), &whole, text);
         }
         label.paint(ui.painter(), at);
-        if self.reviewing.as_deref() == Some(key) {
+        if self.reviewing.as_ref() == Some(asking) {
             let size = ui.ctx().content_rect().size();
             let modal =
                 egui::Modal::new(self.salt.with(("thread_review", key))).show(ui.ctx(), |ui| {
                     ui.set_width((size.x - 2.0 * EDGE).clamp(120.0, COLUMN));
                     ui.add_space(Space::Xxs.pts());
-                    ui.heading(if key == "access" { "Access request" } else { "Review request" });
+                    ui.heading("Access request");
                     ui.add_space(Space::Xs.pts());
                     ui.separator();
                     ui.add_space(Space::Xs.pts());
                     ScrollArea::vertical()
                         .max_height(size.y * 0.55)
                         .show(ui, |ui| {
-                            if key == "access" {
-                                if let Some(asking) = &self.asking {
-                                    let mode =
-                                        if asking.write { "Read and write" } else { "Read only" };
-                                    ui.label(
-                                        RichText::new(format!("{mode} · {}", asking.path))
-                                            .monospace()
-                                            .strong()
-                                            .color(t.neutral_fg()),
-                                    );
-                                    ui.add_space(Space::Xs.pts());
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&asking.reason)
-                                                .size(PROMPT_SIZE)
-                                                .color(t.neutral_fg_secondary()),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                } else {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(text).size(PROMPT_SIZE))
-                                            .wrap()
-                                            .selectable(true),
-                                    );
-                                }
-                            } else {
-                                ui.add(
-                                    egui::Label::new(RichText::new(text).monospace())
-                                        .wrap()
-                                        .selectable(true),
-                                );
-                            }
+                            let mode =
+                                if asking.write { "Read and write" } else { "Read only" };
+                            ui.label(
+                                RichText::new(format!("{mode} · {}", asking.path))
+                                    .monospace()
+                                    .strong()
+                                    .color(t.neutral_fg()),
+                            );
+                            ui.add_space(Space::Xs.pts());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&asking.reason)
+                                        .size(PROMPT_SIZE)
+                                        .color(t.neutral_fg_secondary()),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
                         });
                     ui.add_space(Space::Xs.pts());
                     ui.separator();
@@ -1601,14 +1580,6 @@ impl Thread {
                             .clicked()
                         {
                             answer = Some(Answer::Allow);
-                        }
-                        if let Some(wider) = wider {
-                            let widen = ui
-                                .add(egui::Button::new(ALLOW_FOLDER).min_size(min_btn))
-                                .on_hover_text(format!("Allow it to {wider} from now on"));
-                            if widen.clicked() {
-                                answer = Some(Answer::AllowWider);
-                            }
                         }
                     });
                 });
@@ -1754,7 +1725,7 @@ impl Thread {
                 (&next_resp, phosphor::CARET_RIGHT, idx + 1 < count),
             ] {
                 let ink = if !enabled {
-                    t.neutral()
+                    if t.light() { t.neutral_fg_secondary() } else { t.neutral() }
                 } else if resp.hovered() {
                     t.neutral_fg()
                 } else {
@@ -1914,6 +1885,7 @@ impl Thread {
             rect.min + vec2(BOX_PAD, box_pad_y),
             vec2(rect.width() - 2.0 * BOX_PAD, text_height),
         );
+        self.composer.renderer.code_block_fill = Some(t.neutral_bg());
         self.composer.show(ui, text_rect, composer_id);
         self.text_rect = text_rect;
         let agent = self.agent();
@@ -1970,7 +1942,10 @@ impl Thread {
         let send_resp = ui.interact(send_rect, self.salt.with("thread_send"), sense_click());
         let (plate, ink) = match can_send {
             true => (t.neutral_fg(), t.neutral_bg()),
-            false => (t.neutral_bg_tertiary(), t.neutral()),
+            false => (
+                t.neutral_bg_tertiary(),
+                if t.light() { t.neutral_fg_secondary() } else { t.neutral() },
+            ),
         };
         ui.painter()
             .rect_filled(send_rect, Radius::Control.corner(), plate);
@@ -2459,6 +2434,9 @@ impl Thread {
                         ) + &authorization_help,
                     );
                     if touch {
+                        if lockbook && matches!(touch_menu, Some(TouchMenu::Auth)) {
+                            touch_menu = None;
+                        }
                         let mut just_opened = false;
                         if model_resp.clicked() {
                             touch_menu = match touch_menu {
@@ -2490,6 +2468,7 @@ impl Thread {
                                 ui,
                                 t,
                                 anchor,
+                                rect.top(),
                                 menu_kind,
                                 just_opened,
                                 agent,
@@ -2818,9 +2797,11 @@ impl Thread {
                     .as_deref()
                     .and_then(Agent::named)
                     .unwrap_or(Agent::Runs(Harness::ClaudeCode));
+                let preserved_dir =
+                    prefs.dir.or_else(|| (!lockbook).then(|| self.dir()).flatten());
                 let fresh = ThreadPrefs {
                     harness,
-                    dir: prefs.dir,
+                    dir: preserved_dir,
                     auto_attach_embeds: prefs.auto_attach_embeds,
                     capture_git_checkpoint: prefs.capture_git_checkpoint,
                     ..Default::default()
@@ -2938,20 +2919,33 @@ impl Thread {
     #[allow(clippy::too_many_arguments)]
     fn show_touch_menu(
         touch_menu: &mut Option<TouchMenu>, salt: Id, ui: &Ui, t: &Theme, anchor: Rect,
-        kind: TouchMenu, just_opened: bool, agent: Agent, begun: bool, can_switch_in_place: bool,
-        lockbook: bool, choosing: bool, chatgpt_status: &lb_chat::chatgpt::Status,
-        auto_attach_embeds: bool, capture_git_checkpoint: bool, can_import_artifacts: bool,
-        models: &Options, selected_model: Option<&str>, efforts: &Options,
-        selected_effort: Option<&str>, speed_actions: &[context_menu::SliderAction<Pick>],
-        harnesses: &Options, permissions: &[(&str, Option<&str>)],
-        selected_permission: Option<&str>,
+        box_top: f32, kind: TouchMenu, just_opened: bool, agent: Agent, begun: bool,
+        can_switch_in_place: bool, lockbook: bool, choosing: bool,
+        chatgpt_status: &lb_chat::chatgpt::Status, auto_attach_embeds: bool,
+        capture_git_checkpoint: bool, can_import_artifacts: bool, models: &Options,
+        selected_model: Option<&str>, efforts: &Options, selected_effort: Option<&str>,
+        speed_actions: &[context_menu::SliderAction<Pick>], harnesses: &Options,
+        permissions: &[(&str, Option<&str>)], selected_permission: Option<&str>,
     ) -> Option<Pick> {
         let ctx = ui.ctx();
-        let mut bounds = ctx.content_rect();
-        bounds.max.y = anchor.top() - Space::Xs.pts();
+        let screen = ctx.content_rect();
+        let mut bounds = screen;
+        bounds.max.y = (box_top - Space::Xs.pts()).max(bounds.min.y);
         let menu_w = (bounds.width() - 2.0 * EDGE).clamp(220.0, 320.0);
-        let max_h = (bounds.height() - 2.0 * EDGE).clamp(120.0, 420.0);
+        let max_h = (bounds.height() - 2.0 * EDGE).clamp(0.0, 420.0);
         let mut chosen: Option<Pick> = None;
+
+        // Full-screen click-absorbing dismiss layer beneath the menu area so tapping outside
+        // dismisses the menu without activating buttons behind it.
+        let backdrop = egui::Area::new(salt.with("thread_touch_menu_backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen.size(), Sense::click()).1
+            })
+            .inner;
 
         let touch_row =
             |ui: &mut Ui, id: Id, label: &str, selected: bool, trailing: Option<&str>| {
@@ -2974,17 +2968,21 @@ impl Thread {
                     );
                 }
                 let lead = Space::Sm.pts();
-                let text_g = ui.painter().layout_no_wrap(
-                    label.to_owned(),
-                    FontId::proportional(COMPOSER_TEXT_SIZE),
-                    t.neutral_fg(),
-                );
-                ui.painter().galley(
-                    pos2(rect.left() + lead, rect.center().y - text_g.size().y / 2.0),
-                    text_g,
-                    t.neutral_fg(),
-                );
-                if let Some(glyph) = trailing.or(selected.then_some(phosphor::CHECK)) {
+                let trailing_glyph = trailing.or(selected.then_some(phosphor::CHECK));
+                let trailing_room = if trailing_glyph.is_some() {
+                    20.0 + Space::Xs.pts()
+                } else {
+                    0.0
+                };
+                let max_label_w = (rect.width() - 2.0 * lead - trailing_room).max(20.0);
+                let text_label = GlyphonLabel::new(label, t.neutral_fg())
+                    .font_size(COMPOSER_TEXT_SIZE)
+                    .max_width(max_label_w)
+                    .text_overflow(TextOverflow::EndEllipsis)
+                    .build(ui.ctx());
+                let text_y = rect.center().y - text_label.size.y / 2.0;
+                text_label.paint(ui.painter(), pos2(rect.left() + lead, text_y));
+                if let Some(glyph) = trailing_glyph {
                     let ink = if selected { t.accent() } else { t.neutral_fg_secondary() };
                     let g = ui
                         .painter()
@@ -3001,16 +2999,14 @@ impl Thread {
         let header = |ui: &mut Ui, text: &str| {
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-            let g = ui.painter().layout_no_wrap(
-                text.to_owned(),
-                FontId::proportional(STAMP_SIZE),
-                t.neutral_fg_secondary(),
-            );
-            ui.painter().galley(
-                pos2(rect.left() + Space::Sm.pts(), rect.center().y - g.size().y / 2.0),
-                g,
-                t.neutral_fg_secondary(),
-            );
+            let lead = Space::Sm.pts();
+            let label = GlyphonLabel::new(text, t.neutral_fg_secondary())
+                .font_size(STAMP_SIZE)
+                .max_width((rect.width() - 2.0 * lead).max(20.0))
+                .text_overflow(TextOverflow::EndEllipsis)
+                .build(ui.ctx());
+            let label_y = rect.center().y - label.size.y / 2.0;
+            label.paint(ui.painter(), pos2(rect.left() + lead, label_y));
         };
 
         let sep = |ui: &mut Ui| {
@@ -3333,10 +3329,11 @@ impl Thread {
         let panel_rect = area.response.rect;
         let escape = ctx.input(|i| i.key_pressed(Key::Escape));
         let click_outside = !just_opened
-            && ctx.input(|i| i.pointer.primary_clicked())
-            && ctx
-                .input(|i| i.pointer.interact_pos())
-                .is_some_and(|p| !panel_rect.contains(p) && !anchor.contains(p));
+            && (backdrop.clicked()
+                || (ctx.input(|i| i.pointer.primary_clicked())
+                    && ctx
+                        .input(|i| i.pointer.interact_pos())
+                        .is_some_and(|p| !panel_rect.contains(p) && !anchor.contains(p))));
         if escape || click_outside {
             *touch_menu = None;
         }
@@ -4298,6 +4295,7 @@ impl Turn<'_> {
             egui::StrokeKind::Inside,
         );
         let editor = self.salt.with("edit_prompt");
+        edit.field.renderer.code_block_fill = Some(self.t.neutral_bg());
         edit.field.show(ui, edit.rect, editor);
         edit.field.show_completions(ui);
 

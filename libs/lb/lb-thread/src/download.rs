@@ -27,9 +27,10 @@ pub enum Update {
 
 impl Harness {
     pub fn downloadable(self) -> bool {
+        let supported_os = matches!(std::env::consts::OS, "macos" | "linux");
+        let supported_arch = matches!(std::env::consts::ARCH, "x86_64" | "aarch64");
         match self {
-            Harness::ClaudeCode => platform(Vendor::Claude).is_some(),
-            Harness::Antigravity => platform(Vendor::Antigravity).is_some(),
+            Harness::ClaudeCode | Harness::Antigravity => supported_os && supported_arch,
             Harness::Codex => false,
         }
     }
@@ -130,15 +131,21 @@ fn platform(vendor: Vendor) -> Option<String> {
         (_, "aarch64") => "arm64",
         _ => return None,
     };
-    let on_musl = os == "linux"
-        && ["/lib/libc.musl-x86_64.so.1", "/lib/libc.musl-aarch64.so.1"]
-            .iter()
-            .any(|lib| Path::new(lib).exists());
+    let on_musl = os == "linux" && is_musl_linux();
     let (sep, musl) = match vendor {
         Vendor::Claude => ("-", "-musl"),
         Vendor::Antigravity => ("_", "_musl"),
     };
     Some(format!("{os}{sep}{arch}{}", if on_musl { musl } else { "" }))
+}
+
+fn is_musl_linux() -> bool {
+    static ON_MUSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON_MUSL.get_or_init(|| {
+        ["/lib/libc.musl-x86_64.so.1", "/lib/libc.musl-aarch64.so.1"]
+            .iter()
+            .any(|lib| Path::new(lib).exists())
+    })
 }
 
 fn fetch_claude(base: &str, home: &Path, mut on: impl FnMut(Fetch)) -> Result<(), Error> {

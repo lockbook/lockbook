@@ -164,7 +164,23 @@ pub fn seed(buffer: &Buffer) -> String {
     let left_out = from.saturating_sub(1);
 
     let mut seed = String::from("<thread-history>\n");
-    match crate::handoff::latest_session(buffer) {
+    let prev_session = buffer
+        .lines()
+        .filter_map(|line| match &line.body {
+            Body::Session { harness, native, cwd } if !native.is_empty() => {
+                Some(lb_rs::model::thread::Session {
+                    by: &line.by,
+                    device: &line.device,
+                    harness,
+                    native,
+                    cwd,
+                })
+            }
+            _ => None,
+        })
+        .last()
+        .or_else(|| crate::handoff::latest_session(buffer));
+    match prev_session {
         Some(s) => seed.push_str(&format!(
             "This conversation continues a thread that ran as a session on {}'s device {}, in \
              {}. That session isn't available here, so this is its record",
@@ -308,5 +324,37 @@ mod tests {
         let seed = seed(&buffer);
         assert!(seed.contains("the first thread's record"));
         assert!(seed.find("the first thread's record") < seed.find("next step please"));
+    }
+
+    #[test]
+    fn seed_prefers_last_active_native_session_over_empty_handoff_marker() {
+        let mut buffer = Buffer::default();
+        buffer.push(Line {
+            id: Uuid::new_v4(),
+            ts: 0,
+            by: "alice".into(),
+            device: "alice-mac".into(),
+            body: Body::Session {
+                harness: "claude_code".into(),
+                native: "sess-123".into(),
+                cwd: "/work/repo".into(),
+            },
+        });
+        turn(&mut buffer, "do work", vec![said("done")], Some(Outcome::Done));
+        buffer.push(Line {
+            id: Uuid::new_v4(),
+            ts: 1,
+            by: "bob".into(),
+            device: "bob-linux".into(),
+            body: Body::Session {
+                harness: "codex".into(),
+                native: String::new(),
+                cwd: "/work/empty-handoff".into(),
+            },
+        });
+
+        let generated = seed(&buffer);
+        assert!(generated.contains("alice's device alice-mac, in /work/repo"));
+        assert!(!generated.contains("/work/empty-handoff"));
     }
 }

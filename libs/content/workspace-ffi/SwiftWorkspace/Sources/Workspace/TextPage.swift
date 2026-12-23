@@ -162,6 +162,16 @@
                 if frame != local {
                     frame = local
                 }
+                if isHidden {
+                    isHidden = false
+                }
+            } else {
+                if frame != .zero {
+                    frame = .zero
+                }
+                if !isHidden {
+                    isHidden = true
+                }
             }
             text.apply(output)
             // The page moved under a still finger: the selection follows.
