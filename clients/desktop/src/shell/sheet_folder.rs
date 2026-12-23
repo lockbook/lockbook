@@ -376,7 +376,7 @@ fn show_fuzzy_destination_palette(
     let focus_id = Id::unique((key, "need_focus"));
 
     let mut query: String = ctx.data(|d| d.get_temp(query_id)).unwrap_or_default();
-    let mut selected_idx: usize = ctx.data(|d| d.get_temp(idx_id)).unwrap_or(0);
+    let stored_idx: Option<usize> = ctx.data(|d| d.get_temp(idx_id));
     let need_focus: bool = ctx.data(|d| d.get_temp(focus_id)).unwrap_or(true);
 
     // Collect valid destination folders (excluding moved folders & their descendants to prevent cycles).
@@ -482,6 +482,17 @@ fn show_fuzzy_destination_palette(
         && !matched.iter().any(|c| c.label.eq_ignore_ascii_case(q_trim)))
     .then(|| q_trim.to_owned());
     let total_rows = matched.len() + usize::from(new_folder_name.is_some());
+    let is_move = matches!(target, FuzzyMoveTarget::Move(_));
+    let current_parent_id = is_move.then_some(initial_dest).flatten();
+    let default_idx = if q_trim.is_empty()
+        && current_parent_id.is_some_and(|pref| matched.first().is_some_and(|c| c.id == pref))
+        && matched.len() > 1
+    {
+        1
+    } else {
+        0
+    };
+    let mut selected_idx = stored_idx.unwrap_or(default_idx);
     if total_rows > 0 {
         selected_idx = selected_idx.min(total_rows - 1);
     } else {
@@ -536,6 +547,7 @@ fn show_fuzzy_destination_palette(
     Area::new(Id::unique(key))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_TOP, vec2(0.0, 84.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             let frame_idx = ui.painter().add(egui::Shape::Noop);
             let inner = egui::Frame::new()
@@ -575,8 +587,12 @@ fn show_fuzzy_destination_palette(
                     ScrollView::vertical(&ds.cs, el, Id::unique((key, "scroll")))
                         .extent(Extent::Fixed(list_h))
                         .cross(list_w)
+                        .content_hint(total_rows as f32 * row_h)
                         .ground(bg)
-                        .edges(Edge::Open, Edge::Open)
+                        .edges(Edge::ChromeRuled, Edge::Open)
+                        .row(row_h)
+                        .tail(false)
+                        .keyboard_nav(false)
                         .show(ui, |ui, port| {
                             ui.set_width(list_w);
                             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -640,34 +656,76 @@ fn show_fuzzy_destination_palette(
                                     );
                                 }
 
-                                // Trailing muted parent trail
-                                let trail_w = if cand.parent_trail.is_empty() {
-                                    0.0
-                                } else {
-                                    let (t_sh, t_m) = prepare_custom(
+                                // Trailing muted parent trail + optional `"Current"` tag on the item's current parent.
+                                let is_current_parent =
+                                    current_parent_id.is_some_and(|pref| pref == cand.id);
+                                let mut right_edge = r.right() - 10.0;
+                                if is_current_parent {
+                                    let (csh, cm) = prepare_custom(
                                         ui.ctx(),
-                                        &cand.parent_trail,
-                                        TextRole::Caption.size(),
-                                        TextRole::Caption.line_height(),
-                                        Weight::Regular,
-                                        ds.cs.muted_text,
-                                        (list_w * 0.42).max(60.0),
+                                        "Current",
+                                        TextRole::Kicker.size(),
+                                        TextRole::Kicker.line_height(),
+                                        Weight::Strong,
+                                        if is_sel {
+                                            ds.cs.accent().text_low()
+                                        } else {
+                                            ds.cs.muted_text
+                                        },
+                                        72.0,
                                         1,
                                         false,
                                         false,
                                     );
-                                    let tw = t_m.box_rect.width();
+                                    let cw = cm.box_rect.width() + 10.0;
+                                    let pill_r = egui::Rect::from_min_size(
+                                        pos2(right_edge - cw, r.center().y - 9.0),
+                                        vec2(cw, 18.0),
+                                    );
+                                    let pill_bg = if is_sel {
+                                        ds.cs.accent().ui_bg_hover()
+                                    } else {
+                                        ds.cs.neutral.ui_bg()
+                                    };
+                                    ui.painter().rect_filled(pill_r, CornerRadius::same(4), pill_bg);
                                     paint_on_baseline(
                                         ui.painter(),
-                                        t_sh,
-                                        t_m,
-                                        r.right() - 10.0 - tw,
-                                        r.center().y + t_m.ascender_h * 0.5,
+                                        csh,
+                                        cm,
+                                        pill_r.left() + 5.0,
+                                        pill_r.center().y + cm.ascender_h * 0.5,
                                     );
-                                    tw + 14.0
-                                };
+                                    right_edge = pill_r.left() - 8.0;
+                                }
+                                if !cand.parent_trail.is_empty() {
+                                    let max_trail = ((right_edge - r.left() - 96.0).min(list_w * 0.42))
+                                        .max(0.0);
+                                    if max_trail >= 40.0 {
+                                        let (t_sh, t_m) = prepare_custom(
+                                            ui.ctx(),
+                                            &cand.parent_trail,
+                                            TextRole::Caption.size(),
+                                            TextRole::Caption.line_height(),
+                                            Weight::Regular,
+                                            ds.cs.muted_text,
+                                            max_trail,
+                                            1,
+                                            false,
+                                            false,
+                                        );
+                                        let tw = t_m.box_rect.width();
+                                        paint_on_baseline(
+                                            ui.painter(),
+                                            t_sh,
+                                            t_m,
+                                            right_edge - tw,
+                                            r.center().y + t_m.ascender_h * 0.5,
+                                        );
+                                        right_edge -= tw + 8.0;
+                                    }
+                                }
 
-                                let text_w = (list_w - 32.0 - trail_w - 8.0).max(40.0);
+                                let text_w = (right_edge - (r.left() + 30.0)).max(40.0);
                                 let (sh, m) = prepare_custom(
                                     ui.ctx(),
                                     &cand.label,
@@ -754,6 +812,42 @@ fn show_fuzzy_destination_palette(
                             super::sheet_links::show_link_plan(app, ui, t, queue, &change);
                         }
                     }
+
+                    // 28pt keyboard footer legend matching the `⌘K` Command Palette.
+                    ui.add_space(4.0);
+                    let foot_w = pal_w - 20.0;
+                    let (fsep, _) = ui.allocate_exact_size(vec2(foot_w, 1.0), Sense::hover());
+                    ui.painter().hline(
+                        fsep.left()..=fsep.right(),
+                        fsep.top() + 0.5,
+                        Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+                    );
+                    let (foot_r, _) = ui.allocate_exact_size(vec2(foot_w, 28.0), Sense::hover());
+                    let verb = if is_move { "Move" } else { "Save" };
+                    let footer_txt = format!(
+                        "↑↓ Navigate  ·  ⏎ {verb}  ·  Esc Close     {} folder{}",
+                        matched.len(),
+                        if matched.len() == 1 { "" } else { "s" }
+                    );
+                    let (fsh, fm) = prepare_custom(
+                        ui.ctx(),
+                        &footer_txt,
+                        TextRole::Kicker.size(),
+                        TextRole::Kicker.line_height(),
+                        Weight::Regular,
+                        ds.cs.muted_text,
+                        (foot_w - 4.0).max(60.0),
+                        1,
+                        false,
+                        false,
+                    );
+                    paint_on_baseline(
+                        ui.painter(),
+                        fsh,
+                        fm,
+                        foot_r.left() + 2.0,
+                        foot_r.center().y + fm.ascender_h * 0.5,
+                    );
                 })
                 .response;
 
@@ -822,6 +916,7 @@ pub(crate) fn show_decline_share(
     Area::new(Id::unique("shell_decline_share"))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             // Pure confirm (delete): muted title · Md · bold summary · Md · danger footer.
             // Identity lives in the summary — no second title/subject line.
@@ -945,6 +1040,7 @@ fn folder_picker_sheet(
     Area::new(Id::unique(salt))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, 360.0, |ui| {
                 if sheet_title_muted(ui, t, action) {

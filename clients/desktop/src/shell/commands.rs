@@ -563,10 +563,15 @@ impl CommandScopeStack {
     pub fn ranked_matches(&self, query: &str) -> Vec<RankedCommand> {
         let q = query.trim();
         let mut out = Vec::new();
+        let mut seen_labels = std::collections::HashSet::<String>::new();
         for (depth, scope) in self.scopes.iter().enumerate() {
             let proximity_bonus = ((16usize.saturating_sub(depth)) as i32) * 8;
             for cmd in &scope.commands {
+                let norm_label = cmd.label.to_ascii_lowercase();
                 if q.is_empty() {
+                    if !seen_labels.insert(norm_label) {
+                        continue;
+                    }
                     out.push(RankedCommand {
                         scope_title: scope.title.clone(),
                         scope_tag: scope.tag.clone(),
@@ -579,7 +584,7 @@ impl CommandScopeStack {
                     let s_kw = (fuzzy_score(q, cmd.keywords) * 4) / 5;
                     let s_tag = (fuzzy_score(q, &scope.tag) * 3) / 5;
                     let best = s_lbl.max(s_kw).max(s_tag);
-                    if best > 0 {
+                    if best > 0 && seen_labels.insert(norm_label) {
                         out.push(RankedCommand {
                             scope_title: scope.title.clone(),
                             scope_tag: scope.tag.clone(),
@@ -595,6 +600,55 @@ impl CommandScopeStack {
         }
         out
     }
+}
+
+/// Byte-index `(start, end)` highlight spans in `text` matching `query`
+/// (prefers contiguous case-insensitive substring match, falling back to
+/// subsequence characters). All returned indices are valid UTF-8 boundaries.
+pub fn fuzzy_match_ranges(query: &str, text: &str) -> Vec<(usize, usize)> {
+    let q_chars: Vec<char> = query.trim().chars().map(|c| c.to_ascii_lowercase()).collect();
+    if q_chars.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let t_chars: Vec<(usize, usize, char)> = text
+        .char_indices()
+        .map(|(i, c)| (i, i + c.len_utf8(), c.to_ascii_lowercase()))
+        .collect();
+
+    // 1. Contiguous substring match (prefer word-boundary hits).
+    if q_chars.len() <= t_chars.len() {
+        let mut best_sub: Option<(usize, usize)> = None;
+        for start in 0..=t_chars.len() - q_chars.len() {
+            if (0..q_chars.len()).all(|k| t_chars[start + k].2 == q_chars[k]) {
+                let at_boundary = start == 0 || !t_chars[start - 1].2.is_ascii_alphanumeric();
+                let span = (t_chars[start].0, t_chars[start + q_chars.len() - 1].1);
+                if at_boundary {
+                    return vec![span];
+                }
+                if best_sub.is_none() {
+                    best_sub = Some(span);
+                }
+            }
+        }
+        if let Some(span) = best_sub {
+            return vec![span];
+        }
+    }
+
+    // 2. Subsequence match merged into contiguous byte ranges.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut qi = 0usize;
+    for &(b0, b1, ch) in &t_chars {
+        if qi < q_chars.len() && ch == q_chars[qi] {
+            if let Some(last) = ranges.last_mut().filter(|r| r.1 == b0) {
+                last.1 = b1;
+            } else {
+                ranges.push((b0, b1));
+            }
+            qi += 1;
+        }
+    }
+    if qi == q_chars.len() { ranges } else { Vec::new() }
 }
 
 /// Prefix / word-boundary / substring / subsequence fuzzy score (`0` = no match).
@@ -1016,5 +1070,33 @@ mod tests {
             beta.iter().any(|c| c.id == CommandId::FolderNewThread),
             "beta accounts must see New Thread in folder commands"
         );
+    }
+
+    #[test]
+    fn ranked_matches_deduplicates_identical_labels_and_highlights_fuzzy_spans() {
+        let mut stack = CommandScopeStack::default();
+        stack.push_outer(CommandScope {
+            title: "App".into(),
+            tag: "App".into(),
+            commands: vec![
+                Command::new(CommandId::AppNewNote, "New Note", None, true, "note", Action::Create),
+                Command::new(CommandId::AppNewFolder, "New Folder", None, false, "folder", Action::Create),
+            ],
+        });
+        stack.push_inner(CommandScope {
+            title: "Home".into(),
+            tag: "Home".into(),
+            commands: vec![
+                Command::new(CommandId::FolderNewNote, "New Note", None, true, "note", Action::Create),
+            ],
+        });
+        let hits = stack.ranked_matches("new");
+        let note_hits: Vec<_> = hits.iter().filter(|h| h.command.label == "New Note").collect();
+        assert_eq!(note_hits.len(), 1, "identical labels across scopes must be deduplicated");
+        assert_eq!(note_hits[0].scope_tag, "Home", "innermost scope must win deduplication");
+
+        assert_eq!(fuzzy_match_ranges("note", "New Note in Home"), vec![(4, 8)]);
+        assert_eq!(fuzzy_match_ranges("nf", "New Folder"), vec![(0, 1), (4, 5)]);
+        assert!(fuzzy_match_ranges("xyz", "New Folder").is_empty());
     }
 }

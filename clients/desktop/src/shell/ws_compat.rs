@@ -395,7 +395,7 @@ fn paint_thread_card_preview(ui: &mut egui::Ui, lines: &[(bool, String)]) -> boo
             ink,
             max_w,
             max_lines,
-            true,
+            false,
             false,
         );
         paint_on_baseline(ui.painter(), sh, m, rect.left(), y + m.ascender_h);
@@ -591,15 +591,19 @@ impl CardPreviewCache {
                 }
             }
 
-            match &mut entry.state {
+            let prev_clip = ui.clip_rect();
+            ui.set_clip_rect(ui.max_rect().intersect(prev_clip));
+            let painted = match &mut entry.state {
                 CardPreviewState::Open(tab) => {
                     tab.show(ui);
-                    return true;
+                    true
                 }
-                CardPreviewState::Thread(lines) => {
-                    return paint_thread_card_preview(ui, lines);
-                }
-                CardPreviewState::Loading(_) | CardPreviewState::Failed => {}
+                CardPreviewState::Thread(lines) => paint_thread_card_preview(ui, lines),
+                CardPreviewState::Loading(_) | CardPreviewState::Failed => false,
+            };
+            ui.set_clip_rect(prev_clip);
+            if painted {
+                return true;
             }
         }
         false

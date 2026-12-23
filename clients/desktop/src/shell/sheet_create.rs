@@ -84,6 +84,7 @@ pub(crate) fn show_create(
     Area::new(Id::unique("shell_create"))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             // a re-measure keeps the last height for its frame
             let last_h = ctx.data(|d| d.get_temp::<f32>(create_last_h_key()));

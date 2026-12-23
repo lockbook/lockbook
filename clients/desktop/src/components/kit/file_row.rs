@@ -1255,7 +1255,7 @@ impl<'a> FileRow<'a> {
                         neu.ui_bg_active(),
                         press_t,
                     );
-                    (fill, Stroke::NONE, neu.text_high(), neu.text_low(), cs.muted_text)
+                    (fill, sel_border(true), neu.text_high(), neu.text_low(), cs.muted_text)
                 }
                 UnfocusedSelection::AccentRail => {
                     left_rail = true;
@@ -1269,7 +1269,7 @@ impl<'a> FileRow<'a> {
                         neu.ui_bg_active(),
                         press_t,
                     );
-                    (fill, Stroke::NONE, neu.text_high(), neu.text_low(), cs.muted_text)
+                    (fill, sel_border(true), neu.text_high(), neu.text_low(), cs.muted_text)
                 }
                 UnfocusedSelection::KeepAccent => match el.selection_surface {
                     SelectionSurface::AccentTint | SelectionSurface::AccentSolid => {

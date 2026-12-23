@@ -768,9 +768,14 @@ impl ShellApp {
         }
 
         // After apply so same-frame failures (rename, share, …) paint this pass.
-        let restores = self
-            .toasts
-            .show(ctx, &t, self.toast_bottom_clearance, &mut self.queue);
+        let toast_left_inset = if self.product_open() { self.docked_sidebar_w } else { 0.0 };
+        let restores = self.toasts.show(
+            ctx,
+            &t,
+            self.toast_bottom_clearance,
+            toast_left_inset,
+            &mut self.queue,
+        );
         for backups in restores {
             apply::spawn_restore_attachments(self, ctx, backups);
         }
@@ -2404,6 +2409,53 @@ pub(crate) mod test_harness {
         assert!(
             (root_opacity - 1.0).abs() < 1e-6,
             "modal must preserve root opacity=1.0 so sticky headers stay opaque (got {root_opacity})"
+        );
+    }
+
+    #[test]
+    fn f2_inline_rename_from_focused_sidebar_stays_open_and_accepts_text() {
+        let mut h = HeadlessShell::new();
+        let alpha_id = h.vault.alpha_id;
+
+        // Open Alpha.md as the active tab, select it in the sidebar, and focus the sidebar.
+        h.app.push(super::action::Action::OpenFile(alpha_id));
+        h.step(vec![]);
+        h.app.session.ready_mut().unwrap().select_only(alpha_id);
+        h.app.sidebar_focused = true;
+        h.ctx.memory_mut(|m| m.request_focus(ShellApp::sidebar_focus_id()));
+        h.step(vec![]);
+        assert_eq!(h.ready().workspace.current_tab_id(), Some(alpha_id));
+        assert!(h.app.sidebar_focused, "sidebar should hold focus before F2");
+
+        // Press F2: opens inline rename in the Universal Object Bar and blurs the sidebar.
+        h.press_key(egui::Key::F2, egui::Modifiers::NONE);
+        assert!(
+            h.app.inline_rename_active(),
+            "F2 on active document from focused sidebar must open inline_rename"
+        );
+        assert!(!h.app.sidebar_focused, "opening inline_rename must blur the sidebar");
+
+        // Must stay open across multiple idle frames without self-committing or vanishing.
+        for frame in 0..3 {
+            h.step(vec![]);
+            assert!(
+                h.app.inline_rename_active(),
+                "inline_rename vanished on frame {frame} after F2"
+            );
+        }
+
+        // Typed text must land in the inline rename stem.
+        h.type_text("Renamed");
+        h.step(vec![]);
+        let ren = h
+            .app
+            .inline_rename
+            .as_ref()
+            .expect("inline_rename must still be open after typing");
+        assert!(
+            ren.stem.contains("Renamed"),
+            "expected typed text in inline_rename stem, got {:?}",
+            ren.stem
         );
     }
 }

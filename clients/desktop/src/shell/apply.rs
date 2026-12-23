@@ -853,6 +853,9 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             if is_active_in_object_bar {
                 // R1: Direct inline edit right in the Universal Object Bar leaf crumb.
+                // Release sidebar keyboard focus so `editor.rs` doesn't reclaim focus
+                // away from the inline rename input on the same frame.
+                app.blur_sidebar(ctx);
                 app.inline_rename = Some(super::InlineRenameState {
                     id,
                     stem,
@@ -1913,6 +1916,7 @@ fn instant_create(
                 app.workspace_view = None;
             }
             let (edit_stem, ext) = rename_split_stem_ext(&file.name, is_folder);
+            app.blur_sidebar(ctx);
             app.inline_rename = Some(super::InlineRenameState {
                 id: file.id,
                 stem: edit_stem,

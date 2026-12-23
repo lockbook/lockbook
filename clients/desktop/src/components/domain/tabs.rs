@@ -34,10 +34,11 @@ use crate::shell::titlebar::{
 };
 
 const TAB_PAD_X: f32 = 11.0;
+const TAB_PAD_X_COMPRESSED: f32 = 8.0;
 const TAB_MAX_W: f32 = 194.0;
 const TAB_MIN_W: f32 = 92.0;
 /// Minimum shrunk tab width before horizontal overflow scrolling begins (`M18`).
-const TAB_SHRINK_MIN_W: f32 = 92.0;
+const TAB_SHRINK_MIN_W: f32 = 128.0;
 const TAB_ICON_W: f32 = 16.0;
 const TAB_ICON_GAP: f32 = 6.0;
 const CLOSE_SLOT: f32 = 18.0;
@@ -47,7 +48,7 @@ const OVERFLOW_BTN_SLOT: f32 = 28.0;
 /// is never clipped flat against the viewport edge (`L21`).
 const STRIP_END_PAD: f32 = 2.0;
 /// Width of the subtle horizontal edge fade painted when the tab strip overflows.
-const EDGE_FADE_W: f32 = 18.0;
+const EDGE_FADE_W: f32 = 26.0;
 /// Top air inside `HEADER_H` so attached canvas plates read as grounded tabs.
 const TAB_TOP_AIR: f32 = 5.0;
 /// Edge band + max speed for horizontal auto-scroll while reordering tabs.
@@ -696,6 +697,7 @@ fn overflow_menu_icon(tab: &TabInfo) -> &'static str {
         return phosphor::HOUSE;
     }
     match &tab.place.dest {
+        Destination::File(_) => ds::file_icon_for(&tab.title, false, false).phosphor_glyph(),
         Destination::Search(st) => match crate::shell::ws_compat::browse_mode_of(st) {
             BrowseMode::Folder => phosphor::FOLDER,
             BrowseMode::Recents => phosphor::CLOCK,
@@ -834,11 +836,19 @@ fn tab_content_center_y(body: Rect) -> f32 {
     (top + bottom) * 0.5
 }
 
+/// Gracefully tighten horizontal padding on compressed tabs so shrunk titles
+/// keep extra readable characters before ellipsis kicks in.
+fn tab_pad_x(width: f32) -> f32 {
+    let t = ((width - TAB_SHRINK_MIN_W) / 28.0).clamp(0.0, 1.0);
+    TAB_PAD_X_COMPRESSED + t * (TAB_PAD_X - TAB_PAD_X_COMPRESSED)
+}
+
 /// Consistent label width reserving the close slot at rest, hover, and active
 /// so hovering an inactive tab never re-truncates or reflows its title (`N10`).
 fn tab_label_max_width(body: Rect, text_start_x: f32) -> f32 {
+    let pad_x = tab_pad_x(body.width());
     let close_reserve = CLOSE_SLOT + 2.0;
-    (body.right() - TAB_PAD_X - close_reserve - text_start_x).max(8.0)
+    (body.right() - pad_x - close_reserve - text_start_x).max(8.0)
 }
 
 fn tab_button(
@@ -896,7 +906,8 @@ fn tab_button(
     };
 
     let cy = tab_content_center_y(body);
-    let mut cx = body.left() + TAB_PAD_X;
+    let pad_x = tab_pad_x(body.width());
+    let mut cx = body.left() + pad_x;
     let icon_w = TAB_ICON_W;
 
     let tab_ds = ds.with_file_color(tab.effective_color);
@@ -995,7 +1006,7 @@ fn tab_button(
     let mut close = false;
     let mut close_over = false;
     if show_close {
-        let close_center = pos2(body.right() - TAB_PAD_X - CLOSE_SLOT / 2.0, cy);
+        let close_center = pos2(body.right() - pad_x - CLOSE_SLOT / 2.0, cy);
         let close_vis = Rect::from_center_size(close_center, vec2(20.0, 20.0));
         let close_hit = Rect::from_center_size(close_center, vec2(24.0, 24.0));
         let close_id = ui.scope_id().with("shell_tab_close").with(index);
@@ -1339,15 +1350,15 @@ mod tests {
         let pref = vec![180.0, 180.0, 180.0, 180.0, 180.0, 180.0, 180.0];
         let gap = 2.0;
 
-        // 7 tabs at 180pt = 1274pt preferred; in 760pt strip they shrink to fit without scrolling.
-        let shrunk = layout_tab_widths(&pref, 760.0, gap);
-        assert!(strip_content_w(&shrunk, gap) <= 760.0);
+        // 7 tabs at 180pt = 1274pt preferred; in 1000pt strip they shrink to fit without scrolling.
+        let shrunk = layout_tab_widths(&pref, 1000.0, gap);
+        assert!(strip_content_w(&shrunk, gap) <= 1000.0);
         assert!(shrunk.iter().all(|&w| w >= TAB_SHRINK_MIN_W));
 
-        // In 400pt strip, 7 tabs cannot fit at TAB_SHRINK_MIN_W -> true overflow.
-        let overflowed = layout_tab_widths(&pref, 400.0, gap);
+        // In 760pt strip, 7 tabs cannot fit at TAB_SHRINK_MIN_W (128pt) -> true overflow.
+        let overflowed = layout_tab_widths(&pref, 760.0, gap);
         let cw = strip_content_w(&overflowed, gap);
-        assert!(cw > 400.0);
+        assert!(cw > 760.0);
         assert!(overflowed.iter().all(|&w| (w - TAB_SHRINK_MIN_W).abs() < 0.5));
 
         // Activating the last tab scrolls it completely into view.
@@ -1422,11 +1433,12 @@ mod tests {
         assert_eq!(cy_active, inactive_chrome.center().y);
 
         // Label max width is constant regardless of hover or active state.
-        let text_start_x = body.left() + TAB_PAD_X + TAB_ICON_W + TAB_ICON_GAP;
+        let pad_x = tab_pad_x(body.width());
+        let text_start_x = body.left() + pad_x + TAB_ICON_W + TAB_ICON_GAP;
         let w_rest = tab_label_max_width(body, text_start_x);
         let w_hover = tab_label_max_width(body, text_start_x);
         assert_eq!(w_rest, w_hover);
-        let close_left = body.right() - TAB_PAD_X - CLOSE_SLOT - 2.0;
+        let close_left = body.right() - pad_x - CLOSE_SLOT - 2.0;
         assert!(
             text_start_x + w_rest <= close_left + 0.01,
             "label must stay clear of the reserved close button slot at rest and hover"

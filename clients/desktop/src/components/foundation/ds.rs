@@ -159,6 +159,8 @@ impl DesktopDs {
             if high_contrast { SurfaceBorder::Hairline } else { SurfaceBorder::None };
         let secondary_style =
             if high_contrast { SecondaryStyle::Bordered } else { SecondaryStyle::Plate };
+        let selection_border =
+            if high_contrast { SelectionBorder::Crisp } else { SelectionBorder::None };
 
         let elements = DesignElements {
             corner: CornerStyle::Soft,
@@ -168,7 +170,7 @@ impl DesktopDs {
             press_feel: PressFeel::ColorOnly,
             stack_stagger: StackStagger::Relaxed,
             file_icon_palette: FileIconPalette::Accent,
-            selection_border: SelectionBorder::None,
+            selection_border,
             glow_lift: GlowLift::Classic,
             surface: SurfaceStyle { border: surface_border, shadow: SurfaceShadow::Contact },
             list_grouping: controls.settings_group,

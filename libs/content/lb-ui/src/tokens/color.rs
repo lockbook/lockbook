@@ -33,7 +33,7 @@ pub const TARGET_MUTED_TEXT_LIGHT_LC: f32 = 66.0;
 pub const TARGET_MUTED_TEXT_LIGHT_HIGH_LC: f32 = 78.0;
 /// Minimum APCA contrast for chromatic `ink` on `canvas` / `subtle` / `tint_fill`.
 pub const TARGET_HUE_INK_DARK_LC: (f32, f32, f32) = (60.0, 55.0, 48.0);
-pub const TARGET_HUE_INK_DARK_HIGH_LC: (f32, f32, f32) = (74.0, 68.0, 60.0);
+pub const TARGET_HUE_INK_DARK_HIGH_LC: (f32, f32, f32) = (66.0, 60.0, 54.0);
 pub const TARGET_HUE_INK_LIGHT_LC: (f32, f32, f32) = (72.0, 65.0, 54.0);
 pub const TARGET_HUE_INK_LIGHT_HIGH_LC: (f32, f32, f32) = (84.0, 78.0, 68.0);
 /// Minimum APCA contrast for `on_solid` over `solid`.
@@ -844,8 +844,15 @@ fn derive_hue_palette(
                 steps[i] = oklch_to_srgb_gamut(l, peak_c * C_LOW_F[i], h_deg);
             }
             let top = if contrast == Contrast::High { 0.97 } else { 0.95 };
-            const T_HI: [(f32, f32); 3] = [(0.34, 0.88), (0.68, 0.64), (1.00, 0.32)];
-            for (k, (t, cf)) in T_HI.into_iter().enumerate() {
+            // In High Contrast Dark, keep Step 11 near the chromatic APCA knee
+            // with full chroma so Red/Danger retains unmistakable red identity
+            // instead of desaturating to pale near-white.
+            let t_hi: [(f32, f32); 3] = if contrast == Contrast::High {
+                [(0.34, 0.88), (0.55, 0.92), (1.00, 0.32)]
+            } else {
+                [(0.34, 0.88), (0.68, 0.64), (1.00, 0.32)]
+            };
+            for (k, (t, cf)) in t_hi.into_iter().enumerate() {
                 let l = pk + t * (top - pk);
                 steps[9 + k] = oklch_to_srgb_gamut(l, peak_c * cf, h_deg);
             }
@@ -1322,6 +1329,18 @@ mod tests {
                             assert!(
                                 c_ink >= min_c,
                                 "{} Dark Yellow ink {} washed out (C={c_ink:.3} < {min_c:.3})",
+                                seed.name,
+                                hex(p.ink)
+                            );
+                        }
+                        if accent == Accent::Red
+                            && mode == Mode::Dark
+                            && contrast == Contrast::High
+                        {
+                            let c_ink = srgb_to_oklch(p.ink).c;
+                            assert!(
+                                c_ink >= 0.10,
+                                "{} High Contrast Dark Red ink {} washed out (C={c_ink:.3} < 0.10)",
                                 seed.name,
                                 hex(p.ink)
                             );

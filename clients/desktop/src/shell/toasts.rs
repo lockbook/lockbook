@@ -18,7 +18,7 @@ use crate::components::ds::{
     kit::elements::paint_icon_centered,
     kit::feedback::StatusTone,
     kit::space::Space as DsSpace,
-    kit::text::{Ink, TextRole, paint_role},
+    kit::text::{Ink, TextRole, paint_on_baseline, prepare_custom},
 };
 use crate::components::domain::attachments::DeletedAttachmentBackup;
 use super::action::Action;
@@ -174,12 +174,14 @@ impl ToastHost {
         });
     }
 
-    /// Drain worker inbox, expire old toasts, paint DS toast stack at bottom-center.
+    /// Drain worker inbox, expire old toasts, paint DS toast stack centered over the
+    /// workspace canvas (`left_inset` = docked sidebar width, `0.0` when full-window).
     ///
     /// `bottom_clearance` lifts the stack cleanly above bottom docks (such as a
     /// `.thread` composer dock) so toasts never obscure dock chips (`L20`).
     pub fn show(
-        &mut self, ctx: &egui::Context, _t: &Theme, bottom_clearance: f32, queue: &mut Vec<Action>,
+        &mut self, ctx: &egui::Context, _t: &Theme, bottom_clearance: f32, left_inset: f32,
+        queue: &mut Vec<Action>,
     ) -> Vec<Vec<DeletedAttachmentBackup>> {
         let mut restores = Vec::new();
         for (kind, message) in self.inbox.drain() {
@@ -205,7 +207,10 @@ impl ToastHost {
         let ds = DesktopDs::resolve(ctx);
         let el = ds.el();
         let screen = ctx.content_rect();
-        let max_w = (screen.width() - DsSpace::S24.pts() * 2.0).clamp(220.0, 440.0);
+        let left_inset = left_inset.max(0.0);
+        let canvas_w = (screen.width() - left_inset).max(220.0);
+        let max_w = (canvas_w - DsSpace::S24.pts() * 2.0).clamp(220.0, 440.0);
+        let anchor_x_off = left_inset * 0.5;
         let pad_x = 12.0;
         let pad_y = 10.0;
         let gap = 8.0;
@@ -257,8 +262,9 @@ impl ToastHost {
                 .order(Order::Foreground)
                 .anchor(
                     Align2::CENTER_BOTTOM,
-                    vec2(0.0, -(screen.bottom() - bottom_y) + dy),
+                    vec2(anchor_x_off, -(screen.bottom() - bottom_y) + dy),
                 )
+                .fade_in(false)
                 .interactable(has_action)
                 .sense(Sense::hover())
                 .show(ctx, |ui| {
@@ -270,10 +276,28 @@ impl ToastHost {
                         .show(ui, |ui| {
                             let content_w = (max_w - pad_x * 2.0).max(160.0);
                             let act_reserve = if has_action { 78.0 } else { 0.0 };
+                            let msg_max_w = (content_w - 24.0 - act_reserve).max(80.0);
+                            let (msg_sh, msg_m) = prepare_custom(
+                                ui.ctx(),
+                                &it.message,
+                                TextRole::Ui.size(),
+                                TextRole::Ui.line_height(),
+                                TextRole::Ui.default_weight(),
+                                text_ink.resolve(&ds.cs),
+                                msg_max_w,
+                                3,
+                                false,
+                                false,
+                            );
+                            let row_h = msg_m.box_rect.height().max(if has_action {
+                                ButtonSize::Compact.height()
+                            } else {
+                                TextRole::Ui.line_height()
+                            });
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
                                 let (ic_r, _) =
-                                    ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                                    ui.allocate_exact_size(vec2(16.0, row_h), Sense::hover());
                                 paint_icon_centered(
                                     ui.painter(),
                                     ic_r.center(),
@@ -282,16 +306,22 @@ impl ToastHost {
                                     el.icon_style,
                                     tone.ink(&ds.cs),
                                 );
-                                paint_role(
-                                    ui,
-                                    &ds.cs,
-                                    TextRole::Ui,
-                                    text_ink,
-                                    None,
-                                    &it.message,
-                                    (content_w - 24.0 - act_reserve).max(80.0),
-                                    3,
+                                let (msg_r, _) = ui.allocate_exact_size(
+                                    vec2(msg_m.box_rect.width(), row_h),
+                                    Sense::hover(),
                                 );
+                                if msg_m.lines <= 1 {
+                                    paint_on_baseline(
+                                        ui.painter(),
+                                        msg_sh,
+                                        msg_m,
+                                        msg_r.left(),
+                                        msg_r.center().y + msg_m.ascender_h * 0.5,
+                                    );
+                                } else {
+                                    let top = msg_r.center().y - msg_m.box_rect.height() * 0.5;
+                                    msg_sh.paint(ui.painter(), pos2(msg_r.left(), top));
+                                }
                                 if let Some(act) = &it.action {
                                     let btn = DsButton::new(&ds.cs, Emphasis::Secondary)
                                         .label(&act.label)
@@ -371,7 +401,7 @@ mod tests {
         ctx.run_pass(input.clone(), |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, &mut q);
+            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -386,7 +416,7 @@ mod tests {
         ctx.run_pass(input, |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, &mut q);
+            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -409,7 +439,7 @@ mod tests {
             ctx.run_pass(input.clone(), |ctx| {
                 install(ctx);
                 let mut q = Vec::new();
-                let _ = host.show(ctx, &theme, 0.0, &mut q);
+                let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
             })
             .textures_delta
             .clear();
@@ -421,7 +451,7 @@ mod tests {
         ctx.run_pass(input.clone(), |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, &mut q);
+            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -433,7 +463,7 @@ mod tests {
         ctx.run_pass(input, |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, &mut q);
+            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -449,7 +479,7 @@ mod tests {
         ctx.run_pass(away.clone(), |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, &mut q);
+            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
@@ -458,10 +488,39 @@ mod tests {
         ctx.run_pass(away, |ctx| {
             install(ctx);
             let mut q = Vec::new();
-            let _ = host.show(ctx, &theme, 0.0, &mut q);
+            let _ = host.show(ctx, &theme, 0.0, 0.0, &mut q);
         })
         .textures_delta
         .clear();
         assert!(host.items.is_empty());
+    }
+
+    #[test]
+    fn toast_centers_over_workspace_canvas_when_sidebar_docked() {
+        let ctx = Context::default();
+        let _ = workspace_rs::register_font_system(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 700.0));
+        let input = RawInput { screen_rect: Some(screen), ..Default::default() };
+        let theme = Theme::default(workspace_rs::theme::palette_v2::Mode::Dark);
+
+        let mut host = ToastHost::default();
+        host.info("Saved");
+        let sidebar_w = 252.0;
+        for _ in 0..2 {
+            ctx.run_pass(input.clone(), |ctx| {
+                install(ctx);
+                let mut q = Vec::new();
+                let _ = host.show(ctx, &theme, 0.0, sidebar_w, &mut q);
+            })
+            .textures_delta
+            .clear();
+        }
+        let rect = hit_rects(&ctx)[0];
+        let expected_cx = sidebar_w + (screen.width() - sidebar_w) * 0.5;
+        assert!(
+            (rect.center().x - expected_cx).abs() < 2.0,
+            "toast center x={:.1} should align with workspace canvas center {expected_cx:.1}",
+            rect.center().x
+        );
     }
 }

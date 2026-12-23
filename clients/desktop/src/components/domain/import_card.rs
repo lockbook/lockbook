@@ -318,6 +318,7 @@ pub fn show_import_tray(
     Area::new(Id::unique("shell_import_tray"))
         .order(Order::Foreground)
         .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -16.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             ui.set_width(tray_w);
             ui.spacing_mut().item_spacing = vec2(0.0, 8.0);

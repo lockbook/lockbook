@@ -179,6 +179,7 @@ fn show_delete(
     Area::new(Id::unique("shell_delete"))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, panel_w, |ui| {
                 // Pure confirm: optional folder tree + item list + copy + calm footer.
@@ -572,6 +573,7 @@ fn show_rename(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut V
     Area::new(Id::unique("shell_rename"))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, 320.0, |ui| {
                 if sheet_title_muted(ui, t, "Rename") {

@@ -627,6 +627,8 @@ fn page_chatgpt_body(app: &ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Act
                     if Button::quiet(t, "Cancel").show(ui).clicked() {
                         queue.push(A::ChatGptCancelSignIn);
                     }
+                    ui.add_space(Space::Sm.pts());
+                    ui.spinner();
                 },
             );
         } else if app.chatgpt.status.signed_in {
