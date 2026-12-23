@@ -506,6 +506,7 @@ pub fn show(
                                                     item,
                                                     selected,
                                                     !query_empty,
+                                                    &state.query,
                                                     keymap,
                                                 );
                                                 if hovered && pointer_moved {
@@ -668,9 +669,10 @@ fn paint_group_header(ui: &mut Ui, ds: &DesktopDs, width: f32, title: &str) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_command_row(
     ui: &mut Ui, ds: &DesktopDs, width: f32, item: &RankedCommand, selected: bool,
-    show_scope_tag: bool, keymap: &Keymap<'_>,
+    show_scope_tag: bool, query: &str, keymap: &Keymap<'_>,
 ) -> (bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
     if resp.hovered() {
@@ -748,13 +750,22 @@ fn paint_command_row(
     }
 
     if show_scope_tag && !item.scope_tag.is_empty() {
+        let (pill_bg, pill_ink) = if selected {
+            if item.command.destructive {
+                (ds.cs.danger().ui_bg_hover(), ds.cs.danger().text_low())
+            } else {
+                (ds.cs.accent().ui_bg_hover(), ds.cs.accent().text_low())
+            }
+        } else {
+            (ds.cs.neutral.subtle_bg(), ds.cs.muted_text)
+        };
         let (tsh, tm) = prepare_custom(
             ui.ctx(),
             &item.scope_tag,
             TextRole::Kicker.size(),
             TextRole::Kicker.line_height(),
             Weight::Regular,
-            ds.cs.muted_text,
+            pill_ink,
             96.0,
             1,
             false,
@@ -767,7 +778,7 @@ fn paint_command_row(
                 vec2(tw, 18.0),
             );
             ui.painter()
-                .rect_filled(tr, CornerRadius::same(4), ds.cs.neutral.subtle_bg());
+                .rect_filled(tr, CornerRadius::same(4), pill_bg);
             paint_on_baseline(
                 ui.painter(),
                 tsh,
@@ -780,25 +791,73 @@ fn paint_command_row(
     }
 
     let lbl_w = (right_x - x).max(20.0);
-    let (lsh, lm) = prepare_custom(
-        ui.ctx(),
-        &item.command.label,
-        13.5,
-        18.0,
-        if selected { Weight::Strong } else { Weight::Regular },
-        ink,
-        lbl_w,
-        1,
-        false,
-        false,
-    );
-    paint_on_baseline(
-        ui.painter(),
-        lsh,
-        lm,
-        x,
-        rect.center().y + lm.ascender_h * 0.5,
-    );
+    let label = &item.command.label;
+    let match_ranges = if query.trim().is_empty() {
+        Vec::new()
+    } else {
+        crate::shell::commands::fuzzy_match_ranges(query, label)
+    };
+    if !match_ranges.is_empty() {
+        let is_ink_accent = ds.cs.seed.accent == crate::components::ds::kit::color::Accent::Ink;
+        let hl_color = if item.command.destructive {
+            ds.cs.danger().text_low()
+        } else {
+            ds.cs.accent().text_low()
+        };
+        let mut cursor = 0usize;
+        let mut spans: Vec<(&str, bool)> = Vec::with_capacity(match_ranges.len() * 2 + 1);
+        for (s, e) in match_ranges {
+            if s > cursor {
+                spans.push((&label[cursor..s], false));
+            }
+            if e > s {
+                spans.push((&label[s..e], true));
+            }
+            cursor = e;
+        }
+        if cursor < label.len() {
+            spans.push((&label[cursor..], false));
+        }
+        let shaped = if is_ink_accent && !item.command.destructive {
+            workspace_rs::widgets::GlyphonLabel::new_rich(spans, ink)
+        } else {
+            let colored_spans: Vec<(&str, Option<Color32>)> = spans
+                .into_iter()
+                .map(|(txt, hit)| (txt, hit.then_some(hl_color)))
+                .collect();
+            workspace_rs::widgets::GlyphonLabel::new_colored(colored_spans, ink)
+        }
+        .font_size(13.5)
+        .line_height(18.0)
+        .max_width(lbl_w)
+        .text_overflow(workspace_rs::widgets::TextOverflow::EndEllipsis)
+        .max_lines(1)
+        .build(ui.ctx());
+        let first_baseline = shaped.baseline(ui.ctx()).unwrap_or(18.0 * 0.78);
+        let ascender_h = crate::components::ds::kit::text::FontMetrics::interface().ascender_em * 13.5;
+        let top = (rect.center().y + ascender_h * 0.5) - first_baseline;
+        shaped.paint(ui.painter(), pos2(x, top));
+    } else {
+        let (lsh, lm) = prepare_custom(
+            ui.ctx(),
+            label,
+            13.5,
+            18.0,
+            if selected { Weight::Strong } else { Weight::Regular },
+            ink,
+            lbl_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            lsh,
+            lm,
+            x,
+            rect.center().y + lm.ascender_h * 0.5,
+        );
+    }
 
     (resp.clicked(), resp.hovered())
 }

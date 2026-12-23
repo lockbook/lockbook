@@ -454,48 +454,34 @@ pub fn show_local_file(
         queue.push(A::RevealLocalFile(path.to_path_buf()));
     }
 
-    // Subtle "Read-only" badge pill before the action buttons.
-    let badge_text = "Read-only";
-    let (badge_sh, badge_m) = prepare_custom(
-        ui.ctx(),
-        badge_text,
-        11.0,
-        14.0,
-        Weight::Strong,
-        ds.cs.neutral.text_low(),
-        90.0,
-        1,
-        false,
-        false,
-    );
-    let badge_w = badge_m.box_rect.width() + 14.0;
-    let badge_h = 20.0;
+    // DS "Read-only" badge pill before the action buttons.
+    let badge = ds::kit::feedback::Badge::new("Read-only")
+        .tone(ds::kit::feedback::StatusTone::Neutral)
+        .style(ds.feedback);
+    let badge_w = badge.measure_width(ui, &ds.cs);
+    let badge_h = ds::kit::feedback::Badge::height();
     let badge_r = Rect::from_center_size(pos2(right_x - badge_w * 0.5 - 4.0, cy), vec2(badge_w, badge_h));
-    ui.painter().rect_filled(badge_r, CornerRadius::same(10), ds.cs.neutral.ui_bg());
-    ui.painter().rect_stroke(
+    let _ = crate::components::place_at(
+        ui,
         badge_r,
-        CornerRadius::same(10),
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
-        egui::StrokeKind::Inside,
-    );
-    paint_on_baseline(
-        ui.painter(),
-        badge_sh,
-        badge_m,
-        badge_r.left() + 7.0,
-        cy + badge_m.ascender_h * 0.5,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| badge.show(ui, &ds.cs, ds.el()),
     );
     right_x = badge_r.left() - 10.0;
 
-    // Left cluster: parent path (muted) + caret + filename (strong).
+    // Left cluster: parent path (muted, $HOME -> ~, start/middle-elided so leaf parent stays visible)
+    // + caret + filename (strong).
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_owned)
         .unwrap_or_else(|| path.display().to_string());
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
     let parent_display = path
         .parent()
-        .map(|p| p.display().to_string())
+        .map(|p| shorten_local_parent_path(p, home_dir.as_deref()))
         .filter(|s| !s.is_empty());
 
     let mut x = rect.left() + h_pad;
@@ -520,9 +506,11 @@ pub fn show_local_file(
         let sep_w = 15.0;
         let avail_parent_w = (max_right - x - leaf_w - sep_w - 8.0).max(0.0);
         if avail_parent_w >= 48.0 {
+            let fitted_parent =
+                fit_local_parent_path(ui.ctx(), &parent_str, avail_parent_w, ds.cs.neutral.text_low());
             let (par_sh, par_m) = prepare_custom(
                 ui.ctx(),
-                &parent_str,
+                &fitted_parent,
                 12.5,
                 18.0,
                 Weight::Regular,
@@ -574,6 +562,64 @@ pub fn show_local_file(
     );
 
     claim(ui, rect);
+}
+
+/// Replace a leading `$HOME` prefix with `~` for calmer local file breadcrumbs.
+fn shorten_local_parent_path(parent: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    if let Some(h) = home {
+        if let Ok(rel) = parent.strip_prefix(h) {
+            let rel_str = rel.display().to_string();
+            return if rel_str.is_empty() {
+                "~".to_owned()
+            } else {
+                format!("~/{}", rel_str.trim_start_matches(['/', '\\']))
+            };
+        }
+    }
+    parent.display().to_string()
+}
+
+/// Start/middle-elide a local parent path so the immediate parent folder(s)
+/// remain legible when the Object Bar is narrow (e.g. `…/crates/lockbook-desktop/src`).
+fn fit_local_parent_path(ctx: &egui::Context, path: &str, max_w: f32, color: Color32) -> String {
+    let measure = |s: &str| -> f32 {
+        let (_, m) =
+            prepare_custom(ctx, s, 12.5, 18.0, Weight::Regular, color, f32::MAX, 1, false, false);
+        m.box_rect.width()
+    };
+    if measure(path) <= max_w {
+        return path.to_owned();
+    }
+    let sep = if path.contains('\\') && !path.contains('/') { '\\' } else { '/' };
+    let segs: Vec<&str> = path.split(sep).filter(|s| !s.is_empty()).collect();
+    if segs.len() <= 1 {
+        return path.to_owned();
+    }
+    let lead_tilde = segs.first() == Some(&"~");
+    let tail_start = usize::from(lead_tilde);
+    let tail_segs = &segs[tail_start..];
+
+    // Prefer keeping the longest suffix of folders (`~/…/a/b` or `…/a/b`) that fits.
+    for keep in (1..tail_segs.len()).rev() {
+        let suffix = tail_segs[tail_segs.len() - keep..].join(&sep.to_string());
+        let cand = if lead_tilde {
+            format!("~{sep}…{sep}{suffix}")
+        } else {
+            format!("…{sep}{suffix}")
+        };
+        if measure(&cand) <= max_w {
+            return cand;
+        }
+    }
+
+    // Even `~/…/<leaf>` didn't fit; try bare `…/<leaf>` before letting Glyphon ellipsis clip it.
+    let leaf = tail_segs.last().copied().unwrap_or("");
+    let short_leaf = format!("…{sep}{leaf}");
+    if measure(&short_leaf) <= max_w {
+        short_leaf
+    } else {
+        leaf.to_owned()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1267,6 +1313,7 @@ fn show_info_popover(
     let area_resp = Area::new(Id::unique("shell_object_info_popover_area"))
         .order(Order::Foreground)
         .fixed_pos(pos2(left, top))
+        .fade_in(false)
         .show(ctx, |ui| {
             let bg_idx = ui.painter().add(egui::Shape::Noop);
             let frame = egui::Frame::new()
@@ -2492,10 +2539,10 @@ fn build_object_commands(
     if meta.is_root {
         let mut root_cmds = vec![Command::new(
             CommandId::FolderNewNote,
-            "New Note",
+            "New Note in Home",
             Some(phosphor::NOTE_PENCIL),
             true,
-            "create note document",
+            "create note document home",
             A::CreateAt {
                 folder: Some(id),
                 alongside: None,
@@ -2505,10 +2552,10 @@ fn build_object_commands(
         if app.is_beta() {
             root_cmds.push(Command::new(
                 CommandId::FolderNewThread,
-                "New Thread",
+                "New Thread in Home",
                 Some(phosphor::CHATS),
                 true,
-                "create thread agent chat session",
+                "create thread agent chat session home",
                 A::CreateAt {
                     folder: Some(id),
                     alongside: None,
@@ -2519,10 +2566,10 @@ fn build_object_commands(
         root_cmds.extend([
             Command::new(
                 CommandId::FolderNewFolder,
-                "New Folder",
+                "New Folder in Home",
                 Some(phosphor::FOLDER_PLUS),
                 false,
-                "create folder directory",
+                "create folder directory home",
                 A::CreateAt {
                     folder: Some(id),
                     alongside: None,
@@ -2531,10 +2578,10 @@ fn build_object_commands(
             ),
             Command::new(
                 CommandId::FolderNewDrawing,
-                "New Drawing",
+                "New Drawing in Home",
                 Some(phosphor::PAINT_BRUSH),
                 false,
-                "create drawing sketch svg",
+                "create drawing sketch svg home",
                 A::CreateAt {
                     folder: Some(id),
                     alongside: None,
@@ -2543,10 +2590,10 @@ fn build_object_commands(
             ),
             Command::new(
                 CommandId::FolderImport,
-                "Import…",
+                "Import into Home…",
                 Some(phosphor::DOWNLOAD_SIMPLE),
                 false,
-                "import upload file",
+                "import upload file home",
                 A::Import,
             ),
         ]);
@@ -2900,5 +2947,21 @@ mod tests {
         assert!(!ctx.memory(|m| m.has_focus(edit_id)));
         assert!(rename.as_ref().is_some_and(|r| r.closing));
         assert!(matches!(queue.as_slice(), [Action::CancelInlineRename]));
+    }
+
+    #[test]
+    fn local_parent_path_shortens_home_and_middle_elides_keeping_leaf_folder() {
+        let ctx = egui::Context::default();
+        let _ = workspace_rs::register_font_system(&ctx);
+        let home = std::path::Path::new("/Users/travis");
+        let deep = std::path::Path::new("/Users/travis/Code/lockbook/clients/desktop/src");
+        let shortened = shorten_local_parent_path(deep, Some(home));
+        assert_eq!(shortened, "~/Code/lockbook/clients/desktop/src");
+
+        let fitted = fit_local_parent_path(&ctx, &shortened, 150.0, Color32::WHITE);
+        assert!(
+            fitted.ends_with("/src") && fitted.contains('…'),
+            "narrow local path must start/middle-elide while keeping leaf folder, got {fitted:?}"
+        );
     }
 }

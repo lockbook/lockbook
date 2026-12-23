@@ -112,6 +112,7 @@ pub(crate) fn show_share(
     Area::new(Id::unique("shell_share"))
         .order(Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, 380.0, |ui| {
                 // Header: "People with access" + "+ Invite" toggle + close ×.

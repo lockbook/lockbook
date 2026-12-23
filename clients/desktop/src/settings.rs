@@ -29,8 +29,6 @@ pub struct Settings {
     pub contrast: crate::components::kit::color::Contrast,
     pub sidebar_usage: bool,
     pub collapsed_sidebar: CollapsedSidebarStyle,
-    /// Persisted `Aa` formatting bar toggle (off by default for quiet prose canvas).
-    pub show_formatting_bar: bool,
     /// Open local file links in threads inside Lockbook tabs instead of handing off to the OS.
     pub prefer_in_app_local_files: bool,
     /// Desktop-pinned folder ids (merged with `lb-rs`'s document pins in the sidebar).
@@ -116,7 +114,6 @@ impl Default for Settings {
             contrast: crate::components::kit::color::Contrast::Standard,
             sidebar_usage: true,
             collapsed_sidebar: CollapsedSidebarStyle::default(),
-            show_formatting_bar: false,
             prefer_in_app_local_files: false,
             pinned_folders: Vec::new(),
             local_archived: BTreeSet::new(),
@@ -167,9 +164,8 @@ mod tests {
     }
 
     #[test]
-    fn formatting_bar_pinned_folders_and_keymap_default_and_round_trip() {
+    fn pinned_folders_and_keymap_default_and_round_trip() {
         let legacy: Settings = serde_json::from_str("{}").unwrap();
-        assert!(!legacy.show_formatting_bar);
         assert!(legacy.pinned_folders.is_empty());
         assert!(legacy.keymap.is_empty());
 
@@ -179,14 +175,12 @@ mod tests {
         keymap.insert(CommandId::ViewToggleOutline, None);
 
         let saved = Settings {
-            show_formatting_bar: true,
             pinned_folders: vec![folder_id],
             keymap: keymap.clone(),
             ..Default::default()
         };
         let json = serde_json::to_string(&saved).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
-        assert!(loaded.show_formatting_bar);
         assert_eq!(loaded.pinned_folders, vec![folder_id]);
         assert_eq!(loaded.keymap, keymap);
     }

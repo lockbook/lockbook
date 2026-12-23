@@ -142,6 +142,7 @@ pub fn show(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<
         .order(Order::Foreground)
         // Pivot = top-left; we already did the center/clamp math.
         .fixed_pos(plate_origin)
+        .fade_in(false)
         .show(ctx, |ui| {
             let (plate_rect, _) =
                 ui.allocate_exact_size(vec2(settings_w, settings_h), Sense::hover());

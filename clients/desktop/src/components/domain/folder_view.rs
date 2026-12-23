@@ -626,11 +626,12 @@ fn paint_split_new_button(
     if main_resp.clicked() {
         queue.push(A::OpenCreate { folder: Some(folder_id), alongside: None, is_folder: false });
     }
+    const MENU_W: f32 = 196.0;
     if drop_resp.clicked() {
         ds::toggle_popup(
             ui.ctx(),
             menu_id,
-            pos2(full_r.right() - 184.0, full_r.bottom() + 4.0),
+            pos2(full_r.right() - MENU_W, full_r.bottom() + 4.0),
             drop_r,
         );
     }
@@ -670,7 +671,7 @@ fn paint_split_new_button(
             "Import…",
             None,
         ));
-        if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, 196.0, &entries) {
+        if let Some(cmd) = ds::show_popup_menu(ui.ctx(), ds, menu_id, MENU_W, &entries) {
             match cmd {
                 "new_thread" if is_beta => queue.push(A::CreateAt {
                     folder: Some(folder_id),
@@ -1573,6 +1574,7 @@ fn paint_inline_readme(
         });
         let card_previews = &mut app.card_previews;
         let _ = place_at(ui, body_r, Layout::top_down(Align::Min), |ui| {
+            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
             let _ = card_previews.show(&mut ready.workspace, ui, readme_id);
         });
         if let Some(s) = saved {
@@ -2056,6 +2058,7 @@ fn paint_card_grid(
                 });
                 let card_previews = &mut app.card_previews;
                 let (ok, _) = place_at(ui, content_vp, Layout::top_down(Align::Min), |ui| {
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                     card_previews.show(&mut ready.workspace, ui, item.id)
                 });
                 if let Some(s) = saved {
@@ -2241,6 +2244,13 @@ fn paint_card_grid(
             }
         }
 
+        // Defense-in-depth: repaint the opaque footer plate after live card previews
+        // so preview text/strokes can never bleed into the caption band.
+        ui.painter().rect_filled(
+            cap_r,
+            CornerRadius { nw: 0, ne: 0, sw: card_rad_u8, se: card_rad_u8 },
+            footer_bg,
+        );
         // Hairline divider between preview stage and slim 1-line footer
         ui.painter().hline(
             card_r.left()..=card_r.right(),
@@ -2380,12 +2390,16 @@ fn paint_card_grid(
 
         let name_x = cap_r.left() + 34.0;
         let name_w = (right_edge - name_x).max(24.0);
-        let disp_name = if item.is_folder { item.name.as_str() } else { display_file_name(&item.name) };
+        let (stem, ext) = split_display_name(&item.name, item.is_folder, ds.file.extension);
+        let disp_name: std::borrow::Cow<'_, str> = match ext {
+            Some(ext_s) => std::borrow::Cow::Owned(format!("{stem}{ext_s}")),
+            None => std::borrow::Cow::Borrowed(stem),
+        };
         let name_ink =
             if selected { item_ds.cs.accent().text_high() } else { ds.cs.neutral.text_high() };
         let (nsh, nm) = prepare_custom(
             ui.ctx(),
-            disp_name,
+            &disp_name,
             TextRole::Caption.size(),
             TextRole::Caption.line_height(),
             Weight::Strong,

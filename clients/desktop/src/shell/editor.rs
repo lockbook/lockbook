@@ -284,6 +284,7 @@ pub fn show(
 
     let sidebar_open = app.sidebar_open;
     let sidebar_focused = app.sidebar_focused;
+    let inline_rename_active = app.inline_rename_active();
     let prefer_in_app_local_files = app.settings.prefer_in_app_local_files;
     let withhold_doc_keys = should_withhold_workspace_keys(app);
     let failures = {
@@ -317,7 +318,7 @@ pub fn show(
         // If the sidebar still owns focus (e.g. a document was just opened by
         // clicking a tree row and initialized on this frame), prevent the editor's
         // first-frame `self.focus()` from stealing keyboard focus away from the tree.
-        if sidebar_focused {
+        if sidebar_focused && !inline_rename_active {
             if let Some(md) = ready.workspace.current_tab_markdown_mut() {
                 md.surrender_focus(ui.ctx());
             }
@@ -369,14 +370,22 @@ fn push_editor_accent_theme(
         Some(c) => saved.with_accent(ds::palette_from_file_color(c)),
         None => saved,
     };
-    if content_ds.cs.seed.accent != ds::kit::color::Accent::Ink
-        && !matches!(themed.accent_hue, Palette::Black | Palette::White)
-    {
-        let unified = content_ds.cs.accent().text_low();
-        match themed.current {
-            Mode::Light => *themed.dim.get_color_mut(themed.accent_hue) = unified,
-            Mode::Dark => *themed.bright.get_color_mut(themed.accent_hue) = unified,
-        }
+    let is_ink = content_ds.cs.seed.accent == ds::kit::color::Accent::Ink
+        || matches!(themed.accent_hue, Palette::Black | Palette::White);
+    if is_ink {
+        themed.accent_hue = match themed.current {
+            Mode::Light => Palette::Black,
+            Mode::Dark => Palette::White,
+        };
+    }
+    let unified = if is_ink {
+        content_ds.cs.ink_accent.text_low()
+    } else {
+        content_ds.cs.accent().text_low()
+    };
+    match themed.current {
+        Mode::Light => *themed.dim.get_color_mut(themed.accent_hue) = unified,
+        Mode::Dark => *themed.bright.get_color_mut(themed.accent_hue) = unified,
     }
     ctx.set_lb_theme(themed);
     saved
@@ -592,25 +601,57 @@ mod tests {
 
     #[test]
     fn editor_accent_theme_unifies_with_desktop_ds_text_low() {
-        for (label, mode) in [("light", Mode::Light), ("dark", Mode::Dark)] {
+        use crate::components::{ModePreference, set_mode_preference, set_theme_accent};
+        use workspace_rs::theme::palette_v2::Palette;
+
+        for (label, mode, pref) in [
+            ("light", Mode::Light, ModePreference::Light),
+            ("dark", Mode::Dark, ModePreference::Dark),
+        ] {
             let ctx = egui::Context::default();
+            set_mode_preference(&ctx, pref);
             ctx.set_lb_theme(Theme::default(mode));
             let base_ds = DesktopDs::resolve(&ctx);
             for color in ds::ALL_FILE_COLORS {
                 let content_ds = base_ds.with_file_color(Some(color));
                 let saved = push_editor_accent_theme(&ctx, Some(color), &content_ds);
                 let active = ctx.get_lb_theme();
+                assert_eq!(
+                    active.accent(),
+                    content_ds.cs.accent().text_low(),
+                    "{label} {color:?} editor accent must match DesktopDs text_low()"
+                );
                 if color == FileColor::Foreground {
-                    assert_eq!(active.accent_hue, workspace_rs::theme::palette_v2::Palette::Black);
-                } else {
-                    assert_eq!(
-                        active.accent(),
-                        content_ds.cs.accent().text_low(),
-                        "{label} {color:?} editor accent must match DesktopDs text_low()"
+                    let expected_hue = match mode {
+                        Mode::Light => Palette::Black,
+                        Mode::Dark => Palette::White,
+                    };
+                    assert_eq!(active.accent_hue, expected_hue);
+                    let lc_ink = ds::kit::color::apca_lc(active.accent(), active.neutral_bg());
+                    let lc_bg = ds::kit::color::apca_lc(active.accent_bg(), active.neutral_bg());
+                    assert!(
+                        lc_ink >= 60.0 && lc_bg >= 60.0,
+                        "{label} Ink accent must keep high contrast for links (Lc={lc_ink:.1}) and highlights (Lc={lc_bg:.1})"
                     );
                 }
                 ctx.set_lb_theme(saved);
                 assert_eq!(ctx.get_lb_theme().accent_hue, saved.accent_hue);
+            }
+
+            // Also verify global Monochrome / Ink accent (Palette::Black or White) with no folder color.
+            for raw_ink in [Palette::Black, Palette::White] {
+                set_theme_accent(&ctx, raw_ink);
+                ctx.set_lb_theme(Theme::default(mode).with_accent(raw_ink));
+                let ink_ds = DesktopDs::resolve(&ctx);
+                let saved = push_editor_accent_theme(&ctx, None, &ink_ds);
+                let active = ctx.get_lb_theme();
+                let lc_ink = ds::kit::color::apca_lc(active.accent(), active.neutral_bg());
+                let lc_bg = ds::kit::color::apca_lc(active.accent_bg(), active.neutral_bg());
+                assert!(
+                    lc_ink >= 60.0 && lc_bg >= 60.0,
+                    "{label} global {raw_ink:?} Ink must keep high contrast for links (Lc={lc_ink:.1}) and highlights (Lc={lc_bg:.1})"
+                );
+                ctx.set_lb_theme(saved);
             }
         }
     }

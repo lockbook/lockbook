@@ -57,6 +57,7 @@ pub fn show_backup_key(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue
     Area::new(Id::unique("shell_backup_key"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, SHEET_W, |ui| {
                 if sheet_title(ui, t, "Back up your secret key") {

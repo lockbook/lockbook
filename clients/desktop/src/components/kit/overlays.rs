@@ -135,7 +135,7 @@ impl ScrimStyle {
 
     pub const fn alpha(self, mode: Mode) -> u8 {
         match (self, mode) {
-            (Self::Quiet, Mode::Light) => 18,
+            (Self::Quiet, Mode::Light) => 30,
             (Self::Quiet, Mode::Dark) => 52,
             (Self::Dim, Mode::Light) => 44,
             (Self::Dim, Mode::Dark) => 112,

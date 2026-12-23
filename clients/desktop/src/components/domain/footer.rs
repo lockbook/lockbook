@@ -587,7 +587,7 @@ fn show_sync_popover(
     }
     let (alpha, dy) = motion.enter_sample(u, 8.0);
 
-    let pop_w = (anchor_rect.width() - 16.0).clamp(288.0, 320.0);
+    let pop_w = (anchor_rect.width() - 16.0).clamp(236.0, 320.0);
     let pop_x = (anchor_rect.left() + 8.0)
         .min((ctx.content_rect().right() - pop_w - 8.0).max(8.0));
     let pad = 14.0;
@@ -693,7 +693,7 @@ fn show_sync_popover(
                             true,
                             false,
                         );
-                        let inline_max = (w_in - 64.0).max(120.0);
+                        let inline_max = (w_in - 64.0).max(0.0);
                         if usage_m.box_rect.width() <= inline_max {
                             ui.horizontal(|ui| {
                                 ui.set_width(w_in);

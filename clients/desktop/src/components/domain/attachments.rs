@@ -627,6 +627,7 @@ pub fn paint_os_drop_overlay(
         .order(Order::Tooltip)
         .interactable(false)
         .fixed_pos(bounds.min)
+        .fade_in(false)
         .show(ctx, |ui| {
             let _ = ui.allocate_exact_size(bounds.size(), Sense::hover());
 
@@ -1107,6 +1108,7 @@ fn show_attachments_popover(
     let area_resp = Area::new(Id::unique("shell_attachments_popover_area"))
         .order(Order::Foreground)
         .fixed_pos(pos2(left, top))
+        .fade_in(false)
         .show(ctx, |ui| {
             let bg_idx = ui.painter().add(egui::Shape::Noop);
             let frame = egui::Frame::new()

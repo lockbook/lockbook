@@ -743,9 +743,21 @@ fn solve_chromatic_text_low(
     h_deg: f32, mode: Mode, contrast: Contrast, neutral_1: Color32, neutral_2: Color32,
     subtle_2: Color32, ui_3: Color32,
 ) -> Color32 {
-    let lc_boost = if contrast == Contrast::High { 12.0 } else { 0.0 };
+    // In Dark High Contrast, pair a balanced APCA boost (+6 Lc -> >=66 on canvas)
+    // with full chromatic allowance (`MAX_TEXT_CHROMA`) so low-luminance hues like
+    // Red preserve unmistakable crimson/coral identity instead of desaturating to
+    // pale near-white along the top of the sRGB gamut.
+    let lc_boost = match (mode, contrast) {
+        (_, Contrast::Standard) => 0.0,
+        (Mode::Dark, Contrast::High) => 6.0,
+        (Mode::Light, Contrast::High) => 12.0,
+    };
+    let target_c = match (mode, contrast) {
+        (Mode::Dark, Contrast::High) => MAX_TEXT_CHROMA,
+        _ => TARGET_TEXT_CHROMA,
+    };
     let passes = |l: f32| {
-        let c = oklch_to_srgb_gamut(l, TARGET_TEXT_CHROMA, h_deg);
+        let c = oklch_to_srgb_gamut(l, target_c, h_deg);
         let apca_ok = apca(c, neutral_1) >= TARGET_HUE_TEXT_CANVAS_LC + lc_boost
             && apca(c, neutral_2) >= TARGET_HUE_TEXT_SUBTLE_LC + lc_boost
             && apca(c, subtle_2) >= TARGET_HUE_TEXT_SUBTLE_LC + lc_boost
@@ -763,7 +775,7 @@ fn solve_chromatic_text_low(
     match mode {
         Mode::Dark => {
             if passes(0.72) {
-                return oklch_to_srgb_gamut(0.72, TARGET_TEXT_CHROMA, h_deg);
+                return oklch_to_srgb_gamut(0.72, target_c, h_deg);
             }
             let (mut lo, mut hi) = (0.72_f32, 0.98_f32);
             for _ in 0..16 {
@@ -774,11 +786,11 @@ fn solve_chromatic_text_low(
                     lo = mid;
                 }
             }
-            oklch_to_srgb_gamut(hi, TARGET_TEXT_CHROMA, h_deg)
+            oklch_to_srgb_gamut(hi, target_c, h_deg)
         }
         Mode::Light => {
             if passes(0.56) {
-                return oklch_to_srgb_gamut(0.56, TARGET_TEXT_CHROMA, h_deg);
+                return oklch_to_srgb_gamut(0.56, target_c, h_deg);
             }
             let (mut lo, mut hi) = (0.18_f32, 0.56_f32);
             for _ in 0..16 {
@@ -789,7 +801,7 @@ fn solve_chromatic_text_low(
                     hi = mid;
                 }
             }
-            oklch_to_srgb_gamut(lo, TARGET_TEXT_CHROMA, h_deg)
+            oklch_to_srgb_gamut(lo, target_c, h_deg)
         }
     }
 }
@@ -1288,5 +1300,28 @@ mod tests {
             hex(dark.muted_text),
             hex(dark.neutral.app_bg())
         );
+    }
+
+    #[test]
+    fn high_contrast_dark_danger_preserves_chromatic_red_identity() {
+        for seed in all_seeds() {
+            let cs = ColorSystem::derive_with_contrast(seed, Mode::Dark, Contrast::High);
+            let red = cs.danger().text_low();
+            let lch = srgb_to_oklch(red);
+            let lc = apca_lc(red, cs.neutral.app_bg());
+            assert!(
+                lch.c >= 0.10,
+                "{} High Contrast Dark danger text_low {} washed out (C={:.3} < 0.10)",
+                seed.name,
+                hex(red),
+                lch.c
+            );
+            assert!(
+                lc >= 65.0,
+                "{} High Contrast Dark danger text_low {} APCA Lc={lc:.1} < 65.0",
+                seed.name,
+                hex(red)
+            );
+        }
     }
 }
