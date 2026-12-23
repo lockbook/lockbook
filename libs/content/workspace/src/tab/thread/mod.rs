@@ -1953,7 +1953,9 @@ impl Thread {
                     last_turn = Some(*turn);
                 }
                 Body::Session { harness, native, .. } => {
-                    if native.is_empty() {
+                    let harness_changed =
+                        prev_harness.is_some_and(|prev| prev != harness.as_str());
+                    if native.is_empty() || harness_changed {
                         if let Some(after) = last_turn {
                             let label = match prev_harness {
                                 Some(prev) if prev != harness.as_str() => {
