@@ -41,8 +41,11 @@ pub use codex::{find as find_codex, models as codex_models};
 pub use download::{Fetch, Update, download, update};
 pub use fork::{fork, fork_through, seed};
 pub use handoff::{
-    HandoffError, HandoffKind, HandoffPlan, SessionRef, build_handoff_seed, handoff_in_place,
-    latest_session, plan_handoff,
+    CLEAR_BOUNDARY_MARKER, DeltaHandoff, HandoffError, HandoffKind, HandoffPlan,
+    MAX_HANDOFF_SEED_BYTES, SessionRef, buffer_since_last_clear, build_handoff_seed,
+    clear_boundary_lines, delta_since_target_last_seen, escape_leading_slash_commands,
+    handoff_in_place, is_clear_boundary_prompt, latest_clear_boundary, latest_session,
+    plan_handoff,
 };
 pub use harness::{Approval, Harness, Model, ServiceTier};
 pub use host::{host, host_with_handoff, send_with_handoff};
@@ -52,9 +55,14 @@ pub use signin::{
     Account, Method, OPENS_TERMINAL, Signing, account, open_terminal, sign_in, terminal,
 };
 pub use worktree::{
-    CapturedFile, Compression, EncodedBlob, GitCheckpoint, MAX_UNTRACKED_FILE_BYTES, WorktreeError,
-    WorktreeHandoffReport, WorktreeOptions, capture_git_checkpoint, materialize_worktree,
-    materialize_worktree_with_options,
+    BundleMaterializeReport, CapturedFile, Compression, EncodedBlob, GitCheckpoint,
+    HANDOFF_BUNDLE_ARTIFACT_NAME, HandoffBundle, HandoffBundleManifest, LocalCheckpoint,
+    MAX_HANDOFF_BUNDLE_BYTES, MAX_UNTRACKED_FILE_BYTES, ManagedWorktree, WorktreeError,
+    WorktreeHandoffReport, WorktreeOptions, capture_git_checkpoint, capture_local_checkpoint,
+    create_managed_worktree, default_managed_worktrees_dir, list_local_checkpoints,
+    list_managed_worktrees, materialize_handoff_bundle, materialize_worktree,
+    materialize_worktree_with_options, pack_handoff_bundle, prune_managed_worktree,
+    prune_unused_managed_worktrees, revert_worktree_to_checkpoint, sanitize_branch_name,
 };
 use std::cell::Cell;
 use std::fmt;

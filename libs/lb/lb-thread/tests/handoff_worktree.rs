@@ -1,12 +1,17 @@
 //! Integration tests for cross-machine git checkpoint / worktree materialization and
 //! in-place mid-thread harness & host handoff.
 
-use lb_rs::model::thread::{Body, Buffer, Item, Outcome};
+use lb_rs::model::thread::{Body, Buffer, Detail, Item, Outcome};
 use lb_thread::{
-    GitCheckpoint, HandoffError, HandoffKind, Harness, MAX_UNTRACKED_FILE_BYTES, Me, Options,
-    WorktreeOptions, build_handoff_seed, capture_git_checkpoint, handoff_in_place, latest_session,
-    materialize_worktree, materialize_worktree_with_options, plan_handoff, read, send,
-    send_with_handoff,
+    GitCheckpoint, HANDOFF_BUNDLE_ARTIFACT_NAME, HandoffBundle, HandoffError, HandoffKind, Harness,
+    MAX_HANDOFF_BUNDLE_BYTES, MAX_HANDOFF_SEED_BYTES, MAX_UNTRACKED_FILE_BYTES, Me, Options,
+    WorktreeError, WorktreeOptions, build_handoff_seed, capture_git_checkpoint,
+    capture_local_checkpoint, clear_boundary_lines, create_managed_worktree,
+    delta_since_target_last_seen, escape_leading_slash_commands, handoff_in_place,
+    latest_clear_boundary, latest_session, list_local_checkpoints, list_managed_worktrees,
+    materialize_handoff_bundle, materialize_worktree, materialize_worktree_with_options,
+    pack_handoff_bundle, plan_handoff, prune_managed_worktree, prune_unused_managed_worktrees,
+    read, revert_worktree_to_checkpoint, send, send_with_handoff,
 };
 use std::collections::BTreeMap;
 use std::future::pending;
@@ -585,4 +590,711 @@ fn local_only_repo_without_origin_falls_back_to_head_and_materializes_offline() 
     assert!(report.applied_cleanly);
     assert_eq!(std::fs::read_to_string(wt.join("app.txt")).unwrap(), "v2 dirty\n");
     assert_eq!(std::fs::read_to_string(wt.join("extra.txt")).unwrap(), "new untracked\n");
+}
+
+// ============================================================================
+// T3 Code `git bundle` worktree handoff, safety, managed worktrees, delta
+// seeds, Antigravity escaping, 64 KiB budget, and local hidden checkpoints
+// ============================================================================
+
+#[test]
+fn t3_bundle_pack_and_materialize_preserves_unpushed_staged_unstaged_untracked_and_binaries() {
+    let tmp = TempDir::new("t3-bundle-full");
+    let (_origin, clone1, clone2, initial_sha) = setup_origin_and_clones(tmp.path());
+
+    // Create a local feature branch with TWO unpushed commits (including a rename, executable mode,
+    // and binary file).
+    git(&clone1, &["checkout", "-b", "feat/t3-bundle"]);
+    std::fs::write(clone1.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    let bin_committed: Vec<u8> = (0u8..=255).cycle().take(2048).collect();
+    std::fs::write(clone1.join("committed.bin"), &bin_committed).unwrap();
+    std::fs::write(clone1.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(clone1.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    git(&clone1, &["add", "."]);
+    git(&clone1, &["commit", "-m", "first unpushed commit"]);
+
+    git(&clone1, &["mv", "README.md", "DOCS.md"]);
+    git(&clone1, &["commit", "-m", "second unpushed rename commit"]);
+    let tip_sha = git(&clone1, &["rev-parse", "HEAD"]);
+    assert_ne!(tip_sha, initial_sha);
+
+    // Create exact staged vs unstaged split (`MM` on src/lib.rs, staged new file, unstaged mod,
+    // and untracked text + binary + ignored file).
+    std::fs::write(clone1.join("src/lib.rs"), "pub fn v() -> u32 { 2 /* staged */ }\n").unwrap();
+    std::fs::write(clone1.join("src/staged_only.rs"), "pub const S: u8 = 7;\n").unwrap();
+    git(&clone1, &["add", "src/lib.rs", "src/staged_only.rs"]);
+
+    // Further unstaged edit on src/lib.rs (`MM` state!).
+    std::fs::write(clone1.join("src/lib.rs"), "pub fn v() -> u32 { 3 /* unstaged */ }\n").unwrap();
+    std::fs::write(clone1.join("DOCS.md"), "# Renamed and edited unstaged\n").unwrap();
+
+    // Untracked nested text + untracked binary + gitignored file.
+    std::fs::create_dir_all(clone1.join("notes/deep")).unwrap();
+    std::fs::write(clone1.join("notes/deep/todo.md"), "remember unicode: 🦀\n").unwrap();
+    let bin_untracked: Vec<u8> = (0u8..=255).rev().cycle().take(512).collect();
+    std::fs::write(clone1.join("untracked.bin"), &bin_untracked).unwrap();
+    std::fs::write(clone1.join("local.ignored"), "must not transfer\n").unwrap();
+
+    // Snapshot sender's real index bytes & git status before packing to verify zero mutation.
+    let index_before = std::fs::read(clone1.join(".git/index")).unwrap();
+    let status_before = git(&clone1, &["status", "--porcelain"]);
+
+    let bundle = pack_handoff_bundle(&clone1)
+        .unwrap()
+        .expect("bundle packed");
+    assert_eq!(bundle.manifest.branch.as_deref(), Some("feat/t3-bundle"));
+    assert_eq!(bundle.manifest.tip, tip_sha);
+    assert!(bundle.manifest.staged.is_some());
+    assert!(bundle.manifest.dirty);
+    assert_eq!(bundle.manifest.unpushed_commits, 2);
+
+    // Sender's real index and status MUST be completely untouched, and temp pack refs cleaned up.
+    assert_eq!(std::fs::read(clone1.join(".git/index")).unwrap(), index_before);
+    assert_eq!(git(&clone1, &["status", "--porcelain"]), status_before);
+    assert!(
+        git(&clone1, &["for-each-ref", "refs/lb-handoff-pack"]).is_empty(),
+        "temp pack refs must be cleaned up"
+    );
+
+    // Round-trip through `handoff_bundle.json` bytes.
+    let json_bytes = bundle.to_json_bytes().unwrap();
+    let decoded = HandoffBundle::from_json_bytes(&json_bytes).unwrap();
+    assert_eq!(decoded, bundle);
+
+    // Materialize onto clone2 (which does NOT have the 2 unpushed commits or the branch yet!).
+    let worktrees_root = tmp.path().join("managed-worktrees");
+    let report = materialize_handoff_bundle(&clone2, &worktrees_root, &decoded).unwrap();
+    assert!(!report.detached);
+    assert_eq!(report.branch.as_deref(), Some("feat/t3-bundle"));
+    assert_eq!(report.tip, tip_sha);
+    assert!(report.restored_staged);
+    assert!(report.handoff_note().is_none());
+    assert!(
+        report
+            .worktree_path
+            .ends_with(Path::new("clone2").join("feat-t3-bundle")),
+        "unexpected worktree path: {}",
+        report.worktree_path.display()
+    );
+
+    // Temp receive refs must be cleaned up on destination.
+    assert!(
+        git(&clone2, &["for-each-ref", "refs/lb-handoff-recv"]).is_empty(),
+        "temp recv refs must be cleaned up"
+    );
+
+    // Verify commit history (both unpushed commits & commit messages preserved!).
+    assert_eq!(git(&report.worktree_path, &["rev-parse", "HEAD"]), tip_sha);
+    assert_eq!(
+        git(&report.worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "feat/t3-bundle"
+    );
+    assert_eq!(
+        git(&report.worktree_path, &["log", "-1", "--format=%s"]),
+        "second unpushed rename commit"
+    );
+    assert_eq!(
+        git(&report.worktree_path, &["log", "-1", "--format=%s", "HEAD~1"]),
+        "first unpushed commit"
+    );
+
+    // Verify exact staged vs unstaged split matches sender's `git status --porcelain` verbatim!
+    assert_eq!(
+        git(&report.worktree_path, &["show", ":src/lib.rs"]),
+        "pub fn v() -> u32 { 2 /* staged */ }"
+    );
+    assert_eq!(
+        std::fs::read_to_string(report.worktree_path.join("src/lib.rs")).unwrap(),
+        "pub fn v() -> u32 { 3 /* unstaged */ }\n"
+    );
+    let wt_status_raw = String::from_utf8(
+        Command::new("git")
+            .current_dir(&report.worktree_path)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let clone1_status_raw = String::from_utf8(
+        Command::new("git")
+            .current_dir(&clone1)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(wt_status_raw, clone1_status_raw);
+    assert!(wt_status_raw.contains("MM src/lib.rs"), "status:\n{wt_status_raw}");
+    assert!(wt_status_raw.contains("A  src/staged_only.rs"), "status:\n{wt_status_raw}");
+    assert!(wt_status_raw.contains(" M DOCS.md"), "status:\n{wt_status_raw}");
+    assert!(wt_status_raw.contains("?? notes/"), "status:\n{wt_status_raw}");
+    assert!(wt_status_raw.contains("?? untracked.bin"), "status:\n{wt_status_raw}");
+
+    // Verify exact byte-for-byte working tree match (excluding ignored file) + executable mode.
+    let expected = tree_snapshot(&clone1, &["local.ignored"]);
+    let actual = tree_snapshot(&report.worktree_path, &[]);
+    assert_eq!(actual, expected);
+    assert!(!report.worktree_path.join("local.ignored").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(report.worktree_path.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "executable bit must be preserved");
+    }
+
+    // Materializing a second time collides on path AND sees `feat/t3-bundle` already checked out ->
+    // appends `-<id8>` AND detaches at `tip` without touching the first worktree!
+    let report2 = materialize_handoff_bundle(&clone2, &worktrees_root, &decoded).unwrap();
+    assert!(report2.detached);
+    assert_eq!(report2.branch, None);
+    assert!(report2.handoff_note().is_some());
+    assert_ne!(report2.worktree_path, report.worktree_path);
+    let dir_name = report2
+        .worktree_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
+    assert!(
+        dir_name.starts_with("feat-t3-bundle-") && dir_name.len() == "feat-t3-bundle-".len() + 8,
+        "expected -<id8> collision suffix, got {dir_name}"
+    );
+    assert_eq!(git(&report2.worktree_path, &["rev-parse", "HEAD"]), tip_sha);
+    assert_eq!(
+        git(&report2.worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD"
+    );
+}
+
+#[test]
+fn t3_bundle_detaches_when_branch_checked_out_and_refuses_diverged_branch() {
+    let tmp = TempDir::new("t3-branch-policy");
+    let (_origin, clone1, clone2, initial_sha) = setup_origin_and_clones(tmp.path());
+
+    // 1. Branch already checked out (`main` is checked out in clone2):
+    //    clone1 makes an unpushed commit on `main`.
+    std::fs::write(clone1.join("README.md"), "# updated on clone1\n").unwrap();
+    git(&clone1, &["add", "README.md"]);
+    git(&clone1, &["commit", "-m", "clone1 main commit"]);
+    let clone1_main_tip = git(&clone1, &["rev-parse", "HEAD"]);
+    std::fs::write(clone1.join("dirty.txt"), "wip\n").unwrap();
+
+    // Put a local dirty edit in clone2's `main` worktree to prove it stays 100% untouched.
+    std::fs::write(clone2.join("local_wip.txt"), "keep me\n").unwrap();
+
+    let bundle_main = pack_handoff_bundle(&clone1).unwrap().unwrap();
+    let wt_root = tmp.path().join("wts");
+    let report = materialize_handoff_bundle(&clone2, &wt_root, &bundle_main).unwrap();
+
+    assert!(report.detached, "must detach when branch is checked out in destination");
+    assert_eq!(report.branch, None);
+    assert!(report.handoff_note().unwrap().contains("already checked out"));
+    assert_eq!(git(&report.worktree_path, &["rev-parse", "HEAD"]), clone1_main_tip);
+    assert_eq!(std::fs::read_to_string(report.worktree_path.join("dirty.txt")).unwrap(), "wip\n");
+    // Destination's existing `main` worktree and branch ref MUST remain untouched!
+    assert_eq!(git(&clone2, &["rev-parse", "refs/heads/main"]), initial_sha);
+    assert_eq!(std::fs::read_to_string(clone2.join("local_wip.txt")).unwrap(), "keep me\n");
+
+    // 2. Diverged branch (NOT checked out on clone2, has a commit sender lacks):
+    git(&clone1, &["checkout", "-b", "feat/diverged", &initial_sha]);
+    std::fs::write(clone1.join("sender.txt"), "from sender\n").unwrap();
+    git(&clone1, &["add", "sender.txt"]);
+    git(&clone1, &["commit", "-m", "sender commit"]);
+    let sender_tip = git(&clone1, &["rev-parse", "HEAD"]);
+    let bundle_div = pack_handoff_bundle(&clone1).unwrap().unwrap();
+
+    // Create `feat/diverged` on clone2 with a different commit, then switch clone2 back to `main`
+    // so `feat/diverged` is NOT checked out.
+    git(&clone2, &["checkout", "-b", "feat/diverged"]);
+    std::fs::write(clone2.join("dest.txt"), "from destination\n").unwrap();
+    git(&clone2, &["add", "dest.txt"]);
+    git(&clone2, &["commit", "-m", "destination diverging commit"]);
+    let dest_tip = git(&clone2, &["rev-parse", "HEAD"]);
+    git(&clone2, &["checkout", "main"]);
+
+    let err = materialize_handoff_bundle(&clone2, &wt_root, &bundle_div).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            WorktreeError::BranchDiverged { ref branch, ref local_oid, ref incoming_oid }
+                if branch == "feat/diverged" && local_oid == &dest_tip && incoming_oid == &sender_tip
+        ),
+        "expected BranchDiverged, got {err:?}"
+    );
+    // Destination branch ref and worktree directory must be completely unchanged!
+    assert_eq!(git(&clone2, &["rev-parse", "refs/heads/feat/diverged"]), dest_tip);
+    assert!(!wt_root.join("clone2").join("feat-diverged").exists());
+    assert!(git(&clone2, &["for-each-ref", "refs/lb-handoff-recv"]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn t3_bundle_blocks_hooks_and_rejects_tampered_lineage_and_oversized_bundles() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("t3-sec");
+    let (_origin, clone1, clone2, initial_sha) = setup_origin_and_clones(tmp.path());
+
+    // Install hostile `post-checkout` hooks in BOTH `.git/hooks/` AND a custom `core.hooksPath`
+    // configured in clone2's `.git/config`.
+    let sentinel = tmp.path().join("hook_executed.sentinel");
+    let hook_script = format!("#!/bin/sh\necho pwned > \"{}\"\n", sentinel.display());
+
+    let default_hook = clone2.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(default_hook.parent().unwrap()).unwrap();
+    std::fs::write(&default_hook, &hook_script).unwrap();
+    std::fs::set_permissions(&default_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let custom_hooks = tmp.path().join("custom-hooks");
+    std::fs::create_dir_all(&custom_hooks).unwrap();
+    let custom_hook = custom_hooks.join("post-checkout");
+    std::fs::write(&custom_hook, &hook_script).unwrap();
+    std::fs::set_permissions(&custom_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&clone2, &["config", "core.hooksPath", custom_hooks.to_str().unwrap()]);
+
+    // Pack a feature branch from clone1 and materialize on clone2.
+    git(&clone1, &["checkout", "-b", "feat/safe-hooks"]);
+    std::fs::write(clone1.join("safe.txt"), "hello\n").unwrap();
+    git(&clone1, &["add", "safe.txt"]);
+    git(&clone1, &["commit", "-m", "safe commit"]);
+    let bundle = pack_handoff_bundle(&clone1).unwrap().unwrap();
+
+    let wt_root = tmp.path().join("wts");
+    let report = materialize_handoff_bundle(&clone2, &wt_root, &bundle).unwrap();
+    assert!(report.worktree_path.join("safe.txt").exists());
+    assert!(
+        !sentinel.exists(),
+        "post-checkout hook MUST NOT execute during materialize_handoff_bundle"
+    );
+
+    // Lineage tampering: claim `snapshot` is `initial_sha` (NOT a direct child of `tip`) -> MUST fail
+    // with `InvalidBundle` and leave no worktree or branch behind!
+    let mut tampered = bundle.clone();
+    tampered.manifest.branch = Some("feat/tampered".into());
+    tampered.manifest.snapshot = initial_sha;
+    let err = materialize_handoff_bundle(&clone2, &wt_root, &tampered).unwrap_err();
+    assert!(matches!(err, WorktreeError::InvalidBundle(_)), "got {err:?}");
+    assert!(!wt_root.join("clone2").join("feat-tampered").exists());
+    assert!(git(&clone2, &["for-each-ref", "refs/heads/feat/tampered"]).is_empty());
+    assert!(git(&clone2, &["for-each-ref", "refs/lb-handoff-recv"]).is_empty());
+
+    // Size cap (> 50 MiB) produces the exact actionable error message.
+    let err = HandoffBundle::from_parts(
+        bundle.manifest.clone(),
+        vec![0u8; MAX_HANDOFF_BUNDLE_BYTES + 1],
+    )
+    .unwrap_err();
+    assert!(matches!(err, WorktreeError::BundleTooLarge { .. }));
+    assert_eq!(
+        err.to_string(),
+        "Bundle exceeds 50 MiB — push the branch, then hand off again."
+    );
+}
+
+#[test]
+fn managed_worktree_create_list_and_safe_prune_guards_dirty_and_active() {
+    let tmp = TempDir::new("managed-wt");
+    let (_origin, _clone1, clone2, _initial_sha) = setup_origin_and_clones(tmp.path());
+    let wt_root = tmp.path().join("worktrees");
+
+    let wt_clean =
+        create_managed_worktree(&clone2, "feat/clean-one", None, Some(&wt_root)).unwrap();
+    let wt_dirty =
+        create_managed_worktree(&clone2, "feat/dirty-one", Some("main"), Some(&wt_root)).unwrap();
+    let wt_active =
+        create_managed_worktree(&clone2, "feat/active-one", None, Some(&wt_root)).unwrap();
+
+    // Dirty one worktree with an untracked file.
+    std::fs::write(wt_dirty.path.join("uncommitted.txt"), "keep\n").unwrap();
+
+    let listed = list_managed_worktrees(&clone2, Some(&wt_root)).unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().any(|w| w.branch.as_deref() == Some("feat/dirty-one") && w.dirty));
+    assert!(listed.iter().any(|w| w.branch.as_deref() == Some("feat/clean-one") && !w.dirty));
+
+    // Pruning dirty worktree MUST fail with DirtyWorktree.
+    assert!(matches!(
+        prune_managed_worktree(&clone2, &wt_dirty.path, &[]),
+        Err(WorktreeError::DirtyWorktree(_))
+    ));
+    // Pruning active worktree MUST fail with ActiveWorktree.
+    assert!(matches!(
+        prune_managed_worktree(&clone2, &wt_active.path, std::slice::from_ref(&wt_active.path)),
+        Err(WorktreeError::ActiveWorktree(_))
+    ));
+    // Pruning main repo worktree MUST fail with ActiveWorktree.
+    assert!(matches!(
+        prune_managed_worktree(&clone2, &clone2, &[]),
+        Err(WorktreeError::ActiveWorktree(_))
+    ));
+
+    // Batch prune removes ONLY `wt_clean`, leaving `wt_dirty` and `wt_active` untouched!
+    let pruned = prune_unused_managed_worktrees(
+        &clone2,
+        Some(&wt_root),
+        std::slice::from_ref(&wt_active.path),
+    )
+    .unwrap();
+    assert_eq!(pruned.len(), 1);
+    assert!(!wt_clean.path.exists());
+    assert!(wt_dirty.path.exists());
+    assert!(wt_active.path.exists());
+}
+
+#[tokio::test]
+async fn delta_handoff_resumes_native_session_when_switching_back_to_earlier_harness() {
+    if !has_python3() {
+        eprintln!("skipped: fake harnesses require python3");
+        return;
+    }
+
+    let tmp = TempDir::new("delta-resume");
+    let repo_dir = tmp.path().join("workspace");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let lb = test_core_with_account().await;
+    let id = new_thread(&lb).await;
+    let user = lb.get_account().unwrap().username.clone();
+
+    // Turns 1 & 2 on Claude Code in `repo_dir`.
+    let claude_opts = multi_harness_opts(repo_dir.clone(), Harness::ClaudeCode, "mac");
+    assert_eq!(
+        send(&lb, id, "claude turn one", &claude_opts, |_| {}, pending())
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    assert_eq!(
+        send(&lb, id, "claude turn two", &claude_opts, |_| {}, pending())
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    let after_claude = read(&lb, id).await.unwrap();
+    let claude_native = latest_session(&after_claude).unwrap().native.to_string();
+    assert!(!claude_native.is_empty());
+
+    // Switch in place to Codex (first time Codex runs -> full seed, fresh session).
+    let to_codex = handoff_in_place(&lb, id, Harness::Codex, None, "mac", None)
+        .await
+        .unwrap();
+    assert!(!to_codex.is_delta);
+    assert_eq!(to_codex.resume_native, None);
+
+    let codex_opts = multi_harness_opts(repo_dir.clone(), Harness::Codex, "mac");
+    assert_eq!(
+        send(&lb, id, "codex turn three", &codex_opts, |_| {}, pending())
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    assert_eq!(
+        send(&lb, id, "codex turn four", &codex_opts, |_| {}, pending())
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+
+    // Switch BACK to Claude Code on the same device & cwd -> MUST produce a delta seed containing
+    // ONLY turns 3 & 4, and resume `claude_native` natively!
+    let before_return = read(&lb, id).await.unwrap();
+    let delta = delta_since_target_last_seen(
+        &before_return,
+        &user,
+        "mac",
+        Harness::ClaudeCode,
+        &repo_dir,
+        None,
+    )
+    .expect("claude session is resumable");
+    assert_eq!(delta.native, claude_native);
+    assert_eq!(delta.delta_turns, 2);
+    assert!(delta.seed.contains("codex turn three"));
+    assert!(delta.seed.contains("codex turn four"));
+    assert!(!delta.seed.contains("claude turn one"));
+    assert!(!delta.seed.contains("claude turn two"));
+
+    let back_to_claude = handoff_in_place(&lb, id, Harness::ClaudeCode, None, "mac", None)
+        .await
+        .unwrap();
+    assert!(back_to_claude.is_delta);
+    assert_eq!(back_to_claude.resume_native.as_deref(), Some(claude_native.as_str()));
+
+    // Turn 5 on Claude resumes `claude_native` (already heard 2 earlier turns!) AND receives the
+    // delta record; Turn 6 continues natively with zero seed re-injection!
+    assert_eq!(
+        send(&lb, id, "back on claude", &claude_opts, |_| {}, pending())
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    assert_eq!(
+        send(&lb, id, "second after return", &claude_opts, |_| {}, pending())
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+
+    let final_buf = read(&lb, id).await.unwrap();
+    assert_eq!(latest_session(&final_buf).unwrap().native, claude_native);
+    assert_eq!(
+        answers(&final_buf),
+        [
+            "heard 0 earlier: claude turn one",
+            "heard 1 earlier: claude turn two",
+            "heard 0 earlier with a record: codex turn three",
+            "heard 1 earlier: codex turn four",
+            "heard 2 earlier with a record: back on claude",
+            "heard 3 earlier: second after return",
+        ]
+    );
+}
+
+#[test]
+fn handoff_seed_enforces_64kib_budget_slash_escaping_and_clear_boundary() {
+    let mut buffer = Buffer::default();
+    let me = Me { by: "alice".into(), device: "mac".into() };
+    buffer.push(me.line(Body::Session {
+        harness: "claude_code".into(),
+        native: "c1".into(),
+        cwd: "/repo".into(),
+    }));
+
+    // Pre-clear turn that MUST disappear after `/clear`.
+    let pre = Uuid::new_v4();
+    buffer.push(me.line(Body::Start {
+        turn: pre,
+        prompt: "pre-clear secret prompt".into(),
+        checkout: None,
+        model: None,
+        effort: None,
+        permission: None,
+        from: None,
+    }));
+    buffer.push(me.line(Body::End { turn: pre, outcome: Outcome::Done, detail: None }));
+    for cl in clear_boundary_lines(&me) {
+        buffer.push(cl);
+    }
+    assert!(latest_clear_boundary(&buffer).is_some());
+
+    // Build 35 post-clear turns with bulky command outputs, diffs, and leading slash commands.
+    let bulky_output = "output-line-0123456789\n".repeat(40);
+    let bulky_reply = "detailed explanation paragraph ".repeat(120);
+    for idx in 0..35 {
+        let turn = Uuid::new_v4();
+        let prompt = if idx == 0 {
+            "/plan build the initial architecture".to_string()
+        } else if idx == 34 {
+            "/compact finish final turn 34".to_string()
+        } else {
+            format!("middle turn {idx} prompt")
+        };
+        buffer.push(me.line(Body::Start {
+            turn,
+            prompt,
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        }));
+        buffer.push(me.line(Body::Item {
+            turn,
+            agent: None,
+            item: Item::Thought { text: "private chain of thought".into() },
+        }));
+        buffer.push(me.line(Body::Item {
+            turn,
+            agent: None,
+            item: Item::Result {
+                call: format!("cmd-{idx}"),
+                ok: true,
+                detail: Detail::Command {
+                    command: format!("cargo test step_{idx}"),
+                    output: bulky_output.clone(),
+                    clipped: false,
+                },
+            },
+        }));
+        buffer.push(me.line(Body::Item {
+            turn,
+            agent: None,
+            item: Item::Result {
+                call: format!("diff-{idx}"),
+                ok: true,
+                detail: Detail::Diff {
+                    path: format!("src/mod_{idx}.rs"),
+                    added: 10,
+                    removed: 2,
+                    patch: "+code".into(),
+                    clipped: false,
+                },
+            },
+        }));
+        buffer.push(me.line(Body::Item {
+            turn,
+            agent: None,
+            item: Item::Said {
+                text: format!("answer for turn {idx}: {bulky_reply}"),
+                model: "m".into(),
+            },
+        }));
+        buffer.push(me.line(Body::End { turn, outcome: Outcome::Done, detail: None }));
+    }
+
+    let seed = build_handoff_seed(&buffer, Some("/goal verify everything in /Users/travis/repo"));
+
+    // 1. Strict 64 KiB byte cap.
+    assert!(
+        seed.len() <= MAX_HANDOFF_SEED_BYTES,
+        "seed exceeded 64 KiB budget: {} bytes",
+        seed.len()
+    );
+    // 2. Pre-clear turn excluded.
+    assert!(!seed.contains("pre-clear secret prompt"));
+    // 3. First post-clear request + most recent turn + edited file summary preserved.
+    assert!(seed.contains("/\u{2060}plan build the initial architecture"));
+    assert!(seed.contains("/\u{2060}compact finish final turn 34"));
+    assert!(seed.contains("<handoff-context>"));
+    assert!(seed.contains("`src/mod_34.rs` (+10 −2)"));
+    // 4. On-demand recall note names omitted turn count & .thread file.
+    assert!(seed.contains("earlier turn(s) omitted"), "missing recall note in seed");
+    assert!(seed.contains(".thread"), "recall note must mention .thread file");
+    // 5. Reasoning excluded & Antigravity slash escaping applied to note while preserving paths.
+    assert!(!seed.contains("private chain of thought"));
+    assert!(seed.contains("/\u{2060}goal verify everything in /Users/travis/repo"));
+    assert!(!seed.contains("/\u{2060}Users"));
+    // 6. Direct escaping check.
+    assert_eq!(escape_leading_slash_commands("/swarm go"), "/\u{2060}swarm go");
+}
+
+#[tokio::test]
+async fn host_rolling_handoff_bundle_and_local_hidden_checkpoint_ref_revert() {
+    if !has_python3() {
+        eprintln!("skipped: fake harnesses require python3");
+        return;
+    }
+
+    let tmp = TempDir::new("host-rolling-cp");
+    let (_origin, repo, _clone2, _initial_sha) = setup_origin_and_clones(tmp.path());
+
+    let mut opts = multi_harness_opts(repo.clone(), Harness::ClaudeCode, "mac");
+    opts.auto_attach_embeds = false;
+    opts.capture_git_checkpoint = true;
+
+    let lb = test_core_with_account().await;
+    let thread = lb.create_at_path("rolling.thread").await.unwrap().id;
+
+    // Turn 1: repo is clean and pushed -> local hidden ref captured, NO redundant bundle artifact!
+    assert_eq!(
+        send(&lb, thread, "clean turn", &opts, |_| {}, pending())
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    let after_clean = read(&lb, thread).await.unwrap();
+    assert!(
+        after_clean.artifacts().is_empty(),
+        "clean & pushed repo should not emit redundant handoff_bundle.json"
+    );
+    let turn1 = after_clean.turns()[0].id;
+    assert_eq!(list_local_checkpoints(&repo, thread).unwrap().len(), 1);
+
+    // Modify repo before Turn 2 (tracked edit + staged file + untracked file + ignored file).
+    std::fs::write(repo.join("README.md"), "# Turn 2 README\n").unwrap();
+    std::fs::write(repo.join("src/t2_staged.rs"), "pub const T2: u8 = 2;\n").unwrap();
+    git(&repo, &["add", "src/t2_staged.rs"]);
+    std::fs::write(repo.join("turn2_untracked.txt"), "hello turn 2\n").unwrap();
+    std::fs::write(repo.join("keep.ignored"), "ignored survives revert\n").unwrap();
+
+    assert_eq!(
+        send(&lb, thread, "dirty turn 2", &opts, |_| {}, pending())
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    let after_t2 = read(&lb, thread).await.unwrap();
+    let turn2 = after_t2.turns()[1].id;
+    let arts_t2 = after_t2.artifacts();
+    assert_eq!(arts_t2.len(), 1);
+    assert_eq!(arts_t2[0].path, HANDOFF_BUNDLE_ARTIFACT_NAME);
+    let bundle_file_id = arts_t2[0].file_id;
+
+    // Modify repo again before Turn 3 -> rolling `handoff_bundle.json` MUST update in place on the
+    // EXACT SAME `file_id` (no unbounded file proliferation!).
+    std::fs::write(repo.join("README.md"), "# Turn 3 README\n").unwrap();
+    std::fs::remove_file(repo.join("turn2_untracked.txt")).unwrap();
+    std::fs::write(repo.join("turn3_extra.txt"), "added in turn 3\n").unwrap();
+
+    assert_eq!(
+        send(&lb, thread, "dirty turn 3", &opts, |_| {}, pending())
+            .await
+            .unwrap(),
+        Outcome::Done
+    );
+    let after_t3 = read(&lb, thread).await.unwrap();
+    let arts_t3 = after_t3.artifacts();
+    assert_eq!(arts_t3.len(), 2);
+    assert_eq!(
+        arts_t3[1].file_id, bundle_file_id,
+        "rolling handoff_bundle.json must reuse the same vault file_id across turns"
+    );
+    let latest_bundle_bytes = lb.read_document(bundle_file_id).await.unwrap();
+    let latest_bundle = HandoffBundle::from_json_bytes(&latest_bundle_bytes).unwrap();
+    assert!(latest_bundle.manifest.dirty);
+
+    // Local hidden checkpoints exist for all 3 turns (stored under `refs/lb/checkpoints/<thread>/<turn>`).
+    let local_cps = list_local_checkpoints(&repo, thread).unwrap();
+    assert_eq!(local_cps.len(), 3);
+    assert!(local_cps.iter().all(|cp| {
+        cp.ref_name == format!("refs/lb/checkpoints/{thread}/{}", cp.turn_id)
+    }));
+
+    // "Revert files too" back to Turn 2: restores Turn 2 README, staged file, and untracked file,
+    // removes Turn 3's untracked file, and preserves gitignored `keep.ignored`!
+    revert_worktree_to_checkpoint(&repo, thread, turn2).unwrap();
+    assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "# Turn 2 README\n");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("turn2_untracked.txt")).unwrap(),
+        "hello turn 2\n"
+    );
+    assert!(!repo.join("turn3_extra.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("keep.ignored")).unwrap(),
+        "ignored survives revert\n"
+    );
+    let status_t2 = git(&repo, &["status", "--porcelain"]);
+    assert!(status_t2.contains("A  src/t2_staged.rs"), "staged file restored: {status_t2}");
+
+    // "Revert files too" back to Turn 1 (clean state): removes Turn 2's staged/untracked files!
+    revert_worktree_to_checkpoint(&repo, thread, turn1).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# Demo Repo\nline 1\nline 2\n"
+    );
+    assert!(!repo.join("src/t2_staged.rs").exists());
+    assert!(!repo.join("turn2_untracked.txt").exists());
+    assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("keep.ignored")).unwrap(),
+        "ignored survives revert\n"
+    );
+
+    // Missing checkpoint returns CheckpointNotFound; manual capture works cleanly.
+    let missing_turn = Uuid::new_v4();
+    assert!(matches!(
+        revert_worktree_to_checkpoint(&repo, thread, missing_turn),
+        Err(WorktreeError::CheckpointNotFound { thread_id, turn_id })
+            if thread_id == thread && turn_id == missing_turn
+    ));
+    assert!(capture_local_checkpoint(&repo, thread, missing_turn).unwrap().is_some());
 }
