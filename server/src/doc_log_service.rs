@@ -2,8 +2,10 @@ use crate::ServerError::ClientError;
 use crate::billing::app_store_client::AppStoreClient;
 use crate::billing::google_play_client::GooglePlayClient;
 use crate::billing::stripe_client::StripeClient;
+use crate::doc_live::LiveStream;
 use crate::document_service::DocumentService;
 use crate::guard::ServerTx;
+use crate::schema::ServerDb;
 use crate::{RequestContext, ServerError, ServerState};
 use lb_rs::io::documents::snapshot::CHUNK_SIZE;
 use lb_rs::model::access_info::UserAccessMode;
@@ -20,6 +22,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 const MAX_CHUNK_BYTES: usize = CHUNK_SIZE + 64 * 1024;
+const MAX_SIGNAL_BYTES: usize = 4 * 1024;
 
 pub type DocResult<T> = Result<T, ServerError<DocLogError>>;
 
@@ -44,7 +47,13 @@ where
 
     async fn can_access(&self, requester: Owner, id: Uuid, write: bool) -> DocResult<()> {
         let mut lock = self.index_db.lock().await;
-        let mut tx = ServerTx::begin(&mut lock)?;
+        self.check_access(&mut lock, requester, id, write)
+    }
+
+    fn check_access(
+        &self, db: &mut ServerDb, requester: Owner, id: Uuid, write: bool,
+    ) -> DocResult<()> {
+        let mut tx = ServerTx::begin(db)?;
         let db = &mut *tx;
         let admins = &self.config.admin.admins;
         if self.config.features.v3_admins_only && !Self::is_admin(db, &requester.0, admins)? {
@@ -128,6 +137,30 @@ where
         self.document_service.push_entries(id, entries)?;
         self.doc_events
             .publish(&self.users_with_access(id).await, event);
+        Ok(())
+    }
+
+    pub async fn doc_live(&self, context: RequestContext<DocLiveRequest>) -> DocResult<LiveStream> {
+        let DocLiveRequest { id, device, consent } = context.request;
+        let owner = Owner(context.public_key);
+        // Keep the index locked through registration so a concurrent unshare cannot miss us.
+        let mut db = self.index_db.lock().await;
+        self.check_access(&mut db, owner, id, false)?;
+        Ok(self.doc_live.join(id, owner, device, consent))
+    }
+
+    pub async fn doc_signal(&self, context: RequestContext<DocSignalRequest>) -> DocResult<()> {
+        let DocSignalRequest { id, device, signal } = context.request;
+        if signal.value.len() > MAX_SIGNAL_BYTES {
+            return Err(ClientError(DocLogError::ChunkTooLarge));
+        }
+        if signal.nonce.len() != 12 {
+            return Err(ClientError(DocLogError::InvalidSignal));
+        }
+        let owner = Owner(context.public_key);
+        let mut db = self.index_db.lock().await;
+        self.check_access(&mut db, owner, id, false)?;
+        self.doc_live.signal(id, owner, device, signal);
         Ok(())
     }
 

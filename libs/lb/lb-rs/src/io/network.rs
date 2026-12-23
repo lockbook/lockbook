@@ -6,6 +6,7 @@ use bytes::Bytes;
 use futures::stream;
 use futures::{Stream, StreamExt};
 use reqwest::{Body, Client, Response};
+use serde::de::DeserializeOwned;
 
 use crate::get_code_version;
 use crate::io::server::{ApiResult, MaybeSend, Server};
@@ -92,6 +93,36 @@ impl Network {
             .deserialize(&bytes)
             .map_err(|err| ApiError::Deserialize(err.to_string()))?;
         response.map_err(ApiError::from)
+    }
+
+    async fn server_sent<Req: Request, T: DeserializeOwned>(
+        &self, account: &Account, request: Req,
+    ) -> Result<impl Stream<Item = T> + MaybeSend, ApiError<Req::Error>> {
+        let sent = self.send(account, request).await?;
+        if !sent.status().is_success() {
+            return Err(ApiError::ReceiveFailed(sent.status().to_string()));
+        }
+        let state = (Box::pin(sent.bytes_stream()), Vec::new());
+        Ok(futures::stream::unfold(state, |(mut bytes, mut buffer)| async move {
+            loop {
+                let Some(end) = buffer.iter().position(|byte| *byte == b'\n') else {
+                    let next = bytes.next();
+                    #[cfg(not(target_family = "wasm"))]
+                    let next = tokio::time::timeout(Duration::from_secs(45), next)
+                        .await
+                        .ok()?;
+                    #[cfg(target_family = "wasm")]
+                    let next = next.await;
+                    buffer.extend_from_slice(&next?.ok()?);
+                    continue;
+                };
+                let line: Vec<u8> = buffer.drain(..=end).collect();
+                let data = line.strip_prefix(b"data:");
+                if let Some(event) = data.and_then(|data| serde_json::from_slice(data).ok()) {
+                    return Some((event, (bytes, buffer)));
+                }
+            }
+        }))
     }
 
     async fn send<T: Request>(
@@ -249,31 +280,19 @@ impl Server for Network {
     async fn doc_events(
         &self, account: &Account,
     ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>> {
-        let sent = self.send(account, DocEventsRequest {}).await?;
-        if !sent.status().is_success() {
-            return Err(ApiError::ReceiveFailed(sent.status().to_string()));
-        }
-        let state = (Box::pin(sent.bytes_stream()), Vec::new());
-        Ok(futures::stream::unfold(state, |(mut bytes, mut buffer)| async move {
-            loop {
-                let Some(end) = buffer.iter().position(|byte| *byte == b'\n') else {
-                    let next = bytes.next();
-                    #[cfg(not(target_family = "wasm"))]
-                    let next = tokio::time::timeout(Duration::from_secs(45), next)
-                        .await
-                        .ok()?;
-                    #[cfg(target_family = "wasm")]
-                    let next = next.await;
-                    buffer.extend_from_slice(&next?.ok()?);
-                    continue;
-                };
-                let line: Vec<u8> = buffer.drain(..=end).collect();
-                let data = line.strip_prefix(b"data:");
-                if let Some(event) = data.and_then(|data| serde_json::from_slice(data).ok()) {
-                    return Some((event, (bytes, buffer)));
-                }
-            }
-        }))
+        self.server_sent(account, DocEventsRequest {}).await
+    }
+
+    async fn doc_live(
+        &self, account: &Account, request: DocLiveRequest,
+    ) -> Result<impl Stream<Item = LiveMessage> + MaybeSend, ApiError<DocLogError>> {
+        self.server_sent(account, request).await
+    }
+
+    async fn doc_signal(
+        &self, account: &Account, request: DocSignalRequest,
+    ) -> ApiResult<DocSignalRequest> {
+        self.request(account, request).await
     }
 
     async fn get_public_key(

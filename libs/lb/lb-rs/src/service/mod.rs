@@ -22,6 +22,7 @@ pub mod logging;
 pub mod path;
 pub mod perf;
 pub mod pin;
+pub mod presence;
 pub mod share;
 pub mod sub_account;
 pub mod usage;

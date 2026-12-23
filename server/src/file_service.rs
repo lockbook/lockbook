@@ -181,6 +181,10 @@ where
         db.last_seen.insert(req_owner, get_time().0 as u64)?;
 
         tx.end()?;
+        let changes_access = |diff| !matches!(diff, Diff::New | Diff::Name | Diff::Hmac);
+        if updates.iter().flat_map(|u| u.diff()).any(changes_access) {
+            self.doc_live.revalidate(&lock.schema);
+        }
 
         Ok(())
     }
@@ -635,6 +639,7 @@ where
             warn!(?username, ?context.request.id, "Disappeared file");
 
             tx.end()?;
+            self.doc_live.revalidate(&guard.schema);
         }
 
         for (id, version) in docs_to_delete {
