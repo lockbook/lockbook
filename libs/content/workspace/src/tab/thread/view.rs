@@ -1362,8 +1362,13 @@ impl Thread {
         // Expanded inline error card so the full error is readable and copyable on touch & desktop.
         let card = Rect::from_min_max(row.min, pos2(row.right(), row.bottom() - Space::Xs.pts()));
         let fill = t.neutral_bg_secondary().lerp_to_gamma(t.danger(), 0.08);
-        let border = t.danger().lerp_to_gamma(t.neutral_bg_tertiary(), 0.65);
-        paint_plate(ui, card, Radius::Control.corner(), fill, border);
+        if t.high_contrast {
+            let border = t.danger().lerp_to_gamma(t.neutral_bg_tertiary(), 0.65);
+            paint_plate(ui, card, Radius::Control.corner(), fill, border);
+        } else {
+            ui.painter()
+                .rect_filled(card, Radius::Control.corner(), fill);
+        }
         let pad = Space::Sm.pts();
         let inner = card.shrink(pad);
         let btn_h = if touch { TOUCH_BUTTON_HEIGHT } else { 22.0 };
@@ -1792,12 +1797,14 @@ impl Thread {
                             });
                         },
                     );
-                    paint_plate_stroke(
-                        ui,
-                        resp.rect,
-                        Radius::Surface.corner(),
-                        t.neutral_bg_tertiary(),
-                    );
+                    if t.high_contrast {
+                        paint_plate_stroke(
+                            ui,
+                            resp.rect,
+                            Radius::Surface.corner(),
+                            t.neutral_bg_tertiary(),
+                        );
+                    }
                 });
             if answer.is_some() || dismissed {
                 self.reviewing = None;
@@ -2185,6 +2192,16 @@ impl Thread {
             ui.painter()
                 .galley(send_rect.center() - arrow.size() / 2.0, arrow, ink);
         }
+        let send_shortcut = self.persistence.get_composer_send_shortcut();
+        let in_code_block = typed && self.composer.cursor_in_code_block();
+        let needs_cmd_send = send_shortcut == SendShortcut::CmdEnter || in_code_block;
+        let is_mac = matches!(ui.ctx().os(), egui::os::OperatingSystem::Mac);
+        let shortcut_label = match (needs_cmd_send, is_mac) {
+            (true, true) => "⌘ Return",
+            (true, false) => "Ctrl+Enter",
+            (false, true) => "Return",
+            (false, false) => "Enter",
+        };
         let tip = match (self.editing.is_some(), lockbook || dir.is_some(), running) {
             (true, _, _) => "Finish editing the message first".to_string(),
             (false, false, _) => "Choose a folder for turns to run in first".to_string(),
@@ -2194,9 +2211,25 @@ impl Thread {
             (false, true, true) => {
                 format!("Queue this: {} reads it after its current step", agent.title())
             }
-            (false, true, false) => "Send".to_string(),
+            (false, true, false) => format!("Send ({shortcut_label})"),
         };
         tip_text(ui.ctx(), &send_resp, tip);
+
+        let show_shortcut_cue =
+            typed && !touch && !running && needs_cmd_send && bar.width() >= 420.0;
+        let shortcut_cue_w = if show_shortcut_cue {
+            let cue = GlyphonLabel::new(shortcut_label, t.neutral_fg_secondary())
+                .font_size(STAMP_SIZE)
+                .build(ui.ctx());
+            let w = cue.size.x;
+            let h = cue.size.y;
+            let cue_x = send_rect.left() - Space::Sm.pts() - w;
+            let cue_y = bar.center().y - h / 2.0;
+            cue.paint(ui.painter(), pos2(cue_x, cue_y));
+            w + Space::Sm.pts()
+        } else {
+            0.0
+        };
 
         if running {
             let stop = ui.interact(stop_rect, self.salt.with("thread_stop"), sense_click());
@@ -2219,7 +2252,11 @@ impl Thread {
         let pickers = Rect::from_min_max(
             bar.min,
             pos2(
-                if running { stop_rect.left() } else { send_rect.left() } - Space::Xs.pts(),
+                if running {
+                    stop_rect.left()
+                } else {
+                    send_rect.left() - shortcut_cue_w
+                } - Space::Xs.pts(),
                 bar.max.y,
             ),
         );
@@ -2537,7 +2574,18 @@ impl Thread {
                         - import_gap
                         - auth_fixed)
                         .max(36.0);
-                    let folder_text_w = text_width(folder_label).min(folder_budget);
+                    let folder_natural_w = if lockbook {
+                        0.0
+                    } else {
+                        GlyphonLabel::new(folder_label, t.neutral_fg_secondary())
+                            .font_size(COMPOSER_TEXT_SIZE)
+                            .build(ui.ctx())
+                            .size
+                            .x
+                            .ceil()
+                            + 1.0
+                    };
+                    let folder_text_w = folder_natural_w.min(folder_budget);
                     let authorization_width =
                         auth_fixed + if lockbook { 0.0 } else { folder_text_w };
                     let content_width =
@@ -3441,7 +3489,6 @@ impl Thread {
             .show(ctx, |ui| {
                 canvas_overlay_frame(t, Space::Xs)
                     .fill(t.neutral_bg_secondary())
-                    .stroke(Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()))
                     .show(ui, |ui| {
                         ui.set_width(menu_w);
                         ui.set_max_height(max_h);
@@ -3911,7 +3958,13 @@ impl Thread {
         let touch = is_touch(ui.ctx());
         let btn_h = if touch { TOUCH_BUTTON_HEIGHT } else { TOOLBAR };
         let running_elsewhere = self.running_elsewhere();
-        paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
+        let plate_fill = composer_fill(t);
+        if t.high_contrast {
+            paint_plate(ui, rect, Radius::Surface.corner(), plate_fill, t.neutral_bg_tertiary());
+        } else {
+            ui.painter()
+                .rect_filled(rect, Radius::Surface.corner(), plate_fill);
+        }
         let inner = rect.shrink2(vec2(14.0, Space::Sm.pts()));
         let stacked = touch && rect.width() < 460.0;
         let pad_x = if touch { Space::Md.pts() } else { Space::Sm.pts() };
@@ -4249,12 +4302,14 @@ impl Thread {
                         });
                     },
                 );
-                paint_plate_stroke(
-                    ui,
-                    card_resp.rect,
-                    Radius::Surface.corner(),
-                    t.neutral_bg_tertiary(),
-                );
+                if t.high_contrast {
+                    paint_plate_stroke(
+                        ui,
+                        card_resp.rect,
+                        Radius::Surface.corner(),
+                        t.neutral_bg_tertiary(),
+                    );
+                }
             });
 
         if let Some((harness, dir)) = claim {
@@ -4646,12 +4701,14 @@ impl Thread {
                         });
                     },
                 );
-                paint_plate_stroke(
-                    ui,
-                    card_resp.rect,
-                    Radius::Surface.corner(),
-                    t.neutral_bg_tertiary(),
-                );
+                if t.high_contrast {
+                    paint_plate_stroke(
+                        ui,
+                        card_resp.rect,
+                        Radius::Surface.corner(),
+                        t.neutral_bg_tertiary(),
+                    );
+                }
             });
 
         if let Some(selected) = import_list {
@@ -5160,7 +5217,7 @@ impl Turn<'_> {
                                     text,
                                     y,
                                 );
-                                y = rect.bottom() + Space::Sm.pts();
+                                y = rect.bottom() + Space::Md.pts();
                             }
                         }
                     }

@@ -167,6 +167,7 @@ impl Tool {
             "Edit" | "MultiEdit" | "NotebookEdit" | "edit" => ("Edited", "Editing", "edit"),
             "Write" => ("Wrote", "Writing", "write"),
             "Bash" | "code" | "shell" => ("Ran", "Running", "run"),
+            "run_script" => ("Ran script", "Running script", "run script"),
             "Grep" | "WebSearch" | "search" | "web_search" => ("Searched", "Searching", "search"),
             "Glob" | "list" => ("Listed", "Listing", "list"),
             "WebFetch" | "fetch" => ("Fetched", "Fetching", "fetch"),
@@ -184,7 +185,8 @@ impl Tool {
             "ToolSearch" => return "Looked up tools".into(),
             name => return plain(name),
         };
-        let ran = matches!(self.name.as_str(), "Bash" | "Agent" | "Task" | "code" | "shell");
+        let ran =
+            matches!(self.name.as_str(), "Bash" | "Agent" | "Task" | "code" | "shell" | "run_script");
         match (done && !self.behind(), self.failed) {
             (false, _) => doing.into(),
             (true, true) if self.refused() => format!("Not allowed to {to}"),
@@ -322,7 +324,21 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
             return !model.is_empty();
         }
         thread::Item::Thought { text } => view.steps.push(Step::Thought(text.clone())),
-        thread::Item::Call { call, name, title, .. } => view.steps.push(tool(call, name, title)),
+        thread::Item::Call { call, name, title, args, .. } => {
+            let mut step = tool(call, name, title);
+            if name == "run_script"
+                && let Some(code) = args.get("code").and_then(serde_json::Value::as_str)
+                && !code.trim().is_empty()
+                && let Step::Tool(tool) = &mut step
+            {
+                tool.detail = Detail::Command {
+                    command: code.to_string(),
+                    output: String::new(),
+                    clipped: false,
+                };
+            }
+            view.steps.push(step);
+        }
         thread::Item::Subagent { agent, title, prompt } => {
             let mut step = tool(agent, "Task", title);
             if let Step::Tool(tool) = &mut step {
@@ -337,7 +353,22 @@ fn follow(view: &mut TurnView, item: &thread::Item, answered: bool) -> bool {
                 {
                     tool.done = true;
                     tool.failed = !ok;
-                    tool.detail = detail.clone();
+                    match (&mut tool.detail, detail) {
+                        (
+                            Detail::Command { command, .. },
+                            Detail::Text { text, clipped },
+                        ) if tool.name == "run_script" && !command.is_empty() => {
+                            let cmd = std::mem::take(command);
+                            tool.detail = Detail::Command {
+                                command: cmd,
+                                output: text.clone(),
+                                clipped: *clipped,
+                            };
+                        }
+                        _ => {
+                            tool.detail = detail.clone();
+                        }
+                    }
                     if let Detail::Diff { added, removed, .. } = detail {
                         tool.added = Some(*added);
                         tool.removed = Some(*removed).filter(|removed| *removed > 0);
@@ -677,5 +708,56 @@ mod tests {
         assert_eq!(duration(72_000), "1m 12s");
         assert_eq!(duration(7_500_000), "2h 5m");
         assert_eq!(duration(-5), "0s");
+    }
+
+    #[test]
+    fn run_script_shows_verb_code_and_output() {
+        let turn = Uuid::new_v4();
+        let code = "const hits = await lb.search(\"latency\");\nreturn hits.length;";
+        let mut buf = Buffer::default();
+        buf.push(line(Body::Start {
+            turn,
+            prompt: "count".into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        }));
+        buf.push(line(Body::Item {
+            turn,
+            agent: None,
+            item: thread::Item::Call {
+                call: "rs1".into(),
+                name: "run_script".into(),
+                title: "const hits = await lb.search(\"latency\");".into(),
+                args: serde_json::json!({ "code": code }),
+                served: false,
+                echo: serde_json::Value::Null,
+            },
+        }));
+        let running = turns(&buf);
+        let Step::Tool(in_flight) = &running[0].steps[0] else { panic!("expected tool") };
+        assert_eq!(in_flight.verb(), "Running script");
+
+        buf.push(line(Body::Item {
+            turn,
+            agent: None,
+            item: thread::Item::Result {
+                call: "rs1".into(),
+                ok: true,
+                detail: Detail::Text { text: "{\"value\":10}".into(), clipped: false },
+            },
+        }));
+        let settled = turns(&buf);
+        let Step::Tool(done) = &settled[0].steps[0] else { panic!("expected tool") };
+        assert_eq!(done.verb(), "Ran script");
+        assert_eq!(
+            done.more(),
+            vec![
+                Part { label: None, text: code.into(), prose: false },
+                Part { label: Some("Output"), text: "{\"value\":10}".into(), prose: false },
+            ]
+        );
     }
 }
