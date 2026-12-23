@@ -5,8 +5,9 @@ use lb::Uuid;
 use workspace_rs::file_cache::{Change, FilesExt};
 
 use crate::components::{
-    Field, SheetFooterOpts, Space, Spacer, Theme, TypeRole, display_file_name, sheet_dim,
-    sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
+    Field, SheetFooterOpts, Space, Spacer, Theme, TypeRole, centered_sheet_origin,
+    display_file_name, sheet_dim, sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter,
+    shortcut_return,
 };
 
 use super::ShellApp;
@@ -176,9 +177,20 @@ fn show_delete(
     }
 
     let panel_w = if remove_only { 320.0 } else { 420.0 };
+    let outer_w = panel_w + Space::Md.pts() * 2.0;
+    let has_folder_tree = !parts.owned_ids.is_empty()
+        && app.session.ready().is_some_and(|r| {
+            let files = r.workspace.files.read().unwrap();
+            parts
+                .owned_ids
+                .iter()
+                .any(|id| files.get_by_id(*id).is_some_and(|f| f.is_folder()))
+        });
+    let est_h = if has_folder_tree { 310.0 } else { 180.0 };
+    let origin = centered_sheet_origin(ctx.content_rect(), outer_w, est_h);
     Area::new(Id::unique("shell_delete"))
         .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_pos(origin)
         .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, panel_w, |ui| {
@@ -570,9 +582,14 @@ fn show_rename(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut V
     };
     let ext = ext_owned.as_deref();
 
+    let rename_origin = centered_sheet_origin(
+        ctx.content_rect(),
+        320.0 + Space::Md.pts() * 2.0,
+        180.0,
+    );
     Area::new(Id::unique("shell_rename"))
         .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_pos(rename_origin)
         .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, 320.0, |ui| {
@@ -588,18 +605,16 @@ fn show_rename(app: &mut ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut V
                     let mut field = Field::new(t, name)
                         .hint("Name")
                         .id(egui::Id::unique("shell_rename_field"))
-                        .select_all_on_focus(true);
+                        .select_all_on_focus(true)
+                        .request_focus(need_focus);
                     if let Some(e) = ext.filter(|e| !e.is_empty()) {
                         field = field.trailing_static(e);
                     }
                     let _ = field.show(ui);
-                    if need_focus {
-                        ui.memory_mut(|m| m.request_focus(edit_id));
-                        if ui.memory(|m| m.has_focus(edit_id)) {
-                            ui.ctx().data_mut(|d| {
-                                d.insert_temp(Id::unique("shell_rename_need_focus"), false);
-                            });
-                        }
+                    if need_focus && ui.memory(|m| m.has_focus(edit_id)) {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(Id::unique("shell_rename_need_focus"), false);
+                        });
                     }
                 }
                 // Snapshot name for validation only (not the Field buffer).

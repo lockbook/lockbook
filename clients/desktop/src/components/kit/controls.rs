@@ -2630,9 +2630,10 @@ fn submenu_origin(root: Rect, row_top: f32, size: egui::Vec2, bounds: Rect) -> P
 /// Paint a menu panel at `origin` with live 1-level submenus, at least
 /// `min_width` wide and otherwise as wide as its widest row. The open submenu
 /// is persisted in egui temp data keyed by `menu_id`.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_menu_at(
     ui: &mut Ui, c: &Ctl, menu_id: Id, origin: Pos2, min_width: f32, entries: &[MenuEntry],
-    bounds: Rect,
+    bounds: Rect, kb_selected: Option<usize>,
 ) -> MenuOut {
     let density = c.ctrl.menu_density;
     let norm = normalize_menu_entries(entries);
@@ -2645,7 +2646,7 @@ pub fn paint_menu_at(
 
     let mut next_open = open_sub;
     let mut clicked: Option<(&'static str, String)> = None;
-    paint_menu_box(ui, c, menu_id, root_rect, &norm, open_sub, None, |ev| match ev {
+    paint_menu_box(ui, c, menu_id, root_rect, &norm, open_sub, kb_selected, |ev| match ev {
         MenuRowEvent::HoverItem => next_open = None,
         MenuRowEvent::HoverSubmenu(sub_id) => next_open = Some(sub_id),
         MenuRowEvent::Click { id, label } => {

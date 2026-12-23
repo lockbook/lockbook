@@ -126,6 +126,7 @@ pub fn resize_over_workspace(ctx: &egui::Context, ds: &DesktopDs, _header_h: f32
         .order(egui::Order::Middle)
         .fixed_pos(rect.min)
         .default_size(rect.size())
+        .fade_in(false)
         .sense(egui::Sense::click_and_drag())
         .show(ctx, |ui| {
             ui.set_min_size(rect.size());

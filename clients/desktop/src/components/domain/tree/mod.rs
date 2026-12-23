@@ -501,6 +501,7 @@ fn finish_tree_drop(
         Area::new(Id::unique("shell_dnd_preview"))
             .order(Order::Tooltip)
             .interactable(false)
+            .fade_in(false)
             .fixed_pos(pointer + vec2(14.0, 12.0))
             .show(ctx, |ui| {
                 paint_drag_preview_card(

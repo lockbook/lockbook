@@ -12,19 +12,14 @@ use super::metrics::{
 };
 
 pub fn window_controls(ctx: &egui::Context, t: &Theme) {
-    use egui::Align2;
     let controls_w = caption_cluster_w();
     let screen = ctx.content_rect();
-    block_window_drag(
-        ctx,
-        Rect::from_min_size(
-            pos2(screen.right() - controls_w, screen.top()),
-            vec2(controls_w, HEADER_H),
-        ),
-    );
+    let origin = pos2((screen.right() - controls_w).round(), screen.top().round());
+    block_window_drag(ctx, Rect::from_min_size(origin, vec2(controls_w, HEADER_H)));
     Area::new(Id::unique("shell_window_controls"))
         .order(Order::Foreground)
-        .anchor(Align2::RIGHT_TOP, vec2(0.0, 0.0))
+        .fixed_pos(origin)
+        .fade_in(false)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let ground = t.neutral_bg_secondary();

@@ -106,12 +106,14 @@ pub fn show(
 
     // Evaluated AFTER `object_bar::show` so clicking away from an active inline
     // rename directly into the workspace unlocks keys on the same frame.
-    let should_withhold_workspace_keys = |app: &ShellApp| {
+    let overlay_open = |app: &ShellApp, ctx: &egui::Context| {
         app.modal.is_some()
             || app.command_palette.open
             || app.inline_rename_active()
-            || app.sidebar_focused
+            || ds::is_any_popup_open(ctx)
     };
+    let should_withhold_workspace_keys =
+        |app: &ShellApp, ctx: &egui::Context| overlay_open(app, ctx) || app.sidebar_focused;
 
     // ── Case 1: Unified First-Class Folder / Recents / Shared / Archive / Mixed Search Tab ──
     if let Some(Destination::Search(search_state)) = active_dest {
@@ -182,7 +184,7 @@ pub fn show(
         }
 
         let saved_events =
-            withhold_keyboard_events(ui.ctx(), should_withhold_workspace_keys(app));
+            withhold_keyboard_events(ui.ctx(), should_withhold_workspace_keys(app, ui.ctx()));
         folder_view::show(app, ui, ds, &content_ds, body_rect, search_state, queue);
         restore_keyboard_events(ui.ctx(), saved_events);
 
@@ -284,9 +286,9 @@ pub fn show(
 
     let sidebar_open = app.sidebar_open;
     let sidebar_focused = app.sidebar_focused;
-    let inline_rename_active = app.inline_rename_active();
+    let has_overlay_open = overlay_open(app, ui.ctx());
     let prefer_in_app_local_files = app.settings.prefer_in_app_local_files;
-    let withhold_doc_keys = should_withhold_workspace_keys(app);
+    let withhold_doc_keys = should_withhold_workspace_keys(app, ui.ctx());
     let failures = {
         let Some(ready) = app.session.ready_mut() else {
             return;
@@ -310,17 +312,39 @@ pub fn show(
         // user's global theme immediately after so global chrome stays on the
         // global accent.
         let saved_theme = push_editor_accent_theme(ui.ctx(), active_color, &content_ds);
+        let focus_before_ws = has_overlay_open
+            .then(|| ui.ctx().memory(|m| m.focused()))
+            .flatten();
         let (out, _) = place_at(ui, workspace_rect, Layout::top_down(Align::Min), |ui| {
             ready.workspace.show(ui)
         });
         ui.ctx().set_lb_theme(saved_theme);
 
-        // If the sidebar still owns focus (e.g. a document was just opened by
-        // clicking a tree row and initialized on this frame), prevent the editor's
-        // first-frame `self.focus()` from stealing keyboard focus away from the tree.
-        if sidebar_focused && !inline_rename_active {
-            if let Some(md) = ready.workspace.current_tab_markdown_mut() {
-                md.surrender_focus(ui.ctx());
+        // Prevent a newly loaded Markdown/Thread tab's first-frame `self.focus()` from
+        // stealing keyboard focus away from an active overlay (modal, palette, inline rename,
+        // or popup) or from a focused sidebar tree.
+        if has_overlay_open {
+            if let Some(tab) = ready.workspace.current_tab_mut() {
+                if let Some(md) = tab.markdown_mut() {
+                    md.surrender_focus(ui.ctx());
+                } else if let Some(thread) = tab.thread_mut() {
+                    let comp_id = egui::Id::unique(thread.composer.file_id).with("thread_composer");
+                    ui.ctx().memory_mut(|m| m.surrender_focus(comp_id));
+                }
+            }
+            if let Some(prev_id) = focus_before_ws {
+                if ui.ctx().memory(|m| m.focused()) != Some(prev_id) {
+                    ui.ctx().memory_mut(|m| m.request_focus(prev_id));
+                }
+            }
+        } else if sidebar_focused {
+            if let Some(tab) = ready.workspace.current_tab_mut() {
+                if let Some(md) = tab.markdown_mut() {
+                    md.surrender_focus(ui.ctx());
+                } else if let Some(thread) = tab.thread_mut() {
+                    let comp_id = egui::Id::unique(thread.composer.file_id).with("thread_composer");
+                    ui.ctx().memory_mut(|m| m.surrender_focus(comp_id));
+                }
             }
             ui.ctx()
                 .memory_mut(|m| m.request_focus(ShellApp::sidebar_focus_id()));

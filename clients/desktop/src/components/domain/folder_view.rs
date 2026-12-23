@@ -1340,27 +1340,41 @@ fn show_folder_browse(
         .cloned()
         .collect();
     let mut nav_rows: Vec<Vec<(Uuid, bool)>> = Vec::new();
-    if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
-        push_chunked_rows(&mut nav_rows, subfolders, folder_chip_cols(inner_w));
-    }
-    if let Some(rid) = readme_id {
-        if layout == FolderLayout::Grid {
-            nav_rows.push(vec![(rid, false)]);
-        }
-    }
-    if !docs.is_empty() {
-        match layout {
-            FolderLayout::Grid => {
+    match layout {
+        FolderLayout::Grid => {
+            if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
+                push_chunked_rows(&mut nav_rows, subfolders, folder_chip_cols(inner_w));
+            }
+            if let Some(rid) = readme_id {
+                nav_rows.push(vec![(rid, false)]);
+            }
+            if !docs.is_empty() {
                 if !grid_docs.is_empty() {
                     push_chunked_rows(&mut nav_rows, &grid_docs, card_grid_cols(inner_w));
                 }
-            }
-            FolderLayout::List => {
-                push_chunked_rows(&mut nav_rows, docs, 1);
+            } else if sort == FolderSort::Recent && !subfolders.is_empty() {
+                push_chunked_rows(&mut nav_rows, subfolders, folder_chip_cols(inner_w));
             }
         }
-    } else if sort == FolderSort::Recent && !subfolders.is_empty() {
-        push_chunked_rows(&mut nav_rows, subfolders, folder_chip_cols(inner_w));
+        FolderLayout::List => {
+            if let Some(rid) = readme_id {
+                nav_rows.push(vec![(rid, false)]);
+            }
+            let mut combined: Vec<FolderEntry> =
+                Vec::with_capacity(subfolders.len() + docs.len());
+            match sort {
+                FolderSort::Alphabetical => {
+                    combined.extend(subfolders.iter().cloned());
+                    combined.extend(docs.iter().cloned());
+                }
+                FolderSort::Recent => {
+                    combined.extend(docs.iter().cloned());
+                    combined.extend(subfolders.iter().cloned());
+                    combined.sort_by_key(|e| std::cmp::Reverse(e.last_modified));
+                }
+            }
+            push_chunked_rows(&mut nav_rows, &combined, 1);
+        }
     }
     process_browse_keys(app, ui, search_edit_id, &nav_rows, queue);
 
@@ -6565,7 +6579,8 @@ mod tests {
             "Enter on selected L2 card must open the document"
         );
 
-        // List mode keyboard navigation + Esc clears selection.
+        // List mode keyboard navigation visits every folder sequentially without skipping,
+        // and Esc clears selection.
         h.app.push(A::OpenFolderNewTab(h.vault.root_id));
         h.step(vec![]);
         h.app.blur_sidebar(&h.ctx);
@@ -6573,6 +6588,17 @@ mod tests {
         h.step(vec![]);
         h.press_key(Key::ArrowDown, Modifiers::NONE);
         assert_eq!(h.app.folder_view.browse_selected, Some(h.vault.journal_id));
+        h.press_key(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(
+            h.app.folder_view.browse_selected,
+            Some(h.vault.projects_id),
+            "ArrowDown in List view must visit sibling folder Projects instead of skipping it"
+        );
+        h.press_key(Key::ArrowDown, Modifiers::NONE);
+        assert!(
+            matches!(h.app.folder_view.browse_selected, Some(id) if id == h.vault.alpha_id || id == h.vault.beta_id),
+            "ArrowDown after last folder in List view must step into first document"
+        );
         h.press_key(Key::Escape, Modifiers::NONE);
         assert_eq!(h.app.folder_view.browse_selected, None);
 

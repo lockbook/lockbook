@@ -157,7 +157,7 @@ pub fn show(
 #[allow(clippy::too_many_arguments)]
 fn paint_pin_row(
     ui: &mut Ui, ds: &DesktopDs, row: &PinRow, rect: Rect, selected: bool, accent_sel: bool,
-    is_beta: bool, sidebar_focused: &mut bool, queue: &mut Vec<Action>,
+    is_beta: bool, request_sidebar_focus: &mut bool, queue: &mut Vec<Action>,
 ) {
     let row_id = ui.make_persistent_id(("shell_pin_row", row.id));
     let menu_id = Id::unique(("shell_pin_menu", row.id));
@@ -196,7 +196,7 @@ fn paint_pin_row(
     let out = fr.paint_at(ui, rect, rect.intersect(ui.clip_rect()));
 
     if let Some(act_idx) = out.hover_action_clicked {
-        *sidebar_focused = true;
+        *request_sidebar_focus = true;
         match act_idx {
             0 => queue.push(A::TogglePin(row.id)),
             1 => {
@@ -207,7 +207,7 @@ fn paint_pin_row(
             _ => {}
         }
     } else if out.resp.clicked() && !out.resp.double_clicked() {
-        *sidebar_focused = true;
+        *request_sidebar_focus = true;
         if row.is_folder {
             queue.push(A::OpenFolder(row.id));
         } else {
@@ -215,7 +215,7 @@ fn paint_pin_row(
         }
     }
     if out.resp.middle_clicked() {
-        *sidebar_focused = true;
+        *request_sidebar_focus = true;
         if row.is_folder {
             queue.push(A::OpenFolderNewTab(row.id));
         } else {
@@ -223,7 +223,7 @@ fn paint_pin_row(
         }
     }
     if out.resp.secondary_clicked() {
-        *sidebar_focused = true;
+        *request_sidebar_focus = true;
         if !selected {
             queue.push(A::SelectFile(row.id));
         }

@@ -183,6 +183,11 @@ pub fn show_content(
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
 
+    // Register a real focusable widget for `ShellApp::sidebar_focus_id()` so egui
+    // retains sidebar focus across frames (including on Folder Home).
+    let sb_rect = ui.max_rect();
+    ui.interact(sb_rect, ShellApp::sidebar_focus_id(), Sense::focusable_noninteractive());
+
     let side_fill = ds.sidebar_fill();
     let pending_shares = app.shared_cache.pending.len();
     let (search_active, recents_active, shared_active, archive_active, has_tree_selection) = app

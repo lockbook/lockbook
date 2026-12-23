@@ -3,8 +3,8 @@ use lb::Uuid;
 use workspace_rs::file_cache::{Change, FilesExt};
 
 use crate::components::{
-    SheetFooterOpts, Space, Spacer, Theme, TypeRole, display_file_name, sheet_dim, sheet_footer,
-    sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
+    SheetFooterOpts, Space, Spacer, Theme, TypeRole, centered_sheet_origin, display_file_name,
+    sheet_dim, sheet_footer, sheet_panel_fit, sheet_title_muted, shortcut_enter, shortcut_return,
 };
 
 use super::ShellApp;
@@ -28,176 +28,8 @@ pub(crate) fn folder_path_slash(app: &ShellApp, id: Option<Uuid>) -> String {
         .unwrap_or_else(|| "/".into())
 }
 
-/// Move sheet summary: **name** / count will be moved to **path** (+ size like delete).
-///
-/// Layout preference (same idea as create summary):
-/// 1. One line only if the **full** path fits with the prose (never pre-condense
-///    the path into a one-line residual — that always “fits” as `/…/leaf/`).
-/// 2. Else prose on line 1, path on line 2 at full sheet width; middle-ellipsis
-///    only when the path alone exceeds that width. Size shares line 2 when it
-///    fits after the path; otherwise path keeps the full width.
-pub(crate) fn move_summary_line(
-    ui: &mut egui::Ui, t: &Theme, app: &ShellApp, ids: &[Uuid], dest: Option<Uuid>,
-) {
-    use workspace_rs::widgets::GlyphonLabel;
-
-    let Some(dest) = dest else {
-        return;
-    };
-
-    let max_w = crate::components::ui_width(ui).max(1.0);
-    let fs = TypeRole::Body.size();
-    let lh = TypeRole::Body.line_height();
-    let ink = t.neutral_fg();
-
-    let mw = |ui: &egui::Ui, text: &str, bold: bool| -> f32 {
-        GlyphonLabel::new_rich(vec![(text, bold)], ink)
-            .font_size(fs)
-            .line_height(lh)
-            .measure(ui)
-            .x
-    };
-
-    let dest_path = folder_path_slash(app, Some(dest));
-    let (single_name, n_items, bytes) = move_cascade_stats(app, ids);
-    let size = super::sheets::delete_size_paren(bytes);
-    let mid = " will be moved to ";
-    // Size paren + sentence period, or just "." when size is omitted.
-    let tail = format!("{size}.");
-    let path_w = mw(ui, &dest_path, true);
-    let mid_w = mw(ui, mid, false);
-    let tail_w = mw(ui, &tail, false);
-
-    // Path line: fit path to a budget that **already reserves** the suffix
-    // (size or "."). Never paint path+suffix into max_w with Clip — that
-    // chops the leaf (`dev-journal/` → `dev-`).
-    let paint_path_line = |ui: &mut egui::Ui| {
-        let period_w = mw(ui, ".", false);
-        // Prefer path + size on one line; else path + period; size on next line.
-        let (path_budget, suffix, size_below) = if path_w + tail_w <= max_w {
-            ((max_w - tail_w).max(8.0), tail.as_str(), false)
-        } else {
-            ((max_w - period_w).max(8.0), ".", !size.is_empty())
-        };
-        let path_shown = fit_slash_path(ui, &dest_path, path_budget, fs, lh, ink);
-        ui.add(
-            GlyphonLabel::new_rich(vec![(&path_shown, true), (suffix, false)], ink)
-                .font_size(fs)
-                .line_height(lh)
-                // No max_width Clip: string is already budgeted to fit.
-                .max_width(f32::MAX),
-        );
-        if size_below {
-            ui.add(
-                GlyphonLabel::new(size.trim(), t.neutral_fg_secondary())
-                    .font_size(fs)
-                    .line_height(lh),
-            );
-        }
-    };
-
-    if let Some(name) = single_name {
-        let name_w = mw(ui, &name, true);
-        // Decision uses **full** path width — not a pre-ellipsized residual.
-        let one_line = name_w + mid_w + path_w + tail_w <= max_w;
-        if one_line {
-            ui.add(
-                GlyphonLabel::new_rich(
-                    vec![(&name, true), (mid, false), (&dest_path, true), (&tail, false)],
-                    ink,
-                )
-                .font_size(fs)
-                .line_height(lh)
-                .max_width(f32::MAX),
-            );
-        } else {
-            // Line 1: name + “ will be moved to ”
-            let name_budget = (max_w - mid_w).max(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                ui.add(
-                    GlyphonLabel::new_rich(vec![(&name, true)], ink)
-                        .font_size(fs)
-                        .line_height(lh)
-                        .max_width(name_budget)
-                        .text_overflow(workspace_rs::widgets::TextOverflow::EndEllipsis),
-                );
-                ui.add(GlyphonLabel::new(mid, ink).font_size(fs).line_height(lh));
-            });
-            // Line 2: full-width destination path.
-            paint_path_line(ui);
-        }
-    } else {
-        let head = format!(
-            "These {} will be moved to ",
-            super::sheets::delete_count_noun(n_items, "item", "items")
-        );
-        let head_w = mw(ui, &head, false);
-        let one_line = head_w + path_w + tail_w <= max_w;
-        if one_line {
-            ui.add(
-                GlyphonLabel::new_rich(
-                    vec![(&head, false), (&dest_path, true), (&tail, false)],
-                    ink,
-                )
-                .font_size(fs)
-                .line_height(lh)
-                .max_width(f32::MAX),
-            );
-        } else {
-            ui.add(
-                GlyphonLabel::new(&head, ink)
-                    .font_size(fs)
-                    .line_height(lh)
-                    .max_width(max_w)
-                    .text_overflow(workspace_rs::widgets::TextOverflow::EndEllipsis),
-            );
-            paint_path_line(ui);
-        }
-    }
-}
-
-/// Single display name when one root is moving; else `None` + total cascade count.
-fn move_cascade_stats(app: &ShellApp, ids: &[Uuid]) -> (Option<String>, usize, u64) {
-    let Some(ready) = app.session.ready() else {
-        return (None, ids.len().max(1), 0);
-    };
-    let files = ready.workspace.files.read().unwrap();
-    let roots: Vec<Uuid> = ids
-        .iter()
-        .copied()
-        .filter(|&id| {
-            !ids.iter().any(|&other| {
-                other != id && super::sheets::delete_is_strict_ancestor(&*files, other, id)
-            })
-        })
-        .collect();
-    if roots.is_empty() {
-        return (None, 1, 0);
-    }
-
-    let mut cascade = 0usize;
-    let mut bytes = 0u64;
-    for id in &roots {
-        cascade += 1 + files.descendents(*id).len();
-        bytes += files.size_bytes_recursive.get(id).copied().unwrap_or(0);
-    }
-
-    let single = if roots.len() == 1 {
-        files
-            .get_by_id(roots[0])
-            .map(|f| display_file_name(&f.name).to_owned())
-    } else {
-        None
-    };
-    (single, cascade, bytes)
-}
-
-/// Flowing summary via glyphon (file names / folder paths can include emoji).
-///
-/// Same path layout rule as [`move_summary_line`]: one line only if the **full**
-/// path fits with the prose; else path on its own line at full sheet width;
-/// middle-ellipsis only when the path alone exceeds that width.
+/// Flowing summary via glyphon (file names / folder paths can include emoji):
+/// middle-ellipsis only when the path alone exceeds `max_w`.
 pub(crate) fn fit_slash_path(
     ui: &egui::Ui, path: &str, max_w: f32, font_size: f32, line_height: f32, color: egui::Color32,
 ) -> String {
@@ -359,7 +191,7 @@ fn show_fuzzy_destination_palette(
         kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
     };
     use crate::components::phosphor;
-    use egui::{Align2, Color32, CornerRadius, Key, Modifiers, Sense, Stroke, StrokeKind, pos2, vec2};
+    use egui::{Color32, CornerRadius, Key, Modifiers, Sense, Stroke, StrokeKind, pos2, vec2};
 
     let ds = DesktopDs::resolve(ctx);
     let el = ds.el();
@@ -501,18 +333,18 @@ fn show_fuzzy_destination_palette(
 
     // Keyboard nav inside the palette (`↑`/`↓` and `Tab`/`Shift+Tab`).
     // Check `Shift+Tab` BEFORE plain `Tab` because egui's `consume_key(NONE, Tab)`
-    // matches logically even when `Shift` is held.
+    // matches logically even when `Shift` is held. Always consume Tab/Shift+Tab
+    // even when `total_rows == 0` so focus never leaves the filter input.
     let mut kb_moved = false;
-    if total_rows > 0 {
-        let up = ctx.input_mut(|i| {
-            i.consume_key(Modifiers::NONE, Key::ArrowUp)
-                || i.consume_key(Modifiers::SHIFT, Key::Tab)
+    let up = ctx.input_mut(|i| {
+        i.consume_key(Modifiers::NONE, Key::ArrowUp) || i.consume_key(Modifiers::SHIFT, Key::Tab)
+    });
+    let down = !up
+        && ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                || i.consume_key(Modifiers::NONE, Key::Tab)
         });
-        let down = !up
-            && ctx.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::ArrowDown)
-                    || i.consume_key(Modifiers::NONE, Key::Tab)
-            });
+    if total_rows > 0 {
         if down {
             selected_idx = (selected_idx + 1) % total_rows;
             kb_moved = true;
@@ -539,6 +371,8 @@ fn show_fuzzy_destination_palette(
 
     let screen = ctx.content_rect();
     let pal_w = (screen.width() - 32.0).clamp(300.0, 440.0);
+    let pal_x = (screen.center().x - pal_w * 0.5).round();
+    let pal_y = (screen.top() + 84.0).round();
     let radius = el.corner.surface_radius().min(12.0);
     let corners = CornerRadius::same(radius.round() as u8);
     let bg = el.surface.card_fill(&ds.cs);
@@ -546,7 +380,7 @@ fn show_fuzzy_destination_palette(
 
     Area::new(Id::unique(key))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 84.0))
+        .fixed_pos(pos2(pal_x, pal_y))
         .fade_in(false)
         .show(ctx, |ui| {
             let frame_idx = ui.painter().add(egui::Shape::Noop);
@@ -569,8 +403,21 @@ fn show_fuzzy_destination_palette(
                         .claim_tab_when_nonempty(false)
                         .request_focus(need_focus)
                         .show(ui, pal_w - 20.0);
-                    if need_focus && ui.memory(|m| m.has_focus(inp_resp.edit_id)) {
-                        ui.ctx().data_mut(|d| d.insert_temp(focus_id, false));
+                    if ui.memory(|m| m.has_focus(inp_resp.edit_id)) {
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                inp_resp.edit_id,
+                                egui::EventFilter {
+                                    tab: true,
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    escape: true,
+                                },
+                            );
+                        });
+                        if need_focus {
+                            ui.ctx().data_mut(|d| d.insert_temp(focus_id, false));
+                        }
                     }
                     if query != prev_q {
                         selected_idx = 0;
@@ -913,9 +760,11 @@ pub(crate) fn show_decline_share(
         queue.push(A::CloseModal);
     }
 
+    let decline_origin =
+        centered_sheet_origin(ctx.content_rect(), 340.0 + Space::Md.pts() * 2.0, 170.0);
     Area::new(Id::unique("shell_decline_share"))
         .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_pos(decline_origin)
         .fade_in(false)
         .show(ctx, |ui| {
             // Pure confirm (delete): muted title · Md · bold summary · Md · danger footer.
@@ -979,7 +828,7 @@ pub(crate) fn show_import_parent(
             .unwrap_or_else(|| "file".into()),
         n => format!("{n} items"),
     };
-    folder_picker_sheet(
+    import_folder_picker_sheet(
         app,
         ctx,
         t,
@@ -990,36 +839,23 @@ pub(crate) fn show_import_parent(
         "Choose a folder to import into.",
         "Import",
         dest,
-        &[],
-        FolderPickKind::ImportParent,
         plan,
         planning,
     );
 }
 
-fn kind_is_import(kind: FolderPickKind) -> bool {
-    matches!(kind, FolderPickKind::ImportParent)
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-enum FolderPickKind {
-    Move,
-    AcceptShare,
-    ImportParent,
-}
-
-fn folder_picker_sheet(
+#[allow(clippy::too_many_arguments)]
+fn import_folder_picker_sheet(
     app: &ShellApp, ctx: &egui::Context, t: &Theme, queue: &mut Vec<Action>, salt: &str,
-    action: &str, subject: &str, hint: &str, primary: &str, dest: Option<Uuid>, exclude: &[Uuid],
-    kind: FolderPickKind, plan: Option<&workspace_rs::import::ImportPlan>, planning: bool,
+    action: &str, subject: &str, hint: &str, primary: &str, dest: Option<Uuid>,
+    plan: Option<&workspace_rs::import::ImportPlan>, planning: bool,
 ) {
     let layer = egui::LayerId::new(Order::Foreground, Id::unique(salt));
     if sheet_dim(ctx, Id::unique(format!("{salt}_dim")), layer) {
         queue.push(A::CloseModal);
     }
 
-    // Expand state shared for this picker salt; seed once toward `dest` / exclude parents.
+    // Expand state shared for this picker salt; seed once toward `dest`.
     let exp_id = Id::unique(("shell_folder_pick_exp", salt));
     let mut expanded: std::collections::HashSet<Uuid> =
         ctx.data(|d| d.get_temp(exp_id)).unwrap_or_default();
@@ -1030,16 +866,14 @@ fn folder_picker_sheet(
             if let Some(d) = dest {
                 super::tree::expand_ancestors_of(&*files, d, &mut expanded);
             }
-            // Expand ancestors so each moved item is visible in the dest tree.
-            for id in exclude {
-                super::tree::expand_ancestors_of(&*files, *id, &mut expanded);
-            }
         }
     }
 
+    let import_origin =
+        centered_sheet_origin(ctx.content_rect(), 360.0 + Space::Md.pts() * 2.0, 420.0);
     Area::new(Id::unique(salt))
         .order(Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_pos(import_origin)
         .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, 360.0, |ui| {
@@ -1072,40 +906,21 @@ fn folder_picker_sheet(
                         t,
                         &mut expanded,
                         dest,
-                        exclude,
+                        &[],
                         salt,
                         tree_h,
                     ) {
-                        match kind {
-                            FolderPickKind::Move => queue.push(A::MoveSelect(id)),
-                            FolderPickKind::AcceptShare => queue.push(A::AcceptShareDest(id)),
-                            FolderPickKind::ImportParent => queue.push(A::ImportParentSelect(id)),
-                        }
+                        queue.push(A::ImportParentSelect(id));
                     }
                 });
-                // Commit copy when a folder is chosen (footer spacing: Xl · copy · Md · footer).
-                // Move has its own cascade summary; Accept/Import use a simple dest line.
-                let show_summary = dest.is_some();
-                if show_summary {
+                if dest.is_some() {
                     ui.add(Spacer::new(Space::Xl));
-                    match kind {
-                        FolderPickKind::Move => {
-                            move_summary_line(ui, t, app, exclude, dest);
-                            if let Some(to) = dest {
-                                let change = Change::Move { ids: exclude.to_vec(), to };
-                                super::sheet_links::show_link_plan(app, ui, t, queue, &change);
-                            }
+                    match plan {
+                        Some(plan) => import_plan_block(ui, t, app, queue, plan),
+                        None => {
+                            let name = display_file_name(subject);
+                            sentence(ui, t, &format!("Counting the files in **{name}**…"))
                         }
-                        FolderPickKind::AcceptShare => {
-                            dest_action_summary(ui, t, app, subject, "will be saved to", dest)
-                        }
-                        FolderPickKind::ImportParent => match plan {
-                            Some(plan) => import_plan_block(ui, t, app, queue, plan),
-                            None => {
-                                let name = display_file_name(subject);
-                                sentence(ui, t, &format!("Counting the files in **{name}**…"))
-                            }
-                        },
                     }
                 }
                 ui.add(Spacer::new(Space::Md));
@@ -1117,11 +932,8 @@ fn folder_picker_sheet(
                         .divider(false)
                         .primary_enabled(
                             dest.is_some()
-                                && (!kind_is_import(kind)
-                                    || (!planning
-                                        && plan.is_some_and(|p| {
-                                            p.writes() > 0 && p.over_cap().is_none()
-                                        }))),
+                                && !planning
+                                && plan.is_some_and(|p| p.writes() > 0 && p.over_cap().is_none()),
                         )
                         .primary_shortcut(shortcut_enter()),
                 );
@@ -1129,43 +941,12 @@ fn folder_picker_sheet(
                     queue.push(A::CloseModal);
                 }
                 if foot.primary {
-                    match kind {
-                        FolderPickKind::Move => queue.push(A::ConfirmMove),
-                        FolderPickKind::AcceptShare => queue.push(A::ConfirmAcceptShare),
-                        FolderPickKind::ImportParent => queue.push(A::ConfirmImportParent),
-                    }
+                    queue.push(A::ConfirmImportParent);
                 }
             });
         });
 
     ctx.data_mut(|d| d.insert_temp(exp_id, expanded));
-}
-
-/// **subject** {verb} **/path/**. — Accept / Import commit line (move has its own).
-fn dest_action_summary(
-    ui: &mut egui::Ui, t: &Theme, app: &ShellApp, subject: &str, verb: &str, dest: Option<Uuid>,
-) {
-    use workspace_rs::widgets::GlyphonLabel;
-
-    let Some(dest) = dest else {
-        return;
-    };
-    let path = folder_path_slash(app, Some(dest));
-    let subject = display_file_name(subject);
-    let ink = t.neutral_fg();
-    let fs = TypeRole::Body.size();
-    let lh = TypeRole::Body.line_height();
-    let max_w = crate::components::ui_width(ui).max(1.0);
-    let mid = format!(" {verb} ");
-    ui.add(
-        GlyphonLabel::new_rich(
-            vec![(subject, true), (mid.as_str(), false), (path.as_str(), true), (".", false)],
-            ink,
-        )
-        .font_size(fs)
-        .line_height(lh)
-        .max_width(max_w),
-    );
 }
 
 /// What an import will do: what comes in and where, then what's skipped, then

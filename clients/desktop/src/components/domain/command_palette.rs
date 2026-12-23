@@ -196,18 +196,22 @@ pub fn show(
 
     // Keyboard navigation while palette is open (resolved before input & scroll
     // layout so the selected row's reveal offset settles in the same frame).
+    // Check `Shift+Tab` BEFORE plain `Tab` because egui's `consume_key(NONE, Tab)`
+    // matches logically even when `Shift` is held.
     let mut reveal_selected = false;
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         state.close();
         return false;
     }
+    let shift_tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::Tab));
+    let plain_tab = !shift_tab && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
     if !matches.is_empty() {
         let page_step = (max_list_h / (ROW_H + ROW_GAP)).floor().max(1.0) as usize;
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
+        if plain_tab || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)) {
             state.selected_idx = (state.selected_idx + 1) % matches.len();
             reveal_selected = true;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+        if shift_tab || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
             state.selected_idx = (state.selected_idx + matches.len() - 1) % matches.len();
             reveal_selected = true;
         }
@@ -367,7 +371,7 @@ pub fn show(
                     const DEFAULT_CMDK_CHORD: &[&str] = &["Ctrl", "K"];
                     let default_cmdk_str = crate::components::ds::cmd_shortcut("K");
 
-                    if anchored.is_some() {
+                    let inp_edit_id = if anchored.is_some() {
                         let mut inp = TextInput::new(&ds.cs, el, ds.input, &mut state.query)
                             .id(input_id)
                             .size(InputSize::Command)
@@ -375,6 +379,7 @@ pub fn show(
                             .borderless(true)
                             .leading(phosphor::SEARCH)
                             .clearable(true)
+                            .claim_tab_when_nonempty(false)
                             .hint("Filter actions…")
                             .request_focus(req_focus);
                         if cmdk_hint == default_cmdk_str {
@@ -382,8 +387,9 @@ pub fn show(
                         } else {
                             inp = inp.trailing_meta(&cmdk_hint);
                         }
-                        let _ = inp.show(ui, card_w);
+                        inp.show(ui, card_w).edit_id
                     } else {
+                        let mut out_edit_id = input_id.with("edit");
                         egui::Frame::new()
                             .inner_margin(Margin { left: 10, right: 0, top: 0, bottom: 0 })
                             .show(ui, |ui| {
@@ -395,18 +401,35 @@ pub fn show(
                                         ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                                         let pill_w = paint_scope_pill(ui, ds, &target_label);
                                         let edit_w = (card_w - 10.0 - pill_w - 2.0).max(100.0);
-                                        let _ = TextInput::new(&ds.cs, el, ds.input, &mut state.query)
-                                            .id(input_id)
-                                            .size(InputSize::Command)
-                                            .ground(SurfaceGround::Chrome)
-                                            .borderless(true)
-                                            .clearable(true)
-                                            .hint("Type an action…")
-                                            .request_focus(req_focus)
-                                            .show(ui, edit_w);
+                                        let resp =
+                                            TextInput::new(&ds.cs, el, ds.input, &mut state.query)
+                                                .id(input_id)
+                                                .size(InputSize::Command)
+                                                .ground(SurfaceGround::Chrome)
+                                                .borderless(true)
+                                                .clearable(true)
+                                                .claim_tab_when_nonempty(false)
+                                                .hint("Type an action…")
+                                                .request_focus(req_focus)
+                                                .show(ui, edit_w);
+                                        out_edit_id = resp.edit_id;
                                     },
                                 );
                             });
+                        out_edit_id
+                    };
+                    if ui.memory(|m| m.has_focus(inp_edit_id)) {
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                inp_edit_id,
+                                egui::EventFilter {
+                                    tab: true,
+                                    horizontal_arrows: true,
+                                    vertical_arrows: true,
+                                    escape: true,
+                                },
+                            );
+                        });
                     }
                     if state.query != prev_query {
                         state.selected_idx = 0;

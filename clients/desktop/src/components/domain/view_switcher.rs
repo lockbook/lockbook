@@ -153,12 +153,18 @@ pub fn show_in_bar(
     let outer_radius = el.corner.control_radius(TRACK_H).clamp(6.0, 9.0);
     let inner_radius = (outer_radius - 2.0).max(4.0);
 
-    // Outer segmented track capsule (borderless surface fill matching `SecondaryStyle::Plate`).
-    ui.painter().rect_filled(
-        track_r,
-        CornerRadius::same(outer_radius.round() as u8),
-        ds.cs.neutral.subtle_bg(),
-    );
+    // Outer segmented track capsule (borderless surface fill in Standard; 1pt hairline in High Contrast).
+    let track_corners = CornerRadius::same(outer_radius.round() as u8);
+    ui.painter()
+        .rect_filled(track_r, track_corners, ds.cs.neutral.subtle_bg());
+    if ds.cs.contrast == crate::components::kit::color::Contrast::High {
+        ui.painter().rect_stroke(
+            track_r,
+            track_corners,
+            Stroke::new(1.0, ds.cs.neutral.border()),
+            StrokeKind::Inside,
+        );
+    }
 
     // Compute per-segment rects inside the track.
     let inner_h = TRACK_H - TRACK_PAD * 2.0;

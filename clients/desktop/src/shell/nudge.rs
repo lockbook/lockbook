@@ -83,7 +83,7 @@ impl Nudges {
 
     fn save(&self) {
         if let Ok(json) = serde_json::to_vec(&self.state) {
-            let _ = std::fs::write(&self.path, json);
+            crate::settings::write_file_async(self.path.clone(), json);
         }
     }
 }
@@ -111,7 +111,8 @@ mod tests {
         assert!(nudges.state.done);
         assert_eq!(nudges.state.version, CURRENT_VERSION);
 
-        // Reloading stays retired.
+        // Reloading stays retired after background write completes.
+        crate::settings::flush_async_writes();
         let reloaded = Nudges::load_from_path(path.clone());
         assert!(!reloaded.showing());
 
