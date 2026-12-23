@@ -10,13 +10,14 @@ use comrak::nodes::NodeValue;
 
 use crate::style::{FG_HOVER, Radius, control_cursor, phosphor, tip_text};
 use crate::syntax::{Highlights, Lang, Role, agreeing, roles_in};
+use crate::tab::markdown_editor::bounds::RangesExt as _;
 use crate::tab::markdown_editor::input::Event;
 use crate::tab::markdown_editor::row_scroll::RowScroller;
 use crate::tab::markdown_editor::widget::utils::consume_indent_columns;
 use crate::tab::markdown_editor::widget::utils::wrap_layout::{
     FontFamily, Format, Layout, Row, WrapUnitLayout,
 };
-use crate::tab::markdown_editor::{MdRender, TouchTarget};
+use crate::tab::markdown_editor::{Arena, MdEdit, MdRender, Syntax, TouchTarget};
 
 use crate::theme::palette_v2::ThemeExt as _;
 use crate::widgets::GlyphonLabel;
@@ -305,7 +306,7 @@ impl<'ast> MdRender {
             .unwrap_or_else(|| theme.neutral_bg_secondary());
         ui.painter()
             .rect_filled(rect, Radius::Control.corner(), fill);
-        if theme.light() {
+        if theme.high_contrast {
             crate::style::paint_doc_border(ui.painter(), rect, Radius::Control.corner(), &theme);
         }
         // Reserve a selection highlight slot above the opaque code block fill
@@ -709,8 +710,70 @@ impl<'ast> MdRender {
             }
         }
 
-        // Any additional characters may be spaces only
-        chars.all(|c| c == ' ')
+        // Any additional characters may be spaces or tabs only (CommonMark §4.5).
+        chars.all(|c| c == ' ' || c == '\t')
+    }
+
+    /// True when the active caret sits inside a GFM `CodeBlock` (fenced or indented,
+    /// including nested inside lists or blockquotes).
+    ///
+    /// For fenced code blocks:
+    /// - Before the opening fence markers (e.g. `|```rust`) returns `false`.
+    /// - On or after the opening fence markers, or on any interior/unclosed line, returns `true`.
+    /// - On a closing fence line: before the closing fence markers (`|``` `) returns `true`
+    ///   (pressing Enter adds a code line inside the block); at or after the closing fence
+    ///   markers (` ```| `) returns `false` (the block is closed).
+    pub fn cursor_in_code_block(&mut self) -> bool {
+        if self.kind != Syntax::Markdown {
+            return false;
+        }
+        let arena = Arena::new();
+        let root = self.reparse(&arena);
+        if self.bounds.source_lines.is_empty() {
+            return false;
+        }
+        let cursor = self.buffer.current.selection.1;
+        let (line_idx, _) = self.bounds.source_lines.find_containing(cursor, true, true);
+        for node in root.descendants() {
+            let borrowed = node.data.borrow();
+            let NodeValue::CodeBlock(code_block) = &borrowed.value else {
+                continue;
+            };
+            let first = self.node_first_line_idx(node);
+            let last = self.node_last_line_idx(node);
+            if line_idx < first || line_idx > last {
+                continue;
+            }
+            let line = self.bounds.source_lines[line_idx];
+            let node_line = self.node_line(node, line);
+            if !code_block.fenced {
+                return !(line_idx == first && cursor <= node_line.start());
+            }
+            let fence_char = code_block.fence_char as char;
+            let text = &self.buffer[node_line];
+            let leading_spaces = text.chars().take_while(|&c| c == ' ').count();
+            if line_idx == first {
+                let fence_chars = text[leading_spaces..]
+                    .chars()
+                    .take_while(|&c| c == fence_char)
+                    .count();
+                let fence_end = node_line.start() + leading_spaces + fence_chars;
+                return cursor >= fence_end;
+            }
+            if line_idx == last && self.is_closing_fence(node, code_block, line) {
+                let close_end = node_line.start() + leading_spaces + code_block.fence_length;
+                return cursor < close_end;
+            }
+            return true;
+        }
+        false
+    }
+}
+
+impl MdEdit {
+    /// True when the caret sits inside a GFM `CodeBlock` in this editor's parsed AST.
+    pub fn cursor_in_code_block(&mut self) -> bool {
+        self.renderer.cursor_in_code_block()
     }
 }
 
