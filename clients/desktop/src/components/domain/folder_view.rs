@@ -39,6 +39,7 @@ use workspace_rs::search::SearchState;
 use crate::shell::ws_compat::BrowseMode;
 
 use workspace_rs::show::DocType;
+use workspace_rs::widgets::image_cache::{ImageKey, ImageState};
 use workspace_rs::workspace::ThreadBadge;
 use crate::components::ds::{
     self, DesktopDs,
@@ -214,6 +215,8 @@ pub struct FolderViewState {
     pub expanded_snippets: HashSet<Uuid>,
     /// Keyboard-selected item in Folder / Recents / Shared browse mode.
     pub browse_selected: Option<Uuid>,
+    /// Active Quick-Look Lightbox image file id (when opened via `Space` or hover trigger).
+    pub lightbox_file: Option<Uuid>,
     /// One-shot scroll reveal when keyboard moves `browse_selected`.
     browse_reveal: Option<Uuid>,
     /// One-shot scroll reveal when keyboard moves `selected_idx` in mixed search.
@@ -246,6 +249,7 @@ impl Default for FolderViewState {
             selected_idx: 0,
             expanded_snippets: HashSet::new(),
             browse_selected: None,
+            lightbox_file: None,
             browse_reveal: None,
             search_reveal: false,
             show_archived_in_search: false,
@@ -275,6 +279,7 @@ impl FolderViewState {
         self.scope_cleared = false;
         self.expanded_snippets.clear();
         self.browse_selected = None;
+        self.lightbox_file = None;
         self.browse_reveal = None;
         self.search_reveal = false;
         self.show_archived_in_search = false;
@@ -1332,13 +1337,56 @@ fn show_folder_browse(
     let layout = app.folder_view.layout;
     let sort = app.folder_view.sort;
     let anchor_cx = stable_content_center_x(ui.ctx());
-    let (h_pad, inner_w) = folder_column_metrics(anchor_cx, rect, editor_column_max_w(app));
+    let editor_max_w = editor_column_max_w(app);
+    let (h_pad, inner_w) = folder_column_metrics(anchor_cx, rect, editor_max_w);
+    let gallery_max_w = editor_max_w.max(GALLERY_MAX_COL_W);
+    let (media_h_pad, media_inner_w) = folder_column_metrics(anchor_cx, rect, gallery_max_w);
 
-    let grid_docs: Vec<FolderEntry> = docs
+    let (doc_cards, media_items) = partition_grid_docs(docs, readme_id);
+    let all_folder_images: Vec<FolderEntry> = docs
         .iter()
-        .filter(|d| Some(d.id) != readme_id)
+        .filter(|d| is_gallery_media_name(&d.name))
         .cloned()
         .collect();
+
+    // Pre-pack justified horizontal media rows using persisted `ImageCache::dims` (zero IO).
+    let packed_media_rows = if layout == FolderLayout::Grid && !media_items.is_empty() {
+        let aspect_inputs: Vec<(Uuid, f32)> = app
+            .session
+            .ready()
+            .map(|r| {
+                media_items
+                    .iter()
+                    .map(|item| {
+                        let ar = r
+                            .workspace
+                            .images
+                            .dims(&ImageKey::File(item.id))
+                            .filter(|d| d.x > 0.0 && d.y > 0.0)
+                            .map(|d| d.x / d.y)
+                            .unwrap_or(GALLERY_FALLBACK_ASPECT);
+                        (item.id, ar)
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                media_items
+                    .iter()
+                    .map(|item| (item.id, GALLERY_FALLBACK_ASPECT))
+                    .collect()
+            });
+        pack_justified_rows(&aspect_inputs, media_inner_w)
+    } else {
+        Vec::new()
+    };
+
+    // Keep lightbox bound to an image present in the active folder.
+    if let Some(lb_id) = app.folder_view.lightbox_file {
+        if !all_folder_images.iter().any(|img| img.id == lb_id) {
+            app.folder_view.lightbox_file = None;
+        }
+    }
+
     let mut nav_rows: Vec<Vec<(Uuid, bool)>> = Vec::new();
     match layout {
         FolderLayout::Grid => {
@@ -1348,11 +1396,13 @@ fn show_folder_browse(
             if let Some(rid) = readme_id {
                 nav_rows.push(vec![(rid, false)]);
             }
-            if !docs.is_empty() {
-                if !grid_docs.is_empty() {
-                    push_chunked_rows(&mut nav_rows, &grid_docs, card_grid_cols(inner_w));
-                }
-            } else if sort == FolderSort::Recent && !subfolders.is_empty() {
+            if !doc_cards.is_empty() {
+                push_chunked_rows(&mut nav_rows, &doc_cards, card_grid_cols(inner_w));
+            }
+            for row in &packed_media_rows {
+                nav_rows.push(row.tiles.iter().map(|t| (t.id, false)).collect());
+            }
+            if docs.is_empty() && sort == FolderSort::Recent && !subfolders.is_empty() {
                 push_chunked_rows(&mut nav_rows, subfolders, folder_chip_cols(inner_w));
             }
         }
@@ -1376,7 +1426,27 @@ fn show_folder_browse(
             push_chunked_rows(&mut nav_rows, &combined, 1);
         }
     }
-    process_browse_keys(app, ui, search_edit_id, &nav_rows, queue);
+
+    if app.folder_view.lightbox_file.is_none() {
+        process_browse_keys(app, ui, search_edit_id, &nav_rows, queue);
+
+        // `Space` opens Quick-Look Lightbox when a raster image is keyboard-selected.
+        let can_quick_look = app.modal.is_none()
+            && !app.command_palette.open
+            && !app.sidebar_focused
+            && app.inline_rename.is_none()
+            && !ds::is_any_popup_open(ui.ctx())
+            && ui.memory(|m| m.focused().is_none());
+        if can_quick_look {
+            if let Some(sel) = app.folder_view.browse_selected {
+                if all_folder_images.iter().any(|img| img.id == sel)
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space))
+                {
+                    app.folder_view.lightbox_file = Some(sel);
+                }
+            }
+        }
+    }
 
     let _ = place_at(ui, rect, Layout::top_down(Align::Min), |ui| {
         ui.set_width(rect.width());
@@ -1388,75 +1458,139 @@ fn show_folder_browse(
             .keyboard_nav(false)
             .show(ui, |ui, port| {
                 ui.set_width(rect.width());
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                let section_gap = 22.0;
 
-                ui.horizontal(|ui| {
-                    ui.add_space(h_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(inner_w);
-                        let section_gap = 22.0;
-                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                        ui.add_space(18.0);
+                if subfolders.is_empty() && docs.is_empty() {
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(h_pad);
+                        ui.vertical(|ui| {
+                            ui.set_width(inner_w);
+                            paint_empty_folder(
+                                ui,
+                                ds,
+                                inner_w,
+                                folder_id,
+                                folder_id == root_id,
+                                queue,
+                            );
+                        });
+                    });
+                    ui.add_space(28.0);
+                    return;
+                }
 
-                        if subfolders.is_empty() && docs.is_empty() {
-                            paint_empty_folder(ui, ds, inner_w, folder_id, folder_id == root_id, queue);
-                            return;
+                ui.add_space(18.0);
+                let mut painted_any = false;
+
+                match layout {
+                    FolderLayout::Grid => {
+                        // Band 1: Subfolders → compact horizontal chip strip (standard column).
+                        if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(h_pad);
+                                ui.vertical(|ui| {
+                                    ui.set_width(inner_w);
+                                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                    paint_folder_chips(
+                                        app, ui, port, global_ds, ds, inner_w, subfolders, queue,
+                                    );
+                                });
+                            });
+                            painted_any = true;
                         }
 
-                        let mut painted_any = false;
-
-                        match layout {
-                            FolderLayout::Grid => {
-                                // Soft 3-column subfolder tiles above files in A–Z mode
-                                if sort == FolderSort::Alphabetical && !subfolders.is_empty() {
-                                    paint_folder_chips(
-                                        app, ui, port, global_ds, ds, inner_w, subfolders, queue,
-                                    );
-                                    painted_any = true;
-                                }
-
-                                // Optional quiet inline borderless README.md editorial rail
-                                if let Some(rid) = readme_id {
-                                    if painted_any {
-                                        ui.add_space(section_gap);
-                                    }
-                                    paint_inline_readme(app, ui, port, ds, inner_w, rid, queue);
-                                    painted_any = true;
-                                }
-
-                                // Spacious 2-column live preview grid. Omit `readme_id` when
-                                // already rendered in the inline README rail above.
-                                if !docs.is_empty() {
-                                    let grid_docs: Vec<FolderEntry> = docs
-                                        .iter()
-                                        .filter(|d| Some(d.id) != readme_id)
-                                        .cloned()
-                                        .collect();
-                                    if !grid_docs.is_empty() {
-                                        if painted_any {
-                                            ui.add_space(section_gap);
-                                        }
-                                        paint_card_grid(
-                                            app, ui, port, global_ds, ds, inner_w, &grid_docs,
-                                            None, None, queue,
-                                        );
-                                    }
-                                } else if sort == FolderSort::Recent && !subfolders.is_empty() {
-                                    if painted_any {
-                                        ui.add_space(section_gap);
-                                    }
-                                    paint_folder_chips(
-                                        app, ui, port, global_ds, ds, inner_w, subfolders, queue,
-                                    );
-                                }
+                        // Optional quiet inline borderless README.md editorial rail.
+                        if let Some(rid) = readme_id {
+                            if painted_any {
+                                ui.add_space(section_gap);
                             }
-                            FolderLayout::List => {
-                                // Optional quiet inline borderless README.md editorial rail
+                            ui.horizontal(|ui| {
+                                ui.add_space(h_pad);
+                                ui.vertical(|ui| {
+                                    ui.set_width(inner_w);
+                                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                    paint_inline_readme(app, ui, port, ds, inner_w, rid, queue);
+                                });
+                            });
+                            painted_any = true;
+                        }
+
+                        // Band 2: Documents (notes, threads, code, PDFs, drawings) → 4:3 preview cards.
+                        if !doc_cards.is_empty() {
+                            if painted_any {
+                                ui.add_space(section_gap);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_space(h_pad);
+                                ui.vertical(|ui| {
+                                    ui.set_width(inner_w);
+                                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                    paint_card_grid(
+                                        app, ui, port, global_ds, ds, inner_w, &doc_cards, None,
+                                        None, queue,
+                                    );
+                                });
+                            });
+                            painted_any = true;
+                        }
+
+                        // Band 3: Visual Media (raster images) → justified horizontal rows
+                        // gently expanded up to ~1020pt so photography breathes naturally.
+                        if !media_items.is_empty() {
+                            if painted_any {
+                                ui.add_space(section_gap);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_space(media_h_pad);
+                                ui.vertical(|ui| {
+                                    ui.set_width(media_inner_w);
+                                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                    paint_media_gallery(
+                                        app,
+                                        ui,
+                                        port,
+                                        global_ds,
+                                        ds,
+                                        media_inner_w,
+                                        &media_items,
+                                        &packed_media_rows,
+                                        queue,
+                                    );
+                                });
+                            });
+                            painted_any = true;
+                        }
+
+                        if docs.is_empty() && sort == FolderSort::Recent && !subfolders.is_empty() {
+                            if painted_any {
+                                ui.add_space(section_gap);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_space(h_pad);
+                                ui.vertical(|ui| {
+                                    ui.set_width(inner_w);
+                                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                    paint_folder_chips(
+                                        app, ui, port, global_ds, ds, inner_w, subfolders, queue,
+                                    );
+                                });
+                            });
+                        }
+                    }
+                    FolderLayout::List => {
+                        ui.horizontal(|ui| {
+                            ui.add_space(h_pad);
+                            ui.vertical(|ui| {
+                                ui.set_width(inner_w);
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+
                                 if let Some(rid) = readme_id {
                                     paint_inline_readme(app, ui, port, ds, inner_w, rid, queue);
                                     painted_any = true;
                                 }
 
-                                // Unified airy A3-3 two-line list: subfolders + files flow seamlessly.
                                 let mut combined: Vec<FolderEntry> =
                                     Vec::with_capacity(subfolders.len() + docs.len());
                                 match sort {
@@ -1488,14 +1622,953 @@ fn show_folder_browse(
                                         queue,
                                     );
                                 }
-                            }
-                        }
+                            });
+                        });
+                    }
+                }
 
-                        ui.add_space(28.0);
-                    });
-                });
+                ui.add_space(28.0);
             });
     });
+
+    // Quick-Look Lightbox overlay (when active on a raster image in this folder).
+    if app.folder_view.lightbox_file.is_some() {
+        paint_media_lightbox(app, ui.ctx(), ds, &all_folder_images, queue);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type-Native Visual Media Band (Justified Horizontal Rows + Quick-Look Lightbox)
+// ---------------------------------------------------------------------------
+
+const GALLERY_MAX_COL_W: f32 = 1020.0;
+const GALLERY_TARGET_ROW_H: f32 = 195.0;
+const GALLERY_MIN_ROW_H: f32 = 140.0;
+const GALLERY_MAX_ROW_H: f32 = 260.0;
+const GALLERY_GUTTER: f32 = 8.0;
+const GALLERY_MIN_ASPECT: f32 = 0.55;
+const GALLERY_MAX_ASPECT: f32 = 2.35;
+const GALLERY_FALLBACK_ASPECT: f32 = 4.0 / 3.0;
+
+fn is_gallery_media_name(name: &str) -> bool {
+    DocType::from_name(name) == DocType::Image
+}
+
+/// Separate non-README folder documents into Band 2 (Documents) and Band 3 (Visual Media)
+/// with zero `all_images` special-casing.
+fn partition_grid_docs(
+    docs: &[FolderEntry], readme_id: Option<Uuid>,
+) -> (Vec<FolderEntry>, Vec<FolderEntry>) {
+    let mut doc_cards = Vec::new();
+    let mut media_items = Vec::new();
+    for entry in docs {
+        if Some(entry.id) == readme_id {
+            continue;
+        }
+        if is_gallery_media_name(&entry.name) {
+            media_items.push(entry.clone());
+        } else {
+            doc_cards.push(entry.clone());
+        }
+    }
+    (doc_cards, media_items)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct JustifiedTile {
+    index: usize,
+    id: Uuid,
+    width: f32,
+    uv: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct JustifiedRow {
+    height: f32,
+    tiles: Vec<JustifiedTile>,
+    is_incomplete_final: bool,
+}
+
+/// Centered UV `cover` crop rect — zero cropping inside `[0.55, 2.35]`, centered crop only
+/// beyond the extreme-aspect clamp so panoramas and tall mobile screenshots stay balanced.
+fn cover_uv_for_aspect(raw_aspect: f32, clamped_aspect: f32) -> Rect {
+    if raw_aspect > clamped_aspect + 1e-4 {
+        let visible_u = (clamped_aspect / raw_aspect).clamp(0.05, 1.0);
+        let pad = (1.0 - visible_u) * 0.5;
+        Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
+    } else if raw_aspect + 1e-4 < clamped_aspect {
+        let visible_v = (raw_aspect / clamped_aspect).clamp(0.05, 1.0);
+        let pad = (1.0 - visible_v) * 0.5;
+        Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
+    } else {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+    }
+}
+
+/// Pack `(id, raw_aspect_ratio)` items into justified horizontal rows across `available_w`.
+///
+/// - Target row height `~195pt`, clamped `[140pt, 260pt]`
+/// - Uniform `8pt` gutters
+/// - Per-tile aspect ratio clamped `[0.55, 2.35]` (centered `cover` UV crop beyond clamp)
+/// - Final incomplete row stays left-aligned at target height (never stretched!)
+fn pack_justified_rows(items: &[(Uuid, f32)], available_w: f32) -> Vec<JustifiedRow> {
+    if items.is_empty() || available_w <= 1.0 {
+        return Vec::new();
+    }
+    let avail = available_w.max(120.0);
+    let gutter = GALLERY_GUTTER;
+
+    struct Pending {
+        index: usize,
+        id: Uuid,
+        clamped_ar: f32,
+        uv: Rect,
+    }
+
+    let finalize_justified = |buf: &mut Vec<Pending>, sum_ar: f32| -> JustifiedRow {
+        let n = buf.len();
+        let total_gutters = gutter * n.saturating_sub(1) as f32;
+        let natural_h = (avail - total_gutters).max(1.0) / sum_ar.max(0.01);
+        let height = natural_h.clamp(GALLERY_MIN_ROW_H, GALLERY_MAX_ROW_H);
+        let was_clamped = (height - natural_h).abs() > 0.25;
+
+        let mut used = 0.0f32;
+        let mut tiles = Vec::with_capacity(n);
+        for (i, p) in buf.drain(..).enumerate() {
+            let mut w = (p.clamped_ar * height).min(avail);
+            if !was_clamped && i + 1 == n {
+                let rem = avail - used - total_gutters;
+                if rem > 16.0 {
+                    w = rem;
+                }
+            }
+            used += w;
+            tiles.push(JustifiedTile { index: p.index, id: p.id, width: w, uv: p.uv });
+        }
+        JustifiedRow { height, tiles, is_incomplete_final: false }
+    };
+
+    let mut rows = Vec::new();
+    let mut current: Vec<Pending> = Vec::new();
+    let mut sum_ar = 0.0f32;
+
+    for (index, &(id, raw_in)) in items.iter().enumerate() {
+        let raw_ar = if raw_in.is_finite() && raw_in > 0.01 {
+            raw_in
+        } else {
+            GALLERY_FALLBACK_ASPECT
+        };
+        let clamped_ar = raw_ar.clamp(GALLERY_MIN_ASPECT, GALLERY_MAX_ASPECT);
+        let uv = cover_uv_for_aspect(raw_ar, clamped_ar);
+        let next_item = Pending { index, id, clamped_ar, uv };
+
+        if current.is_empty() {
+            sum_ar = clamped_ar;
+            current.push(next_item);
+            continue;
+        }
+
+        let n_cur = current.len();
+        let h_without =
+            (avail - gutter * n_cur.saturating_sub(1) as f32).max(1.0) / sum_ar.max(0.01);
+        let h_with = (avail - gutter * n_cur as f32).max(1.0) / (sum_ar + clamped_ar).max(0.01);
+
+        if h_with < GALLERY_MIN_ROW_H || h_without <= GALLERY_TARGET_ROW_H {
+            rows.push(finalize_justified(&mut current, sum_ar));
+            sum_ar = clamped_ar;
+            current.push(next_item);
+        } else if h_with <= GALLERY_TARGET_ROW_H {
+            if h_without <= GALLERY_MAX_ROW_H
+                && (h_without - GALLERY_TARGET_ROW_H).abs() < (GALLERY_TARGET_ROW_H - h_with).abs()
+            {
+                rows.push(finalize_justified(&mut current, sum_ar));
+                sum_ar = clamped_ar;
+                current.push(next_item);
+            } else {
+                sum_ar += clamped_ar;
+                current.push(next_item);
+                rows.push(finalize_justified(&mut current, sum_ar));
+                sum_ar = 0.0;
+            }
+        } else {
+            sum_ar += clamped_ar;
+            current.push(next_item);
+        }
+    }
+
+    if !current.is_empty() {
+        let n = current.len();
+        let total_gutters = gutter * n.saturating_sub(1) as f32;
+        let natural_h = (avail - total_gutters).max(1.0) / sum_ar.max(0.01);
+        if natural_h <= GALLERY_TARGET_ROW_H {
+            rows.push(finalize_justified(&mut current, sum_ar));
+        } else {
+            // Incomplete final row: left-aligned at target height, NEVER stretched!
+            let row_h = GALLERY_TARGET_ROW_H.min(
+                (avail - total_gutters).max(1.0) / sum_ar.max(0.01),
+            );
+            let tiles = current
+                .into_iter()
+                .map(|p| JustifiedTile {
+                    index: p.index,
+                    id: p.id,
+                    width: (p.clamped_ar * row_h).min(avail),
+                    uv: p.uv,
+                })
+                .collect();
+            rows.push(JustifiedRow { height: row_h, tiles, is_incomplete_final: true });
+        }
+    }
+
+    rows
+}
+
+/// Cycle the active lightbox index by `delta` (`-1` for `←`, `+1` for `→`) with clean wrap-around.
+fn cycle_lightbox_index(len: usize, current: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let cur = (current % len) as isize;
+    let next = (cur + delta).rem_euclid(len as isize) as usize;
+    Some(next)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_media_gallery(
+    app: &mut ShellApp, ui: &mut Ui, port: &mut ScrollPort, global_ds: &DesktopDs, ds: &DesktopDs,
+    max_w: f32, items: &[FolderEntry], rows: &[JustifiedRow], queue: &mut Vec<Action>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let keymap = Keymap::with_overrides(&app.settings.keymap);
+    let total_h: f32 = rows.iter().map(|r| r.height).sum::<f32>()
+        + GALLERY_GUTTER * rows.len().saturating_sub(1) as f32;
+    let (gallery_r, _) = ui.allocate_exact_size(vec2(max_w, total_h), Sense::hover());
+    let clip = ui.clip_rect().expand(160.0);
+    let any_popup = ds::is_any_popup_open(ui.ctx());
+    let el = ds.el();
+    let tile_radius = 7.0f32;
+    let tile_corners = CornerRadius::same(tile_radius as u8);
+    let need_border = ds.cs.mode == workspace_rs::theme::palette_v2::Mode::Light
+        || ds.cs.contrast == ds::kit::color::Contrast::High;
+    let border_stroke = if ds.cs.contrast == ds::kit::color::Contrast::High {
+        Stroke::new(1.0, ds.cs.neutral.border())
+    } else {
+        Stroke::new(1.0, ds.cs.neutral.border_subtle())
+    };
+
+    let mut y = gallery_r.top();
+    for row in rows {
+        let mut x = gallery_r.left();
+        for tile in &row.tiles {
+            let item = &items[tile.index];
+            let tile_r = Rect::from_min_size(pos2(x, y), vec2(tile.width, row.height));
+            x += tile.width + GALLERY_GUTTER;
+
+            let kb_selected = app.folder_view.browse_selected == Some(item.id);
+            if app.folder_view.browse_reveal == Some(item.id) {
+                port.reveal(tile_r);
+                app.folder_view.browse_reveal = None;
+            }
+
+            // Strictly viewport-culled: only decode/load textures for visible tiles!
+            if !tile_r.intersects(clip) {
+                continue;
+            }
+
+            let menu_id = Id::unique(("fmedia_menu", item.id));
+            let menu_open = ds::is_popup_open(ui.ctx(), menu_id);
+            let hovered = (!any_popup && ui.rect_contains_pointer(tile_r)) || menu_open;
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            let item_ds = global_ds.with_file_color(item.effective_color);
+            let img_state = app.session.ready().map(|r| {
+                let state = r.workspace.images.get_or_load(&ImageKey::File(item.id));
+                let g = state.lock().unwrap();
+                g.clone()
+            });
+
+            match img_state {
+                Some(ImageState::Loaded(tex_id)) => {
+                    egui::Image::new(egui::load::SizedTexture::new(tex_id, tile_r.size()))
+                        .uv(tile.uv)
+                        .corner_radius(tile_corners)
+                        .paint_at(ui, tile_r);
+                }
+                Some(ImageState::Failed(_)) => {
+                    ui.painter()
+                        .rect_filled(tile_r, tile_corners, ds.cs.neutral.subtle_bg());
+                    paint_icon_centered(
+                        ui.painter(),
+                        tile_r.center(),
+                        phosphor::IMAGE_BROKEN,
+                        22.0,
+                        el.icon_style,
+                        ds.cs.muted_text,
+                    );
+                }
+                _ => {
+                    ui.painter()
+                        .rect_filled(tile_r, tile_corners, ds.cs.neutral.subtle_bg());
+                    paint_icon_centered(
+                        ui.painter(),
+                        tile_r.center(),
+                        phosphor::IMAGE,
+                        22.0,
+                        el.icon_style,
+                        ds.cs.muted_text,
+                    );
+                }
+            }
+
+            // Hover scrim + 1-line filename at bottom + compact Quick-Look / Pin / ••• pills top-right.
+            let resp = ui.interact(tile_r, ui.scope_id().with(("fmedia", item.id)), Sense::click());
+            let mut action_clicked = false;
+
+            if hovered {
+                let scrim_h = 44.0f32.min(tile_r.height() * 0.45);
+                let scrim_r = Rect::from_min_max(
+                    pos2(tile_r.left() + 1.0, tile_r.bottom() - scrim_h),
+                    pos2(tile_r.right() - 1.0, tile_r.bottom() - 1.0),
+                );
+                paint_bottom_fade(ui.painter(), scrim_r, Color32::from_black_alpha(185));
+
+                let label = display_file_name(&item.name);
+                let (lsh, lm) = prepare_custom(
+                    ui.ctx(),
+                    label,
+                    12.0,
+                    16.0,
+                    Weight::Strong,
+                    Color32::WHITE,
+                    (tile_r.width() - 20.0).max(24.0),
+                    1,
+                    false,
+                    false,
+                );
+                paint_on_baseline(
+                    ui.painter(),
+                    lsh,
+                    lm,
+                    tile_r.left() + 10.0,
+                    tile_r.bottom() - 14.0 + lm.ascender_h * 0.5,
+                );
+
+                // Top-right compact floating pills: Quick Look, Pin, •••
+                let act_sz = 24.0;
+                let act_gap = 4.0;
+                let pill_rad = CornerRadius::same(6);
+                let pill_bg = Color32::from_black_alpha(145);
+                let pill_bg_hot = Color32::from_black_alpha(200);
+
+                let more_r = Rect::from_min_size(
+                    pos2(tile_r.right() - 8.0 - act_sz, tile_r.top() + 8.0),
+                    vec2(act_sz, act_sz),
+                );
+                let pin_r = Rect::from_min_size(
+                    pos2(more_r.left() - act_gap - act_sz, more_r.top()),
+                    vec2(act_sz, act_sz),
+                );
+                let ql_r = Rect::from_min_size(
+                    pos2(pin_r.left() - act_gap - act_sz, more_r.top()),
+                    vec2(act_sz, act_sz),
+                );
+
+                if ql_r.left() >= tile_r.left() + 6.0 {
+                    let ql_resp = ui.interact(
+                        ql_r,
+                        ui.scope_id().with(("fmedia_ql", item.id)),
+                        Sense::click(),
+                    );
+                    ui.painter().rect_filled(
+                        ql_r,
+                        pill_rad,
+                        if ql_resp.hovered() { pill_bg_hot } else { pill_bg },
+                    );
+                    paint_icon_centered(
+                        ui.painter(),
+                        ql_r.center(),
+                        phosphor::EYE,
+                        13.0,
+                        el.icon_style,
+                        Color32::WHITE,
+                    );
+                    if ql_resp.hovered() {
+                        ds::show_tooltip(ui.ctx(), ds, &ql_resp, "Quick Look", Some("Space"));
+                    }
+                    if ql_resp.clicked() {
+                        action_clicked = true;
+                        app.folder_view.browse_selected = Some(item.id);
+                        app.folder_view.lightbox_file = Some(item.id);
+                    }
+                }
+
+                if pin_r.left() >= tile_r.left() + 6.0 {
+                    let pin_resp = ui.interact(
+                        pin_r,
+                        ui.scope_id().with(("fmedia_pin", item.id)),
+                        Sense::click(),
+                    );
+                    let pfill = if item.pinned {
+                        item_ds.cs.accent().solid()
+                    } else if pin_resp.hovered() {
+                        pill_bg_hot
+                    } else {
+                        pill_bg
+                    };
+                    let pink = if item.pinned {
+                        item_ds.cs.accent().on_solid
+                    } else {
+                        Color32::WHITE
+                    };
+                    ui.painter().rect_filled(pin_r, pill_rad, pfill);
+                    paint_icon_centered(
+                        ui.painter(),
+                        pin_r.center(),
+                        phosphor::PUSH_PIN,
+                        12.5,
+                        el.icon_active.resolve(el.icon_style, item.pinned),
+                        pink,
+                    );
+                    if pin_resp.hovered() {
+                        ds::show_tooltip(
+                            ui.ctx(),
+                            ds,
+                            &pin_resp,
+                            if item.pinned { "Unpin" } else { "Pin" },
+                            None,
+                        );
+                    }
+                    if pin_resp.clicked() {
+                        action_clicked = true;
+                        queue.push(A::TogglePin(item.id));
+                    }
+                }
+
+                let more_resp = ui.interact(
+                    more_r,
+                    ui.scope_id().with(("fmedia_more", item.id)),
+                    Sense::click(),
+                );
+                ui.painter().rect_filled(
+                    more_r,
+                    pill_rad,
+                    if more_resp.hovered() || menu_open { pill_bg_hot } else { pill_bg },
+                );
+                paint_icon_centered(
+                    ui.painter(),
+                    more_r.center(),
+                    phosphor::DOTS_THREE,
+                    13.5,
+                    el.icon_style,
+                    Color32::WHITE,
+                );
+                if more_resp.clicked() {
+                    action_clicked = true;
+                    ds::toggle_popup(
+                        ui.ctx(),
+                        menu_id,
+                        pos2(more_r.right() - 196.0, more_r.bottom() + 4.0),
+                        more_r,
+                    );
+                }
+            }
+
+            // Crisp hairline border in Light mode & Contrast::High so white screenshots stay distinct.
+            if need_border && !kb_selected {
+                ui.painter().rect_stroke(
+                    tile_r,
+                    tile_corners,
+                    border_stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            // Crisp 2pt accent selection ring for keyboard navigation (`↑/↓/←/→`).
+            if kb_selected {
+                ui.painter().rect_stroke(
+                    tile_r,
+                    tile_corners,
+                    Stroke::new(2.0, item_ds.cs.accent().solid()),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().rect_stroke(
+                    tile_r.shrink(2.0),
+                    CornerRadius::same(tile_radius.saturating_sub_f32(2.0) as u8),
+                    Stroke::new(1.0, Color32::from_white_alpha(140)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            if !action_clicked {
+                if resp.clicked() {
+                    if ui.input(|i| i.modifiers.command) {
+                        queue.push(A::OpenFileNewTab(item.id));
+                    } else {
+                        queue.push(A::OpenFile(item.id));
+                    }
+                }
+                if resp.middle_clicked() {
+                    queue.push(A::OpenFileNewTab(item.id));
+                }
+                if resp.secondary_clicked() {
+                    let anchor = resp.interact_pointer_pos().unwrap_or_else(|| tile_r.center());
+                    ds::open_popup(ui.ctx(), menu_id, anchor);
+                }
+            }
+
+            if ds::is_popup_open(ui.ctx(), menu_id) {
+                let mut cmds = vec![Command::new(
+                    CommandId::FileOpen,
+                    "Open",
+                    Some(phosphor::ARROW_SQUARE_OUT),
+                    true,
+                    "open image file",
+                    A::OpenFile(item.id),
+                )];
+                cmds.extend(file_lifecycle_commands(
+                    item.id,
+                    &item.name,
+                    false,
+                    false,
+                    false,
+                    item.pinned,
+                    true,
+                    false,
+                    None,
+                    app.is_beta(),
+                ));
+                let mut entries = vec![MenuEntry::item(
+                    "quick_look",
+                    Some(phosphor::EYE),
+                    false,
+                    "Quick Look",
+                    Some("Space"),
+                )];
+                entries.extend(commands_to_menu_entries(&cmds, &keymap));
+                ds::insert_color_swatches_before(
+                    &mut entries,
+                    CommandId::FileShare.as_str(),
+                    ds::file_color_menu_entry(
+                        &global_ds.cs,
+                        item.explicit_color,
+                        item.explicit_color.is_some(),
+                        item.inherited_from.as_deref(),
+                    ),
+                );
+                if let Some(cmd_id) =
+                    ds::show_popup_menu(ui.ctx(), global_ds, menu_id, 196.0, &entries)
+                {
+                    if cmd_id == "quick_look" {
+                        app.folder_view.browse_selected = Some(item.id);
+                        app.folder_view.lightbox_file = Some(item.id);
+                    } else if let Some(color) = ds::parse_file_color_menu_cmd(cmd_id) {
+                        queue.push(A::SetFileColor(vec![item.id], color));
+                    } else if let Some(act) = action_for_menu_id(&cmds, cmd_id) {
+                        queue.push(act);
+                    }
+                }
+            }
+        }
+        y += row.height + GALLERY_GUTTER;
+    }
+}
+
+trait F32SatSub {
+    fn saturating_sub_f32(self, rhs: f32) -> f32;
+}
+
+impl F32SatSub for f32 {
+    fn saturating_sub_f32(self, rhs: f32) -> f32 {
+        (self - rhs).max(0.0)
+    }
+}
+
+/// Calm full-window Quick-Look Lightbox for raster images in the current folder.
+fn paint_media_lightbox(
+    app: &mut ShellApp, ctx: &egui::Context, ds: &DesktopDs, images: &[FolderEntry],
+    queue: &mut Vec<Action>,
+) {
+    let Some(current_id) = app.folder_view.lightbox_file else {
+        return;
+    };
+    let Some(cur_idx) = images.iter().position(|f| f.id == current_id) else {
+        app.folder_view.lightbox_file = None;
+        return;
+    };
+
+    // Keyboard controls: Esc / Space dismiss (preserving browse_selected), ←/→ cycle, Enter opens tab.
+    if ctx.input_mut(|i| {
+        i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::NONE, Key::Space)
+    }) {
+        app.folder_view.lightbox_file = None;
+        return;
+    }
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+        app.folder_view.lightbox_file = None;
+        queue.push(A::OpenFile(current_id));
+        return;
+    }
+    if images.len() > 1 {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            if let Some(next_idx) = cycle_lightbox_index(images.len(), cur_idx, -1) {
+                let next_id = images[next_idx].id;
+                app.folder_view.lightbox_file = Some(next_id);
+                app.folder_view.browse_selected = Some(next_id);
+                app.folder_view.browse_reveal = Some(next_id);
+            }
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            if let Some(next_idx) = cycle_lightbox_index(images.len(), cur_idx, 1) {
+                let next_id = images[next_idx].id;
+                app.folder_view.lightbox_file = Some(next_id);
+                app.folder_view.browse_selected = Some(next_id);
+                app.folder_view.browse_reveal = Some(next_id);
+            }
+            return;
+        }
+    }
+
+    let item = &images[cur_idx];
+    let screen = ctx.content_rect();
+    let scrim = if ds.cs.mode == workspace_rs::theme::palette_v2::Mode::Light {
+        Color32::from_black_alpha(216)
+    } else {
+        Color32::from_black_alpha(236)
+    };
+    let el = ds.el();
+    let (img_state, img_dims) = app
+        .session
+        .ready()
+        .map(|r| {
+            let key = ImageKey::File(item.id);
+            let state = r.workspace.images.get_or_load(&key);
+            let st = state.lock().unwrap().clone();
+            let dims = r.workspace.images.dims(&key);
+            (Some(st), dims)
+        })
+        .unwrap_or((None, None));
+
+    let mut dismiss = false;
+    let mut open_tab = false;
+    let mut step_delta: isize = 0;
+
+    egui::Area::new(Id::unique("folder_media_lightbox_area"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (full_r, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(full_r, 0.0, scrim);
+
+            let top_bar_h = 56.0;
+            let bot_bar_h = 44.0;
+            let side_pad = 64.0;
+            let stage_r = Rect::from_min_max(
+                pos2(full_r.left() + side_pad, full_r.top() + top_bar_h + 10.0),
+                pos2(full_r.right() - side_pad, full_r.bottom() - bot_bar_h - 10.0),
+            );
+
+            // Compute fitted image rect preserving aspect ratio.
+            let aspect = img_dims
+                .filter(|d| d.x > 0.0 && d.y > 0.0)
+                .map(|d| d.x / d.y)
+                .unwrap_or(GALLERY_FALLBACK_ASPECT);
+            let avail_w = stage_r.width().max(120.0);
+            let avail_h = stage_r.height().max(120.0);
+            let (fit_w, fit_h) = if avail_w / avail_h > aspect {
+                (avail_h * aspect, avail_h)
+            } else {
+                (avail_w, avail_w / aspect)
+            };
+            let img_rect = Rect::from_center_size(stage_r.center(), vec2(fit_w, fit_h));
+
+            match img_state {
+                Some(ImageState::Loaded(tex_id)) => {
+                    egui::Image::new(egui::load::SizedTexture::new(tex_id, img_rect.size()))
+                        .corner_radius(CornerRadius::same(8))
+                        .paint_at(ui, img_rect);
+                    ui.painter().rect_stroke(
+                        img_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0, Color32::from_white_alpha(32)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                Some(ImageState::Failed(_)) => {
+                    ui.painter().rect_filled(
+                        img_rect,
+                        CornerRadius::same(8),
+                        Color32::from_white_alpha(18),
+                    );
+                    paint_icon_centered(
+                        ui.painter(),
+                        img_rect.center(),
+                        phosphor::IMAGE_BROKEN,
+                        32.0,
+                        el.icon_style,
+                        Color32::from_white_alpha(180),
+                    );
+                }
+                _ => {
+                    ui.painter().rect_filled(
+                        img_rect,
+                        CornerRadius::same(8),
+                        Color32::from_white_alpha(18),
+                    );
+                    paint_icon_centered(
+                        ui.painter(),
+                        img_rect.center(),
+                        phosphor::IMAGE,
+                        32.0,
+                        el.icon_style,
+                        Color32::from_white_alpha(180),
+                    );
+                }
+            }
+
+            // Top bar: filename + dims + N / M counter + Open in tab + Close buttons.
+            let top_r = Rect::from_min_size(full_r.min, vec2(full_r.width(), top_bar_h));
+            let top_cy = top_r.center().y;
+            let close_r = Rect::from_center_size(pos2(top_r.right() - 28.0, top_cy), vec2(32.0, 32.0));
+            let close_resp = ui.interact(close_r, Id::unique("lb_ql_close"), Sense::click());
+            if close_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter()
+                    .rect_filled(close_r, CornerRadius::same(8), Color32::from_white_alpha(28));
+            }
+            paint_icon_centered(
+                ui.painter(),
+                close_r.center(),
+                phosphor::X,
+                16.0,
+                el.icon_style,
+                Color32::WHITE,
+            );
+            if close_resp.clicked() {
+                dismiss = true;
+            }
+
+            let (_, open_m) = prepare_custom(
+                ctx,
+                "Open in tab",
+                12.5,
+                16.0,
+                Weight::Strong,
+                Color32::WHITE,
+                120.0,
+                1,
+                false,
+                false,
+            );
+            let open_w = open_m.box_rect.width() + 36.0;
+            let open_r = Rect::from_center_size(
+                pos2(close_r.left() - 10.0 - open_w * 0.5, top_cy),
+                vec2(open_w, 30.0),
+            );
+            let open_resp = ui.interact(open_r, Id::unique("lb_ql_open"), Sense::click());
+            if open_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.painter().rect_filled(
+                open_r,
+                CornerRadius::same(8),
+                Color32::from_white_alpha(if open_resp.hovered() { 42 } else { 22 }),
+            );
+            paint_icon_centered(
+                ui.painter(),
+                pos2(open_r.left() + 14.0, top_cy),
+                phosphor::ARROW_SQUARE_OUT,
+                14.0,
+                el.icon_style,
+                Color32::WHITE,
+            );
+            let (open_sh, open_m) = prepare_custom(
+                ctx,
+                "Open in tab",
+                12.5,
+                16.0,
+                Weight::Strong,
+                Color32::WHITE,
+                120.0,
+                1,
+                false,
+                false,
+            );
+            paint_on_baseline(
+                ui.painter(),
+                open_sh,
+                open_m,
+                open_r.left() + 26.0,
+                top_cy + open_m.ascender_h * 0.5,
+            );
+            if open_resp.clicked() {
+                open_tab = true;
+            }
+
+            let left_max_w = (open_r.left() - top_r.left() - 36.0).max(80.0);
+            let counter = format!("{} / {}", cur_idx + 1, images.len());
+            let meta_line = match img_dims {
+                Some(d) if d.x > 0.0 && d.y > 0.0 => {
+                    format!("{}×{} · {counter}", d.x.round() as u32, d.y.round() as u32)
+                }
+                _ => counter,
+            };
+            let (fn_sh, fn_m) = prepare_custom(
+                ctx,
+                &item.name,
+                14.0,
+                18.0,
+                Weight::Strong,
+                Color32::WHITE,
+                left_max_w,
+                1,
+                false,
+                false,
+            );
+            paint_on_baseline(
+                ui.painter(),
+                fn_sh,
+                fn_m,
+                top_r.left() + 20.0,
+                top_r.top() + 11.0 + fn_m.first_baseline_offset,
+            );
+            let (mt_sh, mt_m) = prepare_custom(
+                ctx,
+                &meta_line,
+                12.0,
+                15.0,
+                Weight::Regular,
+                Color32::from_white_alpha(178),
+                left_max_w,
+                1,
+                false,
+                false,
+            );
+            paint_on_baseline(
+                ui.painter(),
+                mt_sh,
+                mt_m,
+                top_r.left() + 20.0,
+                top_r.top() + 31.0 + mt_m.first_baseline_offset,
+            );
+
+            // Side prev/next chevron buttons when multiple images exist.
+            let mut nav_clicked = false;
+            let mut prev_r = Rect::NOTHING;
+            let mut next_r = Rect::NOTHING;
+            if images.len() > 1 {
+                prev_r = Rect::from_center_size(
+                    pos2(full_r.left() + 32.0, stage_r.center().y),
+                    vec2(38.0, 38.0),
+                );
+                let prev_resp = ui.interact(prev_r, Id::unique("lb_ql_prev"), Sense::click());
+                if prev_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().rect_filled(
+                    prev_r,
+                    CornerRadius::same(19),
+                    Color32::from_white_alpha(if prev_resp.hovered() { 44 } else { 22 }),
+                );
+                paint_icon_centered(
+                    ui.painter(),
+                    prev_r.center(),
+                    phosphor::CARET_LEFT,
+                    18.0,
+                    el.icon_style,
+                    Color32::WHITE,
+                );
+                if prev_resp.clicked() {
+                    step_delta = -1;
+                    nav_clicked = true;
+                }
+
+                next_r = Rect::from_center_size(
+                    pos2(full_r.right() - 32.0, stage_r.center().y),
+                    vec2(38.0, 38.0),
+                );
+                let next_resp = ui.interact(next_r, Id::unique("lb_ql_next"), Sense::click());
+                if next_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().rect_filled(
+                    next_r,
+                    CornerRadius::same(19),
+                    Color32::from_white_alpha(if next_resp.hovered() { 44 } else { 22 }),
+                );
+                paint_icon_centered(
+                    ui.painter(),
+                    next_r.center(),
+                    phosphor::CARET_RIGHT,
+                    18.0,
+                    el.icon_style,
+                    Color32::WHITE,
+                );
+                if next_resp.clicked() {
+                    step_delta = 1;
+                    nav_clicked = true;
+                }
+            }
+
+            // Bottom quiet keyboard hint strip.
+            let bot_r = Rect::from_min_max(pos2(full_r.left(), full_r.bottom() - bot_bar_h), full_r.max);
+            let hint = if images.len() > 1 {
+                "← / → Navigate  ·  Enter Open in tab  ·  Space / Esc Close"
+            } else {
+                "Enter Open in tab  ·  Space / Esc Close"
+            };
+            let (hsh, hm) = prepare_custom(
+                ctx,
+                hint,
+                11.5,
+                15.0,
+                Weight::Regular,
+                Color32::from_white_alpha(165),
+                full_r.width() - 40.0,
+                1,
+                false,
+                false,
+            );
+            paint_on_baseline(
+                ui.painter(),
+                hsh,
+                hm,
+                bot_r.center().x - hm.box_rect.width() * 0.5,
+                bot_r.center().y + hm.ascender_h * 0.5,
+            );
+
+            // Clicking dimmed backdrop outside image and controls dismisses cleanly.
+            if bg_resp.clicked() && !nav_clicked && !dismiss && !open_tab {
+                if let Some(pos) = bg_resp.interact_pointer_pos() {
+                    if !img_rect.contains(pos)
+                        && !top_r.contains(pos)
+                        && !prev_r.contains(pos)
+                        && !next_r.contains(pos)
+                    {
+                        dismiss = true;
+                    }
+                }
+            }
+        });
+
+    if open_tab {
+        app.folder_view.lightbox_file = None;
+        queue.push(A::OpenFile(current_id));
+    } else if dismiss {
+        app.folder_view.lightbox_file = None;
+    } else if step_delta != 0 {
+        if let Some(next_idx) = cycle_lightbox_index(images.len(), cur_idx, step_delta) {
+            let next_id = images[next_idx].id;
+            app.folder_view.lightbox_file = Some(next_id);
+            app.folder_view.browse_selected = Some(next_id);
+            app.folder_view.browse_reveal = Some(next_id);
+        }
+    }
 }
 
 fn paint_inline_readme(
@@ -7286,5 +8359,134 @@ mod tests {
             std::fs::write(&path, png).expect("write png");
             println!("wrote {}", path.display());
         }
+    }
+
+    #[test]
+    fn justified_gallery_packing_handles_empty_single_mixed_clamped_and_final_row() {
+        // 1. Empty input -> empty rows.
+        assert!(pack_justified_rows(&[], 960.0).is_empty());
+
+        // 2. Single image -> left-aligned incomplete final row at target height, NEVER stretched.
+        let single_id = Uuid::new_v4();
+        let single_rows = pack_justified_rows(&[(single_id, 4.0 / 3.0)], 960.0);
+        assert_eq!(single_rows.len(), 1);
+        assert!(single_rows[0].is_incomplete_final);
+        assert!((single_rows[0].height - GALLERY_TARGET_ROW_H).abs() < 0.01);
+        assert!(
+            single_rows[0].tiles[0].width < 300.0,
+            "single photo must not stretch across 960pt, got {:.1}",
+            single_rows[0].tiles[0].width
+        );
+
+        // 3. Mixed landscape + portrait + square images fill complete rows within [140, 260]pt
+        //    and leave the incomplete final row unstretched.
+        let mixed: Vec<(Uuid, f32)> = vec![
+            (Uuid::new_v4(), 16.0 / 9.0),
+            (Uuid::new_v4(), 2.0 / 3.0),
+            (Uuid::new_v4(), 1.0),
+            (Uuid::new_v4(), 4.0 / 3.0),
+            (Uuid::new_v4(), 3.0 / 2.0),
+            (Uuid::new_v4(), 3.0 / 4.0),
+        ];
+        let rows = pack_justified_rows(&mixed, 960.0);
+        assert!(rows.len() >= 2);
+        for r in &rows[..rows.len() - 1] {
+            assert!(!r.is_incomplete_final);
+            assert!(
+                (GALLERY_MIN_ROW_H..=GALLERY_MAX_ROW_H).contains(&r.height),
+                "complete row height {:.1} must stay in [140, 260]",
+                r.height
+            );
+            let sum_w: f32 = r.tiles.iter().map(|t| t.width).sum();
+            let gutters = GALLERY_GUTTER * r.tiles.len().saturating_sub(1) as f32;
+            assert!(
+                (sum_w + gutters - 960.0).abs() <= 1.0,
+                "justified row total width {:.1} should match 960.0",
+                sum_w + gutters
+            );
+        }
+        let last = rows.last().unwrap();
+        if last.is_incomplete_final {
+            assert!((last.height - GALLERY_TARGET_ROW_H).abs() < 0.01);
+            let sum_w: f32 = last.tiles.iter().map(|t| t.width).sum();
+            let gutters = GALLERY_GUTTER * last.tiles.len().saturating_sub(1) as f32;
+            assert!(sum_w + gutters < 960.0);
+        }
+
+        // 4. Extreme panorama (> 2.35) and extreme tall screenshot (< 0.55) clamp aspect ratios
+        //    and apply centered UV cover crop ONLY beyond the clamp.
+        let pano_id = Uuid::new_v4();
+        let tall_id = Uuid::new_v4();
+        let normal_id = Uuid::new_v4();
+        let extreme_rows = pack_justified_rows(
+            &[(pano_id, 5.0), (tall_id, 0.2), (normal_id, 1.5)],
+            1000.0,
+        );
+        let all_tiles: Vec<&JustifiedTile> =
+            extreme_rows.iter().flat_map(|r| r.tiles.iter()).collect();
+        let pano = all_tiles.iter().find(|t| t.id == pano_id).unwrap();
+        let tall = all_tiles.iter().find(|t| t.id == tall_id).unwrap();
+        let normal = all_tiles.iter().find(|t| t.id == normal_id).unwrap();
+        assert!(pano.uv.left() > 0.0 && pano.uv.right() < 1.0 && pano.uv.top() == 0.0 && pano.uv.bottom() == 1.0);
+        assert!(tall.uv.top() > 0.0 && tall.uv.bottom() < 1.0 && tall.uv.left() == 0.0 && tall.uv.right() == 1.0);
+        assert_eq!(normal.uv, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+    }
+
+    #[test]
+    fn type_native_band_separation_splits_readme_documents_and_raster_images() {
+        let mk = |name: &str| FolderEntry {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            is_folder: false,
+            last_modified: 0,
+            pinned: false,
+            shared: false,
+            child_count: 0,
+            effective_color: None,
+            explicit_color: None,
+            inherited_from: None,
+        };
+        let readme = mk("README.md");
+        let note = mk("Notes.md");
+        let drawing = mk("Architecture.svg");
+        let photo1 = mk("sunset.jpg");
+        let photo2 = mk("screenshot.png");
+        let photo3 = mk("banner.webp");
+        let docs = vec![
+            readme.clone(),
+            note.clone(),
+            drawing.clone(),
+            photo1.clone(),
+            photo2.clone(),
+            photo3.clone(),
+        ];
+
+        let (doc_cards, media_items) = partition_grid_docs(&docs, Some(readme.id));
+        assert_eq!(doc_cards.len(), 2);
+        assert!(doc_cards.iter().any(|d| d.id == note.id));
+        assert!(doc_cards.iter().any(|d| d.id == drawing.id));
+        assert!(!doc_cards.iter().any(|d| d.id == readme.id));
+
+        assert_eq!(media_items.len(), 3);
+        assert!(media_items.iter().any(|m| m.id == photo1.id));
+        assert!(media_items.iter().any(|m| m.id == photo2.id));
+        assert!(media_items.iter().any(|m| m.id == photo3.id));
+
+        // Pure photo folder -> zero special-casing, doc_cards is simply empty.
+        let only_photos = vec![photo1.clone(), photo2.clone()];
+        let (empty_docs, only_media) = partition_grid_docs(&only_photos, None);
+        assert!(empty_docs.is_empty());
+        assert_eq!(only_media.len(), 2);
+    }
+
+    #[test]
+    fn lightbox_index_cycling_wraps_cleanly_in_both_directions() {
+        assert_eq!(cycle_lightbox_index(0, 0, 1), None);
+        assert_eq!(cycle_lightbox_index(1, 0, 1), Some(0));
+        assert_eq!(cycle_lightbox_index(1, 0, -1), Some(0));
+        assert_eq!(cycle_lightbox_index(4, 0, -1), Some(3));
+        assert_eq!(cycle_lightbox_index(4, 3, 1), Some(0));
+        assert_eq!(cycle_lightbox_index(4, 1, 1), Some(2));
+        assert_eq!(cycle_lightbox_index(4, 2, -1), Some(1));
     }
 }

@@ -263,6 +263,10 @@ pub struct ShellApp {
     pub attachments_cache: attachments::AttachmentsPopoverCache,
     /// In-flight background attachment worker threads (file drops, pastes, picker).
     pub(crate) attach_workers: Vec<mpsc::Receiver<attachments::AttachWorkerResult>>,
+    /// In-flight background `.thread` artifact import workers.
+    pub(crate) thread_import_workers: Vec<mpsc::Receiver<attachments::ThreadImportWorkerResult>>,
+    /// Thread ids currently importing selected local artifacts off-thread.
+    pub(crate) importing_thread_artifacts: std::collections::HashSet<Uuid>,
     /// Last rendered open-document canvas rect `(doc_id, rect)` for OS drop disambiguation.
     pub(crate) last_doc_canvas_rect: Option<(Uuid, egui::Rect)>,
     /// Last rendered folder browse tab rect `(folder_id, rect)` for OS drop disambiguation.
@@ -367,6 +371,8 @@ impl Default for ShellApp {
             info_stats: object_bar::InfoStatsCache::default(),
             attachments_cache: attachments::AttachmentsPopoverCache::default(),
             attach_workers: Vec::new(),
+            thread_import_workers: Vec::new(),
+            importing_thread_artifacts: std::collections::HashSet::new(),
             last_doc_canvas_rect: None,
             last_folder_canvas_rect: None,
             last_sidebar_rect: None,
@@ -532,6 +538,7 @@ impl ShellApp {
         }
         apply::poll_native_dialog(self, ctx);
         apply::poll_attach_workers(self, ctx);
+        apply::poll_thread_import_workers(self, ctx);
         apply::poll_export_workers(self);
         apply::poll_rename_workers(self, ctx);
         apply::poll_pdf_export(self);
@@ -1281,7 +1288,8 @@ impl ShellApp {
             || self.sync_footer.popover_open;
         let capturing_shortcut =
             settings::shortcuts_capturing(ctx) || self.command_palette.is_capturing();
-        let any_overlay_open = any_popup_open || ws_sheet_open || capturing_shortcut;
+        let any_overlay_open =
+            any_popup_open || ws_sheet_open || capturing_shortcut || self.folder_view.lightbox_file.is_some();
 
         // Dismiss open Command Palette on Escape before painting so background panels
         // re-enable and focus restores on Frame 1.

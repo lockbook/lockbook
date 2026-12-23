@@ -26,7 +26,7 @@ use crate::components::ds::{
     kit::button::{Button, ButtonSize, Emphasis, SurfaceGround, activated},
     kit::file_icons::{FileIconVariant, paint_file_icon},
     kit::space::Space as DsSpace,
-    kit::text::{TextRole, Weight, paint_on_baseline, prepare_custom},
+    kit::text::{Weight, paint_on_baseline, prepare_custom},
 };
 use crate::components::{STROKE_HAIRLINE, claim, display_file_name, phosphor};
 use crate::shell::ShellApp;
@@ -81,12 +81,17 @@ struct ObjectMeta {
     is_root: bool,
     in_files: bool,
     is_markdown: bool,
+    is_thread: bool,
     is_archived: bool,
     is_archive_hub: bool,
     archived_ancestor: Option<(Uuid, String)>,
     pinned: bool,
     updated_relative: String,
+    last_modified_ms: i64,
+    last_modified_by: String,
     direct_items: usize,
+    direct_subfolders: usize,
+    attachment_count: usize,
     size_bytes: u64,
     people: Vec<SharePerson>,
     crumbs: Vec<CrumbSeg>,
@@ -257,7 +262,7 @@ pub fn show(
         has_canvas_group = true;
     }
 
-    // 4) `AT1` Conditional `[ 📎 N ]` Note Attachments pill + airy popover (zero chrome when 0).
+    // 4) `AT1` Conditional `[ 📎 N ]` Note & Thread Attachments pill + unified popover.
     if let Some(id) = meta.id.filter(|_| !meta.is_folder && !meta.is_root) {
         if crate::components::domain::attachments::show_object_bar_control(
             app,
@@ -265,6 +270,7 @@ pub fn show(
             ds,
             id,
             meta.is_markdown,
+            meta.is_thread,
             &mut right_x,
             cy,
             gap,
@@ -958,22 +964,35 @@ fn avatar_color(ds: &DesktopDs, name: &str) -> Color32 {
 // Off-Thread Info Popover Stats Loader & Cache (Zero UI-Thread IO)
 // ---------------------------------------------------------------------------
 
-/// Left-column hero metric for a document in the `B3` Info Popover.
+/// Asynchronously computed document metrics for the Tonal Property Sheet Info Popover.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DocLeftStat {
-    Words(usize),
-    Kind { value: String, label: String },
-}
-
-/// Asynchronously computed metrics for the `B3` Info Popover.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InfoStats {
-    Document {
-        left: DocLeftStat,
+pub enum DocInfoStats {
+    Text {
+        words: usize,
+        reading_mins: usize,
+        chars: usize,
+        lines: usize,
+        paragraphs: usize,
         size_bytes: u64,
     },
+    Image {
+        dims: Option<(u32, u32)>,
+        format: String,
+        size_bytes: u64,
+    },
+    Other {
+        kind: String,
+        size_bytes: u64,
+    },
+}
+
+/// Asynchronously computed metrics for the Info Popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InfoStats {
+    Document(DocInfoStats),
     Folder {
         total_docs: usize,
+        total_subfolders: usize,
         total_bytes: u64,
     },
 }
@@ -991,11 +1010,12 @@ enum InfoStatsRequest {
     },
     Folder {
         total_docs: usize,
+        total_subfolders: usize,
         total_bytes: u64,
     },
 }
 
-/// Off-thread cache for `B3` Info Popover metrics, keyed by `(id, files_epoch)`.
+/// Off-thread cache for Info Popover metrics, keyed by `(id, files_epoch)`.
 ///
 /// Spawns a background worker when the popover opens and wakes egui with
 /// `ctx.request_repaint()` on completion so `core.read_document` never executes
@@ -1038,12 +1058,12 @@ impl InfoStatsCache {
             let files = ready.workspace.files.read().unwrap();
             if is_folder {
                 let local_att = &app.settings.local_attachment_folders;
-                let (total_docs, total_bytes) =
+                let (total_docs, total_subfolders, total_bytes) =
                     collect_folder_descendant_stats(&*files, id, |f| {
                         app.is_archived_file(f)
                             || crate::shell::ws_compat::is_attachment_hidden(&files, local_att, f.id)
                     });
-                InfoStatsRequest::Folder { total_docs, total_bytes }
+                InfoStatsRequest::Folder { total_docs, total_subfolders, total_bytes }
             } else {
                 InfoStatsRequest::Document { id, name: name.to_owned() }
             }
@@ -1077,11 +1097,12 @@ impl InfoStatsCache {
 
 fn collect_folder_descendant_stats(
     files: &impl FilesExt, folder_id: Uuid, is_archived: impl Fn(&lb::model::file::File) -> bool,
-) -> (usize, u64) {
+) -> (usize, usize, u64) {
     let mut stack = vec![folder_id];
     let mut visited = HashSet::new();
     visited.insert(folder_id);
     let mut total_docs = 0usize;
+    let mut total_subfolders = 0usize;
     let mut total_bytes = 0u64;
 
     while let Some(cur) = stack.pop() {
@@ -1091,6 +1112,7 @@ fn collect_folder_descendant_stats(
                 continue;
             }
             if child.is_folder() {
+                total_subfolders += 1;
                 stack.push(child.id);
             } else {
                 total_docs += 1;
@@ -1098,80 +1120,136 @@ fn collect_folder_descendant_stats(
             }
         }
     }
-    (total_docs, total_bytes)
+    (total_docs, total_subfolders, total_bytes)
 }
 
 fn compute_info_stats(core: &lb::blocking::Lb, req: InfoStatsRequest) -> InfoStats {
     match req {
         InfoStatsRequest::Document { id, name } => {
             let bytes = core.read_document(id).unwrap_or_default();
-            let size_bytes = bytes.len() as u64;
-            let left = compute_doc_left_stat(&name, &bytes);
-            InfoStats::Document { left, size_bytes }
+            InfoStats::Document(compute_doc_info_stats(&name, &bytes))
         }
-        InfoStatsRequest::Folder { total_docs, total_bytes } => {
-            InfoStats::Folder { total_docs, total_bytes }
+        InfoStatsRequest::Folder { total_docs, total_subfolders, total_bytes } => {
+            InfoStats::Folder { total_docs, total_subfolders, total_bytes }
         }
     }
 }
 
-fn format_bytes_or(len: usize, fallback: &str) -> String {
-    if len == 0 { fallback.to_string() } else { format_bytes(len as u64) }
+fn count_paragraphs(text: &str) -> usize {
+    let mut paragraphs = 0usize;
+    let mut in_para = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            in_para = false;
+        } else if !in_para {
+            paragraphs += 1;
+            in_para = true;
+        }
+    }
+    paragraphs
 }
 
-fn compute_doc_left_stat(name: &str, bytes: &[u8]) -> DocLeftStat {
+fn image_format_label(name: &str, bytes: &[u8]) -> String {
+    if let Ok(fmt) = image::guess_format(bytes) {
+        return match fmt {
+            image::ImageFormat::Png => "PNG".into(),
+            image::ImageFormat::Jpeg => "JPEG".into(),
+            image::ImageFormat::Gif => "GIF".into(),
+            image::ImageFormat::WebP => "WebP".into(),
+            image::ImageFormat::Bmp => "BMP".into(),
+            image::ImageFormat::Ico => "ICO".into(),
+            image::ImageFormat::Tiff => "TIFF".into(),
+            image::ImageFormat::Avif => "AVIF".into(),
+            _ => format_ext_upper(name).unwrap_or_else(|| "Image".into()),
+        };
+    }
+    format_ext_upper(name).unwrap_or_else(|| "Image".into())
+}
+
+fn format_ext_upper(name: &str) -> Option<String> {
+    name.rsplit_once('.')
+        .map(|(_, e)| e.trim())
+        .filter(|e| !e.is_empty() && e.len() <= 6)
+        .map(|e| e.to_ascii_uppercase())
+}
+
+fn compute_doc_info_stats(name: &str, bytes: &[u8]) -> DocInfoStats {
+    let size_bytes = bytes.len() as u64;
     match DocType::from_name(name) {
         DocType::Markdown | DocType::PlainText | DocType::Code => {
             let text = String::from_utf8_lossy(bytes);
-            DocLeftStat::Words(text.split_whitespace().count())
+            let words = text.split_whitespace().count();
+            let reading_mins = words.div_ceil(200).max(1);
+            let chars = text.chars().count();
+            let lines = if text.is_empty() { 0 } else { text.lines().count() };
+            let paragraphs = count_paragraphs(&text);
+            DocInfoStats::Text { words, reading_mins, chars, lines, paragraphs, size_bytes }
         }
-        DocType::PDF => DocLeftStat::Kind {
-            value: "PDF".into(),
-            label: format_bytes_or(bytes.len(), "document"),
-        },
-        DocType::SVG => DocLeftStat::Kind {
-            value: "Drawing".into(),
-            label: format_bytes_or(bytes.len(), "vector"),
-        },
         DocType::Image | DocType::ImageUnsupported => {
             let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
                 .with_guessed_format()
                 .ok()
                 .and_then(|r| r.into_dimensions().ok());
-            match dims {
-                Some((w, h)) => {
-                    DocLeftStat::Kind { value: format!("{w}×{h}"), label: "pixels".into() }
-                }
-                None => DocLeftStat::Kind {
-                    value: "Image".into(),
-                    label: format_bytes_or(bytes.len(), "image"),
-                },
-            }
+            let format = image_format_label(name, bytes);
+            DocInfoStats::Image { dims, format, size_bytes }
         }
-        DocType::Thread => DocLeftStat::Kind {
-            value: "Thread".into(),
-            label: format_bytes_or(bytes.len(), "conversation"),
-        },
+        DocType::PDF => DocInfoStats::Other { kind: "PDF".into(), size_bytes },
+        DocType::SVG => DocInfoStats::Other { kind: "Drawing".into(), size_bytes },
+        DocType::Thread => DocInfoStats::Other { kind: "Thread".into(), size_bytes },
         DocType::Unknown => {
-            let ext = name
-                .rsplit_once('.')
-                .map(|(_, e)| e.trim())
-                .filter(|e| !e.is_empty() && e.len() <= 6)
-                .map(|e| e.to_ascii_uppercase())
-                .unwrap_or_else(|| "File".into());
-            DocLeftStat::Kind { value: ext, label: format_bytes_or(bytes.len(), "file") }
+            let kind = format_ext_upper(name).unwrap_or_else(|| "File".into());
+            DocInfoStats::Other { kind, size_bytes }
         }
     }
 }
 
-fn default_doc_left_label(name: &str) -> &'static str {
-    match DocType::from_name(name) {
-        DocType::Markdown | DocType::PlainText | DocType::Code => "words",
-        DocType::PDF => "PDF",
-        DocType::SVG => "Drawing",
-        DocType::Image | DocType::ImageUnsupported => "Image",
-        DocType::Thread => "Thread",
-        DocType::Unknown => "file",
+fn format_kind_privacy_subtitle(
+    name: &str, is_folder: bool, is_root: bool, shared: bool,
+) -> String {
+    if is_root {
+        return "Vault Root".into();
+    }
+    let kind = if is_folder {
+        "Folder".to_string()
+    } else {
+        match DocType::from_name(name) {
+            DocType::Markdown => "Markdown".into(),
+            DocType::PlainText => "Plain Text".into(),
+            DocType::Code => format_ext_upper(name)
+                .map(|ext| format!("{ext} Code"))
+                .unwrap_or_else(|| "Code".into()),
+            DocType::PDF => "PDF Document".into(),
+            DocType::SVG => "Drawing".into(),
+            DocType::Thread => "Thread".into(),
+            DocType::Image | DocType::ImageUnsupported => format_ext_upper(name)
+                .map(|ext| format!("{ext} Image"))
+                .unwrap_or_else(|| "Image".into()),
+            DocType::Unknown => format_ext_upper(name)
+                .map(|ext| format!("{ext} File"))
+                .unwrap_or_else(|| "File".into()),
+        }
+    };
+    let privacy = if shared { "Shared" } else { "Private" };
+    format!("{kind} · {privacy}")
+}
+
+fn format_exact_local_timestamp(modified_ms: i64) -> Option<String> {
+    if modified_ms <= 0 {
+        return None;
+    }
+    let utc = chrono::DateTime::from_timestamp_millis(modified_ms)?;
+    let local = utc.with_timezone(&chrono::Local);
+    Some(local.format("%b %-d, %Y at %-I:%M %p").to_string())
+}
+
+fn format_updated_row_value(updated_relative: &str, last_modified_by: &str) -> String {
+    let who = last_modified_by.trim();
+    if updated_relative.is_empty() {
+        who.to_string()
+    } else if who.is_empty() {
+        updated_relative.to_string()
+    } else {
+        format!("{updated_relative} · {who}")
     }
 }
 
@@ -1299,12 +1377,12 @@ fn show_info_popover(
         .info_stats
         .get_or_spawn(app, ctx, id, &meta.name, meta.is_folder);
 
-    let pop_w = 324.0;
+    let pop_w = 328.0;
     let pad = 16.0;
     let inner_w = pop_w - pad * 2.0;
     let screen = ctx.content_rect();
     let left = (anchor.x - pop_w).clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0));
-    let top = anchor.y.clamp(screen.top() + 8.0, (screen.bottom() - 220.0).max(8.0));
+    let top = anchor.y.clamp(screen.top() + 8.0, (screen.bottom() - 260.0).max(8.0));
 
     let el = ds.el();
     let card_fill = el.surface.card_fill(&ds.cs);
@@ -1324,32 +1402,30 @@ fn show_info_popover(
                 ui.set_width(inner_w);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
-                // 1) Identity Header: accented icon + crisp 14pt title + wrapped clickable breadcrumbs.
-                paint_popover_identity(ui, global_ds, ds, meta, inner_w, queue);
+                // 1) Identity Header: 22pt layered icon + 15pt Strong title (2-line clamp)
+                //    + quiet trailing `Copy link` icon button + muted kind/privacy subtitle.
+                paint_popover_identity(ui, global_ds, ds, meta, id, inner_w, queue);
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
-                // 2) Single-Row Collaborator Strip (`O1` Live Ring Stack + quiet offline circles) + `Share ›`.
-                paint_popover_collaborators(ui, ds, meta, id, inner_w, card_fill, queue);
+                // 2) Single Tonal Stat Bar (`subtle_bg()` plate, 8pt radius, 1px border in High Contrast).
+                paint_popover_stat_bar(ui, ds, meta, id, stats.as_ref(), inner_w);
 
-                // 3) Inline Color Swatch Row + Provenance / Reset (omitted cleanly for Root `Home`).
+                ui.add_space(10.0);
+
+                // 3) Aligned 28pt Key-Value Property Rows (`74pt` fixed muted left key `12pt`,
+                //    crisp aligned value `12.5pt`).
+                paint_popover_location_row(ui, ds, meta, id, inner_w, queue);
+                paint_popover_sharing_row(ui, ds, meta, id, inner_w, card_fill, queue);
                 if !meta.is_root {
-                    ui.add_space(12.0);
-                    paint_popover_color_swatches(ui, ds, id, meta, inner_w, queue);
+                    paint_popover_color_row(ui, ds, id, meta, inner_w, queue);
                 }
-
-                // Single quiet hairline separating controls from hero metrics (zero nested boxes).
-                ui.add_space(12.0);
-                let (hr, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
-                ui.painter().hline(
-                    hr.left()..=hr.right(),
-                    hr.center().y,
-                    Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
-                );
-                ui.add_space(12.0);
-
-                // 4) Split 2-Up Tabular Hero Metrics + `Updated <relative_time>`.
-                paint_popover_hero_metrics(ui, ds, meta, id, stats.as_ref(), inner_w, queue);
+                if !meta.updated_relative.is_empty() || !meta.last_modified_by.trim().is_empty() {
+                    paint_popover_updated_row(ui, ds, meta, id, inner_w);
+                }
+                if !meta.is_folder && !meta.is_root && meta.attachment_count > 0 {
+                    paint_popover_attachments_row(ui, ds, id, meta.attachment_count, inner_w, queue);
+                }
             });
 
             let pop_rect = inner.response.rect;
@@ -1384,12 +1460,14 @@ fn show_info_popover(
 }
 
 fn paint_popover_identity(
-    ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, meta: &ObjectMeta, inner_w: f32,
+    ui: &mut Ui, global_ds: &DesktopDs, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, inner_w: f32,
     queue: &mut Vec<Action>,
 ) {
-    let icon_col_w = 23.0;
-    let gap = 10.0;
-    let text_w = (inner_w - icon_col_w - gap).max(80.0);
+    let icon_col_w = 24.0;
+    let icon_gap = 10.0;
+    let copy_btn_sz = 26.0;
+    let copy_gap = 6.0;
+    let text_w = (inner_w - icon_col_w - icon_gap - copy_btn_sz - copy_gap).max(80.0);
     let title_str = if meta.is_root {
         "Home"
     } else if meta.is_folder {
@@ -1412,194 +1490,486 @@ fn paint_popover_identity(
     );
     let title_h = title_m.box_rect.height().max(20.0);
 
-    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-        ui.spacing_mut().item_spacing = vec2(gap, 0.0);
+    let subtitle = format_kind_privacy_subtitle(
+        &meta.name,
+        meta.is_folder,
+        meta.is_root,
+        !meta.people.is_empty(),
+    );
+    let (sub_sh, sub_m) = prepare_custom(
+        ui.ctx(),
+        &subtitle,
+        12.0,
+        16.0,
+        Weight::Regular,
+        ds.cs.neutral.text_low(),
+        text_w,
+        1,
+        false,
+        false,
+    );
 
-        let (icon_slot, _) = ui.allocate_exact_size(vec2(icon_col_w, title_h), Sense::hover());
-        let icon_center = pos2(icon_slot.center().x, icon_slot.top() + 10.0);
-        if meta.is_root {
-            ds::paint_lockbook_mark(ui, global_ds, icon_center, 21.0, false);
-        } else {
-            let icon = ds::file_icon_for(&meta.name, meta.is_folder, false);
-            paint_file_icon(
-                ui,
-                icon_center,
-                21.0,
-                icon,
-                FileIconVariant::LayeredSvg,
-                ds.el().file_icon_palette,
-                &ds.cs,
-            );
-        }
-
-        ui.vertical(|ui| {
-            ui.set_width(text_w);
-            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-
-            let (tr, _) = ui.allocate_exact_size(vec2(text_w, title_h), Sense::hover());
-            paint_on_baseline(
-                ui.painter(),
-                title_sh,
-                title_m,
-                tr.left(),
-                tr.top() + title_m.first_baseline_offset,
-            );
-
-            let ancestors = if meta.is_root || meta.crumbs.len() <= 1 {
-                &[][..]
-            } else {
-                &meta.crumbs[..meta.crumbs.len() - 1]
-            };
-            if ancestors.is_empty() {
-                let (sh, m) = prepare_custom(
-                    ui.ctx(),
-                    "Vault Root",
-                    13.0,
-                    18.0,
-                    Weight::Regular,
-                    ds.cs.neutral.text_low(),
-                    text_w,
-                    1,
-                    false,
-                    false,
-                );
-                let (sr, _) = ui.allocate_exact_size(vec2(text_w, 18.0), Sense::hover());
-                paint_on_baseline(
-                    ui.painter(),
-                    sh,
-                    m,
-                    sr.left(),
-                    sr.center().y + m.ascender_h * 0.5,
-                );
-            } else {
-                paint_wrapped_breadcrumbs(ui, ds, ancestors, text_w, queue);
-            }
-        });
-    });
-}
-
-fn paint_wrapped_breadcrumbs(
-    ui: &mut Ui, ds: &DesktopDs, ancestors: &[CrumbSeg], max_w: f32, queue: &mut Vec<Action>,
-) {
-    let line_h = 18.0;
-    let sep_w = 14.0;
-
-    struct PlacedSeg {
-        index: usize,
-        line: usize,
-        sep_x: Option<f32>,
-        x: f32,
-        w: f32,
-    }
-
-    let mut placed: Vec<PlacedSeg> = Vec::with_capacity(ancestors.len());
-    let mut line = 0usize;
-    let mut x = 0.0f32;
-
-    for (i, seg) in ancestors.iter().enumerate() {
-        let (_, m) = prepare_custom(
-            ui.ctx(),
-            &seg.label,
-            13.0,
-            line_h,
-            Weight::Regular,
-            ds.cs.neutral.text_low(),
-            max_w.max(24.0),
-            1,
-            false,
-            false,
-        );
-        let seg_w = m.box_rect.width().ceil().min(max_w);
-        let need_sep = i > 0;
-        let prefix = if need_sep { sep_w } else { 0.0 };
-
-        if x > 0.0 && x + prefix + seg_w > max_w + 0.5 {
-            line += 1;
-            x = 0.0;
-        }
-        let sep_x = if need_sep {
-            let sx = x;
-            x += sep_w;
-            Some(sx)
-        } else {
-            None
-        };
-        placed.push(PlacedSeg { index: i, line, sep_x, x, w: seg_w });
-        x += seg_w;
-    }
-
-    let total_lines = line + 1;
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(max_w, total_lines as f32 * line_h), Sense::hover());
+    let total_h = (title_h + 2.0 + 16.0).max(38.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(inner_w, total_h), Sense::hover());
     let el = ds.el();
 
-    for p in &placed {
-        let seg = &ancestors[p.index];
-        let row_top = rect.top() + p.line as f32 * line_h;
-        let row_cy = row_top + line_h * 0.5;
+    // Leading 22pt layered file icon (or Lockbook mark for Root), optically centered on header.
+    let icon_center = pos2(rect.left() + 11.0, rect.top() + 19.0);
+    if meta.is_root {
+        ds::paint_lockbook_mark(ui, global_ds, icon_center, 22.0, false);
+    } else {
+        let icon = ds::file_icon_for(&meta.name, meta.is_folder, false);
+        paint_file_icon(
+            ui,
+            icon_center,
+            22.0,
+            icon,
+            FileIconVariant::LayeredSvg,
+            el.file_icon_palette,
+            &ds.cs,
+        );
+    }
 
-        if let Some(sx) = p.sep_x {
-            ds::kit::elements::paint_icon_centered(
-                ui.painter(),
-                pos2(rect.left() + sx + sep_w * 0.5, row_cy),
-                phosphor::CARET_RIGHT,
-                10.0,
-                el.icon_style,
-                ds.cs.muted_text,
+    // Middle: 15pt Strong title (2-line clamp) + muted kind/privacy subtitle.
+    let tx = rect.left() + icon_col_w + icon_gap;
+    paint_on_baseline(
+        ui.painter(),
+        title_sh,
+        title_m,
+        tx,
+        rect.top() + title_m.first_baseline_offset,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        sub_sh,
+        sub_m,
+        tx,
+        rect.top() + title_h + 2.0 + sub_m.first_baseline_offset,
+    );
+
+    // Quiet trailing `Copy link` icon button (`phosphor::LINK_SIMPLE`, copies `lb://<id>`).
+    let copy_r = Rect::from_min_size(
+        pos2(rect.right() - copy_btn_sz, rect.top() + 1.0),
+        vec2(copy_btn_sz, copy_btn_sz),
+    );
+    let copy_resp =
+        ui.interact(copy_r, ui.scope_id().with(("info_copy_link", id)), Sense::click());
+    if copy_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let rad = el.corner.control_radius(copy_btn_sz).round() as u8;
+        ui.painter()
+            .rect_filled(copy_r, CornerRadius::same(rad), ds.cs.neutral.ui_bg_hover());
+    }
+    ds::kit::elements::paint_icon_centered(
+        ui.painter(),
+        copy_r.center(),
+        phosphor::LINK_SIMPLE,
+        15.0,
+        el.icon_style,
+        if copy_resp.hovered() { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() },
+    );
+    ds::show_tooltip(ui.ctx(), ds, &copy_resp, "Copy link", None);
+    if copy_resp.clicked() {
+        queue.push(A::CopyText { text: format!("lb://{id}"), toast: "Link copied" });
+    }
+}
+
+struct StatCell {
+    value: String,
+    label: String,
+}
+
+fn build_stat_cells(meta: &ObjectMeta, stats: Option<&InfoStats>) -> (Vec<StatCell>, Option<String>) {
+    if meta.is_folder {
+        let items_lbl = if meta.direct_items == 1 { "item" } else { "items" };
+        let sub_lbl = if meta.direct_subfolders == 1 { "subfolder" } else { "subfolders" };
+        let (total_val, tip) = match stats {
+            Some(InfoStats::Folder { total_docs, total_subfolders, total_bytes }) => {
+                let tooltip = (*total_docs > 0 || *total_subfolders > meta.direct_subfolders).then(|| {
+                    let doc_noun = if *total_docs == 1 { "file" } else { "files" };
+                    let sub_noun = if *total_subfolders == 1 { "subfolder" } else { "subfolders" };
+                    format!(
+                        "{} {doc_noun} · {} {sub_noun} total",
+                        format_count(*total_docs),
+                        format_count(*total_subfolders)
+                    )
+                });
+                (format_bytes(*total_bytes), tooltip)
+            }
+            _ => ("—".into(), None),
+        };
+        return (
+            vec![
+                StatCell { value: format_count(meta.direct_items), label: items_lbl.into() },
+                StatCell { value: format_count(meta.direct_subfolders), label: sub_lbl.into() },
+                StatCell { value: total_val, label: "total".into() },
+            ],
+            tip,
+        );
+    }
+
+    let fallback_size = if meta.size_bytes > 0 { format_bytes(meta.size_bytes) } else { "—".into() };
+    match stats {
+        Some(InfoStats::Document(DocInfoStats::Text {
+            words,
+            reading_mins,
+            chars,
+            lines,
+            paragraphs,
+            size_bytes,
+        })) => {
+            let word_lbl = if *words == 1 { "word" } else { "words" };
+            let char_lbl = if *chars == 1 { "char" } else { "chars" };
+            let line_lbl = if *lines == 1 { "line" } else { "lines" };
+            let para_lbl = if *paragraphs == 1 { "paragraph" } else { "paragraphs" };
+            let tip = format!(
+                "{} {char_lbl} · {} {line_lbl} · {} {para_lbl}",
+                format_count(*chars),
+                format_count(*lines),
+                format_count(*paragraphs),
+            );
+            (
+                vec![
+                    StatCell { value: format_count(*words), label: word_lbl.into() },
+                    StatCell { value: format!("{reading_mins} min"), label: "read".into() },
+                    StatCell { value: format_bytes(*size_bytes), label: "size".into() },
+                ],
+                Some(tip),
+            )
+        }
+        Some(InfoStats::Document(DocInfoStats::Image { dims, format, size_bytes })) => {
+            let dim_val = match dims {
+                Some((w, h)) => format!("{w}×{h}"),
+                None => "—".into(),
+            };
+            (
+                vec![
+                    StatCell { value: dim_val, label: "pixels".into() },
+                    StatCell { value: format.clone(), label: "format".into() },
+                    StatCell { value: format_bytes(*size_bytes), label: "size".into() },
+                ],
+                None,
+            )
+        }
+        Some(InfoStats::Document(DocInfoStats::Other { kind, size_bytes })) => (
+            vec![
+                StatCell { value: kind.clone(), label: "kind".into() },
+                StatCell { value: format_bytes(*size_bytes), label: "size".into() },
+            ],
+            None,
+        ),
+        _ => match DocType::from_name(&meta.name) {
+            DocType::Markdown | DocType::PlainText | DocType::Code => (
+                vec![
+                    StatCell { value: "—".into(), label: "words".into() },
+                    StatCell { value: "—".into(), label: "read".into() },
+                    StatCell { value: fallback_size, label: "size".into() },
+                ],
+                None,
+            ),
+            DocType::Image | DocType::ImageUnsupported => (
+                vec![
+                    StatCell { value: "—".into(), label: "pixels".into() },
+                    StatCell {
+                        value: format_ext_upper(&meta.name).unwrap_or_else(|| "Image".into()),
+                        label: "format".into(),
+                    },
+                    StatCell { value: fallback_size, label: "size".into() },
+                ],
+                None,
+            ),
+            DocType::PDF => (
+                vec![
+                    StatCell { value: "PDF".into(), label: "kind".into() },
+                    StatCell { value: fallback_size, label: "size".into() },
+                ],
+                None,
+            ),
+            DocType::SVG => (
+                vec![
+                    StatCell { value: "Drawing".into(), label: "kind".into() },
+                    StatCell { value: fallback_size, label: "size".into() },
+                ],
+                None,
+            ),
+            DocType::Thread => (
+                vec![
+                    StatCell { value: "Thread".into(), label: "kind".into() },
+                    StatCell { value: fallback_size, label: "size".into() },
+                ],
+                None,
+            ),
+            DocType::Unknown => (
+                vec![
+                    StatCell {
+                        value: format_ext_upper(&meta.name).unwrap_or_else(|| "File".into()),
+                        label: "kind".into(),
+                    },
+                    StatCell { value: fallback_size, label: "size".into() },
+                ],
+                None,
+            ),
+        },
+    }
+}
+
+fn paint_popover_stat_bar(
+    ui: &mut Ui, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, stats: Option<&InfoStats>,
+    inner_w: f32,
+) {
+    let (cells, tooltip) = build_stat_cells(meta, stats);
+    let bar_h = 50.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(inner_w, bar_h), Sense::hover());
+    let corners = CornerRadius::same(8);
+
+    ui.painter()
+        .rect_filled(rect, corners, ds.cs.neutral.subtle_bg());
+    if ds.cs.contrast == ds::kit::color::Contrast::High {
+        ui.painter().rect_stroke(
+            rect,
+            corners,
+            Stroke::new(1.0, ds.cs.neutral.border_subtle()),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let count = cells.len().max(1);
+    let col_w = inner_w / count as f32;
+    for (i, cell) in cells.iter().enumerate() {
+        let col_left = rect.left() + i as f32 * col_w;
+        if i > 0 {
+            ui.painter().vline(
+                col_left,
+                (rect.top() + 9.0)..=(rect.bottom() - 9.0),
+                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
             );
         }
-
-        let seg_rect = Rect::from_min_size(pos2(rect.left() + p.x, row_top), vec2(p.w, line_h));
-        let clickable = seg.id.is_some();
-        let resp = if clickable {
-            ui.interact(
-                seg_rect.expand2(vec2(2.0, 1.0)),
-                ui.scope_id().with(("info_crumb", p.index, seg.id)),
-                Sense::click(),
-            )
-        } else {
-            ui.interact(seg_rect, ui.scope_id().with(("info_crumb_s", p.index)), Sense::hover())
-        };
-        let hovered = clickable && resp.hovered();
-        if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-
-        let tx = seg_rect.left();
-        let ink = if hovered { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() };
-        let label_max_w = if p.w < max_w {
-            (seg_rect.right() - tx + 2.0).max(16.0)
-        } else {
-            (max_w - (tx - seg_rect.left())).max(16.0)
-        };
-        let (sh, m) = prepare_custom(
+        let pad_x = 8.0;
+        let max_w = (col_w - pad_x * 2.0).max(24.0);
+        let val_size = if cell.value.len() >= 9 { 12.5 } else { 14.0 };
+        let (vsh, vm) = prepare_custom(
             ui.ctx(),
-            &seg.label,
-            13.0,
-            line_h,
-            Weight::Regular,
-            ink,
-            label_max_w,
+            &cell.value,
+            val_size,
+            18.0,
+            Weight::Strong,
+            ds.cs.neutral.text_high(),
+            max_w,
             1,
             false,
             false,
         );
-        let baseline_y = row_cy + m.ascender_h * 0.5;
-        paint_on_baseline(ui.painter(), sh, m, tx, baseline_y);
-        if hovered {
-            ui.painter().hline(
-                tx..=(tx + m.box_rect.width()),
-                baseline_y + 2.0,
-                Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.text_low()),
-            );
-        }
+        let cx = col_left + col_w * 0.5;
+        paint_on_baseline(
+            ui.painter(),
+            vsh,
+            vm,
+            cx - vm.box_rect.width() * 0.5,
+            rect.top() + 8.0 + vm.first_baseline_offset,
+        );
 
-        if clickable && resp.clicked() {
-            if let Some(anc_id) = seg.id {
-                close_info_popover(ui.ctx());
-                queue.push(A::OpenFolder(anc_id));
-            }
+        let (lsh, lm) = prepare_custom(
+            ui.ctx(),
+            &cell.label,
+            11.0,
+            14.0,
+            Weight::Regular,
+            ds.cs.neutral.text_low(),
+            max_w,
+            1,
+            false,
+            false,
+        );
+        paint_on_baseline(
+            ui.painter(),
+            lsh,
+            lm,
+            cx - lm.box_rect.width() * 0.5,
+            rect.top() + 28.0 + lm.first_baseline_offset,
+        );
+    }
+
+    if let Some(tip) = tooltip {
+        let resp = ui.interact(rect, ui.scope_id().with(("info_stat_bar_tip", id)), Sense::hover());
+        ds::show_tooltip(ui.ctx(), ds, &resp, &tip, None);
+    }
+}
+
+const KV_ROW_H: f32 = 28.0;
+const KV_KEY_W: f32 = 74.0;
+
+fn allocate_kv_row(ui: &mut Ui, ds: &DesktopDs, inner_w: f32, key: &str) -> (Rect, Rect) {
+    let (row, _) = ui.allocate_exact_size(vec2(inner_w, KV_ROW_H), Sense::hover());
+    let cy = row.center().y;
+    let (ksh, km) = prepare_custom(
+        ui.ctx(),
+        key,
+        12.0,
+        16.0,
+        Weight::Regular,
+        ds.cs.neutral.text_low(),
+        KV_KEY_W - 6.0,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), ksh, km, row.left(), cy + km.ascender_h * 0.5);
+    let val_rect = Rect::from_min_max(pos2(row.left() + KV_KEY_W, row.top()), row.max);
+    (row, val_rect)
+}
+
+fn paint_kv_trailing_action(
+    ui: &mut Ui, ds: &DesktopDs, val_rect: Rect, id: Id, label: &str,
+) -> (Rect, egui::Response) {
+    let cy = val_rect.center().y;
+    let el = ds.el();
+    let (_, m) = prepare_custom(
+        ui.ctx(),
+        label,
+        12.5,
+        16.0,
+        Weight::Strong,
+        ds.cs.accent().text_low(),
+        100.0,
+        1,
+        false,
+        false,
+    );
+    let chevron_w = 12.0;
+    let pad_x = 4.0;
+    let btn_w = m.box_rect.width() + chevron_w + pad_x * 2.0;
+    let btn_rect = Rect::from_min_max(
+        pos2(val_rect.right() - btn_w + pad_x, val_rect.top() + 2.0),
+        pos2(val_rect.right() + pad_x, val_rect.bottom() - 2.0),
+    );
+    let resp = ui.interact(btn_rect, id, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(btn_rect, CornerRadius::same(5), ds.cs.neutral.ui_bg_hover());
+    }
+    let ink = if resp.hovered() {
+        ds.cs.accent().text_high()
+    } else {
+        ds.cs.accent().text_low()
+    };
+    let (sh, m) = prepare_custom(
+        ui.ctx(),
+        label,
+        12.5,
+        16.0,
+        Weight::Strong,
+        ink,
+        100.0,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(
+        ui.painter(),
+        sh,
+        m,
+        btn_rect.left() + pad_x,
+        cy + m.ascender_h * 0.5,
+    );
+    ds::kit::elements::paint_icon_centered(
+        ui.painter(),
+        pos2(btn_rect.right() - pad_x - 4.0, cy + 0.5),
+        phosphor::CARET_RIGHT,
+        11.0,
+        el.icon_style,
+        ink,
+    );
+    (btn_rect, resp)
+}
+
+fn format_location_trail(meta: &ObjectMeta) -> (String, String) {
+    if meta.is_root || meta.crumbs.len() <= 1 {
+        return ("Home".into(), "/".into());
+    }
+    let ancestors = &meta.crumbs[..meta.crumbs.len() - 1];
+    let non_root: Vec<&str> = ancestors
+        .iter()
+        .filter(|c| !c.is_root)
+        .map(|c| c.label.as_str())
+        .collect();
+    let display = if non_root.is_empty() {
+        "Home".to_string()
+    } else {
+        non_root.join(" › ")
+    };
+    let copy_path = if non_root.is_empty() {
+        format!("/{}", meta.name)
+    } else {
+        format!("/{}/{}", non_root.join("/"), meta.name)
+    };
+    (display, copy_path)
+}
+
+fn paint_popover_location_row(
+    ui: &mut Ui, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, inner_w: f32, queue: &mut Vec<Action>,
+) {
+    let (_, val_rect) = allocate_kv_row(ui, ds, inner_w, "Location");
+    let cy = val_rect.center().y;
+    let can_move = !meta.is_root && meta.in_files;
+
+    let mut trail_right = val_rect.right();
+    if can_move {
+        let (move_r, move_resp) = paint_kv_trailing_action(
+            ui,
+            ds,
+            val_rect,
+            ui.scope_id().with(("info_move_cta", id)),
+            "Move",
+        );
+        if move_resp.clicked() {
+            close_info_popover(ui.ctx());
+            queue.push(A::OpenMove(vec![id]));
         }
+        trail_right = (move_r.left() - 6.0).max(val_rect.left() + 32.0);
+    }
+
+    let (trail_display, copy_path) = format_location_trail(meta);
+    let max_trail_w = (trail_right - val_rect.left()).max(24.0);
+    let (_, probe_m) = prepare_custom(
+        ui.ctx(),
+        &trail_display,
+        12.5,
+        16.0,
+        Weight::Regular,
+        ds.cs.neutral.text_high(),
+        max_trail_w,
+        1,
+        false,
+        false,
+    );
+    let pill_w = (probe_m.box_rect.width() + 8.0).min(max_trail_w + 4.0);
+    let pill_r = Rect::from_min_max(
+        pos2(val_rect.left() - 4.0, val_rect.top() + 2.0),
+        pos2(val_rect.left() - 4.0 + pill_w, val_rect.bottom() - 2.0),
+    );
+    let resp = ui.interact(pill_r, ui.scope_id().with(("info_loc_trail", id)), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(pill_r, CornerRadius::same(5), ds.cs.neutral.ui_bg_hover());
+    }
+    let (tsh, tm) = prepare_custom(
+        ui.ctx(),
+        &trail_display,
+        12.5,
+        16.0,
+        Weight::Regular,
+        ds.cs.neutral.text_high(),
+        max_trail_w,
+        1,
+        false,
+        false,
+    );
+    paint_on_baseline(ui.painter(), tsh, tm, val_rect.left(), cy + tm.ascender_h * 0.5);
+    ds::show_tooltip(ui.ctx(), ds, &resp, &format!("Copy path · {copy_path}"), None);
+    if resp.clicked() {
+        queue.push(A::CopyText { text: copy_path, toast: "Path copied" });
     }
 }
 
@@ -1670,91 +2040,36 @@ fn paint_overflow_avatar_circle(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_popover_collaborators(
+fn paint_popover_sharing_row(
     ui: &mut Ui, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, inner_w: f32, card_fill: Color32,
     queue: &mut Vec<Action>,
 ) {
-    let row_h = 24.0;
-    let (row, _) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
-    let cy = row.center().y;
-    let el = ds.el();
+    let (_, val_rect) = allocate_kv_row(ui, ds, inner_w, "Sharing");
+    let cy = val_rect.center().y;
 
-    // Right-aligned `Share ›` action button in the effective accent color.
-    let (_, share_m) = prepare_custom(
-        ui.ctx(),
+    let (share_rect, share_resp) = paint_kv_trailing_action(
+        ui,
+        ds,
+        val_rect,
+        ui.scope_id().with(("info_share_cta", id)),
         "Share",
-        13.0,
-        18.0,
-        Weight::Strong,
-        ds.cs.accent().text_low(),
-        80.0,
-        1,
-        false,
-        false,
-    );
-    let chevron_w = 13.0;
-    let share_pad_x = 4.0;
-    let share_w = share_m.box_rect.width() + chevron_w + share_pad_x * 2.0;
-    let share_rect = Rect::from_min_max(
-        pos2(row.right() - share_w + share_pad_x, row.top()),
-        pos2(row.right() + share_pad_x, row.bottom()),
-    );
-    let share_resp =
-        ui.interact(share_rect, ui.scope_id().with(("info_share_cta", id)), Sense::click());
-    if share_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter()
-            .rect_filled(share_rect, CornerRadius::same(5), ds.cs.neutral.ui_bg_hover());
-    }
-    let share_ink = if share_resp.hovered() {
-        ds.cs.accent().text_high()
-    } else {
-        ds.cs.accent().text_low()
-    };
-    let (share_sh, share_m) = prepare_custom(
-        ui.ctx(),
-        "Share",
-        13.0,
-        18.0,
-        Weight::Strong,
-        share_ink,
-        80.0,
-        1,
-        false,
-        false,
-    );
-    paint_on_baseline(
-        ui.painter(),
-        share_sh,
-        share_m,
-        share_rect.left() + share_pad_x,
-        cy + share_m.ascender_h * 0.5,
-    );
-    ds::kit::elements::paint_icon_centered(
-        ui.painter(),
-        pos2(share_rect.right() - share_pad_x - 4.0, cy + 0.5),
-        phosphor::CARET_RIGHT,
-        11.5,
-        el.icon_style,
-        share_ink,
     );
     if share_resp.clicked() {
         close_info_popover(ui.ctx());
         queue.push(A::OpenShare(id));
     }
 
-    // Left side: quiet collaborator circles (max 3 + `+N`) + inline summary.
     let live_names: Vec<&str> = Vec::new();
     let offline_people: Vec<&SharePerson> = meta.people.iter().collect();
     let offline_names: Vec<&str> = offline_people.iter().map(|p| p.username.as_str()).collect();
     let total = offline_names.len();
-    let left_max_x = (share_rect.left() - 8.0).max(row.left() + 40.0);
+    let left_max_x = (share_rect.left() - 6.0).max(val_rect.left() + 36.0);
 
-    let mut text_x = row.left();
+    let mut text_x = val_rect.left();
     if total > 0 {
-        let r = 9.5;
-        let step = r * 1.45;
-        let mut cx = row.left() + r + 1.5;
+        let r = 8.5;
+        let step = r * 1.4;
+        let mut cx = val_rect.left() + r + 1.0;
         for (painted, person) in offline_people.iter().enumerate() {
             if painted >= 3 {
                 break;
@@ -1766,19 +2081,20 @@ fn paint_popover_collaborators(
             paint_overflow_avatar_circle(ui, ds, pos2(cx, cy), r, total - 3, card_fill);
             cx += step;
         }
-        let stack_right = cx - step + r + 1.5;
-        text_x = stack_right + 8.0;
+        let stack_right = cx - step + r + 1.0;
+        text_x = stack_right + 7.0;
     }
 
     let summary = format_collaborator_summary(&live_names, &offline_names);
     let summary_max_w = (left_max_x - text_x).max(20.0);
+    let summary_ink = if total > 0 { ds.cs.neutral.text_high() } else { ds.cs.neutral.text_low() };
     let (sum_sh, sum_m) = prepare_custom(
         ui.ctx(),
         &summary,
-        13.0,
-        18.0,
+        12.5,
+        16.0,
         Weight::Regular,
-        ds.cs.neutral.text_low(),
+        summary_ink,
         summary_max_w,
         1,
         false,
@@ -1787,7 +2103,7 @@ fn paint_popover_collaborators(
     paint_on_baseline(ui.painter(), sum_sh, sum_m, text_x, cy + sum_m.ascender_h * 0.5);
 
     if total > 0 {
-        let left_rect = Rect::from_min_max(row.min, pos2(left_max_x, row.bottom()));
+        let left_rect = Rect::from_min_max(val_rect.min, pos2(left_max_x, val_rect.bottom()));
         let tip_resp = ui.interact(
             left_rect,
             ui.scope_id().with(("info_collab_tip", id)),
@@ -1807,21 +2123,20 @@ fn paint_popover_collaborators(
     }
 }
 
-fn paint_popover_color_swatches(
+fn paint_popover_color_row(
     ui: &mut Ui, ds: &DesktopDs, id: Uuid, meta: &ObjectMeta, inner_w: f32,
     queue: &mut Vec<Action>,
 ) {
-    let row_h = 24.0;
-    let (row, _) = ui.allocate_exact_size(vec2(inner_w, row_h), Sense::hover());
-    let cy = row.center().y;
-    let dot_r = 6.25;
-    let ring_r = 9.0;
-    let pitch = 22.0;
-    let start_x = row.left() + ring_r + 0.5;
+    let (_, val_rect) = allocate_kv_row(ui, ds, inner_w, "Color");
+    let cy = val_rect.center().y;
+    let dot_r = 6.0;
+    let ring_r = 8.5;
+    let pitch = 20.0;
+    let start_x = val_rect.left() + ring_r;
 
     for (i, c) in ds::ALL_FILE_COLORS.into_iter().enumerate() {
         let center = pos2(start_x + i as f32 * pitch, cy);
-        let hit = Rect::from_center_size(center, vec2(21.0, 22.0));
+        let hit = Rect::from_center_size(center, vec2(19.0, 22.0));
         let resp = ui.interact(hit, ui.scope_id().with(("info_color_sw", id, c)), Sense::click());
         let hovered = resp.hovered();
         if hovered {
@@ -1833,20 +2148,18 @@ fn paint_popover_color_swatches(
         let is_inherited =
             meta.explicit_color.is_none() && meta.resolved_color.is_some_and(|r| r.color == c);
 
-        let r = if hovered && !is_explicit && !is_inherited { dot_r + 0.75 } else { dot_r };
+        let r = if hovered && !is_explicit && !is_inherited { dot_r + 0.65 } else { dot_r };
         ui.painter().circle_filled(center, r, col);
 
         if is_explicit {
-            // Solid accent ring for an explicit selection on this item.
             ui.painter()
                 .circle_stroke(center, ring_r, Stroke::new(1.75, col));
         } else if is_inherited {
-            // Subtle halo ring for an inherited color from an ancestor folder.
             ui.painter()
-                .circle_stroke(center, ring_r, Stroke::new(1.4, col.gamma_multiply(0.55)));
+                .circle_stroke(center, ring_r, Stroke::new(1.35, col.gamma_multiply(0.55)));
         } else if hovered {
             ui.painter()
-                .circle_stroke(center, ring_r, Stroke::new(1.25, ds.cs.neutral.border_hover()));
+                .circle_stroke(center, ring_r, Stroke::new(1.2, ds.cs.neutral.border_hover()));
         }
 
         ds::show_tooltip(ui.ctx(), ds, &resp, ds::file_color_name(c), None);
@@ -1855,16 +2168,16 @@ fn paint_popover_color_swatches(
         }
     }
 
-    // Right-aligned provenance / Reset on the same row.
-    let right_left = start_x + (ds::ALL_FILE_COLORS.len() - 1) as f32 * pitch + ring_r + 10.0;
-    let avail_right = (row.right() - right_left).max(40.0);
+    // Right-aligned provenance / Reset on the same 28pt row.
+    let right_left = start_x + (ds::ALL_FILE_COLORS.len() - 1) as f32 * pitch + ring_r + 8.0;
+    let avail_right = (val_rect.right() - right_left).max(36.0);
 
     if meta.explicit_color.is_some() {
         let (_, m) = prepare_custom(
             ui.ctx(),
             "Reset",
-            13.0,
-            18.0,
+            12.0,
+            16.0,
             Weight::Strong,
             ds.cs.accent().text_low(),
             avail_right,
@@ -1875,8 +2188,8 @@ fn paint_popover_color_swatches(
         let pad_x = 4.0;
         let reset_w = m.box_rect.width() + pad_x * 2.0;
         let reset_rect = Rect::from_min_max(
-            pos2(row.right() - reset_w + pad_x, row.top()),
-            pos2(row.right() + pad_x, row.bottom()),
+            pos2(val_rect.right() - reset_w + pad_x, val_rect.top() + 2.0),
+            pos2(val_rect.right() + pad_x, val_rect.bottom() - 2.0),
         );
         let resp =
             ui.interact(reset_rect, ui.scope_id().with(("info_color_reset", id)), Sense::click());
@@ -1893,8 +2206,8 @@ fn paint_popover_color_swatches(
         let (sh, m) = prepare_custom(
             ui.ctx(),
             "Reset",
-            13.0,
-            18.0,
+            12.0,
+            16.0,
             Weight::Strong,
             ink,
             avail_right,
@@ -1922,8 +2235,8 @@ fn paint_popover_color_swatches(
         let (sh, m) = prepare_custom(
             ui.ctx(),
             &label,
-            TextRole::Caption.size(),
-            TextRole::Caption.line_height(),
+            11.5,
+            15.0,
             Weight::Regular,
             ds.cs.neutral.text_low(),
             avail_right,
@@ -1931,10 +2244,10 @@ fn paint_popover_color_swatches(
             false,
             false,
         );
-        let tx = (row.right() - m.box_rect.width()).max(right_left);
+        let tx = (val_rect.right() - m.box_rect.width()).max(right_left);
         paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
         let prov_rect =
-            Rect::from_min_max(pos2(tx, row.top()), pos2(row.right(), row.bottom()));
+            Rect::from_min_max(pos2(tx, val_rect.top()), pos2(val_rect.right(), val_rect.bottom()));
         let resp = ui.interact(
             prov_rect,
             ui.scope_id().with(("info_color_prov", id)),
@@ -1945,8 +2258,8 @@ fn paint_popover_color_swatches(
         let (sh, m) = prepare_custom(
             ui.ctx(),
             "Default",
-            TextRole::Caption.size(),
-            TextRole::Caption.line_height(),
+            11.5,
+            15.0,
             Weight::Regular,
             ds.cs.muted_text,
             avail_right,
@@ -1954,161 +2267,55 @@ fn paint_popover_color_swatches(
             false,
             false,
         );
-        let tx = (row.right() - m.box_rect.width()).max(right_left);
+        let tx = (val_rect.right() - m.box_rect.width()).max(right_left);
         paint_on_baseline(ui.painter(), sh, m, tx, cy + m.ascender_h * 0.5);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_popover_hero_metrics(
-    ui: &mut Ui, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, stats: Option<&InfoStats>,
-    inner_w: f32, queue: &mut Vec<Action>,
+fn paint_popover_updated_row(
+    ui: &mut Ui, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, inner_w: f32,
 ) {
-    let metrics_h = 44.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(inner_w, metrics_h), Sense::hover());
-    let mid_x = rect.left() + inner_w * 0.5;
-
-    // Thin 1px vertical hairline separating the two columns (zero card borders).
-    ui.painter().vline(
-        mid_x,
-        (rect.top() + 2.0)..=(rect.bottom() - 2.0),
-        Stroke::new(STROKE_HAIRLINE, ds.cs.neutral.border_subtle()),
-    );
-
-    // ── Left column ──
-    let left_w = (mid_x - rect.left() - 10.0).max(40.0);
-    let (left_val, left_lbl): (String, String) = if meta.is_folder {
-        (
-            format_count(meta.direct_items),
-            if meta.direct_items == 1 { "item".into() } else { "items".into() },
-        )
-    } else {
-        match stats {
-            Some(InfoStats::Document { left: DocLeftStat::Words(n), .. }) => (
-                format_count(*n),
-                if *n == 1 { "word".into() } else { "words".into() },
-            ),
-            Some(InfoStats::Document { left: DocLeftStat::Kind { value, label }, .. }) => {
-                (value.clone(), label.clone())
-            }
-            _ => ("—".into(), default_doc_left_label(&meta.name).into()),
-        }
-    };
-    let left_num_size = if left_val.len() > 8 { 16.0 } else { 20.0 };
-    let (lnum_sh, lnum_m) = prepare_custom(
+    let (_, val_rect) = allocate_kv_row(ui, ds, inner_w, "Updated");
+    let cy = val_rect.center().y;
+    let value = format_updated_row_value(&meta.updated_relative, &meta.last_modified_by);
+    let (sh, m) = prepare_custom(
         ui.ctx(),
-        &left_val,
-        left_num_size,
-        24.0,
-        Weight::Strong,
-        ds.cs.neutral.text_high(),
-        left_w,
-        1,
-        false,
-        false,
-    );
-    paint_on_baseline(
-        ui.painter(),
-        lnum_sh,
-        lnum_m,
-        rect.left(),
-        rect.top() + lnum_m.first_baseline_offset,
-    );
-
-    let (llbl_sh, llbl_m) = prepare_custom(
-        ui.ctx(),
-        &left_lbl,
-        13.0,
-        18.0,
+        &value,
+        12.5,
+        16.0,
         Weight::Regular,
-        ds.cs.neutral.text_low(),
-        left_w,
-        1,
-        false,
-        false,
-    );
-    paint_on_baseline(
-        ui.painter(),
-        llbl_sh,
-        llbl_m,
-        rect.left(),
-        rect.top() + 26.0 + llbl_m.first_baseline_offset,
-    );
-
-    // ── Right column (size / descendant summary) ──
-    let rx = mid_x + 14.0;
-    let right_text_w = (rect.right() - rx).max(40.0);
-
-    let (right_val, right_lbl) = if meta.is_folder {
-        match stats {
-            Some(InfoStats::Folder { total_docs, total_bytes }) => (
-                format_bytes(*total_bytes),
-                if *total_docs == 1 { "1 file".to_string() } else { format!("{total_docs} files") },
-            ),
-            _ => ("—".into(), "total size".to_string()),
-        }
-    } else {
-        let sz = match stats {
-            Some(InfoStats::Document { size_bytes, .. }) => *size_bytes,
-            _ => meta.size_bytes,
-        };
-        (format_bytes(sz), "on disk".to_string())
-    };
-
-    let (rnum_sh, rnum_m) = prepare_custom(
-        ui.ctx(),
-        &right_val,
-        20.0,
-        24.0,
-        Weight::Strong,
         ds.cs.neutral.text_high(),
-        right_text_w,
+        val_rect.width(),
         1,
         false,
         false,
     );
-    paint_on_baseline(
-        ui.painter(),
-        rnum_sh,
-        rnum_m,
-        rx,
-        rect.top() + rnum_m.first_baseline_offset,
-    );
-
-    let (rlbl_sh, rlbl_m) = prepare_custom(
-        ui.ctx(),
-        &right_lbl,
-        13.0,
-        18.0,
-        Weight::Regular,
-        ds.cs.neutral.text_low(),
-        right_text_w,
-        1,
-        false,
-        false,
-    );
-    let rlbl_baseline = rect.top() + 26.0 + rlbl_m.first_baseline_offset;
-    paint_on_baseline(ui.painter(), rlbl_sh, rlbl_m, rx, rlbl_baseline);
-    let _ = (id, queue);
-
-    // Quiet `Updated <relative_time>` footer line directly beneath.
-    if !meta.updated_relative.is_empty() {
-        ui.add_space(10.0);
-        let updated_line = format!("Updated {}", meta.updated_relative);
-        let (ush, um) = prepare_custom(
-            ui.ctx(),
-            &updated_line,
-            TextRole::Caption.size(),
-            TextRole::Caption.line_height(),
-            Weight::Regular,
-            ds.cs.muted_text,
-            inner_w,
-            1,
-            false,
-            false,
+    paint_on_baseline(ui.painter(), sh, m, val_rect.left(), cy + m.ascender_h * 0.5);
+    if let Some(exact) = format_exact_local_timestamp(meta.last_modified_ms) {
+        let resp = ui.interact(
+            val_rect,
+            ui.scope_id().with(("info_updated_tip", id)),
+            Sense::hover(),
         );
-        let (ur, _) = ui.allocate_exact_size(vec2(inner_w, 18.0), Sense::hover());
-        paint_on_baseline(ui.painter(), ush, um, ur.left(), ur.center().y + um.ascender_h * 0.5);
+        ds::show_tooltip(ui.ctx(), ds, &resp, &exact, None);
+    }
+}
+
+fn paint_popover_attachments_row(
+    ui: &mut Ui, ds: &DesktopDs, id: Uuid, count: usize, inner_w: f32, queue: &mut Vec<Action>,
+) {
+    let (_, val_rect) = allocate_kv_row(ui, ds, inner_w, "Attachments");
+    let label = if count == 1 { "1 file".to_string() } else { format!("{count} files") };
+    let (_, resp) = paint_kv_trailing_action(
+        ui,
+        ds,
+        val_rect,
+        ui.scope_id().with(("info_attachments_cta", id)),
+        &label,
+    );
+    if resp.clicked() {
+        close_info_popover(ui.ctx());
+        queue.push(A::ToggleAttachmentsPopover(id));
     }
 }
 
@@ -2125,12 +2332,17 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             is_root: false,
             in_files: false,
             is_markdown: false,
+            is_thread: false,
             is_archived: false,
             is_archive_hub: false,
             archived_ancestor: None,
             pinned: false,
             updated_relative: String::new(),
+            last_modified_ms: 0,
+            last_modified_by: String::new(),
             direct_items: 0,
+            direct_subfolders: 0,
+            attachment_count: 0,
             size_bytes: 0,
             people: Vec::new(),
             crumbs: vec![
@@ -2162,12 +2374,17 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             is_root: false,
             in_files: false,
             is_markdown: false,
+            is_thread: false,
             is_archived: false,
             is_archive_hub: false,
             archived_ancestor: None,
             pinned: false,
             updated_relative: String::new(),
+            last_modified_ms: 0,
+            last_modified_by: String::new(),
             direct_items: 0,
+            direct_subfolders: 0,
+            attachment_count: 0,
             size_bytes: 0,
             people: Vec::new(),
             crumbs: vec![
@@ -2199,12 +2416,17 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             is_root: false,
             in_files: false,
             is_markdown: false,
+            is_thread: false,
             is_archived: true,
             is_archive_hub: true,
             archived_ancestor: None,
             pinned: false,
             updated_relative: String::new(),
+            last_modified_ms: 0,
+            last_modified_by: String::new(),
             direct_items: 0,
+            direct_subfolders: 0,
+            attachment_count: 0,
             size_bytes: 0,
             people: Vec::new(),
             crumbs: vec![CrumbSeg {
@@ -2247,11 +2469,13 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 String::new()
             };
             let local_att = &app.settings.local_attachment_folders;
-            let direct_items = files
+            let visible_children: Vec<_> = files
                 .children(f.id)
                 .into_iter()
                 .filter(|c| !crate::shell::ws_compat::is_attachment_hidden(&files, local_att, c.id))
-                .count();
+                .collect();
+            let direct_items = visible_children.len();
+            let direct_subfolders = visible_children.iter().filter(|c| c.is_folder()).count();
             Some(ObjectMeta {
                 id: Some(f.id),
                 name: f.name.clone(),
@@ -2259,12 +2483,17 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 is_root: false,
                 in_files: false,
                 is_markdown: false,
+                is_thread: false,
                 is_archived: true,
                 is_archive_hub: false,
                 archived_ancestor: anc,
                 pinned: false,
                 updated_relative,
+                last_modified_ms: f.last_modified as i64,
+                last_modified_by: f.last_modified_by.clone(),
                 direct_items,
+                direct_subfolders,
+                attachment_count: 0,
                 size_bytes: f.size_bytes,
                 people: Vec::new(),
                 crumbs,
@@ -2278,7 +2507,9 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             let is_root = f.is_root();
             let is_folder = f.is_folder();
             let in_files = is_root || files.ancestors(id).last() == Some(&root_id);
-            let is_markdown = !is_folder && DocType::from_name(&f.name) == DocType::Markdown;
+            let doc_type = DocType::from_name(&f.name);
+            let is_markdown = !is_folder && doc_type == DocType::Markdown;
+            let is_thread = !is_folder && doc_type == DocType::Thread;
             let is_archived = app.is_effectively_archived(&*files, id);
             let archived_ancestor = app
                 .archived_ancestor(&*files, id)
@@ -2407,8 +2638,8 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
             }
 
             let local_att = &app.settings.local_attachment_folders;
-            let direct_items = if is_folder {
-                files
+            let (direct_items, direct_subfolders) = if is_folder {
+                let children: Vec<_> = files
                     .children(id)
                     .into_iter()
                     .filter(|c| {
@@ -2417,7 +2648,20 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                             && !app.is_archived_file(c)
                             && !crate::shell::ws_compat::is_attachment_hidden(&files, local_att, c.id)
                     })
-                    .count()
+                    .collect();
+                (children.len(), children.iter().filter(|c| c.is_folder()).count())
+            } else {
+                (0, 0)
+            };
+            let attachment_count = if !is_folder && !is_root {
+                crate::components::domain::attachments::attachment_count_for_doc_in(
+                    &files,
+                    local_att,
+                    &app.settings.local_archived,
+                    &app.attachments_cache,
+                    id,
+                    is_thread,
+                )
             } else {
                 0
             };
@@ -2436,12 +2680,17 @@ fn resolve_meta(app: &ShellApp, target: ObjectBarTarget) -> Option<ObjectMeta> {
                 is_root,
                 in_files,
                 is_markdown,
+                is_thread,
                 is_archived,
                 is_archive_hub: false,
                 archived_ancestor,
                 pinned,
                 updated_relative,
+                last_modified_ms: f.last_modified as i64,
+                last_modified_by: f.last_modified_by.clone(),
                 direct_items,
+                direct_subfolders,
+                attachment_count,
                 size_bytes: f.size_bytes,
                 people,
                 crumbs,
@@ -2744,19 +2993,148 @@ mod tests {
     }
 
     #[test]
-    fn doc_left_stat_counts_words_and_classifies_binary_types() {
+    fn doc_info_stats_computes_reading_time_counts_and_zero_duplicate_bytes() {
+        let md = b"# Keys\n\nRotate every quarter.\n\nSecond paragraph here.\n";
+        let stats = compute_doc_info_stats("prod-keys.md", md);
         assert_eq!(
-            compute_doc_left_stat("prod-keys.md", b"# Keys\n\nRotate every quarter.\n"),
-            DocLeftStat::Words(5)
+            stats,
+            DocInfoStats::Text {
+                words: 8,
+                reading_mins: 1,
+                chars: md.len(),
+                lines: 5,
+                paragraphs: 3,
+                size_bytes: md.len() as u64,
+            }
+        );
+
+        // 401 words -> ((401 + 199) / 200).max(1) == 3 min read.
+        let long_md = vec!["word"; 401].join(" ");
+        match compute_doc_info_stats("essay.md", long_md.as_bytes()) {
+            DocInfoStats::Text { words, reading_mins, .. } => {
+                assert_eq!(words, 401);
+                assert_eq!(reading_mins, 3);
+            }
+            other => panic!("expected Text stats, got {other:?}"),
+        }
+
+        // Binary / non-text types report 2-up kind + size with ZERO duplicate byte count.
+        assert_eq!(
+            compute_doc_info_stats("diagram.svg", b"<svg></svg>"),
+            DocInfoStats::Other { kind: "Drawing".into(), size_bytes: 11 }
         );
         assert_eq!(
-            compute_doc_left_stat("diagram.svg", b"<svg></svg>"),
-            DocLeftStat::Kind { value: "Drawing".into(), label: "11 B".into() }
+            compute_doc_info_stats("spec.pdf", b"%PDF-1.7"),
+            DocInfoStats::Other { kind: "PDF".into(), size_bytes: 8 }
         );
         assert_eq!(
-            compute_doc_left_stat("spec.pdf", b"%PDF-1.7"),
-            DocLeftStat::Kind { value: "PDF".into(), label: "8 B".into() }
+            compute_doc_info_stats("sync.thread", b"{}"),
+            DocInfoStats::Other { kind: "Thread".into(), size_bytes: 2 }
         );
+
+        // PNG image reports pixel dimensions, format, and size.
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::new(32, 16);
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        assert_eq!(
+            compute_doc_info_stats("shot.png", &png_bytes),
+            DocInfoStats::Image {
+                dims: Some((32, 16)),
+                format: "PNG".into(),
+                size_bytes: png_bytes.len() as u64,
+            }
+        );
+    }
+
+    #[test]
+    fn tonal_stat_bar_cells_have_expected_arity_and_no_duplicate_bytes() {
+        let mk_meta = |name: &str, is_folder: bool| ObjectMeta {
+            id: Some(Uuid::new_v4()),
+            name: name.into(),
+            is_folder,
+            is_root: false,
+            in_files: true,
+            is_markdown: name.ends_with(".md"),
+            is_thread: name.ends_with(".thread"),
+            is_archived: false,
+            is_archive_hub: false,
+            archived_ancestor: None,
+            pinned: false,
+            updated_relative: "4d ago".into(),
+            last_modified_ms: 1_760_000_000_000,
+            last_modified_by: "travis".into(),
+            direct_items: 14,
+            direct_subfolders: 3,
+            attachment_count: 0,
+            size_bytes: 14_540,
+            people: Vec::new(),
+            crumbs: Vec::new(),
+            explicit_color: None,
+            resolved_color: None,
+            color_source_name: None,
+        };
+
+        // Markdown -> 3-up + exact chars/lines/paragraphs tooltip.
+        let (md_cells, md_tip) = build_stat_cells(
+            &mk_meta("roadmap.md", false),
+            Some(&InfoStats::Document(DocInfoStats::Text {
+                words: 1240,
+                reading_mins: 7,
+                chars: 7400,
+                lines: 90,
+                paragraphs: 22,
+                size_bytes: 8600,
+            })),
+        );
+        assert_eq!(md_cells.len(), 3);
+        assert_eq!(md_cells[0].value, "1,240");
+        assert_eq!(md_cells[0].label, "words");
+        assert_eq!(md_cells[1].value, "7 min");
+        assert_eq!(md_cells[1].label, "read");
+        assert_eq!(md_cells[2].label, "size");
+        assert!(md_tip.as_deref().unwrap().contains("7,400 chars"));
+        assert!(md_tip.as_deref().unwrap().contains("90 lines"));
+        assert!(md_tip.as_deref().unwrap().contains("22 paragraphs"));
+
+        // PDF -> 2-up (kind | size) with zero duplicate byte string.
+        let (pdf_cells, _) = build_stat_cells(
+            &mk_meta("spec.pdf", false),
+            Some(&InfoStats::Document(DocInfoStats::Other {
+                kind: "PDF".into(),
+                size_bytes: 14_540,
+            })),
+        );
+        assert_eq!(pdf_cells.len(), 2);
+        assert_eq!(pdf_cells[0].value, "PDF");
+        assert_eq!(pdf_cells[0].label, "kind");
+        assert_eq!(pdf_cells[1].label, "size");
+        assert!(!pdf_cells[0].label.contains("KB") && !pdf_cells[0].label.contains("B"));
+
+        // Folder -> 3-up (items | subfolders | total).
+        let (dir_cells, _) = build_stat_cells(
+            &mk_meta("Engineering", true),
+            Some(&InfoStats::Folder {
+                total_docs: 11,
+                total_subfolders: 3,
+                total_bytes: 2_516_582,
+            }),
+        );
+        assert_eq!(dir_cells.len(), 3);
+        assert_eq!(dir_cells[0].value, "14");
+        assert_eq!(dir_cells[0].label, "items");
+        assert_eq!(dir_cells[1].value, "3");
+        assert_eq!(dir_cells[1].label, "subfolders");
+        assert_eq!(dir_cells[2].label, "total");
+
+        // Kind + privacy subtitle and Updated row formatting.
+        assert_eq!(format_kind_privacy_subtitle("note.md", false, false, false), "Markdown · Private");
+        assert_eq!(format_kind_privacy_subtitle("hero.png", false, false, true), "PNG Image · Shared");
+        assert_eq!(format_kind_privacy_subtitle("Docs", true, false, false), "Folder · Private");
+        assert_eq!(format_updated_row_value("4d ago", "travis"), "4d ago · travis");
+        assert_eq!(format_updated_row_value("4d ago", ""), "4d ago");
+        assert!(format_exact_local_timestamp(1_760_000_000_000).is_some());
     }
 
     #[test]

@@ -110,6 +110,7 @@ pub fn show(
         app.modal.is_some()
             || app.command_palette.open
             || app.inline_rename_active()
+            || app.folder_view.lightbox_file.is_some()
             || ds::is_any_popup_open(ctx)
     };
     let should_withhold_workspace_keys =

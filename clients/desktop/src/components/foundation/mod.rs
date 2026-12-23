@@ -24,6 +24,10 @@ pub mod phosphor {
     pub const ARCHIVE: &str = "\u{e00c}";
     /// Plus glyph (`ph-plus`).
     pub const PLUS: &str = "\u{e3d4}";
+    /// Simple link glyph (`ph-link-simple`, Phosphor 2.1 IcoMoon PUA).
+    pub const LINK_SIMPLE: &str = "\u{e2e6}";
+    /// Eye / Quick-Look glyph (`ph-eye`, Phosphor 2.1 IcoMoon PUA).
+    pub const EYE: &str = "\u{e220}";
 }
 
 pub use style::{

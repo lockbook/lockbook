@@ -483,6 +483,11 @@ pub enum Action {
     ExportPdf(Uuid),
     /// Copy a place's link to the OS clipboard, a file's as its external URL.
     CopyLink(workspace_rs::tab::Place),
+    /// Copy arbitrary text to the OS clipboard with a confirmation toast.
+    CopyText {
+        text: String,
+        toast: &'static str,
+    },
     /// Show the Files pane with the file selected and scrolled into view.
     RevealInFiles(Uuid),
     Import,
@@ -650,6 +655,16 @@ pub enum Action {
     },
     /// Toggle the `AT1` Attachments popover for `doc_id`.
     ToggleAttachmentsPopover(Uuid),
+    /// Import selected local artifacts referenced by a `.thread` document off-thread.
+    ImportThreadArtifacts {
+        doc_id: Uuid,
+        candidates: Vec<lb_thread::ArtifactCandidate>,
+    },
+    /// Toggle automatic capture of inline local image embeds for a `.thread` document.
+    SetThreadAutoAttachEmbeds {
+        doc_id: Uuid,
+        enabled: bool,
+    },
     SaveAll,
 }
 
@@ -753,6 +768,7 @@ impl Action {
             Self::Export(_) => "Export",
             Self::ExportPdf(_) => "ExportPdf",
             Self::CopyLink(_) => "CopyLink",
+            Self::CopyText { .. } => "CopyText",
             Self::RevealInFiles(_) => "RevealInFiles",
             Self::Import => "Import",
             Self::ImportPaths { .. } => "ImportPaths",
@@ -834,6 +850,8 @@ impl Action {
             Self::RestoreAttachments { .. } => "RestoreAttachments",
             Self::FinalizeDeletedAttachments { .. } => "FinalizeDeletedAttachments",
             Self::ToggleAttachmentsPopover(_) => "ToggleAttachmentsPopover",
+            Self::ImportThreadArtifacts { .. } => "ImportThreadArtifacts",
+            Self::SetThreadAutoAttachEmbeds { .. } => "SetThreadAutoAttachEmbeds",
             Self::SaveAll => "SaveAll",
         }
     }
