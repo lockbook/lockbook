@@ -506,6 +506,7 @@ pub fn show_above_cascade<T: Clone>(
         .pivot(egui::Align2::LEFT_BOTTOM)
         .constrain_to(bounds)
         .default_size(vec2(0.0, 0.0))
+        .fade_in(false)
         .sense(Sense::hover())
         .show(ctx, |ui| {
             menu_frame(t).fill(background).show(ui, |ui| {
@@ -696,6 +697,7 @@ pub fn show_above_cascade<T: Clone>(
                     .pivot(pivot)
                     .constrain_to(screen)
                     .default_size(vec2(0.0, 0.0))
+                    .fade_in(false)
                     .sense(Sense::hover())
                     .show(ctx, |ui| {
                         menu_frame(t).fill(background).show(ui, |ui| {
@@ -882,6 +884,7 @@ fn show_open<T: Clone>(
         .pivot(if above { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP })
         .constrain_to(bounds)
         .default_size(vec2(0.0, 0.0))
+        .fade_in(false)
         .sense(Sense::hover())
         .show(ctx, |ui| {
             menu_frame(t).fill(background).show(ui, |ui| {

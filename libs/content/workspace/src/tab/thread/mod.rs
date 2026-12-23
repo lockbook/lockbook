@@ -1552,11 +1552,12 @@ impl Thread {
         Some(&mut self.composer)
     }
 
+    pub fn has_modal(&self) -> bool {
+        self.artifact_modal.is_some() || self.reviewing.is_some()
+    }
+
     pub fn will_consume_touch(&self, pos: Pos2) -> bool {
-        self.touch_menu.is_some()
-            || self.reviewing.is_some()
-            || self.artifact_modal.is_some()
-            || !self.text_rect.contains(pos)
+        self.touch_menu.is_some() || self.has_modal() || !self.text_rect.contains(pos)
     }
 
     /// Whose the thread's session is.

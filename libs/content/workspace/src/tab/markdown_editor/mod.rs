@@ -2223,14 +2223,21 @@ impl Editor {
         }
 
         // focus editor when first shown or when nothing else has focus — not
-        // while the menu covers it: egui re-drops the unshown editor's focus,
-        // and the flip-flop repaint-loops and flickers the menu (#4896)
-        let grabs = !self.embedded && (!self.initialized || ui.memory(|m| m.focused().is_none()));
-        if editor_shown && grabs {
-            self.focus(ui.ctx());
-        }
-        if self.focused(ui.ctx()) {
-            self.focus_lock(ui.ctx());
+        // while the menu covers it or the UI is disabled behind a modal: egui
+        // re-drops the unshown editor's focus, and a disabled background
+        // editor must not hold focus or trap Tab with a focus-lock filter (#4896)
+        if ui.is_enabled() {
+            let grabs =
+                !self.embedded && (!self.initialized || ui.memory(|m| m.focused().is_none()));
+            if editor_shown && grabs {
+                self.focus(ui.ctx());
+            }
+            if self.focused(ui.ctx()) {
+                self.focus_lock(ui.ctx());
+            }
+        } else if self.focused(ui.ctx()) {
+            let id = self.id();
+            ui.memory_mut(|m| m.surrender_focus(id));
         }
 
         self.initialized = true;

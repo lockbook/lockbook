@@ -369,6 +369,9 @@ impl Workspace {
     }
 
     fn process_keys(&mut self) {
+        if self.has_modal_open() {
+            return;
+        }
         const APPLE: bool = cfg!(target_vendor = "apple");
         const COMMAND: Modifiers = Modifiers::COMMAND;
         const CTRL: Modifiers = Modifiers::CTRL;
@@ -815,8 +818,9 @@ pub(crate) fn link_sheet_modal(
         .fade_in(false)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            let dim_alpha = if t.dark() { 72 } else { 40 };
             ui.painter()
-                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(40));
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(dim_alpha));
             let on_sheet = || {
                 ui.ctx()
                     .pointer_interact_pos()
@@ -829,9 +833,14 @@ pub(crate) fn link_sheet_modal(
     let title = if sheet.open.is_some() { "Open this link?" } else { "This link can't open" };
     let mut lines = sheet.message.lines();
     let why = lines.next().unwrap_or_default();
+    let outer_w = width + pad * 2.0;
+    let card_x = (screen.center().x - outer_w * 0.5).max(screen.left() + pad);
+    let card_y = (screen.top() + (screen.height() * 0.24).clamp(48.0, 180.0))
+        .min((screen.bottom() - 200.0).max(screen.top() + pad));
     egui::Area::new(layer.id)
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_pos(egui::pos2(card_x, card_y))
+        .fade_in(false)
         .show(ctx, |ui| {
             crate::style::plate_content_shadow(
                 ui,
@@ -1012,9 +1021,13 @@ fn local_file_sheet_modal(
         t.neutral_bg()
     };
 
+    let outer_w = width + pad * 2.0;
+    let card_x = (screen.center().x - outer_w * 0.5).max(screen.left() + pad);
+    let card_y = (screen.top() + (screen.height() * 0.24).clamp(48.0, 180.0))
+        .min((screen.bottom() - 220.0).max(screen.top() + pad));
     egui::Area::new(layer.id)
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_pos(egui::pos2(card_x, card_y))
         .fade_in(false)
         .show(ctx, |ui| {
             let plate_resp = crate::style::plate_content_shadow(
@@ -1169,4 +1182,90 @@ fn local_file_sheet_modal(
 
     let acted = action != LocalFileSheetAction::None;
     (action, acted || cancel || dismissed)
+}
+
+#[cfg(test)]
+mod modal_tests {
+    use super::*;
+    use crate::resolvers::{LocalFileSheet, LocalFileTarget};
+    use crate::tab::LinkSheet;
+    use crate::theme::palette_v2::{Mode, Theme};
+
+    fn test_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::register_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        ctx.set_lb_theme(Theme::default(Mode::Dark));
+        crate::register_font_system(&ctx);
+        ctx
+    }
+
+    #[test]
+    fn link_and_local_file_sheets_have_zero_frame1_jump() {
+        let ctx = test_ctx();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let link_sheet = LinkSheet {
+            shown: "/docs/guide.md".into(),
+            message: "Links in shared notes confirm before opening.\nCheck the path.".into(),
+            open: Some((Uuid::new_v4(), false)),
+            heading: None,
+        };
+        let link_id = egui::Id::unique("link_sheet");
+        let mut link_rects = Vec::new();
+        for _ in 0..2 {
+            let mut full = ctx.run_pass(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ctx| {
+                    let _ = link_sheet_modal(ctx, &link_sheet, (false, false));
+                },
+            );
+            full.textures_delta.clear();
+            link_rects.push(
+                ctx.memory(|m| m.area_rect(link_id))
+                    .expect("link_sheet area rect recorded"),
+            );
+        }
+        assert_eq!(
+            link_rects[0].min, link_rects[1].min,
+            "link_sheet must not jump between frame 1 and frame 2: {:?}",
+            link_rects
+        );
+
+        let local_sheet = LocalFileSheet {
+            target: LocalFileTarget {
+                host_path: "/Users/dev/project/src/lib.rs".into(),
+                display_path: "src/lib.rs".into(),
+                rel_path: Some("src/lib.rs".into()),
+                line_range: None,
+                is_host_here: true,
+                host_device: Some("macbook".into()),
+                github_url: None,
+                repo_root: None,
+                is_dir: false,
+                require_confirmation: true,
+            },
+            missing_on_host: false,
+        };
+        let local_id = egui::Id::unique("local_file_sheet");
+        let mut local_rects = Vec::new();
+        for _ in 0..2 {
+            let mut full = ctx.run_pass(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ctx| {
+                    let _ = local_file_sheet_modal(ctx, &local_sheet, (false, false));
+                },
+            );
+            full.textures_delta.clear();
+            local_rects.push(
+                ctx.memory(|m| m.area_rect(local_id))
+                    .expect("local_file_sheet area rect recorded"),
+            );
+        }
+        assert_eq!(
+            local_rects[0].min, local_rects[1].min,
+            "local_file_sheet must not jump between frame 1 and frame 2: {:?}",
+            local_rects
+        );
+    }
 }

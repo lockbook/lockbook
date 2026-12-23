@@ -3293,3 +3293,73 @@ fn only_an_editable_markdown_note_offers_a_placeholder() {
     ws.enter_frame();
     assert!(!offered(&ws));
 }
+
+/// When the host disables the editor panel behind a modal (`!ui.is_enabled()`),
+/// the background editor must neither steal focus nor install a focus-lock
+/// filter that traps Tab away from modal controls.
+#[test]
+fn disabled_background_editor_does_not_steal_focus_or_trap_tab() {
+    use super::harness::key_press;
+    use crate::tab::markdown_editor::Editor;
+
+    let mut ws = TestEditor::new("hello world");
+    let ctx = ws.editor.edit.renderer.ctx.clone();
+    let editor_id = ws.editor.id();
+    let modal_btn_a = egui::Id::unique("modal_btn_a");
+    let modal_btn_b = egui::Id::unique("modal_btn_b");
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+
+    // Focus the editor normally first, then surrender focus as a modal opens.
+    ws.enter_frame();
+    assert!(ws.has_focus(editor_id));
+    ctx.memory_mut(|m| m.surrender_focus(editor_id));
+
+    // Render the editor disabled behind a modal with two focusable controls.
+    let run_disabled_frame = |editor: &mut Editor, events: Vec<egui::Event>| {
+        let mut full = ctx.run_pass(
+            egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.add_enabled_ui(false, |ui| {
+                            editor.show(ui);
+                        });
+                    });
+                });
+                egui::Area::new(egui::Id::unique("test_modal"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(egui::pos2(100.0, 100.0))
+                    .fade_in(false)
+                    .show(ctx, |ui| {
+                        let _ = ui.interact(
+                            egui::Rect::from_min_size(egui::pos2(120.0, 120.0), egui::vec2(80.0, 28.0)),
+                            modal_btn_a,
+                            egui::Sense::click(),
+                        );
+                        let _ = ui.interact(
+                            egui::Rect::from_min_size(egui::pos2(220.0, 120.0), egui::vec2(80.0, 28.0)),
+                            modal_btn_b,
+                            egui::Sense::click(),
+                        );
+                    });
+            },
+        );
+        full.textures_delta.clear();
+    };
+
+    run_disabled_frame(&mut ws.editor, vec![]);
+    assert!(
+        !ctx.memory(|m| m.has_focus(editor_id)),
+        "disabled background editor must not steal focus"
+    );
+
+    // Even if editor still held focus when disabled, it must not install a
+    // focus-lock filter that traps Tab away from modal controls.
+    ctx.memory_mut(|m| m.request_focus(editor_id));
+    run_disabled_frame(&mut ws.editor, vec![]);
+    run_disabled_frame(&mut ws.editor, key_press(egui::Key::Tab, egui::Modifiers::NONE));
+    assert!(
+        !ctx.memory(|m| m.has_focus(editor_id)),
+        "Tab must advance focus out of a disabled background editor instead of being trapped"
+    );
+}

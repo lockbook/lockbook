@@ -270,6 +270,7 @@ fn show_table_picker(
             anchor.left_bottom() + Vec2::new(0.0, 4.0)
         })
         .constrain(true)
+        .fade_in(false)
         .show(ui.ctx(), |ui| {
             crate::style::chrome::canvas_overlay_frame(t, padding).show(ui, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(grid_size, egui::Sense::click());

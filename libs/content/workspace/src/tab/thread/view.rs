@@ -358,8 +358,15 @@ impl Thread {
                 }
             }
         }
-        let modal_open = self.reviewing.is_some() || self.artifact_modal.is_some();
-        if !self.embedded && !elsewhere && !modal_open && !settings_open {
+        let modal_open = self.has_modal();
+        if modal_open || !ui.is_enabled() {
+            ui.memory_mut(|m| {
+                if m.has_focus(composer_id) {
+                    m.surrender_focus(composer_id);
+                }
+            });
+        }
+        if ui.is_enabled() && !self.embedded && !elsewhere && !modal_open && !settings_open {
             if !self.initialized || ui.memory(|m| m.focused().is_none()) {
                 ui.memory_mut(|m| m.request_focus(composer_id));
             }
@@ -1547,7 +1554,7 @@ impl Thread {
             let inner_w = (card_w - 2.0 * pad).max(160.0);
             let modal_layer =
                 egui::LayerId::new(Order::Foreground, self.salt.with(("thread_review", key)));
-            let mut dismissed = ctx.input(|i| i.key_pressed(Key::Escape));
+            let mut dismissed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
 
             egui::Area::new(self.salt.with(("thread_review_dim", key)))
                 .order(Order::Middle)
@@ -1671,6 +1678,7 @@ impl Thread {
                 });
             if answer.is_some() || dismissed {
                 self.reviewing = None;
+                ui.memory_mut(|m| m.request_focus(self.salt.with("thread_composer")));
             }
         }
         answer
@@ -3457,7 +3465,7 @@ impl Thread {
             });
 
         let panel_rect = area.response.rect;
-        let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+        let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let click_outside = !just_opened
             && (backdrop.clicked()
                 || (ctx.input(|i| i.pointer.primary_clicked())
@@ -3545,7 +3553,8 @@ impl Thread {
             Some(ArtifactModal { state: ArtifactModalState::Importing(_) })
         );
         let mut close = false;
-        let mut dismissed = !is_importing && ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut dismissed =
+            !is_importing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut import_list: Option<Vec<lb_thread::ArtifactCandidate>> = None;
 
         egui::Area::new(self.salt.with("thread_import_artifacts_dim"))
@@ -3914,6 +3923,7 @@ impl Thread {
             self.start_artifact_import(selected);
         } else if close || (dismissed && !is_importing) {
             self.artifact_modal = None;
+            ui.memory_mut(|m| m.request_focus(self.salt.with("thread_composer")));
         }
     }
 }

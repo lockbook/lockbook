@@ -19,14 +19,21 @@ use super::typography::TypeRole;
 const SHEET_PAD: Space = Space::Md;
 /// Gap around the footer hairline.
 const FOOTER_GAP: Space = Space::Sm;
-/// Dim scrim alpha over the shell.
-const DIM_ALPHA: u8 = 40;
+/// Dim scrim alpha over the shell (light / dark).
+const DIM_ALPHA_LIGHT: u8 = 40;
+const DIM_ALPHA_DARK: u8 = 72;
 
 /// Full-window scrim. Returns `true` if the user clicked the dim **outside**
 /// `sheet_layer` (dismiss). Draw the sheet as a **sibling** Foreground area —
 /// never nested inside this Area.
 pub fn sheet_dim(ctx: &egui::Context, dim_id: Id, sheet_layer: egui::LayerId) -> bool {
     let screen = ctx.content_rect();
+    let dark = ctx.memory(|m| {
+        m.data
+            .get_temp::<Theme>(Id::unique("theme"))
+            .is_some_and(|t| t.dark())
+    });
+    let dim_alpha = if dark { DIM_ALPHA_DARK } else { DIM_ALPHA_LIGHT };
     let mut outside = false;
     Area::new(dim_id)
         .order(egui::Order::Middle)
@@ -37,7 +44,7 @@ pub fn sheet_dim(ctx: &egui::Context, dim_id: Id, sheet_layer: egui::LayerId) ->
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(DIM_ALPHA));
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(dim_alpha));
             if resp.clicked() {
                 let on_sheet = ctx
                     .pointer_interact_pos()

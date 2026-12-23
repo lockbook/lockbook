@@ -1472,8 +1472,9 @@ impl MdEdit {
             self.moved_after_paint |= self.scroll_area.stored_offset() != before;
         }
 
-        // lock focus filter so arrow keys / tab / shift+enter keep reaching us
-        if focused {
+        // lock focus filter so arrow keys / tab / shift+enter keep reaching us,
+        // unless disabled behind a modal where Tab must reach the modal controls
+        if focused && ui.is_enabled() {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     id,

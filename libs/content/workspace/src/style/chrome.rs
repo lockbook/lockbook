@@ -178,11 +178,15 @@ pub fn pin_shadow(t: &Theme) -> Shadow {
 /// [`paint_plate`] / [`plate_content`] (Outside stroke).
 pub fn canvas_overlay_frame(t: &Theme, inner_pad: Space) -> Frame {
     let p = inner_pad.pts() as i8;
-    Frame::new()
+    let mut frame = Frame::new()
         .fill(t.neutral_bg())
         .corner_radius(Radius::Control.corner())
         .inner_margin(Margin::same(p))
-        .shadow(overlay_shadow(t))
+        .shadow(overlay_shadow(t));
+    if t.high_contrast {
+        frame = frame.stroke(Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()));
+    }
+    frame
 }
 
 /// Fill + hairline on a known rect. **`StrokeKind::Outside`** so later child
@@ -547,8 +551,7 @@ pub mod phosphor {
 pub fn phosphor_for_doc_type(dt: crate::show::DocType) -> &'static str {
     use crate::show::DocType;
     match dt {
-        DocType::Markdown => phosphor::MARKDOWN_LOGO,
-        DocType::PlainText => phosphor::FILE_TEXT,
+        DocType::Markdown | DocType::PlainText => phosphor::FILE_TEXT,
         DocType::SVG => phosphor::PENCIL,
         DocType::Image | DocType::ImageUnsupported => phosphor::IMAGE_SQUARE,
         DocType::Code => phosphor::CODE,
@@ -732,5 +735,11 @@ mod tests {
         );
         // Right/bottom had room inside clip for Outside — unchanged.
         assert!((fitted.right() - fill.right()).abs() < 0.01);
+    }
+
+    #[test]
+    fn markdown_doc_type_uses_file_text_icon() {
+        assert_eq!(phosphor_for_doc_type(crate::show::DocType::Markdown), phosphor::FILE_TEXT);
+        assert_eq!(file_row_icon("notes.md", false), phosphor::FILE_TEXT);
     }
 }

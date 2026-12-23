@@ -469,6 +469,24 @@ impl Workspace {
         self.current_tab.as_ref().and_then(|id| self.tabs.get(id))
     }
 
+    /// Whether a workspace-owned modal (link sheet, local file sheet, or a
+    /// thread's import/review modal) covers the active tab and must block
+    /// workspace-level shortcuts.
+    pub fn has_modal_open(&self) -> bool {
+        if self.link_sheet_open() {
+            return true;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .current_tab()
+            .and_then(|t| t.thread())
+            .is_some_and(crate::tab::thread::Thread::has_modal)
+        {
+            return true;
+        }
+        false
+    }
+
     pub fn current_tab_id(&self) -> Option<Uuid> {
         self.current_tab().and_then(|tab| tab.id())
     }

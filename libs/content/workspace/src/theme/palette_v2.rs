@@ -17,6 +17,11 @@ pub struct Theme {
 
     /// The hue behind selection, the cursor, links, and checked boxes.
     pub accent_hue: Palette,
+
+    /// Raised-contrast mode: pure OLED black (`#000000`) in Dark, pure white
+    /// (`#FFFFFF`) in Light, and crisper surface/border separation.
+    #[serde(default)]
+    pub high_contrast: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -119,9 +124,11 @@ impl Theme {
     /// Returns the foreground neutral color i.e. black in light mode, white in
     /// dark mode. Used for text and icons.
     pub fn neutral_fg(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.black,
-            Mode::Dark => self.dim.white,
+        match (self.current, self.high_contrast) {
+            (Mode::Light, true) => Color32::BLACK,
+            (Mode::Dark, true) => Color32::WHITE,
+            (Mode::Light, false) => self.bright.black,
+            (Mode::Dark, false) => self.dim.white,
         }
     }
 
@@ -129,17 +136,21 @@ impl Theme {
     /// mode, off-white in dark mode. Used for de-emphasized foreground elements
     /// like markdown list markers and file tree icons.
     pub fn neutral_fg_secondary(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.grey.lerp_to_gamma(self.bright.black, 0.5),
-            Mode::Dark => self.dim.grey.lerp_to_gamma(self.dim.white, 0.5),
+        match (self.current, self.high_contrast) {
+            (Mode::Light, true) => self.bright.grey.lerp_to_gamma(Color32::BLACK, 0.72),
+            (Mode::Dark, true) => self.dim.grey.lerp_to_gamma(Color32::WHITE, 0.72),
+            (Mode::Light, false) => self.bright.grey.lerp_to_gamma(self.bright.black, 0.5),
+            (Mode::Dark, false) => self.dim.grey.lerp_to_gamma(self.dim.white, 0.5),
         }
     }
 
     /// Mid neutral (grey) — borders / strokes.
     pub fn neutral(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.grey.lerp_to_gamma(self.bright.black, 0.3),
-            Mode::Dark => self.dim.grey.lerp_to_gamma(self.dim.white, 0.25),
+        match (self.current, self.high_contrast) {
+            (Mode::Light, true) => self.bright.grey.lerp_to_gamma(Color32::BLACK, 0.48),
+            (Mode::Dark, true) => self.dim.grey.lerp_to_gamma(Color32::WHITE, 0.45),
+            (Mode::Light, false) => self.bright.grey.lerp_to_gamma(self.bright.black, 0.3),
+            (Mode::Dark, false) => self.dim.grey.lerp_to_gamma(self.dim.white, 0.25),
         }
     }
 
@@ -155,25 +166,31 @@ impl Theme {
 
     /// Tertiary background — controls / raised plates on secondary bg.
     pub fn neutral_bg_tertiary(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.grey.lerp_to_gamma(self.bright.black, 0.15),
-            Mode::Dark => self.dim.grey.lerp_to_gamma(self.dim.white, 0.15),
+        match (self.current, self.high_contrast) {
+            (Mode::Light, true) => self.bright.grey.lerp_to_gamma(Color32::BLACK, 0.32),
+            (Mode::Dark, true) => self.dim.grey.lerp_to_gamma(Color32::WHITE, 0.30),
+            (Mode::Light, false) => self.bright.grey.lerp_to_gamma(self.bright.black, 0.15),
+            (Mode::Dark, false) => self.dim.grey.lerp_to_gamma(self.dim.white, 0.15),
         }
     }
 
     /// Secondary background — panels / chrome.
     pub fn neutral_bg_secondary(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.grey,
-            Mode::Dark => self.dim.grey,
+        match (self.current, self.high_contrast) {
+            (Mode::Light, true) => self.bright.grey.lerp_to_gamma(Color32::BLACK, 0.04),
+            (Mode::Dark, true) => self.dim.grey.lerp_to_gamma(Color32::WHITE, 0.05),
+            (Mode::Light, false) => self.bright.grey,
+            (Mode::Dark, false) => self.dim.grey,
         }
     }
 
     /// Primary background — editable content / extreme bg.
     pub fn neutral_bg(&self) -> Color32 {
-        match self.current {
-            Mode::Light => self.bright.white,
-            Mode::Dark => self.dim.black,
+        match (self.current, self.high_contrast) {
+            (Mode::Light, true) => Color32::WHITE,
+            (Mode::Dark, true) => Color32::BLACK,
+            (Mode::Light, false) => self.bright.white,
+            (Mode::Dark, false) => self.dim.black,
         }
     }
 }
@@ -332,7 +349,7 @@ impl Theme {
     pub fn from_android_material(
         current: Mode, dim: ThemeVariant, bright: ThemeVariant, accent_hue: Palette,
     ) -> Self {
-        Self { current, dim, bright, accent_hue }.readable()
+        Self { current, dim, bright, accent_hue, high_contrast: false }.readable()
     }
 
     /// The theme with each accent moved just far enough to read as text on
@@ -346,7 +363,11 @@ impl Theme {
                 *c = readable_on(capped_chroma(*c, MAX_TEXT_CHROMA), ground);
             }
         };
-        let (light_page, dark_page) = (self.bright.white, self.dim.black);
+        let (light_page, dark_page) = if self.high_contrast {
+            (Color32::WHITE, Color32::BLACK)
+        } else {
+            (self.bright.white, self.dim.black)
+        };
         read_on(&mut self.dim, light_page);
         read_on(&mut self.bright, dark_page);
         self
@@ -359,6 +380,15 @@ impl Theme {
 
     pub fn with_accent(mut self, accent_hue: Palette) -> Self {
         self.accent_hue = accent_hue;
+        self
+    }
+
+    pub fn set_high_contrast(&mut self, high: bool) {
+        self.high_contrast = high;
+    }
+
+    pub fn with_high_contrast(mut self, high: bool) -> Self {
+        self.high_contrast = high;
         self
     }
 
@@ -389,6 +419,7 @@ impl Theme {
                 cyan: hex_color!("#6EECF7"),
                 white: hex_color!("#FFFFFF"),
             },
+            high_contrast: false,
         }
         .readable()
     }
@@ -419,6 +450,7 @@ impl Theme {
                 magenta: hex_color!("#DB34F2"),
                 cyan: hex_color!("#3CD3FE"),
             },
+            high_contrast: false,
         }
         .readable()
     }
@@ -455,6 +487,7 @@ impl Theme {
                 cyan: hex_color!("#8BE9FD"),
             },
             accent_hue: Palette::Blue,
+            high_contrast: false,
         }
         .readable()
     }
@@ -485,6 +518,7 @@ impl Theme {
                 cyan: hex_color!("#A9B7C6"),
             },
             accent_hue: Palette::Blue,
+            high_contrast: false,
         }
         .readable()
     }
@@ -515,6 +549,7 @@ impl Theme {
                 cyan: hex_color!("#3478C6"),
             },
             accent_hue: Palette::Cyan,
+            high_contrast: false,
         }
         .readable()
     }
@@ -545,6 +580,7 @@ impl Theme {
                 cyan: hex_color!("#179299"),
             },
             accent_hue: Palette::Red,
+            high_contrast: false,
         }
         .readable()
     }
@@ -785,5 +821,64 @@ mod tests {
         assert_eq!(light_white.accent(), light_white.neutral_fg());
         assert_eq!(light_white.accent_bg(), light_white.neutral_fg());
         assert!(apca(light_white.accent(), light_white.neutral_bg()) >= MIN_TEXT_LC);
+    }
+
+    #[test]
+    fn high_contrast_uses_pure_poles_and_raised_borders() {
+        let themes: [fn(Mode) -> Theme; 7] = [
+            Theme::default,
+            Theme::apple,
+            Theme::apple_macos,
+            Theme::darcula,
+            Theme::intellij,
+            Theme::vscode,
+            Theme::catppuccin,
+        ];
+        for make in themes {
+            let dark_std = make(Mode::Dark);
+            assert!(!dark_std.high_contrast);
+            let dark_hc = dark_std.with_high_contrast(true);
+            assert!(dark_hc.high_contrast);
+            assert_eq!(dark_hc.neutral_bg(), Color32::BLACK, "HC Dark neutral_bg must be #000000");
+            assert_eq!(dark_hc.neutral_fg(), Color32::WHITE, "HC Dark neutral_fg must be #FFFFFF");
+            assert!(
+                dark_hc.neutral_bg_tertiary().r() > dark_std.neutral_bg_tertiary().r()
+                    || dark_hc.neutral_bg_tertiary().g() > dark_std.neutral_bg_tertiary().g()
+                    || dark_hc.neutral_bg_tertiary().b() > dark_std.neutral_bg_tertiary().b(),
+                "HC Dark border/tertiary should step higher against pure black"
+            );
+            assert!(apca(dark_hc.neutral_fg(), dark_hc.neutral_bg()) >= MIN_TEXT_LC);
+            assert!(apca(dark_hc.neutral_fg_secondary(), dark_hc.neutral_bg()) >= MIN_TEXT_LC);
+
+            let mut light_hc = make(Mode::Light);
+            let light_std = light_hc;
+            light_hc.set_high_contrast(true);
+            assert!(light_hc.high_contrast);
+            assert_eq!(
+                light_hc.neutral_bg(),
+                Color32::WHITE,
+                "HC Light neutral_bg must be #FFFFFF"
+            );
+            assert_eq!(
+                light_hc.neutral_fg(),
+                Color32::BLACK,
+                "HC Light neutral_fg must be #000000"
+            );
+            assert!(
+                light_hc.neutral_bg_tertiary().r() < light_std.neutral_bg_tertiary().r()
+                    || light_hc.neutral_bg_tertiary().g() < light_std.neutral_bg_tertiary().g()
+                    || light_hc.neutral_bg_tertiary().b() < light_std.neutral_bg_tertiary().b(),
+                "HC Light border/tertiary should step crisper against pure white"
+            );
+            assert!(apca(light_hc.neutral_fg(), light_hc.neutral_bg()) >= MIN_TEXT_LC);
+            assert!(apca(light_hc.neutral_fg_secondary(), light_hc.neutral_bg()) >= MIN_TEXT_LC);
+        }
+
+        // Old serialized themes lacking `high_contrast` deserialize cleanly to `false`.
+        let serialized = serde_json::to_string(&Theme::default(Mode::Dark)).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        val.as_object_mut().unwrap().remove("high_contrast");
+        let parsed: Theme = serde_json::from_value(val).unwrap();
+        assert!(!parsed.high_contrast);
     }
 }

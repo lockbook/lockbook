@@ -232,9 +232,19 @@ pub fn show_folder_sheet(
         out.dismiss = true;
     }
 
+    let screen = ctx.content_rect();
+    let pad = Space::Md.pts();
+    let outer_w = (360.0 + pad * 2.0).min((screen.width() - pad * 2.0).max(1.0));
+    let est_h = folder_tree_default_height() + 148.0;
+    let card_x = (screen.center().x - outer_w * 0.5).max(screen.left() + pad);
+    let card_y = (screen.center().y - est_h * 0.5).clamp(
+        screen.top() + pad,
+        (screen.bottom() - est_h - pad).max(screen.top() + pad),
+    );
     egui::Area::new(Id::unique(id_salt))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_pos(egui::pos2(card_x, card_y))
+        .fade_in(false)
         .show(ctx, |ui| {
             sheet_panel_fit(ui, t, 360.0, |ui| {
                 if sheet_title_muted(ui, t, title) {

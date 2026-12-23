@@ -2762,3 +2762,137 @@ fn openai_model_display_names_and_minimap_fence_stripping() {
     assert!(preview.contains("Fix this panic:"));
     assert!(preview.contains("fn main()"));
 }
+
+#[test]
+fn workspace_modal_barrier_blocks_cmd_w_and_cmd_2_and_restores_composer_focus() {
+    let mut t = TestWs::new();
+    let thread_id = t.doc("modal-barrier.thread", "");
+    let note_id = t.doc("other.md", "hello");
+    t.ws.open_file(thread_id, true, true);
+    t.idle(thread_id);
+    t.ws.open_file(note_id, false, true);
+    t.idle(note_id);
+    // Return to tab 0 (the thread).
+    t.ws.make_current(0);
+    t.frame();
+    t.frame();
+
+    let composer_id = thread(&mut t).salt.with("thread_composer");
+    assert_eq!(t.ws.tab_strip.len(), 2);
+    assert_eq!(t.ws.current_slot_index(), Some(0));
+    assert!(!t.ws.has_modal_open());
+    assert!(t.ctx.memory(|m| m.has_focus(composer_id)));
+
+    let cmd_key = |k: egui::Key| egui::Event::Key {
+        key: k,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+
+    // 1. Open ImportArtifacts modal: Workspace::has_modal_open() must block Cmd+W & Cmd+2,
+    // and composer focus must be surrendered while the modal is open.
+    thread(&mut t).artifact_modal = Some(ArtifactModal {
+        state: ArtifactModalState::Ready { items: vec![], conflicts: HashSet::new() },
+    });
+    assert!(t.ws.has_modal_open());
+    t.frame();
+    assert!(
+        !t.ctx.memory(|m| m.has_focus(composer_id)),
+        "composer must surrender focus while ImportArtifacts is open"
+    );
+
+    t.frame_with(vec![cmd_key(egui::Key::W)]);
+    assert_eq!(t.ws.tab_strip.len(), 2, "Cmd+W must be blocked while ImportArtifacts is open");
+    assert_eq!(t.ws.current_slot_index(), Some(0));
+
+    t.frame_with(vec![cmd_key(egui::Key::Num2)]);
+    assert_eq!(
+        t.ws.current_slot_index(),
+        Some(0),
+        "Cmd+2 must be blocked while ImportArtifacts is open"
+    );
+
+    // Pressing Escape closes ImportArtifacts and restores focus on the SAME frame (no 1-frame None gap).
+    t.frame_with(vec![key(egui::Key::Escape)]);
+    assert!(thread(&mut t).artifact_modal.is_none());
+    assert!(!t.ws.has_modal_open());
+    assert_eq!(
+        t.ctx.memory(|m| m.focused()),
+        Some(composer_id),
+        "closing ImportArtifacts via Escape must restore composer focus immediately"
+    );
+
+    // 2. Open AccessReview modal: must also block Cmd+W & Cmd+2, surrender composer focus,
+    // and restore focus immediately on Escape.
+    let asking = Asking {
+        path: "/tmp/secret".into(),
+        reason: "Need to inspect logs".into(),
+        write: false,
+    };
+    {
+        let chat = thread(&mut t);
+        chat.asking = Some(asking.clone());
+        chat.reviewing = Some(asking);
+    }
+    assert!(t.ws.has_modal_open());
+    t.frame();
+    assert!(
+        !t.ctx.memory(|m| m.has_focus(composer_id)),
+        "composer must surrender focus while AccessReview is open"
+    );
+
+    t.frame_with(vec![cmd_key(egui::Key::W)]);
+    assert_eq!(t.ws.tab_strip.len(), 2, "Cmd+W must be blocked while AccessReview is open");
+    t.frame_with(vec![cmd_key(egui::Key::Num2)]);
+    assert_eq!(
+        t.ws.current_slot_index(),
+        Some(0),
+        "Cmd+2 must be blocked while AccessReview is open"
+    );
+
+    t.frame_with(vec![key(egui::Key::Escape)]);
+    assert!(thread(&mut t).reviewing.is_none());
+    assert!(!t.ws.has_modal_open());
+    assert_eq!(
+        t.ctx.memory(|m| m.focused()),
+        Some(composer_id),
+        "closing AccessReview via Escape must restore composer focus immediately"
+    );
+}
+
+#[test]
+fn touch_menu_consumes_escape_key() {
+    let mut t = TestWs::new();
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    let thread_id = t.doc("touch-esc.thread", "");
+    t.ws.open_file(thread_id, true, true);
+    t.idle(thread_id);
+    t.frame();
+    t.frame();
+
+    thread(&mut t).touch_menu = Some(TouchMenu::Model);
+    t.frame();
+    assert!(thread(&mut t).touch_menu.is_some());
+
+    // Send Escape and confirm the touch menu closes AND consumes the key event.
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, t.size)),
+        events: vec![key(egui::Key::Escape)],
+        ..Default::default()
+    };
+    let mut escape_remaining = true;
+    let mut full = t.ctx.run_pass(input, |ctx| {
+        ctx.root_ui(|ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = t.ws.show(ui);
+            });
+        });
+        escape_remaining = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    });
+    full.textures_delta.clear();
+
+    assert!(thread(&mut t).touch_menu.is_none(), "Escape must close touch menu");
+    assert!(!escape_remaining, "touch menu must consume Escape so it never leaks");
+}
