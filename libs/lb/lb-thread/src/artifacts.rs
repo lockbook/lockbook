@@ -58,6 +58,16 @@ pub struct ArtifactCandidate {
     pub already_imported: bool,
     /// `true` when the file was previously imported and its current disk SHA-256 differs.
     pub updated_since_import: bool,
+    /// Latest active `Body::Artifact` file ID for this path, if previously imported.
+    pub existing_file_id: Option<Uuid>,
+    /// Last recorded SHA-256 hex digest for [`Self::existing_file_id`] in active thread bindings.
+    pub recorded_sha256: Option<String>,
+    /// `true` when the previously imported vault document was modified inside Lockbook since
+    /// [`Self::recorded_sha256`], so re-importing will conflict (or create a copy).
+    ///
+    /// Populated by [`populate_vault_conflicts`] / [`scan_thread_artifacts_with_vault`];
+    /// defaults to `false` in [`scan_thread_artifacts`] and [`scan_turn_artifacts`].
+    pub vault_conflict: bool,
 }
 
 impl ArtifactCandidate {
@@ -171,6 +181,77 @@ pub fn is_image_path(path: &Path) -> bool {
 /// embeds (`![...](...)`) pointing to local files.
 pub fn scan_thread_artifacts(buffer: &Buffer, cwd: Option<&Path>) -> Vec<ArtifactCandidate> {
     scan_artifacts_filtered(buffer, None, cwd)
+}
+
+/// Scans all active `Item::Said` lines across `buffer` for Markdown links (`[...](...)`) and
+/// embeds (`![...](...)`) pointing to local files, and checks previously imported Lockbook vault
+/// documents for human edits since the last recorded `Body::Artifact` SHA-256.
+pub async fn scan_thread_artifacts_with_vault<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, buffer: &Buffer, cwd: Option<&Path>,
+) -> Vec<ArtifactCandidate> {
+    let buffer = buffer.clone();
+    let cwd = cwd.map(Path::to_path_buf);
+    let mut candidates =
+        tokio::task::spawn_blocking(move || scan_thread_artifacts(&buffer, cwd.as_deref()))
+            .await
+            .unwrap_or_default();
+    populate_vault_conflicts(lb, &mut candidates).await;
+    candidates
+}
+
+/// Checks each already-imported candidate's Lockbook vault document against its recorded
+/// `Body::Artifact` SHA-256 and sets [`ArtifactCandidate::vault_conflict`] to `true` when a human
+/// (or another client) has modified the vault document since the last recorded import.
+pub async fn populate_vault_conflicts<S: Server, D: LocalDocuments>(
+    lb: &Lb<S, D>, candidates: &mut [ArtifactCandidate],
+) {
+    let mut vault_sha_cache: HashMap<Uuid, Option<String>> = HashMap::new();
+
+    for candidate in candidates.iter_mut() {
+        candidate.vault_conflict = false;
+        let (Some(file_id), Some(recorded_sha)) =
+            (candidate.existing_file_id, candidate.recorded_sha256.as_deref())
+        else {
+            continue;
+        };
+
+        let current_vault_sha = match vault_sha_cache.get(&file_id) {
+            Some(cached) => cached.as_deref(),
+            None => {
+                let computed = lb
+                    .read_document(file_id)
+                    .await
+                    .ok()
+                    .map(|bytes| sha256_hex(&bytes));
+                vault_sha_cache.insert(file_id, computed);
+                vault_sha_cache.get(&file_id).and_then(Option::as_deref)
+            }
+        };
+
+        let Some(current_vault_sha) = current_vault_sha else {
+            continue;
+        };
+        if current_vault_sha == recorded_sha {
+            continue;
+        }
+
+        // If the local file on disk already converged to the exact bytes currently in the vault,
+        // re-importing reuses the vault document rather than creating a conflict snapshot.
+        if candidate.updated_since_import && candidate.size_bytes.is_some() {
+            let local_path = candidate.local_path.clone();
+            let disk_sha = tokio::task::spawn_blocking(move || {
+                std::fs::read(&local_path).ok().map(|b| sha256_hex(&b))
+            })
+            .await
+            .ok()
+            .flatten();
+            if disk_sha.as_deref() == Some(current_vault_sha) {
+                continue;
+            }
+        }
+
+        candidate.vault_conflict = true;
+    }
 }
 
 /// Scans only `Item::Said` lines belonging to `turn` for local-file links and embeds.
@@ -288,6 +369,15 @@ fn scan_artifacts_filtered(
                 &local_path,
                 rel_path.as_deref(),
             );
+            let existing_file_id = matched_artifact.map(|art| art.file_id);
+            let recorded_sha256 = matched_artifact.and_then(|art| {
+                active_artifacts
+                    .iter()
+                    .rev()
+                    .find(|a| a.file_id == art.file_id && a.sha256.is_some())
+                    .and_then(|a| a.sha256)
+                    .map(str::to_string)
+            });
             let (already_imported, updated_since_import) = match matched_artifact {
                 None => (false, false),
                 Some(art) => {
@@ -321,6 +411,9 @@ fn scan_artifacts_filtered(
                 is_git_tracked,
                 already_imported,
                 updated_since_import,
+                existing_file_id,
+                recorded_sha256,
+                vault_conflict: false,
             });
         }
     }

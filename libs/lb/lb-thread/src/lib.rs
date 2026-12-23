@@ -33,8 +33,8 @@ pub use antigravity::{find as find_antigravity, models as antigravity_models};
 pub use artifacts::{
     ArtifactCandidate, ConflictPolicy, DEFAULT_AUTO_ATTACH_MAX_BYTES, ImportOutcome,
     MAX_ARTIFACT_BYTES, import_artifact, import_artifact_as, import_artifact_bytes_as,
-    import_selected_artifacts, is_image_path, scan_thread_artifacts, scan_turn_artifacts,
-    sha256_hex,
+    import_selected_artifacts, is_image_path, populate_vault_conflicts, scan_thread_artifacts,
+    scan_thread_artifacts_with_vault, scan_turn_artifacts, sha256_hex,
 };
 pub use claude::find as find_claude;
 pub use codex::{find as find_codex, models as codex_models};

@@ -4,7 +4,8 @@
 use lb_rs::model::thread::{Body, Item, Line, Outcome};
 use lb_thread::{
     ConflictPolicy, DEFAULT_AUTO_ATTACH_MAX_BYTES, ImportOutcome, Me, Options, allowed_read_only,
-    import_artifact, import_selected_artifacts, read, scan_thread_artifacts, send, sha256_hex,
+    import_artifact, import_selected_artifacts, populate_vault_conflicts, read,
+    scan_thread_artifacts, scan_thread_artifacts_with_vault, send, sha256_hex,
 };
 use serde_json::json;
 use std::future::pending;
@@ -822,4 +823,118 @@ async fn native_attachments_folder_and_scanner_ignore_code_fences_and_rewound_tu
     let created_file = lb.get_file_by_id(first.file_id()).await.unwrap();
     assert_eq!(created_file.parent, att_folder.id);
     assert_eq!(created_file.name, "my chart.png");
+}
+
+#[tokio::test]
+async fn vault_conflict_detection_flags_human_edited_vault_documents() {
+    let tmp = TempDir::new("vault-conflict");
+    let dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let report = dir.join("summary.md");
+    let v1 = b"# Summary\n\nAgent v1\n";
+    std::fs::write(&report, v1).unwrap();
+
+    let untouched = dir.join("untouched.md");
+    let untouched_v1 = b"# Untouched\n";
+    std::fs::write(&untouched, untouched_v1).unwrap();
+
+    let lb = test_core_with_account().await;
+    let thread = lb.create_at_path("conflict-scan.thread").await.unwrap().id;
+    let me = Me { by: lb.get_account().unwrap().username.clone(), device: "mac".into() };
+    let turn = Uuid::new_v4();
+    write_lines(
+        &lb,
+        thread,
+        &make_turn_lines(&me, turn, "See [summary](summary.md) and [untouched](untouched.md)."),
+    )
+    .await;
+
+    // Before import: neither candidate has a vault conflict.
+    let buf = read(&lb, thread).await.unwrap();
+    let initial = scan_thread_artifacts_with_vault(&lb, &buf, Some(&dir)).await;
+    assert_eq!(initial.len(), 2);
+    assert!(initial.iter().all(|c| !c.vault_conflict && c.existing_file_id.is_none()));
+
+    // Import both files.
+    let imported_summary = import_artifact(
+        &lb,
+        thread,
+        &report,
+        Some("summary.md"),
+        Some(turn),
+        ConflictPolicy::NewSnapshot,
+    )
+    .await
+    .unwrap();
+    let summary_id = imported_summary.file_id();
+    let imported_untouched = import_artifact(
+        &lb,
+        thread,
+        &untouched,
+        Some("untouched.md"),
+        Some(turn),
+        ConflictPolicy::NewSnapshot,
+    )
+    .await
+    .unwrap();
+    let untouched_id = imported_untouched.file_id();
+
+    // After import, vault untouched: `vault_conflict == false` even after local disk edit.
+    std::fs::write(&report, b"# Summary\n\nAgent v2\n").unwrap();
+    let buf = read(&lb, thread).await.unwrap();
+    let after_local_edit = scan_thread_artifacts_with_vault(&lb, &buf, Some(&dir)).await;
+    let summary_c = after_local_edit
+        .iter()
+        .find(|c| c.rel_path.as_deref() == Some("summary.md"))
+        .unwrap();
+    assert_eq!(summary_c.existing_file_id, Some(summary_id));
+    assert_eq!(summary_c.recorded_sha256.as_deref(), Some(sha256_hex(v1).as_str()));
+    assert!(summary_c.updated_since_import);
+    assert!(!summary_c.vault_conflict, "untouched vault file must not be flagged as conflict");
+
+    // Human edits `summary.md` directly inside Lockbook.
+    let human_edit = b"# Summary\n\nHuman edited this in Lockbook!\n";
+    lb.write_document(summary_id, human_edit).await.unwrap();
+
+    // Sync `scan_thread_artifacts` remains backwards-compatible and leaves `vault_conflict == false`.
+    let mut sync_candidates = scan_thread_artifacts(&buf, Some(&dir));
+    assert!(sync_candidates.iter().all(|c| !c.vault_conflict));
+
+    // `populate_vault_conflicts` sets `vault_conflict == true` for `summary.md` and `false` for `untouched.md`.
+    populate_vault_conflicts(&lb, &mut sync_candidates).await;
+    let populated_summary = sync_candidates
+        .iter()
+        .find(|c| c.rel_path.as_deref() == Some("summary.md"))
+        .unwrap();
+    let populated_untouched = sync_candidates
+        .iter()
+        .find(|c| c.rel_path.as_deref() == Some("untouched.md"))
+        .unwrap();
+    assert!(populated_summary.vault_conflict);
+    assert!(!populated_untouched.vault_conflict);
+    assert_eq!(populated_untouched.existing_file_id, Some(untouched_id));
+
+    // `scan_thread_artifacts_with_vault` produces the exact same result.
+    let with_vault = scan_thread_artifacts_with_vault(&lb, &buf, Some(&dir)).await;
+    assert_eq!(with_vault, sync_candidates);
+
+    // If the local file on disk converges to the exact human-edited vault bytes, there is no conflict.
+    std::fs::write(&report, human_edit).unwrap();
+    let converged = scan_thread_artifacts_with_vault(&lb, &buf, Some(&dir)).await;
+    let converged_summary = converged
+        .iter()
+        .find(|c| c.rel_path.as_deref() == Some("summary.md"))
+        .unwrap();
+    assert!(!converged_summary.vault_conflict, "converged bytes should not report a conflict");
+
+    // If the vault file is deleted, re-importing creates a new file cleanly (not a conflict).
+    std::fs::write(&report, b"# Summary\n\nAgent v3\n").unwrap();
+    lb.delete(&summary_id).await.unwrap();
+    let after_delete = scan_thread_artifacts_with_vault(&lb, &buf, Some(&dir)).await;
+    let deleted_summary = after_delete
+        .iter()
+        .find(|c| c.rel_path.as_deref() == Some("summary.md"))
+        .unwrap();
+    assert!(!deleted_summary.vault_conflict, "deleted vault file must not report a conflict");
 }
