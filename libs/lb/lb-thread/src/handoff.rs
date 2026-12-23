@@ -236,28 +236,67 @@ pub fn latest_clear_boundary(buffer: &Buffer) -> Option<Uuid> {
         .map(|turn| turn.id)
 }
 
+/// Returns the line index in `buffer.lines()` of the most recent explicit session reset,
+/// recognizing both:
+/// - a `/clear` turn ([`latest_clear_boundary`]), and
+/// - a `Body::Session { native: "" }` appended for the exact same `(by, device, harness, cwd)`
+///   immediately after a non-empty native session (in-place `/clear` without inserting a synthetic
+///   transcript turn).
+fn latest_clear_line_index(buffer: &Buffer) -> Option<usize> {
+    let clear_turn = latest_clear_boundary(buffer);
+    let mut clear_turn_idx = None;
+    let mut reset_session_idx = None;
+    let mut prev_session: Option<(&str, &str, &str, &str, &str)> = None;
+
+    for (idx, line) in buffer.lines().enumerate() {
+        match &line.body {
+            Body::Start { turn, .. } if Some(*turn) == clear_turn => {
+                clear_turn_idx = Some(idx);
+            }
+            Body::Session { harness, native, cwd } => {
+                if native.is_empty()
+                    && let Some((p_by, p_dev, p_harness, p_native, p_cwd)) = prev_session
+                    && !p_native.is_empty()
+                    && p_by == line.by
+                    && p_dev == line.device
+                    && p_harness == harness
+                    && same_cwd_path(p_cwd, Path::new(cwd))
+                {
+                    reset_session_idx = Some(idx);
+                }
+                prev_session = Some((&line.by, &line.device, harness, native, cwd));
+            }
+            _ => {}
+        }
+    }
+
+    match (clear_turn_idx, reset_session_idx) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Returns a [`Buffer`] trimmed to only the conversation after the latest `/clear` boundary,
 /// preserving `Session` and `Grant` metadata lines so host/session discovery continues to work.
 pub fn buffer_since_last_clear(buffer: &Buffer) -> Buffer {
-    let Some(clear_turn) = latest_clear_boundary(buffer) else {
+    let Some(cut_idx) = latest_clear_line_index(buffer) else {
         return buffer.clone();
     };
 
+    let active_turns: HashSet<Uuid> = buffer.turns().into_iter().map(|t| t.id).collect();
     let active_after_clear: HashSet<Uuid> = buffer
-        .turns()
-        .into_iter()
-        .skip_while(|turn| turn.id != clear_turn)
-        .skip(1)
-        .map(|turn| turn.id)
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| match &line.body {
+            Body::Start { turn, .. } if idx > cut_idx && active_turns.contains(turn) => Some(*turn),
+            _ => None,
+        })
         .collect();
 
-    let mut seen_clear_start = false;
     let mut out = Buffer::default();
-    for line in buffer.lines() {
-        if matches!(&line.body, Body::Start { turn, .. } if *turn == clear_turn) {
-            seen_clear_start = true;
-            continue;
-        }
+    for (idx, line) in buffer.lines().enumerate() {
         match &line.body {
             Body::Session { .. } | Body::Grant { .. } => out.push(line.clone()),
             Body::Fork { .. } => {}
@@ -266,12 +305,12 @@ pub fn buffer_since_last_clear(buffer: &Buffer) -> Buffer {
             | Body::End { turn, .. }
             | Body::Delivered { turn }
             | Body::Rewind { turn } => {
-                if seen_clear_start && active_after_clear.contains(turn) {
+                if idx > cut_idx && active_after_clear.contains(turn) {
                     out.push(line.clone());
                 }
             }
             Body::Task { turn, .. } | Body::Artifact { turn, .. } => {
-                if seen_clear_start && turn.is_none_or(|t| active_after_clear.contains(&t)) {
+                if idx > cut_idx && turn.is_none_or(|t| active_after_clear.contains(&t)) {
                     out.push(line.clone());
                 }
             }
@@ -1320,6 +1359,47 @@ mod tests {
         assert_eq!(
             delta_since_target_last_seen(
                 &switched,
+                "alice",
+                "mac",
+                Harness::ClaudeCode,
+                Path::new("/repo"),
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn same_host_session_reset_acts_as_clear_boundary() {
+        let me = Me { by: "alice".into(), device: "mac".into() };
+        let t1 = Uuid::new_v4();
+        let mut buf = Buffer::default();
+        buf.push(me.line(Body::Session {
+            harness: "claude_code".into(),
+            native: "c1".into(),
+            cwd: "/repo".into(),
+        }));
+        buf.push(me.line(Body::Start {
+            turn: t1,
+            prompt: "before reset".into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        }));
+        buf.push(me.line(Body::End { turn: t1, outcome: Outcome::Done, detail: None }));
+        // Same `(by, device, harness, cwd)` with `native: ""` represents in-place `/clear`.
+        buf.push(me.line(Body::Session {
+            harness: "claude_code".into(),
+            native: String::new(),
+            cwd: "/repo".into(),
+        }));
+
+        assert!(buffer_since_last_clear(&buf).turns().is_empty());
+        assert_eq!(
+            delta_since_target_last_seen(
+                &buf,
                 "alice",
                 "mac",
                 Harness::ClaudeCode,

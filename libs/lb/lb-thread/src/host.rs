@@ -483,12 +483,12 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
         }
         if !self.inject_seed_on_resume {
-            self.seed =
-                if self.native.is_none() && !buffer_since_last_clear(&buffer).turns().is_empty() {
-                    Some(build_handoff_seed(&buffer, None))
-                } else {
-                    buffer.fork().map(|fork| fork.seed.to_string())
-                };
+            let since_clear = buffer_since_last_clear(&buffer);
+            self.seed = if self.native.is_none() && !since_clear.turns().is_empty() {
+                Some(build_handoff_seed(&buffer, None))
+            } else {
+                since_clear.fork().map(|fork| fork.seed.to_string())
+            };
         }
         for line in lost(&buffer, &self.me) {
             append(self.lb, self.thread, &line).await?;
