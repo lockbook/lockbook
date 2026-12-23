@@ -18,6 +18,6 @@ pub use surface::{
     tactile_shadow,
 };
 pub use typography::{
-    FontMetrics, Ink, MeasuredText, ShapedText, TextRole, Weight, shape_custom, shape_role,
-    shape_role_scaled,
+    FontMetrics, Ink, MeasuredText, SHORTCUT_TOKEN_GAP, ShapedShortcut, ShapedText, TextRole,
+    Weight, shape_custom, shape_role, shape_role_scaled, shape_shortcut_token, shortcut_tokens,
 };

@@ -186,10 +186,12 @@ impl ThreePhaseApp for BrandGuideApp {
             .is_some_and(|(r, p)| r.contains(p));
 
         let mut keyboard_consumed = false;
+        let mut specimen_occludes_pointer = false;
         if let Some(idx_lay) = layout.and_then(|l| l.index.as_ref()) {
             let idx_out = dossier::handle_input(&mut self.index, Some(idx_lay), input);
             effects.merge(idx_out.effects);
             keyboard_consumed = idx_out.consumed_keyboard;
+            specimen_occludes_pointer = idx_out.occludes_pointer;
             if idx_out.close_index {
                 self.selected = None;
                 effects.request_repaint();
@@ -274,8 +276,8 @@ impl ThreePhaseApp for BrandGuideApp {
             effects.request_repaint();
         }
 
-        // 4. Map canvas input (occluded when pointer is over the floating Index overlay)
-        let map_input = if pointer_in_overlay {
+        // 4. Map canvas input (occluded when pointer is over the floating Index or any open specimen overlay)
+        let map_input = if pointer_in_overlay || specimen_occludes_pointer {
             input.occlude_pointer()
         } else {
             input.clone()
@@ -337,7 +339,7 @@ impl ThreePhaseApp for BrandGuideApp {
                 pos2(body_rect.right() - margin - panel_w, body_rect.top() + margin),
                 pos2(body_rect.right() - margin, body_rect.bottom() - margin),
             );
-            dossier::layout(&self.index, sel, overlay_rect, m)
+            dossier::layout(&self.index, sel, overlay_rect, body_rect, m)
         });
 
         Layout {

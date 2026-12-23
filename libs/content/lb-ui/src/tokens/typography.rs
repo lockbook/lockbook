@@ -308,3 +308,70 @@ pub fn shape_custom(
         shaped,
     }
 }
+
+/// Tracking gap between individual tokens of a keyboard shortcut chord (`2pt`).
+pub const SHORTCUT_TOKEN_GAP: f32 = 2.0;
+
+/// Split keyboard shortcut labels like `"⇧⌘P"` or `"⌘ Esc"` into discrete tokens.
+pub fn shortcut_tokens(s: &str) -> Vec<&str> {
+    if s.contains(' ') {
+        s.split_whitespace().collect()
+    } else if s.contains('+') && s.len() > 1 {
+        s.split('+').filter(|p| !p.is_empty()).collect()
+    } else if s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric()) {
+        vec![s]
+    } else {
+        s.char_indices().map(|(i, c)| &s[i..i + c.len_utf8()]).collect()
+    }
+}
+
+/// Shape one token of a keyboard shortcut.
+///
+/// Non-ASCII modifier glyphs (`⇧`, `⌘`, `⌥`, `⌃`) use platform UI sans
+/// ([`TextRole::Caption`]) so they keep their native proportional advances and
+/// never collide when paired in multi-modifier chords like `"⇧⌘P"`; ASCII keys
+/// stay in [`TextRole::Mono`].
+pub fn shape_shortcut_token(m: &MeasureCtx<'_>, token: &str) -> ShapedText {
+    let role = if token.is_ascii() { TextRole::Mono } else { TextRole::Caption };
+    shape_role(m, role, Some(Weight::Regular), token, 80.0, 1)
+}
+
+/// A pre-shaped keyboard shortcut chord ready for zero-reshape painting.
+#[derive(Clone)]
+pub struct ShapedShortcut {
+    pub tokens: Vec<ShapedText>,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl ShapedShortcut {
+    /// Shape `text` during Phase 2 (`layout`) with per-token spacing so
+    /// multi-modifier chords (`"⇧⌘P"`, `"⇧⌘N"`) never overlap.
+    pub fn shape(m: &MeasureCtx<'_>, text: &str) -> Self {
+        let tokens: Vec<ShapedText> = shortcut_tokens(text)
+            .into_iter()
+            .map(|tok| shape_shortcut_token(m, tok))
+            .collect();
+        let width = tokens.iter().map(ShapedText::width).sum::<f32>()
+            + SHORTCUT_TOKEN_GAP * (tokens.len().saturating_sub(1) as f32);
+        let height = tokens
+            .iter()
+            .map(ShapedText::height)
+            .fold(TextRole::Mono.line_height(), f32::max);
+        Self { tokens, width, height }
+    }
+
+    /// Paint every token left-to-right starting at `left_x`, optically centered
+    /// vertically around `center_y`.
+    pub fn paint_at_center_y(&self, p: &mut PaintCtx<'_>, left_x: f32, center_y: f32, color: Color32) {
+        let mut x = left_x;
+        for (i, tok) in self.tokens.iter().enumerate() {
+            if i > 0 {
+                x += SHORTCUT_TOKEN_GAP;
+            }
+            let top = tok.metrics.box_top_for_optical_center(center_y);
+            tok.paint_at(p, pos2(x, top), color);
+            x += tok.width();
+        }
+    }
+}

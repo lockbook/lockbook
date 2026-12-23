@@ -18,8 +18,8 @@ use workspace_rs::style::phosphor;
 use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, Size as BoxSize};
 use crate::primitives::{button, interact::Interact};
 use crate::tokens::{
-    ColorSystem, Contrast, IconVariant, Radii, ShapedText, Space, TextRole, Weight, lerp_color,
-    measure_icon, paint_focus_halo, paint_icon_centered, shape_role,
+    ColorSystem, Contrast, IconVariant, Radii, ShapedShortcut, ShapedText, Space, TextRole,
+    Weight, lerp_color, measure_icon, paint_focus_halo, paint_icon_centered, shape_role,
 };
 
 /// Default single-line field height (`34pt`, matching `button::Size::Default`).
@@ -285,7 +285,7 @@ pub struct Layout {
     /// Monotonic character-boundary X positions in text-local space (`len = char_len + 1`).
     pub char_x: Vec<f32>,
     pub clear_btn: Option<button::Layout>,
-    pub trailing_hint: Option<(ShapedText, Rect, Rect)>,
+    pub trailing_hint: Option<(ShapedShortcut, f32, Rect)>,
     pub error: Option<(ShapedText, Rect)>,
 }
 
@@ -320,8 +320,8 @@ impl Layout {
             let next_origin = cb.rect.min + delta;
             self.clear_btn = Some(cb.at(next_origin));
         }
-        if let Some((_, tr, br)) = &mut self.trailing_hint {
-            *tr = tr.translate(delta);
+        if let Some((_, lx, br)) = &mut self.trailing_hint {
+            *lx += delta.x;
             *br = br.translate(delta);
         }
         if let Some((_, er)) = &mut self.error {
@@ -666,19 +666,15 @@ fn build_layout(
 
     let trailing_hint = if !show_clear && state.text.is_empty() {
         props.trailing_hint.map(|hint| {
-            let sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), hint, 80.0, 1);
-            let badge_w = (sh.width() + HINT_PAD_X * 2.0).ceil().max(HINT_HEIGHT);
+            let sc = ShapedShortcut::shape(m, hint);
+            let badge_w = (sc.width + HINT_PAD_X * 2.0).ceil().max(HINT_HEIGHT);
             let badge_rect = Rect::from_center_size(
                 pos2(field_rect.right() - pad_r - badge_w * 0.5, cy),
                 vec2(badge_w, HINT_HEIGHT),
             );
-            let top = sh.metrics.box_top_for_optical_center(cy);
-            let text_rect = Rect::from_min_size(
-                pos2(badge_rect.center().x - sh.width() * 0.5, top),
-                sh.size().to_vec2(),
-            );
+            let left_x = badge_rect.center().x - sc.width * 0.5;
             content_right = badge_rect.left() - Space::S8.pts();
-            (sh, text_rect, badge_rect)
+            (sc, left_x, badge_rect)
         })
     } else {
         None
@@ -881,13 +877,13 @@ pub fn paint(
         button::paint(&state.clear_btn, &clear_button_props(), cl, cs, p);
     }
 
-    if let Some((sh, text_rect, badge_rect)) = &layout.trailing_hint {
+    if let Some((sc, left_x, badge_rect)) = &layout.trailing_hint {
         let r = Radii::CHIP;
         p.rect_filled(*badge_rect, r, cs.neutral.fill);
         if hc {
             p.rect_stroke(*badge_rect, r, Stroke::new(1.0, cs.neutral.border), StrokeKind::Inside);
         }
-        sh.paint_at(p, text_rect.min, cs.neutral.text_muted);
+        sc.paint_at_center_y(p, *left_x, badge_rect.center().y, cs.neutral.text_muted);
     }
 
     if let Some((sh, er)) = &layout.error {

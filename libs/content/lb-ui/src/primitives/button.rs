@@ -22,13 +22,14 @@ use crate::core::{ActionSpec, FrameEffects, FrameInput, KeyChord, MeasureCtx, Pa
 use crate::primitives::interact::Interact;
 use crate::primitives::status::paint_spinner;
 use crate::tokens::{
-    ColorSystem, Contrast, IconVariant, Radii, ShapedText, Space, TextRole, Weight,
-    lerp_color, measure_icon, paint_focus_halo, paint_icon_centered, shape_role, tactile_shadow,
+    ColorSystem, Contrast, IconVariant, Radii, SHORTCUT_TOKEN_GAP, ShapedText, Space, TextRole,
+    Weight, lerp_color, measure_icon, paint_focus_halo, paint_icon_centered, shape_role,
+    shape_shortcut_token, shortcut_tokens, tactile_shadow,
 };
 
 /// How long a copy/confirm checkmark stays visible before fading back.
 pub const FEEDBACK_SECS: f64 = 1.25;
-const KBD_INLINE_GAP: f32 = 2.0;
+const KBD_INLINE_GAP: f32 = SHORTCUT_TOKEN_GAP;
 
 /// Lockbook's 6 earned button variants.
 ///
@@ -518,7 +519,7 @@ fn build_layout(
     let sc_tokens = sc_str.map(shortcut_tokens).unwrap_or_default();
     let sc_shaped: Vec<ShapedText> = sc_tokens
         .iter()
-        .map(|tok| shape_role(m, TextRole::Mono, Some(Weight::Regular), tok, 80.0, 1))
+        .map(|tok| shape_shortcut_token(m, tok))
         .collect();
 
     let pad_l = if icon_only {
@@ -1213,19 +1214,6 @@ pub mod split {
             IconVariant::Regular,
             caret_ink,
         );
-    }
-}
-
-/// Split shortcut strings like `"⇧⌘S"` or `"⌘ Esc"` into tokens.
-fn shortcut_tokens(s: &str) -> Vec<&str> {
-    if s.contains(' ') {
-        s.split_whitespace().collect()
-    } else if s.contains('+') && s.len() > 1 {
-        s.split('+').filter(|p| !p.is_empty()).collect()
-    } else if s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric()) {
-        vec![s]
-    } else {
-        s.char_indices().map(|(i, c)| &s[i..i + c.len_utf8()]).collect()
     }
 }
 

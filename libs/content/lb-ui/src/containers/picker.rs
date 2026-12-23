@@ -893,6 +893,12 @@ pub mod select {
         let (submenu_popover, submenu_list) = if !compact && state.submenu_popover.is_visible(m.time()) {
             if let Some(sub) = props.submenu {
                 let anchor_row = state.submenu_anchor_rect.unwrap_or(pop_lay.panel_rect);
+                // Span the root popover's outer horizontal bounds so the cascading submenu
+                // clears the root border by ANCHOR_GAP on both right and flipped-left sides.
+                let sub_anchor = Rect::from_min_max(
+                    pos2(pop_lay.panel_rect.left(), anchor_row.top()),
+                    pos2(pop_lay.panel_rect.right(), anchor_row.bottom()),
+                );
                 let sub_w = sub.width.min(
                     (props.viewport.width() - popover::VIEWPORT_MARGIN * 2.0 - pad.horizontal())
                         .max(120.0),
@@ -903,7 +909,7 @@ pub mod select {
                     .density(props.density);
                 let measured_sub = option_list::measure(&state.submenu_list, &sub_props, m);
                 let sub_pop_props = popover::Props::new(
-                    popover::Anchor::right_of(anchor_row),
+                    popover::Anchor::right_of(sub_anchor),
                     Size::new(sub_w, measured_sub.rect.height()),
                     props.viewport,
                 )
@@ -2326,5 +2332,46 @@ mod tests {
         assert!(!st.submenu_open);
         assert_eq!(st.page_slide.page, 0);
         assert!(st.is_open());
+    }
+
+    #[test]
+    fn select_cascading_submenu_flips_left_without_overlapping_root() {
+        let ctx = test_ctx();
+        let vp = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let root_items = [
+            option_list::Item::Option(option_list::OptionRow::new(1, "Claude Sonnet 4.6")),
+            option_list::Item::Option(option_list::OptionRow::new(99, "More models").has_submenu(true)),
+        ];
+        let sub_items = [
+            option_list::Item::Option(option_list::OptionRow::new(101, "Gemini 2.5 Pro")),
+            option_list::Item::Option(option_list::OptionRow::new(102, "o3-mini")),
+        ];
+        let trig_props = button::Props::secondary("Claude Sonnet 4.6").compact();
+        let props = select::Props::new(trig_props, &root_items, vp)
+            .submenu(select::Submenu::new(99, "Models", &sub_items).width(196.0))
+            .menu_width(268.0);
+
+        // Place trigger near the right edge (e.g., right-docked inspector panel).
+        let mut st = select::State::new();
+        st.open(1.0);
+        st.popover.open_instant();
+        let lay1 = select::layout(&st, &props, pos2(960.0, 140.0), &MeasureCtx::new(&ctx, 1.0));
+        let row_rect = lay1.list.as_ref().unwrap().selectable_screen_rect(1).unwrap();
+        let _ = select::handle_input(
+            &mut st,
+            &props,
+            Some(&lay1),
+            &FrameInput::idle(1.1, 0.016, vp.size()).with_pointer(row_rect.center()),
+        );
+        st.submenu_popover.open_instant();
+
+        let lay2 = select::layout(&st, &props, pos2(960.0, 140.0), &MeasureCtx::new(&ctx, 1.2));
+        let root_panel = lay2.popover.as_ref().unwrap().panel_rect;
+        let sub_panel = lay2.submenu_popover.as_ref().unwrap().panel_rect;
+        assert!(!root_panel.intersects(sub_panel), "submenu {sub_panel:?} overlapped root {root_panel:?}");
+        assert!(
+            sub_panel.right() <= root_panel.left() - popover::ANCHOR_GAP + 0.5,
+            "flipped submenu should clear root left border by ANCHOR_GAP: sub={sub_panel:?}, root={root_panel:?}"
+        );
     }
 }

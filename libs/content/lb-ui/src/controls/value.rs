@@ -1628,8 +1628,8 @@ pub mod keycap {
     };
     use crate::primitives::interact::Interact;
     use crate::tokens::{
-        ColorSystem, Contrast, Radii, ShapedText, Space, TextRole, Weight, lerp_color,
-        paint_focus_halo, shape_role,
+        ColorSystem, Contrast, Radii, ShapedShortcut, ShapedText, Space, TextRole, Weight,
+        lerp_color, paint_focus_halo, shape_role,
     };
 
     pub const HEIGHT: f32 = 22.0;
@@ -1696,10 +1696,16 @@ pub mod keycap {
     }
 
     #[derive(Clone)]
+    pub enum LabelKind {
+        Capturing(ShapedText, Rect, f32),
+        Shortcut(ShapedShortcut, f32),
+    }
+
+    #[derive(Clone)]
     pub struct Layout {
         pub rect: Rect,
         pub radius: f32,
-        pub label: (ShapedText, Rect, f32),
+        pub label: LabelKind,
     }
 
     impl Layout {
@@ -1711,8 +1717,15 @@ pub mod keycap {
         pub fn at(mut self, origin: Pos2) -> Self {
             let delta = origin - self.rect.min;
             self.rect = self.rect.translate(delta);
-            self.label.1 = self.label.1.translate(delta);
-            self.label.2 += delta.y;
+            match &mut self.label {
+                LabelKind::Capturing(_, r, base) => {
+                    *r = r.translate(delta);
+                    *base += delta.y;
+                }
+                LabelKind::Shortcut(_, left_x) => {
+                    *left_x += delta.x;
+                }
+            }
             self
         }
     }
@@ -1784,19 +1797,25 @@ pub mod keycap {
     }
 
     fn build_layout(props: &Props<'_>, origin: Pos2, m: &MeasureCtx<'_>) -> Layout {
-        let role = if props.capturing { TextRole::Caption } else { TextRole::Mono };
-        let weight = if props.capturing { Weight::Strong } else { Weight::Regular };
-        let sh = shape_role(m, role, Some(weight), props.display_text(), 180.0, 1);
-        let pad_x = if props.capturing { Space::S8.pts() } else { PAD_X };
-        let w = (sh.width() + pad_x * 2.0).ceil().max(HEIGHT);
-        let rect = Rect::from_min_size(origin, vec2(w, HEIGHT));
-        let top = sh.metrics.box_top_for_optical_center(rect.center().y);
-        let base = sh.metrics.baseline_y_from_top(top);
-        let label_rect = Rect::from_min_size(
-            pos2(rect.center().x - sh.width() * 0.5, top),
-            sh.size().to_vec2(),
-        );
-        Layout { rect, radius: Radii::CHIP, label: (sh, label_rect, base) }
+        if props.capturing {
+            let sh = shape_role(m, TextRole::Caption, Some(Weight::Strong), props.display_text(), 180.0, 1);
+            let pad_x = Space::S8.pts();
+            let w = (sh.width() + pad_x * 2.0).ceil().max(HEIGHT);
+            let rect = Rect::from_min_size(origin, vec2(w, HEIGHT));
+            let top = sh.metrics.box_top_for_optical_center(rect.center().y);
+            let base = sh.metrics.baseline_y_from_top(top);
+            let label_rect = Rect::from_min_size(
+                pos2(rect.center().x - sh.width() * 0.5, top),
+                sh.size().to_vec2(),
+            );
+            Layout { rect, radius: Radii::CHIP, label: LabelKind::Capturing(sh, label_rect, base) }
+        } else {
+            let sc = ShapedShortcut::shape(m, props.display_text());
+            let w = (sc.width + PAD_X * 2.0).ceil().max(HEIGHT);
+            let rect = Rect::from_min_size(origin, vec2(w, HEIGHT));
+            let left_x = rect.center().x - sc.width * 0.5;
+            Layout { rect, radius: Radii::CHIP, label: LabelKind::Shortcut(sc, left_x) }
+        }
     }
 
     pub fn paint(
@@ -1846,7 +1865,10 @@ pub mod keycap {
         if let Some(bdr) = border {
             p.rect_stroke(layout.rect, layout.radius, Stroke::new(1.0, bdr), StrokeKind::Inside);
         }
-        layout.label.0.paint_at(p, layout.label.1.min, ink);
+        match &layout.label {
+            LabelKind::Capturing(sh, label_rect, _) => sh.paint_at(p, label_rect.min, ink),
+            LabelKind::Shortcut(sc, left_x) => sc.paint_at_center_y(p, *left_x, layout.rect.center().y, ink),
+        }
 
         if state.show_focus_ring {
             paint_focus_halo(p, layout.rect, layout.radius, cs);
@@ -2057,6 +2079,16 @@ mod tests {
         let mut p_cap = PaintCtx::new(painter, 2.2);
         keycap::paint(&st, &cap_props, &cap_lay, &cs, &mut p_cap);
         assert!(p_cap.valid_until.is_some());
+
+        // Multi-modifier shortcut splits into tracked tokens so `⇧` and `⌘` never overlap
+        let chord_lay = keycap::layout(&keycap::Props::new("⇧⌘P"), pos2(0.0, 0.0), &m);
+        match &chord_lay.label {
+            keycap::LabelKind::Shortcut(sc, _) => {
+                assert_eq!(sc.tokens.len(), 3);
+                assert!(chord_lay.rect.width() > lay.rect.width());
+            }
+            keycap::LabelKind::Capturing(..) => panic!("expected Shortcut label"),
+        }
     }
 
     #[test]

@@ -253,7 +253,7 @@ impl Default for ControlsDemoState {
             kc_rebind: keycap::State::new(),
             kc_capturing: false,
             kc_label: "⌘J".to_owned(),
-            last_event: "Drag effort slider · toggle Ultrafast · click keycap to rebind".to_owned(),
+            last_event: "Drag slider · toggle Ultrafast · click keycap".to_owned(),
         }
     }
 }
@@ -329,7 +329,7 @@ impl Default for OverlayDemoState {
             tip: tooltip::State::new(),
             list,
             selected_opt: 1,
-            last_event: "Open Popover/Dialog · hover Tooltip · ↑↓ Enter on OptionList".to_owned(),
+            last_event: "Open Popover/Dialog · hover Tooltip · ↑↓ Enter".to_owned(),
         }
     }
 }
@@ -365,7 +365,7 @@ impl Default for PickerDemoState {
             slash_input: text_input::State::new(),
             slash_helper_btn: button::State::new(),
             slash_picker: picker::inline::State::new(),
-            last_event: "Try Model select, Combobox filter, or type / in composer".to_owned(),
+            last_event: "Try Model select, Combobox, or type / below".to_owned(),
         }
     }
 }
@@ -507,6 +507,9 @@ pub struct Output {
     /// True when an active specimen inside the Index (such as `Focus & Actions`)
     /// already handled a keyboard gesture (`Tab`, `Esc`, `⌘D`) this frame.
     pub consumed_keyboard: bool,
+    /// True when an open floating specimen overlay (such as a left-flipped
+    /// cascading submenu or modal dialog) owns the pointer outside `panel_rect`.
+    pub occludes_pointer: bool,
     pub effects: FrameEffects,
 }
 
@@ -1103,7 +1106,7 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                         if !closed_by_btn {
                             let pop_lay = &pop_demo.popover;
                             let pop_props = popover::Props::new(
-                                popover::Anchor::below(ov.pop_trigger.1.rect),
+                                popover::Anchor::above(ov.pop_trigger.1.rect),
                                 BoxSize::new(pop_lay.content_rect.width(), pop_lay.content_rect.height()),
                                 ov.overlay_viewport,
                             );
@@ -1171,7 +1174,7 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                         PICKER_COMBO_ITEMS,
                         pk.overlay_viewport,
                     )
-                    .width(310.0)
+                    .width(pk.combo_trigger.1.rect.width())
                     .max_list_height(210.0);
                     let c_out = picker::combobox::handle_input(
                         &mut state.picker_demo.combo,
@@ -1238,6 +1241,8 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
             }
             _ => {}
         }
+
+        out.occludes_pointer = overlay_occludes_pointer;
 
         let base_input = if overlay_occludes_pointer {
             input.occlude_pointer()
@@ -2127,6 +2132,7 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
         state: &State,
         selected: ComponentId,
         panel_rect: Rect,
+        overlay_viewport: Rect,
         m: &MeasureCtx<'_>,
     ) -> Layout {
         let spec = selected.spec();
@@ -2207,7 +2213,8 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
         let well_pad = Space::S16.pts();
         let spec_origin = pos2(x0 + well_pad, y + well_pad);
         let spec_w = (inner_w - well_pad * 2.0).max(200.0);
-        let (specimen, spec_h) = layout_specimen(state, selected, spec_origin, spec_w, panel_rect, m);
+        let (specimen, spec_h) =
+            layout_specimen(state, selected, spec_origin, spec_w, overlay_viewport, m);
         let specimen_well = Rect::from_min_size(
             pos2(x0, y),
             vec2(inner_w, (spec_h + well_pad * 2.0).max(Space::S64.pts() + Space::S32.pts())),
@@ -3836,7 +3843,7 @@ fn layout_specimen(
                 let btn_m = button::measure(&btn_p, m);
                 let inner_h = title_sh.height() + Space::S4.pts() + body_sh.height() + Space::S12.pts() + btn_m.rect.height();
                 let pop_props = popover::Props::new(
-                    popover::Anchor::below(l_pop.rect),
+                    popover::Anchor::above(l_pop.rect),
                     BoxSize::new(pop_w - 24.0, inner_h),
                     overlay_viewport,
                 )
@@ -3950,7 +3957,7 @@ fn layout_specimen(
                 PICKER_COMBO_ITEMS,
                 overlay_viewport,
             )
-            .width(310.0)
+            .width(width)
             .max_list_height(210.0);
             let combo = picker::combobox::layout(&d.combo, &cb_props, m);
             y = l_combo_trig.rect.bottom() + Space::S16.pts();
@@ -4692,7 +4699,7 @@ fn paint_specimen_overlay(
             if let Some(pop_demo) = &ov.popover {
                 let pop_lay = &pop_demo.popover;
                 let pop_props = popover::Props::new(
-                    popover::Anchor::below(ov.pop_trigger.1.rect),
+                    popover::Anchor::above(ov.pop_trigger.1.rect),
                     BoxSize::new(pop_lay.content_rect.width(), pop_lay.content_rect.height()),
                     ov.overlay_viewport,
                 );
@@ -4735,7 +4742,7 @@ fn paint_specimen_overlay(
                     PICKER_COMBO_ITEMS,
                     pk.overlay_viewport,
                 )
-                .width(310.0)
+                .width(pk.combo_trigger.1.rect.width())
                 .max_list_height(210.0);
                 picker::combobox::paint(&d.combo, &cb_props, cb_lay, cs, p);
             }
@@ -4805,7 +4812,7 @@ mod tests {
                 for contrast in [Contrast::Standard, Contrast::High] {
                     let cs = ColorSystem::derive_with_contrast(ThemeSeed::mnemonic(), mode, contrast);
                     let m = MeasureCtx::new(&ctx, 1.5);
-                    let lay = layout(&st, id, panel, &m);
+                    let lay = layout(&st, id, panel, Rect::from_min_size(pos2(0.0, 48.0), vec2(1380.0, 812.0)), &m);
                     let painter = ctx.layer_painter(LayerId::new(
                         Order::Foreground,
                         egui::Id::unique(("dossier_smoke", id as u8, mode as u8, contrast as u8)),

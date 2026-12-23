@@ -652,8 +652,8 @@ pub mod option_list {
     use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, Size};
     use crate::primitives::status::{self, badge};
     use crate::tokens::{
-        ColorSystem, Contrast, IconVariant, Ink, Radii, ShapedText, Space, SurfaceGround, TextRole,
-        Weight, paint_icon_centered, shape_role,
+        ColorSystem, Contrast, IconVariant, Ink, Radii, ShapedShortcut, ShapedText, Space,
+        SurfaceGround, TextRole, Weight, paint_icon_centered, shape_role,
     };
 
     const HEADER_HEIGHT: f32 = 24.0;
@@ -973,7 +973,7 @@ pub mod option_list {
         pub label: PlacedLabel,
         pub subtitle: Option<(ShapedText, Pos2)>,
         pub trailing_detail: Option<(ShapedText, Pos2)>,
-        pub trailing_keycap: Option<(ShapedText, Rect, Pos2)>,
+        pub trailing_keycap: Option<(ShapedShortcut, Rect, f32)>,
         pub trailing_badge: Option<(badge::Layout, status::Tone)>,
         pub info_center: Option<Pos2>,
         pub submenu_center: Option<Pos2>,
@@ -1462,16 +1462,13 @@ pub mod option_list {
         });
 
         let trailing_keycap = row.trailing_keycap.map(|kc| {
-            let sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), kc, 120.0, 1);
-            let pill_w = (sh.width() + KEYCAP_PAD_X * 2.0).ceil();
+            let sc = ShapedShortcut::shape(m, kc);
+            let pill_w = (sc.width + KEYCAP_PAD_X * 2.0).ceil();
             let pill_rect =
                 Rect::from_min_size(pos2(right_x - pill_w, cy - KEYCAP_H * 0.5), vec2(pill_w, KEYCAP_H));
-            let text_pos = pos2(
-                pill_rect.left() + KEYCAP_PAD_X,
-                sh.metrics.box_top_for_optical_center(pill_rect.center().y),
-            );
+            let text_left_x = pill_rect.left() + KEYCAP_PAD_X;
             right_x -= pill_w + TRAILING_GAP;
-            (sh, pill_rect, text_pos)
+            (sc, pill_rect, text_left_x)
         });
 
         let trailing_detail = row.trailing_detail.map(|detail| {
@@ -1740,11 +1737,16 @@ pub mod option_list {
             sh.paint_at(p, *pos, muted_col);
         }
 
-        if let Some((sh, pill_rect, text_pos)) = &opt.trailing_keycap {
+        if let Some((sc, pill_rect, text_left_x)) = &opt.trailing_keycap {
             p.rect_filled(*pill_rect, Radii::CHIP, cs.neutral.fill);
             let bdr = if hc { cs.neutral.border_strong } else { cs.neutral.border_subtle };
             p.rect_stroke(*pill_rect, Radii::CHIP, Stroke::new(1.0, bdr), StrokeKind::Inside);
-            sh.paint_at(p, *text_pos, if opt.disabled { disabled_ink } else { Ink::Secondary.resolve(cs) });
+            sc.paint_at_center_y(
+                p,
+                *text_left_x,
+                pill_rect.center().y,
+                if opt.disabled { disabled_ink } else { Ink::Secondary.resolve(cs) },
+            );
         }
 
         if let Some((badge_lay, tone)) = &opt.trailing_badge {
@@ -2250,8 +2252,8 @@ pub mod tooltip {
         PresenceStyle, pad,
     };
     use crate::tokens::{
-        ColorSystem, Contrast, Ink, Radii, ShapedText, Space, SurfaceGround, TextRole, Weight,
-        contact_shadow, shape_role,
+        ColorSystem, Contrast, Ink, Radii, ShapedShortcut, ShapedText, Space, SurfaceGround,
+        TextRole, contact_shadow, shape_role,
     };
 
     /// Standard hover dwell before revealing a tooltip (`450ms`).
@@ -2349,7 +2351,7 @@ pub mod tooltip {
         pub rect: Rect,
         pub placed_above: bool,
         pub label: (ShapedText, Pos2),
-        pub shortcut: Option<(ShapedText, Pos2)>,
+        pub shortcut: Option<(ShapedShortcut, f32)>,
         pub radius: f32,
     }
 
@@ -2403,15 +2405,13 @@ pub mod tooltip {
     /// clamps horizontally inside [`VIEWPORT_MARGIN`].
     pub fn layout(props: &Props<'_>, m: &MeasureCtx<'_>) -> Layout {
         let label_sh = shape_role(m, TextRole::Caption, None, props.label, MAX_LABEL_W, 2);
-        let sc_sh = props
-            .shortcut
-            .map(|sc| shape_role(m, TextRole::Mono, Some(Weight::Regular), sc, 80.0, 1));
+        let sc_sh = props.shortcut.map(|sc| ShapedShortcut::shape(m, sc));
 
         let mut inner_w = label_sh.width();
         let mut inner_h = label_sh.height();
         if let Some(sc) = &sc_sh {
-            inner_w += SHORTCUT_GAP + sc.width();
-            inner_h = inner_h.max(sc.height());
+            inner_w += SHORTCUT_GAP + sc.width;
+            inner_h = inner_h.max(sc.height);
         }
 
         let box_w = (inner_w + PAD_X * 2.0).ceil();
@@ -2448,8 +2448,7 @@ pub mod tooltip {
         );
         let shortcut = sc_sh.map(|sc| {
             let sx = rect.left() + PAD_X + label_sh.width() + SHORTCUT_GAP;
-            let sy = sc.metrics.box_top_for_optical_center(cy);
-            (sc, pos2(sx, sy))
+            (sc, sx)
         });
 
         Layout {
@@ -2517,8 +2516,8 @@ pub mod tooltip {
                 );
             }
             layout.label.0.paint_at(p, layout.label.1, Ink::Primary.resolve(cs));
-            if let Some((sc, pos)) = &layout.shortcut {
-                sc.paint_at(p, *pos, Ink::Tertiary.resolve(cs));
+            if let Some((sc, left_x)) = &layout.shortcut {
+                sc.paint_at_center_y(p, *left_x, layout.rect.center().y, Ink::Tertiary.resolve(cs));
             }
         });
     }
