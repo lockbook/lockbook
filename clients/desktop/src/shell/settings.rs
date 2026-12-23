@@ -503,6 +503,18 @@ fn page_app(app: &mut ShellApp, ui: &mut Ui, t: &Theme, queue: &mut Vec<Action>)
         {
             queue.push(A::SetPrefComposerSendWithCmdEnter(send_idx == 1));
         }
+        let mut code_mode = app.settings.lb_chat_code_mode;
+        if form_toggle_detail(
+            ui,
+            t,
+            "TypeScript tool runner",
+            "Batch vault reads and edits in one sandboxed TypeScript script for faster, lower-token turns.",
+            &mut code_mode,
+        )
+        .changed()
+        {
+            queue.push(A::SetPrefLbChatCodeMode(code_mode));
+        }
     });
 
     ui.add(Spacer::new(Space::Lg));
@@ -1339,5 +1351,50 @@ mod tests {
         assert!(h.app.settings.composer_send_with_cmd_enter);
         h.apply(A::SetPrefComposerSendWithCmdEnter(false));
         assert!(!h.app.settings.composer_send_with_cmd_enter);
+    }
+
+    #[test]
+    fn settings_app_renders_typescript_tool_runner_and_syncs_with_workspace() {
+        for enabled in [false, true] {
+            let mut app = ShellApp {
+                modal: Some(Modal::Settings { cat: SettingsCat::App }),
+                ..Default::default()
+            };
+            app.settings.lb_chat_code_mode = enabled;
+            let ctx = Context::default();
+            workspace_rs::register_font_system(&ctx);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0))),
+                ..Default::default()
+            };
+            ctx.run_pass(input.clone(), install).textures_delta.clear();
+            ctx.run_pass(input, |ctx| {
+                install(ctx);
+                let t = ctx.get_lb_theme();
+                let mut q = Vec::new();
+                show(&mut app, ctx, &t, &mut q);
+            })
+            .textures_delta
+            .clear();
+            let r = take_layout_readout(&ctx).expect("settings readout recorded");
+            assert_plate_sane(&r, 760.0);
+        }
+
+        let mut h = crate::shell::test_harness::HeadlessShell::new();
+        assert!(!h.app.settings.lb_chat_code_mode);
+        assert!(!h.app.session.ready().unwrap().workspace.code_mode());
+
+        // Settings toggle pushes to Workspace (and its shared AtomicBool handle).
+        let handle = h.app.session.ready().unwrap().workspace.code_mode_handle();
+        h.apply(A::SetPrefLbChatCodeMode(true));
+        assert!(h.app.settings.lb_chat_code_mode);
+        assert!(h.app.session.ready().unwrap().workspace.code_mode());
+        assert!(handle.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Toggling from Workspace (e.g. Thread menu) syncs back to Desktop Settings on next frame.
+        h.app.session.ready_mut().unwrap().workspace.set_code_mode(false);
+        h.step(vec![]);
+        assert!(!h.app.settings.lb_chat_code_mode);
+        assert!(!handle.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

@@ -553,6 +553,7 @@ pub enum Action {
     SetPrefOpenInNewTab(bool),
     SetPrefPreferInAppLocalFiles(bool),
     SetPrefComposerSendWithCmdEnter(bool),
+    SetPrefLbChatCodeMode(bool),
     SetPrefSidebarUsage(bool),
     SetPrefCollapsedSidebar(crate::settings::CollapsedSidebarStyle),
 
@@ -805,6 +806,7 @@ impl Action {
             Self::SetPrefOpenInNewTab(_) => "SetPrefOpenInNewTab",
             Self::SetPrefPreferInAppLocalFiles(_) => "SetPrefPreferInAppLocalFiles",
             Self::SetPrefComposerSendWithCmdEnter(_) => "SetPrefComposerSendWithCmdEnter",
+            Self::SetPrefLbChatCodeMode(_) => "SetPrefLbChatCodeMode",
             Self::SetPrefSidebarUsage(_) => "SetPrefSidebarUsage",
             Self::SetPrefCollapsedSidebar(_) => "SetPrefCollapsedSidebar",
             Self::SetPrefAllowWayland(_) => "SetPrefAllowWayland",

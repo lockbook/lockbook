@@ -8,30 +8,24 @@ license = "BSD-3-Clause"
 
 [features]
 default = []
-codemode = [
-    "dep:boa_engine",
-    "dep:oxc_allocator",
-    "dep:oxc_codegen",
-    "dep:oxc_parser",
-    "dep:oxc_semantic",
-    "dep:oxc_span",
-    "dep:oxc_transformer",
-]
+# No-op alias kept for backwards compatibility; TypeScript Code Mode is always
+# compiled and toggled at runtime via `HostOptions::code_mode`.
+codemode = []
 
 [dependencies]
 base64 = "0.22"
-boa_engine = { version = "0.20.0", default-features = false, optional = true }
+boa_engine = { version = "0.20.0", default-features = false }
 chrono = "0.4"
 getrandom = "0.2"
 html2text = "0.17.4"
 lb-rs = { version = "26", path = "../lb-rs" }
 lb-thread = { version = "26", path = "../lb-thread" }
-oxc_allocator = { version = "0.164.0", optional = true }
-oxc_codegen = { version = "0.164.0", optional = true }
-oxc_parser = { version = "0.164.0", optional = true }
-oxc_semantic = { version = "0.164.0", optional = true }
-oxc_span = { version = "0.164.0", optional = true }
-oxc_transformer = { version = "0.164.0", optional = true }
+oxc_allocator = "0.164.0"
+oxc_codegen = "0.164.0"
+oxc_parser = "0.164.0"
+oxc_semantic = "0.164.0"
+oxc_span = "0.164.0"
+oxc_transformer = "0.164.0"
 reqwest = { version = "0.13", default-features = false, features = [
     "form",
     "json",
@@ -51,4 +45,3 @@ test_utils = { path = "../test_utils" }
 
 [[example]]
 name = "codemode_eval"
-required-features = ["codemode"]
