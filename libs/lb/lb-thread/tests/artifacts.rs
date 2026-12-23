@@ -688,13 +688,14 @@ async fn host_auto_attach_respects_disabled_flag_and_captures_git_checkpoint_whe
 
     let buf = read(&lb, thread).await.unwrap();
     let arts = buf.artifacts();
-    // Embed was NOT auto-attached because `auto_attach_embeds = false`, while the git checkpoint
-    // artifact WAS captured because `capture_git_checkpoint = true`.
+    // Embed was NOT auto-attached because `auto_attach_embeds = false`, while the rolling handoff
+    // bundle artifact WAS captured because `capture_git_checkpoint = true` and the repo is dirty.
     assert_eq!(arts.len(), 1, "{arts:#?}");
-    assert_eq!(arts[0].path, "git_checkpoint.json");
+    assert_eq!(arts[0].path, lb_thread::HANDOFF_BUNDLE_ARTIFACT_NAME);
     let raw = lb.read_document(arts[0].file_id).await.unwrap();
-    let parsed: lb_thread::GitCheckpoint = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(parsed.branch, "main");
+    let parsed = lb_thread::HandoffBundle::from_json_bytes(&raw).unwrap();
+    assert_eq!(parsed.manifest.branch.as_deref(), Some("main"));
+    assert!(parsed.manifest.dirty);
 }
 
 #[tokio::test]

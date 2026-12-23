@@ -3,7 +3,10 @@ use crate::artifacts::{
     is_image_path, scan_turn_artifacts,
 };
 use crate::claude;
-use crate::handoff::{HandoffError, HandoffPlan, build_handoff_seed, latest_session};
+use crate::handoff::{
+    HandoffError, HandoffPlan, buffer_since_last_clear, build_handoff_seed,
+    delta_since_target_last_seen, latest_session,
+};
 use crate::harness::{
     self, Approval, Frame, Harness, Lifecycle, Picture, Rewound, Running, Session, Shot, Spawn,
     Stream, TaskBegan, TaskEnded, Turned,
@@ -135,6 +138,8 @@ async fn host_inner<S: Server, D: LocalDocuments>(
             native: None,
             dir: opts.dir.clone(),
             seed: None,
+            inject_seed_on_resume: false,
+            session_needs_record: false,
             pending_handoff,
             current: None,
             waiting: Vec::new(),
@@ -212,6 +217,8 @@ struct Host<'a, S: Server, D: LocalDocuments, F: FnMut(Event)> {
     native: Option<String>,
     dir: PathBuf,
     seed: Option<String>,
+    inject_seed_on_resume: bool,
+    session_needs_record: bool,
     pending_handoff: Option<HandoffPlan>,
 
     current: Option<Uuid>,
@@ -408,8 +415,16 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
             self.harness = plan.to_harness;
             self.dir = plan.to_cwd;
-            self.native = None;
-            self.seed = Some(plan.seed);
+            if let Some(resume_native) = plan.resume_native {
+                self.native = Some(resume_native);
+                self.seed = (!plan.seed.is_empty()).then_some(plan.seed);
+                self.inject_seed_on_resume = self.seed.is_some();
+            } else {
+                self.native = None;
+                self.seed = Some(plan.seed);
+                self.inject_seed_on_resume = false;
+            }
+            self.session_needs_record = true;
             for line in lost(&buffer, &self.me) {
                 append(self.lb, self.thread, &line).await?;
                 self.wrote = true;
@@ -445,16 +460,36 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 {
                     return Err(HandoffError::ActiveTurn { turn, by, device }.into());
                 }
-                self.native = None;
+                self.session_needs_record = true;
+                if let Some(delta) = delta_since_target_last_seen(
+                    &buffer,
+                    &self.me.by,
+                    &self.me.device,
+                    self.harness,
+                    &self.dir,
+                    None,
+                ) {
+                    self.native = Some(delta.native);
+                    self.seed = (!delta.seed.is_empty()).then_some(delta.seed);
+                    self.inject_seed_on_resume = self.seed.is_some();
+                } else {
+                    self.native = None;
+                    self.inject_seed_on_resume = false;
+                }
             } else {
                 self.native = Some(s.native.to_string());
+                self.inject_seed_on_resume = false;
+                self.session_needs_record = false;
             }
         }
-        self.seed = if self.native.is_none() && !buffer.turns().is_empty() {
-            Some(build_handoff_seed(&buffer, None))
-        } else {
-            buffer.fork().map(|fork| fork.seed.to_string())
-        };
+        if !self.inject_seed_on_resume {
+            self.seed =
+                if self.native.is_none() && !buffer_since_last_clear(&buffer).turns().is_empty() {
+                    Some(build_handoff_seed(&buffer, None))
+                } else {
+                    buffer.fork().map(|fork| fork.seed.to_string())
+                };
+        }
         for line in lost(&buffer, &self.me) {
             append(self.lb, self.thread, &line).await?;
             self.wrote = true;
@@ -481,11 +516,12 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
             self.news.clear();
             self.news_due = None;
+            self.inject_seed_on_resume = false;
             if self.native.is_none()
                 && let Ok(buffer) = read(self.lb, self.thread).await
             {
                 let prefix = buffer_before_turn(&buffer, to);
-                self.seed = if !prefix.turns().is_empty() {
+                self.seed = if !buffer_since_last_clear(&prefix).turns().is_empty() {
                     Some(build_handoff_seed(&prefix, None))
                 } else {
                     prefix.fork().map(|fork| fork.seed.to_string())
@@ -563,8 +599,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             return self.end(turn, Outcome::Failed, Some(why)).await;
         }
 
+        let inject_seed = fresh || self.inject_seed_on_resume;
         let told = match &self.seed {
-            Some(seed) if fresh => format!("{seed}\n\n{prompt}"),
+            Some(seed) if inject_seed && !seed.is_empty() => format!("{seed}\n\n{prompt}"),
             _ => prompt,
         };
         let pictures = self.pictures(&told).await;
@@ -577,6 +614,8 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                     Ok((native, cwd)) => {
                         self.native = Some(native.clone());
                         self.seed = None;
+                        self.inject_seed_on_resume = false;
+                        self.session_needs_record = false;
                         let harness = self.harness.id().into();
                         let session = Body::Session { harness, native, cwd };
                         self.write_all([rewind, session, start]).await?;
@@ -602,8 +641,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         };
         match said {
             Ok(()) => {
-                if fresh {
+                if inject_seed {
                     self.seed = None;
+                    self.inject_seed_on_resume = false;
                 }
                 self.waiting.push(turn);
                 Ok(())
@@ -1049,8 +1089,9 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn began(&mut self, session: String, cwd: String) -> Result<(), Error> {
-        if self.native.as_ref() != Some(&session) {
+        if self.native.as_ref() != Some(&session) || self.session_needs_record {
             self.native = Some(session.clone());
+            self.session_needs_record = false;
             let harness = self.harness.id().into();
             self.write(Body::Session { harness, native: session, cwd })
                 .await?;
@@ -1245,21 +1286,37 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
         }
 
-        if self.opts.capture_git_checkpoint {
+        // Capture a lightweight local-only hidden git ref (`refs/lb/checkpoints/<thread>/<turn>`)
+        // on every settled turn in a git repo (zero vault sync cost) so rewind can offer
+        // "Revert files too" vs "Revert and keep changes".
+        {
             let dir = self.dir.clone();
-            let captured = tokio::task::spawn_blocking(move || {
-                crate::worktree::capture_git_checkpoint(&dir)
+            let thread_id = self.thread;
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::worktree::capture_local_checkpoint(&dir, thread_id, turn)
             })
             .await;
-            if let Ok(Ok(Some(checkpoint))) = captured
-                && let Ok(bytes) = serde_json::to_vec(&checkpoint)
+        }
+
+        // When `capture_git_checkpoint` is enabled, update a single rolling `handoff_bundle.json`
+        // artifact on turn settle whenever the repo is dirty or has unpushed commits, instead of
+        // piling up unbounded per-turn diff files.
+        if self.opts.capture_git_checkpoint {
+            let dir = self.dir.clone();
+            let packed = tokio::task::spawn_blocking(move || {
+                crate::worktree::pack_handoff_bundle(&dir)
+            })
+            .await;
+            if let Ok(Ok(Some(bundle))) = packed
+                && bundle.manifest.is_dirty_or_unpushed()
+                && let Ok(bytes) = bundle.to_json_bytes()
                 && let Ok((_, Some(line))) = import_artifact_bytes_as(
                     self.lb,
                     self.thread,
                     &self.me,
-                    "git_checkpoint.json",
-                    Some("git_checkpoint.json"),
-                    "git_checkpoint.json",
+                    crate::worktree::HANDOFF_BUNDLE_ARTIFACT_NAME,
+                    Some(crate::worktree::HANDOFF_BUNDLE_ARTIFACT_NAME),
+                    crate::worktree::HANDOFF_BUNDLE_ARTIFACT_NAME,
                     &bytes,
                     Some(turn),
                     ConflictPolicy::NewSnapshot,
@@ -1494,6 +1551,8 @@ mod tests {
             native: None,
             dir: dir.clone(),
             seed: None,
+            inject_seed_on_resume: false,
+            session_needs_record: false,
             pending_handoff: None,
             current: None,
             waiting: Vec::new(),
@@ -1544,6 +1603,8 @@ mod tests {
             native: Some("sess-test".into()),
             dir: opts.dir.clone(),
             seed: None,
+            inject_seed_on_resume: false,
+            session_needs_record: false,
             pending_handoff: None,
             current: None,
             waiting: Vec::new(),
