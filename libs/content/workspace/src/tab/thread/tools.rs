@@ -165,6 +165,11 @@ fn pixels_with(mcp: &mut Mcp, path: &str) -> Result<DynamicImage, String> {
 }
 
 fn dispatch_call(mcp: &mut Mcp, call: &Call) -> ToolOutcome {
+    if call.name == "attach" {
+        return ToolOutcome::err(
+            "attach is not available in Lockbook cloud chat (no local filesystem access)",
+        );
+    }
     let path = call.args.get("path").and_then(Value::as_str);
     if let Some(path) = path.filter(|path| call.name == "read" && lb_chat::shown(path)) {
         return match look_with(mcp, path) {
@@ -193,6 +198,7 @@ impl Tools for ThreadTools {
         self.mcp()
             .schemas()
             .into_iter()
+            .filter(|s| s.name != "attach")
             .map(|s| ToolSchema {
                 name: s.name,
                 description: s.description,
@@ -211,13 +217,13 @@ impl Tools for ThreadTools {
     }
 
     fn is_concurrent_safe(&self, call: &Call) -> bool {
-        Mcp::is_read_only_tool(&call.name)
+        call.name != "attach" && Mcp::is_read_only_tool(&call.name)
     }
 
     fn call_async(
         &mut self, call: &Call,
     ) -> Option<Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'static>>> {
-        if !self.is_concurrent_safe(call) {
+        if call.name == "attach" || !self.is_concurrent_safe(call) {
             return None;
         }
         let scope = self.mcp().scope().clone();
@@ -235,6 +241,9 @@ impl Tools for ThreadTools {
     }
 
     fn wants(&mut self, call: &Call) -> Option<Wanted> {
+        if call.name == "attach" {
+            return None;
+        }
         self.mcp().wants_call(&call.name, &call.args).map(wanted)
     }
 
@@ -521,5 +530,29 @@ mod tests {
         tools.prepare("/home/");
         let edit = json!({"path": "/plans/q1.md", "old": "ship", "new": "land"});
         assert!(done(call(&mut tools, "edit", edit)).1);
+    }
+
+    #[test]
+    fn cloud_chat_tools_hide_and_reject_attach() {
+        let lb = test_lb();
+        let own = lb.create_at_path("/home/talk.thread").unwrap();
+        let mut tools = ThreadTools::new(lb.clone(), own.id);
+        tools.prepare("/home/");
+
+        assert!(
+            tools.schemas().iter().all(|s| s.name != "attach"),
+            "attach must be hidden from cloud chat schemas"
+        );
+        let attach_call = Call {
+            id: "a1".into(),
+            name: "attach".into(),
+            args: json!({ "path": "/etc/passwd" }),
+            echo: None,
+        };
+        assert!(!tools.is_concurrent_safe(&attach_call));
+        assert!(tools.call_async(&attach_call).is_none());
+        assert!(Tools::wants(&mut tools, &attach_call).is_none());
+        let (text, ok) = done(tools.call(&attach_call));
+        assert!(!ok && text.contains("attach"), "expected attach rejection, got: {text}");
     }
 }

@@ -22,6 +22,21 @@ use std::process::{Command, Stdio};
 /// Larger untracked files are omitted and listed in [`GitCheckpoint::skipped_files`].
 pub const MAX_UNTRACKED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Maximum decoded size (in bytes) of a checkpoint patch payload.
+pub const MAX_PATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum decoded size (in bytes) of a serialized [`GitCheckpoint`] JSON document.
+pub const MAX_CHECKPOINT_JSON_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum aggregate decoded size (in bytes) restored from a single [`GitCheckpoint`].
+pub const MAX_TOTAL_RESTORED_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum number of untracked files accepted when materializing a [`GitCheckpoint`].
+pub const MAX_UNTRACKED_FILE_COUNT: usize = 4096;
+
+/// Upper bound on initial `Vec::with_capacity` during untrusted blob decompression.
+const MAX_INITIAL_DECODE_CAPACITY: usize = 1024 * 1024;
+
 /// Minimum payload size (in bytes) before attempting gzip compression.
 const COMPRESS_THRESHOLD_BYTES: usize = 256;
 
@@ -34,6 +49,10 @@ pub enum WorktreeError {
     NotAGitRepo(PathBuf),
     TargetExists(PathBuf),
     UnsafePath(String),
+    InvalidCommit(String),
+    InvalidBranch(String),
+    PayloadTooLarge { kind: &'static str, max_bytes: usize },
+    TooManyFiles { count: usize, max_files: usize },
     MissingBaseCommit { commit: String, detail: String },
     Git { args: Vec<String>, detail: String },
 }
@@ -55,6 +74,18 @@ impl fmt::Display for WorktreeError {
             }
             WorktreeError::UnsafePath(path) => {
                 write!(f, "refusing to restore unsafe path from checkpoint: {path}")
+            }
+            WorktreeError::InvalidCommit(commit) => {
+                write!(f, "invalid git commit OID: {commit}")
+            }
+            WorktreeError::InvalidBranch(branch) => {
+                write!(f, "invalid git branch name: {branch}")
+            }
+            WorktreeError::PayloadTooLarge { kind, max_bytes } => {
+                write!(f, "checkpoint {kind} exceeds maximum allowed size of {max_bytes} bytes")
+            }
+            WorktreeError::TooManyFiles { count, max_files } => {
+                write!(f, "checkpoint contains {count} untracked files (maximum is {max_files})")
             }
             WorktreeError::MissingBaseCommit { commit, detail } => {
                 write!(f, "base commit {commit} is not available locally or on origin: {detail}")
@@ -134,16 +165,43 @@ impl EncodedBlob {
     }
 
     pub fn decode(&self) -> Result<Vec<u8>, WorktreeError> {
+        self.decode_limited(MAX_PATCH_BYTES)
+    }
+
+    pub fn decode_limited(&self, max_bytes: usize) -> Result<Vec<u8>, WorktreeError> {
         if self.uncompressed_len == 0 && self.data_base64.is_empty() {
             return Ok(Vec::new());
         }
-        let decoded = base64::decode(&self.data_base64)?;
         match self.compression {
-            Compression::None => Ok(decoded),
+            Compression::None => {
+                let max_b64 = max_bytes.div_ceil(3).saturating_mul(4);
+                if self.data_base64.len() > max_b64 {
+                    return Err(WorktreeError::PayloadTooLarge { kind: "blob", max_bytes });
+                }
+                let decoded = base64::decode(&self.data_base64)?;
+                if decoded.len() > max_bytes {
+                    return Err(WorktreeError::PayloadTooLarge { kind: "blob", max_bytes });
+                }
+                Ok(decoded)
+            }
             Compression::Gzip => {
-                let mut decoder = GzDecoder::new(&decoded[..]);
-                let mut out = Vec::with_capacity(self.uncompressed_len);
-                decoder.read_to_end(&mut out)?;
+                let max_compressed = max_bytes.saturating_add(64 * 1024);
+                let max_b64 = max_compressed.div_ceil(3).saturating_mul(4);
+                if self.data_base64.len() > max_b64 {
+                    return Err(WorktreeError::PayloadTooLarge { kind: "gzip blob", max_bytes });
+                }
+                let decoded = base64::decode(&self.data_base64)?;
+                let decoder = GzDecoder::new(&decoded[..]);
+                let cap = self
+                    .uncompressed_len
+                    .min(max_bytes)
+                    .min(MAX_INITIAL_DECODE_CAPACITY);
+                let mut out = Vec::with_capacity(cap);
+                let limit = (max_bytes as u64).saturating_add(1);
+                decoder.take(limit).read_to_end(&mut out)?;
+                if out.len() > max_bytes {
+                    return Err(WorktreeError::PayloadTooLarge { kind: "gzip blob", max_bytes });
+                }
                 Ok(out)
             }
         }
@@ -203,6 +261,12 @@ impl GitCheckpoint {
     }
 
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, WorktreeError> {
+        if bytes.len() > MAX_CHECKPOINT_JSON_BYTES {
+            return Err(WorktreeError::PayloadTooLarge {
+                kind: "checkpoint JSON",
+                max_bytes: MAX_CHECKPOINT_JSON_BYTES,
+            });
+        }
         Ok(serde_json::from_slice(bytes)?)
     }
 
@@ -214,9 +278,16 @@ impl GitCheckpoint {
     }
 
     pub fn from_gzip_bytes(bytes: &[u8]) -> Result<Self, WorktreeError> {
-        let mut decoder = GzDecoder::new(bytes);
+        let decoder = GzDecoder::new(bytes);
         let mut json = Vec::new();
-        decoder.read_to_end(&mut json)?;
+        let limit = (MAX_CHECKPOINT_JSON_BYTES as u64).saturating_add(1);
+        decoder.take(limit).read_to_end(&mut json)?;
+        if json.len() > MAX_CHECKPOINT_JSON_BYTES {
+            return Err(WorktreeError::PayloadTooLarge {
+                kind: "checkpoint JSON",
+                max_bytes: MAX_CHECKPOINT_JSON_BYTES,
+            });
+        }
         Self::from_json_bytes(&json)
     }
 }
@@ -296,6 +367,7 @@ pub fn capture_git_checkpoint(dir: &Path) -> Result<Option<GitCheckpoint>, Workt
             "--full-index",
             "--no-ext-diff",
             &base_commit,
+            "--",
         ],
     )?;
     let patch = EncodedBlob::encode(&diff_bytes)?;
@@ -369,19 +441,58 @@ pub fn materialize_worktree_with_options(
         return Err(WorktreeError::NotAGitRepo(local_repo.to_path_buf()));
     }
 
-    let worktree_path = absolutize(target_worktree_dir)?;
-    if worktree_path.exists() {
-        return Err(WorktreeError::TargetExists(worktree_path));
-    }
-    if let Some(parent) = worktree_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
     let base_commit = options
         .base_override
         .as_deref()
         .unwrap_or(&checkpoint.base_commit)
         .to_string();
+    validate_commit_oid(&base_commit)?;
+
+    if let Some(branch) = options.branch.as_deref() {
+        validate_branch_name(local_repo, branch)?;
+    }
+
+    if checkpoint.untracked_files.len() > MAX_UNTRACKED_FILE_COUNT {
+        return Err(WorktreeError::TooManyFiles {
+            count: checkpoint.untracked_files.len(),
+            max_files: MAX_UNTRACKED_FILE_COUNT,
+        });
+    }
+
+    // Pre-validate all untracked paths and decode patch + untracked blobs (with size caps)
+    // BEFORE creating any worktree or branch so malformed checkpoints leave no orphans.
+    let patch_bytes = checkpoint.patch.decode_limited(MAX_PATCH_BYTES)?;
+    let mut total_bytes = patch_bytes.len();
+    if total_bytes > MAX_TOTAL_RESTORED_BYTES {
+        return Err(WorktreeError::PayloadTooLarge {
+            kind: "restored payload",
+            max_bytes: MAX_TOTAL_RESTORED_BYTES,
+        });
+    }
+    let mut decoded_untracked: Vec<(&CapturedFile, Vec<u8>)> =
+        Vec::with_capacity(checkpoint.untracked_files.len());
+    for file in &checkpoint.untracked_files {
+        validate_relative_path(&file.path)?;
+        let bytes = file
+            .content
+            .decode_limited(MAX_UNTRACKED_FILE_BYTES as usize)?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_TOTAL_RESTORED_BYTES {
+            return Err(WorktreeError::PayloadTooLarge {
+                kind: "restored payload",
+                max_bytes: MAX_TOTAL_RESTORED_BYTES,
+            });
+        }
+        decoded_untracked.push((file, bytes));
+    }
+
+    let worktree_path = absolutize(target_worktree_dir)?;
+    if std::fs::symlink_metadata(&worktree_path).is_ok() {
+        return Err(WorktreeError::TargetExists(worktree_path));
+    }
+    if let Some(parent) = worktree_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
 
     ensure_commit_available(local_repo, &base_commit)?;
 
@@ -390,29 +501,56 @@ pub fn materialize_worktree_with_options(
         Some(branch) => {
             git_stdout(
                 local_repo,
-                &["worktree", "add", "-b", branch, &worktree_str, &base_commit],
+                &["worktree", "add", "-b", branch, "--", &worktree_str, &base_commit],
             )?;
         }
         None => {
-            git_stdout(local_repo, &["worktree", "add", "--detach", &worktree_str, &base_commit])?;
+            git_stdout(
+                local_repo,
+                &["worktree", "add", "--detach", "--", &worktree_str, &base_commit],
+            )?;
         }
     }
+
+    let applied = apply_checkpoint_to_worktree(
+        &worktree_path,
+        &base_commit,
+        &patch_bytes,
+        &decoded_untracked,
+        &checkpoint.skipped_files,
+    );
+    match applied {
+        Ok(report) => Ok(report),
+        Err(err) => {
+            rollback_worktree(local_repo, &worktree_path, options.branch.as_deref());
+            Err(err)
+        }
+    }
+}
+
+fn apply_checkpoint_to_worktree(
+    worktree_path: &Path, base_commit: &str, patch_bytes: &[u8],
+    decoded_untracked: &[(&CapturedFile, Vec<u8>)], skipped_files: &[String],
+) -> Result<WorktreeHandoffReport, WorktreeError> {
+    let canon_worktree = std::fs::canonicalize(worktree_path)?;
 
     let mut conflicted: BTreeSet<String> = BTreeSet::new();
     let mut reject_files_written = false;
     let mut apply_detail = String::new();
 
-    let patch_bytes = checkpoint.patch.decode()?;
     if !patch_bytes.is_empty() {
-        let output =
-            git_with_stdin(&worktree_path, &["apply", "--3way", "--whitespace=nowarn", "-"], &patch_bytes)?;
+        let output = git_with_stdin(
+            worktree_path,
+            &["apply", "--3way", "--whitespace=nowarn", "-"],
+            patch_bytes,
+        )?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             apply_detail = stderr.clone();
 
             // Collect files in unmerged state from 3-way merge conflicts.
             let unmerged = git_stdout_optional(
-                &worktree_path,
+                worktree_path,
                 &["diff", "--name-only", "--diff-filter=U"],
             )
             .unwrap_or_default();
@@ -430,9 +568,9 @@ pub fn materialize_worktree_with_options(
             // rejected hunks are left in `.rej` files for the receiving agent.
             if unmerged.trim().is_empty() {
                 let rej = git_with_stdin(
-                    &worktree_path,
+                    worktree_path,
                     &["apply", "--reject", "--whitespace=nowarn", "-"],
-                    &patch_bytes,
+                    patch_bytes,
                 )?;
                 let rej_stderr = String::from_utf8_lossy(&rej.stderr).trim().to_string();
                 for path in parse_apply_conflict_paths(&rej_stderr) {
@@ -447,42 +585,48 @@ pub fn materialize_worktree_with_options(
     }
 
     let mut untracked_conflicts = Vec::new();
-    for file in &checkpoint.untracked_files {
-        validate_relative_path(&file.path)?;
-        let dest = worktree_path.join(&file.path);
-        let bytes = file.content.decode()?;
-        if dest.exists() {
-            let existing = std::fs::read(&dest).unwrap_or_default();
-            if existing != bytes {
-                conflicted.insert(file.path.clone());
-                untracked_conflicts.push(file.path.clone());
-                let incoming = worktree_path.join(format!("{}.handoff", file.path));
-                if let Some(parent) = incoming.parent() {
-                    std::fs::create_dir_all(parent)?;
+    for (file, bytes) in decoded_untracked {
+        let dest = ensure_no_symlinks_in_chain(worktree_path, &file.path)?;
+        match std::fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(WorktreeError::UnsafePath(file.path.clone()));
                 }
-                std::fs::write(&incoming, &bytes)?;
-                if file.executable {
-                    set_executable(&incoming)?;
+                let same = meta.file_type().is_file()
+                    && std::fs::read(&dest).is_ok_and(|existing| existing == *bytes);
+                if !same {
+                    conflicted.insert(file.path.clone());
+                    untracked_conflicts.push(file.path.clone());
+                    let handoff_rel = format!("{}.handoff", file.path);
+                    write_worktree_file_safely(
+                        worktree_path,
+                        &canon_worktree,
+                        &handoff_rel,
+                        bytes,
+                        file.executable,
+                    )?;
                 }
             }
-            continue;
-        }
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&dest, &bytes)?;
-        if file.executable {
-            set_executable(&dest)?;
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                write_worktree_file_safely(
+                    worktree_path,
+                    &canon_worktree,
+                    &file.path,
+                    bytes,
+                    file.executable,
+                )?;
+            }
+            Err(err) => return Err(WorktreeError::Io(err)),
         }
     }
 
     let conflicted_files: Vec<String> = conflicted.into_iter().collect();
-    let skipped_files = checkpoint.skipped_files.clone();
+    let skipped_files = skipped_files.to_vec();
     let applied_cleanly = conflicted_files.is_empty() && apply_detail.is_empty();
 
     let agent_handoff_note = build_agent_handoff_note(
-        &worktree_path,
-        &base_commit,
+        worktree_path,
+        base_commit,
         &conflicted_files,
         &untracked_conflicts,
         &skipped_files,
@@ -491,13 +635,84 @@ pub fn materialize_worktree_with_options(
     );
 
     Ok(WorktreeHandoffReport {
-        worktree_path,
-        base_commit,
+        worktree_path: worktree_path.to_path_buf(),
+        base_commit: base_commit.to_string(),
         applied_cleanly,
         conflicted_files,
         skipped_files,
         agent_handoff_note,
     })
+}
+
+fn rollback_worktree(local_repo: &Path, worktree_path: &Path, branch: Option<&str>) {
+    let worktree_str = worktree_path.to_string_lossy().into_owned();
+    let _ = git_run(local_repo, &["worktree", "remove", "--force", "--", &worktree_str]);
+    if std::fs::symlink_metadata(worktree_path).is_ok() {
+        let _ = std::fs::remove_dir_all(worktree_path);
+    }
+    let _ = git_run(local_repo, &["worktree", "prune"]);
+    if let Some(branch) = branch {
+        let _ = git_run(local_repo, &["branch", "-D", "--", branch]);
+    }
+}
+
+fn ensure_no_symlinks_in_chain(worktree_path: &Path, rel_path: &str) -> Result<PathBuf, WorktreeError> {
+    validate_relative_path(rel_path)?;
+    let mut cur = worktree_path.to_path_buf();
+    for comp in Path::new(rel_path).components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(WorktreeError::UnsafePath(rel_path.to_string()));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(WorktreeError::Io(err)),
+        }
+    }
+    Ok(worktree_path.join(rel_path))
+}
+
+fn write_worktree_file_safely(
+    worktree_path: &Path, canon_worktree: &Path, rel_path: &str, bytes: &[u8], executable: bool,
+) -> Result<(), WorktreeError> {
+    let dest = ensure_no_symlinks_in_chain(worktree_path, rel_path)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+        let canon_parent = std::fs::canonicalize(parent)?;
+        if !canon_parent.starts_with(canon_worktree) {
+            return Err(WorktreeError::UnsafePath(rel_path.to_string()));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&dest).map_err(|err| {
+        if is_nofollow_error(&err) {
+            WorktreeError::UnsafePath(rel_path.to_string())
+        } else {
+            WorktreeError::Io(err)
+        }
+    })?;
+    file.write_all(bytes)?;
+    if executable {
+        set_file_executable(&file)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_nofollow_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::ELOOP))
+}
+
+#[cfg(not(unix))]
+fn is_nofollow_error(_err: &std::io::Error) -> bool {
+    false
 }
 
 fn find_remote_base_commit(repo_root: &Path, head_commit: &str) -> Result<String, WorktreeError> {
@@ -551,13 +766,14 @@ fn find_remote_base_commit(repo_root: &Path, head_commit: &str) -> Result<String
 }
 
 fn ensure_commit_available(local_repo: &Path, commit: &str) -> Result<(), WorktreeError> {
+    validate_commit_oid(commit)?;
     let spec = format!("{commit}^{{commit}}");
     if git_status_ok(local_repo, &["cat-file", "-e", &spec]) {
         return Ok(());
     }
 
     // Try fetching the specific commit first, then fall back to fetching origin refs.
-    let first = git_run(local_repo, &["fetch", "origin", commit])?;
+    let first = git_run(local_repo, &["fetch", "origin", "--", commit])?;
     if !first.status.success() {
         let _ = git_run(local_repo, &["fetch", "origin"]);
     }
@@ -575,6 +791,26 @@ fn ensure_commit_available(local_repo: &Path, commit: &str) -> Result<(), Worktr
             detail
         },
     })
+}
+
+fn validate_commit_oid(commit: &str) -> Result<(), WorktreeError> {
+    if (commit.len() == 40 || commit.len() == 64)
+        && commit.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        Ok(())
+    } else {
+        Err(WorktreeError::InvalidCommit(commit.to_string()))
+    }
+}
+
+fn validate_branch_name(local_repo: &Path, branch: &str) -> Result<(), WorktreeError> {
+    if branch.is_empty() || branch.starts_with('-') || branch.contains('\0') {
+        return Err(WorktreeError::InvalidBranch(branch.to_string()));
+    }
+    if !git_status_ok(local_repo, &["check-ref-format", "--branch", branch]) {
+        return Err(WorktreeError::InvalidBranch(branch.to_string()));
+    }
+    Ok(())
 }
 
 fn compute_subpath(repo_root: &Path, dir: &Path) -> Option<String> {
@@ -597,21 +833,32 @@ fn absolutize(path: &Path) -> Result<PathBuf, WorktreeError> {
 }
 
 fn validate_relative_path(path: &str) -> Result<(), WorktreeError> {
-    if path.is_empty() {
+    if path.is_empty() || path.contains('\0') || path.contains('\\') {
         return Err(WorktreeError::UnsafePath(path.to_string()));
     }
     let p = Path::new(path);
     if p.is_absolute() {
         return Err(WorktreeError::UnsafePath(path.to_string()));
     }
+    let mut has_normal = false;
     for comp in p.components() {
         match comp {
-            Component::Normal(_) => {}
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+            Component::Normal(name) => {
+                let Some(name_str) = name.to_str() else {
+                    return Err(WorktreeError::UnsafePath(path.to_string()));
+                };
+                if name_str.eq_ignore_ascii_case(".git") {
+                    return Err(WorktreeError::UnsafePath(path.to_string()));
+                }
+                has_normal = true;
+            }
+            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(WorktreeError::UnsafePath(path.to_string()));
             }
         }
+    }
+    if !has_normal {
+        return Err(WorktreeError::UnsafePath(path.to_string()));
     }
     Ok(())
 }
@@ -744,16 +991,16 @@ fn is_executable(_meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn set_executable(path: &Path) -> Result<(), WorktreeError> {
+fn set_file_executable(file: &std::fs::File) -> Result<(), WorktreeError> {
     use std::os::unix::fs::PermissionsExt;
-    let mut perms = std::fs::metadata(path)?.permissions();
+    let mut perms = file.metadata()?.permissions();
     perms.set_mode(perms.mode() | 0o111);
-    std::fs::set_permissions(path, perms)?;
+    file.set_permissions(perms)?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &Path) -> Result<(), WorktreeError> {
+fn set_file_executable(_file: &std::fs::File) -> Result<(), WorktreeError> {
     Ok(())
 }
 
@@ -813,4 +1060,241 @@ fn git_with_stdin(
         stdin.write_all(stdin_bytes)?;
     }
     Ok(child.wait_with_output()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("lb-wt-sec-{prefix}-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git must be installed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_repo(dir: &Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "--initial-branch=main"]);
+        git(dir, &["config", "user.name", "Test User"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("README.md"), "hi\n").unwrap();
+        git(dir, &["add", "README.md"]);
+        git(dir, &["commit", "-m", "init"]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn minimal_checkpoint(base_commit: &str) -> GitCheckpoint {
+        GitCheckpoint {
+            remote_url: None,
+            repo_root: "/repo".into(),
+            subpath: None,
+            branch: "main".into(),
+            head_commit: base_commit.into(),
+            base_commit: base_commit.into(),
+            patch: EncodedBlob::empty(),
+            untracked_files: Vec::new(),
+            skipped_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_relative_path_rejects_git_backslash_nul_and_traversal() {
+        for bad in [
+            "",
+            ".",
+            "./a.txt",
+            "../outside.txt",
+            "a/../b.txt",
+            "/etc/passwd",
+            ".git",
+            ".git/config",
+            ".GIT/hooks/pre-commit",
+            "sub/.git/hooks/post-checkout",
+            "sub/.GiT/HEAD",
+            r"sub\evil.txt",
+            "a\0b.txt",
+        ] {
+            assert!(
+                matches!(validate_relative_path(bad), Err(WorktreeError::UnsafePath(_))),
+                "expected UnsafePath for {bad:?}"
+            );
+        }
+
+        for good in ["README.md", "src/lib.rs", ".gitignore", ".github/workflows/ci.yml"] {
+            assert!(validate_relative_path(good).is_ok(), "expected ok for {good:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_git_argument_and_refspec_injection() {
+        let tmp = TempDir::new("arg-inj");
+        let repo = tmp.path().join("repo");
+        let head = init_repo(&repo);
+
+        for malicious_commit in [
+            "--upload-pack=touch /tmp/pwned",
+            "+refs/heads/evil:refs/heads/main",
+            "HEAD",
+            "deadbeef",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let mut cp = minimal_checkpoint(&head);
+            cp.base_commit = malicious_commit.into();
+            let wt = tmp.path().join(format!("wt-{}", Uuid::new_v4()));
+            let err = materialize_worktree(&repo, &wt, &cp).unwrap_err();
+            assert!(
+                matches!(err, WorktreeError::InvalidCommit(_)),
+                "expected InvalidCommit for {malicious_commit:?}, got {err:?}"
+            );
+            assert!(!wt.exists());
+        }
+
+        for malicious_branch in ["", "--force", "-b", "HEAD", "bad..branch", "a\0b"] {
+            let cp = minimal_checkpoint(&head);
+            let wt = tmp.path().join(format!("wt-br-{}", Uuid::new_v4()));
+            let err = materialize_worktree_with_options(
+                &repo,
+                &wt,
+                &cp,
+                &WorktreeOptions { branch: Some(malicious_branch.into()), base_override: None },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, WorktreeError::InvalidBranch(_)),
+                "expected InvalidBranch for {malicious_branch:?}, got {err:?}"
+            );
+            assert!(!wt.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_blocked_and_rolls_back_worktree_and_branch() {
+        let tmp = TempDir::new("symlink");
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let _ = init_repo(&repo);
+
+        // Commit a directory symlink and a dangling file symlink inside the repository.
+        std::os::unix::fs::symlink(&outside, repo.join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("dangling_target.sh"), repo.join("dangling.sh"))
+            .unwrap();
+        git(&repo, &["add", "escape_dir", "dangling.sh"]);
+        git(&repo, &["commit", "-m", "add symlinks"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+
+        // 1. Escape through symlinked directory must fail, write nothing outside, and roll back.
+        let mut cp_dir = minimal_checkpoint(&head);
+        cp_dir.untracked_files.push(CapturedFile {
+            path: "escape_dir/pwn.sh".into(),
+            executable: true,
+            content: EncodedBlob::encode(b"#!/bin/sh\necho pwned\n").unwrap(),
+        });
+        let wt1 = tmp.path().join("wt-sym-dir");
+        let err = materialize_worktree_with_options(
+            &repo,
+            &wt1,
+            &cp_dir,
+            &WorktreeOptions { branch: Some("handoff/sym-dir".into()), base_override: None },
+        )
+        .unwrap_err();
+        assert!(matches!(err, WorktreeError::UnsafePath(_)), "got {err:?}");
+        assert!(!outside.join("pwn.sh").exists(), "must not write outside worktree");
+        assert!(std::fs::symlink_metadata(&wt1).is_err(), "worktree dir must be rolled back");
+        assert!(
+            !git_status_ok(&repo, &["show-ref", "--verify", "--quiet", "refs/heads/handoff/sym-dir"]),
+            "created branch must be deleted on rollback"
+        );
+        let wt_list = git(&repo, &["worktree", "list", "--porcelain"]);
+        assert!(
+            !wt_list.contains(&wt1.to_string_lossy().into_owned()),
+            "worktree must not remain registered: {wt_list}"
+        );
+
+        // 2. Writing onto a dangling symlink must also fail and not create the target outside.
+        let mut cp_dangling = minimal_checkpoint(&head);
+        cp_dangling.untracked_files.push(CapturedFile {
+            path: "dangling.sh".into(),
+            executable: true,
+            content: EncodedBlob::encode(b"#!/bin/sh\necho pwned\n").unwrap(),
+        });
+        let wt2 = tmp.path().join("wt-sym-dangling");
+        let err = materialize_worktree(&repo, &wt2, &cp_dangling).unwrap_err();
+        assert!(matches!(err, WorktreeError::UnsafePath(_)), "got {err:?}");
+        assert!(
+            !outside.join("dangling_target.sh").exists(),
+            "must not materialize through dangling symlink"
+        );
+        assert!(std::fs::symlink_metadata(&wt2).is_err(), "worktree dir must be rolled back");
+    }
+
+    #[test]
+    fn bounded_decode_prevents_oom_and_rejects_oversized_payloads() {
+        // Untrusted huge `uncompressed_len` with tiny gzip payload must NOT panic on OOM.
+        let mut small = EncodedBlob::encode(&vec![b'x'; 512]).unwrap();
+        assert_eq!(small.compression, Compression::Gzip);
+        small.uncompressed_len = usize::MAX;
+        let decoded = small.decode_limited(1024).unwrap();
+        assert_eq!(decoded.len(), 512);
+
+        // Gzip bomb exceeding limit must fail with PayloadTooLarge.
+        let big = EncodedBlob::encode(&vec![0u8; 8192]).unwrap();
+        assert_eq!(big.compression, Compression::Gzip);
+        let err = big.decode_limited(1024).unwrap_err();
+        assert!(matches!(err, WorktreeError::PayloadTooLarge { .. }), "got {err:?}");
+
+        // Compression::None exceeding limit must also fail with PayloadTooLarge.
+        let raw = EncodedBlob {
+            compression: Compression::None,
+            data_base64: base64::encode(vec![b'a'; 200]),
+            uncompressed_len: 200,
+        };
+        let err = raw.decode_limited(100).unwrap_err();
+        assert!(matches!(err, WorktreeError::PayloadTooLarge { .. }), "got {err:?}");
+
+        // `from_gzip_bytes` rejects a gzip stream decompressing past MAX_CHECKPOINT_JSON_BYTES.
+        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..=128 {
+            encoder.write_all(&chunk).unwrap();
+        }
+        let bomb = encoder.finish().unwrap();
+        let err = GitCheckpoint::from_gzip_bytes(&bomb).unwrap_err();
+        assert!(matches!(err, WorktreeError::PayloadTooLarge { .. }), "got {err:?}");
+    }
 }

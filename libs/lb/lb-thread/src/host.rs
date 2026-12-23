@@ -461,7 +461,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             self.check().await?;
         }
         let rewind = self.rewind.take();
-        if rewind.is_some() {
+        if let Some(to) = rewind {
             match self.open().is_empty() {
                 true => {
                     self.rest().await;
@@ -471,6 +471,16 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             }
             self.news.clear();
             self.news_due = None;
+            if self.native.is_none()
+                && let Ok(buffer) = read(self.lb, self.thread).await
+            {
+                let prefix = buffer_before_turn(&buffer, to);
+                self.seed = if !prefix.turns().is_empty() {
+                    Some(build_handoff_seed(&prefix, None))
+                } else {
+                    prefix.fork().map(|fork| fork.seed.to_string())
+                };
+            }
         }
         let quiet = self.open().is_empty() && self.tasks.is_empty();
         let stale = self.spawned != asked || self.ran != self.installed();
@@ -556,6 +566,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 match codex.replace(turn, &told, &pictures, service_tier).await {
                     Ok((native, cwd)) => {
                         self.native = Some(native.clone());
+                        self.seed = None;
                         let harness = self.harness.id().into();
                         let session = Body::Session { harness, native, cwd };
                         self.write_all([rewind, session, start]).await?;
@@ -1222,7 +1233,7 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
                 crate::worktree::capture_git_checkpoint(&dir)
             })
             .await;
-            if let Ok(Ok(checkpoint)) = captured
+            if let Ok(Ok(Some(checkpoint))) = captured
                 && let Ok(bytes) = serde_json::to_vec(&checkpoint)
                 && let Ok((_, Some(line))) = import_artifact_bytes_as(
                     self.lb,
@@ -1363,4 +1374,135 @@ pub(crate) fn refusal(message: &Value, text: &str) -> Option<Value> {
     let id = message.get("id")?.clone();
     let result = json!({"content": [{"type": "text", "text": text}], "isError": true});
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+fn buffer_before_turn(buffer: &lb_rs::model::thread::Buffer, to: Uuid) -> lb_rs::model::thread::Buffer {
+    let mut prefix = lb_rs::model::thread::Buffer::default();
+    for line in buffer.lines() {
+        if matches!(&line.body, Body::Start { turn, .. } if *turn == to) {
+            break;
+        }
+        prefix.push(line.clone());
+    }
+    prefix
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lb_rs::model::thread::{Buffer, Line};
+
+    fn line(body: Body) -> Line {
+        Line { id: Uuid::new_v4(), ts: 0, by: "alice".into(), device: "mac".into(), body }
+    }
+
+    #[test]
+    fn buffer_before_turn_excludes_rewound_and_subsequent_turns() {
+        let mut buffer = Buffer::default();
+        let t1 = Uuid::new_v4();
+        let t2 = Uuid::new_v4();
+        buffer.push(line(Body::Session {
+            harness: "claude_code".into(),
+            native: "c1".into(),
+            cwd: "/repo".into(),
+        }));
+        buffer.push(line(Body::Start {
+            turn: t1,
+            prompt: "first".into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        }));
+        buffer.push(line(Body::Item {
+            turn: t1,
+            agent: None,
+            item: Item::Said { text: "answer one".into(), model: "m".into() },
+        }));
+        buffer.push(line(Body::End { turn: t1, outcome: Outcome::Done, detail: None }));
+        buffer.push(line(Body::Start {
+            turn: t2,
+            prompt: "second to rewind".into(),
+            checkout: None,
+            model: None,
+            effort: None,
+            permission: None,
+            from: None,
+        }));
+        buffer.push(line(Body::Item {
+            turn: t2,
+            agent: None,
+            item: Item::Said { text: "secret rewound answer".into(), model: "m".into() },
+        }));
+        buffer.push(line(Body::End { turn: t2, outcome: Outcome::Done, detail: None }));
+
+        let prefix = buffer_before_turn(&buffer, t2);
+        assert_eq!(prefix.turns().len(), 1);
+        assert_eq!(prefix.turns()[0].prompt, "first");
+        let seed = build_handoff_seed(&prefix, None);
+        assert!(seed.contains("first"));
+        assert!(!seed.contains("second to rewind"));
+        assert!(!seed.contains("secret rewound answer"));
+
+        let empty_prefix = buffer_before_turn(&buffer, t1);
+        assert!(empty_prefix.turns().is_empty());
+    }
+
+    #[tokio::test]
+    async fn capture_turn_settle_skips_git_checkpoint_outside_git_repo() {
+        let lb = test_utils::test_core_with_account().await;
+        let thread = lb.create_at_path("non-git.thread").await.unwrap().id;
+        let dir = std::env::temp_dir().join(format!("lb-non-git-settle-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut opts = Options::new(dir.clone());
+        opts.auto_attach_embeds = false;
+        opts.capture_git_checkpoint = true;
+        let me = Me { by: lb.get_account().unwrap().username.clone(), device: "mac".into() };
+        let dirty = Notify::new();
+        let mut events = Vec::new();
+        let mut host = Host {
+            lb: &lb,
+            thread,
+            me,
+            opts: &opts,
+            on_event: |e| events.push(e),
+            dirty: &dirty,
+            harness: opts.harness,
+            running: None,
+            spawned: Settings::default(),
+            ran: None,
+            checked: true,
+            native: None,
+            dir: dir.clone(),
+            seed: None,
+            pending_handoff: None,
+            current: None,
+            waiting: Vec::new(),
+            writing: None,
+            owners: HashMap::new(),
+            seen: HashMap::new(),
+            listed: Vec::new(),
+            tasks: HashMap::new(),
+            news: Vec::new(),
+            news_due: None,
+            approvals: Vec::new(),
+            held: Vec::new(),
+            stopping: None,
+            passing: None,
+            rewind: None,
+            answered: None,
+            quiet_since: None,
+            settling: false,
+            closing: false,
+            wrote: false,
+        };
+
+        host.capture_turn_settle(Uuid::new_v4()).await;
+
+        assert!(events.is_empty(), "non-git dir must not emit git_checkpoint.json artifact");
+        let saved = read(&lb, thread).await.unwrap();
+        assert!(saved.artifacts().is_empty(), "no null checkpoint artifact should be written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

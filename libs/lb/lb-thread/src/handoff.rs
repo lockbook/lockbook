@@ -252,7 +252,11 @@ pub fn plan_handoff(
 
     let to_cwd = match (to_cwd, &from, kind) {
         (Some(cwd), _, _) => cwd,
-        (None, Some(prev), HandoffKind::SameMachine) => PathBuf::from(&prev.cwd),
+        (None, Some(prev), HandoffKind::SameMachine)
+            if prev.harness != "lockbook" && !prev.cwd.trim().is_empty() =>
+        {
+            PathBuf::from(&prev.cwd)
+        }
         (None, _, _) => return Err(HandoffError::MissingCwd),
     };
 
@@ -287,10 +291,14 @@ pub async fn handoff_in_place<S: Server, D: LocalDocuments>(
 ) -> Result<HandoffPlan, HandoffError> {
     let me = Me { by: lb.get_account()?.username.clone(), device: device.to_string() };
     let lease = Lease::take(lb, thread).await?;
-    let _ = sync(lb).await;
+    let sync_result = sync(lb).await;
     let buffer = read(lb, thread).await?;
 
     let plan = plan_handoff(&buffer, &me.by, &me.device, to_harness, to_cwd, note)?;
+    let cross_host = matches!(plan.kind, HandoffKind::CrossDevice | HandoffKind::CrossUser);
+    if cross_host {
+        sync_result?;
+    }
     if !plan.to_cwd.is_dir() {
         return Err(HandoffError::MissingDirectory(plan.to_cwd.clone()));
     }
@@ -302,7 +310,11 @@ pub async fn handoff_in_place<S: Server, D: LocalDocuments>(
     });
     append(lb, thread, &line).await?;
     drop(lease);
-    let _ = push(lb, thread).await;
+    if cross_host {
+        push(lb, thread).await?;
+    } else {
+        let _ = push(lb, thread).await;
+    }
 
     Ok(plan)
 }
@@ -486,5 +498,23 @@ mod tests {
         assert!(seed.contains("`abc1234` on branch `feat/handoff`, dirty working tree"));
         assert!(seed.contains("`src/main.rs` (+12 −3)"));
         assert!(seed.contains("<handoff-notes>\nResolve conflict in src/main.rs\n</handoff-notes>"));
+    }
+
+    #[test]
+    fn plan_handoff_refuses_to_inherit_lockbook_vault_root_or_empty_cwd() {
+        for (harness, cwd) in [("lockbook", "/"), ("claude_code", "   ")] {
+            let mut buffer = Buffer::default();
+            buffer.push(line(
+                "alice",
+                "mac",
+                Body::Session { harness: harness.into(), native: "n1".into(), cwd: cwd.into() },
+            ));
+            let err = plan_handoff(&buffer, "alice", "mac", Harness::Codex, None, None)
+                .unwrap_err();
+            assert!(
+                matches!(err, HandoffError::MissingCwd),
+                "expected MissingCwd for harness={harness} cwd={cwd:?}, got {err:?}"
+            );
+        }
     }
 }

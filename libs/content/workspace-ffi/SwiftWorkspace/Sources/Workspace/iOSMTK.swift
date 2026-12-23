@@ -1312,7 +1312,7 @@ public enum WorkspaceTab: Int {
     }
 
     func isTextEdit() -> Bool {
-        self == .Markdown || self == .PlainText
+        self == .Markdown || self == .PlainText || self == .Chat
     }
 
     func isSvg() -> Bool {

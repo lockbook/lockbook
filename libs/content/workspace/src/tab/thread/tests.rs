@@ -143,12 +143,18 @@ fn open(lines: &Buffer) -> Option<(TestWs, Uuid)> {
     let dir = std::env::temp_dir().join(format!("lb-thread-tab-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let thread = thread(&mut t);
-    thread.claude =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
-    thread.codex =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_codex.py").into();
-    thread.antigravity =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_agy.py").into();
+    thread.set_harness_cli(
+        Harness::ClaudeCode,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py"),
+    );
+    thread.set_harness_cli(
+        Harness::Codex,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_codex.py"),
+    );
+    thread.set_harness_cli(
+        Harness::Antigravity,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_agy.py"),
+    );
     thread.sessions = Some(std::env::temp_dir().join("fake-claude-sessions/projects"));
     thread.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     Some((t, id))
@@ -598,8 +604,10 @@ fn a_thread_hosted_elsewhere_is_read_here_and_continued_by_forking() {
     // the fork's first turn is this device's own session, told the record
     let dir = std::env::temp_dir().join(format!("lb-thread-tab-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    forked.claude =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py").into();
+    forked.set_harness_cli(
+        Harness::ClaudeCode,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../lb/lb-thread/tests/fake_claude.py"),
+    );
     forked.prefs = ThreadPrefs { dir: Some(dir), ..Default::default() };
     forked.send("go on".into());
     until(&mut t, "the fork's turn ends", |thread| all_ended(thread, 1));
@@ -682,9 +690,9 @@ fn lockbooks_agent_asks_for_a_key_and_answers_with_it() {
     let id = t.doc("research.thread", "");
     t.ws.open_file(id, true, true);
     t.idle(id);
-    thread(&mut t).claude = "nowhere".into();
-    thread(&mut t).codex = "nowhere".into();
-    thread(&mut t).antigravity = "nowhere".into();
+    thread(&mut t).set_harness_cli(Harness::ClaudeCode, "nowhere");
+    thread(&mut t).set_harness_cli(Harness::Codex, "nowhere");
+    thread(&mut t).set_harness_cli(Harness::Antigravity, "nowhere");
 
     until(&mut t, "models are looked for", |thread| thread.keyless || !thread.models.is_empty());
     assert!(!thread(&mut t).keyed);
@@ -1121,11 +1129,11 @@ fn the_agent_is_the_one_chosen_or_else_the_first_on_this_device() {
     assert_eq!(thread.agent(), Agent::Lockbook);
 
     thread.prefs.harness = None;
-    thread.claude = "/nowhere/claude".into();
+    thread.set_harness_cli(Harness::ClaudeCode, "/nowhere/claude");
     assert_eq!(thread.agent(), Agent::Runs(Harness::Codex), "Claude Code isn't here");
-    thread.codex = "/nowhere/codex".into();
+    thread.set_harness_cli(Harness::Codex, "/nowhere/codex");
     assert_eq!(thread.agent(), Agent::Runs(Harness::Antigravity), "Codex isn't here");
-    thread.antigravity = "/nowhere/agy".into();
+    thread.set_harness_cli(Harness::Antigravity, "/nowhere/agy");
     assert_eq!(thread.agent(), Agent::Lockbook);
 
     let session = Body::Session { harness: "codex".into(), native: "s".into(), cwd: DIR.into() };
@@ -1600,10 +1608,10 @@ fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
     let send_now = |turn: Uuid| salt.with(turn).with(("ask", 0usize));
     let remove = |turn: Uuid| salt.with(turn).with(("ask", 1usize));
 
-    let send_second = t
-        .ctx
-        .read_response(send_now(second))
-        .expect("first queued message shows Send now");
+    assert!(
+        t.ctx.read_response(send_now(second)).is_some(),
+        "first queued message shows Send now"
+    );
     assert!(
         t.ctx.read_response(send_now(third)).is_none(),
         "second queued message must not show Send now"
@@ -1615,6 +1623,12 @@ fn antigravity_queued_messages_show_send_now_only_on_the_first_queued_turn() {
 
     click(&mut t, remove_third.rect.center());
     until(&mut t, "third removed", |a| a.rows[2].view.ended.is_some());
+    t.frame();
+    t.frame();
+    let send_second = t
+        .ctx
+        .read_response(send_now(second))
+        .expect("first queued message still shows Send now");
     click(&mut t, send_second.rect.center());
     until(&mut t, "all end", |a| all_ended(a, 3));
 
@@ -1660,9 +1674,22 @@ fn open_code_fence_detection_matches_commonmark() {
     assert!(!in_open_code_fence("~~~\n```\n~~~", 11));
     assert!(in_open_code_fence("````\n```", 8));
     assert!(!in_open_code_fence("````\n```\n````", 13));
-    // Inline code on a single line is not a fenced block.
+    // Inline code on a single line is not a fenced block (even with cursor in the middle).
     assert!(!in_open_code_fence("```inline```", 12));
+    assert!(!in_open_code_fence("```inline```", 6));
     assert!(!in_open_code_fence("Run ```echo hi``` now", 21));
+    assert!(!in_open_code_fence("```rust", 0));
+    // Cursor at start of closing fence line is still inside the block.
+    assert!(in_open_code_fence("```rust\n```", 8));
+    // Trailing tabs and spaces on a closing fence still close it.
+    assert!(!in_open_code_fence("```rust\nlet x = 1;\n```\t ", 24));
+    // Blockquote and list-indented (> 3 spaces) fenced code blocks.
+    assert!(in_open_code_fence("> ```rust\n> let x = 1;", 22));
+    assert!(!in_open_code_fence("> ```rust\n> let x = 1;\n> ```", 28));
+    assert!(in_open_code_fence("- item\n    ```rust\n    let x = 1;", 33));
+    assert!(!in_open_code_fence("- item\n    ```rust\n    let x = 1;\n    ```", 41));
+    assert!(in_open_code_fence("1. ```python\n   x = 1", 21));
+    assert!(!in_open_code_fence("> ```inline```", 8));
 }
 
 #[test]
@@ -1845,17 +1872,33 @@ fn access_request_review_dialog_persists_on_touch() {
         .expect("truncated access request on touch shows Review…");
     assert!(review_btn.rect.height() >= 36.0, "touch button must be >=36pt tall");
     click(&mut t, review_btn.rect.center());
-    assert_eq!(thread(&mut t).reviewing.as_deref(), Some("access"));
+    let expected_asking = thread(&mut t).asking.clone();
+    assert!(expected_asking.is_some());
+    assert_eq!(thread(&mut t).reviewing, expected_asking);
 
-    // Must remain open across subsequent frames (regression: non-approval reviews were cleared).
-    t.frame();
+    // Must remain open across subsequent frames and hide text_rect / consume touches.
+    let out = t.frame();
+    assert!(out.text_interaction_rect.is_none(), "review modal must clear text_interaction_rect");
+    assert!(thread(&mut t).will_consume_touch(pos2(100.0, 100.0)));
     t.frame();
     assert_eq!(
-        thread(&mut t).reviewing.as_deref(),
-        Some("access"),
+        thread(&mut t).reviewing,
+        expected_asking,
         "access request review dialog must persist across frames"
     );
 
+    // Changing `asking` closes stale review modal (TOCTOU protection).
+    thread(&mut t).asking = Some(Asking {
+        path: "/different/path/".into(),
+        reason: "new request".into(),
+        write: false,
+    });
+    t.frame();
+    assert!(thread(&mut t).reviewing.is_none(), "changing asking must close stale review modal");
+
+    // Reopen and verify Escape closes it.
+    thread(&mut t).reviewing = thread(&mut t).asking.clone();
+    t.frame();
     act(&mut t, vec![key(egui::Key::Escape)]);
     assert!(thread(&mut t).reviewing.is_none());
 }
@@ -2311,9 +2354,9 @@ fn chatgpt_continue_action_emits_signin_and_signout_lb_urls() {
     t.size = egui::vec2(390.0, 844.0);
     {
         let chat = thread(&mut t);
-        chat.claude = "nowhere".into();
-        chat.codex = "nowhere".into();
-        chat.antigravity = "nowhere".into();
+        chat.set_harness_cli(Harness::ClaudeCode, "nowhere");
+        chat.set_harness_cli(Harness::Codex, "nowhere");
+        chat.set_harness_cli(Harness::Antigravity, "nowhere");
         chat.asked = true;
         chat.chatgpt_status = lb_chat::chatgpt::Status::default();
     }
@@ -2445,4 +2488,173 @@ fn artifact_modal_scans_imports_selected_and_refreshes_link_resolver() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dir_ignores_lockbook_vault_root_and_empty_cwd() {
+    let mut t = TestWs::new();
+    let mut lines = Buffer::default();
+    lines.push(line(
+        0,
+        "travis",
+        Body::Session { harness: lb_chat::HARNESS.into(), native: String::new(), cwd: "/".into() },
+    ));
+    let id = t.doc("lb-cwd.thread", &String::from_utf8(lines.serialize()).unwrap());
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+
+    let chat = thread(&mut t);
+    assert_eq!(chat.dir(), None, "Lockbook session cwd '/' must never leak as local filesystem dir");
+
+    // Empty harness session cwd must also be ignored.
+    chat.buffer.push(line(
+        1,
+        "travis",
+        Body::Session { harness: "claude_code".into(), native: "n1".into(), cwd: "   ".into() },
+    ));
+    chat.prefs.dir = Some(PathBuf::from("/explicit/folder"));
+    assert_eq!(chat.dir(), Some(PathBuf::from("/explicit/folder")));
+}
+
+#[test]
+fn touch_menu_clears_text_rect_anchors_above_composer_and_clears_auth_for_lockbook() {
+    let mut t = TestWs::new();
+    let id = t.doc("touch-menu.thread", "");
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    t.size = egui::vec2(390.0, 844.0);
+    {
+        let chat = thread(&mut t);
+        chat.set_harness_cli(Harness::ClaudeCode, "nowhere");
+        chat.set_harness_cli(Harness::Codex, "nowhere");
+        chat.set_harness_cli(Harness::Antigravity, "nowhere");
+        chat.asked = true;
+        chat.touch_menu = Some(TouchMenu::Auth);
+    }
+    // Stale TouchMenu::Auth must be cleared when agent is Lockbook.
+    t.frame();
+    assert_eq!(thread(&mut t).touch_menu, None, "TouchMenu::Auth must clear for Lockbook agent");
+
+    // Record composer text_rect before opening the touch menu.
+    let closed_out = t.frame();
+    let composer_rect = closed_out
+        .text_interaction_rect
+        .expect("composer has text_interaction_rect when closed");
+
+    let salt = thread(&mut t).salt;
+    let model_btn = t
+        .ctx
+        .read_response(salt.with("thread_model"))
+        .expect("model picker button");
+    click(&mut t, model_btn.rect.center());
+    assert_eq!(thread(&mut t).touch_menu, Some(TouchMenu::Model));
+
+    let open_out = t.frame();
+    assert!(
+        open_out.text_interaction_rect.is_none(),
+        "touch menu must clear text_interaction_rect so iOS TextPage doesn't intercept touches"
+    );
+    assert!(thread(&mut t).will_consume_touch(composer_rect.center()));
+
+    // Menu panel must sit above the composer text rect (no overlap).
+    let menu_rect = t
+        .ctx
+        .read_response(salt.with("thread_touch_menu"))
+        .expect("touch menu area")
+        .rect;
+    assert!(
+        menu_rect.bottom() <= composer_rect.top(),
+        "touch menu ({menu_rect:?}) must not overlap composer ({composer_rect:?})"
+    );
+
+    // Tapping outside dismisses the menu via the full-screen backdrop.
+    click(&mut t, pos2(10.0, 10.0));
+    assert_eq!(thread(&mut t).touch_menu, None, "tapping outside must dismiss touch menu");
+}
+
+#[test]
+fn sticky_follow_releases_on_ipad_trackpad_scroll_without_hover_and_fine_drag() {
+    let (lines, _) = exchange(6);
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    t.size = egui::vec2(768.0, 1024.0);
+    t.frame();
+    t.frame();
+    assert!(thread(&mut t).following);
+
+    // iPad trackpad two-finger scroll arrives with hover_pos == None (mouse_gone after scroll).
+    t.frame_with(vec![egui::Event::PointerGone]);
+    t.frame_with(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 18.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(
+        !thread(&mut t).following,
+        "iPad trackpad upward scroll without hover_pos must release follow"
+    );
+
+    // Re-latch follow, then test fine 120Hz upward touch drag (0.25pt delta).
+    thread(&mut t).jump = true;
+    t.frame();
+    assert!(thread(&mut t).following);
+    let start = pos2(t.size.x / 2.0, t.size.y / 2.0);
+    t.frame_with(vec![
+        egui::Event::PointerMoved(start),
+        egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    t.frame_with(vec![egui::Event::PointerMoved(pos2(start.x, start.y + 0.25))]);
+    assert!(
+        !thread(&mut t).following,
+        "fine 120Hz upward drag (>0.0pt) must release follow"
+    );
+}
+
+#[test]
+fn ios_hardware_enter_inside_open_code_fence_inserts_newline() {
+    let Some((mut t, _)) = open(&Buffer::default()) else { return };
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    t.frame();
+    t.frame();
+
+    t.frame_with(vec![egui::Event::Text("```rust".into())]);
+    t.frame_with(vec![key(egui::Key::Enter)]);
+    assert_eq!(thread(&mut t).rows.len() + thread(&mut t).sending.len(), 0);
+    assert_eq!(
+        thread(&mut t).draft(),
+        "```rust\n",
+        "iOS hardware keyboard Enter inside an open code fence must insert a newline"
+    );
+}
+
+#[test]
+fn chatgpt_auth_generation_change_kicks_config_reload() {
+    let mut t = TestWs::new();
+    let id = t.doc("auth-gen.thread", "");
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    {
+        let chat = thread(&mut t);
+        chat.set_harness_cli(Harness::ClaudeCode, "nowhere");
+        chat.set_harness_cli(Harness::Codex, "nowhere");
+        chat.set_harness_cli(Harness::Antigravity, "nowhere");
+        chat.asked = true;
+        // Simulate an older auth generation than the current global generation.
+        chat.chatgpt_auth_gen = lb_chat::chatgpt::auth_generation().wrapping_sub(1);
+    }
+    t.frame();
+    let chat = thread(&mut t);
+    assert_eq!(chat.chatgpt_auth_gen, lb_chat::chatgpt::auth_generation());
+    assert!(
+        chat.offering.is_some() || !chat.asked,
+        "auth generation change must trigger model/config reload"
+    );
 }

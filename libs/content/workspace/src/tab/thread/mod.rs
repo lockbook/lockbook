@@ -7,7 +7,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use lb_thread::{
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use crate::file_cache::FileCache;
+use crate::file_cache::{FileCache, FilesExt as _};
 use crate::resolvers::image_embed::ImageEmbedResolver;
 use crate::resolvers::{LinkResolver, ResolvedLink, ThreadLinkResolver};
 use crate::tab::TabResources;
@@ -65,6 +65,11 @@ pub struct Thread {
     claude: PathBuf,
     codex: PathBuf,
     antigravity: PathBuf,
+    installed_cache: [bool; 3],
+    updatable_cache: [bool; 3],
+    probing_harnesses: Option<Receiver<HarnessSnapshot>>,
+    probing_single: Option<Receiver<(Harness, HarnessInfo)>>,
+    opening_terminal: Option<Receiver<Result<(), String>>>,
     sessions: Option<PathBuf>,
     models: Vec<ModelInfo>,
     codex_models: Vec<Model>,
@@ -85,6 +90,7 @@ pub struct Thread {
     asked: bool,
     offering: Option<Receiver<Offered>>,
     chatgpt_status: lb_chat::chatgpt::Status,
+    chatgpt_auth_gen: u64,
     /// `(signed_in_before, started_at, last_checked)` while waiting for a ChatGPT sign-in/out flow.
     chatgpt_watch: Option<(bool, Instant, Instant)>,
 
@@ -94,7 +100,7 @@ pub struct Thread {
     has_local_refs: bool,
     artifact_modal: Option<ArtifactModal>,
     asking: Option<Asking>,
-    reviewing: Option<String>,
+    reviewing: Option<Asking>,
     approval_code: MdLabel,
     last_approval: Option<Approval>,
     // TEMP: /note preview approvals
@@ -111,10 +117,11 @@ pub struct Thread {
     bookmarks: Vec<Uuid>,
     prefs: ThreadPrefs,
     run: Option<Run>,
+    closing_runs: Vec<JoinHandle<()>>,
     threads: Threads,
     recovering: Option<Receiver<Vec<Line>>>,
     /// An in-place harness switch running off the UI thread.
-    handoffing: Option<Receiver<Result<(Harness, Vec<u8>), String>>>,
+    handoffing: Option<Receiver<HandoffOutcome>>,
     /// The part of the reply being written now.
     writing: Option<Writing>,
     /// What went wrong last, until dismissed or the next send.
@@ -373,6 +380,74 @@ fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {
     got.ok()
 }
 
+type HandoffOutcome = Result<(Harness, Vec<u8>), String>;
+
+#[derive(Clone)]
+struct HarnessInfo {
+    path: PathBuf,
+    installed: bool,
+    updatable: bool,
+}
+
+#[derive(Clone)]
+struct HarnessSnapshot {
+    claude: HarnessInfo,
+    codex: HarnessInfo,
+    antigravity: HarnessInfo,
+}
+
+fn harness_cache() -> &'static RwLock<Option<HarnessSnapshot>> {
+    static CACHE: OnceLock<RwLock<Option<HarnessSnapshot>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn probe_one_harness(harness: Harness, path: PathBuf) -> HarnessInfo {
+    let installed = path.is_file();
+    let updatable = installed && harness.updatable(&path);
+    HarnessInfo { path, installed, updatable }
+}
+
+fn probe_all_harnesses() -> HarnessSnapshot {
+    let snapshot = HarnessSnapshot {
+        claude: probe_one_harness(Harness::ClaudeCode, lb_thread::find_claude()),
+        codex: probe_one_harness(Harness::Codex, lb_thread::find_codex()),
+        antigravity: probe_one_harness(Harness::Antigravity, lb_thread::find_antigravity()),
+    };
+    if let Ok(mut guard) = harness_cache().write() {
+        *guard = Some(snapshot.clone());
+    }
+    snapshot
+}
+
+fn update_harness_cache_entry(harness: Harness, info: &HarnessInfo) {
+    if let Ok(mut guard) = harness_cache().write() {
+        if let Some(snap) = guard.as_mut() {
+            match harness {
+                Harness::ClaudeCode => snap.claude = info.clone(),
+                Harness::Codex => snap.codex = info.clone(),
+                Harness::Antigravity => snap.antigravity = info.clone(),
+            }
+        }
+    }
+}
+
+fn cached_device_name() -> String {
+    if let Ok(named) = std::env::var("LOCKBOOK_DEVICE") {
+        if !named.is_empty() {
+            return named;
+        }
+    }
+    static DEVICE: OnceLock<String> = OnceLock::new();
+    DEVICE.get_or_init(lb_thread::device_name).clone()
+}
+
+struct ArtifactImportSummary {
+    bytes: Vec<u8>,
+    imported: usize,
+    reused: usize,
+    failed: usize,
+}
+
 struct ArtifactModal {
     state: ArtifactModalState,
 }
@@ -380,7 +455,7 @@ struct ArtifactModal {
 enum ArtifactModalState {
     Scanning(Receiver<Vec<lb_thread::ArtifactCandidate>>),
     Ready { items: Vec<(lb_thread::ArtifactCandidate, bool)> },
-    Importing(Receiver<Result<(Vec<u8>, usize, usize, usize), String>>),
+    Importing(Receiver<Result<ArtifactImportSummary, String>>),
 }
 
 fn wire(
@@ -407,7 +482,7 @@ impl Thread {
         let me = res.account.username.clone();
         let device = match cfg!(any(target_os = "ios", target_os = "android")) {
             true => res.persistence.clone().get_device(),
-            false => lb_thread::device_name(),
+            false => cached_device_name(),
         };
         let buffer = Buffer::new(bytes);
 
@@ -435,6 +510,26 @@ impl Thread {
         let run = (!embedded)
             .then(|| threads.lock().unwrap().claim(id))
             .flatten();
+        let cached_harnesses = harness_cache().read().ok().and_then(|g| g.clone());
+        let (claude, codex, antigravity, installed_cache, updatable_cache, probing_harnesses) =
+            match cached_harnesses {
+                Some(snap) => (
+                    snap.claude.path,
+                    snap.codex.path,
+                    snap.antigravity.path,
+                    [snap.claude.installed, snap.codex.installed, snap.antigravity.installed],
+                    [snap.claude.updatable, snap.codex.updatable, snap.antigravity.updatable],
+                    None,
+                ),
+                None => (
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    [false; 3],
+                    [false; 3],
+                    Some(spawn(&res.ctx, probe_all_harnesses)),
+                ),
+            };
         let mut thread = Self {
             id,
             salt: Id::unique(id),
@@ -448,9 +543,14 @@ impl Thread {
             persistence: res.persistence.clone(),
             me,
             device,
-            claude: lb_thread::find_claude(),
-            codex: lb_thread::find_codex(),
-            antigravity: lb_thread::find_antigravity(),
+            claude,
+            codex,
+            antigravity,
+            installed_cache,
+            updatable_cache,
+            probing_harnesses,
+            probing_single: None,
+            opening_terminal: None,
             sessions: None,
             models: Vec::new(),
             codex_models: Vec::new(),
@@ -471,6 +571,7 @@ impl Thread {
             asked: false,
             offering: None,
             chatgpt_status: lb_chat::chatgpt::Status::default(),
+            chatgpt_auth_gen: lb_chat::chatgpt::auth_generation(),
             chatgpt_watch: None,
             buffer,
             rows: Vec::new(),
@@ -495,6 +596,7 @@ impl Thread {
             bookmarks: res.persistence.get_thread_bookmarks(id),
             prefs: res.persistence.get_thread_prefs(id),
             run,
+            closing_runs: Vec::new(),
             threads,
             recovering: None,
             handoffing: None,
@@ -509,9 +611,11 @@ impl Thread {
             last_scroll_offset: 0.0,
         };
         thread.forked_from = thread.buffer.fork().map(|fork| {
-            let name = res.core.get_file_by_id(fork.thread).ok().map(|file| {
-                let name = file.name.strip_suffix(".thread").unwrap_or(&file.name);
-                name.to_string()
+            let name = res.files.read().ok().and_then(|files| {
+                files.get_by_id(fork.thread).map(|file| {
+                    let name = file.name.strip_suffix(".thread").unwrap_or(&file.name);
+                    name.to_string()
+                })
             });
             (fork.thread, name)
         });
@@ -743,16 +847,9 @@ impl Thread {
         }
         self.error = None;
         self.updated = None;
-        if !self.lockbook() {
-            if self.prefs.dir.is_none() && lb_thread::latest_session(&self.buffer).is_none() {
-                if let Some(dir) = scratch_dir_path() {
-                    let _ = std::fs::create_dir_all(&dir);
-                }
-            }
-            if self.dir().is_none() {
-                self.error = Some("Choose a folder for turns to run in.".into());
-                return;
-            }
+        if !self.lockbook() && self.dir().is_none() {
+            self.error = Some("Choose a folder for turns to run in.".into());
+            return;
         }
         let prefs = self.settings();
         let now = chrono::Local::now().timestamp_millis();
@@ -894,12 +991,46 @@ impl Thread {
             .unwrap_or(Agent::Lockbook)
     }
 
-    fn installed(&self, harness: Harness) -> bool {
+    fn harness_index(harness: Harness) -> usize {
         match harness {
-            Harness::ClaudeCode => self.claude.is_file(),
-            Harness::Codex => self.codex.is_file(),
-            Harness::Antigravity => self.antigravity.is_file(),
+            Harness::ClaudeCode => 0,
+            Harness::Codex => 1,
+            Harness::Antigravity => 2,
         }
+    }
+
+    fn apply_harness_info(&mut self, harness: Harness, info: HarnessInfo) {
+        let idx = Self::harness_index(harness);
+        match harness {
+            Harness::ClaudeCode => self.claude = info.path,
+            Harness::Codex => {
+                if self.codex != info.path {
+                    self.listed = false;
+                }
+                self.codex = info.path;
+            }
+            Harness::Antigravity => {
+                if self.antigravity != info.path {
+                    self.agy_listed = false;
+                }
+                self.antigravity = info.path;
+            }
+        }
+        self.installed_cache[idx] = info.installed;
+        self.updatable_cache[idx] = info.updatable;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_harness_cli(&mut self, harness: Harness, path: impl Into<PathBuf>) {
+        self.probing_harnesses = None;
+        self.probing_single = None;
+        let path = path.into();
+        let info = probe_one_harness(harness, path);
+        self.apply_harness_info(harness, info);
+    }
+
+    fn installed(&self, harness: Harness) -> bool {
+        self.installed_cache[Self::harness_index(harness)]
     }
 
     fn lockbook(&self) -> bool {
@@ -979,6 +1110,23 @@ impl Thread {
     }
 
     fn poll_offer(&mut self) {
+        if let Some(snap) = arrived(&mut self.probing_harnesses) {
+            self.apply_harness_info(Harness::ClaudeCode, snap.claude);
+            self.apply_harness_info(Harness::Codex, snap.codex);
+            self.apply_harness_info(Harness::Antigravity, snap.antigravity);
+        }
+        if let Some((harness, info)) = arrived(&mut self.probing_single) {
+            update_harness_cache_entry(harness, &info);
+            self.apply_harness_info(harness, info);
+        }
+        if let Some(Err(err)) = arrived(&mut self.opening_terminal) {
+            self.error = Some(err);
+        }
+        let auth_gen = lb_chat::chatgpt::auth_generation();
+        if auth_gen != self.chatgpt_auth_gen {
+            self.chatgpt_auth_gen = auth_gen;
+            self.kick_config_load();
+        }
         let lockbook = self.lockbook();
         let free = lockbook && self.offering.is_none();
         if free && !std::mem::replace(&mut self.asked, true) {
@@ -1151,10 +1299,11 @@ impl Thread {
         self.error = None;
         match open {
             true => {
-                let opened = lb_thread::open_terminal(&command);
-                self.error = opened
-                    .err()
-                    .map(|err| format!("Couldn't open a terminal: {err}"));
+                let cmd = command.clone();
+                self.opening_terminal = Some(spawn(&self.ctx, move || {
+                    lb_thread::open_terminal(&cmd)
+                        .map_err(|err| format!("Couldn't open a terminal: {err}"))
+                }));
             }
             false => self.ctx.copy_text(command.clone()),
         }
@@ -1221,21 +1370,28 @@ impl Thread {
         match done {
             Ok(at) => {
                 self.persistence.set_harness_downloaded(harness.id(), &at);
+                let idx = Self::harness_index(harness);
+                self.installed_cache[idx] = true;
                 match harness {
-                    Harness::ClaudeCode => self.claude = at,
-                    Harness::Codex => self.codex = at,
+                    Harness::ClaudeCode => self.claude = at.clone(),
+                    Harness::Codex => {
+                        self.codex = at.clone();
+                        self.listed = false;
+                    }
                     Harness::Antigravity => {
-                        self.antigravity = at;
+                        self.antigravity = at.clone();
                         self.agy_listed = false;
                     }
                 }
+                self.probing_single =
+                    Some(spawn(&self.ctx, move || (harness, probe_one_harness(harness, at))));
             }
             Err(err) => self.error = Some(format!("Couldn't download {}: {err}", harness.title())),
         }
     }
 
     fn updatable(&self, harness: Harness) -> bool {
-        self.installed(harness) && harness.updatable(&self.cli(harness))
+        self.updatable_cache[Self::harness_index(harness)]
     }
 
     fn update(&mut self, harness: Harness) {
@@ -1252,10 +1408,16 @@ impl Thread {
     fn poll_update(&mut self) {
         let Some(updating) = &mut self.updating else { return };
         let Some(done) = arrived(&mut updating.done) else { return };
-        let title = updating.harness.title();
+        let harness = updating.harness;
+        let title = harness.title();
         self.updating = None;
         match done {
-            Ok(Update::To { version }) => self.updated = Some(format!("{title} is now {version}.")),
+            Ok(Update::To { version }) => {
+                self.updated = Some(format!("{title} is now {version}."));
+                let cli = self.cli(harness);
+                self.probing_single =
+                    Some(spawn(&self.ctx, move || (harness, probe_one_harness(harness, cli))));
+            }
             Ok(Update::Kept { said }) if said.is_empty() => {
                 self.updated = Some(format!("{title} found nothing newer."))
             }
@@ -1319,7 +1481,10 @@ impl Thread {
     }
 
     pub fn will_consume_touch(&self, pos: Pos2) -> bool {
-        !self.text_rect.contains(pos)
+        self.touch_menu.is_some()
+            || self.reviewing.is_some()
+            || self.artifact_modal.is_some()
+            || !self.text_rect.contains(pos)
     }
 
     /// Whose the thread's session is.
@@ -1334,7 +1499,9 @@ impl Thread {
 
     /// The folder turns run in: the session's once it has begun, till then the one chosen.
     fn dir(&self) -> Option<PathBuf> {
-        match lb_thread::latest_session(&self.buffer) {
+        match lb_thread::latest_session(&self.buffer)
+            .filter(|session| session.harness != lb_chat::HARNESS && !session.cwd.trim().is_empty())
+        {
             Some(session) => Some(PathBuf::from(session.cwd)),
             None => self
                 .prefs
@@ -1359,14 +1526,17 @@ impl Thread {
         self.error = None;
         self.updated = None;
         // Close any parked idle run first so the local lease is released before handoff_in_place.
-        let closing = self.run.take().and_then(|mut run| {
+        let mut closing = std::mem::take(&mut self.closing_runs);
+        if let Some(handle) = self.run.take().and_then(|mut run| {
             let _ = run.commands.send(Command::Close);
             run.hosting.take()
-        });
+        }) {
+            closing.push(handle);
+        }
         let (lb, blocking_lb, id, device) =
             (self.core.async_lb().clone(), self.core.clone(), self.id, self.device.clone());
-        let handoff = move || -> Result<(Harness, Vec<u8>), String> {
-            if let Some(handle) = closing {
+        let handoff = move || -> HandoffOutcome {
+            for handle in closing {
                 let _ = handle.join();
             }
             block_on(async {
@@ -1421,9 +1591,13 @@ impl Thread {
 
     /// Closes an idle parked host so updated `Options` take effect on the next turn.
     fn close_idle_run(&mut self) {
+        self.closing_runs.retain(|handle| !handle.is_finished());
         if !self.working() && self.sending.is_empty() {
-            if let Some(run) = self.run.take() {
+            if let Some(mut run) = self.run.take() {
                 let _ = run.commands.send(Command::Close);
+                if let Some(handle) = run.hosting.take() {
+                    self.closing_runs.push(handle);
+                }
             }
         }
     }
@@ -1469,7 +1643,7 @@ impl Thread {
             let bytes = blocking_lb
                 .read_document(id)
                 .map_err(|err| err.to_string())?;
-            Ok((bytes, imported, reused, failed))
+            Ok(ArtifactImportSummary { bytes, imported, reused, failed })
         });
         self.artifact_modal = Some(ArtifactModal { state: ArtifactModalState::Importing(rx) });
     }
@@ -1495,7 +1669,7 @@ impl Thread {
                 Err(TryRecvError::Empty) => {}
             },
             ArtifactModalState::Importing(rx) => match rx.try_recv() {
-                Ok(Ok((bytes, imported, reused, failed))) => {
+                Ok(Ok(ArtifactImportSummary { bytes, imported, reused, failed })) => {
                     self.artifact_modal = None;
                     self.reload(&bytes);
                     if imported > 0 || reused > 0 {
@@ -1528,11 +1702,15 @@ impl Thread {
         }
     }
 
-    fn begin(&self) -> Run {
+    fn begin(&mut self) -> Run {
         let harness = match self.agent() {
             Agent::Runs(harness) => Some(harness),
             Agent::Lockbook => None,
         };
+        let needs_scratch_dir = harness.is_some()
+            && self.prefs.dir.is_none()
+            && lb_thread::latest_session(&self.buffer)
+                .is_none_or(|s| s.harness == lb_chat::HARNESS || s.cwd.trim().is_empty());
         let target = harness.zip(self.dir());
         let claude = self.claude.clone();
         let codex = self.codex.clone();
@@ -1540,12 +1718,16 @@ impl Thread {
         let sessions = self.sessions.clone();
         let auto_attach_embeds = self.prefs.auto_attach_embeds;
         let capture_git_checkpoint = self.prefs.capture_git_checkpoint;
+        let closing_runs = std::mem::take(&mut self.closing_runs);
 
         let (tx, rx) = channel();
         let (commands, taken) = unbounded_channel();
         let (lb, id, ctx, device) =
             (self.core.clone(), self.id, self.ctx.clone(), self.device.clone());
         let hosting = std::thread::spawn(move || {
+            for handle in closing_runs {
+                let _ = handle.join();
+            }
             let said = |ran: Ran| {
                 let _ = tx.send(ran);
                 ctx.request_repaint();
@@ -1557,6 +1739,9 @@ impl Thread {
                     lb_chat::host(&lb, id, &device, tools, taken, on_event)
                 }
                 Some((harness, dir)) => {
+                    if needs_scratch_dir {
+                        let _ = std::fs::create_dir_all(&dir);
+                    }
                     let mut opts = Options::new(dir);
                     opts.harness = harness;
                     opts.claude = claude;
@@ -1848,7 +2033,7 @@ impl Thread {
         if let Some(result) = done {
             self.run = None;
             self.writing = None;
-            if self.reviewing.as_deref() != Some("access") || self.asking.is_none() {
+            if self.reviewing.is_some() && self.reviewing != self.asking {
                 self.reviewing = None;
             }
             self.error = result.err().or(self.error.take());
@@ -2029,6 +2214,53 @@ fn message(text: &str) -> String {
     body[from..].to_string()
 }
 
+/// Strips leading indentation, blockquote markers (`> `), and list item markers
+/// (`- `, `* `, `+ `, `1. `, `1) `) so fenced code blocks nested inside quotes or
+/// lists are detected reliably.
+fn strip_fence_container_prefix(mut line: &str) -> &str {
+    loop {
+        line = line.trim_start_matches([' ', '\t']);
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest
+                .strip_prefix(' ')
+                .or_else(|| rest.strip_prefix('\t'))
+                .unwrap_or(rest);
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if bytes.len() >= 2
+            && matches!(bytes[0], b'-' | b'*' | b'+')
+            && matches!(bytes[1], b' ' | b'\t')
+        {
+            line = &line[2..];
+            continue;
+        }
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits)
+            && bytes.len() >= digits + 2
+            && matches!(bytes[digits], b'.' | b')')
+            && matches!(bytes[digits + 1], b' ' | b'\t')
+        {
+            line = &line[digits + 2..];
+            continue;
+        }
+        break;
+    }
+    line
+}
+
+fn parse_fence_line(line: &str) -> Option<(char, usize, &str)> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let rest = strip_fence_container_prefix(line);
+    let mut chars = rest.chars();
+    let marker = chars.next().filter(|&c| c == '`' || c == '~')?;
+    let run = 1 + chars.take_while(|&c| c == marker).count();
+    if run < 3 {
+        return None;
+    }
+    Some((marker, run, &rest[run..]))
+}
+
 /// True when `cursor_byte` sits inside an unclosed fenced code block (` ``` ` or `~~~`)
 /// in `text`, including at the end of an opening fence line so pressing Enter breaks onto
 /// the first line of code instead of sending the message.
@@ -2037,40 +2269,75 @@ pub(super) fn in_open_code_fence(text: &str, cursor_byte: usize) -> bool {
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let prefix = &text[..end];
+    let line_start = text[..end].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = text[end..]
+        .find('\n')
+        .map_or(text.len(), |offset| end + offset);
+
     let mut open: Option<(char, usize)> = None;
-    for line in prefix.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
-        if indent > 3 {
-            continue;
-        }
-        let rest = &line[indent..];
-        let mut chars = rest.chars();
-        let Some(marker) = chars.next().filter(|&c| c == '`' || c == '~') else {
-            continue;
-        };
-        let run = 1 + chars.take_while(|&c| c == marker).count();
-        if run < 3 {
-            continue;
-        }
-        let after = &rest[run..];
-        match open {
-            None => {
-                // CommonMark: backtick fence info strings cannot contain backticks.
-                if marker == '`' && after.contains('`') {
-                    continue;
+    if line_start > 0 {
+        for line in text[..line_start - 1].split('\n') {
+            let Some((marker, run, after)) = parse_fence_line(line) else {
+                continue;
+            };
+            match open {
+                None => {
+                    // CommonMark: backtick fence info strings cannot contain backticks.
+                    if marker == '`' && after.contains('`') {
+                        continue;
+                    }
+                    open = Some((marker, run));
                 }
-                open = Some((marker, run));
-            }
-            Some((open_marker, open_run)) => {
-                if marker == open_marker && run >= open_run && after.bytes().all(|b| b == b' ') {
-                    open = None;
+                Some((open_marker, open_run)) => {
+                    if marker == open_marker
+                        && run >= open_run
+                        && after.bytes().all(|b| b == b' ' || b == b'\t')
+                    {
+                        open = None;
+                    }
                 }
             }
         }
     }
-    open.is_some()
+
+    let before_cursor = &text[line_start..end];
+    let full_line = &text[line_start..line_end];
+    match open {
+        None => {
+            // Only open a fence if the cursor is at/after the fence marker itself AND the
+            // full line does not form an inline triple-backtick span (e.g. ```foo|```).
+            if let (Some((before_marker, _, _)), Some((full_marker, _, full_after))) =
+                (parse_fence_line(before_cursor), parse_fence_line(full_line))
+            {
+                if before_marker == full_marker {
+                    if full_marker == '`' && full_after.contains('`') {
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            false
+        }
+        Some((open_marker, open_run)) => {
+            // Only close the fence if the text before the cursor already completes the
+            // closing fence and the remainder of the line is trailing spaces/tabs.
+            if let (
+                Some((before_marker, before_run, _)),
+                Some((full_marker, full_run, full_after)),
+            ) = (parse_fence_line(before_cursor), parse_fence_line(full_line))
+            {
+                if before_marker == open_marker
+                    && full_marker == open_marker
+                    && before_run >= open_run
+                    && full_run >= open_run
+                    && full_after.bytes().all(|b| b == b' ' || b == b'\t')
+                {
+                    return false;
+                }
+            }
+            true
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
