@@ -1381,6 +1381,9 @@ mod tests {
         }
 
         let mut h = crate::shell::test_harness::HeadlessShell::new();
+        // Isolate from any persisted host `settings.json` so this test never mutates user prefs.
+        h.app.settings = crate::settings::Settings::default();
+        h.apply(A::SetPrefLbChatCodeMode(false));
         assert!(!h.app.settings.lb_chat_code_mode);
         assert!(!h.app.session.ready().unwrap().workspace.code_mode());
 
