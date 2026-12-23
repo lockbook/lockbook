@@ -20,6 +20,7 @@ use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_like::FileLike;
 use crate::model::file_metadata::{DocumentHmac, FileType};
 use crate::model::filename::DocumentType;
+use crate::model::meta::Meta;
 use crate::model::tree_like::TreeLike;
 use crate::model::validate;
 
@@ -128,6 +129,31 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 result => return result,
             }
         }
+    }
+
+    pub(crate) async fn sync_v3_docs(&self) -> LbResult<()> {
+        let ids = {
+            let tx = self.ro_tx().await;
+            let db = tx.db();
+            let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
+            let mut ids = vec![];
+            for id in tree.ids() {
+                if matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. })
+                    && !tree.is_invisible_id(id)?
+                {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        stream::iter(ids)
+            .for_each_concurrent(CONCURRENT_REQUESTS, |id| async move {
+                if let Err(err) = self.sync_doc_v3(id).await {
+                    warn!("v3 sync of {id} failed: {err:?}");
+                }
+            })
+            .await;
+        Ok(())
     }
 
     pub async fn follow_doc_events(&self) -> LbResult<()> {
