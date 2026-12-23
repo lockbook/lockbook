@@ -3697,19 +3697,16 @@ impl Thread {
                                                         None => "Missing".to_string(),
                                                     };
                                                     ui.push_id(idx, |ui| {
-                                                        ui.with_layout(
-                                                            egui::Layout::left_to_right(
-                                                                Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.x =
-                                                                    Space::Sm.pts();
-                                                                let mut visual_checked =
-                                                                    if up_to_date {
-                                                                        true
-                                                                    } else {
-                                                                        *checked
-                                                                    };
+                                                        ui.horizontal_top(|ui| {
+                                                            ui.spacing_mut().item_spacing.x =
+                                                                Space::Sm.pts();
+                                                            let mut visual_checked = if up_to_date {
+                                                                true
+                                                            } else {
+                                                                *checked
+                                                            };
+                                                            ui.vertical(|ui| {
+                                                                ui.add_space(5.0);
                                                                 let cb = ui.add_enabled(
                                                                     selectable,
                                                                     egui::Checkbox::without_text(
@@ -3719,7 +3716,8 @@ impl Thread {
                                                                 if selectable && cb.changed() {
                                                                     *checked = visual_checked;
                                                                 }
-                                                                ui.vertical(|ui| {
+                                                            });
+                                                            ui.vertical(|ui| {
                                                                     ui.spacing_mut()
                                                                         .item_spacing
                                                                         .y = 2.0;
