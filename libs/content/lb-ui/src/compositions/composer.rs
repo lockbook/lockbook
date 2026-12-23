@@ -11,7 +11,7 @@
 //! 4. **Left Toolbar Cluster**:
 //!    - **Model & Effort Selector** (`picker::select` + Thinking `slider` + speed toggle)
 //!    - **Tools / Capabilities Trigger** (dedicated compact button + `Popover` with
-//!      interactive [`switch`] rows for `TypeScript tool runner`, `Web search`, etc. —
+//!      interactive [`switch`] rows for `Web search`, `Auto-attach embeds`, etc. —
 //!      cleanly separated from Permissions!)
 //! 5. **Right Toolbar Cluster**:
 //!    - **Permissions / Workspace Trigger** (`picker::select` for coding-harness
@@ -223,11 +223,7 @@ fn tools_trigger_text(props: &Props<'_>) -> (String, usize) {
         "Tools".to_owned()
     } else if active == 1 {
         let first = props.capabilities.iter().find(|c| c.enabled).unwrap();
-        if first.label.starts_with("TypeScript") {
-            "TS runner".to_owned()
-        } else {
-            first.label.to_owned()
-        }
+        first.label.to_owned()
     } else {
         format!("Tools · {active}")
     };
@@ -824,14 +820,14 @@ mod tests {
         let caps = [
             ToolCapability {
                 id: 1,
-                label: "TypeScript tool runner",
-                detail: "Batch vault reads in Promise.all",
+                label: "Web search",
+                detail: "Search live docs and pages",
                 enabled: true,
             },
             ToolCapability {
                 id: 2,
-                label: "Web search",
-                detail: "Search live docs and pages",
+                label: "Auto-attach embeds",
+                detail: "Import referenced local media on settle",
                 enabled: false,
             },
         ];

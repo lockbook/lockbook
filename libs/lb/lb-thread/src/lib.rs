@@ -141,9 +141,14 @@ pub struct Options {
 pub const TOOLS: &str = "lockbook";
 
 /// The subset of vault tools available to read-only sessions.
+///
+/// `run_script` is permitted at the outer MCP boundary because Lockbook's
+/// `McpCodeModeAdapter` enforces this same policy on every inner `lb.*` call,
+/// allowing `lb.read`, `lb.list`, and `lb.search` while rejecting `lb.create`
+/// and `lb.edit`.
 pub fn allowed_read_only(tool: &str, args: &Value) -> bool {
     match tool {
-        "read" | "list" | "search" => true,
+        "run_script" | "read" | "list" | "search" => true,
         "request_access" => args.get("write").is_none_or(|write| write == false),
         _ => false,
     }
@@ -167,6 +172,10 @@ impl Drop for HttpMcp {
 
 pub trait Serving: Send + Sync {
     fn handle(&self, message: Value) -> Option<Value>;
+
+    fn handle_read_only(&self, message: Value) -> Option<Value> {
+        self.handle(message)
+    }
 
     fn wants(&self, _message: &Value) -> Option<Wanted> {
         None
@@ -206,6 +215,14 @@ impl Serve {
 
     pub(crate) fn handle(&self, message: Value) -> Option<Value> {
         self.serving.handle(message)
+    }
+
+    pub(crate) fn handle_with_read_only(&self, message: Value, read_only: bool) -> Option<Value> {
+        if read_only {
+            self.serving.handle_read_only(message)
+        } else {
+            self.serving.handle(message)
+        }
     }
 
     pub(crate) fn wants(&self, message: &Value) -> Option<Wanted> {

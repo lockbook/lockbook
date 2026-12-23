@@ -8,8 +8,8 @@ license = "BSD-3-Clause"
 
 [features]
 default = []
-# No-op alias kept for backwards compatibility; TypeScript Code Mode is always
-# compiled and toggled at runtime via `HostOptions::code_mode`.
+# No-op alias kept for backwards compatibility; the TypeScript `run_script`
+# tool runner is always enabled.
 codemode = []
 
 [dependencies]
@@ -21,6 +21,7 @@ html2text = "0.17.4"
 lb-rs = { version = "26", path = "../lb-rs" }
 lb-thread = { version = "26", path = "../lb-thread" }
 oxc_allocator = "0.164.0"
+oxc_ast = "0.164.0"
 oxc_codegen = "0.164.0"
 oxc_parser = "0.164.0"
 oxc_semantic = "0.164.0"

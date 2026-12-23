@@ -920,6 +920,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
         }
     }
 
+    fn is_read_only(&self) -> bool {
+        self.spawned.permission_mode.as_deref() == Some("read-only")
+    }
+
     async fn asks(&mut self, request: String, message: Value) -> Result<(), Error> {
         let Some(serve) = self.opts.serve.clone() else { return self.reply(&request, None).await };
         if message.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
@@ -927,9 +931,10 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
             return self.reply(&request, None).await;
         }
         let asked = message.clone();
+        let read_only = self.is_read_only();
         let served = tokio::task::spawn_blocking(move || match serve.wants(&asked) {
             Some(wanted) => Err(wanted),
-            None => Ok(serve.handle(asked)),
+            None => Ok(serve.handle_with_read_only(asked, read_only)),
         });
         match served.await {
             Ok(Ok(reply)) => self.reply(&request, reply).await,
@@ -942,11 +947,14 @@ impl<S: Server, D: LocalDocuments, F: FnMut(Event)> Host<'_, S, D, F> {
     }
 
     async fn handle(&mut self, request: String, message: Value) -> Result<(), Error> {
+        let read_only = self.is_read_only();
         let reply = match self.opts.serve.clone() {
-            Some(serve) => tokio::task::spawn_blocking(move || serve.handle(message))
-                .await
-                .ok()
-                .flatten(),
+            Some(serve) => {
+                tokio::task::spawn_blocking(move || serve.handle_with_read_only(message, read_only))
+                    .await
+                    .ok()
+                    .flatten()
+            }
             None => None,
         };
         self.reply(&request, reply).await

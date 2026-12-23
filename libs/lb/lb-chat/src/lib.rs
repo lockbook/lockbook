@@ -20,7 +20,7 @@ pub mod wire;
 #[cfg(test)]
 mod mock;
 
-pub use driver::{HARNESS, HostOptions, host, host_with_options};
+pub use driver::{HARNESS, host};
 pub use models::ModelInfo;
 pub use provider::Provider;
 pub use tools::{ToolFuture, ToolOutcome, Tools, shown};

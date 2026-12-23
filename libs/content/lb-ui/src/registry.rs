@@ -820,7 +820,7 @@ pub const CATALOG: &[ComponentSpec] = &[
         design: DesignRecord {
             points: 3,
             goals: Some(
-                "The Thread composer packs prompt authoring, attachment chips, model/effort selection, tool capabilities (like the TypeScript tool runner), workspace permissions, and Send/Stop/Queue controls into one compact card. Overloading the permissions trigger with tool toggles or showing a grey spinner box beside Stop makes the bar harder to scan.",
+                "The Thread composer packs prompt authoring, attachment chips, model/effort selection, tool capabilities (like Web search and Auto-attach embeds), workspace permissions, and Send/Stop/Queue controls into one compact card. Overloading the permissions trigger with tool toggles or showing a grey spinner box beside Stop makes the bar harder to scan.",
             ),
             alternatives: Some(
                 "Folding tool toggles inside the permissions menu keeps the toolbar to two triggers, but mixes unrelated concerns (access permissions vs. execution capabilities) and hides active tool modes behind a permissions label.\n\nGiving Tools its own compact trigger with switch rows and collapsing Stop + Send into a single contextual action cluster keeps every control honest to one job.",

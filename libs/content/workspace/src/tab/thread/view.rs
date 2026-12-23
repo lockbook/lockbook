@@ -165,7 +165,6 @@ enum Pick {
     ChatGptSignOut,
     ToggleAutoAttach,
     ToggleGitCheckpoint,
-    ToggleCodeMode,
     ImportArtifacts,
 }
 
@@ -2114,7 +2113,6 @@ impl Thread {
         self.text_rect = text_rect;
         let agent = self.agent();
         let lockbook = agent == Agent::Lockbook;
-        let code_mode = self.code_mode();
         let keying = lockbook && (self.keyless || self.keying);
         let typed = !self.draft().trim().is_empty();
         if self.draft().is_empty() {
@@ -2383,13 +2381,7 @@ impl Thread {
         };
         let permissions = (perm_choices, perm_tips);
         let authorization_help = if lockbook {
-            if code_mode {
-                "\nLockbook asks for access when it needs permission to work with your notes.\nTypeScript tool runner is on — batching vault reads and edits in a sandboxed script."
-                    .into()
-            } else {
-                "\nLockbook asks for access when it needs permission to work with your notes.\nClick to toggle the TypeScript tool runner."
-                    .into()
-            }
+            "\nLockbook asks for access when it needs permission to work with your notes.".into()
         } else {
             let detail = permissions
                 .1
@@ -2518,13 +2510,7 @@ impl Thread {
                         + 2.0 * SETTINGS_PAD
                         + label_gap;
                     let authorization_label = if lockbook {
-                        if code_mode {
-                            if compact_bar { "TS runner" } else { "Lockbook · TS runner" }
-                        } else if compact_bar {
-                            "Permissions"
-                        } else {
-                            "Lockbook permissions"
-                        }
+                        if compact_bar { "Permissions" } else { "Lockbook permissions" }
                     } else {
                         permission_label
                     };
@@ -2781,6 +2767,9 @@ impl Thread {
                         ) + &authorization_help,
                     );
                     if touch {
+                        if lockbook && matches!(touch_menu, Some(TouchMenu::Auth)) {
+                            touch_menu = None;
+                        }
                         let mut just_opened = false;
                         if model_resp.clicked() {
                             touch_menu = match touch_menu {
@@ -2792,7 +2781,7 @@ impl Thread {
                                     Some(TouchMenu::Model)
                                 }
                             };
-                        } else if auth_resp.clicked() {
+                        } else if auth_resp.clicked() && !lockbook {
                             touch_menu = match touch_menu {
                                 Some(TouchMenu::Auth) => None,
                                 _ => {
@@ -2819,7 +2808,6 @@ impl Thread {
                                 begun,
                                 can_switch_in_place,
                                 lockbook,
-                                code_mode,
                                 choosing,
                                 self.keyed,
                                 &self.chatgpt_status,
@@ -3111,12 +3099,6 @@ impl Thread {
                         t.neutral_bg_secondary(),
                         |menu| {
                             if lockbook {
-                                menu.header("Tools");
-                                menu.item_check(
-                                    "TypeScript tool runner",
-                                    code_mode,
-                                    Pick::ToggleCodeMode,
-                                );
                                 return;
                             }
                             menu.header("Permissions");
@@ -3168,7 +3150,6 @@ impl Thread {
                                 choice,
                                 Pick::ToggleAutoAttach
                                     | Pick::ToggleGitCheckpoint
-                                    | Pick::ToggleCodeMode
                                     | Pick::WorkspaceMode(_)
                             )
                         },
@@ -3322,9 +3303,6 @@ impl Thread {
             Some(Pick::ToggleGitCheckpoint) => {
                 self.toggle_capture_git_checkpoint();
             }
-            Some(Pick::ToggleCodeMode) => {
-                self.toggle_code_mode();
-            }
             Some(Pick::ImportArtifacts) => {
                 self.touch_menu = None;
                 self.open_artifact_modal();
@@ -3362,7 +3340,7 @@ impl Thread {
     fn show_touch_menu(
         touch_menu: &mut Option<TouchMenu>, salt: Id, ui: &Ui, t: &Theme, anchor: Rect,
         box_top: f32, kind: TouchMenu, just_opened: bool, agent: Agent, begun: bool,
-        can_switch_in_place: bool, lockbook: bool, code_mode: bool, choosing: bool, keyed: bool,
+        can_switch_in_place: bool, lockbook: bool, choosing: bool, keyed: bool,
         chatgpt_status: &lb_chat::chatgpt::Status, lb_groups: &LockbookProviderGroups,
         use_new_worktree: bool, auto_attach_embeds: bool, capture_git_checkpoint: bool,
         can_import_artifacts: bool, models: &Options, selected_model: Option<&str>,
@@ -3832,19 +3810,7 @@ impl Thread {
                                         }
                                     }
                                     TouchMenu::Auth => {
-                                        if lockbook {
-                                            header(ui, "Tools");
-                                            if touch_row(
-                                                ui,
-                                                salt.with("tm_code_mode"),
-                                                "TypeScript tool runner",
-                                                code_mode,
-                                                None,
-                                            ) && !just_opened
-                                            {
-                                                chosen = Some(Pick::ToggleCodeMode);
-                                            }
-                                        } else {
+                                        if !lockbook {
                                             header(ui, "Permissions");
                                             for (i, (label, value)) in
                                                 permissions.iter().enumerate()

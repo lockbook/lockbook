@@ -6,8 +6,6 @@
 //! store and the tools may block freely.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lb_rs::Uuid;
@@ -36,46 +34,15 @@ pub const TOOL_RESULT_CAP: usize = 16 * 1024;
 const REPEATED: &str = "you have made this call twice already and it answered the same; \
     do something else or answer the user";
 
-/// Tools replaced by `run_script` when TypeScript Code Mode is enabled.
-const CODE_MODE_REPLACED_TOOLS: &[&str] = &["list", "read", "search", "create", "edit"];
-
-/// Appended to the system prompt when TypeScript Code Mode is enabled.
-const CODE_MODE_PROMPT: &str = "\n\nTypeScript Code Mode is enabled: instead of individual list, \
-    read, search, create, and edit tools, call `run_script` with an async TypeScript body using \
-    the `lb` vault SDK (`lb.list`, `lb.read`, `lb.search`, `lb.create`, `lb.edit`). Combine \
-    multi-step reads, filtering, and edits into a single script, use `await Promise.all(...)` \
-    for parallel reads, and `return` the final value. Call `request_access` directly if a script \
-    reports permission denied; `move` and `delete` remain direct tools.";
+/// Vault tools replaced by `run_script`'s `lb` TypeScript SDK.
+const RUN_SCRIPT_REPLACED_TOOLS: &[&str] = &["list", "read", "search", "create", "edit"];
 
 type Commands = UnboundedReceiver<Command>;
 type Ended = (Outcome, Option<String>);
 
-/// Runtime options for [`host_with_options`].
-#[derive(Clone, Debug, Default)]
-pub struct HostOptions {
-    /// When `true`, replaces individual vault tools (`list`, `read`, `search`,
-    /// `create`, `edit`) with the sandboxed `run_script` TypeScript tool runner.
-    /// Read on each completion round so toggling takes effect on the next turn
-    /// without restarting an idle host.
-    pub code_mode: Arc<AtomicBool>,
-}
-
-impl HostOptions {
-    pub fn with_code_mode(code_mode: Arc<AtomicBool>) -> Self {
-        Self { code_mode }
-    }
-}
-
 pub fn host(
     lb: &Lb, thread: Uuid, device: &str, tools: Box<dyn Tools + '_>, commands: Commands,
-    on_event: impl FnMut(Event),
-) -> Result<(), String> {
-    host_with_options(lb, thread, device, tools, commands, HostOptions::default(), on_event)
-}
-
-pub fn host_with_options(
-    lb: &Lb, thread: Uuid, device: &str, tools: Box<dyn Tools + '_>, commands: Commands,
-    options: HostOptions, mut on_event: impl FnMut(Event),
+    mut on_event: impl FnMut(Event),
 ) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -104,7 +71,6 @@ pub fn host_with_options(
         working_dir: normalize(&format!("{folder}/")),
         provider: Box::new(|model, effort| Provider::resolve(lb, model, effort)),
         hold: HOLD,
-        code_mode: options.code_mode,
     };
     let store = LbStore::new(lb.clone(), thread, &rt);
     let mut worker = Worker::new(&rt, Box::new(store), tools, config, &mut on_event);
@@ -123,7 +89,6 @@ pub struct Config<'a> {
     pub working_dir: String,
     pub provider: Box<Resolve<'a>>,
     pub hold: Duration,
-    pub code_mode: Arc<AtomicBool>,
 }
 
 struct Worker<'a> {
@@ -673,10 +638,6 @@ impl<'a> Worker<'a> {
         Ok(None)
     }
 
-    fn code_mode(&self) -> bool {
-        self.config.code_mode.load(Ordering::Relaxed)
-    }
-
     fn run_call(
         &mut self, call: &Call, commands: &mut Commands,
     ) -> Result<Option<ToolOutcome>, String> {
@@ -768,6 +729,19 @@ impl<'a> Worker<'a> {
                     "logs": report.logs,
                     "stats": report.stats,
                 });
+                let mut media_paths: Vec<String> = Vec::new();
+                for sub in &report.calls {
+                    if sub.name == "read" && sub.ok {
+                        if let Some(p) = sub.args.get("path").and_then(Value::as_str) {
+                            if shown(p) && !media_paths.iter().any(|seen| seen == p) {
+                                media_paths.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+                if !media_paths.is_empty() {
+                    payload["media"] = json!(media_paths);
+                }
                 if !report.needs_access.is_empty() {
                     let hints: Vec<String> = report
                         .needs_access
@@ -854,13 +828,12 @@ impl<'a> Worker<'a> {
         self.tools.prepare(dir);
         let instructions = self.tools.instructions(dir);
         let thread = self.tools.thread();
-        let mut system = context::system_prompt(dir, thread.as_deref(), &instructions);
+        let system = context::system_prompt(dir, thread.as_deref(), &instructions);
         let mut tools = self.tools.schemas();
-        if self.code_mode() {
-            tools.retain(|s| !CODE_MODE_REPLACED_TOOLS.contains(&s.name.as_str()));
-            tools.push(codemode::tool_schema());
-            system.push_str(CODE_MODE_PROMPT);
-        }
+        tools.retain(|s| {
+            !RUN_SCRIPT_REPLACED_TOOLS.contains(&s.name.as_str()) && s.name != codemode::TOOL_NAME
+        });
+        tools.insert(0, codemode::tool_schema());
         if self.web.is_some() {
             tools.push(fetch::schema());
             // OpenAI Responses provides its own server-side `web_search` tool
@@ -1077,13 +1050,6 @@ mod tests {
     fn hosted_on(
         store: MemStore, tools: impl Tools + Send + 'static, provider: Provider,
     ) -> Hosted {
-        hosted_with_code_mode(store, tools, provider, Arc::new(AtomicBool::new(false)))
-    }
-
-    fn hosted_with_code_mode(
-        store: MemStore, tools: impl Tools + Send + 'static, provider: Provider,
-        code_mode: Arc<AtomicBool>,
-    ) -> Hosted {
         let (commands, asked) = unbounded_channel();
         let (said, events) = channel();
         let kept = store.clone();
@@ -1099,7 +1065,6 @@ mod tests {
                 working_dir: "/".into(),
                 provider: Box::new(move |_, _| Ok(provider.clone())),
                 hold: Duration::from_millis(300),
-                code_mode,
             };
             let mut on_event = |event| {
                 let _ = said.send(event);
@@ -1288,11 +1253,11 @@ mod tests {
     }
 
     #[test]
-    fn apples_model_on_this_device_answers_and_reads_a_note() {
+    fn apples_private_cloud_answers_and_reads_a_note() {
         use crate::wire::apple;
         let Some(listed) = apple::models()
             .into_iter()
-            .find(|m| m.id == apple::ON_DEVICE)
+            .find(|m| m.id == apple::PRIVATE_CLOUD)
         else {
             return;
         };
@@ -1316,7 +1281,7 @@ mod tests {
             Body::Item { item: Item::Said { model, .. }, .. } => Some(model.clone()),
             _ => None,
         };
-        assert_eq!(thread.lines().find_map(model).as_deref(), Some(apple::ON_DEVICE));
+        assert_eq!(thread.lines().find_map(model).as_deref(), Some(apple::PRIVATE_CLOUD));
     }
 
     #[test]
@@ -2055,29 +2020,7 @@ mod tests {
     }
 
     #[test]
-    fn code_mode_off_advertises_classic_vault_tools_without_run_script() {
-        let (url, bodies) = mock::serve(vec![sse_text("hi")]);
-        let code_mode = Arc::new(AtomicBool::new(false));
-        let hosted = hosted_with_code_mode(
-            MemStore::default(),
-            VaultTools::new(&[("/a.md", "alpha")], Duration::ZERO),
-            Provider::at(&url, "m"),
-            code_mode,
-        );
-        hosted.send("hello");
-        let _ = hosted.settle();
-
-        let reqs = sent(&bodies);
-        let names = advertised_tool_names(&reqs[0]);
-        for expected in ["search", "read", "list", "edit", "create", "move", "delete", "request_access"] {
-            assert!(names.contains(&expected.to_string()), "missing {expected} in {names:?}");
-        }
-        assert!(!names.contains(&codemode::TOOL_NAME.to_string()), "unexpected run_script: {names:?}");
-        assert!(!reqs[0]["system"].as_str().unwrap().contains("TypeScript Code Mode"));
-    }
-
-    #[test]
-    fn code_mode_on_replaces_vault_tools_and_executes_promise_all_script() {
+    fn always_advertises_run_script_and_executes_promise_all_script() {
         let script = r#"
             const vals: string[] = await Promise.all([
                 lb.read("/a.md"),
@@ -2100,14 +2043,8 @@ mod tests {
         );
         let notes = tools.notes.clone();
         let max_in_flight = tools.max_in_flight.clone();
-        let code_mode = Arc::new(AtomicBool::new(true));
 
-        let hosted = hosted_with_code_mode(
-            MemStore::default(),
-            tools,
-            Provider::at(&url, "m"),
-            code_mode,
-        );
+        let hosted = hosted(tools, Provider::at(&url, "m"));
         hosted.send("sum all notes");
         let (thread, _) = hosted.settle();
 
@@ -2120,7 +2057,8 @@ mod tests {
         for kept in [codemode::TOOL_NAME, "move", "delete", "request_access"] {
             assert!(names.contains(&kept.to_string()), "missing {kept} in {names:?}");
         }
-        assert!(reqs[0]["system"].as_str().unwrap().contains("TypeScript Code Mode"));
+        assert!(reqs[0]["system"].as_str().unwrap().contains("run_script"));
+        assert!(reqs[0]["system"].as_str().unwrap().contains("async function main()"));
 
         // Also verify web_fetch & web_search remain advertised alongside run_script when web tools are active.
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -2132,7 +2070,6 @@ mod tests {
             working_dir: "/".into(),
             provider: Box::new(|_, _| Err("unused".into())),
             hold: Duration::from_millis(100),
-            code_mode: Arc::new(AtomicBool::new(true)),
         };
         let mut worker = Worker::new(
             &rt,
@@ -2166,41 +2103,6 @@ mod tests {
     }
 
     #[test]
-    fn flipping_code_mode_live_switches_next_turn_tools() {
-        let (url, bodies) = mock::serve(vec![sse_text("turn 1"), sse_text("turn 2"), sse_text("turn 3")]);
-        let code_mode = Arc::new(AtomicBool::new(false));
-        let hosted = hosted_with_code_mode(
-            MemStore::default(),
-            VaultTools::new(&[], Duration::ZERO),
-            Provider::at(&url, "m"),
-            code_mode.clone(),
-        );
-
-        hosted.send("classic turn");
-        hosted.ended();
-
-        code_mode.store(true, Ordering::Relaxed);
-        hosted.send("code mode turn");
-        hosted.ended();
-
-        code_mode.store(false, Ordering::Relaxed);
-        hosted.send("back to classic");
-        hosted.ended();
-
-        let _ = hosted.settle();
-        let reqs = sent(&bodies);
-        assert_eq!(reqs.len(), 3);
-
-        let t0 = advertised_tool_names(&reqs[0]);
-        let t1 = advertised_tool_names(&reqs[1]);
-        let t2 = advertised_tool_names(&reqs[2]);
-
-        assert!(t0.contains(&"read".to_string()) && !t0.contains(&"run_script".to_string()));
-        assert!(!t1.contains(&"read".to_string()) && t1.contains(&"run_script".to_string()));
-        assert!(t2.contains(&"read".to_string()) && !t2.contains(&"run_script".to_string()));
-    }
-
-    #[test]
     fn stop_cancels_in_flight_run_script_promptly() {
         let script = r#"return await Promise.all([lb.read("/a.md"), lb.read("/b.md")]);"#;
         let call_args = json!({ "code": script }).to_string();
@@ -2208,12 +2110,9 @@ mod tests {
             sse_call(codemode::TOOL_NAME, &call_args),
             sse_text("never"),
         ]);
-        let code_mode = Arc::new(AtomicBool::new(true));
-        let hosted = hosted_with_code_mode(
-            MemStore::default(),
+        let hosted = hosted(
             VaultTools::new(&[("/a.md", "1"), ("/b.md", "2")], Duration::from_secs(5)),
             Provider::at(&url, "m"),
-            code_mode,
         );
         hosted.send("slow script");
         hosted.until(|ev| {
@@ -2238,7 +2137,7 @@ mod tests {
     }
 
     #[test]
-    fn code_mode_aborts_on_walled_dotfile_and_surfaces_permission_hint() {
+    fn run_script_aborts_on_walled_dotfile_and_surfaces_permission_hint() {
         // 1. Out-of-scope note -> error with request_access hint so model can ask.
         let denied_args =
             json!({ "code": r#"return await lb.read("/private/secret.md");"# }).to_string();
@@ -2246,14 +2145,12 @@ mod tests {
             sse_call(codemode::TOOL_NAME, &denied_args),
             sse_text("need access"),
         ]);
-        let hosted = hosted_with_code_mode(
-            MemStore::default(),
+        let hosted1 = hosted(
             VaultTools::new(&[("/private/secret.md", "shh")], Duration::ZERO).with_scope("/home/"),
             Provider::at(&url, "m"),
-            Arc::new(AtomicBool::new(true)),
         );
-        hosted.send("read secret");
-        let (thread, _) = hosted.settle();
+        hosted1.send("read secret");
+        let (thread, _) = hosted1.settle();
         let (text, ok) = results(&thread)[0];
         assert!(!ok && text.contains("Permission denied") && text.contains("request_access"), "{text}");
 
@@ -2264,11 +2161,9 @@ mod tests {
             sse_call(codemode::TOOL_NAME, &wall_args),
             sse_text("never"),
         ]);
-        let hosted2 = hosted_with_code_mode(
-            MemStore::default(),
+        let hosted2 = hosted(
             VaultTools::new(&[], Duration::ZERO),
             Provider::at(&url2, "m"),
-            Arc::new(AtomicBool::new(true)),
         );
         hosted2.send("read wall");
         let (thread2, _) = hosted2.settle();

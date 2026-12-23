@@ -213,8 +213,6 @@ pub struct ShellApp {
     /// Cached flattened sidebar tree rows; rebuilt only on epoch / expand / archive changes.
     pub tree_flat_cache: tree::TreeFlatCache,
     theme_applied: bool,
-    /// Whether `settings.lb_chat_code_mode` has been pushed to the current `Workspace` session.
-    pub(crate) code_mode_synced: bool,
     /// Debounced per-file sync dots (Files tree only).
     pub sync_dots: sync_dots::SyncDots,
     /// Footer stable message + spin-after-tap.
@@ -340,7 +338,6 @@ impl Default for ShellApp {
             shared_cache: SharedCache::default(),
             tree_flat_cache: tree::TreeFlatCache::default(),
             theme_applied: false,
-            code_mode_synced: false,
             sync_dots: sync_dots::SyncDots::default(),
             sync_footer: footer::SyncFooterState::default(),
             session_stress: std::env::var_os("LOCKBOOK_SESSION_STRESS").map(|_| SessionStress {
@@ -541,18 +538,6 @@ impl ShellApp {
             if r.workspace.composer_send_shortcut() != want {
                 r.workspace.set_composer_send_shortcut(want);
             }
-            if !self.code_mode_synced {
-                r.workspace.set_code_mode(self.settings.lb_chat_code_mode);
-                self.code_mode_synced = true;
-            } else {
-                let live = r.workspace.code_mode();
-                if live != self.settings.lb_chat_code_mode {
-                    self.settings.lb_chat_code_mode = live;
-                    let _ = self.settings.to_file();
-                }
-            }
-        } else {
-            self.code_mode_synced = false;
         }
         if let Some(r) = self.session.ready() {
             self.nudges.get_or_insert_with(|| nudge::Nudges::load(r));

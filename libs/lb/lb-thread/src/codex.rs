@@ -217,14 +217,14 @@ impl Running {
                     .into(),
             ));
         }
-        let (tools, instructions) = match &spawn.opts.serve {
-            Some(serve) => served(serve).await,
-            None => (None, None),
-        };
         self.model = spawn.model.map(str::to_string);
         self.effort = spawn.effort.map(str::to_string);
         let (approval, sandbox) = permission(spawn.permission_mode);
         self.read_only = sandbox == "read-only";
+        let (tools, instructions) = match &spawn.opts.serve {
+            Some(serve) => served(serve, self.read_only).await,
+            None => (None, None),
+        };
         let mut settings = json!({
             "cwd": spawn.dir,
             "approvalPolicy": approval,
@@ -873,7 +873,7 @@ impl Running {
     }
 }
 
-async fn served(serve: &Serve) -> (Option<Value>, Option<String>) {
+async fn served(serve: &Serve, read_only: bool) -> (Option<Value>, Option<String>) {
     let serve = serve.clone();
     let asked = tokio::task::spawn_blocking(move || {
         let initialize = json!({
@@ -886,8 +886,11 @@ async fn served(serve: &Serve) -> (Option<Value>, Option<String>) {
                 "clientInfo": {"name": "codex", "version": env!("CARGO_PKG_VERSION")},
             },
         });
-        let begun = serve.handle(initialize);
-        let listed = serve.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        let begun = serve.handle_with_read_only(initialize, read_only);
+        let listed = serve.handle_with_read_only(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            read_only,
+        );
         (begun, listed)
     });
     let Ok((begun, listed)) = asked.await else { return (None, None) };
@@ -1871,7 +1874,7 @@ mod tests {
 
     #[test]
     fn read_only_allows_only_reads_and_requests_for_read_access() {
-        for tool in ["read", "search", "list", "request_access"] {
+        for tool in ["run_script", "read", "search", "list", "request_access"] {
             assert!(allowed_read_only(tool, &json!({})), "{tool}");
         }
         for tool in ["create", "move", "edit", "delete", "unknown"] {

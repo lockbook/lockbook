@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tracing::{debug, error, info, instrument, trace_span, warn};
 use web_time::{Duration, Instant};
@@ -2279,18 +2278,6 @@ impl Workspace {
     pub fn set_composer_send_shortcut(&mut self, shortcut: SendShortcut) {
         self.cfg.set_composer_send_shortcut(shortcut);
     }
-
-    pub fn code_mode(&self) -> bool {
-        self.cfg.get_code_mode()
-    }
-
-    pub fn code_mode_handle(&self) -> Arc<AtomicBool> {
-        self.cfg.code_mode_handle()
-    }
-
-    pub fn set_code_mode(&mut self, enabled: bool) {
-        self.cfg.set_code_mode(enabled);
-    }
 }
 
 /// Which key chord sends a thread composer (or inline edit) message.
@@ -2307,7 +2294,6 @@ pub enum SendShortcut {
 pub struct WsPersistentStore {
     pub path: PathBuf,
     pub data: Arc<RwLock<WsPresistentData>>,
-    code_mode: Arc<AtomicBool>,
     enabled: bool,
 }
 
@@ -2452,9 +2438,6 @@ pub struct WsPresistentData {
     /// Key chord that sends a thread composer / inline-edit message.
     #[serde(default)]
     composer_send_shortcut: SendShortcut,
-    /// Run Lockbook's built-in agent with the sandboxed `run_script` TypeScript tool runner.
-    #[serde(default)]
-    lb_chat_code_mode: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2577,7 +2560,6 @@ impl Default for WsPresistentData {
             device: None,
             downloaded_harnesses: HashMap::new(),
             composer_send_shortcut: SendShortcut::default(),
-            lb_chat_code_mode: false,
         }
     }
 }
@@ -2588,7 +2570,6 @@ impl WsPersistentStore {
         WsPersistentStore {
             path: PathBuf::new(),
             data: Arc::new(RwLock::new(WsPresistentData::default())),
-            code_mode: Arc::new(AtomicBool::new(false)),
             enabled: false,
         }
     }
@@ -2605,13 +2586,11 @@ impl WsPersistentStore {
         let store = match fs::File::open(&path) {
             Ok(f) => {
                 let data: WsPresistentData = serde_json::from_reader(f).unwrap_or(default);
-                let code_mode = Arc::new(AtomicBool::new(data.lb_chat_code_mode));
-                WsPersistentStore { path, data: Arc::new(RwLock::new(data)), code_mode, enabled }
+                WsPersistentStore { path, data: Arc::new(RwLock::new(data)), enabled }
             }
             Err(err) => {
                 error!("Could not open ws presistance file: {:#?}", err);
-                let code_mode = Arc::new(AtomicBool::new(default.lb_chat_code_mode));
-                WsPersistentStore { path, data: Arc::new(RwLock::new(default)), code_mode, enabled }
+                WsPersistentStore { path, data: Arc::new(RwLock::new(default)), enabled }
             }
         };
 
@@ -2900,25 +2879,6 @@ impl WsPersistentStore {
             return;
         }
         data.composer_send_shortcut = shortcut;
-        drop(data);
-        self.write_to_file();
-    }
-
-    pub fn get_code_mode(&self) -> bool {
-        self.code_mode.load(Ordering::Relaxed)
-    }
-
-    pub fn code_mode_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.code_mode)
-    }
-
-    pub fn set_code_mode(&mut self, enabled: bool) {
-        self.code_mode.store(enabled, Ordering::Relaxed);
-        let mut data = self.data.write().unwrap();
-        if data.lb_chat_code_mode == enabled {
-            return;
-        }
-        data.lb_chat_code_mode = enabled;
         drop(data);
         self.write_to_file();
     }
@@ -3377,27 +3337,6 @@ mod harness_update_tests {
         assert!(!store.harness_update_due("codex", ours));
         assert!(store.harness_update_due("claude_code", ours));
         assert!(!store.harness_update_due("claude_code", ours));
-    }
-
-    #[test]
-    fn code_mode_shares_atomic_handle_across_clones_and_persists() {
-        use std::sync::atomic::Ordering;
-
-        let mut ws_store = WsPersistentStore::in_memory();
-        let mut thread_store = ws_store.clone();
-        let handle = ws_store.code_mode_handle();
-
-        assert!(!ws_store.get_code_mode());
-        assert!(!thread_store.get_code_mode());
-        assert!(!handle.load(Ordering::Relaxed));
-
-        ws_store.set_code_mode(true);
-        assert!(thread_store.get_code_mode());
-        assert!(handle.load(Ordering::Relaxed));
-
-        thread_store.set_code_mode(false);
-        assert!(!ws_store.get_code_mode());
-        assert!(!handle.load(Ordering::Relaxed));
     }
 }
 

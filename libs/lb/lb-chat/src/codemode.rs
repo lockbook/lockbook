@@ -33,10 +33,11 @@ use boa_engine::{
 };
 use lb_thread::Wanted;
 use oxc_allocator::Allocator;
+use oxc_ast::ast::Statement;
 use oxc_codegen::Codegen;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 use oxc_transformer::{TransformOptions, Transformer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,8 +76,13 @@ pub fn tool_schema() -> ToolSchema {
         name: TOOL_NAME.into(),
         description: format!(
             "Run an async TypeScript script inside a fast, sandboxed Lockbook runtime with access \
-             to the `lb` vault SDK. Use top-level `await`, `Promise.all(...)` for parallel note \
-             reads, and `return <json>` to return a concise structured result.\n\n\
+             to the global `lb` vault SDK. Do NOT import `lb` (it is already global), and do NOT \
+             wrap your code in `async function main()` — write top-level `await` statements \
+             directly and finish with `return <value>`. Example:\n\
+             ```ts\nconst text = await lb.read(\"/home/todo.md\"); return text;\n```\n\
+             Combine multi-step reads, filtering, calculations, and edits into a single script, \
+             use `await Promise.all(...)` for parallel reads, and `return` a concise structured \
+             result.\n\n\
              Available SDK:\n```ts\n{SDK_DTS}\n```"
         ),
         parameters: json!({
@@ -84,7 +90,7 @@ pub fn tool_schema() -> ToolSchema {
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "Async TypeScript body using `await lb.*` and `return <value>`."
+                    "description": "Async TypeScript body using top-level `await lb.*` and `return <value>`."
                 }
             },
             "required": ["code"],
@@ -232,11 +238,42 @@ impl std::error::Error for ScriptError {}
 /// Strips TypeScript types from a script body using Oxc (100% pure Rust) and
 /// wraps it in an `async function __lb_main__()` entrypoint so top-level
 /// `await` and `return` work naturally.
+///
+/// If the script has no top-level `return` statement and ends with a bare
+/// expression statement (such as `main();` or `(async () => { ... })();`),
+/// the trailing expression is automatically rewritten to `return await (<expr>);`
+/// so unawaited helper entrypoints settle and return their value on the first try.
 pub fn strip_typescript(ts_source: &str) -> Result<String, ScriptError> {
     let wrapped = format!("async function __lb_main__() {{\n{ts_source}\n}}\n__lb_main__();");
-    let allocator = Allocator::default();
     let source_type = SourceType::ts();
-    let parsed = Parser::new(&allocator, &wrapped, source_type).parse();
+
+    let rewritten = {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, &wrapped, source_type).parse();
+        if !parsed.diagnostics.is_empty() {
+            let msg = parsed
+                .diagnostics
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ScriptError::Transpile(msg));
+        }
+        trailing_expression_span(&parsed.program).map(|(stmt_span, expr_span)| {
+            let stmt_start = stmt_span.start as usize;
+            let stmt_end = stmt_span.end as usize;
+            let expr = &wrapped[expr_span.start as usize..expr_span.end as usize];
+            format!(
+                "{}return await ({expr});{}",
+                &wrapped[..stmt_start],
+                &wrapped[stmt_end..]
+            )
+        })
+    };
+
+    let source = rewritten.as_deref().unwrap_or(&wrapped);
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
         let msg = parsed
             .diagnostics
@@ -263,6 +300,28 @@ pub fn strip_typescript(ts_source: &str) -> Result<String, ScriptError> {
         return Err(ScriptError::Transpile(msg));
     }
     Ok(Codegen::new().build(&program).code)
+}
+
+/// Returns `(stmt_span, expr_span)` if `__lb_main__`'s body contains no
+/// top-level `return` statement and ends with an expression statement.
+fn trailing_expression_span(
+    program: &oxc_ast::ast::Program<'_>,
+) -> Option<(oxc_span::Span, oxc_span::Span)> {
+    let Statement::FunctionDeclaration(func) = program.body.first()? else {
+        return None;
+    };
+    let body = func.body.as_ref()?;
+    if body
+        .statements
+        .iter()
+        .any(|stmt| matches!(stmt, Statement::ReturnStatement(_)))
+    {
+        return None;
+    }
+    let Statement::ExpressionStatement(expr_stmt) = body.statements.last()? else {
+        return None;
+    };
+    Some((expr_stmt.span, expr_stmt.expression.span()))
 }
 
 #[derive(Clone, Debug)]
@@ -586,21 +645,22 @@ impl Sandbox {
             // Check whether the top-level promise has settled.
             match root_promise.state() {
                 PromiseState::Fulfilled(val) => {
-                    let json_val = if val.is_undefined() {
-                        Value::Null
-                    } else {
-                        val.to_json(&mut context).map_err(classify_js_error)?
-                    };
-                    let encoded_len = json_val.to_string().len();
-                    if encoded_len > self.limits.max_output_bytes {
-                        return Err(ScriptError::LimitExceeded(format!(
-                            "script output ({encoded_len} bytes) exceeded limit ({} bytes)",
-                            self.limits.max_output_bytes
-                        )));
-                    }
+                    let json_val =
+                        js_value_to_json(&val, self.limits.max_output_bytes, &mut context)?;
                     let eval_us = eval_start.elapsed().as_micros() as u64;
                     let total_us = total_start.elapsed().as_micros() as u64;
                     let logs = std::mem::take(&mut bridge.inner.borrow_mut().logs);
+                    if json_val.is_null()
+                        && (!in_flight.is_empty()
+                            || (sub_calls.is_empty() && logs.is_empty() && ts_source.contains("lb.")))
+                    {
+                        return Err(ScriptError::Runtime(
+                            "script returned null without completing any lb.* calls (likely an \
+                             unawaited or uncalled async function such as `main()`). Write \
+                             top-level `await` statements directly and finish with `return <value>;`."
+                                .into(),
+                        ));
+                    }
                     return Ok(ScriptReport {
                         value: json_val,
                         logs,
@@ -691,6 +751,41 @@ fn settle_op(
     }
 }
 
+fn js_value_to_json(
+    val: &JsValue, max_output_bytes: usize, context: &mut Context,
+) -> Result<Value, ScriptError> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(Value::Null);
+    }
+    // Serialize through JS `JSON.stringify` rather than `JsValue::to_json` because
+    // `boa_engine 0.20`'s `to_json` panics on values whose JSON representation is
+    // `undefined` (functions, symbols, or objects returning `undefined` from `toJSON`).
+    let stringify_fn = context
+        .eval(Source::from_bytes(b"(function(v) { return JSON.stringify(v); })"))
+        .map_err(classify_js_error)?;
+    let callable = stringify_fn
+        .as_callable()
+        .ok_or_else(|| ScriptError::Runtime("JSON.stringify helper is not callable".into()))?;
+    let serialized = callable
+        .call(&JsValue::undefined(), std::slice::from_ref(val), context)
+        .map_err(classify_js_error)?;
+    if serialized.is_undefined() {
+        return Ok(Value::Null);
+    }
+    let encoded = serialized
+        .to_string(context)
+        .map_err(classify_js_error)?
+        .to_std_string_escaped();
+    if encoded.len() > max_output_bytes {
+        return Err(ScriptError::LimitExceeded(format!(
+            "script output ({} bytes) exceeded limit ({max_output_bytes} bytes)",
+            encoded.len()
+        )));
+    }
+    serde_json::from_str(&encoded)
+        .map_err(|e| ScriptError::Runtime(format!("failed to parse script JSON output: {e}")))
+}
+
 fn reject_promise(
     resolvers: &ResolvingFunctions, message: &str, context: &mut Context,
 ) -> Result<(), ScriptError> {
@@ -775,6 +870,12 @@ fn install_hardening_prelude(
                     }}
                     return Reflect.apply(target, thisArg, args);
                 }},
+            }});
+            Object.freeze(globalThis.JSON);
+            Object.defineProperty(globalThis, "JSON", {{
+                value: globalThis.JSON,
+                configurable: false,
+                writable: false,
             }});
         }})();"#
     );
@@ -1222,7 +1323,7 @@ mod tests {
         let report = sandbox.run_async(&mut vault, script).await.unwrap();
         let wall = started.elapsed();
 
-        assert_eq!(report.value, json!({ "count": 10, "avg": 145.0 }));
+        assert_eq!(report.value, json!({ "count": 10, "avg": 145 }));
         assert_eq!(report.logs, vec!["computed avg=145"]);
         assert_eq!(report.stats.tool_calls, 13); // 1 search + 10 reads + 1 create + 1 edit
         assert_eq!(report.stats.parallel_batches, 1);
@@ -1318,5 +1419,64 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(timeout_err, ScriptError::Timeout(_)), "{timeout_err:?}");
+    }
+
+    #[tokio::test]
+    async fn handles_unawaited_main_helpers_and_non_json_return_values() {
+        let mut vault = MockVault::new(vec![("/home/a.md", "alpha")], Duration::ZERO);
+        let sandbox = Sandbox::default();
+
+        // 1. Trailing `main();` without `return await` is rewritten to `return await (main());`.
+        let main_report = sandbox
+            .run_async(
+                &mut vault,
+                r#"
+                    async function main() {
+                        const text = await lb.read("/home/a.md");
+                        return { text };
+                    }
+                    main();
+                "#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(main_report.value, json!({ "text": "alpha" }));
+        assert_eq!(main_report.stats.tool_calls, 1);
+
+        // 2. Trailing async IIFE without `return await` also resolves cleanly.
+        let iife_report = sandbox
+            .run_async(
+                &mut vault,
+                r#"(async () => { return await lb.read("/home/a.md"); })();"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(iife_report.value, json!("alpha"));
+
+        // 3. Uncalled `async function main()` that references `lb.` surfaces a clear runtime error.
+        let uncalled_err = sandbox
+            .run_async(
+                &mut vault,
+                r#"async function main() { return await lb.read("/home/a.md"); }"#,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(uncalled_err, ScriptError::Runtime(ref msg) if msg.contains("unawaited") || msg.contains("uncalled")),
+            "{uncalled_err:?}"
+        );
+
+        // 4. Returning functions/undefined-valued properties never panics `boa_engine`.
+        let fn_report = sandbox
+            .run_async(&mut vault, "return () => 42;")
+            .await
+            .unwrap();
+        assert_eq!(fn_report.value, Value::Null);
+
+        let obj_report = sandbox
+            .run_async(&mut vault, "return { ok: true, missing: undefined, fnVal: () => 1 };")
+            .await
+            .unwrap();
+        assert_eq!(obj_report.value, json!({ "ok": true }));
     }
 }

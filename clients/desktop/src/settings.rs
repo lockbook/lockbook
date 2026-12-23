@@ -85,10 +85,6 @@ pub struct Settings {
     /// `true` = `Cmd+Enter` / `Ctrl+Enter` sends (plain `Enter` newline).
     #[serde(default)]
     pub composer_send_with_cmd_enter: bool,
-    /// Run Lockbook's built-in agent with the sandboxed `run_script` TypeScript tool runner
-    /// instead of individual vault calls.
-    #[serde(default)]
-    pub lb_chat_code_mode: bool,
     /// Desktop-pinned folder ids (merged with `lb-rs`'s document pins in the sidebar).
     pub pinned_folders: Vec<lb::Uuid>,
     /// Local archive fallback for legacy v1/v2 metas (v3 metas persist `is_archived` natively).
@@ -172,7 +168,6 @@ impl Default for Settings {
             collapsed_sidebar: CollapsedSidebarStyle::default(),
             prefer_in_app_local_files: false,
             composer_send_with_cmd_enter: false,
-            lb_chat_code_mode: false,
             pinned_folders: Vec::new(),
             local_archived: BTreeSet::new(),
             local_file_colors: BTreeMap::new(),
@@ -305,18 +300,5 @@ mod tests {
         let json = serde_json::to_string(&enabled).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
         assert!(loaded.composer_send_with_cmd_enter);
-    }
-
-    #[test]
-    fn lb_chat_code_mode_defaults_false_and_round_trips() {
-        assert!(!Settings::default().lb_chat_code_mode);
-
-        let legacy: Settings = serde_json::from_str("{}").unwrap();
-        assert!(!legacy.lb_chat_code_mode);
-
-        let enabled = Settings { lb_chat_code_mode: true, ..Default::default() };
-        let json = serde_json::to_string(&enabled).unwrap();
-        let loaded: Settings = serde_json::from_str(&json).unwrap();
-        assert!(loaded.lb_chat_code_mode);
     }
 }

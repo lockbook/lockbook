@@ -480,8 +480,7 @@ fn it_speaks_mcp() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     // Without configured host roots, `attach` is omitted from tools/list.
     #[cfg(not(target_family = "wasm"))]
-    let all =
-        ["search", "read", "list", "edit", "create", "move", "delete", "run_script", "request_access"];
+    let all = ["run_script", "move", "delete", "request_access"];
     #[cfg(target_family = "wasm")]
     let all = ["search", "read", "list", "edit", "create", "move", "delete", "request_access"];
     assert_eq!(names, all);
@@ -1020,7 +1019,6 @@ fn read_only_handle_with_rejects_write_tools_before_dispatch() {
         ("move", json!({"path": "/home/todo.md", "to": "/home/moved.md"})),
         ("delete", json!({"path": "/home/todo.md"})),
         ("attach", json!({"local_path": local.to_str().unwrap()})),
-        ("run_script", json!({"code": "await lb.create('/home/ro_evil.md', 'pwn'); return 1;"})),
         ("request_access", json!({"path": "/elsewhere", "reason": "r", "write": true})),
     ] {
         let req = json!({
@@ -1035,6 +1033,29 @@ fn read_only_handle_with_rejects_write_tools_before_dispatch() {
             "expected JSON-RPC error for read-only {name}, got {reply}"
         );
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+
+    // `run_script` is allowed on read-only connections for reads, but rejects write calls inside.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let ro_write_script = json!({
+            "jsonrpc": "2.0",
+            "id": 98,
+            "method": "tools/call",
+            "params": {
+                "name": "run_script",
+                "arguments": { "code": "await lb.create('/home/ro_evil.md', 'pwn'); return 1;" }
+            }
+        });
+        let reply = mcp.handle_with(&ro_write_script, ro).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read-only"),
+            "{reply}"
+        );
     }
 
     // Vault and `asked` state must be completely untouched.
@@ -1123,17 +1144,25 @@ fn run_script_advertised_with_input_and_output_schema() {
     assert_eq!(run_script["inputSchema"]["additionalProperties"], false);
     assert_eq!(run_script["outputSchema"], lb_chat::codemode::output_schema());
 
-    // Read-only sessions using `lb_thread::allowed_read_only` must omit `run_script`.
+    // Read-only sessions using `lb_thread::allowed_read_only` advertise `run_script` (with
+    // read-only note) and `request_access`, omitting write tools.
     let ro_reply = mcp
         .handle_with(&list_req, Some(lb_thread::allowed_read_only))
         .unwrap();
-    let ro_names: Vec<&str> = ro_reply["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let ro_tools = ro_reply["result"]["tools"].as_array().unwrap();
+    let ro_names: Vec<&str> = ro_tools
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert!(!ro_names.contains(&"run_script"), "{ro_names:?}");
+    assert_eq!(ro_names, ["run_script", "request_access"]);
+    assert!(
+        ro_tools[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("read-only"),
+        "{}",
+        ro_tools[0]["description"]
+    );
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1186,7 +1215,7 @@ fn run_script_executes_parallel_promise_all_and_returns_structured_content() {
     let structured = &result["structuredContent"];
     assert!(structured.is_object(), "missing structuredContent: {result}");
     assert_eq!(structured["value"]["count"], 5);
-    assert_eq!(structured["value"]["avg"], 140.0);
+    assert_eq!(structured["value"]["avg"].as_f64(), Some(140.0));
     assert_eq!(structured["value"]["rootPaths"], json!(["/home/metrics/",]));
     assert_eq!(structured["logs"], json!(["computed avg=140"]));
 

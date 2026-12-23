@@ -11,12 +11,7 @@ pub(super) fn schema() -> super::ToolSchema {
     let base = lb_chat::codemode::tool_schema();
     super::ToolSchema {
         name: base.name,
-        description: format!(
-            "Prefer `run_script` whenever reading or searching more than 2 notes, aggregating data, \
-             or combining search + read + edit in one round-trip; use single atomic tools only for \
-             quick single-note lookups or edits.\n\n{}",
-            base.description
-        ),
+        description: base.description,
         parameters: base.parameters,
         output_schema: Some(lb_chat::codemode::output_schema()),
     }

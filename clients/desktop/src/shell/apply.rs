@@ -1514,14 +1514,6 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
             }
             let _ = app.settings.to_file();
         }
-        A::SetPrefLbChatCodeMode(v) => {
-            app.settings.lb_chat_code_mode = v;
-            if let Some(r) = app.session.ready_mut() {
-                r.workspace.set_code_mode(v);
-                app.code_mode_synced = true;
-            }
-            let _ = app.settings.to_file();
-        }
         A::SetPrefSidebarUsage(v) => {
             app.settings.sidebar_usage = v;
             let _ = app.settings.to_file();

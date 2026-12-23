@@ -1711,12 +1711,20 @@ async fn driver_host_on_openai_uses_server_web_search_and_emits_trace_rows() {
             .any(|t| t["type"] == "function" && t["name"] == "web_search"),
         "driver must NOT advertise redundant client-side web_search function on OpenAI Responses: {tools:?}"
     );
-    for expected in ["read", "list", "search", "create", "edit", "move", "delete", "request_access", "fetch"] {
+    for expected in ["run_script", "move", "delete", "request_access", "fetch"] {
         assert!(
             tools
                 .iter()
                 .any(|t| t["type"] == "function" && t["name"] == expected),
             "expected client tool {expected:?} alongside server-side web_search: {tools:?}"
+        );
+    }
+    for removed in ["read", "list", "search", "create", "edit"] {
+        assert!(
+            !tools
+                .iter()
+                .any(|t| t["type"] == "function" && t["name"] == removed),
+            "classic tool {removed:?} must be replaced by run_script: {tools:?}"
         );
     }
 

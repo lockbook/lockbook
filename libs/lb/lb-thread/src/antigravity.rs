@@ -909,7 +909,15 @@ fn permission_mode(mode: Option<&str>) -> (Option<&'static str>, bool) {
 fn is_tool(name: &str) -> bool {
     matches!(
         name,
-        "search" | "read" | "list" | "edit" | "create" | "move" | "delete" | "request_access"
+        "run_script"
+            | "search"
+            | "read"
+            | "list"
+            | "edit"
+            | "create"
+            | "move"
+            | "delete"
+            | "request_access"
     )
 }
 

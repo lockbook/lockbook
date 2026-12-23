@@ -154,7 +154,10 @@ impl Mcp {
             schemas.retain(|s| s.name != "attach");
         }
         #[cfg(not(target_family = "wasm"))]
-        schemas.push(codemode::schema());
+        {
+            schemas.retain(|s| !matches!(s.name.as_str(), "search" | "read" | "list" | "edit" | "create"));
+            schemas.insert(0, codemode::schema());
+        }
         schemas.push(schema(
             "request_access",
             "Request access to a folder or note outside the folders you can work in, or write access to one you can only read. You don't need this before every call: calling a tool on a path outside your folders prompts the user automatically. Use it to ask in advance and give your reason. The user may take a while to answer, so after calling it, end your turn and wait.",
@@ -298,7 +301,7 @@ impl Mcp {
         );
         if read_only {
             out.push_str(
-                " Lockbook is read only. You can list, search, read and request read access.",
+                " Lockbook is read only. You can list, search, and read notes via run_script (lb.create and lb.edit are disabled) and request read access.",
             );
         }
         if let Some(whereabouts) = self.whereabouts() {

@@ -202,6 +202,10 @@ impl Serving for ThreadTools {
         self.serve(&message)
     }
 
+    fn handle_read_only(&self, message: Value) -> Option<Value> {
+        self.serve_http(&message, true)
+    }
+
     fn wants(&self, message: &Value) -> Option<Wanted> {
         ThreadTools::wants(self, message).map(wanted)
     }
@@ -383,6 +387,9 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(names, ["run_script", "request_access"]);
+        #[cfg(target_family = "wasm")]
         assert_eq!(names, ["search", "read", "list", "request_access"]);
     }
 

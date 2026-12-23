@@ -407,9 +407,9 @@ pub struct ComposerDemoState {
     pub selected_model: usize,
     pub effort: usize,
     pub ultrafast: bool,
-    pub ts_runner_on: bool,
     pub web_search_on: bool,
     pub auto_attach_on: bool,
+    pub git_checkpoint_on: bool,
     pub selected_scope: usize,
     pub show_attachments: bool,
     pub restore_att_btn: button::State,
@@ -427,9 +427,9 @@ impl Default for ComposerDemoState {
             selected_model: 1,
             effort: 2,
             ultrafast: false,
-            ts_runner_on: true,
-            web_search_on: false,
+            web_search_on: true,
             auto_attach_on: true,
+            git_checkpoint_on: false,
             selected_scope: 1,
             show_attachments: true,
             restore_att_btn: button::State::new(),
@@ -963,21 +963,21 @@ fn composer_capabilities(d: &ComposerDemoState) -> [composer::ToolCapability; 3]
     [
         composer::ToolCapability {
             id: 1,
-            label: "TypeScript tool runner",
-            detail: "Batch vault reads & edits via Promise.all",
-            enabled: d.ts_runner_on,
-        },
-        composer::ToolCapability {
-            id: 2,
             label: "Web search",
             detail: "Look up live docs and references",
             enabled: d.web_search_on,
         },
         composer::ToolCapability {
-            id: 3,
+            id: 2,
             label: "Auto-attach embeds",
             detail: "Import referenced local media on settle",
             enabled: d.auto_attach_on,
+        },
+        composer::ToolCapability {
+            id: 3,
+            label: "Git checkpoint",
+            detail: "Capture a diff snapshot when a turn settles",
+            enabled: d.git_checkpoint_on,
         },
     ]
 }
@@ -1660,16 +1660,16 @@ fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static
                 if let Some(cap_id) = c_out.toggled_capability {
                     match cap_id {
                         1 => {
-                            d.ts_runner_on = !d.ts_runner_on;
-                            d.last_event = format!("TypeScript tool runner -> {}", d.ts_runner_on);
-                        }
-                        2 => {
                             d.web_search_on = !d.web_search_on;
                             d.last_event = format!("Web search -> {}", d.web_search_on);
                         }
-                        _ => {
+                        2 => {
                             d.auto_attach_on = !d.auto_attach_on;
                             d.last_event = format!("Auto-attach embeds -> {}", d.auto_attach_on);
+                        }
+                        _ => {
+                            d.git_checkpoint_on = !d.git_checkpoint_on;
+                            d.last_event = format!("Git checkpoint -> {}", d.git_checkpoint_on);
                         }
                     }
                 }

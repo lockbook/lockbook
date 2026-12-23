@@ -95,7 +95,7 @@ def start_mcp(servers):
     headers["mcp-protocol-version"] = init["result"]["protocolVersion"]
     mcp_call("notifications/initialized", {})
     tools = mcp_call("tools/list", {})["result"]["tools"]
-    assert any(t["name"] == "read" for t in tools)
+    assert any(t["name"] in ("run_script", "read") for t in tools)
 
 
 def mcp_call(method, params):

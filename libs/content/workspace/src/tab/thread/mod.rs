@@ -1992,15 +1992,6 @@ impl Thread {
         self.close_idle_run();
     }
 
-    fn code_mode(&self) -> bool {
-        self.persistence.get_code_mode()
-    }
-
-    fn toggle_code_mode(&mut self) {
-        let next = !self.persistence.get_code_mode();
-        self.persistence.set_code_mode(next);
-    }
-
     /// Closes an idle parked host so updated `Options` take effect on the next turn.
     fn close_idle_run(&mut self) {
         self.closing_runs.retain(|handle| !handle.is_finished());
@@ -2141,7 +2132,6 @@ impl Thread {
         let sessions = self.sessions.clone();
         let auto_attach_embeds = self.prefs.auto_attach_embeds;
         let capture_git_checkpoint = self.prefs.capture_git_checkpoint;
-        let code_mode = self.persistence.code_mode_handle();
         let closing_runs = std::mem::take(&mut self.closing_runs);
 
         let (tx, rx) = channel();
@@ -2160,8 +2150,7 @@ impl Thread {
             let result = match target {
                 None => {
                     let tools = Box::new(tools::ThreadTools::new(lb.clone(), id));
-                    let options = lb_chat::HostOptions::with_code_mode(code_mode);
-                    lb_chat::host_with_options(&lb, id, &device, tools, taken, options, on_event)
+                    lb_chat::host(&lb, id, &device, tools, taken, on_event)
                 }
                 Some((harness, mut dir)) => {
                     if let Some(to_harness) = pending_switch {
