@@ -6,8 +6,12 @@
 //! - [`overlay`] (`ComponentId::Overlay`): floating elevated surfaces —
 //!   [`overlay::popover`], [`overlay::option_list`], [`overlay::dialog`], and
 //!   [`overlay::tooltip`].
+//! - [`picker`] (`ComponentId::Picker`): composable selection pickers —
+//!   [`picker::select`], [`picker::combobox`], and [`picker::inline`].
 
 pub mod overlay;
+pub mod picker;
 pub mod scroll;
 
 pub use overlay::{dialog, option_list, popover, tooltip};
+pub use picker::{combobox, inline, select};

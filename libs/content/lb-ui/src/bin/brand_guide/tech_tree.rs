@@ -410,6 +410,24 @@ pub enum NodeMiniature {
         path: ShapedText,
         chord: ShapedText,
     },
+    TextInput {
+        placeholder: ShapedText,
+    },
+    Controls {
+        seg_a: ShapedText,
+        seg_b: ShapedText,
+    },
+    Callout {
+        title: ShapedText,
+    },
+    Overlay {
+        row_a: ShapedText,
+        keycap: ShapedText,
+    },
+    Picker {
+        trigger: ShapedText,
+        item: ShapedText,
+    },
 }
 
 pub struct MapNodeLayout {
@@ -952,6 +970,69 @@ fn layout_node_miniature(state: &State, id: ComponentId, tile: Rect, z: f32, m: 
             );
             NodeMiniature::FocusActions { path, chord }
         }
+        ComponentId::TextInput => {
+            let placeholder = shape_role_scaled(
+                m,
+                TextRole::Caption,
+                Some(Weight::Regular),
+                "Search vault…",
+                (tile.width() - Space::S48.pts() * z).max(24.0),
+                1,
+                z,
+            );
+            NodeMiniature::TextInput { placeholder }
+        }
+        ComponentId::Controls => {
+            let seg_a = shape_role_scaled(m, TextRole::Mono, Some(Weight::Strong), "A", 24.0 * z, 1, z);
+            let seg_b = shape_role_scaled(m, TextRole::Mono, Some(Weight::Regular), "B", 24.0 * z, 1, z);
+            NodeMiniature::Controls { seg_a, seg_b }
+        }
+        ComponentId::Callout => {
+            let title = shape_role_scaled(
+                m,
+                TextRole::Caption,
+                Some(Weight::Strong),
+                "Synced",
+                (tile.width() - Space::S48.pts() * z).max(24.0),
+                1,
+                z,
+            );
+            NodeMiniature::Callout { title }
+        }
+        ComponentId::Overlay => {
+            let row_a = shape_role_scaled(
+                m,
+                TextRole::Caption,
+                Some(Weight::Regular),
+                "Palette",
+                (tile.width() - Space::S64.pts() * z).max(24.0),
+                1,
+                z,
+            );
+            let keycap = shape_role_scaled(m, TextRole::Mono, Some(Weight::Regular), "⌘K", 32.0 * z, 1, z);
+            NodeMiniature::Overlay { row_a, keycap }
+        }
+        ComponentId::Picker => {
+            let trigger = shape_role_scaled(
+                m,
+                TextRole::Caption,
+                Some(Weight::Strong),
+                "Sonnet ▾",
+                (tile.width() - Space::S32.pts() * z).max(28.0),
+                1,
+                z,
+            );
+            let item = shape_role_scaled(
+                m,
+                TextRole::Caption,
+                Some(Weight::Regular),
+                "/table",
+                (tile.width() - Space::S32.pts() * z).max(28.0),
+                1,
+                z,
+            );
+            NodeMiniature::Picker { trigger, item }
+        }
         _ => NodeMiniature::None,
     }
 }
@@ -1099,6 +1180,233 @@ fn paint_node_miniature(
                 p.rect_filled(kbd_box, rad, cs.neutral.fill);
                 p.rect_stroke(kbd_box, rad, Stroke::new(1.0, cs.neutral.border), StrokeKind::Inside);
                 chord.paint_centered(p, kbd_box, Ink::Primary.resolve(cs));
+            });
+        }
+        (ComponentId::TextInput, NodeMiniature::TextInput { placeholder }) => {
+            let field = Rect::from_center_size(
+                tile.center(),
+                vec2(tile.width() * 0.82, (24.0 * z).clamp(14.0, 32.0)),
+            );
+            let rad = Radii::pill(field.height());
+            p.with_opacity(alpha, |p| {
+                p.rect_filled(field, rad, cs.neutral.subtle);
+                p.rect_stroke(field, rad, Stroke::new(1.0, cs.accent().border), StrokeKind::Inside);
+                if alpha > 0.5 {
+                    paint_focus_halo(p, field, rad, cs);
+                }
+                let icon_x = field.left() + Space::S12.pts() * z;
+                paint_icon_centered(
+                    p,
+                    pos2(icon_x, field.center().y),
+                    phosphor::SEARCH,
+                    (11.0 * z).clamp(8.0, 16.0),
+                    IconVariant::Regular,
+                    Ink::Tertiary.resolve(cs),
+                );
+                let text_x = icon_x + Space::S8.pts() * z;
+                let text_y = placeholder.metrics.box_top_for_optical_center(field.center().y);
+                placeholder.paint_at(p, pos2(text_x, text_y), Ink::Secondary.resolve(cs));
+                // Crisp accent caret bar
+                let cx = (text_x + placeholder.width() + 2.0 * z).min(field.right() - Space::S8.pts() * z);
+                let ch = field.height() * 0.52;
+                p.line_segment(
+                    [pos2(cx, field.center().y - ch * 0.5), pos2(cx, field.center().y + ch * 0.5)],
+                    Stroke::new((1.5 * z).max(1.0), cs.accent().solid),
+                );
+            });
+        }
+        (ComponentId::Controls, NodeMiniature::Controls { seg_a, seg_b }) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S12.pts() * z));
+            p.with_opacity(alpha, |p| {
+                // Top row: mini ON Switch + mini RaisedThumb Segmented pill
+                let top_cy = inner.top() + inner.height() * 0.28;
+                let sw_w = (26.0 * z).clamp(16.0, 36.0);
+                let sw_h = (14.0 * z).clamp(9.0, 20.0);
+                let sw_rect = Rect::from_min_size(
+                    pos2(inner.left(), top_cy - sw_h * 0.5),
+                    vec2(sw_w, sw_h),
+                );
+                p.rect_filled(sw_rect, Radii::pill(sw_h), cs.accent().solid);
+                let thumb_r = (sw_h * 0.5 - 2.0 * z).max(2.5);
+                p.circle_filled(pos2(sw_rect.right() - thumb_r - 2.0 * z, top_cy), thumb_r, cs.accent().on_solid);
+
+                let seg_x = sw_rect.right() + Space::S8.pts() * z;
+                let seg_w = (inner.right() - seg_x).max(24.0 * z);
+                let seg_h = (18.0 * z).clamp(12.0, 24.0);
+                let seg_rect = Rect::from_min_size(pos2(seg_x, top_cy - seg_h * 0.5), vec2(seg_w, seg_h));
+                let seg_r = (Radii::CHIP * z).max(3.0);
+                p.rect_filled(seg_rect, seg_r, cs.neutral.subtle);
+                let half_w = (seg_w - 4.0 * z) * 0.5;
+                let tab_a = Rect::from_min_size(
+                    pos2(seg_rect.left() + 2.0 * z, seg_rect.top() + 2.0 * z),
+                    vec2(half_w, seg_h - 4.0 * z),
+                );
+                let tab_b = Rect::from_min_size(
+                    pos2(tab_a.right(), tab_a.top()),
+                    vec2(half_w, seg_h - 4.0 * z),
+                );
+                p.rect_filled(tab_a, (seg_r - 1.5 * z).max(2.0), lb_ui::tokens::SurfaceGround::Elevated.fill(cs));
+                seg_a.paint_centered(p, tab_a, Ink::Primary.resolve(cs));
+                seg_b.paint_centered(p, tab_b, Ink::Tertiary.resolve(cs));
+
+                // Bottom row: discrete step slider track + thumb
+                let bot_cy = inner.bottom() - inner.height() * 0.22;
+                let track_h = (4.0 * z).clamp(2.5, 6.0);
+                let track = Rect::from_min_size(
+                    pos2(inner.left(), bot_cy - track_h * 0.5),
+                    vec2(inner.width(), track_h),
+                );
+                let tr = Radii::pill(track_h);
+                p.rect_filled(track, tr, cs.neutral.fill);
+                let fill_w = track.width() * 0.66;
+                p.rect_filled(
+                    Rect::from_min_size(track.min, vec2(fill_w, track_h)),
+                    tr,
+                    cs.accent().solid,
+                );
+                let dot_c = pos2(track.left() + fill_w, bot_cy);
+                let r_dot = (4.5 * z).clamp(3.0, 6.5);
+                p.circle_filled(dot_c, r_dot, cs.neutral.canvas);
+                p.circle_stroke(dot_c, r_dot, Stroke::new((1.5 * z).max(1.0), cs.accent().solid));
+            });
+        }
+        (ComponentId::Callout, NodeMiniature::Callout { title }) => {
+            let card = tile.shrink2(vec2(Space::S12.pts() * z, Space::S12.pts() * z));
+            let rad = (Radii::CHIP * z).max(3.0);
+            p.with_opacity(alpha, |p| {
+                p.rect_filled(card, rad, cs.accent().tint_bg);
+                let rail_w = (3.0 * z).max(2.0);
+                let rail = Rect::from_min_max(
+                    pos2(card.left() + 4.0 * z, card.top() + 5.0 * z),
+                    pos2(card.left() + 4.0 * z + rail_w, card.bottom() - 5.0 * z),
+                );
+                p.rect_filled(rail, Radii::pill(rail_w), cs.accent().solid);
+                let icon_c = pos2(rail.right() + Space::S12.pts() * z, card.top() + 13.0 * z);
+                paint_icon_centered(
+                    p,
+                    icon_c,
+                    phosphor::LIGHTBULB,
+                    (11.0 * z).clamp(8.0, 16.0),
+                    IconVariant::Regular,
+                    cs.accent().ink,
+                );
+                let tx = icon_c.x + Space::S8.pts() * z;
+                let ty = title.metrics.box_top_for_optical_center(icon_c.y);
+                title.paint_at(p, pos2(tx, ty), Ink::Primary.resolve(cs));
+                // Quiet muted body line beneath title
+                let bar_y = card.bottom() - 12.0 * z;
+                let bar_h = (4.0 * z).clamp(2.5, 5.0);
+                let bar_w = (card.right() - tx - Space::S8.pts() * z).max(16.0);
+                p.rect_filled(
+                    Rect::from_min_size(pos2(tx, bar_y), vec2(bar_w, bar_h)),
+                    Radii::pill(bar_h),
+                    cs.neutral.border.gamma_multiply(0.75),
+                );
+            });
+        }
+        (ComponentId::ScrollView, _) => {
+            let box_r = tile.shrink2(vec2(Space::S16.pts() * z, Space::S8.pts() * z));
+            let rad = (Radii::CHIP * z).max(3.0);
+            p.with_opacity(alpha, |p| {
+                p.rect_filled(box_r, rad, cs.neutral.subtle);
+                p.rect_stroke(box_r, rad, hairline(cs), StrokeKind::Inside);
+                let row_gap = 4.0 * z;
+                let row_h = ((box_r.height() - row_gap * 5.0) / 4.0).max(3.0);
+                let bar_right = box_r.right() - 12.0 * z;
+                let widths = [0.75, 0.92, 0.65, 0.84];
+                for (i, frac) in widths.into_iter().enumerate() {
+                    let y = box_r.top() + row_gap + i as f32 * (row_h + row_gap);
+                    let w = ((bar_right - box_r.left() - 8.0 * z) * frac).max(8.0);
+                    let col = if i == 0 || i == 3 {
+                        cs.neutral.border.gamma_multiply(0.45)
+                    } else if i == 1 {
+                        cs.accent().tint_fill
+                    } else {
+                        cs.neutral.fill_hover
+                    };
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(box_r.left() + 6.0 * z, y), vec2(w, row_h)),
+                        (2.5 * z).max(1.5),
+                        col,
+                    );
+                }
+                // Floating OnHover vertical scrollbar thumb
+                let sb_w = (4.0 * z).clamp(2.5, 6.0);
+                let sb_h = (box_r.height() * 0.42).max(10.0);
+                let sb = Rect::from_min_size(
+                    pos2(box_r.right() - sb_w - 3.0 * z, box_r.top() + box_r.height() * 0.22),
+                    vec2(sb_w, sb_h),
+                );
+                p.rect_filled(sb, Radii::pill(sb_w), cs.neutral.border_strong);
+            });
+        }
+        (ComponentId::Overlay, NodeMiniature::Overlay { row_a, keycap }) => {
+            let card = tile.shrink2(vec2(Space::S12.pts() * z, Space::S8.pts() * z));
+            let rad = (Radii::CHIP * z).max(3.0);
+            p.with_opacity(alpha, |p| {
+                paint_card(p, card, rad, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), false, cs);
+                let r1 = Rect::from_min_size(
+                    pos2(card.left() + 4.0 * z, card.top() + 5.0 * z),
+                    vec2(card.width() - 8.0 * z, (card.height() - 12.0 * z) * 0.54),
+                );
+                p.rect_filled(r1, (3.0 * z).max(2.0), cs.neutral.fill_hover);
+                let ty = row_a.metrics.box_top_for_optical_center(r1.center().y);
+                row_a.paint_at(p, pos2(r1.left() + 6.0 * z, ty), Ink::Primary.resolve(cs));
+                let kc_w = (keycap.width() + 8.0 * z).max(16.0 * z);
+                let kc_h = (r1.height() - 4.0 * z).max(10.0 * z);
+                let kc_r = Rect::from_min_size(
+                    pos2(r1.right() - kc_w - 3.0 * z, r1.center().y - kc_h * 0.5),
+                    vec2(kc_w, kc_h),
+                );
+                p.rect_filled(kc_r, (2.5 * z).max(1.5), cs.neutral.fill);
+                keycap.paint_centered(p, kc_r, Ink::Secondary.resolve(cs));
+                // Quiet second row bar
+                let r2_y = r1.bottom() + 5.0 * z;
+                let r2_h = (4.0 * z).clamp(2.5, 5.0);
+                p.rect_filled(
+                    Rect::from_min_size(pos2(r1.left() + 6.0 * z, r2_y), vec2(r1.width() * 0.55, r2_h)),
+                    Radii::pill(r2_h),
+                    cs.neutral.border.gamma_multiply(0.7),
+                );
+            });
+        }
+        (ComponentId::Picker, NodeMiniature::Picker { trigger, item }) => {
+            let inner = tile.shrink2(vec2(Space::S12.pts() * z, Space::S8.pts() * z));
+            p.with_opacity(alpha, |p| {
+                // Top compact trigger pill
+                let trig_h = (17.0 * z).clamp(11.0, 22.0);
+                let trig_w = (trigger.width() + Space::S16.pts() * z).min(inner.width());
+                let trig = Rect::from_min_size(inner.min, vec2(trig_w, trig_h));
+                let trig_r = (Radii::CHIP * z).max(3.0);
+                p.rect_filled(trig, trig_r, cs.accent().tint_fill);
+                trigger.paint_centered(p, trig, cs.accent().ink);
+
+                // Anchored floating popover card below trigger
+                let pop_top = trig.bottom() + 3.0 * z;
+                let pop = Rect::from_min_max(pos2(inner.left(), pop_top), inner.max);
+                let pop_r = (Radii::CHIP * z).max(3.0);
+                paint_card(p, pop, pop_r, lb_ui::tokens::SurfaceGround::Elevated.fill(cs), false, cs);
+                let row_h = (pop.height() * 0.56).max(10.0);
+                let row = Rect::from_min_size(
+                    pos2(pop.left() + 3.0 * z, pop.top() + 3.0 * z),
+                    vec2(pop.width() - 6.0 * z, row_h),
+                );
+                p.rect_filled(row, (2.5 * z).max(1.5), cs.neutral.fill_hover);
+                let iy = item.metrics.box_top_for_optical_center(row.center().y);
+                item.paint_at(p, pos2(row.left() + 5.0 * z, iy), cs.accent().ink);
+                // Tiny slider bar at bottom of picker menu
+                let bar_y = pop.bottom() - 5.0 * z;
+                let bar_h = (2.5 * z).max(2.0);
+                p.rect_filled(
+                    Rect::from_min_size(pos2(pop.left() + 6.0 * z, bar_y), vec2(pop.width() - 12.0 * z, bar_h)),
+                    Radii::pill(bar_h),
+                    cs.neutral.fill,
+                );
+                p.rect_filled(
+                    Rect::from_min_size(pos2(pop.left() + 6.0 * z, bar_y), vec2((pop.width() - 12.0 * z) * 0.6, bar_h)),
+                    Radii::pill(bar_h),
+                    cs.accent().solid,
+                );
             });
         }
         _ => {}

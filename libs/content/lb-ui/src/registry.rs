@@ -514,13 +514,13 @@ pub const CATALOG: &[ComponentSpec] = &[
         references: &["Linear", "macOS Sequoia", "GitHub"],
     },
 
-    // ── Tier 2 · Controls & Rows (Planned) ───────────────────────────────
+    // ── Tier 2 · Controls & Rows ─────────────────────────────────────────
     ComponentSpec {
         id: ComponentId::TextInput,
         tier: Tier::Control,
-        status: ComponentStatus::Planned,
+        status: ComponentStatus::Unreviewed,
         name: "Text Input",
-        tagline: "Single-line GlyphonTextEdit field with Outlined frame and SoftGlow focus.",
+        tagline: "Single-line Glyphon text field and borderless pill SearchInput with SoftGlow focus.",
         module_path: "lb_ui::controls::text_input",
         requires: &[
             ComponentId::Color,
@@ -532,15 +532,26 @@ pub const CATALOG: &[ComponentSpec] = &[
             ComponentId::Interact,
             ComponentId::Button,
         ],
-        design: DesignRecord::planned("// Planned — Tier 2"),
-        references: &[],
+        design: DesignRecord {
+            points: 2,
+            goals: Some(
+                "Single-line fields appear everywhere—renaming files, inviting collaborators, filtering command palettes, and searching vaults. Text inside them must render with the same crisp Glyphon typography as surrounding chrome, place the caret accurately on click, scroll horizontally when queries grow long, and never trigger bare single-key shortcuts while typing.",
+            ),
+            alternatives: None,
+            approach: Some(
+                "Share one 3-phase primitive across standard form fields (tonal surface shifting to canvas on focus with SoftGlow focus halo and optional inline error caption) and borderless capsule search bars (leading magnifying glass, trailing hint badge, and one-click clear button). Layout builds a character-boundary hit table once per frame so pointer clicks, word jumps, selections, and caret blink wakeups stay pure and zero-CPU when unfocused.",
+            ),
+            implementation: "handle_input owns pointer focus, hit-index caret placement, clear button priority, selection, word/line jumps, and signals consumed_keyboard so parents gate bare shortcuts cleanly. paint draws strictly from pre-shaped runs and schedules caret blinks via invalid_after.",
+            code: "let props = text_input::Props::search(\"Search vault…\").trailing_hint(\"⌘K\");\nlet out = text_input::handle_input(&mut state, &props, lay.as_ref(), input);\nlet lay = text_input::layout(&state, &props, origin, width, m);\ntext_input::paint(&state, &props, &lay, cs, p);",
+        },
+        references: &["macOS Sequoia", "Linear", "Raycast", "Notion"],
     },
     ComponentSpec {
         id: ComponentId::Controls,
         tier: Tier::Control,
-        status: ComponentStatus::Planned,
+        status: ComponentStatus::Unreviewed,
         name: "Value Controls",
-        tagline: "Switch, radio, RaisedThumb segmented control, stepper, and slider.",
+        tagline: "Switch, RaisedThumb segmented control, discrete step slider, semantic chips, and rebindable keycaps.",
         module_path: "lb_ui::controls::value",
         requires: &[
             ComponentId::Color,
@@ -553,15 +564,28 @@ pub const CATALOG: &[ComponentSpec] = &[
             ComponentId::Button,
             ComponentId::Checkbox,
         ],
-        design: DesignRecord::planned("// Planned — Tier 2"),
-        references: &[],
+        design: DesignRecord {
+            points: 3,
+            goals: Some(
+                "Settings panes, toolbars, filter bars, and agent model menus all edit compact discrete values—on/off switches, view-mode tabs, reasoning-effort steps, removable tag pills, and keyboard shortcut bindings. Each control needs immediate spring feedback, full keyboard stepping, and clear boundaries in both Standard and High Contrast.",
+            ),
+            alternatives: Some(
+                "Wrapping generic framework sliders and toggle widgets splits styling across ad-hoc color overrides and breaks our strict input/layout/paint split.\n\nAuthoring five focused submodules—switch, segmented, slider, chip, and keycap—keeps every value editor on shared Interact springs, Focus Halo, and pre-baked ColorSystem roles.",
+            ),
+            approach: Some(
+                "Switch pairs a 36×20pt pill track with a spring-animated thumb that subtly stretches on press. Segmented places a raised elevated thumb sliding across equal or natural-width tabs. Slider snaps across discrete labeled steps with a live value readout and an optional inline toggle action (like Reasoning Effort + Ultrafast). Chips separate body selection from dismiss clicks, and Keycap supports both static display and a pulsing capture state for rebinding.",
+            ),
+            implementation: "Every submodule exposes unqualified Props, State, Layout, and Output plus handle_input_focused, measure/layout/layout_in, and paint. Closed-form AnimChannel springs animate thumbs without busy-looping when settled.",
+            code: "let props = slider::Props::new(\"Reasoning effort\", &[\"Low\", \"Medium\", \"High\", \"Max\"])\n    .selected(effort)\n    .action(phosphor::LIGHTNING, \"Ultrafast\", ultrafast);\nlet out = slider::handle_input(&mut sl, &props, lay.as_ref(), input);\nslider::paint(&sl, &props, &lay, cs, p);",
+        },
+        references: &["macOS Sequoia", "Linear", "Raycast", "Lockbook Threads"],
     },
     ComponentSpec {
         id: ComponentId::Callout,
         tier: Tier::Control,
-        status: ComponentStatus::Planned,
-        name: "Callout & Empty State",
-        tagline: "Accent-rail inline callouts and structured empty / error placeholders.",
+        status: ComponentStatus::Unreviewed,
+        name: "Callout & Feedback",
+        tagline: "Accent-rail callouts, empty states, Presence-animated toasts, and tonal property sheets.",
         module_path: "lb_ui::controls::callout",
         requires: &[
             ComponentId::Color,
@@ -573,8 +597,19 @@ pub const CATALOG: &[ComponentSpec] = &[
             ComponentId::Button,
             ComponentId::Status,
         ],
-        design: DesignRecord::planned("// Planned — Tier 2"),
-        references: &[],
+        design: DesignRecord {
+            points: 2,
+            goals: Some(
+                "Status notices, blank views, transient confirmations, and file-metadata tables need to communicate clearly without looking like heavy alert boxes or interrupting reading flow. Narrow containers also need callout actions to wrap cleanly instead of crushing prose.",
+            ),
+            alternatives: None,
+            approach: Some(
+                "Inline callouts use a tinted surface anchored by a 3pt solid tone rail and automatically stack their action button below body copy when width drops below 200pt. EmptyState centers an icon plate, heading, description, and primary action inside any viewport. Toast wraps an elevated pill with Presence entrance/exit, Undo action, and optional progress bar. PropertySheet renders a quiet tonal key/value card with click-to-copy checkmark feedback.",
+            ),
+            implementation: "Four composable submodules (callout, empty_state, toast, property_sheet) reuse Tier 1 Button, Status Tone, and Presence while maintaining zero-CPU idle invalidation.",
+            code: "let props = callout::Props::new(Tone::Warning, \"Offline changes pending\")\n    .body(\"3 notes will sync automatically.\").with_default_icon().action_label(\"Retry\");\nlet lay = callout::layout(&props, origin, width, m);\ncallout::paint(&state, &props, &lay, cs, p);",
+        },
+        references: &["Notion", "Linear", "Apple HIG", "GitHub"],
     },
     ComponentSpec {
         id: ComponentId::FileRow,
@@ -597,13 +632,13 @@ pub const CATALOG: &[ComponentSpec] = &[
         references: &[],
     },
 
-    // ── Tier 3 · Containers & Overlays (Planned) ─────────────────────────
+    // ── Tier 3 · Containers & Overlays ───────────────────────────────────
     ComponentSpec {
         id: ComponentId::ScrollView,
         tier: Tier::Container,
-        status: ComponentStatus::Planned,
+        status: ComponentStatus::Unreviewed,
         name: "Scroll View",
-        tagline: "1:1 wheel/trackpad scroller with Fade open-edges, OnHover bar, and reveal.",
+        tagline: "1:1 wheel/trackpad scroller with open-edge fade masks, OnHover bar, and scroll_into_view.",
         module_path: "lb_ui::containers::scroll",
         requires: &[
             ComponentId::Color,
@@ -612,8 +647,19 @@ pub const CATALOG: &[ComponentSpec] = &[
             ComponentId::Layout,
             ComponentId::Interact,
         ],
-        design: DesignRecord::planned("// Planned — Tier 3"),
-        references: &[],
+        design: DesignRecord {
+            points: 2,
+            goals: Some(
+                "Lists, menus, sidebars, and inspector panels must scroll 1:1 with macOS trackpads without stealing space for permanent scroll gutters, while still signaling when more content sits above or below and never letting scrolled-off rows receive phantom clicks.",
+            ),
+            alternatives: None,
+            approach: Some(
+                "Clip children to the viewport rect while masking pointer input outside it via child_input. Open edges blend smoothly into the enclosing SurfaceGround with soft 16pt vertical fade masks whenever content extends past the top or bottom. A 6pt floating pill scrollbar fades in on hover or scroll via a closed-form spring, supports direct thumb dragging and track jump-scroll, and exposes scroll_into_view for keyboard roving lists.",
+            ),
+            implementation: "handle_input updates offset, thumb drag, and scrollbar spring opacity; layout computes clipped viewport and thumb geometry; paint_clipped draws scrolled children and paint_chrome overlays edge fades and scrollbar chrome.",
+            code: "let props = scroll::Props::new(viewport.height(), content_h);\nlet out = scroll::handle_input(&mut sc, &props, lay.as_ref(), input);\nscroll::paint_clipped(&lay, p, |p| paint_rows(p));\nscroll::paint_chrome(&sc, &props, &lay, SurfaceGround::Canvas, cs, p);",
+        },
+        references: &["macOS Sequoia", "Linear", "Things 3", "Zed"],
     },
     ComponentSpec {
         id: ComponentId::StickyViewport,
@@ -634,9 +680,9 @@ pub const CATALOG: &[ComponentSpec] = &[
     ComponentSpec {
         id: ComponentId::Overlay,
         tier: Tier::Container,
-        status: ComponentStatus::Planned,
+        status: ComponentStatus::Unreviewed,
         name: "Overlays & Menus",
-        tagline: "Elevated popovers, 1-level submenus, tooltips, toasts, and Split-footer modals.",
+        tagline: "Smart-flip popovers, canonical OptionList, split-footer modal dialogs, and delayed tooltips.",
         module_path: "lb_ui::containers::overlay",
         requires: &[
             ComponentId::Color,
@@ -651,24 +697,51 @@ pub const CATALOG: &[ComponentSpec] = &[
             ComponentId::Button,
             ComponentId::ScrollView,
         ],
-        design: DesignRecord::planned("// Planned — Tier 3"),
-        references: &[],
+        design: DesignRecord {
+            points: 3,
+            goals: Some(
+                "Floating menus, tooltips, and confirmation dialogs are where desktop UIs most easily feel fragile: panels clip off window edges, stationary mice steal keyboard highlights, stray separators appear at menu edges, and closing a modal forgets where focus belongs.",
+            ),
+            alternatives: Some(
+                "Building separate list renderers for context menus, slash pickers, and command palettes duplicates keyboard roving, scroll-into-view, and match highlighting.\n\nUnifying floating surfaces around four composable building blocks—popover, option_list, dialog, and tooltip—gives every overlay identical flip math, dismissal occlusion, and row ergonomics.",
+            ),
+            approach: Some(
+                "Popover computes Floating-UI-style smart placement (prefer, flip when room runs short, clamp inside viewport margins), emits one-shot restore_focus on close, and provides SafeTriangle submenu corridors plus PageSlide cross-slides. OptionList normalizes separators automatically, auto-collapses the icon gutter when unused, highlights matched substrings, and enforces strict pointer-vs-keyboard arbitration. Dialog adds a modal scrim and split Cancel/Confirm footer; Tooltip waits 450ms via invalid_after with zero idle CPU.",
+            ),
+            implementation: "All floating plates render borderless elevated surfaces with layered contact + ambient shadows under Standard contrast, upgrading to 1pt border_strong under High Contrast. Callers run overlays front-to-back in handle_input and back-to-front in paint.",
+            code: "let pop = popover::Props::new(popover::Anchor::below(anchor), size, viewport);\nlet out = popover::handle_input(&mut st, &pop, lay.as_ref(), input);\npopover::paint(&st, &pop, &lay, cs, p, |p| option_list::paint(&lst, &lp, &ll, cs, p));",
+        },
+        references: &["Radix UI", "Floating UI", "Linear", "Raycast", "Apple HIG"],
     },
     ComponentSpec {
         id: ComponentId::Picker,
         tier: Tier::Container,
-        status: ComponentStatus::Planned,
+        status: ComponentStatus::Unreviewed,
         name: "Picker & Combobox",
-        tagline: "Button-triggered select and filterable combobox sharing one keyboard model.",
+        tagline: "Trigger select (with slider & cascading submenu), filterable combobox, and inline / slash picker.",
         module_path: "lb_ui::containers::picker",
         requires: &[
             ComponentId::Button,
             ComponentId::TextInput,
+            ComponentId::Controls,
             ComponentId::Overlay,
             ComponentId::ScrollView,
         ],
-        design: DesignRecord::planned("// Planned — Tier 3"),
-        references: &[],
+        design: DesignRecord {
+            points: 3,
+            goals: Some(
+                "Lockbook uses three distinct selection patterns: button-triggered menus (like the Thread model & reasoning-effort picker with cascading submenus), filterable search palettes for jumping to folders or commands, and caret-anchored slash/completion menus inside editors that must never steal text focus.",
+            ),
+            alternatives: Some(
+                "Forcing slash menus and comboboxes through a single focus-trapping dropdown breaks typing flow in editors, while building each picker from scratch forks fuzzy filtering, safe-triangle aiming, and keyboard navigation.\n\nComposing three thin picker flavors on top of shared popover, option_list, text_input, and slider primitives keeps interaction contracts crisp and consistent.",
+            ),
+            approach: Some(
+                "picker::select pairs a trigger button with an anchored option_list, an optional non-closing discrete slider section, and a 1-level cascading submenu guarded by SafeTriangle (falling back to in-place PageSlide on compact viewports). picker::combobox keeps a search TextInput focused while ↑/↓/Home/End rove live-filtered matches with automatic match_range highlighting and two-stage Esc (clear query, then close). picker::inline anchors to the live text caret and intercepts only navigation/accept/Esc keys, passing all typing straight through to the host editor.",
+            ),
+            implementation: "Shared Unicode-safe fuzzy/substring ranking (filter_options / filter_items) computes exact UTF-8 byte ranges for option_list highlighting and groups sections without duplicate headers. select exposes split paint_trigger and paint_overlay passes so floating menus paint unclipped above scroll containers.",
+            code: "let out = picker::combobox::handle_input(&mut cb, &props, lay.as_ref(), input);\nif let Some(id) = out.activated { run_command(id); }\nif let Some(lay) = picker::combobox::layout(&cb, &props, m) {\n    picker::combobox::paint(&cb, &props, &lay, cs, p);\n}",
+        },
+        references: &["Linear", "Raycast", "Notion", "Zed", "Lockbook Threads"],
     },
     ComponentSpec {
         id: ComponentId::Dnd,
