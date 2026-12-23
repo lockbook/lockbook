@@ -18,6 +18,7 @@
 //!   scripted recording) runners.
 
 pub mod containers;
+pub mod controls;
 pub mod core;
 pub mod host;
 pub mod primitives;
