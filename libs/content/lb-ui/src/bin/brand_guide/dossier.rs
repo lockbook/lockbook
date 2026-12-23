@@ -11,10 +11,19 @@ use std::collections::VecDeque;
 use egui::{CursorIcon, Key, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 use workspace_rs::style::phosphor;
 
+use lb_ui::containers::{
+    overlay::{dialog, option_list, popover, tooltip},
+    picker, scroll,
+};
+use lb_ui::controls::{
+    callout::{self, empty_state, property_sheet, toast},
+    text_input,
+    value::{chip, keycap, segmented, slider, switch},
+};
 use lb_ui::core::{
     ActionCatalog, ActionId, AnimChannel, FocusAxis, FocusSlot, FocusStep, FrameEffects,
     FrameInput, Insets, KeyChord, MeasureCtx, MotionToken, PaintCtx, Presence, PresenceStyle,
-    ScopeId, Slot, arrow_direction, col_place, is_activate_key, pad, row_place,
+    ScopeId, Size as BoxSize, Slot, arrow_direction, col_place, is_activate_key, pad, row_place,
     tab_direction,
 };
 use lb_ui::primitives::{
@@ -181,6 +190,186 @@ impl FocusDemoState {
     }
 }
 
+pub struct TextInputDemoState {
+    pub title: text_input::State,
+    pub search: text_input::State,
+    pub error_field: text_input::State,
+    pub disabled: text_input::State,
+    pub last_event: String,
+}
+
+impl Default for TextInputDemoState {
+    fn default() -> Self {
+        Self {
+            title: text_input::State::with_text("Q4 Architecture"),
+            search: text_input::State::new(),
+            error_field: text_input::State::with_text("notes/draft"),
+            disabled: text_input::State::with_text("Read-only shared note"),
+            last_event: "Click any field to type · Enter submits · Esc blurs".to_owned(),
+        }
+    }
+}
+
+pub struct ControlsDemoState {
+    pub sw_sync: switch::State,
+    pub sync_on: bool,
+    pub sw_compact: switch::State,
+    pub compact_on: bool,
+    pub sw_disabled: switch::State,
+    pub seg_state: segmented::State,
+    pub seg_idx: usize,
+    pub sl_state: slider::State,
+    pub sl_effort: usize,
+    pub sl_ultrafast: bool,
+    pub chip_states: [chip::State; 5],
+    pub chip_selected: [bool; 2],
+    pub chip_dismissed: [bool; 3],
+    pub chip_reset_btn: button::State,
+    pub kc_static: [keycap::State; 3],
+    pub kc_rebind: keycap::State,
+    pub kc_capturing: bool,
+    pub kc_label: String,
+    pub last_event: String,
+}
+
+impl Default for ControlsDemoState {
+    fn default() -> Self {
+        Self {
+            sw_sync: switch::State::settled(true),
+            sync_on: true,
+            sw_compact: switch::State::settled(false),
+            compact_on: false,
+            sw_disabled: switch::State::settled(true),
+            seg_state: segmented::State::settled(0),
+            seg_idx: 0,
+            sl_state: slider::State::settled(1),
+            sl_effort: 1,
+            sl_ultrafast: false,
+            chip_states: [chip::State::new(); 5],
+            chip_selected: [true, false],
+            chip_dismissed: [false; 3],
+            chip_reset_btn: button::State::new(),
+            kc_static: [keycap::State::new(); 3],
+            kc_rebind: keycap::State::new(),
+            kc_capturing: false,
+            kc_label: "⌘J".to_owned(),
+            last_event: "Drag effort slider · toggle Ultrafast · click keycap to rebind".to_owned(),
+        }
+    }
+}
+
+pub struct CalloutDemoState {
+    pub co_tip: callout::State,
+    pub co_warn: callout::State,
+    pub co_danger: callout::State,
+    pub empty: empty_state::State,
+    pub toast_trigger: button::State,
+    pub toast: toast::State,
+    pub sheet: property_sheet::State,
+    pub last_event: String,
+}
+
+impl Default for CalloutDemoState {
+    fn default() -> Self {
+        Self {
+            co_tip: callout::State::new(),
+            co_warn: callout::State::new(),
+            co_danger: callout::State::new(),
+            empty: empty_state::State::new(),
+            toast_trigger: button::State::new(),
+            toast: toast::State::open(),
+            sheet: property_sheet::State::new(),
+            last_event: "Click Undo on toast or copyable rows in PropertySheet".to_owned(),
+        }
+    }
+}
+
+pub struct ScrollDemoState {
+    pub scroll: scroll::State,
+    pub btn_jump_18: button::State,
+    pub btn_top: button::State,
+    pub highlighted_item: Option<usize>,
+}
+
+impl Default for ScrollDemoState {
+    fn default() -> Self {
+        Self {
+            scroll: scroll::State::new(),
+            btn_jump_18: button::State::new(),
+            btn_top: button::State::new(),
+            highlighted_item: Some(17),
+        }
+    }
+}
+
+pub struct OverlayDemoState {
+    pub pop_trigger: button::State,
+    pub pop: popover::State,
+    pub pop_close_btn: button::State,
+    pub dlg_trigger: button::State,
+    pub dlg: dialog::State,
+    pub tip_trigger: button::State,
+    pub tip: tooltip::State,
+    pub list: option_list::State,
+    pub selected_opt: usize,
+    pub last_event: String,
+}
+
+impl Default for OverlayDemoState {
+    fn default() -> Self {
+        let mut list = option_list::State::new();
+        list.highlighted = Some(0);
+        Self {
+            pop_trigger: button::State::new(),
+            pop: popover::State::new(),
+            pop_close_btn: button::State::new(),
+            dlg_trigger: button::State::new(),
+            dlg: dialog::State::new(),
+            tip_trigger: button::State::new(),
+            tip: tooltip::State::new(),
+            list,
+            selected_opt: 1,
+            last_event: "Open Popover/Dialog · hover Tooltip · ↑↓ Enter on OptionList".to_owned(),
+        }
+    }
+}
+
+pub struct PickerDemoState {
+    pub model_select: picker::select::State,
+    pub selected_model: usize,
+    pub effort: usize,
+    pub ultrafast: bool,
+    pub compact_touch_btn: button::State,
+    pub compact_touch: bool,
+    pub combo_trigger: button::State,
+    pub combo: picker::combobox::State,
+    pub last_combo: String,
+    pub slash_input: text_input::State,
+    pub slash_helper_btn: button::State,
+    pub slash_picker: picker::inline::State,
+    pub last_event: String,
+}
+
+impl Default for PickerDemoState {
+    fn default() -> Self {
+        Self {
+            model_select: picker::select::State::new(),
+            selected_model: 1,
+            effort: 2,
+            ultrafast: false,
+            compact_touch_btn: button::State::new(),
+            compact_touch: false,
+            combo_trigger: button::State::new(),
+            combo: picker::combobox::State::new(),
+            last_combo: "Jump to folder or command…".to_owned(),
+            slash_input: text_input::State::new(),
+            slash_helper_btn: button::State::new(),
+            slash_picker: picker::inline::State::new(),
+            last_event: "Try Model select, Combobox filter, or type / in composer".to_owned(),
+        }
+    }
+}
+
 pub struct State {
     pub scroll_y: f32,
     pub recipe_hovered: Option<ComponentId>,
@@ -227,6 +416,14 @@ pub struct State {
     pub cb_list_parent: checkbox::State,
     pub cb_list_items: [checkbox::State; 3],
     pub cb_list_vals: [bool; 3],
+
+    // Tier 2 & Tier 3 live interactive specimens
+    pub text_input_demo: TextInputDemoState,
+    pub controls_demo: ControlsDemoState,
+    pub callout_demo: CalloutDemoState,
+    pub scroll_demo: ScrollDemoState,
+    pub overlay_demo: OverlayDemoState,
+    pub picker_demo: PickerDemoState,
 
     pub event_log: VecDeque<String>,
 }
@@ -283,6 +480,12 @@ impl Default for State {
                 checkbox::State::settled(CheckState::Unchecked),
             ],
             cb_list_vals: [true, true, false],
+            text_input_demo: TextInputDemoState::default(),
+            controls_demo: ControlsDemoState::default(),
+            callout_demo: CalloutDemoState::default(),
+            scroll_demo: ScrollDemoState::default(),
+            overlay_demo: OverlayDemoState::default(),
+            picker_demo: PickerDemoState::default(),
             event_log,
         }
     }
@@ -424,9 +627,110 @@ pub struct CheckboxSpecimenLayout {
     pub checklist_rows: [(Rect, checkbox::Props<'static>, checkbox::Layout, ShapedText, Pos2); 3],
 }
 
+pub struct TextInputSpecimenLayout {
+    pub title_kicker: (ShapedText, Pos2),
+    pub title_field: text_input::Layout,
+    pub search_kicker: (ShapedText, Pos2),
+    pub search_field: text_input::Layout,
+    pub states_kicker: (ShapedText, Pos2),
+    pub error_field: text_input::Layout,
+    pub disabled_field: text_input::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct ControlsSpecimenLayout {
+    pub sw_kicker: (ShapedText, Pos2),
+    pub sw_sync: (switch::Props<'static>, switch::Layout),
+    pub sw_compact: (switch::Props<'static>, switch::Layout),
+    pub sw_disabled: (switch::Props<'static>, switch::Layout),
+    pub seg_kicker: (ShapedText, Pos2),
+    pub seg: segmented::Layout,
+    pub sl_kicker: (ShapedText, Pos2),
+    pub sl: slider::Layout,
+    pub chips_kicker: (ShapedText, Pos2),
+    pub chips: Vec<(usize, chip::Props<'static>, chip::Layout)>,
+    pub chip_reset: Option<(button::Props<'static>, button::Layout)>,
+    pub kc_kicker: (ShapedText, Pos2),
+    pub kc_static: [(keycap::Props<'static>, keycap::Layout); 3],
+    pub kc_rebind_label: (ShapedText, Pos2),
+    pub kc_rebind: keycap::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct CalloutSpecimenLayout {
+    pub callouts_kicker: (ShapedText, Pos2),
+    pub co_tip: (callout::Props<'static>, callout::Layout),
+    pub co_warn: (callout::Props<'static>, callout::Layout),
+    pub co_danger: (callout::Props<'static>, callout::Layout),
+    pub empty_kicker: (ShapedText, Pos2),
+    pub empty_card: Rect,
+    pub empty: (empty_state::Props<'static>, empty_state::Layout),
+    pub toast_kicker: (ShapedText, Pos2),
+    pub toast_trigger: (button::Props<'static>, button::Layout),
+    pub toast: (toast::Props<'static>, toast::Layout),
+    pub sheet_kicker: (ShapedText, Pos2),
+    pub sheet: property_sheet::Layout,
+    pub status_line: (ShapedText, Pos2),
+}
+
+pub struct ScrollViewSpecimenLayout {
+    pub header_meta: (ShapedText, Pos2),
+    pub btn_jump_18: (button::Props<'static>, button::Layout),
+    pub btn_top: (button::Props<'static>, button::Layout),
+    pub frame_rect: Rect,
+    pub scroll: scroll::Layout,
+    pub rows: Vec<(usize, Rect, ShapedText, Pos2, ShapedText, Pos2)>,
+}
+
+pub struct OverlayPopoverDemoLayout {
+    pub popover: popover::Layout,
+    pub title: (ShapedText, Pos2),
+    pub body: (ShapedText, Pos2),
+    pub close_btn: (button::Props<'static>, button::Layout),
+}
+
+pub struct OverlaySpecimenLayout {
+    pub triggers_kicker: (ShapedText, Pos2),
+    pub pop_trigger: (button::Props<'static>, button::Layout),
+    pub dlg_trigger: (button::Props<'static>, button::Layout),
+    pub tip_trigger: (button::Props<'static>, button::Layout),
+    pub list_kicker: (ShapedText, Pos2),
+    pub list_card: Rect,
+    pub list: option_list::Layout,
+    pub status_line: (ShapedText, Pos2),
+    // Floating overlays painted unclipped at top z-order
+    pub overlay_viewport: Rect,
+    pub popover: Option<OverlayPopoverDemoLayout>,
+    pub dialog: Option<dialog::Layout>,
+    pub tooltip: Option<tooltip::Layout>,
+}
+
+pub struct PickerSpecimenLayout {
+    pub overlay_viewport: Rect,
+    pub select_kicker: (ShapedText, Pos2),
+    pub model_select: picker::select::Layout,
+    pub compact_touch_btn: (button::Props<'static>, button::Layout),
+    pub select_summary: (ShapedText, Pos2),
+    pub combo_kicker: (ShapedText, Pos2),
+    pub combo_trigger: (button::Props<'static>, button::Layout),
+    pub combo: Option<picker::combobox::Layout>,
+    pub inline_kicker: (ShapedText, Pos2),
+    pub slash_input: text_input::Layout,
+    pub slash_helper_btn: (button::Props<'static>, button::Layout),
+    pub slash_caret: Rect,
+    pub slash_picker: Option<picker::inline::Layout>,
+    pub status_line: (ShapedText, Pos2),
+}
+
 pub enum SpecimenLayout {
     Button(Box<ButtonSpecimenLayout>),
     Checkbox(Box<CheckboxSpecimenLayout>),
+    TextInput(Box<TextInputSpecimenLayout>),
+    Controls(Box<ControlsSpecimenLayout>),
+    Callout(Box<CalloutSpecimenLayout>),
+    ScrollView(Box<ScrollViewSpecimenLayout>),
+    Overlay(Box<OverlaySpecimenLayout>),
+    Picker(Box<PickerSpecimenLayout>),
     Color {
         neutral_headers: Vec<(ShapedText, Pos2)>,
         neutral_label: (ShapedText, Pos2),
@@ -498,6 +802,249 @@ pub struct FocusDemoActionRow {
     pub shortcut: Option<(ShapedText, Pos2)>,
 }
 
+const EFFORT_STEPS: [&str; 4] = ["Low", "Medium", "High", "Max"];
+const SEG_LABELS: [&str; 3] = ["Grid", "List", "Gallery"];
+const SEG_ICONS: [Option<&'static str>; 3] = [
+    Some(phosphor::FOLDERS),
+    Some(phosphor::LIST),
+    Some(phosphor::IMAGE_SQUARE),
+];
+const DISMISS_TAGS: [&str; 3] = ["draft", "pinned", "shared"];
+const SCROLL_ITEM_COUNT: usize = 24;
+const SCROLL_ROW_H: f32 = 34.0;
+const SCROLL_VIEWPORT_H: f32 = 196.0;
+
+fn property_sheet_rows() -> [property_sheet::Row<'static>; 4] {
+    [
+        property_sheet::Row::new("Status", "Synced")
+            .tone(status::Tone::Success)
+            .section("DOCUMENT"),
+        property_sheet::Row::new("File ID", "f8a2-9c10").copyable(true),
+        property_sheet::Row::new("Path", "/notes/roadmap.md").copyable(true),
+        property_sheet::Row::new("Size", "14.2 KB"),
+    ]
+}
+
+fn overlay_option_items(selected_id: usize) -> Vec<option_list::Item<'static>> {
+    vec![
+        option_list::Item::Separator, // Auto-normalized away
+        option_list::Item::Header("ACTIONS"),
+        option_list::Item::Option(
+            option_list::OptionRow::new(1, "New note")
+                .icon(phosphor::NOTE_PENCIL)
+                .checked(selected_id == 1)
+                .trailing_keycap("⌘N"),
+        ),
+        option_list::Item::Option(
+            option_list::OptionRow::new(2, "Search vault")
+                .icon(phosphor::SEARCH)
+                .checked(selected_id == 2)
+                .trailing_keycap("⌘F"),
+        ),
+        option_list::Item::Separator,
+        option_list::Item::Separator, // Consecutive separator auto-collapsed
+        option_list::Item::Header("NAVIGATION"),
+        option_list::Item::Option(
+            option_list::OptionRow::new(3, "Threads")
+                .icon(phosphor::CHATS)
+                .checked(selected_id == 3)
+                .trailing_badge("Beta", status::Tone::Accent),
+        ),
+        option_list::Item::Option(
+            option_list::OptionRow::new(4, "Locked archive")
+                .icon(phosphor::LOCK_SIMPLE)
+                .disabled(true),
+        ),
+        option_list::Item::Separator,
+        option_list::Item::Option(
+            option_list::OptionRow::new(5, "Delete note")
+                .icon(phosphor::TRASH)
+                .danger(true),
+        ),
+        option_list::Item::Separator, // Trailing separator auto-normalized away
+    ]
+}
+
+fn picker_model_name(id: usize) -> &'static str {
+    match id {
+        1 => "Claude Sonnet 4.6",
+        2 => "Claude Opus 4.6",
+        3 => "GPT-5.4",
+        101 => "Gemini 2.5 Pro",
+        102 => "o3-mini",
+        103 => "Local Llama 4",
+        _ => "Claude Sonnet 4.6",
+    }
+}
+
+fn picker_model_items(selected_id: usize) -> Vec<option_list::Item<'static>> {
+    vec![
+        option_list::Item::Header("MODELS"),
+        option_list::Item::Option(
+            option_list::OptionRow::new(1, "Claude Sonnet 4.6")
+                .checked(selected_id == 1)
+                .trailing_badge("Default", status::Tone::Accent),
+        ),
+        option_list::Item::Option(
+            option_list::OptionRow::new(2, "Claude Opus 4.6")
+                .checked(selected_id == 2)
+                .trailing_detail("Deep"),
+        ),
+        option_list::Item::Option(
+            option_list::OptionRow::new(3, "GPT-5.4")
+                .checked(selected_id == 3)
+                .trailing_detail("Fast"),
+        ),
+        option_list::Item::Separator,
+        option_list::Item::Option(
+            option_list::OptionRow::new(99, "More models")
+                .has_submenu(true)
+                .selected(matches!(selected_id, 101..=103)),
+        ),
+    ]
+}
+
+fn picker_submenu_items(selected_id: usize) -> Vec<option_list::Item<'static>> {
+    vec![
+        option_list::Item::Option(
+            option_list::OptionRow::new(101, "Gemini 2.5 Pro")
+                .checked(selected_id == 101)
+                .trailing_detail("2M ctx"),
+        ),
+        option_list::Item::Option(
+            option_list::OptionRow::new(102, "o3-mini")
+                .checked(selected_id == 102)
+                .trailing_detail("Reason"),
+        ),
+        option_list::Item::Option(
+            option_list::OptionRow::new(103, "Local Llama 4")
+                .checked(selected_id == 103)
+                .trailing_detail("Offline"),
+        ),
+    ]
+}
+
+const PICKER_COMBO_ITEMS: &[picker::combobox::Item<'static>] = &[
+    picker::combobox::Item::new(1, "Roadmap")
+        .section("FOLDERS")
+        .icon(phosphor::FOLDER)
+        .subtitle("/work/roadmap")
+        .keywords(&["plan", "q4", "milestones"]),
+    picker::combobox::Item::new(2, "Design System")
+        .section("FOLDERS")
+        .icon(phosphor::PALETTE)
+        .subtitle("/work/lb-ui")
+        .keywords(&["tokens", "ui", "components"]),
+    picker::combobox::Item::new(3, "Journal")
+        .section("FOLDERS")
+        .icon(phosphor::NOTE_PENCIL)
+        .subtitle("/personal/journal")
+        .keywords(&["daily", "notes"]),
+    picker::combobox::Item::new(4, "New Folder")
+        .section("COMMANDS")
+        .icon(phosphor::FOLDER_PLUS)
+        .trailing_keycap("⇧⌘N")
+        .keywords(&["create", "dir"]),
+    picker::combobox::Item::new(5, "Toggle Theme")
+        .section("COMMANDS")
+        .icon(phosphor::PALETTE)
+        .trailing_keycap("M")
+        .keywords(&["dark", "light", "mode"]),
+    picker::combobox::Item::new(6, "Sync Vault Now")
+        .section("COMMANDS")
+        .icon(phosphor::ARROWS_CLOCKWISE)
+        .trailing_keycap("⌘R")
+        .keywords(&["refresh", "cloud"]),
+];
+
+const PICKER_SLASH_ITEMS: &[picker::inline::InlineItem<'static>] = &[
+    picker::inline::InlineItem::new(1, "Table")
+        .section("INSERT")
+        .icon(phosphor::TABLE)
+        .subtitle("Markdown grid")
+        .keywords(&["tab", "grid", "columns"])
+        .trailing_keycap("⌘T"),
+    picker::inline::InlineItem::new(2, "Callout")
+        .section("INSERT")
+        .icon(phosphor::LIGHTBULB)
+        .subtitle("Accent-rail note")
+        .keywords(&["call", "alert", "tip", "warning"]),
+    picker::inline::InlineItem::new(3, "Code block")
+        .section("INSERT")
+        .icon(phosphor::CODE_BLOCK)
+        .subtitle("Syntax-highlighted fence")
+        .keywords(&["code", "snippet", "rust"]),
+    picker::inline::InlineItem::new(4, "Clear thread")
+        .section("THREAD")
+        .icon(phosphor::TRASH)
+        .subtitle("Reset session boundary")
+        .keywords(&["clear", "reset"]),
+    picker::inline::InlineItem::new(5, "Plan mode")
+        .section("THREAD")
+        .icon(phosphor::LIST_DASHES)
+        .subtitle("Step-by-step architecture")
+        .keywords(&["plan", "spec", "design"]),
+];
+
+fn picker_slash_replacement(id: usize) -> &'static str {
+    match id {
+        1 => "/table ",
+        2 => "/callout ",
+        3 => "/code ",
+        4 => "/clear ",
+        5 => "/plan ",
+        _ => "",
+    }
+}
+
+/// Extract trailing `/query` token if cursor sits inside a slash command at the end of `text`.
+fn extract_slash_query(text: &str) -> Option<(usize, &str)> {
+    let slash_pos = text.rfind('/')?;
+    if slash_pos > 0 {
+        let prev = text[..slash_pos].chars().next_back()?;
+        if !prev.is_whitespace() {
+            return None;
+        }
+    }
+    let after = &text[slash_pos + 1..];
+    if after.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((slash_pos, after))
+}
+
+fn text_input_title_props() -> text_input::Props<'static> {
+    text_input::Props::new("Note title…")
+        .leading_icon(phosphor::NOTE_PENCIL)
+        .clearable(true)
+        .trailing_hint("⌘N")
+}
+
+fn text_input_search_props() -> text_input::Props<'static> {
+    text_input::Props::search("Search vault…").trailing_hint("⌘K")
+}
+
+fn text_input_error_props(has_slash: bool) -> text_input::Props<'static> {
+    text_input::Props::new("File name…")
+        .clearable(true)
+        .error(has_slash.then_some("File name cannot contain '/'"))
+}
+
+fn text_input_disabled_props() -> text_input::Props<'static> {
+    text_input::Props::new("Disabled field").disabled(true)
+}
+
+fn overlay_dialog_props(viewport: Rect) -> dialog::Props<'static> {
+    dialog::Props::new("Archive thread?", "Archive", viewport)
+        .subtitle("Archived threads stay searchable and can be restored anytime.")
+        .danger(true)
+        .max_width(360.0)
+}
+
+fn overlay_tooltip_props(anchor: Rect, viewport: Rect) -> tooltip::Props<'static> {
+    tooltip::Props::new("Toggle Inspector", anchor, viewport).shortcut("⌘I")
+}
+
     /// **Phase 1 — Input (`&mut State`)**.
     pub fn handle_input(
         state: &mut State,
@@ -509,26 +1056,219 @@ pub struct FocusDemoActionRow {
             return out;
         };
 
+        // 0. Front-to-back floating overlays inside specimens (Dialog, Popover, Select, Combobox, Inline).
+        //    Run BEFORE close button, panel scroll, and underlying widgets so overlays never clip or fight!
+        let mut overlay_occludes_pointer = false;
+        let mut overlay_handled_select = false;
+        let mut overlay_handled_combo = false;
+        let mut slash_input_override: Option<FrameInput> = None;
+
+        match &lay.specimen {
+            SpecimenLayout::Overlay(ov) => {
+                if state.overlay_demo.dlg.is_open() {
+                    let d_props = overlay_dialog_props(ov.overlay_viewport);
+                    let d_out = dialog::handle_input(
+                        &mut state.overlay_demo.dlg,
+                        &d_props,
+                        ov.dialog.as_ref(),
+                        input,
+                    );
+                    out.effects.merge(d_out.effects);
+                    overlay_occludes_pointer |= d_out.occludes_pointer;
+                    out.consumed_keyboard |= d_out.consumed_keyboard;
+                    if d_out.confirmed {
+                        state.overlay_demo.last_event = "Dialog -> Confirmed Archive (focus restored)".to_owned();
+                        state.push_event("Dialog confirmed");
+                    } else if d_out.cancelled {
+                        state.overlay_demo.last_event = "Dialog -> Cancelled (focus restored)".to_owned();
+                        state.push_event("Dialog cancelled");
+                    }
+                } else if state.overlay_demo.pop.is_open() {
+                    let mut closed_by_btn = false;
+                    if let Some(pop_demo) = &ov.popover {
+                        let b_out = button::handle_input(
+                            &mut state.overlay_demo.pop_close_btn,
+                            &pop_demo.close_btn.0,
+                            Some(&pop_demo.close_btn.1),
+                            input,
+                        );
+                        out.effects.merge(b_out.effects);
+                        if b_out.clicked {
+                            state.overlay_demo.pop.close(input.time);
+                            closed_by_btn = true;
+                            overlay_occludes_pointer = true;
+                            state.overlay_demo.last_event = "Popover -> Dismissed via action".to_owned();
+                            state.push_event("Popover closed");
+                        }
+                        if !closed_by_btn {
+                            let pop_lay = &pop_demo.popover;
+                            let pop_props = popover::Props::new(
+                                popover::Anchor::below(ov.pop_trigger.1.rect),
+                                BoxSize::new(pop_lay.content_rect.width(), pop_lay.content_rect.height()),
+                                ov.overlay_viewport,
+                            );
+                            let p_out = popover::handle_input(
+                                &mut state.overlay_demo.pop,
+                                &pop_props,
+                                Some(pop_lay),
+                                input,
+                            );
+                            out.effects.merge(p_out.effects);
+                            overlay_occludes_pointer |= p_out.occludes_pointer;
+                            out.consumed_keyboard |= p_out.consumed_keyboard;
+                            if p_out.dismissed {
+                                state.overlay_demo.last_event = "Popover -> Dismissed (restore_focus)".to_owned();
+                                state.push_event("Popover dismissed");
+                            }
+                        }
+                    }
+                }
+            }
+            SpecimenLayout::Picker(pk) => {
+                if state.picker_demo.model_select.is_open() {
+                    overlay_handled_select = true;
+                    let root_items = picker_model_items(state.picker_demo.selected_model);
+                    let sub_items = picker_submenu_items(state.picker_demo.selected_model);
+                    let sl_props = slider::Props::new("Reasoning effort", &EFFORT_STEPS)
+                        .selected(state.picker_demo.effort)
+                        .action(phosphor::LIGHTNING, "Ultrafast", state.picker_demo.ultrafast);
+                    let trig_props = button::Props::secondary(picker_model_name(state.picker_demo.selected_model))
+                        .compact()
+                        .trailing_icon(phosphor::CARET_DOWN);
+                    let sel_props = picker::select::Props::new(trig_props, &root_items, pk.overlay_viewport)
+                        .slider(sl_props)
+                        .submenu(picker::select::Submenu::new(99, "Models", &sub_items).width(196.0))
+                        .menu_width(268.0)
+                        .compact_touch(state.picker_demo.compact_touch);
+                    let s_out = picker::select::handle_input(
+                        &mut state.picker_demo.model_select,
+                        &sel_props,
+                        Some(&pk.model_select),
+                        input,
+                    );
+                    out.effects.merge(s_out.effects);
+                    overlay_occludes_pointer |= s_out.occludes_pointer;
+                    out.consumed_keyboard |= s_out.consumed_keyboard;
+                    if let Some(id) = s_out.selected_id {
+                        state.picker_demo.selected_model = id;
+                        let name = picker_model_name(id);
+                        state.picker_demo.last_event = format!("Select -> {name}");
+                        state.push_event(format!("Model -> {name}"));
+                    }
+                    if let Some(step) = s_out.slider_selected {
+                        state.picker_demo.effort = step;
+                        state.picker_demo.last_event = format!("Effort -> {}", EFFORT_STEPS[step]);
+                    }
+                    if s_out.slider_action_toggled {
+                        state.picker_demo.ultrafast = !state.picker_demo.ultrafast;
+                        state.picker_demo.last_event = format!("Ultrafast -> {}", state.picker_demo.ultrafast);
+                    }
+                } else if state.picker_demo.combo.is_open() {
+                    overlay_handled_combo = true;
+                    let cb_props = picker::combobox::Props::new(
+                        popover::Anchor::below(pk.combo_trigger.1.rect),
+                        "Filter folders & commands…",
+                        PICKER_COMBO_ITEMS,
+                        pk.overlay_viewport,
+                    )
+                    .width(310.0)
+                    .max_list_height(210.0);
+                    let c_out = picker::combobox::handle_input(
+                        &mut state.picker_demo.combo,
+                        &cb_props,
+                        pk.combo.as_ref(),
+                        input,
+                    );
+                    out.effects.merge(c_out.effects);
+                    overlay_occludes_pointer |= c_out.occludes_pointer;
+                    out.consumed_keyboard |= c_out.consumed_keyboard;
+                    if let Some(id) = c_out.activated {
+                        let lbl = PICKER_COMBO_ITEMS
+                            .iter()
+                            .find(|it| it.id == id)
+                            .map_or("Item", |it| it.label);
+                        state.picker_demo.last_combo = lbl.to_owned();
+                        state.picker_demo.last_event = format!("Combobox -> {lbl}");
+                        state.push_event(format!("Combobox -> {lbl}"));
+                    } else if c_out.dismissed {
+                        state.picker_demo.last_event = "Combobox -> Dismissed".to_owned();
+                    }
+                } else if state.picker_demo.slash_picker.is_open() {
+                    let slash_q = extract_slash_query(&state.picker_demo.slash_input.text)
+                        .map_or("", |(_, q)| q)
+                        .to_owned();
+                    let in_props = picker::inline::Props::new(
+                        pk.slash_caret,
+                        &slash_q,
+                        PICKER_SLASH_ITEMS,
+                        pk.overlay_viewport,
+                    )
+                    .width(268.0)
+                    .max_height(210.0);
+                    let i_out = picker::inline::handle_input(
+                        &mut state.picker_demo.slash_picker,
+                        &in_props,
+                        pk.slash_picker.as_ref(),
+                        input,
+                    );
+                    out.effects.merge(i_out.effects);
+                    overlay_occludes_pointer |= i_out.occludes_pointer;
+                    out.consumed_keyboard |= i_out.consumed_keyboard;
+                    if let Some(id) = i_out.accepted {
+                        let repl = picker_slash_replacement(id);
+                        if let Some((slash_pos, _)) = extract_slash_query(&state.picker_demo.slash_input.text) {
+                            let mut next = state.picker_demo.slash_input.text[..slash_pos].to_owned();
+                            next.push_str(repl);
+                            state.picker_demo.slash_input.set_text(next);
+                            state.picker_demo.slash_input.focus(input.time);
+                        }
+                        let lbl = PICKER_SLASH_ITEMS
+                            .iter()
+                            .find(|it| it.id == id)
+                            .map_or("Command", |it| it.label);
+                        state.picker_demo.last_event = format!("Inline / -> {lbl}");
+                        state.push_event(format!("Slash -> {lbl}"));
+                    } else if i_out.dismissed {
+                        state.picker_demo.last_event = "Inline / -> Dismissed (focus kept)".to_owned();
+                    }
+                    if i_out.consumed_keyboard {
+                        slash_input_override = Some(picker::inline::strip_consumed_keys(input));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let base_input = if overlay_occludes_pointer {
+            input.occlude_pointer()
+        } else {
+            input.clone()
+        };
+
         // 1. Close button
-        let r_close = button::handle_input(&mut state.btn_close, &lay.btn_close.0, Some(&lay.btn_close.1), input);
+        let r_close = button::handle_input(&mut state.btn_close, &lay.btn_close.0, Some(&lay.btn_close.1), &base_input);
         out.effects.merge(r_close.effects);
         if r_close.clicked {
             out.close_index = true;
             return out;
         }
 
-        // 2. Vertical scroll inside panel (1:1 trackpad wheel)
-        let in_scroll = input.pointer.pos.is_some_and(|p| lay.scroll_viewport.contains(p));
-        if in_scroll && input.pointer.wheel_delta.y.abs() > 0.01 {
+        // 2. Vertical scroll inside panel (1:1 trackpad wheel; yield when pointer is inside inner ScrollView demo)
+        let pointer_in_inner_scroll = matches!(
+            &lay.specimen,
+            SpecimenLayout::ScrollView(sv) if base_input.pointer.pos.is_some_and(|p| sv.frame_rect.contains(p))
+        );
+        let in_scroll = base_input.pointer.pos.is_some_and(|p| lay.scroll_viewport.contains(p));
+        if in_scroll && !pointer_in_inner_scroll && base_input.pointer.wheel_delta.y.abs() > 0.01 {
             let max_scroll = (lay.content_h - lay.scroll_viewport.height()).max(0.0);
-            state.scroll_y = (state.scroll_y - input.pointer.wheel_delta.y).clamp(0.0, max_scroll);
+            state.scroll_y = (state.scroll_y - base_input.pointer.wheel_delta.y).clamp(0.0, max_scroll);
             out.effects.request_repaint();
         }
 
         // 3. Recipe chip hover & click
         let prev_hover = state.recipe_hovered;
         state.recipe_hovered = if in_scroll {
-            input.pointer.pos.and_then(|pos| {
+            base_input.pointer.pos.and_then(|pos| {
                 lay.from_chips
                     .iter()
                     .chain(lay.into_chips.iter())
@@ -544,10 +1284,10 @@ pub struct FocusDemoActionRow {
         if state.recipe_hovered.is_some() {
             out.effects.set_cursor(CursorIcon::PointingHand);
         }
-        if input.pointer.primary_pressed {
+        if base_input.pointer.primary_pressed {
             state.recipe_pressed = state.recipe_hovered;
         }
-        if input.pointer.primary_released {
+        if base_input.pointer.primary_released {
             if let (Some(p), Some(h)) = (state.recipe_pressed, state.recipe_hovered) {
                 if p == h {
                     out.select_component = Some(h);
@@ -560,7 +1300,7 @@ pub struct FocusDemoActionRow {
         }
 
         // 4. Interactive specimens (occluded cleanly when pointer is outside clipped viewport)
-        let panel_input = input.occlude_outside(lay.scroll_viewport);
+        let panel_input = base_input.occlude_outside(lay.scroll_viewport);
 
         match &lay.specimen {
             SpecimenLayout::Button(btn) => {
@@ -989,6 +1729,393 @@ pub struct FocusDemoActionRow {
                     out.effects.request_repaint();
                 }
             }
+            SpecimenLayout::TextInput(ti) => {
+                let d = &mut state.text_input_demo;
+                let p_title = text_input_title_props();
+                let o1 = text_input::handle_input(&mut d.title, &p_title, Some(&ti.title_field), &panel_input);
+                out.effects.merge(o1.effects);
+                out.consumed_keyboard |= o1.consumed_keyboard;
+                if o1.cancelled {
+                    d.title.blur();
+                    d.last_event = "Title -> Blurred (Esc)".to_owned();
+                } else if o1.submitted {
+                    d.last_event = format!("Title submitted: \"{}\"", d.title.text);
+                } else if o1.cleared {
+                    d.last_event = "Title cleared".to_owned();
+                }
+
+                let p_search = text_input_search_props();
+                let o2 = text_input::handle_input(&mut d.search, &p_search, Some(&ti.search_field), &panel_input);
+                out.effects.merge(o2.effects);
+                out.consumed_keyboard |= o2.consumed_keyboard;
+                if o2.cancelled {
+                    d.search.blur();
+                    d.last_event = "Search -> Blurred (Esc)".to_owned();
+                } else if o2.submitted {
+                    d.last_event = format!("Search query: \"{}\"", d.search.text);
+                }
+
+                let p_err = text_input_error_props(d.error_field.text.contains('/'));
+                let o3 = text_input::handle_input(&mut d.error_field, &p_err, Some(&ti.error_field), &panel_input);
+                out.effects.merge(o3.effects);
+                out.consumed_keyboard |= o3.consumed_keyboard;
+                if o3.cancelled {
+                    d.error_field.blur();
+                } else if o3.changed {
+                    d.last_event = if d.error_field.text.contains('/') {
+                        "Validation error: remove '/' to clear".to_owned()
+                    } else {
+                        "Validation passed ✓".to_owned()
+                    };
+                }
+
+                let p_dis = text_input_disabled_props();
+                let o4 = text_input::handle_input(&mut d.disabled, &p_dis, Some(&ti.disabled_field), &panel_input);
+                out.effects.merge(o4.effects);
+
+                if (d.title.focused || d.search.focused || d.error_field.focused)
+                    && (!input.keys.is_empty() || !input.text.is_empty())
+                {
+                    out.consumed_keyboard = true;
+                }
+            }
+            SpecimenLayout::Controls(ctrl) => {
+                let d = &mut state.controls_demo;
+                let r_sw1 = switch::handle_input(&mut d.sw_sync, &ctrl.sw_sync.0, Some(&ctrl.sw_sync.1), &panel_input);
+                out.effects.merge(r_sw1.effects);
+                if r_sw1.toggled {
+                    d.sync_on = r_sw1.next_on;
+                    d.last_event = format!("Offline sync -> {}", d.sync_on);
+                }
+
+                let r_sw2 = switch::handle_input(&mut d.sw_compact, &ctrl.sw_compact.0, Some(&ctrl.sw_compact.1), &panel_input);
+                out.effects.merge(r_sw2.effects);
+                if r_sw2.toggled {
+                    d.compact_on = r_sw2.next_on;
+                    d.last_event = format!("Compact density -> {}", d.compact_on);
+                }
+
+                let r_sw3 = switch::handle_input(&mut d.sw_disabled, &ctrl.sw_disabled.0, Some(&ctrl.sw_disabled.1), &panel_input);
+                out.effects.merge(r_sw3.effects);
+
+                let seg_props = segmented::Props::new(&SEG_LABELS)
+                    .icons(&SEG_ICONS)
+                    .selected(d.seg_idx)
+                    .compact(true);
+                let r_seg = segmented::handle_input(&mut d.seg_state, &seg_props, Some(&ctrl.seg), &panel_input);
+                out.effects.merge(r_seg.effects);
+                if r_seg.changed {
+                    d.seg_idx = r_seg.selected;
+                    d.last_event = format!("View mode -> {}", SEG_LABELS[d.seg_idx]);
+                }
+
+                let sl_props = slider::Props::new("Reasoning effort", &EFFORT_STEPS)
+                    .selected(d.sl_effort)
+                    .action(phosphor::LIGHTNING, "Ultrafast", d.sl_ultrafast);
+                let r_sl = slider::handle_input(&mut d.sl_state, &sl_props, Some(&ctrl.sl), &panel_input);
+                out.effects.merge(r_sl.effects);
+                if r_sl.changed {
+                    d.sl_effort = r_sl.selected;
+                    d.last_event = format!("Effort -> {}", EFFORT_STEPS[d.sl_effort]);
+                }
+                if r_sl.action_toggled {
+                    d.sl_ultrafast = !d.sl_ultrafast;
+                    d.last_event = format!("Ultrafast -> {}", d.sl_ultrafast);
+                }
+
+                for (idx, props, clay) in &ctrl.chips {
+                    let r_chip = chip::handle_input(&mut d.chip_states[*idx], props, Some(clay), &panel_input);
+                    out.effects.merge(r_chip.effects);
+                    if r_chip.clicked && *idx < 2 {
+                        d.chip_selected[*idx] = !d.chip_selected[*idx];
+                        d.last_event = format!("Chip '{}' -> {}", props.label, d.chip_selected[*idx]);
+                    }
+                    if r_chip.dismissed && *idx >= 2 {
+                        d.chip_dismissed[*idx - 2] = true;
+                        d.last_event = format!("Dismissed tag '{}'", props.label);
+                    }
+                }
+                if let Some((rp, rl)) = &ctrl.chip_reset {
+                    let r_res = button::handle_input(&mut d.chip_reset_btn, rp, Some(rl), &panel_input);
+                    out.effects.merge(r_res.effects);
+                    if r_res.clicked {
+                        d.chip_dismissed = [false; 3];
+                        d.last_event = "Restored dismissible tags".to_owned();
+                    }
+                }
+
+                // Keycap live click-to-capture rebinding.
+                if d.kc_capturing {
+                    if let Some(first_key) = input.keys.first() {
+                        if first_key.key == Key::Escape && first_key.modifiers.is_none() {
+                            d.kc_capturing = false;
+                            d.last_event = "Keycap capture cancelled".to_owned();
+                        } else {
+                            let chord = KeyChord {
+                                key: first_key.key,
+                                command: first_key.modifiers.command || first_key.modifiers.ctrl,
+                                shift: first_key.modifiers.shift,
+                                alt: first_key.modifiers.alt,
+                            };
+                            d.kc_label = chord.display_label();
+                            d.kc_capturing = false;
+                            d.last_event = format!("Rebound shortcut -> {}", d.kc_label);
+                        }
+                        out.consumed_keyboard = true;
+                        out.effects.request_repaint();
+                    } else if !input.text.is_empty() {
+                        out.consumed_keyboard = true;
+                    }
+                }
+                let kc_props = keycap::Props::new(&d.kc_label)
+                    .interactive(true)
+                    .capturing(d.kc_capturing);
+                let r_kc = keycap::handle_input(&mut d.kc_rebind, &kc_props, Some(&ctrl.kc_rebind), &panel_input);
+                out.effects.merge(r_kc.effects);
+                if r_kc.clicked {
+                    d.kc_capturing = !d.kc_capturing;
+                    d.last_event = if d.kc_capturing {
+                        "Press any key chord (Esc cancels)…".to_owned()
+                    } else {
+                        "Keycap capture stopped".to_owned()
+                    };
+                    out.effects.request_repaint();
+                }
+            }
+            SpecimenLayout::Callout(co) => {
+                let d = &mut state.callout_demo;
+                let r1 = callout::handle_input(&mut d.co_tip, &co.co_tip.0, Some(&co.co_tip.1), &panel_input);
+                out.effects.merge(r1.effects);
+                if r1.action_clicked {
+                    d.last_event = "Tip callout -> Learn more".to_owned();
+                }
+                let r2 = callout::handle_input(&mut d.co_warn, &co.co_warn.0, Some(&co.co_warn.1), &panel_input);
+                out.effects.merge(r2.effects);
+                if r2.action_clicked {
+                    d.last_event = "Warning callout -> Retry sync".to_owned();
+                }
+                let r3 = callout::handle_input(&mut d.co_danger, &co.co_danger.0, Some(&co.co_danger.1), &panel_input);
+                out.effects.merge(r3.effects);
+
+                let r_emp = empty_state::handle_input(&mut d.empty, &co.empty.0, Some(&co.empty.1), &panel_input);
+                out.effects.merge(r_emp.effects);
+                if r_emp.action_clicked {
+                    d.last_event = "EmptyState -> Cleared filters".to_owned();
+                }
+
+                let r_trig = button::handle_input(&mut d.toast_trigger, &co.toast_trigger.0, Some(&co.toast_trigger.1), &panel_input);
+                out.effects.merge(r_trig.effects);
+                if r_trig.clicked {
+                    if d.toast.is_open() {
+                        d.toast.hide(input.time);
+                        d.last_event = "Toast -> Hidden".to_owned();
+                    } else {
+                        d.toast.show(input.time);
+                        d.last_event = "Toast -> Shown".to_owned();
+                    }
+                    out.effects.request_repaint();
+                }
+
+                let r_toast = toast::handle_input(&mut d.toast, &co.toast.0, Some(&co.toast.1), &panel_input);
+                out.effects.merge(r_toast.effects);
+                if r_toast.action_clicked {
+                    d.last_event = "Toast -> Undo archive".to_owned();
+                }
+                if r_toast.dismissed {
+                    d.last_event = "Toast -> Dismissed".to_owned();
+                }
+
+                let rows = property_sheet_rows();
+                let ps_props = property_sheet::Props::new(&rows);
+                let r_ps = property_sheet::handle_input(&mut d.sheet, &ps_props, Some(&co.sheet), &panel_input);
+                out.effects.merge(r_ps.effects);
+                if let Some(idx) = r_ps.copied_index {
+                    d.last_event = format!("Copied {} ({})", rows[idx].label, rows[idx].value);
+                }
+            }
+            SpecimenLayout::ScrollView(sv) => {
+                let d = &mut state.scroll_demo;
+                let content_h = SCROLL_ITEM_COUNT as f32 * SCROLL_ROW_H;
+                let sc_props = scroll::Props::new(SCROLL_VIEWPORT_H, content_h);
+                let sc_out = scroll::handle_input(&mut d.scroll, &sc_props, Some(&sv.scroll), &panel_input);
+                out.effects.merge(sc_out.effects);
+
+                let r_jump = button::handle_input(&mut d.btn_jump_18, &sv.btn_jump_18.0, Some(&sv.btn_jump_18.1), &panel_input);
+                out.effects.merge(r_jump.effects);
+                if r_jump.clicked {
+                    let top = 17.0 * SCROLL_ROW_H;
+                    d.scroll.scroll_into_view(top, top + SCROLL_ROW_H, SCROLL_VIEWPORT_H, content_h);
+                    d.highlighted_item = Some(17);
+                    out.effects.request_repaint();
+                }
+
+                let r_top = button::handle_input(&mut d.btn_top, &sv.btn_top.0, Some(&sv.btn_top.1), &panel_input);
+                out.effects.merge(r_top.effects);
+                if r_top.clicked {
+                    d.scroll.scroll_into_view(0.0, SCROLL_ROW_H, SCROLL_VIEWPORT_H, content_h);
+                    d.highlighted_item = Some(0);
+                    out.effects.request_repaint();
+                }
+            }
+            SpecimenLayout::Overlay(ov) => {
+                let d = &mut state.overlay_demo;
+                let r_pop = button::handle_input(&mut d.pop_trigger, &ov.pop_trigger.0, Some(&ov.pop_trigger.1), &panel_input);
+                out.effects.merge(r_pop.effects);
+                if r_pop.clicked {
+                    if d.pop.is_open() {
+                        d.pop.close(input.time);
+                    } else {
+                        d.pop.open(input.time);
+                        d.last_event = "Popover -> Opened (auto-flips at edge)".to_owned();
+                    }
+                    out.effects.request_repaint();
+                }
+
+                let r_dlg = button::handle_input(&mut d.dlg_trigger, &ov.dlg_trigger.0, Some(&ov.dlg_trigger.1), &panel_input);
+                out.effects.merge(r_dlg.effects);
+                if r_dlg.clicked {
+                    d.dlg.open(input.time);
+                    d.pop.close(input.time);
+                    d.last_event = "Dialog -> Opened (scrim + focus trap)".to_owned();
+                    out.effects.request_repaint();
+                }
+
+                let r_tip_btn = button::handle_input(&mut d.tip_trigger, &ov.tip_trigger.0, Some(&ov.tip_trigger.1), &panel_input);
+                out.effects.merge(r_tip_btn.effects);
+                let tip_props = overlay_tooltip_props(ov.tip_trigger.1.rect, ov.overlay_viewport);
+                let r_tip = tooltip::handle_input(&mut d.tip, &tip_props, &panel_input);
+                out.effects.merge(r_tip.effects);
+
+                let opt_items = overlay_option_items(d.selected_opt);
+                let list_props = option_list::Props::new(&opt_items)
+                    .width(ov.list.rect.width())
+                    .max_height(240.0)
+                    .keyboard_active(!d.dlg.is_open() && !d.pop.is_open());
+                let list_in = if d.dlg.is_open() || d.pop.is_open() {
+                    panel_input.occlude_all()
+                } else {
+                    panel_input.clone()
+                };
+                let r_list = option_list::handle_input(&mut d.list, &list_props, Some(&ov.list), &list_in);
+                out.effects.merge(r_list.effects);
+                out.consumed_keyboard |= r_list.consumed_keyboard;
+                if let Some(id) = r_list.activated {
+                    d.selected_opt = id;
+                    d.last_event = format!("OptionList -> Activated item #{id}");
+                }
+            }
+            SpecimenLayout::Picker(pk) => {
+                let d = &mut state.picker_demo;
+                if !overlay_handled_select {
+                    let root_items = picker_model_items(d.selected_model);
+                    let sub_items = picker_submenu_items(d.selected_model);
+                    let sl_props = slider::Props::new("Reasoning effort", &EFFORT_STEPS)
+                        .selected(d.effort)
+                        .action(phosphor::LIGHTNING, "Ultrafast", d.ultrafast);
+                    let trig_props = button::Props::secondary(picker_model_name(d.selected_model))
+                        .compact()
+                        .trailing_icon(phosphor::CARET_DOWN);
+                    let sel_props = picker::select::Props::new(trig_props, &root_items, pk.overlay_viewport)
+                        .slider(sl_props)
+                        .submenu(picker::select::Submenu::new(99, "Models", &sub_items).width(196.0))
+                        .menu_width(268.0)
+                        .compact_touch(d.compact_touch);
+                    let s_out = picker::select::handle_input(
+                        &mut d.model_select,
+                        &sel_props,
+                        Some(&pk.model_select),
+                        &panel_input,
+                    );
+                    out.effects.merge(s_out.effects);
+                    if s_out.opened {
+                        d.combo.close(input.time);
+                        d.slash_picker.close(input.time);
+                        d.last_event = "Model select opened (hover More models >)".to_owned();
+                    }
+                }
+
+                let r_touch = button::handle_input(
+                    &mut d.compact_touch_btn,
+                    &pk.compact_touch_btn.0,
+                    Some(&pk.compact_touch_btn.1),
+                    &panel_input,
+                );
+                out.effects.merge(r_touch.effects);
+                if r_touch.clicked {
+                    d.compact_touch = !d.compact_touch;
+                    d.last_event = if d.compact_touch {
+                        "Submenu mode -> In-place PageSlide".to_owned()
+                    } else {
+                        "Submenu mode -> Desktop SafeTriangle".to_owned()
+                    };
+                }
+
+                if !overlay_handled_combo {
+                    let r_cb = button::handle_input(
+                        &mut d.combo_trigger,
+                        &pk.combo_trigger.0,
+                        Some(&pk.combo_trigger.1),
+                        &panel_input,
+                    );
+                    out.effects.merge(r_cb.effects);
+                    if r_cb.clicked {
+                        d.model_select.close(input.time);
+                        d.slash_picker.close(input.time);
+                        d.combo.open(input.time);
+                        d.last_event = "Combobox opened · type to filter · ↑↓ Enter".to_owned();
+                        out.effects.request_repaint();
+                    }
+                }
+
+                // Inline `/` slash composer input (never loses focus when slash picker opens!).
+                let r_helper = button::handle_input(
+                    &mut d.slash_helper_btn,
+                    &pk.slash_helper_btn.0,
+                    Some(&pk.slash_helper_btn.1),
+                    &panel_input,
+                );
+                out.effects.merge(r_helper.effects);
+                if r_helper.clicked {
+                    d.model_select.close(input.time);
+                    d.combo.close(input.time);
+                    d.slash_input.set_text("/");
+                    d.slash_input.focus(input.time);
+                    d.slash_picker.open(input.time);
+                    d.last_event = "Inline / opened · type 'tab' or 'call' · ↑↓ Enter".to_owned();
+                    out.effects.request_repaint();
+                }
+
+                let slash_in_props = text_input::Props::new("Type / for commands (e.g. /tab, /call, /plan)…")
+                    .leading_icon(phosphor::CHAT)
+                    .clearable(true);
+                let effective_slash_input = slash_input_override
+                    .as_ref()
+                    .map(|f| f.occlude_outside(lay.scroll_viewport))
+                    .unwrap_or_else(|| panel_input.clone());
+                let ti_out = text_input::handle_input(
+                    &mut d.slash_input,
+                    &slash_in_props,
+                    Some(&pk.slash_input),
+                    &effective_slash_input,
+                );
+                out.effects.merge(ti_out.effects);
+                out.consumed_keyboard |= ti_out.consumed_keyboard;
+                if ti_out.cancelled && !d.slash_picker.is_open() {
+                    d.slash_input.blur();
+                }
+                if ti_out.changed {
+                    if extract_slash_query(&d.slash_input.text).is_some() {
+                        if !d.slash_picker.is_open() {
+                            d.slash_picker.open(input.time);
+                        }
+                    } else if d.slash_picker.is_open() {
+                        d.slash_picker.close(input.time);
+                    }
+                }
+                if d.slash_input.focused && (!input.keys.is_empty() || !input.text.is_empty()) {
+                    out.consumed_keyboard = true;
+                }
+            }
             _ => {}
         }
 
@@ -1080,7 +2207,7 @@ pub struct FocusDemoActionRow {
         let well_pad = Space::S16.pts();
         let spec_origin = pos2(x0 + well_pad, y + well_pad);
         let spec_w = (inner_w - well_pad * 2.0).max(200.0);
-        let (specimen, spec_h) = layout_specimen(state, selected, spec_origin, spec_w, m);
+        let (specimen, spec_h) = layout_specimen(state, selected, spec_origin, spec_w, panel_rect, m);
         let specimen_well = Rect::from_min_size(
             pos2(x0, y),
             vec2(inner_w, (spec_h + well_pad * 2.0).max(Space::S64.pts() + Space::S32.pts())),
@@ -1325,6 +2452,10 @@ pub struct FocusDemoActionRow {
                 p.rect_filled(thumb, Radii::pill(thumb_w), cs.neutral.border.gamma_multiply(0.7));
             }
         });
+
+        // 3. Floating Specimen Overlays (Popovers, Dialogs, Tooltips, Pickers)
+        //    Painted AFTER the scroll clip at top z-order so menus never get clipped!
+        paint_specimen_overlay(state, &layout.specimen, cs, p);
     }
 
 fn layout_wrapped_chips(
@@ -1363,6 +2494,7 @@ fn layout_specimen(
     selected: ComponentId,
     origin: Pos2,
     width: f32,
+    overlay_viewport: Rect,
     m: &MeasureCtx<'_>,
 ) -> (SpecimenLayout, f32) {
     match selected {
@@ -2300,6 +3432,586 @@ fn layout_specimen(
                 (y2 + Space::S16.pts()) - origin.y,
             )
         }
+        ComponentId::TextInput => {
+            let d = &state.text_input_demo;
+            let mut y = origin.y;
+
+            let t_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "EDITABLE FIELD", width, 1);
+            let title_kicker = (t_k, pos2(origin.x, y));
+            y += title_kicker.0.height() + Space::S8.pts();
+            let title_field = text_input::layout(&d.title, &text_input_title_props(), pos2(origin.x, y), width, m);
+            y = title_field.rect.bottom() + Space::S16.pts();
+
+            let s_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "BORDERLESS SEARCH BAR", width, 1);
+            let search_kicker = (s_k, pos2(origin.x, y));
+            y += search_kicker.0.height() + Space::S8.pts();
+            let search_field = text_input::layout(&d.search, &text_input_search_props(), pos2(origin.x, y), width, m);
+            y = search_field.rect.bottom() + Space::S16.pts();
+
+            let st_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "ERROR & DISABLED STATES", width, 1);
+            let states_kicker = (st_k, pos2(origin.x, y));
+            y += states_kicker.0.height() + Space::S8.pts();
+            let err_props = text_input_error_props(d.error_field.text.contains('/'));
+            let error_field = text_input::layout(&d.error_field, &err_props, pos2(origin.x, y), width, m);
+            y = error_field.rect.bottom() + Space::S12.pts();
+
+            let disabled_field = text_input::layout(&d.disabled, &text_input_disabled_props(), pos2(origin.x, y), width, m);
+            y = disabled_field.rect.bottom() + Space::S12.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 1);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::TextInput(Box::new(TextInputSpecimenLayout {
+                    title_kicker,
+                    title_field,
+                    search_kicker,
+                    search_field,
+                    states_kicker,
+                    error_field,
+                    disabled_field,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::Controls => {
+            let d = &state.controls_demo;
+            let mut y = origin.y;
+
+            // 1. Switch
+            let sw_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "SWITCH", width, 1);
+            let sw_kicker = (sw_k, pos2(origin.x, y));
+            y += sw_kicker.0.height() + Space::S8.pts();
+            let p_sw1 = switch::Props::new(d.sync_on).label("Offline sync");
+            let l_sw1 = switch::layout(&p_sw1, pos2(origin.x, y), m);
+            let p_sw2 = switch::Props::new(d.compact_on).label("Compact");
+            let l_sw2 = switch::layout(&p_sw2, pos2(l_sw1.rect.right() + Space::S16.pts(), y), m);
+            let p_sw3 = switch::Props::new(true).label("Locked").disabled(true);
+            let l_sw3 = switch::layout(&p_sw3, pos2(l_sw2.rect.right() + Space::S16.pts(), y), m);
+            y += switch::ROW_HEIGHT + Space::S16.pts();
+
+            // 2. SegmentedControl
+            let seg_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "SEGMENTED CONTROL", width, 1);
+            let seg_kicker = (seg_k, pos2(origin.x, y));
+            y += seg_kicker.0.height() + Space::S8.pts();
+            let seg_props = segmented::Props::new(&SEG_LABELS)
+                .icons(&SEG_ICONS)
+                .selected(d.seg_idx)
+                .compact(true);
+            let seg_rect = Rect::from_min_size(pos2(origin.x, y), vec2(width.min(312.0), segmented::HEIGHT_COMPACT));
+            let seg = segmented::layout_in(&seg_props, seg_rect, m);
+            y = seg.rect.bottom() + Space::S16.pts();
+
+            // 3. Thread-style Discrete Step Slider
+            let sl_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "DISCRETE STEP SLIDER · INLINE TOGGLE", width, 1);
+            let sl_kicker = (sl_k, pos2(origin.x, y));
+            y += sl_kicker.0.height() + Space::S8.pts();
+            let sl_props = slider::Props::new("Reasoning effort", &EFFORT_STEPS)
+                .selected(d.sl_effort)
+                .action(phosphor::LIGHTNING, "Ultrafast", d.sl_ultrafast);
+            let sl = slider::layout(&sl_props, pos2(origin.x, y), width, m);
+            y = sl.rect.bottom() + Space::S16.pts();
+
+            // 4. Semantic Chips
+            let ch_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "SEMANTIC CHIPS", width, 1);
+            let chips_kicker = (ch_k, pos2(origin.x, y));
+            y += chips_kicker.0.height() + Space::S8.pts();
+            let mut chips = Vec::new();
+            let mut cx = origin.x;
+            let mut cy = y;
+            let gap = Space::S8.pts();
+
+            let clickable_specs = [
+                (0usize, chip::Props::new("rust").tone(status::Tone::Accent).dot(true).clickable(true).selected(d.chip_selected[0])),
+                (1usize, chip::Props::new("synced").tone(status::Tone::Success).icon(phosphor::CHECK_CIRCLE).clickable(true).selected(d.chip_selected[1])),
+            ];
+            for (idx, cp) in clickable_specs {
+                let cm = chip::measure(&cp, m);
+                if cx > origin.x && cx + cm.rect.width() > origin.x + width {
+                    cx = origin.x;
+                    cy += chip::HEIGHT + gap;
+                }
+                let cl = cm.at(pos2(cx, cy));
+                cx += cl.rect.width() + gap;
+                chips.push((idx, cp, cl));
+            }
+            for (i, &tag) in DISMISS_TAGS.iter().enumerate() {
+                if d.chip_dismissed[i] {
+                    continue;
+                }
+                let cp = chip::Props::new(tag)
+                    .tone(if i == 0 { status::Tone::Warning } else { status::Tone::Neutral })
+                    .dismissible(true);
+                let cm = chip::measure(&cp, m);
+                if cx > origin.x && cx + cm.rect.width() > origin.x + width {
+                    cx = origin.x;
+                    cy += chip::HEIGHT + gap;
+                }
+                let cl = cm.at(pos2(cx, cy));
+                cx += cl.rect.width() + gap;
+                chips.push((2 + i, cp, cl));
+            }
+            let chip_reset = if d.chip_dismissed.iter().any(|&v| v) {
+                let rp = button::Props::ghost("Reset tags").compact();
+                let rm = button::measure(&rp, m);
+                if cx > origin.x && cx + rm.rect.width() > origin.x + width {
+                    cx = origin.x;
+                    cy += chip::HEIGHT + gap;
+                }
+                let rm_h = rm.rect.height();
+                let rl = rm.at(pos2(cx, cy + (chip::HEIGHT - rm_h) * 0.5));
+                Some((rp, rl))
+            } else {
+                None
+            };
+            y = cy + chip::HEIGHT + Space::S16.pts();
+
+            // 5. Keycaps (static + live click-to-capture)
+            let kc_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "KEYCAPS · CLICK TO REBIND", width, 1);
+            let kc_kicker = (kc_k, pos2(origin.x, y));
+            y += kc_kicker.0.height() + Space::S8.pts();
+            let mut kx = origin.x;
+            let static_defs = [
+                keycap::Props::new("⌘K"),
+                keycap::Props::new("⇧⌘P"),
+                keycap::Props::new("Esc").muted(true),
+            ];
+            let mut kc_static_vec = Vec::with_capacity(3);
+            for kp in static_defs {
+                let kl = keycap::layout(&kp, pos2(kx, y), m);
+                kx += kl.rect.width() + Space::S8.pts();
+                kc_static_vec.push((kp, kl));
+            }
+            let kc_static: [(keycap::Props<'static>, keycap::Layout); 3] =
+                kc_static_vec.try_into().ok().expect("3 static keycaps");
+
+            kx += Space::S8.pts();
+            let rebind_lbl_sh = shape_role(m, TextRole::Caption, Some(Weight::Regular), "Rebind:", 56.0, 1);
+            let rebind_lbl_y = rebind_lbl_sh.metrics.box_top_for_optical_center(y + keycap::HEIGHT * 0.5);
+            let kc_rebind_label = (rebind_lbl_sh, pos2(kx, rebind_lbl_y));
+            kx += kc_rebind_label.0.width() + Space::S8.pts();
+            let rebind_props = keycap::Props::new(&d.kc_label)
+                .interactive(true)
+                .capturing(d.kc_capturing);
+            let kc_rebind = keycap::layout(&rebind_props, pos2(kx, y), m);
+            y += keycap::HEIGHT + Space::S12.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 1);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::Controls(Box::new(ControlsSpecimenLayout {
+                    sw_kicker,
+                    sw_sync: (p_sw1, l_sw1),
+                    sw_compact: (p_sw2, l_sw2),
+                    sw_disabled: (p_sw3, l_sw3),
+                    seg_kicker,
+                    seg,
+                    sl_kicker,
+                    sl,
+                    chips_kicker,
+                    chips,
+                    chip_reset,
+                    kc_kicker,
+                    kc_static,
+                    kc_rebind_label,
+                    kc_rebind,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::Callout => {
+            let d = &state.callout_demo;
+            let mut y = origin.y;
+
+            // 1. Accent-rail inline callouts across tones
+            let c_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "ACCENT-RAIL CALLOUTS", width, 1);
+            let callouts_kicker = (c_k, pos2(origin.x, y));
+            y += callouts_kicker.0.height() + Space::S8.pts();
+
+            let p_tip = callout::Props::new(status::Tone::Accent, "End-to-end encrypted")
+                .body("Notes encrypt locally before syncing across devices.")
+                .with_default_icon()
+                .action_label("Details");
+            let l_tip = callout::layout(&p_tip, pos2(origin.x, y), width, m);
+            y = l_tip.rect.bottom() + Space::S8.pts();
+
+            let p_warn = callout::Props::new(status::Tone::Warning, "Offline changes pending")
+                .body("3 notes will sync once your connection returns.")
+                .with_default_icon()
+                .action_label("Retry");
+            let l_warn = callout::layout(&p_warn, pos2(origin.x, y), width, m);
+            y = l_warn.rect.bottom() + Space::S8.pts();
+
+            let p_danger = callout::Props::new(status::Tone::Danger, "Sync conflict detected")
+                .with_default_icon();
+            let l_danger = callout::layout(&p_danger, pos2(origin.x, y), width, m);
+            y = l_danger.rect.bottom() + Space::S16.pts();
+
+            // 2. Empty state card
+            let e_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "EMPTY STATE", width, 1);
+            let empty_kicker = (e_k, pos2(origin.x, y));
+            y += empty_kicker.0.height() + Space::S8.pts();
+            let p_empty = empty_state::Props::new("No matching notes")
+                .icon(phosphor::SEARCH)
+                .description("Try a broader query or reset active tag filters.")
+                .action_label("Clear filters")
+                .tone(status::Tone::Accent);
+            let l_empty = empty_state::layout(&p_empty, pos2(origin.x, y), width, m);
+            let empty_card = l_empty.rect;
+            y = empty_card.bottom() + Space::S16.pts();
+
+            // 3. Interactive Toast + trigger
+            let t_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "TOAST · PRESENCE + UNDO", width, 1);
+            let toast_kicker = (t_k, pos2(origin.x, y));
+            y += toast_kicker.0.height() + Space::S8.pts();
+            let p_trig = button::Props::secondary(if d.toast.is_open() { "Hide toast" } else { "Show toast" }).compact();
+            let l_trig = button::layout(&p_trig, pos2(origin.x, y), m);
+            y = l_trig.rect.bottom() + Space::S8.pts();
+
+            let p_toast = toast::Props::new(status::Tone::Success, "Moved note to Archive")
+                .action_label("Undo")
+                .dismissible(true)
+                .remaining(0.68);
+            let l_toast = toast::layout_in(
+                &p_toast,
+                Rect::from_min_size(pos2(origin.x, y), vec2(width, toast::HEIGHT)),
+                m,
+            );
+            y += toast::HEIGHT + Space::S16.pts();
+
+            // 4. Direction A Tonal PropertySheet
+            let s_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "PROPERTY SHEET · CLICK TO COPY", width, 1);
+            let sheet_kicker = (s_k, pos2(origin.x, y));
+            y += sheet_kicker.0.height() + Space::S8.pts();
+            let ps_rows = property_sheet_rows();
+            let ps_props = property_sheet::Props::new(&ps_rows);
+            let sheet = property_sheet::layout(&ps_props, pos2(origin.x, y), width, m);
+            y = sheet.rect.bottom() + Space::S12.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 1);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::Callout(Box::new(CalloutSpecimenLayout {
+                    callouts_kicker,
+                    co_tip: (p_tip, l_tip),
+                    co_warn: (p_warn, l_warn),
+                    co_danger: (p_danger, l_danger),
+                    empty_kicker,
+                    empty_card,
+                    empty: (p_empty, l_empty),
+                    toast_kicker,
+                    toast_trigger: (p_trig, l_trig),
+                    toast: (p_toast, l_toast),
+                    sheet_kicker,
+                    sheet,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::ScrollView => {
+            let d = &state.scroll_demo;
+            let content_h = SCROLL_ITEM_COUNT as f32 * SCROLL_ROW_H;
+            let max_off = scroll::State::max_offset(SCROLL_VIEWPORT_H, content_h);
+
+            let p_jump = button::Props::secondary("Scroll to item 18").compact();
+            let l_jump = button::layout(&p_jump, origin, m);
+            let p_top = button::Props::ghost("Top").compact();
+            let l_top = button::layout(&p_top, pos2(l_jump.rect.right() + Space::S8.pts(), origin.y), m);
+
+            let meta_txt = format!("{:.0} / {:.0} pt", d.scroll.offset, max_off);
+            let meta_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &meta_txt, 120.0, 1);
+            let meta_pos = pos2(
+                origin.x + width - meta_sh.width(),
+                meta_sh.metrics.box_top_for_optical_center(l_jump.rect.center().y),
+            );
+            let header_meta = (meta_sh, meta_pos);
+
+            let frame_top = l_jump.rect.bottom() + Space::S12.pts();
+            let frame_rect = Rect::from_min_size(pos2(origin.x, frame_top), vec2(width, SCROLL_VIEWPORT_H));
+            let sc_props = scroll::Props::new(SCROLL_VIEWPORT_H, content_h);
+            let sc_lay = scroll::layout(&d.scroll, &sc_props, frame_rect);
+
+            let mut rows = Vec::with_capacity(SCROLL_ITEM_COUNT);
+            for i in 0..SCROLL_ITEM_COUNT {
+                let ry = frame_rect.top() + i as f32 * SCROLL_ROW_H;
+                let r = Rect::from_min_size(pos2(frame_rect.left(), ry), vec2(frame_rect.width(), SCROLL_ROW_H));
+                let title_str = if i == 17 {
+                    "Item 18 · Scroll target".to_owned()
+                } else {
+                    format!("Item {:02} · Vault revision", i + 1)
+                };
+                let title_sh = shape_role(m, TextRole::Body, Some(if i == 17 { Weight::Strong } else { Weight::Regular }), &title_str, width - 96.0, 1);
+                let title_pos = pos2(r.left() + Space::S12.pts(), title_sh.metrics.box_top_for_optical_center(r.center().y));
+                let tag_str = format!("#{:02}", i + 1);
+                let tag_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &tag_str, 48.0, 1);
+                let tag_pos = pos2(
+                    r.right() - Space::S16.pts() - tag_sh.width(),
+                    tag_sh.metrics.box_top_for_optical_center(r.center().y),
+                );
+                rows.push((i, r, title_sh, title_pos, tag_sh, tag_pos));
+            }
+
+            (
+                SpecimenLayout::ScrollView(Box::new(ScrollViewSpecimenLayout {
+                    header_meta,
+                    btn_jump_18: (p_jump, l_jump),
+                    btn_top: (p_top, l_top),
+                    frame_rect,
+                    scroll: sc_lay,
+                    rows,
+                })),
+                frame_rect.bottom() - origin.y,
+            )
+        }
+        ComponentId::Overlay => {
+            let d = &state.overlay_demo;
+            let mut y = origin.y;
+
+            let t_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "POPOVER · MODAL DIALOG · TOOLTIP", width, 1);
+            let triggers_kicker = (t_k, pos2(origin.x, y));
+            y += triggers_kicker.0.height() + Space::S8.pts();
+
+            let mut x = origin.x;
+            let p_pop = button::Props::secondary("Open Popover").compact().selected(d.pop.is_open());
+            let l_pop = button::layout(&p_pop, pos2(x, y), m);
+            x += l_pop.rect.width() + Space::S8.pts();
+
+            let p_dlg = button::Props::secondary("Open Dialog").compact().selected(d.dlg.is_open());
+            let l_dlg = button::layout(&p_dlg, pos2(x, y), m);
+            x += l_dlg.rect.width() + Space::S8.pts();
+
+            let p_tip = button::Props::ghost("Hover tooltip").compact().icon(phosphor::INFO);
+            let m_tip = button::measure(&p_tip, m);
+            let tip_pos = if x + m_tip.rect.width() > origin.x + width {
+                y += 30.0 + Space::S8.pts();
+                pos2(origin.x, y)
+            } else {
+                pos2(x, y)
+            };
+            let l_tip = m_tip.at(tip_pos);
+            y = l_tip.rect.bottom() + Space::S16.pts();
+
+            // Inline live OptionList card
+            let l_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "OPTION LIST · ↑↓ ROVING + AUTO-NORMALIZED SEPARATORS", width, 1);
+            let list_kicker = (l_k, pos2(origin.x, y));
+            y += list_kicker.0.height() + Space::S8.pts();
+
+            let list_pad = Space::S4.pts();
+            let opt_items = overlay_option_items(d.selected_opt);
+            let list_props = option_list::Props::new(&opt_items)
+                .width((width - list_pad * 2.0).max(160.0))
+                .max_height(240.0);
+            let list = option_list::layout(&d.list, &list_props, pos2(origin.x + list_pad, y + list_pad), m);
+            let list_card = Rect::from_min_size(
+                pos2(origin.x, y),
+                vec2(width, list.rect.height() + list_pad * 2.0),
+            );
+            y = list_card.bottom() + Space::S12.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 1);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            // Floating overlay layouts (anchored within overlay_viewport so they paint unclipped on top!)
+            let popover = if d.pop.is_visible(m.time()) {
+                let pop_w = 244.0_f32;
+                let title_sh = shape_role(m, TextRole::Body, Some(Weight::Strong), "Anchored Popover", pop_w - 24.0, 1);
+                let body_sh = shape_role(
+                    m,
+                    TextRole::Caption,
+                    Some(Weight::Regular),
+                    "Auto-flips when near the edge and restores focus on Esc or outside click.",
+                    pop_w - 24.0,
+                    3,
+                );
+                let btn_p = button::Props::secondary("Got it").compact();
+                let btn_m = button::measure(&btn_p, m);
+                let inner_h = title_sh.height() + Space::S4.pts() + body_sh.height() + Space::S12.pts() + btn_m.rect.height();
+                let pop_props = popover::Props::new(
+                    popover::Anchor::below(l_pop.rect),
+                    BoxSize::new(pop_w - 24.0, inner_h),
+                    overlay_viewport,
+                )
+                .padding(Insets::uniform(Space::S12.pts()));
+                let pop_lay = popover::layout(&pop_props);
+                let cr = pop_lay.content_rect;
+                let t_pos = cr.min;
+                let b_pos = pos2(cr.left(), cr.top() + title_sh.height() + Space::S4.pts());
+                let (btn_w, btn_h) = (btn_m.rect.width(), btn_m.rect.height());
+                let btn_l = btn_m.at(pos2(cr.right() - btn_w, cr.bottom() - btn_h));
+                Some(OverlayPopoverDemoLayout {
+                    popover: pop_lay,
+                    title: (title_sh, t_pos),
+                    body: (body_sh, b_pos),
+                    close_btn: (btn_p, btn_l),
+                })
+            } else {
+                None
+            };
+
+            let dialog = if d.dlg.is_visible(m.time()) {
+                Some(dialog::layout(&overlay_dialog_props(overlay_viewport), m))
+            } else {
+                None
+            };
+
+            let tip_props = overlay_tooltip_props(l_tip.rect, overlay_viewport);
+            let tooltip = if d.tip.is_showing_at(tip_props.delay_secs, m.time()) || d.tip.presence.pose(m.time()).visible {
+                Some(tooltip::layout(&tip_props, m))
+            } else {
+                None
+            };
+
+            (
+                SpecimenLayout::Overlay(Box::new(OverlaySpecimenLayout {
+                    triggers_kicker,
+                    pop_trigger: (p_pop, l_pop),
+                    dlg_trigger: (p_dlg, l_dlg),
+                    tip_trigger: (p_tip, l_tip),
+                    list_kicker,
+                    list_card,
+                    list,
+                    status_line,
+                    overlay_viewport,
+                    popover,
+                    dialog,
+                    tooltip,
+                })),
+                y - origin.y,
+            )
+        }
+        ComponentId::Picker => {
+            let d = &state.picker_demo;
+            let mut y = origin.y;
+
+            // 1. Thread Model & Effort Select (trigger + slider + cascading SafeTriangle / PageSlide submenu)
+            let s_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "1 · THREAD MODEL & EFFORT SELECT", width, 1);
+            let select_kicker = (s_k, pos2(origin.x, y));
+            y += select_kicker.0.height() + Space::S8.pts();
+
+            let root_items = picker_model_items(d.selected_model);
+            let sub_items = picker_submenu_items(d.selected_model);
+            let sl_props = slider::Props::new("Reasoning effort", &EFFORT_STEPS)
+                .selected(d.effort)
+                .action(phosphor::LIGHTNING, "Ultrafast", d.ultrafast);
+            let trig_props = button::Props::secondary(picker_model_name(d.selected_model))
+                .compact()
+                .trailing_icon(phosphor::CARET_DOWN);
+            let sel_props = picker::select::Props::new(trig_props, &root_items, overlay_viewport)
+                .slider(sl_props)
+                .submenu(picker::select::Submenu::new(99, "Models", &sub_items).width(196.0))
+                .menu_width(268.0)
+                .compact_touch(d.compact_touch);
+            let model_select = picker::select::layout(&d.model_select, &sel_props, pos2(origin.x, y), m);
+
+            let p_touch = button::Props::ghost(if d.compact_touch { "PageSlide" } else { "SafeTriangle" })
+                .compact()
+                .selected(d.compact_touch);
+            let m_touch = button::measure(&p_touch, m);
+            let touch_w = m_touch.rect.width();
+            let l_touch = m_touch.at(pos2(origin.x + width - touch_w, y));
+            y = model_select.trigger.rect.bottom() + Space::S4.pts();
+
+            let sum_str = format!(
+                "Effort: {} · Ultrafast: {}",
+                EFFORT_STEPS[d.effort],
+                if d.ultrafast { "ON ⚡" } else { "off" }
+            );
+            let sum_sh = shape_role(m, TextRole::Caption, Some(Weight::Regular), &sum_str, width, 1);
+            let select_summary = (sum_sh, pos2(origin.x, y));
+            y += select_summary.0.height() + Space::S16.pts();
+
+            // 2. Filterable Combobox
+            let c_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "2 · FILTERABLE COMBOBOX", width, 1);
+            let combo_kicker = (c_k, pos2(origin.x, y));
+            y += combo_kicker.0.height() + Space::S8.pts();
+
+            let p_combo_trig = button::Props::secondary("Jump to folder / command…")
+                .compact()
+                .icon(phosphor::SEARCH)
+                .shortcut("⌘J")
+                .selected(d.combo.is_open());
+            let l_combo_trig = button::layout_in(
+                &p_combo_trig,
+                Rect::from_min_size(pos2(origin.x, y), vec2(width, 30.0)),
+                m,
+            );
+            let cb_props = picker::combobox::Props::new(
+                popover::Anchor::below(l_combo_trig.rect),
+                "Filter folders & commands…",
+                PICKER_COMBO_ITEMS,
+                overlay_viewport,
+            )
+            .width(310.0)
+            .max_list_height(210.0);
+            let combo = picker::combobox::layout(&d.combo, &cb_props, m);
+            y = l_combo_trig.rect.bottom() + Space::S16.pts();
+
+            // 3. Inline `/` Slash Picker (caret-anchored, non-focus-stealing)
+            let i_k = shape_role(m, TextRole::Caption, Some(Weight::Strong), "3 · INLINE / SLASH PICKER (NO FOCUS STEAL)", width, 1);
+            let inline_kicker = (i_k, pos2(origin.x, y));
+            y += inline_kicker.0.height() + Space::S8.pts();
+
+            let p_helper = button::Props::secondary("Insert /").compact();
+            let m_helper = button::measure(&p_helper, m);
+            let in_w = (width - m_helper.rect.width() - Space::S8.pts()).max(140.0);
+            let slash_in_props = text_input::Props::new("Type / for commands (e.g. /tab, /call, /plan)…")
+                .leading_icon(phosphor::CHAT)
+                .clearable(true);
+            let slash_input = text_input::layout(&d.slash_input, &slash_in_props, pos2(origin.x, y), in_w, m);
+            let helper_h = m_helper.rect.height();
+            let l_helper = m_helper.at(pos2(
+                slash_input.rect.right() + Space::S8.pts(),
+                slash_input.field_rect.center().y - helper_h * 0.5,
+            ));
+            let slash_caret = Rect::from_min_max(
+                pos2(slash_input.caret_x.clamp(slash_input.field_rect.left(), slash_input.field_rect.right()), slash_input.caret_y_range.0),
+                pos2(slash_input.caret_x.clamp(slash_input.field_rect.left(), slash_input.field_rect.right()) + 2.0, slash_input.caret_y_range.1),
+            );
+            let slash_q = extract_slash_query(&d.slash_input.text).map_or("", |(_, q)| q);
+            let in_props = picker::inline::Props::new(
+                slash_caret,
+                slash_q,
+                PICKER_SLASH_ITEMS,
+                overlay_viewport,
+            )
+            .width(268.0)
+            .max_height(210.0);
+            let slash_picker = picker::inline::layout(&d.slash_picker, &in_props, m);
+            y = slash_input.rect.bottom() + Space::S12.pts();
+
+            let st_sh = shape_role(m, TextRole::Mono, Some(Weight::Regular), &d.last_event, width, 1);
+            let status_line = (st_sh, pos2(origin.x, y));
+            y += status_line.0.height();
+
+            (
+                SpecimenLayout::Picker(Box::new(PickerSpecimenLayout {
+                    overlay_viewport,
+                    select_kicker,
+                    model_select,
+                    compact_touch_btn: (p_touch, l_touch),
+                    select_summary,
+                    combo_kicker,
+                    combo_trigger: (p_combo_trig, l_combo_trig),
+                    combo,
+                    inline_kicker,
+                    slash_input,
+                    slash_helper_btn: (p_helper, l_helper),
+                    slash_caret,
+                    slash_picker,
+                    status_line,
+                })),
+                y - origin.y,
+            )
+        }
         _ => {
             let reqs = reduced_built_from(selected);
             let ready = reqs.iter().filter(|id| id.spec().status.is_built()).count();
@@ -2808,11 +4520,359 @@ fn paint_specimen(state: &State, specimen: &SpecimenLayout, cs: &ColorSystem, p:
             }
             status_dots_label.0.paint_at(p, status_dots_label.1, Ink::Tertiary.resolve(cs));
         }
+        SpecimenLayout::TextInput(ti) => {
+            let d = &state.text_input_demo;
+            ti.title_kicker.0.paint_at(p, ti.title_kicker.1, Ink::Tertiary.resolve(cs));
+            text_input::paint(&d.title, &text_input_title_props(), &ti.title_field, cs, p);
+
+            ti.search_kicker.0.paint_at(p, ti.search_kicker.1, Ink::Tertiary.resolve(cs));
+            text_input::paint(&d.search, &text_input_search_props(), &ti.search_field, cs, p);
+
+            ti.states_kicker.0.paint_at(p, ti.states_kicker.1, Ink::Tertiary.resolve(cs));
+            let err_props = text_input_error_props(d.error_field.text.contains('/'));
+            text_input::paint(&d.error_field, &err_props, &ti.error_field, cs, p);
+            text_input::paint(&d.disabled, &text_input_disabled_props(), &ti.disabled_field, cs, p);
+
+            ti.status_line.0.paint_at(p, ti.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::Controls(ctrl) => {
+            let d = &state.controls_demo;
+            ctrl.sw_kicker.0.paint_at(p, ctrl.sw_kicker.1, Ink::Tertiary.resolve(cs));
+            switch::paint(&d.sw_sync, &ctrl.sw_sync.0, &ctrl.sw_sync.1, cs, p);
+            switch::paint(&d.sw_compact, &ctrl.sw_compact.0, &ctrl.sw_compact.1, cs, p);
+            switch::paint(&d.sw_disabled, &ctrl.sw_disabled.0, &ctrl.sw_disabled.1, cs, p);
+
+            ctrl.seg_kicker.0.paint_at(p, ctrl.seg_kicker.1, Ink::Tertiary.resolve(cs));
+            let seg_props = segmented::Props::new(&SEG_LABELS)
+                .icons(&SEG_ICONS)
+                .selected(d.seg_idx)
+                .compact(true);
+            segmented::paint(&d.seg_state, &seg_props, &ctrl.seg, cs, p);
+
+            ctrl.sl_kicker.0.paint_at(p, ctrl.sl_kicker.1, Ink::Tertiary.resolve(cs));
+            let sl_props = slider::Props::new("Reasoning effort", &EFFORT_STEPS)
+                .selected(d.sl_effort)
+                .action(phosphor::LIGHTNING, "Ultrafast", d.sl_ultrafast);
+            slider::paint(&d.sl_state, &sl_props, &ctrl.sl, cs, p);
+
+            ctrl.chips_kicker.0.paint_at(p, ctrl.chips_kicker.1, Ink::Tertiary.resolve(cs));
+            for (idx, cp, cl) in &ctrl.chips {
+                chip::paint(&d.chip_states[*idx], cp, cl, cs, p);
+            }
+            if let Some((rp, rl)) = &ctrl.chip_reset {
+                button::paint(&d.chip_reset_btn, rp, rl, cs, p);
+            }
+
+            ctrl.kc_kicker.0.paint_at(p, ctrl.kc_kicker.1, Ink::Tertiary.resolve(cs));
+            for (i, (kp, kl)) in ctrl.kc_static.iter().enumerate() {
+                keycap::paint(&d.kc_static[i], kp, kl, cs, p);
+            }
+            ctrl.kc_rebind_label.0.paint_at(p, ctrl.kc_rebind_label.1, Ink::Tertiary.resolve(cs));
+            let kc_props = keycap::Props::new(&d.kc_label)
+                .interactive(true)
+                .capturing(d.kc_capturing);
+            keycap::paint(&d.kc_rebind, &kc_props, &ctrl.kc_rebind, cs, p);
+
+            ctrl.status_line.0.paint_at(p, ctrl.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::Callout(co) => {
+            let d = &state.callout_demo;
+            co.callouts_kicker.0.paint_at(p, co.callouts_kicker.1, Ink::Tertiary.resolve(cs));
+            callout::paint(&d.co_tip, &co.co_tip.0, &co.co_tip.1, cs, p);
+            callout::paint(&d.co_warn, &co.co_warn.0, &co.co_warn.1, cs, p);
+            callout::paint(&d.co_danger, &co.co_danger.0, &co.co_danger.1, cs, p);
+
+            co.empty_kicker.0.paint_at(p, co.empty_kicker.1, Ink::Tertiary.resolve(cs));
+            p.rect_filled(co.empty_card, Radii::SURFACE, cs.neutral.subtle);
+            p.rect_stroke(co.empty_card, Radii::SURFACE, hairline(cs), StrokeKind::Inside);
+            empty_state::paint(&d.empty, &co.empty.0, &co.empty.1, cs, p);
+
+            co.toast_kicker.0.paint_at(p, co.toast_kicker.1, Ink::Tertiary.resolve(cs));
+            button::paint(&d.toast_trigger, &co.toast_trigger.0, &co.toast_trigger.1, cs, p);
+            toast::paint(&d.toast, &co.toast.0, &co.toast.1, cs, p);
+
+            co.sheet_kicker.0.paint_at(p, co.sheet_kicker.1, Ink::Tertiary.resolve(cs));
+            let ps_rows = property_sheet_rows();
+            let ps_props = property_sheet::Props::new(&ps_rows);
+            property_sheet::paint(&d.sheet, &ps_props, &co.sheet, cs, p);
+
+            co.status_line.0.paint_at(p, co.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::ScrollView(sv) => {
+            let d = &state.scroll_demo;
+            button::paint(&d.btn_jump_18, &sv.btn_jump_18.0, &sv.btn_jump_18.1, cs, p);
+            button::paint(&d.btn_top, &sv.btn_top.0, &sv.btn_top.1, cs, p);
+            sv.header_meta.0.paint_at(p, sv.header_meta.1, Ink::Tertiary.resolve(cs));
+
+            p.rect_filled(sv.frame_rect, Radii::SURFACE, SurfaceGround::Chrome.fill(cs));
+            scroll::paint_clipped(&sv.scroll, p, |p| {
+                for (i, rect, title_sh, title_pos, tag_sh, tag_pos) in &sv.rows {
+                    if *i > 0 {
+                        p.line_segment(
+                            [pos2(rect.left() + Space::S12.pts(), rect.top()), pos2(rect.right() - Space::S12.pts(), rect.top())],
+                            hairline(cs),
+                        );
+                    }
+                    let is_target = d.highlighted_item == Some(*i);
+                    if is_target {
+                        p.rect_filled(rect.shrink2(vec2(Space::S4.pts(), 2.0)), Radii::CHIP, cs.accent().tint_bg);
+                    }
+                    title_sh.paint_at(
+                        p,
+                        *title_pos,
+                        if is_target { cs.accent().ink } else { Ink::Primary.resolve(cs) },
+                    );
+                    tag_sh.paint_at(p, *tag_pos, Ink::Tertiary.resolve(cs));
+                }
+            });
+            let sc_props = scroll::Props::new(SCROLL_VIEWPORT_H, SCROLL_ITEM_COUNT as f32 * SCROLL_ROW_H);
+            scroll::paint_chrome(&d.scroll, &sc_props, &sv.scroll, SurfaceGround::Chrome, cs, p);
+            p.rect_stroke(sv.frame_rect, Radii::SURFACE, hairline(cs), StrokeKind::Inside);
+        }
+        SpecimenLayout::Overlay(ov) => {
+            let d = &state.overlay_demo;
+            ov.triggers_kicker.0.paint_at(p, ov.triggers_kicker.1, Ink::Tertiary.resolve(cs));
+            button::paint(&d.pop_trigger, &ov.pop_trigger.0, &ov.pop_trigger.1, cs, p);
+            button::paint(&d.dlg_trigger, &ov.dlg_trigger.0, &ov.dlg_trigger.1, cs, p);
+            button::paint(&d.tip_trigger, &ov.tip_trigger.0, &ov.tip_trigger.1, cs, p);
+
+            ov.list_kicker.0.paint_at(p, ov.list_kicker.1, Ink::Tertiary.resolve(cs));
+            paint_card(p, ov.list_card, Radii::SURFACE, SurfaceGround::Elevated.fill(cs), true, cs);
+            let list_props = option_list::Props::new(&[])
+                .width(ov.list.rect.width())
+                .max_height(240.0);
+            option_list::paint(&d.list, &list_props, &ov.list, cs, p);
+
+            ov.status_line.0.paint_at(p, ov.status_line.1, Ink::Tertiary.resolve(cs));
+        }
+        SpecimenLayout::Picker(pk) => {
+            let d = &state.picker_demo;
+            pk.select_kicker.0.paint_at(p, pk.select_kicker.1, Ink::Tertiary.resolve(cs));
+            let trig_props = button::Props::secondary(picker_model_name(d.selected_model))
+                .compact()
+                .trailing_icon(phosphor::CARET_DOWN);
+            let sel_props = picker::select::Props::new(trig_props, &[], pk.overlay_viewport);
+            picker::select::paint_trigger(&d.model_select, &sel_props, &pk.model_select, cs, p);
+            button::paint(&d.compact_touch_btn, &pk.compact_touch_btn.0, &pk.compact_touch_btn.1, cs, p);
+            pk.select_summary.0.paint_at(p, pk.select_summary.1, Ink::Tertiary.resolve(cs));
+
+            pk.combo_kicker.0.paint_at(p, pk.combo_kicker.1, Ink::Tertiary.resolve(cs));
+            button::paint(&d.combo_trigger, &pk.combo_trigger.0, &pk.combo_trigger.1, cs, p);
+
+            pk.inline_kicker.0.paint_at(p, pk.inline_kicker.1, Ink::Tertiary.resolve(cs));
+            let slash_in_props = text_input::Props::new("Type / for commands (e.g. /tab, /call, /plan)…")
+                .leading_icon(phosphor::CHAT)
+                .clearable(true);
+            text_input::paint(&d.slash_input, &slash_in_props, &pk.slash_input, cs, p);
+            button::paint(&d.slash_helper_btn, &pk.slash_helper_btn.0, &pk.slash_helper_btn.1, cs, p);
+
+            pk.status_line.0.paint_at(p, pk.status_line.1, Ink::Tertiary.resolve(cs));
+        }
         SpecimenLayout::Planned { title, rows } => {
             title.0.paint_at(p, title.1, Ink::Primary.resolve(cs));
             for (name, bp, bl, pos) in rows {
                 name.paint_at(p, *pos, Ink::Secondary.resolve(cs));
                 badge::paint(bp, bl, cs, p);
+            }
+        }
+    }
+}
+
+/// Top z-order floating overlay paint pass (runs AFTER `scroll_viewport` clip so
+/// open Popovers, Dialogs, Tooltips, and Pickers never clip or fight scrolling).
+fn paint_specimen_overlay(
+    state: &State,
+    specimen: &SpecimenLayout,
+    cs: &ColorSystem,
+    p: &mut PaintCtx<'_>,
+) {
+    match specimen {
+        SpecimenLayout::Overlay(ov) => {
+            let d = &state.overlay_demo;
+            if let Some(pop_demo) = &ov.popover {
+                let pop_lay = &pop_demo.popover;
+                let pop_props = popover::Props::new(
+                    popover::Anchor::below(ov.pop_trigger.1.rect),
+                    BoxSize::new(pop_lay.content_rect.width(), pop_lay.content_rect.height()),
+                    ov.overlay_viewport,
+                );
+                popover::paint(&d.pop, &pop_props, pop_lay, cs, p, |p| {
+                    pop_demo.title.0.paint_at(p, pop_demo.title.1, Ink::Primary.resolve(cs));
+                    pop_demo.body.0.paint_at(p, pop_demo.body.1, Ink::Secondary.resolve(cs));
+                    button::paint(&d.pop_close_btn, &pop_demo.close_btn.0, &pop_demo.close_btn.1, cs, p);
+                });
+            }
+            if let Some(tip_lay) = &ov.tooltip {
+                let tip_props = overlay_tooltip_props(ov.tip_trigger.1.rect, ov.overlay_viewport);
+                tooltip::paint(&d.tip, &tip_props, tip_lay, cs, p);
+            }
+            if let Some(dlg_lay) = &ov.dialog {
+                let dlg_props = overlay_dialog_props(ov.overlay_viewport);
+                dialog::paint(&d.dlg, &dlg_props, dlg_lay, cs, p);
+            }
+        }
+        SpecimenLayout::Picker(pk) => {
+            let d = &state.picker_demo;
+            let root_items = picker_model_items(d.selected_model);
+            let sub_items = picker_submenu_items(d.selected_model);
+            let sl_props = slider::Props::new("Reasoning effort", &EFFORT_STEPS)
+                .selected(d.effort)
+                .action(phosphor::LIGHTNING, "Ultrafast", d.ultrafast);
+            let trig_props = button::Props::secondary(picker_model_name(d.selected_model))
+                .compact()
+                .trailing_icon(phosphor::CARET_DOWN);
+            let sel_props = picker::select::Props::new(trig_props, &root_items, pk.overlay_viewport)
+                .slider(sl_props)
+                .submenu(picker::select::Submenu::new(99, "Models", &sub_items).width(196.0))
+                .menu_width(268.0)
+                .compact_touch(d.compact_touch);
+            picker::select::paint_overlay(&d.model_select, &sel_props, &pk.model_select, cs, p);
+
+            if let Some(cb_lay) = &pk.combo {
+                let cb_props = picker::combobox::Props::new(
+                    popover::Anchor::below(pk.combo_trigger.1.rect),
+                    "Filter folders & commands…",
+                    PICKER_COMBO_ITEMS,
+                    pk.overlay_viewport,
+                )
+                .width(310.0)
+                .max_list_height(210.0);
+                picker::combobox::paint(&d.combo, &cb_props, cb_lay, cs, p);
+            }
+
+            if let Some(in_lay) = &pk.slash_picker {
+                let slash_q = extract_slash_query(&d.slash_input.text).map_or("", |(_, q)| q);
+                let in_props = picker::inline::Props::new(
+                    pk.slash_caret,
+                    slash_q,
+                    PICKER_SLASH_ITEMS,
+                    pk.overlay_viewport,
+                )
+                .width(268.0)
+                .max_height(210.0);
+                picker::inline::paint(&d.slash_picker, &in_props, in_lay, cs, p);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{LayerId, Order, Rect, pos2, vec2};
+    use workspace_rs::theme::palette_v2::Mode;
+
+    use super::*;
+    use lb_ui::tokens::{Contrast, ThemeSeed};
+
+    fn test_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        workspace_rs::register_fonts(&mut fonts);
+        lb_ui::tokens::register_icon_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        let _fs = workspace_rs::register_font_system(&ctx);
+        ctx.begin_pass(egui::RawInput::default());
+        ctx.end_pass().textures_delta.clear();
+        ctx
+    }
+
+    #[test]
+    fn all_six_new_unreviewed_specimens_layout_and_paint_across_all_modes() {
+        let ctx = test_ctx();
+        let panel = Rect::from_min_size(pos2(880.0, 64.0), vec2(468.0, 760.0));
+        let targets = [
+            ComponentId::TextInput,
+            ComponentId::Controls,
+            ComponentId::Callout,
+            ComponentId::ScrollView,
+            ComponentId::Overlay,
+            ComponentId::Picker,
+        ];
+
+        for id in targets {
+            assert_eq!(id.spec().status, ComponentStatus::Unreviewed, "{id:?} must stay Unreviewed");
+            let mut st = State::default();
+            // Exercise open floating overlays on Overlay & Picker too.
+            if id == ComponentId::Overlay {
+                st.overlay_demo.pop.open_instant();
+            } else if id == ComponentId::Picker {
+                st.picker_demo.model_select.open(1.0);
+                st.picker_demo.model_select.popover.open_instant();
+            }
+
+            for mode in [Mode::Dark, Mode::Light] {
+                for contrast in [Contrast::Standard, Contrast::High] {
+                    let cs = ColorSystem::derive_with_contrast(ThemeSeed::mnemonic(), mode, contrast);
+                    let m = MeasureCtx::new(&ctx, 1.5);
+                    let lay = layout(&st, id, panel, &m);
+                    let painter = ctx.layer_painter(LayerId::new(
+                        Order::Foreground,
+                        egui::Id::unique(("dossier_smoke", id as u8, mode as u8, contrast as u8)),
+                    ));
+                    let mut p = PaintCtx::new(painter, 1.5);
+                    paint(&st, id, &lay, &cs, &mut p);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_six_new_unreviewed_specimens_headless_gpu_smoke() {
+        use lb_ui::host::headless::HeadlessHost;
+
+        let mut host = HeadlessHost::new(4);
+        let size = vec2(1380.0, 860.0);
+        let ppp = 1.0;
+        let dump_dir = std::env::var_os("LBUI_DUMP_SPECIMENS").map(std::path::PathBuf::from);
+        let targets = [
+            ("text_input", ComponentId::TextInput),
+            ("controls", ComponentId::Controls),
+            ("callout", ComponentId::Callout),
+            ("scroll_view", ComponentId::ScrollView),
+            ("overlay", ComponentId::Overlay),
+            ("picker", ComponentId::Picker),
+        ];
+
+        for (slug, id) in targets {
+            for (tag, mode, contrast) in [
+                ("dark", Mode::Dark, Contrast::Standard),
+                ("light", Mode::Light, Contrast::Standard),
+                ("hc_dark", Mode::Dark, Contrast::High),
+            ] {
+                let mut app = crate::app::BrandGuideApp::default();
+                app.selected = Some(id);
+                app.mode = mode;
+                app.contrast = contrast;
+                app.rebuild_colors();
+                if id == ComponentId::Picker && tag == "dark" {
+                    app.index.picker_demo.model_select.open(0.05);
+                    app.index.picker_demo.model_select.popover.open_instant();
+                } else if id == ComponentId::Overlay && tag == "dark" {
+                    app.index.overlay_demo.pop.open_instant();
+                }
+                let mut last_layout: Option<crate::app::Layout> = None;
+                let _ = host.render_frame(
+                    &mut app,
+                    &mut last_layout,
+                    &FrameInput::idle(0.05, 0.016, size),
+                    size,
+                    ppp,
+                );
+                let frame = host.render_frame(
+                    &mut app,
+                    &mut last_layout,
+                    &FrameInput::idle(0.15, 0.016, size),
+                    size,
+                    ppp,
+                );
+                assert_eq!(frame.size_px, [1380, 860]);
+                if let Some(dir) = &dump_dir {
+                    let _ = std::fs::create_dir_all(dir);
+                    frame
+                        .save_png(&dir.join(format!("{slug}_{tag}.png")))
+                        .expect("save specimen smoke png");
+                }
             }
         }
     }
