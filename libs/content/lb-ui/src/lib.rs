@@ -17,6 +17,7 @@
 //! - [`host`]: Windowed (winit+wgpu) and headless (offscreen PNG / 60fps
 //!   scripted recording) runners.
 
+pub mod controls;
 pub mod core;
 pub mod host;
 pub mod primitives;
