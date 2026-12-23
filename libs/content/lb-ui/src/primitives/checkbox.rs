@@ -27,7 +27,7 @@ use workspace_rs::theme::palette_v2::Mode;
 use crate::core::{FrameEffects, FrameInput, MeasureCtx, PaintCtx, Size as BoxSize};
 use crate::primitives::interact::Interact;
 use crate::tokens::{
-    ColorSystem, Contrast, ShapedText, Space, TextRole, lerp_color, paint_focus_halo, shape_role,
+    ColorSystem, Contrast, ShapedText, Space, TextRole, paint_focus_halo, shape_role,
 };
 
 /// Visual checkbox square size (`16×16pt`, locked to the 4pt grid and editor task boxes).
@@ -45,8 +45,6 @@ pub const POP_SECS: f32 = 0.22;
 pub const FILL_SECS: f32 = 0.14;
 /// Delay after fill start before the checkmark/dash begins drawing in (`40ms`).
 pub const CHECK_DELAY_SECS: f32 = 0.04;
-/// Opacity multiplier for the faint ghost checkmark preview on unchecked hover.
-pub const GHOST_ALPHA: f32 = 0.35;
 /// Box scale factor while pointer is pressed down.
 pub const PRESS_SCALE: f32 = 0.90;
 
@@ -540,9 +538,8 @@ pub struct Palette {
     pub label: Color32,
 }
 
-/// Resolve every checkbox color token strictly from pre-baked [`ColorSystem`]
-/// roles (zero ad-hoc color mixing; `lerp_color` eases only between adjacent
-/// palette steps along `hover_e` / `press_e`).
+/// Resolve every checkbox color token directly from pre-baked [`ColorSystem`]
+/// roles — zero runtime `lerp_color` mixing and zero partial-opacity stacking.
 pub fn resolve_palette(props: &Props<'_>, cs: &ColorSystem, hover_e: f32, press_e: f32) -> Palette {
     let hc = cs.contrast == Contrast::High;
 
@@ -561,15 +558,21 @@ pub fn resolve_palette(props: &Props<'_>, cs: &ColorSystem, hover_e: f32, press_
     }
 
     let acc = cs.accent();
-    let hover_border = if hc { acc.ink } else { acc.solid };
-    let unchecked_fill = if hover_e > 0.001 {
-        cs.neutral.fill.gamma_multiply(hover_e)
+    let hovered = hover_e >= 0.5;
+    let pressed = press_e >= 0.5;
+    let unchecked_fill = if hovered { acc.tint_fill } else { Color32::TRANSPARENT };
+    let unchecked_border = if hovered {
+        if hc { acc.ink } else { acc.solid }
     } else {
-        Color32::TRANSPARENT
+        cs.neutral.border_strong
     };
-    let unchecked_border = lerp_color(cs.neutral.border_strong, hover_border, hover_e);
-    let checked_fill =
-        lerp_color(lerp_color(acc.solid, acc.solid_hover, hover_e), acc.solid_active, press_e);
+    let checked_fill = if pressed {
+        acc.solid_active
+    } else if hovered {
+        acc.solid_hover
+    } else {
+        acc.solid
+    };
     let checked_border = (hc && cs.mode == Mode::Light).then_some(acc.border_strong);
 
     Palette {
@@ -578,7 +581,7 @@ pub fn resolve_palette(props: &Props<'_>, cs: &ColorSystem, hover_e: f32, press_
         checked_fill,
         checked_border,
         mark: acc.on_solid,
-        ghost_mark: acc.ink,
+        ghost_mark: acc.border_strong,
         label: cs.neutral.text_primary,
     }
 }
@@ -639,29 +642,18 @@ pub fn paint(
         } else {
             &CHECK_POLYLINE
         };
-        // Blend opaquely against `checked_fill` rather than using partial alpha so
-        // egui's 2-segment `Shape::line` never double-blends at the checkmark elbow.
-        let mark_color = lerp_color(palette.checked_fill, palette.mark, look.fill);
         paint_mark(
             p,
             box_rect,
             mark_pts,
             look.draw,
             look.check_scale,
-            mark_color,
+            palette.mark,
         );
     }
 
-    if !props.disabled && !props.state.is_on() && hover_e > 0.01 && look.fill < 0.99 {
-        // Resolve an opaque color against the hovered box fill instead of using partial
-        // opacity so the 2-segment checkmark never stacks darker at its bottom corner.
-        let interior = lerp_color(cs.neutral.subtle, cs.neutral.fill, hover_e);
-        let ghost = lerp_color(
-            interior,
-            palette.ghost_mark,
-            GHOST_ALPHA * hover_e * (1.0 - look.fill),
-        );
-        paint_mark(p, box_rect, &CHECK_POLYLINE, 1.0, 1.0, ghost);
+    if !props.disabled && !props.state.is_on() && hover_e >= 0.5 && look.fill < 0.05 {
+        paint_mark(p, box_rect, &CHECK_POLYLINE, 1.0, 1.0, palette.ghost_mark);
     }
 
     if state.show_focus_ring {
