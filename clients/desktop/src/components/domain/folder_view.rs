@@ -2187,6 +2187,21 @@ impl F32SatSub for f32 {
     }
 }
 
+/// Compute fitted lightbox stage size preserving aspect ratio without upscaling
+/// small images past their native logical pixel dimensions.
+fn lightbox_fit_size(img_dims: Option<egui::Vec2>, avail_w: f32, avail_h: f32) -> (f32, f32) {
+    let avail_w = avail_w.max(120.0);
+    let avail_h = avail_h.max(120.0);
+    if let Some(d) = img_dims.filter(|d| d.x > 0.0 && d.y > 0.0) {
+        let scale = (avail_w / d.x).min(avail_h / d.y).min(1.0);
+        (d.x * scale, d.y * scale)
+    } else if avail_w / avail_h > GALLERY_FALLBACK_ASPECT {
+        (avail_h * GALLERY_FALLBACK_ASPECT, avail_h)
+    } else {
+        (avail_w, avail_w / GALLERY_FALLBACK_ASPECT)
+    }
+}
+
 /// Calm full-window Quick-Look Lightbox for raster images in the current folder.
 fn paint_media_lightbox(
     app: &mut ShellApp, ctx: &egui::Context, ds: &DesktopDs, images: &[FolderEntry],
@@ -2273,18 +2288,8 @@ fn paint_media_lightbox(
                 pos2(full_r.right() - side_pad, full_r.bottom() - bot_bar_h - 10.0),
             );
 
-            // Compute fitted image rect preserving aspect ratio.
-            let aspect = img_dims
-                .filter(|d| d.x > 0.0 && d.y > 0.0)
-                .map(|d| d.x / d.y)
-                .unwrap_or(GALLERY_FALLBACK_ASPECT);
-            let avail_w = stage_r.width().max(120.0);
-            let avail_h = stage_r.height().max(120.0);
-            let (fit_w, fit_h) = if avail_w / avail_h > aspect {
-                (avail_h * aspect, avail_h)
-            } else {
-                (avail_w, avail_w / aspect)
-            };
+            // Compute fitted image rect preserving aspect ratio without upscaling tiny images.
+            let (fit_w, fit_h) = lightbox_fit_size(img_dims, stage_r.width(), stage_r.height());
             let img_rect = Rect::from_center_size(stage_r.center(), vec2(fit_w, fit_h));
 
             match img_state {
@@ -2410,7 +2415,13 @@ fn paint_media_lightbox(
                 open_tab = true;
             }
 
-            let left_max_w = (open_r.left() - top_r.left() - 36.0).max(80.0);
+            let top_left_x = top_r.left()
+                + if cfg!(target_os = "macos") {
+                    crate::shell::titlebar::TOGGLE_X
+                } else {
+                    20.0
+                };
+            let left_max_w = (open_r.left() - top_left_x - 16.0).max(80.0);
             let counter = format!("{} / {}", cur_idx + 1, images.len());
             let meta_line = match img_dims {
                 Some(d) if d.x > 0.0 && d.y > 0.0 => {
@@ -2434,7 +2445,7 @@ fn paint_media_lightbox(
                 ui.painter(),
                 fn_sh,
                 fn_m,
-                top_r.left() + 20.0,
+                top_left_x,
                 top_r.top() + 11.0 + fn_m.first_baseline_offset,
             );
             let (mt_sh, mt_m) = prepare_custom(
@@ -2453,7 +2464,7 @@ fn paint_media_lightbox(
                 ui.painter(),
                 mt_sh,
                 mt_m,
-                top_r.left() + 20.0,
+                top_left_x,
                 top_r.top() + 31.0 + mt_m.first_baseline_offset,
             );
 
@@ -3163,7 +3174,7 @@ fn paint_card_grid(
         };
         if painted_live && !is_visual_media {
             let fade_r = Rect::from_min_max(
-                pos2(vp_r.left() + 1.0, (vp_r.bottom() - 28.0).max(vp_r.top())),
+                pos2(vp_r.left() + 1.0, (vp_r.bottom() - 38.0).max(vp_r.top())),
                 pos2(vp_r.right() - 1.0, vp_r.bottom()),
             );
             paint_bottom_fade(ui.painter(), fade_r, vp_bg);
@@ -7083,6 +7094,8 @@ fn paint_bottom_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
+    let tail_h = 8.0_f32.min(rect.height() * 0.25);
+    let fade_bottom = (rect.bottom() - tail_h).max(rect.top());
     let clear = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
     let mut mesh = Mesh::default();
     let v = |pos: egui::Pos2, color: Color32| egui::epaint::Vertex {
@@ -7092,10 +7105,17 @@ fn paint_bottom_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
     };
     mesh.vertices.push(v(rect.left_top(), clear));
     mesh.vertices.push(v(rect.right_top(), clear));
-    mesh.vertices.push(v(rect.right_bottom(), bg));
-    mesh.vertices.push(v(rect.left_bottom(), bg));
+    mesh.vertices.push(v(pos2(rect.right(), fade_bottom), bg));
+    mesh.vertices.push(v(pos2(rect.left(), fade_bottom), bg));
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(Shape::mesh(mesh));
+    if tail_h > 0.0 {
+        painter.rect_filled(
+            Rect::from_min_max(pos2(rect.left(), fade_bottom), rect.max),
+            0.0,
+            bg,
+        );
+    }
 }
 
 /// Mask the top-left and top-right corners of a full-bleed card preview viewport so
@@ -8488,5 +8508,16 @@ mod tests {
         assert_eq!(cycle_lightbox_index(4, 3, 1), Some(0));
         assert_eq!(cycle_lightbox_index(4, 1, 1), Some(2));
         assert_eq!(cycle_lightbox_index(4, 2, -1), Some(1));
+    }
+
+    #[test]
+    fn lightbox_fit_size_downscales_large_photos_and_never_upscales_small_images() {
+        // Large 16:9 photo downscales cleanly to stage width
+        let (w, h) = lightbox_fit_size(Some(vec2(1920.0, 1080.0)), 1000.0, 700.0);
+        assert!((w - 1000.0).abs() < 0.5 && (h - 562.5).abs() < 0.5, "got {w}x{h}");
+
+        // Small icon stays at 1:1 logical pixels rather than blowing up blurry
+        let (sw, sh) = lightbox_fit_size(Some(vec2(128.0, 128.0)), 1000.0, 700.0);
+        assert!((sw - 128.0).abs() < 0.5 && (sh - 128.0).abs() < 0.5, "got {sw}x{sh}");
     }
 }

@@ -1713,6 +1713,18 @@ fn build_stat_cells(meta: &ObjectMeta, stats: Option<&InfoStats>) -> (Vec<StatCe
     }
 }
 
+/// Resolve a tonal surface fill for the Info Popover stat bar that always steps
+/// cleanly off the popover's `card_fill` in both Light (`subtle_bg` on `app_bg`)
+/// and Dark (`ui_bg` on `subtle_bg`) modes.
+fn popover_stat_bar_fill(ds: &DesktopDs) -> Color32 {
+    let card_fill = ds.el().surface.card_fill(&ds.cs);
+    if card_fill == ds.cs.neutral.subtle_bg() {
+        ds.cs.neutral.ui_bg()
+    } else {
+        ds.cs.neutral.subtle_bg()
+    }
+}
+
 fn paint_popover_stat_bar(
     ui: &mut Ui, ds: &DesktopDs, meta: &ObjectMeta, id: Uuid, stats: Option<&InfoStats>,
     inner_w: f32,
@@ -1723,7 +1735,7 @@ fn paint_popover_stat_bar(
     let corners = CornerRadius::same(8);
 
     ui.painter()
-        .rect_filled(rect, corners, ds.cs.neutral.subtle_bg());
+        .rect_filled(rect, corners, popover_stat_bar_fill(ds));
     if ds.cs.contrast == ds::kit::color::Contrast::High {
         ui.painter().rect_stroke(
             rect,
@@ -3341,5 +3353,24 @@ mod tests {
             fitted.ends_with("/src") && fitted.contains('…'),
             "narrow local path must start/middle-elide while keeping leaf folder, got {fitted:?}"
         );
+    }
+
+    #[test]
+    fn popover_stat_bar_fill_steps_off_card_fill_in_light_dark_and_high_contrast() {
+        use crate::components::kit::color::{ColorSystem, Contrast, ThemeSeed};
+        use workspace_rs::theme::palette_v2::Mode;
+
+        for (mode, mode_name) in [(Mode::Dark, "Dark"), (Mode::Light, "Light")] {
+            for contrast in [Contrast::Standard, Contrast::High] {
+                let cs = ColorSystem::derive_with_contrast(ThemeSeed::mnemonic(), mode, contrast);
+                let ds = DesktopDs::from_color_system(cs);
+                let card = ds.el().surface.card_fill(&ds.cs);
+                let stat = popover_stat_bar_fill(&ds);
+                assert_ne!(
+                    stat, card,
+                    "stat bar tonal plate must contrast with popover card_fill in {mode_name}/{contrast:?}"
+                );
+            }
+        }
     }
 }

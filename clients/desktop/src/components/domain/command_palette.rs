@@ -23,7 +23,7 @@ use crate::shell::commands::{CommandId, CommandScopeStack, KeyChord, Keymap, Ran
 const PALETTE_W: f32 = 468.0;
 const ANCHORED_W: f32 = 296.0;
 const PALETTE_MAX_LIST_H: f32 = 300.0;
-const ANCHORED_MAX_LIST_H: f32 = 340.0;
+const ANCHORED_MAX_LIST_H: f32 = 362.0;
 const ROW_H: f32 = 32.0;
 const ROW_GAP: f32 = 2.0;
 const GROUP_HEADER_H: f32 = 24.0;
