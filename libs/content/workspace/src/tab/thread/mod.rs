@@ -140,6 +140,9 @@ pub struct Thread {
     following: bool,
     /// Last vertical scroll offset, used to detect upward scrolls.
     last_scroll_offset: f32,
+    /// Monotonic counter incremented when thread link/artifact bindings rebuild so
+    /// [`ImageEmbedResolver::seq`] invalidates cached embed layouts.
+    embed_gen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -190,19 +193,26 @@ impl PromptBox {
                 return *width;
             }
         }
+        if !max.is_finite() || max <= 0.0 {
+            return 0.0;
+        }
         let rows = self.height(md, max);
         let (mut short, mut fits) = (0.0f32, max);
-        while fits - short > 1.0 {
-            let mid = ((short + fits) / 2.0).floor();
+        for _ in 0..24 {
+            if fits - short <= 0.5 {
+                break;
+            }
+            let mid = (short + fits) * 0.5;
             if self.height(md, mid) > rows {
                 short = mid;
             } else {
                 fits = mid;
             }
         }
-        let _ = self.edit.measure_height(fits);
-        self.fit = Some((md.to_string(), max_bits, dark_mode, fits));
-        fits
+        let fitted = fits.ceil().min(max);
+        let _ = self.edit.measure_height(fitted);
+        self.fit = Some((md.to_string(), max_bits, dark_mode, fitted));
+        fitted
     }
 
     #[cfg(test)]
@@ -448,23 +458,29 @@ struct ArtifactImportSummary {
     failed: usize,
 }
 
+struct ArtifactScanResult {
+    candidates: Vec<lb_thread::ArtifactCandidate>,
+    conflicts: HashSet<PathBuf>,
+}
+
 struct ArtifactModal {
     state: ArtifactModalState,
 }
 
 enum ArtifactModalState {
-    Scanning(Receiver<Vec<lb_thread::ArtifactCandidate>>),
-    Ready { items: Vec<(lb_thread::ArtifactCandidate, bool)> },
+    Scanning(Receiver<ArtifactScanResult>),
+    Ready { items: Vec<(lb_thread::ArtifactCandidate, bool)>, conflicts: HashSet<PathBuf> },
     Importing(Receiver<Result<ArtifactImportSummary, String>>),
 }
 
 fn wire(
     renderer: &mut MdRender, files: &Arc<RwLock<FileCache>>, images: &ImageCache, id: Uuid,
-    cap: f32, link_resolver: Box<dyn LinkResolver>,
+    cap: f32, link_resolver: ThreadLinkResolver, embed_gen: u64,
 ) {
     renderer.files = Arc::clone(files);
-    renderer.link_resolver = link_resolver;
-    renderer.embeds = Box::new(ImageEmbedResolver::new(images.clone(), id));
+    renderer.link_resolver = Box::new(link_resolver.clone());
+    renderer.embeds =
+        Box::new(ImageEmbedResolver::new(images.clone(), id).with_thread_links(link_resolver, embed_gen));
     renderer.image_cap = Some(cap);
 }
 
@@ -488,14 +504,14 @@ impl Thread {
 
         let mut composer = MdEdit::empty(res.ctx.clone());
         composer.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
-        let composer_resolver = Box::new(ThreadLinkResolver::from_buffer(
+        let composer_resolver = ThreadLinkResolver::from_buffer(
             Arc::clone(&res.files),
             id,
             &buffer,
             &me,
             &device,
             None,
-        ));
+        );
         wire(
             &mut composer.renderer,
             &res.files,
@@ -503,6 +519,7 @@ impl Thread {
             id,
             COMPOSER_IMAGE,
             composer_resolver,
+            0,
         );
         composer.file_id = id;
 
@@ -609,6 +626,7 @@ impl Thread {
             forked_from: None,
             following: true,
             last_scroll_offset: 0.0,
+            embed_gen: 0,
         };
         thread.forked_from = thread.buffer.fork().map(|fork| {
             let name = res.files.read().ok().and_then(|files| {
@@ -642,7 +660,13 @@ impl Thread {
     }
 
     fn rebuild(&mut self) {
-        self.composer.renderer.link_resolver = Box::new(self.thread_link_resolver(None));
+        self.embed_gen = self.embed_gen.wrapping_add(1);
+        let composer_resolver = self.thread_link_resolver(None);
+        self.composer.renderer.link_resolver = Box::new(composer_resolver.clone());
+        self.composer.renderer.embeds = Box::new(
+            ImageEmbedResolver::new(self.images.clone(), self.id)
+                .with_thread_links(composer_resolver, self.embed_gen),
+        );
         let mut rows: HashMap<Uuid, Row> = self.rows.drain(..).map(|r| (r.view.id, r)).collect();
         for view in render::turns(&self.buffer) {
             let turn_id = view.id;
@@ -651,9 +675,21 @@ impl Thread {
                 Some(mut row) => {
                     row.view = view;
                     row.prompt.edit.renderer.link_resolver = Box::new(resolver.clone());
+                    row.prompt.edit.renderer.embeds = Box::new(
+                        ImageEmbedResolver::new(self.images.clone(), self.id)
+                            .with_thread_links(resolver.clone(), self.embed_gen),
+                    );
                     row.answer.renderer.link_resolver = Box::new(resolver.clone());
+                    row.answer.renderer.embeds = Box::new(
+                        ImageEmbedResolver::new(self.images.clone(), self.id)
+                            .with_thread_links(resolver.clone(), self.embed_gen),
+                    );
                     for shot in row.shots.values_mut() {
                         shot.renderer.link_resolver = Box::new(resolver.clone());
+                        shot.renderer.embeds = Box::new(
+                            ImageEmbedResolver::new(self.images.clone(), self.id)
+                                .with_thread_links(resolver.clone(), self.embed_gen),
+                        );
                     }
                     row
                 }
@@ -670,9 +706,13 @@ impl Thread {
             self.rows.push(row);
         }
         if let Some(turn) = self.editing.as_ref().map(|edit| edit.turn) {
-            let resolver = Box::new(self.thread_link_resolver(Some(turn)));
+            let resolver = self.thread_link_resolver(Some(turn));
             if let Some(edit) = &mut self.editing {
-                edit.field.renderer.link_resolver = resolver;
+                edit.field.renderer.link_resolver = Box::new(resolver.clone());
+                edit.field.renderer.embeds = Box::new(
+                    ImageEmbedResolver::new(self.images.clone(), self.id)
+                        .with_thread_links(resolver, self.embed_gen),
+                );
             }
         }
         self.tasks = render::tasks(&self.buffer);
@@ -752,8 +792,16 @@ impl Thread {
 
     fn label(&self, image: f32, turn: Option<Uuid>) -> MdLabel {
         let mut label = MdLabel::new(self.ctx.clone());
-        let resolver = Box::new(self.thread_link_resolver(turn));
-        wire(&mut label.renderer, &self.files, &self.images, self.id, image, resolver);
+        let resolver = self.thread_link_resolver(turn);
+        wire(
+            &mut label.renderer,
+            &self.files,
+            &self.images,
+            self.id,
+            image,
+            resolver,
+            self.embed_gen,
+        );
         label
     }
 
@@ -761,8 +809,16 @@ impl Thread {
         let mut reader = MdEdit::empty(self.ctx.clone());
         reader.renderer.readonly = true;
         reader.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
-        let resolver = Box::new(self.thread_link_resolver(turn));
-        wire(&mut reader.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE, resolver);
+        let resolver = self.thread_link_resolver(turn);
+        wire(
+            &mut reader.renderer,
+            &self.files,
+            &self.images,
+            self.id,
+            PROMPT_IMAGE,
+            resolver,
+            self.embed_gen,
+        );
         reader.file_id = self.id;
         reader
     }
@@ -770,8 +826,16 @@ impl Thread {
     fn reader(&self, turn: Option<Uuid>) -> MdEdit {
         let mut reader = MdEdit::empty(self.ctx.clone());
         reader.renderer.readonly = true;
-        let resolver = Box::new(self.thread_link_resolver(turn));
-        wire(&mut reader.renderer, &self.files, &self.images, self.id, ANSWER_IMAGE, resolver);
+        let resolver = self.thread_link_resolver(turn);
+        wire(
+            &mut reader.renderer,
+            &self.files,
+            &self.images,
+            self.id,
+            ANSWER_IMAGE,
+            resolver,
+            self.embed_gen,
+        );
         reader.file_id = self.id;
         reader
     }
@@ -905,8 +969,16 @@ impl Thread {
         let mut field = MdEdit::empty(self.ctx.clone());
         field.renderer.layout.row_height = COMPOSER_TEXT_SIZE;
         field.renderer.spell_check = self.composer.renderer.spell_check;
-        let resolver = Box::new(self.thread_link_resolver(Some(turn)));
-        wire(&mut field.renderer, &self.files, &self.images, self.id, PROMPT_IMAGE, resolver);
+        let resolver = self.thread_link_resolver(Some(turn));
+        wire(
+            &mut field.renderer,
+            &self.files,
+            &self.images,
+            self.id,
+            PROMPT_IMAGE,
+            resolver,
+            self.embed_gen,
+        );
         field.file_id = self.id;
         field.set_text(&row.view.prompt);
         let end = field.renderer.buffer.current.segs.last_cursor_position();
@@ -1605,8 +1677,12 @@ impl Thread {
     fn open_artifact_modal(&mut self) {
         let buffer = self.buffer.clone();
         let cwd = self.dir();
-        let rx =
-            spawn(&self.ctx, move || lb_thread::scan_thread_artifacts(&buffer, cwd.as_deref()));
+        let lb = self.core.clone();
+        let rx = spawn(&self.ctx, move || {
+            let candidates = lb_thread::scan_thread_artifacts(&buffer, cwd.as_deref());
+            let conflicts = detect_vault_artifact_conflicts(&buffer, &lb, &candidates);
+            ArtifactScanResult { candidates, conflicts }
+        });
         self.artifact_modal = Some(ArtifactModal { state: ArtifactModalState::Scanning(rx) });
     }
 
@@ -1652,7 +1728,7 @@ impl Thread {
         let Some(modal) = &mut self.artifact_modal else { return };
         match &mut modal.state {
             ArtifactModalState::Scanning(rx) => match rx.try_recv() {
-                Ok(candidates) => {
+                Ok(ArtifactScanResult { candidates, conflicts }) => {
                     let items = candidates
                         .into_iter()
                         .map(|c| {
@@ -1660,7 +1736,7 @@ impl Thread {
                             (c, recommended)
                         })
                         .collect();
-                    modal.state = ArtifactModalState::Ready { items };
+                    modal.state = ArtifactModalState::Ready { items, conflicts };
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.artifact_modal = None;
@@ -2163,6 +2239,45 @@ enum Host {
         by: String,
         device: String,
     },
+}
+
+fn detect_vault_artifact_conflicts(
+    buffer: &Buffer, lb: &lb_rs::blocking::Lb, candidates: &[lb_thread::ArtifactCandidate],
+) -> HashSet<PathBuf> {
+    let mut conflicts = HashSet::new();
+    let active_turns: HashSet<Uuid> = buffer.turns().into_iter().map(|t| t.id).collect();
+    let active_artifacts: Vec<_> = buffer
+        .artifacts()
+        .into_iter()
+        .filter(|art| art.turn.is_none_or(|t| active_turns.contains(&t)))
+        .collect();
+    if active_artifacts.is_empty() {
+        return conflicts;
+    }
+    let norm = |s: &str| s.replace('\\', "/");
+    let mut vault_sha_cache: HashMap<Uuid, Option<String>> = HashMap::new();
+    for candidate in candidates {
+        if !candidate.already_imported || !candidate.updated_since_import {
+            continue;
+        }
+        let local_norm = norm(&candidate.local_path.to_string_lossy());
+        let rel_norm = candidate.rel_path.as_deref().map(norm);
+        let latest = active_artifacts.iter().rev().find(|art| {
+            norm(art.path) == local_norm
+                || rel_norm
+                    .as_deref()
+                    .is_some_and(|rel| art.rel_path.map(norm).as_deref() == Some(rel))
+        });
+        let Some(art) = latest else { continue };
+        let Some(recorded_sha) = art.sha256 else { continue };
+        let current_sha = vault_sha_cache
+            .entry(art.file_id)
+            .or_insert_with(|| lb.read_document(art.file_id).ok().map(|b| lb_thread::sha256_hex(&b)));
+        if current_sha.as_deref().is_some_and(|sha| sha != recorded_sha) {
+            conflicts.insert(candidate.local_path.clone());
+        }
+    }
+    conflicts
 }
 
 fn scratch_dir_path() -> Option<PathBuf> {

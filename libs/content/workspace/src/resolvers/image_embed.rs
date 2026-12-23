@@ -6,7 +6,7 @@ use epaint::RectShape;
 use lb_rs::Uuid;
 
 use crate::file_cache::{FilesExt as _, Reach, web_link};
-use crate::resolvers::EmbedResolver;
+use crate::resolvers::{EmbedResolver, LinkResolver, ResolvedLink, ThreadLinkResolver};
 use crate::style::TypeRole;
 use crate::style::chrome::phosphor;
 use crate::theme::palette_v2::ThemeExt as _;
@@ -27,13 +27,28 @@ pub fn wiki_embed_title(url: &str) -> Option<&str> {
 pub struct ImageEmbedResolver {
     images: ImageCache,
     file_id: Uuid,
+    thread_links: Option<ThreadLinkResolver>,
+    generation: u64,
     /// An image shown since the last ask was still loading.
     pending: std::cell::Cell<bool>,
 }
 
 impl ImageEmbedResolver {
     pub fn new(images: ImageCache, file_id: Uuid) -> Self {
-        Self { images, file_id, pending: Default::default() }
+        Self { images, file_id, thread_links: None, generation: 0, pending: Default::default() }
+    }
+
+    /// Wires a thread-aware link resolver so inline embeds resolve `Body::Artifact` bindings and
+    /// `file:///lockbook/...` vault URLs before falling back to standard vault-relative links.
+    pub fn with_thread_links(mut self, resolver: ThreadLinkResolver, generation: u64) -> Self {
+        self.thread_links = Some(resolver);
+        self.generation = generation;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn locate_key(&self, url: &str) -> Option<(ImageKey, bool)> {
+        self.locate(url)
     }
 }
 
@@ -44,18 +59,42 @@ impl ImageEmbedResolver {
     /// like a yellow link; or a web image while the reader hasn't let the
     /// app contact linked sites. None for one naming nothing: a red image.
     fn locate(&self, url: &str) -> Option<(ImageKey, bool)> {
-        let files = self.images.files();
-        let files = files.read().unwrap();
         let (key, reach) = match wiki_embed_title(url) {
             Some(title) => {
+                let files = self.images.files();
+                let files = files.read().unwrap();
                 let (id, reach) = files.locate_wikilink(title, self.file_id)?;
                 (ImageKey::File(id), reach)
             }
-            None => match files.locate_link(url, self.file_id) {
-                Some((id, reach)) => (ImageKey::File(id), reach),
-                None if web_link(url) => (ImageKey::Web(url.into()), Reach::Scope),
-                None => return None,
-            },
+            None => {
+                if let Some(thread_links) = &self.thread_links {
+                    if let Some(ResolvedLink::File(id)) = thread_links.resolve_link(url) {
+                        let files = self.images.files();
+                        let files = files.read().unwrap();
+                        let reach = match files.locate_link(url, self.file_id) {
+                            Some((located, reach)) if located == id => reach,
+                            _ => Reach::Scope,
+                        };
+                        (ImageKey::File(id), reach)
+                    } else {
+                        let files = self.images.files();
+                        let files = files.read().unwrap();
+                        match files.locate_link(url, self.file_id) {
+                            Some((id, reach)) => (ImageKey::File(id), reach),
+                            None if web_link(url) => (ImageKey::Web(url.into()), Reach::Scope),
+                            None => return None,
+                        }
+                    }
+                } else {
+                    let files = self.images.files();
+                    let files = files.read().unwrap();
+                    match files.locate_link(url, self.file_id) {
+                        Some((id, reach)) => (ImageKey::File(id), reach),
+                        None if web_link(url) => (ImageKey::Web(url.into()), Reach::Scope),
+                        None => return None,
+                    }
+                }
+            }
         };
         let waits = (reach != Reach::Scope || self.images.off_the_web(&key))
             && !self.images.shown_anyway(self.file_id, &key);
@@ -158,7 +197,9 @@ impl EmbedResolver for ImageEmbedResolver {
     }
 
     fn seq(&self) -> u64 {
-        self.images.seq()
+        self.images
+            .seq()
+            .wrapping_add(self.generation.wrapping_mul(0x9e37_79b9_7f4a_7c15))
     }
 
     fn copy_image(&self, url: &str, _ctx: &egui::Context) {

@@ -21,8 +21,8 @@ use crate::TextBufferArea;
 use crate::show::InputStateExt as _;
 use crate::style::{
     HOVER_ANIM_SECS, Radius, STROKE_HAIRLINE, Space, TIP_MARGIN, Theme, ThemeExt as _, TypeRole,
-    canvas_overlay_frame, context_menu, paint_plate, phosphor, phosphor_font_id, sense_click,
-    tip_card_placed, tip_text,
+    canvas_overlay_frame, context_menu, overlay_shadow, paint_plate, paint_plate_stroke, phosphor,
+    phosphor_font_id, plate_content_shadow, sense_click, tip_card_placed, tip_text, with_pad_fit,
 };
 use crate::tab::ExtendedOutput as _;
 use crate::theme::palette_v2::Palette;
@@ -294,17 +294,20 @@ impl Thread {
                 .touch_menu
                 .and_then(|_| ui.ctx().read_response(self.salt.with("thread_touch_menu")))
                 .map(|r| r.rect);
+            let pressed_pos = ui.input(|i| {
+                i.pointer
+                    .primary_pressed()
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            });
             let tapped_composer = self.text_rect.is_finite()
-                && ui.input(|i| {
-                    i.pointer.primary_pressed()
-                        && i.pointer.interact_pos().is_some_and(|pos| {
-                            self.text_rect.contains(pos)
-                                && !touch_menu_rect.is_some_and(|r| r.contains(pos))
-                                && ui
-                                    .ctx()
-                                    .layer_id_at(pos)
-                                    .is_none_or(|layer| layer.order < Order::Foreground)
-                        })
+                && pressed_pos.is_some_and(|pos| {
+                    self.text_rect.contains(pos)
+                        && !touch_menu_rect.is_some_and(|r| r.contains(pos))
+                        && ui
+                            .ctx()
+                            .layer_id_at(pos)
+                            .is_none_or(|layer| layer.order < Order::Foreground)
                 });
             if has_typing_input(ui.ctx()) || tapped_composer {
                 context_menu::close(ui.ctx());
@@ -430,9 +433,17 @@ impl Thread {
             .clamp(min_rows * self.composer.row_height() + TEXT_DESCENDER_PAD, BOX_TEXT_MAX);
         let box_height = match elsewhere {
             true => {
-                Space::Sm.pts()
-                    + (if touch { TOUCH_BUTTON_HEIGHT } else { TOOLBAR })
-                    + Space::Sm.pts()
+                if touch && lay.width < 420.0 {
+                    Space::Sm.pts()
+                        + (TRACE_SIZE * 1.4).ceil()
+                        + Space::Sm.pts()
+                        + TOUCH_BUTTON_HEIGHT
+                        + Space::Sm.pts()
+                } else {
+                    Space::Sm.pts()
+                        + (if touch { TOUCH_BUTTON_HEIGHT } else { TOOLBAR })
+                        + Space::Sm.pts()
+                }
             }
             false => {
                 box_pad_y + text_height + BOX_TOOLBAR_GAP + settings_height + BOX_TOOLBAR_BOTTOM_PAD
@@ -975,11 +986,10 @@ impl Thread {
 
     fn mark_card(&self, ui: &Ui, t: &Theme, beside: Pos2, within: Rect, view: &TurnView) {
         let dim = t.neutral_fg_secondary();
-        let said: String = view.prompt.chars().take(240).collect();
-        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = strip_code_fences_for_preview(&view.prompt);
         let agent = self.agent().title();
         let agent = match view.model.as_deref() {
-            Some(model) => format!("{agent} · {}", model_name(model)),
+            Some(model) => format!("{agent} · {}", display_model_name(model)),
             None => agent.to_string(),
         };
         let facts = [
@@ -1475,7 +1485,7 @@ impl Thread {
         let truncated = label.elided || room <= 0.0 || text.contains(['\n', '\r']);
         let review = touch && truncated;
         let positive = if review { "Review…" } else { "Allow" };
-        let buttons = [("Deny", Answer::Deny), (positive, Answer::Allow)];
+        let buttons = [(positive, Answer::Allow), ("Deny", Answer::Deny)];
         let mut right = inner_row.right();
         let mut answer = None;
         for (label, chosen) in buttons {
@@ -1530,60 +1540,136 @@ impl Thread {
         }
         label.paint(ui.painter(), at);
         if self.reviewing.as_ref() == Some(asking) {
-            let size = ui.ctx().content_rect().size();
-            let modal =
-                egui::Modal::new(self.salt.with(("thread_review", key))).show(ui.ctx(), |ui| {
-                    ui.set_width((size.x - 2.0 * EDGE).clamp(120.0, COLUMN));
-                    ui.add_space(Space::Xxs.pts());
-                    ui.heading("Access request");
-                    ui.add_space(Space::Xs.pts());
-                    ui.separator();
-                    ui.add_space(Space::Xs.pts());
-                    ScrollArea::vertical()
-                        .max_height(size.y * 0.55)
-                        .show(ui, |ui| {
-                            let mode =
-                                if asking.write { "Read and write" } else { "Read only" };
-                            ui.label(
-                                RichText::new(format!("{mode} · {}", asking.path))
-                                    .monospace()
-                                    .strong()
-                                    .color(t.neutral_fg()),
-                            );
-                            ui.add_space(Space::Xs.pts());
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&asking.reason)
-                                        .size(PROMPT_SIZE)
-                                        .color(t.neutral_fg_secondary()),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        });
-                    ui.add_space(Space::Xs.pts());
-                    ui.separator();
-                    ui.add_space(Space::Xs.pts());
-                    let min_btn = vec2(
-                        if touch { 84.0 } else { 64.0 },
-                        if touch { TOUCH_BUTTON_HEIGHT } else { 28.0 },
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(egui::Button::new("Deny").min_size(min_btn))
-                            .clicked()
-                        {
-                            answer = Some(Answer::Deny);
-                        }
-                        if ui
-                            .add(egui::Button::new("Allow").min_size(min_btn))
-                            .clicked()
-                        {
-                            answer = Some(Answer::Allow);
-                        }
-                    });
+            let ctx = ui.ctx();
+            let screen = ctx.content_rect();
+            let pad = Space::Lg.pts();
+            let card_w = (screen.width() - 2.0 * EDGE).clamp(240.0, 480.0);
+            let inner_w = (card_w - 2.0 * pad).max(160.0);
+            let modal_layer =
+                egui::LayerId::new(Order::Foreground, self.salt.with(("thread_review", key)));
+            let mut dismissed = ctx.input(|i| i.key_pressed(Key::Escape));
+
+            egui::Area::new(self.salt.with(("thread_review_dim", key)))
+                .order(Order::Middle)
+                .fixed_pos(screen.min)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                    let alpha = if t.light() { 40 } else { 72 };
+                    ui.painter()
+                        .rect_filled(rect, 0.0, Color32::from_black_alpha(alpha));
+                    let on_sheet = ui
+                        .ctx()
+                        .pointer_interact_pos()
+                        .is_some_and(|pos| ui.ctx().layer_id_at(pos) == Some(modal_layer));
+                    dismissed |= resp.clicked() && !on_sheet;
                 });
-            if answer.is_some() || modal.should_close() {
+
+            egui::Area::new(modal_layer.id)
+                .order(Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    let resp = plate_content_shadow(
+                        ui,
+                        t.neutral_bg_secondary(),
+                        overlay_shadow(t),
+                        Radius::Surface.corner(),
+                        |ui| {
+                            ui.set_width(card_w);
+                            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                            with_pad_fit(ui, Space::Lg, |ui| {
+                                ui.set_width(inner_w);
+                                let title = GlyphonLabel::new_rich(
+                                    vec![("Access request", true)],
+                                    t.neutral_fg(),
+                                )
+                                .font_size(PROMPT_SIZE)
+                                .max_width(inner_w)
+                                .build(ui.ctx());
+                                let (title_rect, _) = ui.allocate_exact_size(
+                                    vec2(inner_w, title.size.y),
+                                    Sense::hover(),
+                                );
+                                title.paint(ui.painter(), title_rect.min);
+
+                                ui.add_space(Space::Sm.pts());
+                                paint_modal_hairline(ui, t, inner_w);
+                                ui.add_space(Space::Sm.pts());
+
+                                ScrollArea::vertical()
+                                    .id_salt(self.salt.with(("thread_review_scroll", key)))
+                                    .max_height(screen.height() * 0.55)
+                                    .show(ui, |ui| {
+                                        ui.set_width(inner_w);
+                                        let mode = if asking.write {
+                                            "Read and write"
+                                        } else {
+                                            "Read only"
+                                        };
+                                        ui.add(
+                                            GlyphonLabel::new(
+                                                &format!("{mode} · {}", asking.path),
+                                                t.neutral_fg(),
+                                            )
+                                            .mono()
+                                            .font_size(TRACE_SIZE)
+                                            .max_width(inner_w),
+                                        );
+                                        ui.add_space(Space::Sm.pts());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&asking.reason)
+                                                    .size(PROMPT_SIZE)
+                                                    .color(t.neutral_fg_secondary()),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    });
+
+                                ui.add_space(Space::Md.pts());
+                                paint_modal_hairline(ui, t, inner_w);
+                                ui.add_space(Space::Md.pts());
+
+                                let action_h = if touch { TOUCH_BUTTON_HEIGHT } else { 30.0 };
+                                let (row_rect, _) = ui.allocate_exact_size(
+                                    vec2(inner_w, action_h),
+                                    Sense::hover(),
+                                );
+                                let mut right = row_rect.right();
+                                for (label, chosen, primary) in [
+                                    ("Allow", Answer::Allow, true),
+                                    ("Deny", Answer::Deny, false),
+                                ] {
+                                    let (clicked, next_right) = paint_modal_action_button(
+                                        ui,
+                                        t,
+                                        self.salt.with(("thread_review_btn", key, label)),
+                                        right,
+                                        row_rect.top(),
+                                        action_h,
+                                        label,
+                                        primary,
+                                        true,
+                                        touch,
+                                    );
+                                    if clicked {
+                                        answer = Some(chosen);
+                                    }
+                                    right = next_right - Space::Xs.pts();
+                                }
+                            });
+                        },
+                    );
+                    paint_plate_stroke(
+                        ui,
+                        resp.rect,
+                        Radius::Surface.corner(),
+                        t.neutral_bg_tertiary(),
+                    );
+                });
+            if answer.is_some() || dismissed {
                 self.reviewing = None;
             }
         }
@@ -1944,7 +2030,11 @@ impl Thread {
             true => (t.neutral_fg(), t.neutral_bg()),
             false => (
                 t.neutral_bg_tertiary(),
-                if t.light() { t.neutral_fg_secondary() } else { t.neutral() },
+                if t.light() {
+                    t.neutral_fg_secondary()
+                } else {
+                    t.neutral_fg_secondary().gamma_multiply(0.75)
+                },
             ),
         };
         ui.painter()
@@ -2035,10 +2125,17 @@ impl Thread {
         let choosing = self.forking.is_none()
             && self.handoffing.is_none()
             && harnesses.iter().any(|(_, value)| *value != agent.pref());
-        let offered = |model: &ModelInfo| (model_name(&model.id), Some(model.id.clone()));
+        let offered = |model: &ModelInfo| (display_model_name(&model.id), Some(model.id.clone()));
         let key =
             (!self.keyed).then(|| ("Add an Anthropic key…".to_string(), Some(ADD_KEY.into())));
-        let listed = |model: &Model| (model.name.clone(), Some(model.id.clone()));
+        let listed = |model: &Model| {
+            let label = if model.name == model.id {
+                display_model_name(&model.id)
+            } else {
+                model.name.clone()
+            };
+            (label, Some(model.id.clone()))
+        };
         let models: Options = match agent {
             Agent::Lockbook => self.models.iter().map(offered).chain(key).collect(),
             Agent::Runs(Harness::ClaudeCode) => options(&MODELS),
@@ -2156,11 +2253,17 @@ impl Thread {
             .find(|(_, value)| value.as_deref() == model.as_deref())
             .map(|(name, _)| name.as_str())
             .unwrap_or("Default");
-        let permission_label = permissions
+        let permission_label_full = permissions
             .0
             .iter()
             .find(|(_, value)| *value == prefs.permission.as_deref())
             .map_or("Default permissions", |(label, _)| *label);
+        let compact_bar = touch || pickers.width() < 440.0;
+        let permission_label = if compact_bar {
+            permission_label_full.trim_end_matches(" permissions")
+        } else {
+            permission_label_full
+        };
         let mut touch_menu = self.touch_menu;
         ui.scope_builder(
             UiBuilder::new()
@@ -2168,6 +2271,8 @@ impl Thread {
                 .layout(egui::Layout::left_to_right(Align::Min)),
             |ui| {
                 ui.set_clip_rect(pickers.intersect(ui.clip_rect()));
+                ui.visuals_mut().window_shadow = egui::Shadow::NONE;
+                ui.visuals_mut().popup_shadow = egui::Shadow::NONE;
                 ScrollArea::horizontal()
                     .id_salt(self.salt.with("thread_settings_bar"))
                     .auto_shrink([false, false])
@@ -2225,12 +2330,12 @@ impl Thread {
                         + effort_w
                         + 2.0 * SETTINGS_PAD
                         + label_gap;
-                    let authorization_label =
-                        if lockbook { "Lockbook permissions" } else { permission_label };
+                    let authorization_label = if lockbook {
+                        if compact_bar { "Permissions" } else { "Lockbook permissions" }
+                    } else {
+                        permission_label
+                    };
                     let folder_label = folder.as_deref().unwrap_or("Choose folder");
-                    let authorization_width = text_width(authorization_label)
-                        + if lockbook { 0.0 } else { text_width(folder_label) + 46.0 }
-                        + 2.0 * SETTINGS_PAD;
                     let import_label = "Artifacts";
                     let import_width = if show_import_btn {
                         16.0 + Space::Xxs.pts() + text_width(import_label) + 2.0 * SETTINGS_PAD
@@ -2238,10 +2343,37 @@ impl Thread {
                         0.0
                     };
                     let import_gap = if show_import_btn { Space::Xs.pts() } else { 0.0 };
+                    let in_gap = Space::Xs.pts();
+                    let in_w = text_width("in");
+                    let folder_icon = ui.painter().layout_no_wrap(
+                        phosphor::FOLDER.into(),
+                        phosphor_font_id(14.0),
+                        t.neutral_fg_secondary(),
+                    );
+                    let folder_icon_w = folder_icon.size().x;
+                    let folder_icon_gap = Space::Xs.pts();
+                    let auth_fixed = 2.0 * SETTINGS_PAD
+                        + text_width(authorization_label)
+                        + if lockbook {
+                            0.0
+                        } else {
+                            in_gap + in_w + in_gap + folder_icon_w + folder_icon_gap
+                        };
+                    let available_w = ui.available_width();
+                    let folder_budget = (available_w
+                        - model_width
+                        - Space::Sm.pts()
+                        - import_width
+                        - import_gap
+                        - auth_fixed)
+                        .max(36.0);
+                    let folder_text_w = text_width(folder_label).min(folder_budget);
+                    let authorization_width =
+                        auth_fixed + if lockbook { 0.0 } else { folder_text_w };
                     let content_width =
                         model_width + Space::Sm.pts() + import_width + import_gap + authorization_width;
                     let (pickers, _) = ui.allocate_exact_size(
-                        vec2(content_width.max(ui.available_width()), settings_height),
+                        vec2(content_width.max(available_w), settings_height),
                         Sense::hover(),
                     );
                     let model_rect =
@@ -2350,15 +2482,10 @@ impl Thread {
                             .galley(effort_pos, effort_galley, t.neutral_fg_secondary());
                     }
                     let authorization_rect = authorization_rect.shrink2(vec2(SETTINGS_PAD, 0.0));
-                    let folder_width = text_width(folder_label) + 19.0;
+                    let folder_width = folder_icon_w + folder_icon_gap + folder_text_w;
                     let folder_rect = Rect::from_min_max(
                         pos2(authorization_rect.right() - folder_width, authorization_rect.top()),
                         authorization_rect.max,
-                    );
-                    let folder_icon = ui.painter().layout_no_wrap(
-                        phosphor::FOLDER.into(),
-                        phosphor_font_id(14.0),
-                        t.neutral_fg_secondary(),
                     );
                     if !lockbook {
                         ui.painter().galley(
@@ -2369,24 +2496,26 @@ impl Thread {
                             folder_icon,
                             t.neutral_fg_secondary(),
                         );
-                        toolbar_label(
-                            ui,
-                            folder_label,
-                            t.neutral_fg_secondary(),
-                            Rect::from_min_max(
-                                pos2(folder_rect.left() + 19.0, folder_rect.top()),
-                                folder_rect.max,
-                            ),
-                            false,
+                        let folder_gl = GlyphonLabel::new(folder_label, t.neutral_fg_secondary())
+                            .font_size(COMPOSER_TEXT_SIZE)
+                            .max_width(folder_text_w.max(1.0))
+                            .text_overflow(TextOverflow::EndEllipsis)
+                            .build(ui.ctx());
+                        let folder_y = folder_rect.center().y - folder_gl.size.y / 2.0;
+                        folder_gl.paint(
+                            ui.painter(),
+                            pos2(folder_rect.left() + folder_icon_w + folder_icon_gap, folder_y),
                         );
                     }
+                    let in_right = folder_rect.left() - in_gap;
+                    let in_left = in_right - in_w;
                     let approval_rect = Rect::from_min_max(
                         authorization_rect.min,
                         pos2(
                             if lockbook {
                                 authorization_rect.right()
                             } else {
-                                folder_rect.left() - 19.0
+                                in_left - in_gap
                             },
                             authorization_rect.bottom(),
                         ),
@@ -2404,8 +2533,8 @@ impl Thread {
                             "in",
                             t.neutral_fg_secondary(),
                             Rect::from_min_max(
-                                pos2(folder_rect.left() - 17.0, folder_rect.top()),
-                                pos2(folder_rect.left() - Space::Xs.pts(), folder_rect.bottom()),
+                                pos2(in_left, folder_rect.top()),
+                                pos2(in_right, folder_rect.bottom()),
                             ),
                             false,
                         );
@@ -2594,15 +2723,16 @@ impl Thread {
                                     menu.separator();
                                 }
                                 if !self.chatgpt_status.signed_in {
-                                    if let Some((tex, tint)) =
+                                    if let Some((texture, tint)) =
                                         harness_logo_texture(ui, t, Agent::Runs(Harness::Codex))
                                     {
-                                        menu.item_image(
-                                            tex,
-                                            vec2(16.0, 16.0),
-                                            tint,
+                                        menu.item_logos(
                                             "Continue with ChatGPT",
-                                            false,
+                                            vec![context_menu::MenuLogo {
+                                                texture,
+                                                size: vec2(16.0, 16.0),
+                                                tint,
+                                            }],
                                             Pick::ChatGptSignIn,
                                         );
                                     } else {
@@ -2707,25 +2837,16 @@ impl Thread {
                             }
                             menu.separator();
                             menu.header("Artifacts");
-                            if prefs.auto_attach_embeds {
-                                menu.item_plain_selected(
-                                    "Auto-attach embeds",
-                                    Pick::ToggleAutoAttach,
-                                );
-                            } else {
-                                menu.item_plain("Auto-attach embeds", Pick::ToggleAutoAttach);
-                            }
-                            if prefs.capture_git_checkpoint {
-                                menu.item_plain_selected(
-                                    "Capture git checkpoint",
-                                    Pick::ToggleGitCheckpoint,
-                                );
-                            } else {
-                                menu.item_plain(
-                                    "Capture git checkpoint",
-                                    Pick::ToggleGitCheckpoint,
-                                );
-                            }
+                            menu.item_check(
+                                "Auto-attach embeds",
+                                prefs.auto_attach_embeds,
+                                Pick::ToggleAutoAttach,
+                            );
+                            menu.item_check(
+                                "Capture git checkpoint",
+                                prefs.capture_git_checkpoint,
+                                Pick::ToggleGitCheckpoint,
+                            );
                             if can_import_artifacts {
                                 menu.item(
                                     phosphor::DOWNLOAD_SIMPLE,
@@ -2930,9 +3051,12 @@ impl Thread {
         let ctx = ui.ctx();
         let screen = ctx.content_rect();
         let mut bounds = screen;
+        bounds.min.x += EDGE;
+        bounds.max.x -= EDGE;
+        bounds.min.y += EDGE;
         bounds.max.y = (box_top - Space::Xs.pts()).max(bounds.min.y);
-        let menu_w = (bounds.width() - 2.0 * EDGE).clamp(220.0, 320.0);
-        let max_h = (bounds.height() - 2.0 * EDGE).clamp(0.0, 420.0);
+        let menu_w = bounds.width().clamp(220.0, 320.0);
+        let max_h = (bounds.height() - Space::Sm.pts()).clamp(0.0, 480.0);
         let mut chosen: Option<Pick> = None;
 
         // Full-screen click-absorbing dismiss layer beneath the menu area so tapping outside
@@ -2943,7 +3067,11 @@ impl Thread {
             .interactable(true)
             .fade_in(false)
             .show(ctx, |ui| {
-                ui.allocate_exact_size(screen.size(), Sense::click()).1
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let alpha = if t.light() { 36 } else { 72 };
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(alpha));
+                resp
             })
             .inner;
 
@@ -3024,6 +3152,7 @@ impl Thread {
             .fixed_pos(pos2(anchor.left(), bounds.bottom()))
             .pivot(Align2::LEFT_BOTTOM)
             .constrain_to(bounds)
+            .fade_in(false)
             .sense(Sense::hover())
             .show(ctx, |ui| {
                 canvas_overlay_frame(t, Space::Xs)
@@ -3157,6 +3286,7 @@ impl Thread {
                                                     }
                                                 }
                                             });
+                                            ui.add_space(Space::Xs.pts());
                                         }
                                         if !speed_actions.is_empty() {
                                             sep(ui);
@@ -3343,17 +3473,47 @@ impl Thread {
     /// What stands in for the message box where the session is another device's: whose it is,
     /// and the way to continue from here.
     fn show_fork(&mut self, ui: &mut Ui, t: &Theme, rect: Rect, by: &str, device: &str) {
+        let touch = is_touch(ui.ctx());
+        let btn_h = if touch { TOUCH_BUTTON_HEIGHT } else { TOOLBAR };
         paint_plate(ui, rect, Radius::Surface.corner(), t.neutral_bg(), t.neutral_bg_tertiary());
         let inner = rect.shrink2(vec2(14.0, Space::Sm.pts()));
+        let stacked = touch && rect.width() < 420.0;
 
         let label = if self.forking.is_some() { "Forking…" } else { "Fork to continue here" };
         let ink = t.neutral_bg();
         let text = ui
             .painter()
             .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
-        let width = text.size().x + 2.0 * Space::Sm.pts();
-        let button =
-            Rect::from_min_size(pos2(inner.right() - width, inner.top()), vec2(width, TOOLBAR));
+        let pad_x = if touch { Space::Md.pts() } else { Space::Sm.pts() };
+        let width = text.size().x + 2.0 * pad_x;
+        let whose_text = format!("This session is on {by}'s {device}.");
+
+        let button = if stacked {
+            let whose = GlyphonLabel::new(&whose_text, t.neutral_fg_secondary())
+                .font_size(TRACE_SIZE)
+                .max_width(inner.width().max(1.0))
+                .text_overflow(TextOverflow::EndEllipsis)
+                .build(ui.ctx());
+            whose.paint(ui.painter(), pos2(inner.left(), inner.top()));
+            Rect::from_min_size(
+                pos2(inner.left(), inner.bottom() - btn_h),
+                vec2(inner.width(), btn_h),
+            )
+        } else {
+            let button = Rect::from_min_size(
+                pos2(inner.right() - width, inner.center().y - btn_h / 2.0),
+                vec2(width, btn_h),
+            );
+            let whose = GlyphonLabel::new(&whose_text, t.neutral_fg_secondary())
+                .font_size(TRACE_SIZE)
+                .max_width((button.left() - Space::Sm.pts() - inner.left()).max(1.0))
+                .text_overflow(TextOverflow::EndEllipsis)
+                .build(ui.ctx());
+            let top = inner.center().y - whose.size.y / 2.0;
+            whose.paint(ui.painter(), pos2(inner.left(), top));
+            button
+        };
+
         let resp = ui.interact(button, self.salt.with("thread_fork"), sense_click());
         ui.painter()
             .rect_filled(button, Radius::Control.corner(), t.neutral_fg());
@@ -3367,258 +3527,448 @@ impl Thread {
         if resp.clicked() {
             self.fork(None);
         }
-
-        let whose = format!("This session is on {by}'s {device}.");
-        let whose = GlyphonLabel::new(&whose, t.neutral_fg_secondary())
-            .font_size(TRACE_SIZE)
-            .max_width(button.left() - Space::Sm.pts() - inner.left())
-            .text_overflow(TextOverflow::EndEllipsis)
-            .build(ui.ctx());
-        let top = inner.center().y - whose.size.y / 2.0;
-        whose.paint(ui.painter(), pos2(inner.left(), top));
     }
 
     fn show_artifact_modal(&mut self, ui: &mut Ui, t: &Theme, touch: bool) {
         if self.artifact_modal.is_none() {
             return;
         }
-        let size = ui.ctx().content_rect().size();
-        let modal_w = (size.x - 2.0 * EDGE).clamp(240.0, 540.0);
+        let ctx = ui.ctx();
+        let screen = ctx.content_rect();
+        let pad = Space::Lg.pts();
+        let card_w = (screen.width() - 2.0 * EDGE).clamp(260.0, 540.0);
+        let inner_w = (card_w - 2.0 * pad).max(180.0);
+        let modal_layer =
+            egui::LayerId::new(Order::Foreground, self.salt.with("thread_import_artifacts"));
+        let is_importing = matches!(
+            self.artifact_modal,
+            Some(ArtifactModal { state: ArtifactModalState::Importing(_) })
+        );
         let mut close = false;
+        let mut dismissed = !is_importing && ctx.input(|i| i.key_pressed(Key::Escape));
         let mut import_list: Option<Vec<lb_thread::ArtifactCandidate>> = None;
 
-        let modal =
-            egui::Modal::new(self.salt.with("thread_import_artifacts")).show(ui.ctx(), |ui| {
-                ui.set_width(modal_w);
-                ui.add_space(Space::Xxs.pts());
-                ui.heading("Import artifacts");
-                ui.label(
-                    RichText::new(
-                        "Copy referenced local files into Lockbook so they open on every device.",
-                    )
-                    .size(TRACE_SIZE)
-                    .color(t.neutral_fg_secondary()),
-                );
-                ui.add_space(Space::Xs.pts());
-                ui.separator();
-                ui.add_space(Space::Xs.pts());
-
-                let Some(modal_state) = &mut self.artifact_modal else { return };
-                match &mut modal_state.state {
-                    ArtifactModalState::Scanning(_) => {
-                        ui.horizontal(|ui| {
-                            ui.add_space(Space::Xs.pts());
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                            spinner(ui, t, rect.center());
-                            ui.label(
-                                RichText::new("Scanning referenced local files…")
-                                    .size(TRACE_SIZE)
-                                    .color(t.neutral_fg_secondary()),
-                            );
-                        });
-                        ui.ctx().request_repaint_after(Duration::from_millis(40));
-                    }
-                    ArtifactModalState::Importing(_) => {
-                        ui.horizontal(|ui| {
-                            ui.add_space(Space::Xs.pts());
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                            spinner(ui, t, rect.center());
-                            ui.label(
-                                RichText::new("Importing selected artifacts…")
-                                    .size(TRACE_SIZE)
-                                    .color(t.neutral_fg_secondary()),
-                            );
-                        });
-                        ui.ctx().request_repaint_after(Duration::from_millis(40));
-                    }
-                    ArtifactModalState::Ready { items } => {
-                        if items.is_empty() {
-                            ui.label(
-                                RichText::new("No local files are referenced in this thread.")
-                                    .size(TRACE_SIZE)
-                                    .color(t.neutral_fg_secondary()),
-                            );
-                        } else {
-                            ScrollArea::vertical()
-                                .id_salt(self.salt.with("artifact_modal_scroll"))
-                                .max_height(size.y * 0.5)
-                                .show(ui, |ui| {
-                                    for (idx, (candidate, checked)) in items.iter_mut().enumerate()
-                                    {
-                                        let too_large = candidate
-                                            .size_bytes
-                                            .is_some_and(|b| b > lb_thread::MAX_ARTIFACT_BYTES);
-                                        let selectable =
-                                            candidate.size_bytes.is_some() && !too_large;
-                                        if !selectable {
-                                            *checked = false;
-                                        }
-                                        let display =
-                                            candidate.rel_path.clone().unwrap_or_else(|| {
-                                                candidate.local_path.display().to_string()
-                                            });
-                                        let size_text = match candidate.size_bytes {
-                                            Some(bytes) if too_large => {
-                                                format!("{} (too large)", format_byte_size(bytes))
-                                            }
-                                            Some(bytes) => format_byte_size(bytes),
-                                            None => "Missing".to_string(),
-                                        };
-                                        ui.push_id(idx, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.add_enabled(
-                                                    selectable,
-                                                    egui::Checkbox::without_text(checked),
-                                                );
-                                                ui.vertical(|ui| {
-                                                    let name_ink = if selectable {
-                                                        t.neutral_fg()
-                                                    } else {
-                                                        t.neutral_fg_secondary()
-                                                    };
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&display)
-                                                                .size(TRACE_SIZE)
-                                                                .color(name_ink),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(&size_text)
-                                                                .size(STAMP_SIZE)
-                                                                .color(t.neutral_fg_secondary()),
-                                                        );
-                                                        if candidate.is_embed {
-                                                            artifact_badge(
-                                                                ui,
-                                                                t,
-                                                                "Embed",
-                                                                t.accent(),
-                                                            );
-                                                        }
-                                                        if candidate.updated_since_import {
-                                                            artifact_badge(
-                                                                ui,
-                                                                t,
-                                                                "Updated",
-                                                                t.fg().get_color(Palette::Yellow),
-                                                            );
-                                                        } else if candidate.already_imported {
-                                                            artifact_badge(
-                                                                ui,
-                                                                t,
-                                                                "Imported",
-                                                                t.neutral_fg_secondary(),
-                                                            );
-                                                        }
-                                                        if candidate.is_git_tracked {
-                                                            artifact_badge(
-                                                                ui,
-                                                                t,
-                                                                "Tracked",
-                                                                t.neutral_fg_secondary(),
-                                                            );
-                                                        }
-                                                    });
-                                                });
-                                            });
-                                        });
-                                        ui.add_space(Space::Xxs.pts());
-                                    }
-                                });
-                        }
-                    }
+        egui::Area::new(self.salt.with("thread_import_artifacts_dim"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let alpha = if t.light() { 40 } else { 72 };
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(alpha));
+                let on_sheet = ui
+                    .ctx()
+                    .pointer_interact_pos()
+                    .is_some_and(|pos| ui.ctx().layer_id_at(pos) == Some(modal_layer));
+                if !is_importing {
+                    dismissed |= resp.clicked() && !on_sheet;
                 }
+            });
 
-                ui.add_space(Space::Xs.pts());
-                ui.separator();
-                ui.add_space(Space::Xs.pts());
+        egui::Area::new(modal_layer.id)
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let card_resp = plate_content_shadow(
+                    ui,
+                    t.neutral_bg_secondary(),
+                    overlay_shadow(t),
+                    Radius::Surface.corner(),
+                    |ui| {
+                        ui.set_width(card_w);
+                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                        with_pad_fit(ui, Space::Lg, |ui| {
+                            ui.set_width(inner_w);
+                            let title = GlyphonLabel::new_rich(
+                                vec![("Import artifacts", true)],
+                                t.neutral_fg(),
+                            )
+                            .font_size(PROMPT_SIZE)
+                            .max_width(inner_w)
+                            .build(ui.ctx());
+                            let (title_rect, _) = ui
+                                .allocate_exact_size(vec2(inner_w, title.size.y), Sense::hover());
+                            title.paint(ui.painter(), title_rect.min);
 
-                let (selected_count, busy) = match &self.artifact_modal {
-                    Some(ArtifactModal { state: ArtifactModalState::Ready { items } }) => {
-                        (items.iter().filter(|(_, checked)| *checked).count(), false)
-                    }
-                    _ => (0, true),
-                };
-                let min_btn = vec2(
-                    if touch { 84.0 } else { 72.0 },
-                    if touch { TOUCH_BUTTON_HEIGHT } else { 28.0 },
-                );
-                ui.horizontal(|ui| {
-                    if !busy {
-                        ui.label(
-                            RichText::new(format!("{selected_count} selected"))
-                                .size(STAMP_SIZE)
-                                .color(t.neutral_fg_secondary()),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let primary = egui::Button::new(RichText::new("Import selected").color(
-                            if selected_count > 0 && !busy {
-                                t.neutral_bg()
-                            } else {
-                                t.neutral_fg_secondary()
-                            },
-                        ))
-                        .fill(if selected_count > 0 && !busy {
-                            t.neutral_fg()
-                        } else {
-                            t.neutral_bg_tertiary()
-                        })
-                        .min_size(min_btn);
-                        if ui
-                            .add_enabled(selected_count > 0 && !busy, primary)
-                            .clicked()
-                        {
-                            if let Some(ArtifactModal {
-                                state: ArtifactModalState::Ready { items },
-                            }) = &self.artifact_modal
-                            {
-                                import_list = Some(
-                                    items
-                                        .iter()
-                                        .filter(|(_, checked)| *checked)
-                                        .map(|(c, _)| c.clone())
-                                        .collect(),
-                                );
+                            ui.add_space(Space::Xxs.pts());
+                            ui.add(
+                                GlyphonLabel::new(
+                                    "Copy referenced local files into Lockbook so they open on every device.",
+                                    t.neutral_fg_secondary(),
+                                )
+                                .font_size(TRACE_SIZE)
+                                .max_width(inner_w),
+                            );
+                            ui.add_space(Space::Sm.pts());
+                            paint_modal_hairline(ui, t, inner_w);
+                            ui.add_space(Space::Sm.pts());
+
+                            let Some(modal_state) = &mut self.artifact_modal else { return };
+                            match &mut modal_state.state {
+                                ArtifactModalState::Scanning(_) => {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = Space::Sm.pts();
+                                        let (rect, _) = ui
+                                            .allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                        spinner(ui, t, rect.center());
+                                        ui.label(
+                                            RichText::new("Scanning referenced local files…")
+                                                .size(TRACE_SIZE)
+                                                .color(t.neutral_fg_secondary()),
+                                        );
+                                    });
+                                    ui.ctx().request_repaint_after(Duration::from_millis(40));
+                                }
+                                ArtifactModalState::Importing(_) => {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = Space::Sm.pts();
+                                        let (rect, _) = ui
+                                            .allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                        spinner(ui, t, rect.center());
+                                        ui.label(
+                                            RichText::new("Importing selected artifacts…")
+                                                .size(TRACE_SIZE)
+                                                .color(t.neutral_fg_secondary()),
+                                        );
+                                    });
+                                    ui.ctx().request_repaint_after(Duration::from_millis(40));
+                                }
+                                ArtifactModalState::Ready { items, conflicts } => {
+                                    if items.is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "No local files are referenced in this thread.",
+                                            )
+                                            .size(TRACE_SIZE)
+                                            .color(t.neutral_fg_secondary()),
+                                        );
+                                    } else {
+                                        ScrollArea::vertical()
+                                            .id_salt(self.salt.with("artifact_modal_scroll"))
+                                            .max_height(screen.height() * 0.5)
+                                            .show(ui, |ui| {
+                                                ui.set_width(inner_w);
+                                                for (idx, (candidate, checked)) in
+                                                    items.iter_mut().enumerate()
+                                                {
+                                                    let too_large = candidate
+                                                        .size_bytes
+                                                        .is_some_and(|b| {
+                                                            b > lb_thread::MAX_ARTIFACT_BYTES
+                                                        });
+                                                    let up_to_date = candidate.already_imported
+                                                        && !candidate.updated_since_import;
+                                                    let selectable = candidate.size_bytes.is_some()
+                                                        && !too_large
+                                                        && !up_to_date;
+                                                    if !selectable {
+                                                        *checked = false;
+                                                    }
+                                                    let has_conflict =
+                                                        conflicts.contains(&candidate.local_path);
+                                                    let display = candidate
+                                                        .rel_path
+                                                        .clone()
+                                                        .unwrap_or_else(|| {
+                                                            candidate
+                                                                .local_path
+                                                                .display()
+                                                                .to_string()
+                                                        });
+                                                    let size_text = match candidate.size_bytes {
+                                                        Some(bytes) if too_large => {
+                                                            format!(
+                                                                "{} (too large)",
+                                                                format_byte_size(bytes)
+                                                            )
+                                                        }
+                                                        Some(bytes) => format_byte_size(bytes),
+                                                        None => "Missing".to_string(),
+                                                    };
+                                                    ui.push_id(idx, |ui| {
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    Space::Sm.pts();
+                                                                let mut visual_checked =
+                                                                    if up_to_date {
+                                                                        true
+                                                                    } else {
+                                                                        *checked
+                                                                    };
+                                                                let cb = ui.add_enabled(
+                                                                    selectable,
+                                                                    egui::Checkbox::without_text(
+                                                                        &mut visual_checked,
+                                                                    ),
+                                                                );
+                                                                if selectable && cb.changed() {
+                                                                    *checked = visual_checked;
+                                                                }
+                                                                ui.vertical(|ui| {
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .y = 2.0;
+                                                                    let name_ink = if selectable {
+                                                                        t.neutral_fg()
+                                                                    } else {
+                                                                        t.neutral_fg_secondary()
+                                                                    };
+                                                                    let name_w = (inner_w - 30.0)
+                                                                        .max(80.0);
+                                                                    ui.add(
+                                                                        GlyphonLabel::new(
+                                                                            &display,
+                                                                            name_ink,
+                                                                        )
+                                                                        .font_size(TRACE_SIZE)
+                                                                        .max_width(name_w)
+                                                                        .text_overflow(
+                                                                            TextOverflow::EndEllipsis,
+                                                                        ),
+                                                                    );
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        ui.spacing_mut()
+                                                                            .item_spacing =
+                                                                            vec2(
+                                                                                Space::Xs.pts(),
+                                                                                2.0,
+                                                                            );
+                                                                        ui.label(
+                                                                            RichText::new(
+                                                                                &size_text,
+                                                                            )
+                                                                            .size(STAMP_SIZE)
+                                                                            .color(
+                                                                                t.neutral_fg_secondary(
+                                                                                ),
+                                                                            ),
+                                                                        );
+                                                                        if candidate.is_embed {
+                                                                            artifact_badge(
+                                                                                ui,
+                                                                                "Embed",
+                                                                                t.accent(),
+                                                                                t.neutral_bg_tertiary(),
+                                                                            );
+                                                                        }
+                                                                        if has_conflict {
+                                                                            let fill = t
+                                                                                .neutral_bg_tertiary()
+                                                                                .lerp_to_gamma(
+                                                                                    t.danger(),
+                                                                                    0.14,
+                                                                                );
+                                                                            artifact_badge(
+                                                                                ui,
+                                                                                "Conflict (creates copy)",
+                                                                                t.danger(),
+                                                                                fill,
+                                                                            );
+                                                                        } else if candidate
+                                                                            .updated_since_import
+                                                                        {
+                                                                            let (ink, fill) = if t
+                                                                                .light()
+                                                                            {
+                                                                                (
+                                                                                    Color32::from_rgb(
+                                                                                        146, 90, 0,
+                                                                                    ),
+                                                                                    Color32::from_rgb(
+                                                                                        254, 243,
+                                                                                        199,
+                                                                                    ),
+                                                                                )
+                                                                            } else {
+                                                                                let yellow = t
+                                                                                    .fg()
+                                                                                    .get_color(
+                                                                                        Palette::Yellow,
+                                                                                    );
+                                                                                (
+                                                                                    yellow,
+                                                                                    t.neutral_bg_tertiary()
+                                                                                        .lerp_to_gamma(
+                                                                                            yellow,
+                                                                                            0.16,
+                                                                                        ),
+                                                                                )
+                                                                            };
+                                                                            artifact_badge(
+                                                                                ui, "Updated",
+                                                                                ink, fill,
+                                                                            );
+                                                                        } else if candidate
+                                                                            .already_imported
+                                                                        {
+                                                                            artifact_badge(
+                                                                                ui,
+                                                                                "Already imported",
+                                                                                t.neutral_fg_secondary(),
+                                                                                t.neutral_bg_tertiary(),
+                                                                            );
+                                                                        }
+                                                                        if candidate.is_git_tracked
+                                                                        {
+                                                                            artifact_badge(
+                                                                                ui,
+                                                                                "Tracked",
+                                                                                t.neutral_fg_secondary(),
+                                                                                t.neutral_bg_tertiary(),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                });
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(Space::Xs.pts());
+                                                }
+                                            });
+                                    }
+                                }
                             }
-                        }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Cancel").min_size(min_btn))
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                    });
-                });
+
+                            ui.add_space(Space::Sm.pts());
+                            paint_modal_hairline(ui, t, inner_w);
+                            ui.add_space(Space::Md.pts());
+
+                            let (selected_count, busy) = match &self.artifact_modal {
+                                Some(ArtifactModal {
+                                    state: ArtifactModalState::Ready { items, .. },
+                                }) => (items.iter().filter(|(_, checked)| *checked).count(), false),
+                                _ => (0, true),
+                            };
+                            let action_h = if touch { TOUCH_BUTTON_HEIGHT } else { 30.0 };
+                            let (footer_rect, _) = ui
+                                .allocate_exact_size(vec2(inner_w, action_h), Sense::hover());
+                            if !busy {
+                                let count_label = GlyphonLabel::new(
+                                    &format!("{selected_count} selected"),
+                                    t.neutral_fg_secondary(),
+                                )
+                                .font_size(STAMP_SIZE)
+                                .build(ui.ctx());
+                                let count_y = footer_rect.center().y - count_label.size.y / 2.0;
+                                count_label.paint(ui.painter(), pos2(footer_rect.left(), count_y));
+                            }
+                            let (import_clicked, next_right) = paint_modal_action_button(
+                                ui,
+                                t,
+                                self.salt.with("artifact_modal_import"),
+                                footer_rect.right(),
+                                footer_rect.top(),
+                                action_h,
+                                "Import selected",
+                                true,
+                                selected_count > 0 && !busy,
+                                touch,
+                            );
+                            if import_clicked {
+                                if let Some(ArtifactModal {
+                                    state: ArtifactModalState::Ready { items, .. },
+                                }) = &self.artifact_modal
+                                {
+                                    import_list = Some(
+                                        items
+                                            .iter()
+                                            .filter(|(_, checked)| *checked)
+                                            .map(|(c, _)| c.clone())
+                                            .collect(),
+                                    );
+                                }
+                            }
+                            let (cancel_clicked, _) = paint_modal_action_button(
+                                ui,
+                                t,
+                                self.salt.with("artifact_modal_cancel"),
+                                next_right - Space::Xs.pts(),
+                                footer_rect.top(),
+                                action_h,
+                                "Cancel",
+                                false,
+                                !busy,
+                                touch,
+                            );
+                            if cancel_clicked {
+                                close = true;
+                            }
+                        });
+                    },
+                );
+                paint_plate_stroke(
+                    ui,
+                    card_resp.rect,
+                    Radius::Surface.corner(),
+                    t.neutral_bg_tertiary(),
+                );
             });
 
         if let Some(selected) = import_list {
             self.start_artifact_import(selected);
-        } else if close
-            || (modal.should_close()
-                && !matches!(
-                    self.artifact_modal,
-                    Some(ArtifactModal { state: ArtifactModalState::Importing(_) })
-                ))
-        {
+        } else if close || (dismissed && !is_importing) {
             self.artifact_modal = None;
         }
     }
 }
 
-fn artifact_badge(ui: &mut Ui, t: &Theme, label: &str, ink: Color32) {
+fn paint_modal_hairline(ui: &mut Ui, t: &Theme, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, STROKE_HAIRLINE), Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(STROKE_HAIRLINE, t.neutral_bg_tertiary()),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_modal_action_button(
+    ui: &Ui, t: &Theme, id: Id, right: f32, top: f32, height: f32, label: &str, primary: bool,
+    enabled: bool, touch: bool,
+) -> (bool, f32) {
+    let (plate, ink) = match (primary, enabled) {
+        (true, true) => (t.neutral_fg(), t.neutral_bg()),
+        (true, false) => (t.neutral_bg_tertiary(), t.neutral_fg_secondary()),
+        (false, true) => (t.neutral_bg_tertiary(), t.neutral_fg()),
+        (false, false) => (t.neutral_bg_tertiary(), t.neutral_fg_secondary()),
+    };
+    let said = ui
+        .painter()
+        .layout_no_wrap(label.into(), FontId::proportional(TRACE_SIZE), ink);
+    let pad_x = if touch { Space::Lg.pts() } else { Space::Md.pts() };
+    let size = vec2(said.size().x + 2.0 * pad_x, height);
+    let button = Rect::from_min_size(pos2(right - size.x, top), size);
+    let resp = if enabled {
+        hand(ui, button, id)
+    } else {
+        ui.interact(button, id, Sense::hover())
+    };
+    let fill = if enabled && resp.hovered() && !primary {
+        t.wash_toward_neutral_fg(plate, Theme::HOVER_WASH)
+    } else {
+        plate
+    };
+    ui.painter()
+        .rect_filled(button, Radius::Control.corner(), fill);
+    ui.painter()
+        .galley(button.center() - said.size() / 2.0, said, ink);
+    (enabled && resp.clicked(), button.left())
+}
+
+fn artifact_badge(ui: &mut Ui, label: &str, ink: Color32, fill: Color32) {
     let galley = ui
         .painter()
         .layout_no_wrap(label.into(), FontId::proportional(STAMP_SIZE), ink);
     let pad = vec2(Space::Xs.pts(), 1.5);
     let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
     ui.painter()
-        .rect_filled(rect, Radius::Control.corner(), t.neutral_bg_tertiary());
+        .rect_filled(rect, Radius::Control.corner(), fill);
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, ink);
 }
@@ -3955,9 +4305,31 @@ impl Turn<'_> {
                             toggled = Some(group_key);
                         }
                         y += row_h + Space::Sm.pts();
-                        if !expanded {
-                            continue;
+                        if expanded {
+                            const CHILD_INDENT: f32 = 14.0;
+                            let child_left = left + CHILD_INDENT;
+                            let child_width = (width - CHILD_INDENT).max(40.0);
+                            for tool in group_tools {
+                                let whole = || format!("{}:all", tool.id);
+                                let opened = row.opened.contains(&tool.id);
+                                let all = opened && row.opened.contains(&whole());
+                                let (height, click) = self.tool(
+                                    ui,
+                                    tool,
+                                    pos2(child_left, y),
+                                    child_width,
+                                    opened,
+                                    all,
+                                );
+                                y += height + Space::Sm.pts();
+                                toggled = match click {
+                                    Some(Click::Fold) => Some(tool.id.clone()),
+                                    Some(Click::All) => Some(whole()),
+                                    None => toggled,
+                                };
+                            }
                         }
+                        continue;
                     }
                     idx = start;
                 }
@@ -4186,7 +4558,7 @@ impl Turn<'_> {
             _ => None,
         };
         let copy = Rect::from_min_size(
-            pos2(plate.left(), y + MESSAGE_ACTION_GAP),
+            pos2(plate.left().round(), (y + MESSAGE_ACTION_GAP).round()),
             egui::Vec2::splat(action_size),
         );
         let pencil = copy.translate(vec2(action_size, 0.0));
@@ -4333,9 +4705,12 @@ impl Turn<'_> {
         let t = self.t;
         let dim = t.neutral_fg_secondary();
         // a call the turn never finished isn't still going once the turn isn't
+        let in_flight = self.state == State::Running && !tool.done && !tool.failed;
         let verb = if self.state == State::Running { tool.verb() } else { tool.verb_after() };
         let verb_ink = if tool.failed {
             t.danger()
+        } else if in_flight {
+            t.neutral_fg()
         } else if t.light() {
             t.neutral_fg().lerp_to_gamma(dim, 0.35)
         } else {
@@ -4345,8 +4720,19 @@ impl Turn<'_> {
             .font_size(TRACE_SIZE)
             .build(ui.ctx());
         let height = verb.size.y;
-        let mut x = at.x + verb.size.x + Space::Xs.pts();
-        verb.paint(ui.painter(), at);
+        let verb_w = verb.size.x;
+        let mut x = at.x;
+        if in_flight {
+            let phase = (ui.input(|i| i.time) * 3.2).sin() as f32 * 0.5 + 0.5;
+            let alpha = 0.45 + 0.55 * phase;
+            let dot_center = pos2(x + 3.5, at.y + height * 0.5);
+            ui.painter()
+                .circle_filled(dot_center, 3.0, t.accent().gamma_multiply(alpha));
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+            x += 11.0;
+        }
+        verb.paint(ui.painter(), pos2(x, at.y));
+        x += verb_w + Space::Xs.pts();
 
         let count = |sign: char, n: Option<u32>, hue: Palette| {
             let n = n.filter(|n| *n > 0)?;
@@ -4492,7 +4878,7 @@ impl Turn<'_> {
         let model = view
             .model
             .as_deref()
-            .map_or("Default".to_string(), model_name);
+            .map_or("Default".to_string(), display_model_name);
         let delivered = view.delivered.map(|at| ("Delivered", clock(at)));
         let agent = self.agent.title();
         let permission = permission_label(view.permission.as_deref());
@@ -4535,6 +4921,116 @@ fn effort_label(effort: &str) -> String {
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
         None => String::new(),
+    }
+}
+
+/// Formats model IDs cleanly for display, preserving OpenAI reasoning prefixes (`o1`, `o3`, `o4`)
+/// and spacing `GPT-*` variants (`gpt-5.4-mini` -> `"GPT-5.4 mini"`, `gpt-5.3-codex` -> `"GPT-5.3 Codex"`).
+pub(super) fn display_model_name(id: &str) -> String {
+    let trimmed = id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_date_token = |part: &str| {
+        (part.len() == 8 && part.chars().all(|c| c.is_ascii_digit()))
+            || (part.len() == 4
+                && part.starts_with("20")
+                && part.chars().all(|c| c.is_ascii_digit()))
+    };
+    let format_openai_tag = |part: &str| -> String {
+        match part.to_ascii_lowercase().as_str() {
+            "mini" => "mini".into(),
+            "nano" => "nano".into(),
+            "preview" => "preview".into(),
+            "codex" => "Codex".into(),
+            "pro" => "Pro".into(),
+            "turbo" => "Turbo".into(),
+            "high" => "High".into(),
+            _ => {
+                let mut letters = part.chars();
+                match letters.next() {
+                    Some(first) => first.to_uppercase().chain(letters).collect(),
+                    None => String::new(),
+                }
+            }
+        }
+    };
+
+    // OpenAI o-series reasoning models (`o1`, `o3`, `o4-mini`, `o3-pro`, ...)
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'o' && bytes[1].is_ascii_digit() {
+        let parts: Vec<&str> = trimmed.split('-').collect();
+        let prefix = parts[0].to_ascii_lowercase();
+        let mut out = vec![prefix];
+        let mut i = 1;
+        while i < parts.len() {
+            let p = parts[i];
+            // Stop at YYYY-MM-DD or YYYYMMDD release stamps.
+            if is_date_token(p) {
+                break;
+            }
+            if !p.is_empty() && !p.eq_ignore_ascii_case("latest") {
+                out.push(format_openai_tag(p));
+            }
+            i += 1;
+        }
+        return out.join(" ");
+    }
+
+    // OpenAI GPT models (`gpt-5.4-mini` -> `GPT-5.4 mini`, `gpt-5.3-codex` -> `GPT-5.3 Codex`)
+    if let Some(rest) = lower
+        .starts_with("gpt-")
+        .then(|| &trimmed[4..])
+    {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if let Some((first, tail)) = parts.split_first() {
+            let mut out = vec![format!("GPT-{first}")];
+            for &p in tail {
+                if is_date_token(p) {
+                    break;
+                }
+                if !p.is_empty() && !p.eq_ignore_ascii_case("latest") {
+                    out.push(format_openai_tag(p));
+                }
+            }
+            return out.join(" ");
+        }
+    }
+
+    model_name(trimmed)
+}
+
+/// Flattens a user prompt for the 2-line minimap hover card, stripping Markdown code fence lines
+/// (` ```rust `, ` ``` `, `~~~`) so raw fence markers don't pollute the preview.
+pub(super) fn strip_code_fences_for_preview(prompt: &str) -> String {
+    let mut cleaned = String::new();
+    for line in prompt.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            continue;
+        }
+        for word in trimmed.split_whitespace() {
+            let word = word.trim_matches('`');
+            if word.is_empty() {
+                continue;
+            }
+            if !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+            cleaned.push_str(word);
+            if cleaned.len() >= 240 {
+                return cleaned;
+            }
+        }
+    }
+    if cleaned.is_empty() {
+        prompt
+            .chars()
+            .take(240)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        cleaned
     }
 }
 

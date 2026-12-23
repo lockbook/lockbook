@@ -79,12 +79,18 @@ impl Theme {
 
     /// Accent ink (selection, folders, links).
     pub fn accent(&self) -> Color32 {
-        self.fg().get_color(self.accent_hue)
+        match (self.current, self.accent_hue) {
+            (Mode::Dark, Palette::Black) | (Mode::Light, Palette::White) => self.neutral_fg(),
+            _ => self.fg().get_color(self.accent_hue),
+        }
     }
 
     /// Accent from the background pole, for washes and tints under content.
     pub fn accent_bg(&self) -> Color32 {
-        self.bg().get_color(self.accent_hue)
+        match (self.current, self.accent_hue) {
+            (Mode::Dark, Palette::Black) | (Mode::Light, Palette::White) => self.neutral_fg(),
+            _ => self.bg().get_color(self.accent_hue),
+        }
     }
 
     /// Destructive ink — theme red.
@@ -766,5 +772,18 @@ mod tests {
         }
         // one that already reads is left alone
         assert_eq!(readable_on(theme.dim.blue, theme.bright.grey), theme.dim.blue);
+    }
+
+    #[test]
+    fn monochrome_accent_stays_visible_in_both_modes() {
+        let dark_ink = Theme::default(Mode::Dark).with_accent(Palette::Black);
+        assert_eq!(dark_ink.accent(), dark_ink.neutral_fg());
+        assert_eq!(dark_ink.accent_bg(), dark_ink.neutral_fg());
+        assert!(apca(dark_ink.accent(), dark_ink.neutral_bg()) >= MIN_TEXT_LC);
+
+        let light_white = Theme::default(Mode::Light).with_accent(Palette::White);
+        assert_eq!(light_white.accent(), light_white.neutral_fg());
+        assert_eq!(light_white.accent_bg(), light_white.neutral_fg());
+        assert!(apca(light_white.accent(), light_white.neutral_bg()) >= MIN_TEXT_LC);
     }
 }
