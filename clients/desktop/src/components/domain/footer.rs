@@ -80,8 +80,8 @@ impl SyncIndicator {
 
     fn durability_note(self) -> &'static str {
         match self {
-            Self::Synced => "All changes encrypted & synced",
-            Self::Pending => "Encrypted locally · pending sync",
+            Self::Synced => "All changes synced",
+            Self::Pending => "Saved locally · pending sync",
             Self::Syncing => "Saved locally · syncing changes",
             Self::Offline => "Saved on this device · will sync online",
             Self::OutOfSpace => "Edits still save locally · over data cap",
@@ -887,11 +887,11 @@ mod tests {
         );
         assert_ne!(
             ind.durability_note(),
-            "All changes encrypted & synced",
+            "All changes synced",
             "unsynced local changes must not claim all changes are synced"
         );
         assert_eq!(ind.short_label(), "Unsynced changes");
-        assert_eq!(ind.durability_note(), "Encrypted locally · pending sync");
+        assert_eq!(ind.durability_note(), "Saved locally · pending sync");
         assert_eq!(format_unsynced_count(1), "1 change unsynced");
         assert_eq!(format_unsynced_count(3), "3 changes unsynced");
 
@@ -899,7 +899,7 @@ mod tests {
         let synced = SyncIndicator::from_status(&status);
         assert_eq!(synced, SyncIndicator::Synced);
         assert_eq!(synced.popover_dot_tone(), StatusTone::Success);
-        assert_eq!(synced.durability_note(), "All changes encrypted & synced");
+        assert_eq!(synced.durability_note(), "All changes synced");
     }
 
     #[test]
