@@ -2656,8 +2656,8 @@ fn paint_inline_readme(
     }
 
     let body_r = Rect::from_min_max(
-        pos2(content_x, head_r.bottom() + 6.0),
-        pos2(card_r.right(), card_r.bottom()),
+        pos2(content_x, head_r.bottom() + 8.0),
+        pos2((card_r.right() - 16.0).max(content_x + 24.0), card_r.bottom()),
     );
     let readme_color = app.session.ready().and_then(|r| {
         let files = r.workspace.files.read().unwrap();
@@ -3132,7 +3132,7 @@ fn paint_card_grid(
         ui.painter().rect_filled(card_r, card_corners, footer_bg);
 
         // Live Presentation::Card preview stage: full-bleed for visual media (drawings/images),
-        // crisp 14×13pt inset + 28pt soft bottom fade for miniature Markdown/text documents.
+        // crisp 16×16pt padding + 38pt soft bottom fade for miniature Markdown/text documents.
         ui.painter().rect_filled(
             vp_r,
             CornerRadius { nw: card_rad_u8, ne: card_rad_u8, sw: 0, se: 0 },
@@ -3144,8 +3144,8 @@ fn paint_card_grid(
                     vp_r
                 } else {
                     Rect::from_min_max(
-                        pos2(vp_r.left() + 14.0, vp_r.top() + 13.0),
-                        pos2(vp_r.right() - 14.0, vp_r.bottom()),
+                        pos2(vp_r.left() + 16.0, vp_r.top() + 16.0),
+                        pos2(vp_r.right() - 16.0, vp_r.bottom()),
                     )
                 };
                 let saved = item.effective_color.map(|c| {

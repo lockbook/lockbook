@@ -1856,11 +1856,13 @@ impl Editor {
             print_ast(root);
         }
 
-        ui.painter().rect_filled(
-            ui.max_rect(),
-            0.,
-            self.edit.renderer.ctx.get_lb_theme().neutral_bg(),
-        );
+        if !self.in_card {
+            ui.painter().rect_filled(
+                ui.max_rect(),
+                0.,
+                self.edit.renderer.ctx.get_lb_theme().neutral_bg(),
+            );
+        }
         self.edit.renderer.apply_theme(ui);
         ui.spacing_mut().item_spacing.x = 0.;
 
@@ -2407,12 +2409,16 @@ impl Editor {
                         }
                         // Editor background, bounded to the viewport (see the
                         // `fill(TRANSPARENT)` note on the Frame). First shape in
-                        // the scope, so it sits behind all content.
-                        ui.painter().rect_filled(
-                            canvas_rect,
-                            0.0,
-                            self.edit.renderer.ctx.get_lb_theme().neutral_bg(),
-                        );
+                        // the scope, so it sits behind all content. When hosted
+                        // inside a card (`Presentation::Card`), the card owns its
+                        // rounded surface fill and outer padding around the text.
+                        if !self.in_card {
+                            ui.painter().rect_filled(
+                                canvas_rect,
+                                0.0,
+                                self.edit.renderer.ctx.get_lb_theme().neutral_bg(),
+                            );
+                        }
                         // an embed scrolls only by what its host hands it; a card takes the wheel
                         self.edit.scroll_area.touch_scroll = touch_scroll && !self.embedded;
                         self.edit.scroll_area.wheel = !self.embedded || self.in_card;
