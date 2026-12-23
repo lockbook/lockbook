@@ -3306,3 +3306,388 @@ fn clicking_embedded_images_in_thread_opens_vault_and_local_targets() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn lockbook_two_tier_provider_grouping_and_chatgpt_urls() {
+    let models = vec![
+        ModelInfo { id: "apple-on-device".into(), ..Default::default() },
+        ModelInfo { id: "gpt-5.4-mini".into(), ..Default::default() },
+        ModelInfo { id: "o3".into(), ..Default::default() },
+        ModelInfo { id: "claude-sonnet-5-5".into(), ..Default::default() },
+    ];
+    let groups = view::group_lockbook_models(&models);
+    assert_eq!(groups.on_device, vec![("Apple on device".into(), Some("apple-on-device".into()))]);
+    assert_eq!(
+        groups.chatgpt,
+        vec![
+            ("GPT-5.4 mini".into(), Some("gpt-5.4-mini".into())),
+            ("o3".into(), Some("o3".into())),
+        ]
+    );
+    assert_eq!(groups.anthropic, vec![("Sonnet 5.5".into(), Some("claude-sonnet-5-5".into()))]);
+
+    // Verify TouchMenu::Model renders all three provider sub-groups cleanly under Lockbook,
+    // emits lb://chatgpt/signin & lb://chatgpt/signout, and keeps ChatGPT out of top-level harnesses.
+    let mut t = TestWs::new();
+    let id = t.doc("two-tier.thread", "");
+    t.ws.open_file(id, true, true);
+    t.idle(id);
+    t.ctx.set_os(egui::os::OperatingSystem::IOS);
+    t.size = egui::vec2(390.0, 844.0);
+    {
+        let chat = thread(&mut t);
+        chat.set_harness_cli(Harness::ClaudeCode, "nowhere");
+        chat.set_harness_cli(Harness::Codex, "nowhere");
+        chat.set_harness_cli(Harness::Antigravity, "nowhere");
+        chat.asked = true;
+        chat.keyed = false;
+        chat.chatgpt_status = lb_chat::chatgpt::Status::default();
+        chat.models = vec![ModelInfo { id: "apple-on-device".into(), ..Default::default() }];
+    }
+    t.frame();
+    t.frame();
+
+    let salt = thread(&mut t).salt;
+    let model_btn = t
+        .ctx
+        .read_response(salt.with("thread_model"))
+        .expect("model picker button");
+    click(&mut t, model_btn.rect.center());
+    assert_eq!(thread(&mut t).touch_menu, Some(TouchMenu::Model));
+
+    // Signed-out state: On-Device model + quiet ChatGPT sign-in + quiet Anthropic add-key row.
+    assert!(
+        t.ctx.read_response(salt.with(("tm_lb_on_device", 0usize))).is_some(),
+        "On-Device section must list Apple on device"
+    );
+    let signin_row = t
+        .ctx
+        .read_response(salt.with("tm_chatgpt_signin"))
+        .expect("Sign in with ChatGPT row");
+    assert!(
+        t.ctx.read_response(salt.with("tm_anthropic_key")).is_some(),
+        "Anthropic section must show Add an Anthropic key… when unkeyed"
+    );
+    click(&mut t, signin_row.rect.center());
+    assert!(
+        t.opened_urls.iter().any(|u| u == "lb://chatgpt/signin"),
+        "expected lb://chatgpt/signin in {:?}",
+        t.opened_urls
+    );
+
+    // Signed-in + keyed state: live ChatGPT models + Sign out + live Anthropic models.
+    {
+        let chat = thread(&mut t);
+        chat.keyed = true;
+        chat.chatgpt_status = lb_chat::chatgpt::Status {
+            signed_in: true,
+            label: Some("travis@example.com".into()),
+            ..Default::default()
+        };
+        chat.models = models;
+    }
+    t.frame();
+    let model_btn = t
+        .ctx
+        .read_response(salt.with("thread_model"))
+        .expect("model picker button");
+    click(&mut t, model_btn.rect.center());
+
+    assert!(t.ctx.read_response(salt.with(("tm_lb_on_device", 0usize))).is_some());
+    assert!(t.ctx.read_response(salt.with(("tm_lb_chatgpt", 0usize))).is_some());
+    assert!(t.ctx.read_response(salt.with(("tm_lb_chatgpt", 1usize))).is_some());
+    assert!(t.ctx.read_response(salt.with(("tm_lb_anthropic", 0usize))).is_some());
+    assert!(
+        t.ctx.read_response(salt.with("tm_anthropic_key")).is_none(),
+        "Add an Anthropic key… must hide once keyed"
+    );
+    let signout_row = t
+        .ctx
+        .read_response(salt.with("tm_chatgpt_signout"))
+        .expect("Sign out row under ChatGPT group");
+    click(&mut t, signout_row.rect.center());
+    assert!(
+        t.opened_urls.iter().any(|u| u == "lb://chatgpt/signout"),
+        "expected lb://chatgpt/signout in {:?}",
+        t.opened_urls
+    );
+}
+
+#[test]
+fn intermediate_item_said_renders_as_markdown_prose_not_muted_thinking_trace() {
+    let now = chrono::Local::now().timestamp_millis();
+    let turn = Uuid::new_v4();
+    let mut lines = Buffer::default();
+    lines.push(line(
+        now - 6000,
+        "travis",
+        Body::Session {
+            harness: "claude_code".into(),
+            native: "s1".into(),
+            cwd: DIR.into(),
+        },
+    ));
+    lines.push(line(now - 5000, "travis", ask(turn, "Summarize and run tests")));
+    for item in [
+        Item::Thought { text: "Internal reasoning trace".into() },
+        call("c1", "Read", "src/lib.rs"),
+        result("c1", Detail::None),
+        said("**Summary**\n1. Item"),
+        call("c2", "Bash", "cargo test"),
+        result("c2", Detail::None),
+        said("Final"),
+    ] {
+        lines.push(line(now - 3000, "travis", Body::Item { turn, agent: None, item }));
+    }
+    lines.push(line(now - 1000, "travis", Body::End { turn, outcome: Outcome::Done, detail: None }));
+
+    let Some((mut t, _)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+
+    // Even while the turn's thinking/tool trace is folded, intermediate `Item::Said` renders
+    // as real parsed Markdown prose via `row.said` (NOT hidden or demoted into a muted trace).
+    let said_idx = {
+        let row = &thread(&mut t).rows[0];
+        assert_eq!(row.trace, Rect::NOTHING, "thinking & tool trace starts folded");
+        assert_eq!(row.view.answer, "Final");
+        assert_eq!(row.said.len(), 1, "only intermediate Step::Said gets a Markdown prose reader");
+        let (&idx, reader) = row.said.iter().next().unwrap();
+        assert_eq!(reader.renderer.buffer.current.text, "**Summary**\n1. Item");
+        assert!(
+            !reader.renderer.fragments.is_empty(),
+            "intermediate Step::Said must lay out Markdown fragments even when trace is folded"
+        );
+        // Verify Markdown actually parsed bold `**Summary**` instead of raw plain text with asterisks.
+        let has_bold_summary = reader.renderer.fragments.iter().any(|f| {
+            f.style_stack.last().is_some_and(|s| s.format.bold)
+                && reader.renderer.buffer[f.source_range].contains("Summary")
+        });
+        assert!(has_bold_summary, "intermediate Step::Said must render **Summary** as bold Markdown");
+        // Verify `Item::Thought` was NOT placed into `row.said`.
+        assert!(
+            !row.said
+                .values()
+                .any(|r| r.renderer.buffer.current.text.contains("Internal reasoning")),
+            "Item::Thought must remain in the muted trace, not in Markdown prose readers"
+        );
+        idx
+    };
+
+    // Expanding the trace renders Thought/Tools in the collapsible gutter while intermediate
+    // `Step::Said` continues to render via its Markdown prose `MdEdit`.
+    thread(&mut t).rows[0].fold.chosen = Some(true);
+    t.frame();
+    t.frame();
+    let row = &thread(&mut t).rows[0];
+    assert_ne!(row.trace, Rect::NOTHING, "expanded trace draws");
+    let reader = row.said.get(&said_idx).expect("intermediate Step::Said reader");
+    assert!(!reader.renderer.fragments.is_empty());
+    assert!(!row.answer.renderer.fragments.is_empty());
+}
+
+#[test]
+fn continue_here_in_place_respects_idle_vs_active_elsewhere_host() {
+    let now = chrono::Local::now().timestamp_millis();
+    // sample(now) has turn 0 done and turn 1 actively open on travis-mac.
+    let (lines, underway) = sample(now);
+    let Some((mut t, id)) = open(&lines) else { return };
+    t.frame();
+    t.frame();
+
+    assert!(matches!(thread(&mut t).host(), Host::Elsewhere { .. }));
+    assert!(thread(&mut t).running_elsewhere(), "open turn on other device marks running_elsewhere");
+
+    // While active elsewhere, clicking `"Continue here…"` must be disabled and NOT open the modal.
+    let salt = thread(&mut t).salt;
+    let continue_btn = t
+        .ctx
+        .read_response(salt.with("thread_continue_here"))
+        .expect("Continue here… button");
+    click(&mut t, continue_btn.rect.center());
+    assert!(
+        thread(&mut t).continue_modal.is_none(),
+        "Continue here… must stay disabled while a turn is running on another device"
+    );
+
+    // End the remote turn so the thread is idle on the other device.
+    let mut idle_lines = thread(&mut t).buffer.clone();
+    idle_lines.push(line(
+        now,
+        "travis",
+        Body::End { turn: underway, outcome: Outcome::Done, detail: None },
+    ));
+    t.ws.core
+        .write_document(id, &idle_lines.serialize())
+        .unwrap();
+    thread(&mut t).reload(&idle_lines.serialize());
+    t.frame();
+    t.frame();
+    assert!(!thread(&mut t).running_elsewhere());
+
+    // Now clicking `"Continue here…"` opens the lightweight DS modal.
+    let continue_btn = t
+        .ctx
+        .read_response(salt.with("thread_continue_here"))
+        .expect("Continue here… button");
+    click(&mut t, continue_btn.rect.center());
+    assert!(thread(&mut t).continue_modal.is_some());
+    assert!(t.ws.has_modal_open());
+
+    // Confirming with a local folder claims the thread IN PLACE (same document id, Host::Here).
+    let local_dir = std::env::temp_dir().join(format!("lb-continue-here-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&local_dir).unwrap();
+    thread(&mut t).continue_modal.as_mut().unwrap().dir = Some(local_dir.clone());
+    t.frame();
+    let confirm_btn = t
+        .ctx
+        .read_response(salt.with("continue_confirm_btn"))
+        .expect("Continue here modal confirm button");
+    click(&mut t, confirm_btn.rect.center());
+    until(&mut t, "in-place pull-handoff finishes", |chat| chat.handoffing.is_none());
+
+    let chat = thread(&mut t);
+    assert_eq!(chat.id, id, "Continue here must keep the same .thread document");
+    assert_eq!(chat.error, None);
+    assert_eq!(chat.host(), Host::Here);
+    assert_eq!(chat.dir(), Some(local_dir.clone()));
+    assert!(chat.continue_modal.is_none());
+    let _ = std::fs::remove_dir_all(&local_dir);
+}
+
+#[test]
+fn deferred_harness_switch_waits_until_next_message_sends() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("first on claude".into());
+    until(&mut t, "first turn ends", |chat| all_ended(chat, 1));
+    t.idle(id);
+
+    let session_count = |buf: &Buffer| {
+        buf.lines()
+            .filter(|l| matches!(l.body, Body::Session { .. }))
+            .count()
+    };
+    let initial_sessions = session_count(&thread(&mut t).buffer);
+    assert_eq!(thread(&mut t).agent(), Agent::Runs(Harness::ClaudeCode));
+
+    // Switching harness mid-thread stores pending UI state WITHOUT cluttering `.thread` with Body::Session.
+    thread(&mut t).queue_harness_switch(Harness::Codex);
+    assert_eq!(thread(&mut t).pending_harness, Some(Harness::Codex));
+    assert_eq!(thread(&mut t).agent(), Agent::Runs(Harness::Codex));
+    assert_eq!(
+        session_count(&thread(&mut t).buffer),
+        initial_sessions,
+        "deferred switch must not append Body::Session before a message is sent"
+    );
+    let saved = Buffer::new(&t.ws.core.read_document(id).unwrap());
+    assert_eq!(session_count(&saved), initial_sessions);
+
+    // Switching back cancels the pending switch with zero Body::Session writes.
+    thread(&mut t).queue_harness_switch(Harness::ClaudeCode);
+    assert_eq!(thread(&mut t).pending_harness, None);
+    assert_eq!(thread(&mut t).agent(), Agent::Runs(Harness::ClaudeCode));
+    assert_eq!(session_count(&thread(&mut t).buffer), initial_sessions);
+
+    // Queue switch to Codex again and send: handoff executes on send and runs on Codex.
+    thread(&mut t).queue_harness_switch(Harness::Codex);
+    thread(&mut t).send("second on codex".into());
+    until(&mut t, "codex turn ends", |chat| all_ended(chat, 2));
+    t.idle(id);
+
+    let chat = thread(&mut t);
+    assert_eq!(chat.error, None);
+    assert_eq!(chat.pending_harness, None);
+    assert_eq!(chat.agent(), Agent::Runs(Harness::Codex));
+    let latest = lb_thread::latest_session(&chat.buffer).expect("latest session");
+    assert_eq!(latest.harness, "codex");
+    assert!(!latest.native.is_empty());
+}
+
+#[test]
+fn slash_clear_starts_fresh_native_session_with_divider_preserving_history() {
+    let Some((mut t, id)) = open(&Buffer::default()) else { return };
+    thread(&mut t).send("first turn".into());
+    until(&mut t, "first turn ends", |chat| all_ended(chat, 1));
+    t.idle(id);
+
+    let first_turn_id = thread(&mut t).rows[0].view.id;
+    let first_native = lb_thread::latest_session(&thread(&mut t).buffer)
+        .expect("initial session")
+        .native
+        .to_string();
+    assert!(!first_native.is_empty());
+
+    // Sending `/clear` appends a fresh session boundary (`native: ""`) and renders a `"New session"`
+    // divider WITHOUT wiping visible transcript history.
+    thread(&mut t).send("/clear".into());
+    until(&mut t, "/clear persists", |chat| chat.clearing.is_none());
+    t.frame();
+    t.frame();
+
+    {
+        let chat = thread(&mut t);
+        assert_eq!(chat.error, None);
+        assert_eq!(chat.rows.len(), 1, "transcript history must be preserved across /clear");
+        let latest = lb_thread::latest_session(&chat.buffer).expect("cleared session line");
+        assert!(latest.native.is_empty(), "/clear must clear the native session pointer");
+        let dividers = chat.session_dividers();
+        assert_eq!(dividers.get(&first_turn_id).map(String::as_str), Some("New session"));
+        let salt = chat.salt;
+        assert!(
+            t.ctx.read_response(salt.with(("session_divider", first_turn_id))).is_some(),
+            "New session divider must render in the turn list"
+        );
+    }
+
+    // Next message runs a fresh native session while keeping both turns visible.
+    thread(&mut t).send("after clear".into());
+    until(&mut t, "second turn ends", |chat| all_ended(chat, 2));
+    t.idle(id);
+
+    let chat = thread(&mut t);
+    assert_eq!(chat.error, None);
+    assert_eq!(chat.rows.len(), 2);
+    let latest = lb_thread::latest_session(&chat.buffer).expect("new native session");
+    assert!(!latest.native.is_empty());
+    assert_ne!(latest.native, first_native, "post-/clear turn must start a fresh native session");
+    assert_eq!(
+        chat.session_dividers().get(&first_turn_id).map(String::as_str),
+        Some("New session"),
+        "New session divider remains between turn 1 and turn 2"
+    );
+}
+
+#[test]
+fn worktree_creation_builds_dedicated_worktree_under_lockbook_worktrees() {
+    let repo = std::env::temp_dir().join(format!("lb-wt-repo-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("git command")
+    };
+    assert!(git(&["init"]).status.success());
+    assert!(git(&["config", "user.email", "test@lockbook.net"]).status.success());
+    assert!(git(&["config", "user.name", "Test"]).status.success());
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    assert!(git(&["add", "README.md"]).status.success());
+    assert!(git(&["commit", "-m", "init"]).status.success());
+
+    let thread_id = Uuid::new_v4();
+    let wt = create_thread_worktree(&repo, thread_id)
+        .expect("worktree creation succeeds")
+        .expect("git repo returns Some(worktree_path)");
+    assert!(wt.is_dir(), "worktree directory exists on disk");
+    assert!(is_worktree_dir(&wt), "created worktree lives under ~/.lockbook/worktrees");
+    assert!(!is_worktree_dir(&repo), "original checkout is not under ~/.lockbook/worktrees");
+
+    // Clean up worktree + temp repo.
+    let _ = git(&["worktree", "remove", "--force", &wt.to_string_lossy()]);
+    if let Some(parent) = wt.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+    let _ = std::fs::remove_dir_all(&repo);
+}

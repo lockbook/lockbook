@@ -2486,6 +2486,9 @@ pub struct ThreadPrefs {
     /// Capture a serialized git checkpoint artifact when a turn settles cleanly.
     #[serde(default)]
     pub capture_git_checkpoint: bool,
+    /// Create a dedicated git worktree under `~/.lockbook/worktrees/<repo>/<branch>` on first send.
+    #[serde(default)]
+    pub use_new_worktree: bool,
 }
 
 impl Default for ThreadPrefs {
@@ -2499,6 +2502,7 @@ impl Default for ThreadPrefs {
             permission: None,
             auto_attach_embeds: true,
             capture_git_checkpoint: false,
+            use_new_worktree: false,
         }
     }
 }
