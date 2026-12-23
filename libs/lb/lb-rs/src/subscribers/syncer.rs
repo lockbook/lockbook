@@ -1233,6 +1233,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
                 _ => continue, // todo: possibly add some logging here
             };
 
+            self.live.cache_username(owner, &username);
             db.pub_key_lookup.insert(owner, username).unwrap();
         }
 

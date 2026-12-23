@@ -4733,6 +4733,7 @@ dependencies = [
  "test_utils",
  "time",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-appender",
  "tracing-logcat",
@@ -9097,7 +9098,6 @@ version = "26.12.21"
 dependencies = [
  "async-trait",
  "bincode 1.3.3",
- "futures",
  "lb-rs",
  "lockbook-server",
  "rand 0.8.7",
@@ -9371,8 +9371,11 @@ checksum = "212d5dcb2a1ce06d81107c3d0ffa3121fe974b73f068c8282cb1c32328113b6c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls 0.21.12",
  "tokio",
+ "tokio-rustls 0.24.1",
  "tungstenite",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -10118,6 +10121,7 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.8.7",
+ "rustls 0.21.12",
  "sha1",
  "thiserror 1.0.69",
  "url 2.5.8",

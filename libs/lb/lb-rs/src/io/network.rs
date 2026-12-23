@@ -3,13 +3,15 @@ use web_time::{Duration, Instant};
 #[cfg(not(target_family = "wasm"))]
 use bytes::Bytes;
 #[cfg(not(target_family = "wasm"))]
-use futures::stream;
-use futures::{Stream, StreamExt};
+use futures::{SinkExt, StreamExt, stream};
 use reqwest::{Body, Client, Response};
-use serde::de::DeserializeOwned;
+#[cfg(not(target_family = "wasm"))]
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 use crate::get_code_version;
-use crate::io::server::{ApiResult, MaybeSend, Server};
+#[cfg(not(target_family = "wasm"))]
+use crate::io::server::LiveConnection;
+use crate::io::server::{ApiResult, Server};
 use crate::model::account::Account;
 use crate::model::api::*;
 use crate::model::clock::{Timestamp, get_time};
@@ -95,50 +97,26 @@ impl Network {
         response.map_err(ApiError::from)
     }
 
-    async fn server_sent<Req: Request, T: DeserializeOwned>(
-        &self, account: &Account, request: Req,
-    ) -> Result<impl Stream<Item = T> + MaybeSend, ApiError<Req::Error>> {
-        let sent = self.send(account, request).await?;
-        if !sent.status().is_success() {
-            return Err(ApiError::ReceiveFailed(sent.status().to_string()));
-        }
-        let state = (Box::pin(sent.bytes_stream()), Vec::new());
-        Ok(futures::stream::unfold(state, |(mut bytes, mut buffer)| async move {
-            loop {
-                let Some(end) = buffer.iter().position(|byte| *byte == b'\n') else {
-                    let next = bytes.next();
-                    #[cfg(not(target_family = "wasm"))]
-                    let next = tokio::time::timeout(Duration::from_secs(45), next)
-                        .await
-                        .ok()?;
-                    #[cfg(target_family = "wasm")]
-                    let next = next.await;
-                    buffer.extend_from_slice(&next?.ok()?);
-                    continue;
-                };
-                let line: Vec<u8> = buffer.drain(..=end).collect();
-                let data = line.strip_prefix(b"data:");
-                if let Some(event) = data.and_then(|data| serde_json::from_slice(data).ok()) {
-                    return Some((event, (bytes, buffer)));
-                }
-            }
-        }))
+    fn signed<T: Request>(
+        &self, account: &Account, request: T,
+    ) -> Result<Vec<u8>, ApiError<T::Error>> {
+        let signed_request =
+            pubkey::sign(&account.private_key, &account.public_key(), request, self.get_time)
+                .map_err(ApiError::Sign)?;
+
+        WireFormat::CLIENT_DEFAULT
+            .serialize(&RequestWrapper {
+                signed_request,
+                client_version: (self.get_code_version)().into(),
+            })
+            .map_err(|err| ApiError::Serialize(err.to_string()))
     }
 
     async fn send<T: Request>(
         &self, account: &Account, request: T,
     ) -> Result<Response, ApiError<T::Error>> {
-        let signed_request =
-            pubkey::sign(&account.private_key, &account.public_key(), request, self.get_time)
-                .map_err(ApiError::Sign)?;
-
-        let client_version = String::from((self.get_code_version)());
-
+        let serialized_request = self.signed(account, request)?;
         let wire_format = WireFormat::CLIENT_DEFAULT;
-        let serialized_request = wire_format
-            .serialize(&RequestWrapper { signed_request, client_version: client_version.clone() })
-            .map_err(|err| ApiError::Serialize(err.to_string()))?;
-
         if serialized_request.len() > 10 * 1024 * 1024 {
             warn!(
                 "making network request with {} bytes ({:?})",
@@ -157,7 +135,7 @@ impl Network {
                 format!("{}{}", url, T::ROUTE).as_str(),
             )
             .body(body)
-            .header("Accept-Version", client_version)
+            .header("Accept-Version", (self.get_code_version)())
             .header(WIRE_FORMAT_HEADER, wire_format.as_str())
             .header(OS_HEADER, client_os())
             .header(CLIENT_HEADER, self.client_type.as_str())
@@ -208,6 +186,39 @@ fn body_for(serialized_request: Vec<u8>) -> Body {
 #[cfg(target_family = "wasm")]
 fn body_for(serialized_request: Vec<u8>) -> Body {
     Body::from(serialized_request)
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct LiveSocket {
+    socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    last_read: tokio::time::Instant,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl LiveConnection for LiveSocket {
+    async fn send(&mut self, message: ClientMessage) -> ApiResult<LiveRequest> {
+        let bytes = bincode::serialize(&message).map_err(|e| ApiError::Serialize(e.to_string()))?;
+        self.socket
+            .send(Message::binary(bytes))
+            .await
+            .map_err(|e| ApiError::SendFailed(e.to_string()))
+    }
+
+    async fn recv(&mut self) -> Option<ServerMessage> {
+        loop {
+            let deadline = self.last_read + Duration::from_secs(45);
+            let frame = tokio::time::timeout_at(deadline, self.socket.next())
+                .await
+                .ok()??
+                .ok()?;
+            self.last_read = tokio::time::Instant::now();
+            match frame {
+                Message::Binary(data) => return bincode::deserialize(&data).ok(),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                _ => return None,
+            }
+        }
+    }
 }
 
 impl Server for Network {
@@ -277,22 +288,30 @@ impl Server for Network {
         self.request(account, request).await
     }
 
-    async fn doc_events(
-        &self, account: &Account,
-    ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>> {
-        self.server_sent(account, DocEventsRequest {}).await
-    }
+    #[cfg(not(target_family = "wasm"))]
+    async fn live(&self, account: &Account) -> Result<impl LiveConnection, ApiError<DocLogError>> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-    async fn doc_live(
-        &self, account: &Account, request: DocLiveRequest,
-    ) -> Result<impl Stream<Item = LiveMessage> + MaybeSend, ApiError<DocLogError>> {
-        self.server_sent(account, request).await
-    }
-
-    async fn doc_signal(
-        &self, account: &Account, request: DocSignalRequest,
-    ) -> ApiResult<DocSignalRequest> {
-        self.request(account, request).await
+        let route = LiveRequest::ROUTE;
+        let signed = self.signed(account, LiveRequest { route: route.into() })?;
+        let url = format!("{}{route}", account.api_url.trim_end_matches('/'));
+        let mut request = url
+            .replacen("http", "ws", 1)
+            .into_client_request()
+            .map_err(|e| ApiError::SendFailed(e.to_string()))?;
+        let headers = request.headers_mut();
+        let auth = format!("Lockbook {}", base64::encode(signed));
+        headers.insert("Authorization", auth.parse().map_err(|_| ApiError::InvalidAuth)?);
+        headers.insert(
+            "Accept-Version",
+            (self.get_code_version)()
+                .parse()
+                .map_err(|_| ApiError::BadRequest)?,
+        );
+        let (socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .map_err(|e| ApiError::SendFailed(e.to_string()))?;
+        Ok(LiveSocket { socket, last_read: tokio::time::Instant::now() })
     }
 
     async fn get_public_key(

@@ -8,10 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use db_rs::View;
-use futures::Stream;
 use lb_rs::io::copy::copy_db;
 use lb_rs::io::network::ApiError;
-use lb_rs::io::server::{ApiResult, MaybeSend, Server};
+use lb_rs::io::server::{ApiResult, LiveConnection, Server};
 use lb_rs::model::account::Account;
 use lb_rs::model::api::*;
 use lb_rs::model::crypto::EncryptedDocument;
@@ -61,8 +60,7 @@ impl<D: DocumentService> ServerState<Nop, Nop, Nop, D> {
             discord_client: Default::default(),
             recent_new_account_ips: Default::default(),
             clock: Default::default(),
-            doc_events: Default::default(),
-            doc_live: Default::default(),
+            live: Default::default(),
         }
     }
 }
@@ -85,8 +83,7 @@ impl<D: DocumentService> ServerState<Nop, Nop, Nop, D> {
             discord_client: self.discord_client.clone(),
             recent_new_account_ips: Arc::new(tokio::sync::Mutex::new(ips)),
             clock: Arc::new((*self.clock).clone()),
-            doc_events: Default::default(),
-            doc_live: Default::default(),
+            live: Default::default(),
         }
     }
 }
@@ -338,26 +335,9 @@ where
             .map_err(api_error)
     }
 
-    async fn doc_events(
-        &self, account: &Account,
-    ) -> Result<impl Stream<Item = DocEvent> + MaybeSend, ApiError<DocLogError>> {
-        Ok(self.doc_events.subscribe(Owner(account.public_key())))
-    }
-
-    async fn doc_live(
-        &self, account: &Account, request: DocLiveRequest,
-    ) -> Result<impl Stream<Item = LiveMessage> + MaybeSend, ApiError<DocLogError>> {
-        ServerState::doc_live(self, context(account, request))
-            .await
-            .map_err(api_error)
-    }
-
-    async fn doc_signal(
-        &self, account: &Account, request: DocSignalRequest,
-    ) -> ApiResult<DocSignalRequest> {
-        ServerState::doc_signal(self, context(account, request))
-            .await
-            .map_err(api_error)
+    async fn live(&self, account: &Account) -> Result<impl LiveConnection, ApiError<DocLogError>> {
+        let owner = Owner(account.public_key());
+        self.open_live(owner).await.map_err(api_error)
     }
 
     async fn get_public_key(

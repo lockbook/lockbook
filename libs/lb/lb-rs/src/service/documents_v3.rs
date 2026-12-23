@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
+#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
-use std::pin::pin;
-use std::sync::atomic::Ordering;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use uuid::Uuid;
@@ -157,6 +156,9 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             }
             ids
         };
+        if !ids.is_empty() {
+            self.start_live_if_enabled();
+        }
         stream::iter(ids)
             .for_each_concurrent(CONCURRENT_REQUESTS, |id| async move {
                 if let Err(err) = self.sync_doc_v3(id).await {
@@ -167,11 +169,8 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         Ok(())
     }
 
-    pub async fn follow_doc_events(&self) -> LbResult<()> {
-        let Ok(account) = self.get_account() else {
-            return Ok(());
-        };
-        let mut events = pin!(self.client.doc_events(account).await?);
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn catch_up_docs(&self) -> LbResult<()> {
         let docs = Path::new(&self.config.writeable_path).join("documents_v3");
         let docs = if fs::exists(&docs)? { fs::read_dir(docs)?.collect() } else { Ok(vec![]) };
         let id = |file: fs::DirEntry| file.file_name().to_str()?.parse::<Uuid>().ok();
@@ -179,40 +178,16 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
         stream::iter(docs?.into_iter().filter_map(id))
             .for_each_concurrent(CONCURRENT_REQUESTS, |id| self.pull_if_behind(id, u64::MAX))
             .await;
-        while let Some(DocEvent { id, head }) = events.next().await {
-            self.pull_if_behind(id, head).await;
-        }
         Ok(())
     }
 
-    async fn pull_if_behind(&self, id: Uuid, head: u64) {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn pull_if_behind(&self, id: Uuid, head: u64) {
         if self.base_head(id).is_ok_and(|base| base >= head) {
             return;
         }
         if let Err(err) = self.pull_doc_v3(id).await {
             debug!("v3 pull of {id} failed: {err:?}");
         }
-    }
-
-    pub(crate) fn doc_events_worker(&self) {
-        let wanted = self.config.background_work && !self.config.read_only;
-        if !wanted || self.doc_events_started.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        let lb = self.clone();
-        #[cfg(not(target_family = "wasm"))]
-        tokio::spawn(async move {
-            let mut failures = 0;
-            loop {
-                failures = match lb.follow_doc_events().await {
-                    Ok(()) => 0,
-                    Err(_) => (failures + 1).min(6),
-                };
-                let seconds = rand::Rng::gen_range(&mut rand::thread_rng(), 1.0..10.0)
-                    * f64::from(1 << failures);
-                tokio::time::sleep(std::time::Duration::from_secs_f64(seconds)).await;
-            }
-        });
     }
 }

@@ -158,7 +158,6 @@ pub enum DocLogError {
     ChunkNotFound,
     ChunkTooLarge,
     BadSignature,
-    InvalidSignal,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -215,62 +214,40 @@ impl Request for GetDocLogRequest {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct DocEventsRequest {}
-
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
-pub struct DocEvent {
-    pub id: Uuid,
-    pub head: u64,
+pub struct LiveRequest {
+    pub route: String,
 }
 
-impl Request for DocEventsRequest {
+impl Request for LiveRequest {
     type Response = ();
     type Error = DocLogError;
     const METHOD: Method = Method::GET;
-    const ROUTE: &'static str = "/doc-events";
+    const ROUTE: &'static str = "/live";
 }
 
 pub type LiveSignal = AESEncrypted<Vec<u8>>;
+pub const MAX_SIGNAL_BYTES: usize = 4 * 1024;
+pub const LIVE_LEASE: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct DocLiveRequest {
-    pub id: Uuid,
-    pub device: Uuid,
-    pub consent: bool,
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum ClientMessage {
+    SetActiveDocument(Option<Uuid>),
+    Cursor { doc: Uuid, encrypted: LiveSignal },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct LivePeer {
-    pub owner: Owner,
-    pub device: Uuid,
-    pub signal: Option<LiveSignal>,
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct DocumentActivity {
+    pub doc: Uuid,
+    pub accounts: Vec<Owner>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub enum LiveMessage {
-    Peers(Vec<LivePeer>),
-    Signal(LivePeer),
-}
-
-impl Request for DocLiveRequest {
-    type Response = ();
-    type Error = DocLogError;
-    const METHOD: Method = Method::GET;
-    const ROUTE: &'static str = "/doc-live";
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct DocSignalRequest {
-    pub id: Uuid,
-    pub device: Uuid,
-    pub signal: LiveSignal,
-}
-
-impl Request for DocSignalRequest {
-    type Response = ();
-    type Error = DocLogError;
-    const METHOD: Method = Method::POST;
-    const ROUTE: &'static str = "/doc-signal";
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum ServerMessage {
+    ActivitySnapshot(Vec<DocumentActivity>),
+    Activity(DocumentActivity),
+    Cursor { doc: Uuid, owner: Owner, encrypted: Option<LiveSignal> },
+    DocChanged { doc: Uuid, head: u64 },
+    Revoked { doc: Uuid },
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]

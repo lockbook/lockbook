@@ -1,230 +1,321 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::io::docs::LocalDocuments;
+use crate::io::server::Server;
 use crate::model::file_metadata::Owner;
+use crate::{Lb, LbResult};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Peer {
-    pub owner: Owner,
-    pub device: Uuid,
-    pub name: String,
-    pub signal: Option<Vec<u8>>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Room {
-    pub connected: bool,
-    pub peers: Vec<Peer>,
-}
-
+#[derive(Clone, Default)]
 pub struct Presence {
-    room: watch::Receiver<Room>,
-    signals: Arc<watch::Sender<Option<Vec<u8>>>>,
+    pub connected: bool,
+    pub activity: Arc<HashMap<Uuid, Vec<Owner>>>,
+    pub active_doc: Option<Uuid>,
+    pub cursors: Arc<HashMap<Owner, Vec<u8>>>,
+    pub names: Arc<HashMap<Owner, String>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Live {
     #[cfg(not(target_family = "wasm"))]
-    tasks: Vec<tokio::task::AbortHandle>,
+    started: std::sync::atomic::AtomicBool,
+    #[cfg(not(target_family = "wasm"))]
+    focus: tokio::sync::watch::Sender<Option<native::Focus>>,
+    view: Mutex<Presence>,
+    wake: Mutex<Option<Wake>>,
 }
 
-impl Presence {
-    pub fn room(&self) -> Room {
-        self.room.borrow().clone()
-    }
-
-    pub fn signal(&self, signal: Vec<u8>) {
-        let _ = self.signals.send(Some(signal));
+impl Live {
+    pub(crate) fn cache_username(&self, owner: Owner, username: &str) {
+        let mut view = self.view.lock().unwrap();
+        if view.connected {
+            Arc::make_mut(&mut view.names).insert(owner, username.to_owned());
+        }
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl Drop for Presence {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
+impl<S: Server, D: LocalDocuments> Lb<S, D> {
+    pub fn presence(&self) -> Presence {
+        self.live.view.lock().unwrap().clone()
+    }
+
+    pub fn on_presence(&self, wake: Wake) {
+        *self.live.wake.lock().unwrap() = Some(wake);
+    }
+
+    pub(crate) fn start_live_if_enabled(&self) {
+        if self.config.background_work {
+            self.start_live();
         }
     }
 }
 
 #[cfg(target_family = "wasm")]
-impl<S: crate::io::server::Server, D: crate::io::docs::LocalDocuments> crate::Lb<S, D> {
-    pub async fn open_presence(&self, _: Uuid, _: Wake) -> crate::LbResult<Presence> {
-        Err(crate::LbErrKind::Unexpected("presence needs a native runtime".into()).into())
+impl<S: Server, D: LocalDocuments> Lb<S, D> {
+    pub fn start_live(&self) {}
+
+    pub async fn set_active_document(&self, _: Option<Uuid>) -> LbResult<()> {
+        Ok(())
     }
+
+    pub fn publish_cursor(&self, _: Uuid, _: Vec<u8>) {}
 }
 
 #[cfg(not(target_family = "wasm"))]
-mod task {
-    use std::collections::HashMap;
-    use std::pin::pin;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use futures::StreamExt;
-    use tokio::sync::watch;
-    use uuid::Uuid;
-
-    use super::{Peer, Presence, Room, Wake};
-    use crate::Lb;
-    use crate::io::docs::LocalDocuments;
-    use crate::io::server::Server;
+mod native {
+    use super::*;
+    use crate::io::server::LiveConnection;
     use crate::model::api::{
-        DocLiveRequest, DocSignalRequest, GetUsernameRequest, LiveMessage, LivePeer,
+        ClientMessage, DocumentActivity, LIVE_LEASE, LiveSignal, MAX_SIGNAL_BYTES, ServerMessage,
     };
     use crate::model::crypto::AESKey;
-    use crate::model::errors::LbResult;
-    use crate::model::file_metadata::Owner;
     use crate::model::symkey;
+    use futures::future::{FusedFuture, FutureExt};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::watch;
+    use tokio::time::{Duration, Instant, sleep, sleep_until, timeout, timeout_at};
 
-    const RETRY: Duration = Duration::from_secs(2);
-    const SIGNAL_SPACING: Duration = Duration::from_millis(40);
+    #[derive(Clone)]
+    pub(super) struct Focus {
+        id: Uuid,
+        doc: Uuid,
+        seen: Instant,
+        key: AESKey,
+        cursor: Option<Vec<u8>>,
+    }
+
+    const IDLE: Duration = Duration::from_secs(60);
+    const CURSOR_SPACING: Duration = Duration::from_millis(40);
+    const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+    async fn focus_changed(
+        focus: &mut watch::Receiver<Option<Focus>>, refresh: Option<Instant>,
+    ) -> bool {
+        match refresh {
+            Some(when) => timeout_at(when, focus.changed()).await.is_ok(),
+            None => focus.changed().await.is_ok(),
+        }
+    }
 
     impl<S: Server, D: LocalDocuments> Lb<S, D> {
-        pub async fn open_presence(&self, id: Uuid, wake: Wake) -> LbResult<Presence> {
-            let (id, key, _) = self.v3_doc(id).await?;
-            let consent = self.get_account()?.is_dev();
-            let device = Uuid::new_v4();
-            let (room, watched) = watch::channel(Room::default());
-            let (signals, signalled) = watch::channel(None);
-            let signals = Arc::new(signals);
-            let follow = Follow {
-                lb: self.clone(),
-                id,
-                key,
-                device,
-                consent,
-                room,
-                signals: signals.clone(),
-                names: HashMap::new(),
-                wake,
+        pub async fn set_active_document(&self, id: Option<Uuid>) -> LbResult<()> {
+            let focus = match id {
+                Some(id) => {
+                    let (doc, key, _) = self.v3_doc(id).await?;
+                    self.start_live();
+                    Some(Focus { id, doc, key, cursor: None, seen: Instant::now() })
+                }
+                None => None,
             };
-            let mut tasks = vec![tokio::spawn(follow.run()).abort_handle()];
-            if consent {
-                let send = send_signals(self.clone(), id, key, device, signalled);
-                tasks.push(tokio::spawn(send).abort_handle());
-            }
-            Ok(Presence { room: watched, signals, tasks })
+            self.live.focus.send_replace(focus);
+            Ok(())
         }
-    }
 
-    struct Follow<S: Server, D: LocalDocuments> {
-        lb: Lb<S, D>,
-        id: Uuid,
-        key: AESKey,
-        device: Uuid,
-        consent: bool,
-        room: watch::Sender<Room>,
-        signals: Arc<watch::Sender<Option<Vec<u8>>>>,
-        names: HashMap<Owner, String>,
-        wake: Wake,
-    }
+        pub fn publish_cursor(&self, doc: Uuid, cursor: Vec<u8>) {
+            self.live.focus.send_if_modified(|focus| {
+                let Some(focus) = focus else { return false };
+                if focus.id != doc || focus.cursor.as_ref() == Some(&cursor) {
+                    return false;
+                }
+                focus.seen = Instant::now();
+                focus.cursor = Some(cursor);
+                true
+            });
+        }
 
-    impl<S: Server, D: LocalDocuments> Follow<S, D> {
-        async fn run(mut self) {
+        pub fn start_live(&self) {
+            if self.config.read_only
+                || self.get_account().is_err()
+                || self.live.started.swap(true, Ordering::Relaxed)
+            {
+                return;
+            }
+            let lb = self.clone();
+            tokio::spawn(async move {
+                let mut failures = 0;
+                loop {
+                    let Ok(account) = lb.get_account() else { break };
+                    if let Ok(Ok(mut socket)) = timeout(IO_TIMEOUT, lb.client.live(account)).await {
+                        failures = 0;
+                        lb.follow_live(&mut socket).await;
+                        lb.live.update(|view| *view = Presence::default());
+                    }
+                    let delay = rand::Rng::gen_range(&mut rand::thread_rng(), 1.0..2.0);
+                    sleep(Duration::from_secs_f64(delay * f64::from(1 << failures))).await;
+                    failures = (failures + 1).min(6);
+                }
+            });
+        }
+
+        async fn follow_live(&self, socket: &mut impl LiveConnection) {
+            let mut pending = BTreeMap::<Uuid, u64>::new();
+            let mut pull = async {
+                if let Err(err) = self.catch_up_docs().await {
+                    debug!("live document catch-up failed: {err:?}");
+                }
+            }
+            .boxed()
+            .fuse();
+            let mut focus = self.live.focus.subscribe();
+            focus.mark_changed();
+            let mut active = None;
+            let mut refresh = None;
+            let mut next_send = Instant::now();
+            let mut send_cursor = false;
             loop {
-                let request =
-                    DocLiveRequest { id: self.id, device: self.device, consent: self.consent };
-                let lb = self.lb.clone();
-                let messages = match lb.get_account() {
-                    Ok(account) => lb.client.doc_live(account, request).await.ok(),
-                    Err(_) => None,
-                };
-                if let Some(messages) = messages {
-                    self.show(Room { connected: true, peers: vec![] });
-                    self.signals.send_modify(|_| {});
-                    let mut peers: Vec<LivePeer> = vec![];
-                    let mut messages = pin!(messages);
-                    while let Some(message) = messages.next().await {
-                        match message {
-                            LiveMessage::Peers(all) => peers = all,
-                            LiveMessage::Signal(signalled) => {
-                                for peer in &mut peers {
-                                    if (peer.owner, peer.device)
-                                        == (signalled.owner, signalled.device)
-                                    {
-                                        peer.signal = signalled.signal.clone();
-                                    }
-                                }
-                            }
-                        }
-                        let peers = self.peers(&peers).await;
-                        self.show(Room { connected: true, peers });
+                if pull.is_terminated() {
+                    if let Some((doc, head)) = pending.pop_first() {
+                        pull = self.pull_if_behind(doc, head).boxed().fuse();
                     }
                 }
-                self.show(Room::default());
-                tokio::time::sleep(RETRY).await;
-            }
-        }
-
-        fn show(&self, room: Room) {
-            self.room.send_replace(room);
-            (self.wake)();
-        }
-
-        async fn peers(&mut self, peers: &[LivePeer]) -> Vec<Peer> {
-            let mut shown = vec![];
-            for peer in peers {
-                if peer.device == self.device {
-                    continue;
+                let outgoing = tokio::select! {
+                    _ = &mut pull => continue,
+                    changed = focus_changed(&mut focus, refresh) => {
+                        let current = focus.borrow_and_update().as_ref()
+                            .filter(|f| f.seen.elapsed() < IDLE)
+                            .map(|f| (f.doc, f.cursor.is_some(), f.seen));
+                        let doc = current.map(|(doc, ..)| doc);
+                        if changed || doc != active {
+                            send_cursor = current.is_some_and(|(_, cursor, _)| cursor);
+                        }
+                        if doc != active {
+                            active = doc;
+                            self.live.update(|view| {
+                                view.active_doc = doc;
+                                view.cursors = Default::default();
+                            });
+                        } else if changed {
+                            continue;
+                        }
+                        refresh = current.map(|(.., seen)| (seen + IDLE).min(Instant::now() + LIVE_LEASE / 2));
+                        ClientMessage::SetActiveDocument(doc)
+                    }
+                    _ = sleep_until(next_send), if send_cursor => {
+                        send_cursor = false;
+                        let Some(focus) = focus.borrow().clone() else { continue };
+                        if active != Some(focus.doc) { continue }
+                        let Some(cursor) = focus.cursor else { continue };
+                        let Ok(encrypted) = symkey::encrypt(&focus.key, &cursor) else { continue };
+                        if encrypted.value.len() > MAX_SIGNAL_BYTES { continue }
+                        next_send = Instant::now() + CURSOR_SPACING;
+                        ClientMessage::Cursor { doc: focus.doc, encrypted }
+                    }
+                    message = socket.recv() => {
+                        let Some(message) = message else { break };
+                        match message {
+                            ServerMessage::DocChanged { doc, head } => {
+                                let entry = pending.entry(doc).or_default();
+                                *entry = (*entry).max(head);
+                            }
+                            ServerMessage::ActivitySnapshot(docs) => self.apply_activity(docs, true).await,
+                            ServerMessage::Activity(doc) => self.apply_activity(vec![doc], false).await,
+                            ServerMessage::Cursor { doc, owner, encrypted } => {
+                                if active == Some(doc) {
+                                    self.live.apply_cursor(doc, owner, encrypted);
+                                }
+                            }
+                            ServerMessage::Revoked { doc } => {
+                                pending.remove(&doc);
+                                self.live.revoke(doc);
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if !matches!(timeout(IO_TIMEOUT, socket.send(outgoing)).await, Ok(Ok(()))) {
+                    break;
                 }
-                let name = self.name(peer.owner).await;
-                let signal = peer.signal.as_ref();
-                let signal = signal.and_then(|signal| symkey::decrypt(&self.key, signal).ok());
-                shown.push(Peer { owner: peer.owner, device: peer.device, name, signal });
-            }
-            shown
-        }
-
-        async fn name(&mut self, owner: Owner) -> String {
-            if let Some(name) = self.names.get(&owner) {
-                return name.clone();
-            }
-            match self.username(owner).await {
-                Some(name) => {
-                    self.names.insert(owner, name.clone());
-                    name
-                }
-                None => owner.0.serialize_compressed()[1..5]
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect(),
             }
         }
 
-        async fn username(&self, owner: Owner) -> Option<String> {
-            let account = self.lb.get_account().ok()?;
-            if account.public_key() == owner.0 {
-                return Some(account.username.clone());
-            }
-            {
-                let tx = self.lb.ro_tx().await;
-                if let Some(name) = tx.db().pub_key_lookup.get(&owner) {
-                    return Some(name.clone());
+        async fn apply_activity(&self, docs: Vec<DocumentActivity>, snapshot: bool) {
+            let names: HashMap<_, _> = {
+                let tx = self.ro_tx().await;
+                let names = &tx.db().pub_key_lookup;
+                docs.iter()
+                    .flat_map(|d| &d.accounts)
+                    .filter_map(|owner| names.get(owner).map(|name| (*owner, name.clone())))
+                    .collect()
+            };
+            self.live.update(|view| {
+                if snapshot {
+                    view.connected = true;
+                    view.activity = Default::default();
                 }
-            }
-            self.lb
-                .client
-                .get_username(account, GetUsernameRequest { key: owner.0 })
-                .await
-                .ok()
-                .map(|response| response.username)
+                Arc::make_mut(&mut view.names).extend(names);
+                let activity = Arc::make_mut(&mut view.activity);
+                for DocumentActivity { doc, accounts } in docs {
+                    if view.active_doc == Some(doc) {
+                        Arc::make_mut(&mut view.cursors)
+                            .retain(|owner, _| accounts.contains(owner));
+                    }
+                    if accounts.is_empty() {
+                        activity.remove(&doc);
+                    } else {
+                        activity.insert(doc, accounts);
+                    }
+                }
+            });
         }
     }
 
-    async fn send_signals<S: Server, D: LocalDocuments>(
-        lb: Lb<S, D>, id: Uuid, key: AESKey, device: Uuid,
-        mut signals: watch::Receiver<Option<Vec<u8>>>,
-    ) {
-        while signals.changed().await.is_ok() {
-            let Some(signal) = signals.borrow_and_update().clone() else { continue };
-            let Ok(account) = lb.get_account() else { continue };
-            let Ok(signal) = symkey::encrypt(&key, &signal) else { continue };
-            let _ = lb
-                .client
-                .doc_signal(account, DocSignalRequest { id, device, signal })
-                .await;
-            tokio::time::sleep(SIGNAL_SPACING).await;
+    impl Live {
+        pub(crate) fn touch(&self) {
+            self.focus.send_if_modified(|focus| {
+                let Some(focus) = focus else { return false };
+                let idle = focus.seen.elapsed() >= IDLE;
+                focus.seen = Instant::now();
+                idle
+            });
+        }
+
+        fn apply_cursor(&self, doc: Uuid, owner: Owner, encrypted: Option<LiveSignal>) {
+            let key = self
+                .focus
+                .borrow()
+                .as_ref()
+                .filter(|f| f.doc == doc)
+                .map(|f| f.key);
+            let Some(key) = key else { return };
+            let cursor = encrypted.and_then(|c| symkey::decrypt(&key, &c).ok());
+            self.update(|view| {
+                let cursors = Arc::make_mut(&mut view.cursors);
+                if let Some(cursor) = cursor {
+                    cursors.insert(owner, cursor);
+                } else {
+                    cursors.remove(&owner);
+                }
+            });
+        }
+
+        fn revoke(&self, doc: Uuid) {
+            self.focus.send_if_modified(|focus| {
+                if focus.as_ref().is_some_and(|f| f.doc == doc) {
+                    *focus = None;
+                    return true;
+                }
+                false
+            });
+            self.update(|view| {
+                Arc::make_mut(&mut view.activity).remove(&doc);
+                if view.active_doc == Some(doc) {
+                    view.active_doc = None;
+                    view.cursors = Default::default();
+                }
+            });
+        }
+
+        fn update(&self, update: impl FnOnce(&mut Presence)) {
+            update(&mut self.view.lock().unwrap());
+            let wake = self.wake.lock().unwrap().clone();
+            if let Some(wake) = wake {
+                wake();
+            }
         }
     }
 }

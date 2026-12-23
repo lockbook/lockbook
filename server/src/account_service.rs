@@ -491,8 +491,9 @@ where
                 }
             }
 
+            let mut live = self.live.lock().unwrap();
             tx.end()?;
-            self.doc_live.revalidate(&lock.schema);
+            live.revalidate(&lock.schema);
             drop(lock);
         }
 

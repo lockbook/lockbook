@@ -10,10 +10,9 @@ use crate::utils::get_build_info;
 use crate::{
     RequestContext, ServerError, ServerState, handle_version_header, router_service, verify_auth,
 };
-use futures::StreamExt;
 use lazy_static::lazy_static;
 use lb_rs::model::api::{ErrorWrapper, Request, RequestWrapper, *};
-use lb_rs::model::clock::{Timestamp, get_time};
+use lb_rs::model::clock::get_time;
 use lb_rs::model::errors::{LbErrKind, SignError};
 use lb_rs::model::file_metadata::Owner;
 use lb_rs::model::wire::{CLIENT_HEADER, OS_HEADER, WIRE_FORMAT_HEADER, WireFormat};
@@ -26,7 +25,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 use tracing::*;
 use warp::http::{HeaderValue, Method, StatusCode};
 use warp::hyper::body::Bytes;
@@ -58,8 +56,6 @@ lazy_static! {
     )
     .unwrap();
 }
-
-const LIVE_KEEP_ALIVE: Duration = Duration::from_secs(2);
 
 pub fn normalize_os(os: Option<&str>) -> &'static str {
     match os {
@@ -387,9 +383,7 @@ where
         .or(core_req(server_state, ServerState::get_doc_chunk))
         .or(core_req(server_state, ServerState::push_doc_entry))
         .or(core_req(server_state, ServerState::get_doc_log))
-        .or(core_req(server_state, ServerState::doc_signal))
-        .or(doc_events(server_state))
-        .or(doc_live(server_state))
+        .or(live(server_state))
         .map(warp::Reply::into_response)
         .boxed()
 }
@@ -437,7 +431,7 @@ where
         .boxed()
 }
 
-fn doc_events<S, A, G, D>(
+fn live<S, A, G, D>(
     server_state: &Arc<ServerState<S, A, G, D>>,
 ) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
 where
@@ -447,106 +441,41 @@ where
     D: DocumentService,
 {
     let state = server_state.clone();
-    method(DocEventsRequest::METHOD)
-        .and(warp::path(&DocEventsRequest::ROUTE[1..]))
-        .and(warp::any().map(get_time))
-        .and(warp::body::bytes())
+    warp::path(&LiveRequest::ROUTE[1..])
+        .and(warp::path::end())
+        .and(warp::ws())
+        .and(warp::header::<String>("authorization"))
         .and(warp::header::optional::<String>("Accept-Version"))
-        .and(warp::header::optional::<String>(WIRE_FORMAT_HEADER))
-        .then(move |time: Timestamp, body: Bytes, version: Option<String>, wire: Option<String>| {
+        .then(move |ws: warp::ws::Ws, auth: String, version: Option<String>| {
             let state = state.clone();
             async move {
-                let wire = WireFormat::from_header(wire.as_deref());
-                let request = match deserialize_and_check::<DocEventsRequest>(
-                    &state.config,
-                    body,
-                    &version,
-                    wire,
-                    time,
-                ) {
-                    Ok(request) => request,
-                    Err(err) => {
-                        warn!("doc events request rejected: {:?}", err);
-                        return respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST);
-                    }
+                let signed = auth
+                    .strip_prefix("Lockbook ")
+                    .and_then(|s| base64::decode(s).ok());
+                let Some(bytes) = signed else {
+                    return build_response(vec![], StatusCode::UNAUTHORIZED);
                 };
-                let pk = request.signed_request.public_key;
-                match state.may_use_v3(&pk).await {
-                    Ok(()) => {}
-                    Err(ServerError::ClientError(e)) => {
-                        let err = ErrorWrapper::Endpoint(e);
-                        return respond::<(), _>(wire, &Err(err), StatusCode::BAD_REQUEST);
-                    }
-                    Err(ServerError::InternalError(e)) => {
-                        error!("internal: {e}");
-                        let err = ErrorWrapper::<DocLogError>::InternalError;
-                        return respond::<(), _>(
-                            wire,
-                            &Err(err),
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                        );
-                    }
-                }
-                let events = state.doc_events.subscribe(Owner(pk));
-                let events = events.map(|event| warp::sse::Event::default().json_data(event));
-                let reply = warp::sse::reply(warp::sse::keep_alive().stream(events));
-                warp::Reply::into_response(reply)
-            }
-        })
-        .boxed()
-}
-
-fn doc_live<S, A, G, D>(
-    server_state: &Arc<ServerState<S, A, G, D>>,
-) -> warp::filters::BoxedFilter<(warp::reply::Response,)>
-where
-    S: StripeClient,
-    A: AppStoreClient,
-    G: GooglePlayClient,
-    D: DocumentService,
-{
-    let state = server_state.clone();
-    method(DocLiveRequest::METHOD)
-        .and(warp::path(&DocLiveRequest::ROUTE[1..]))
-        .and(warp::any().map(get_time))
-        .and(warp::body::bytes())
-        .and(warp::header::optional::<String>("Accept-Version"))
-        .and(warp::header::optional::<String>(WIRE_FORMAT_HEADER))
-        .then(move |time: Timestamp, body: Bytes, version: Option<String>, wire: Option<String>| {
-            let state = state.clone();
-            async move {
-                let wire = WireFormat::from_header(wire.as_deref());
-                let request = deserialize_and_check::<DocLiveRequest>(
+                let request = deserialize_and_check::<LiveRequest>(
                     &state.config,
-                    body,
+                    bytes.into(),
                     &version,
-                    wire,
-                    time,
+                    WireFormat::Bincode,
+                    get_time(),
                 );
-                let joined = match request {
-                    Ok(request) => {
-                        let context = RequestContext {
-                            public_key: request.signed_request.public_key,
-                            request: request.signed_request.timestamped_value.value,
-                            ip: None,
-                        };
-                        let joined = state.doc_live(context).await;
-                        joined.map_err(|err| format!("{err:?}"))
-                    }
-                    Err(err) => Err(format!("{err:?}")),
+                let Ok(request) = request else {
+                    return build_response(vec![], StatusCode::UNAUTHORIZED);
                 };
-                match joined {
-                    Ok(messages) => {
-                        let messages =
-                            messages.map(|message| warp::sse::Event::default().json_data(message));
-                        let keep_alive = warp::sse::keep_alive().interval(LIVE_KEEP_ALIVE);
-                        warp::Reply::into_response(warp::sse::reply(keep_alive.stream(messages)))
-                    }
-                    Err(err) => {
-                        warn!("doc live request rejected: {err}");
-                        build_response(vec![], StatusCode::BAD_REQUEST)
-                    }
+                if request.signed_request.timestamped_value.value.route != LiveRequest::ROUTE {
+                    return build_response(vec![], StatusCode::UNAUTHORIZED);
                 }
+                let owner = Owner(request.signed_request.public_key);
+                let Ok(connection) = state.open_live(owner).await else {
+                    return build_response(vec![], StatusCode::FORBIDDEN);
+                };
+                let ws = ws
+                    .max_message_size(MAX_SIGNAL_BYTES + 128)
+                    .max_frame_size(MAX_SIGNAL_BYTES + 128);
+                warp::Reply::into_response(ws.on_upgrade(move |socket| connection.serve(socket)))
             }
         })
         .boxed()

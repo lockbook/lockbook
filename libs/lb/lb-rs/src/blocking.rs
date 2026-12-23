@@ -151,8 +151,20 @@ impl Lb {
         self.block_on(self.lb.is_v3(id))
     }
 
-    pub fn open_presence(&self, id: Uuid, wake: Wake) -> LbResult<Presence> {
-        self.block_on(self.lb.open_presence(id, wake))
+    pub fn on_presence(&self, wake: Wake) {
+        self.lb.on_presence(wake);
+    }
+
+    pub fn presence(&self) -> Presence {
+        self.lb.presence()
+    }
+
+    pub fn set_active_document(&self, id: Option<Uuid>) -> LbResult<()> {
+        self.block_on(self.lb.set_active_document(id))
+    }
+
+    pub fn publish_cursor(&self, doc: Uuid, cursor: Vec<u8>) {
+        self.lb.publish_cursor(doc, cursor);
     }
 
     pub fn document_hmac(&self, id: Uuid) -> LbResult<Option<DocumentHmac>> {

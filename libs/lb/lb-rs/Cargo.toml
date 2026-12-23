@@ -96,10 +96,12 @@ tracing-wasm = "0.2.1"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.20.1", features = ["rustls-tls-webpki-roots"] }
 tracing-perfetto-file = "=0.1.1"
 tracing-appender = "0.2"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 async-trait = "0.1.68"
 criterion = { version = "0.5.1", features = ["async_tokio"] }
 itertools = "0.10.1"
