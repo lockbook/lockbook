@@ -530,7 +530,14 @@ impl ShellApp {
         apply_onboard::poll_onboard_worker(self, ctx);
         if let Some(r) = self.session.ready_mut() {
             r.workspace.prefer_in_app_local_files = self.settings.prefer_in_app_local_files;
-            // TODO(threads-send-shortcut): sync `self.settings.composer_send_with_cmd_enter` to `r.workspace.cfg` once the parallel workspace field merges.
+            let want = if self.settings.composer_send_with_cmd_enter {
+                workspace_rs::SendShortcut::CmdEnter
+            } else {
+                workspace_rs::SendShortcut::Enter
+            };
+            if r.workspace.composer_send_shortcut() != want {
+                r.workspace.set_composer_send_shortcut(want);
+            }
         }
         if let Some(r) = self.session.ready() {
             self.nudges.get_or_insert_with(|| nudge::Nudges::load(r));

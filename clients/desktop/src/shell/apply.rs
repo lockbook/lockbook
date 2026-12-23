@@ -1507,7 +1507,14 @@ pub fn apply(app: &mut ShellApp, ctx: &Context, action: A) {
         }
         A::SetPrefComposerSendWithCmdEnter(v) => {
             app.settings.composer_send_with_cmd_enter = v;
-            // TODO(threads-send-shortcut): wire `r.workspace.cfg` setter once the parallel workspace SendShortcut field merges.
+            let shortcut = if v {
+                workspace_rs::SendShortcut::CmdEnter
+            } else {
+                workspace_rs::SendShortcut::Enter
+            };
+            if let Some(r) = app.session.ready_mut() {
+                r.workspace.set_composer_send_shortcut(shortcut);
+            }
             let _ = app.settings.to_file();
         }
         A::SetPrefSidebarUsage(v) => {
