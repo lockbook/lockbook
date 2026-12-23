@@ -5,14 +5,65 @@ use lb_rs::Uuid;
 use lb_rs::io::docs::AsyncDocs;
 use lb_rs::io::server::{LiveConnection, Server};
 use lb_rs::model::api::{
-    ClientMessage, DocumentActivity, LIVE_LEASE, LiveSignal, MAX_SIGNAL_BYTES, ServerMessage,
+    ChangeDocRequestV2, ClientMessage, DocumentActivity, LIVE_LEASE, LiveSignal, MAX_SIGNAL_BYTES,
+    ServerMessage, UpsertRequestV2,
 };
 use lb_rs::model::file::ShareMode;
-use lb_rs::model::file_metadata::{FileType, Owner};
+use lb_rs::model::file_like::FileLike;
+use lb_rs::model::file_metadata::{FileDiff, FileType, Owner};
+use lb_rs::model::meta::Meta;
+use lb_rs::model::signed_meta::SignedMeta;
 use lb_rs::model::symkey;
 use test_utils::lockbook_server_lib::in_process::InMemoryServer;
 use test_utils::*;
 use tokio::time::{sleep, timeout};
+
+pub(super) async fn create_v3_document<S: Server>(lb: &lb_rs::Lb<S>) -> Uuid {
+    use lb_rs::model::secret_filename::SecretFileName;
+
+    let account = lb.get_account().unwrap();
+    let parent = lb.root().await.unwrap().id;
+    let parent_key = lb.keychain.get_aes_key(&parent).unwrap().unwrap();
+    let key = symkey::generate_key();
+    let id = Uuid::new_v4();
+    let doc = Meta::V3 {
+        id,
+        parent,
+        owner: Owner(account.public_key()),
+        file_type: FileType::Document,
+        name: SecretFileName::from_str(&format!("{}.md", random_name()), &key, &parent_key)
+            .unwrap(),
+        folder_access_key: symkey::encrypt(&parent_key, &key).unwrap(),
+        user_access_keys: vec![],
+        is_deleted: false,
+        attachment_of: None,
+        color: None,
+    };
+    let updates = vec![FileDiff::new(doc.sign_with(account).unwrap())];
+    lb.client
+        .upsert_file_metadata_v2(account, UpsertRequestV2 { updates })
+        .await
+        .unwrap();
+    lb.sync().await.unwrap();
+    assert!(lb.is_v3(id).await.unwrap());
+    id
+}
+
+fn as_v2(old: &SignedMeta) -> Meta {
+    Meta::V2 {
+        id: *old.id(),
+        parent: *old.parent(),
+        owner: old.owner(),
+        file_type: old.file_type(),
+        name: old.secret_name().clone(),
+        folder_access_key: old.folder_access_key().clone(),
+        user_access_keys: old.user_access_keys().clone(),
+        is_deleted: false,
+        doc_size: None,
+        doc_hmac: None,
+        attachment_of: None,
+    }
+}
 
 async fn isolated_client() -> Lb {
     client_on(InMemoryServer::in_memory()).await
@@ -61,6 +112,99 @@ async fn publish(socket: &mut impl LiveConnection, doc: Uuid, encrypted: LiveSig
 
 fn activity(doc: Uuid, accounts: Vec<Owner>) -> ServerMessage {
     ServerMessage::Activity(DocumentActivity { doc, accounts })
+}
+
+#[tokio::test]
+async fn v1_and_v2_documents_do_not_publish_activity_cursors_or_changes() {
+    let mut lb = isolated_client().await;
+    let root = lb.root().await.unwrap().id;
+    let v1 = lb
+        .create_file("old.md", &root, FileType::Document)
+        .await
+        .unwrap()
+        .id;
+    let v2 = create_v3_document(&lb).await;
+    lb.config.background_work = true;
+    let mut sender = connect(&lb).await;
+    let mut observer = connect(&lb).await;
+
+    focus(&mut sender, Some(v2)).await;
+    assert_eq!(next(&mut observer).await, activity(v2, vec![owner(&lb)]));
+    let account = lb.get_account().unwrap();
+    let old = lb
+        .ro_tx()
+        .await
+        .db()
+        .base_metadata
+        .get(&v2)
+        .unwrap()
+        .clone();
+    let new = as_v2(&old).sign_with(account).unwrap();
+    let updates = vec![FileDiff::edit(old, new)];
+    Server::upsert_file_metadata_v2(&lb.client, account, UpsertRequestV2 { updates })
+        .await
+        .unwrap();
+    lb.sync().await.unwrap();
+    assert_eq!(next(&mut observer).await, ServerMessage::Revoked { doc: v2 });
+    assert_eq!(next(&mut sender).await, ServerMessage::Revoked { doc: v2 });
+
+    for doc in [v1, v2] {
+        assert!(!lb.is_v3(doc).await.unwrap());
+        lb.write_document(doc, b"legacy").await.unwrap();
+        assert_eq!(lb.read_document(doc).await.unwrap(), b"legacy");
+        lb.set_active_document(Some(doc)).await.unwrap();
+        lb.publish_cursor(doc, vec![1]);
+        focus(&mut sender, Some(doc)).await;
+        focus(&mut observer, Some(doc)).await;
+        publish(&mut sender, doc, LiveSignal::new(vec![1], vec![0; 12])).await;
+        lb.safe_write_diff(doc, None, b"old", None).await.unwrap();
+        lb.sync_doc_v3(doc).await.unwrap();
+        assert!(observer.recv().now_or_never().is_none());
+        assert!(sender.recv().now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert!(!lb.presence().connected);
+        let _ = connect(&lb).await;
+    }
+
+    let v3 = create_v3_document(&lb).await;
+    lb.set_active_document(Some(v3)).await.unwrap();
+    assert_eq!(next(&mut observer).await, activity(v3, vec![owner(&lb)]));
+    lb.set_active_document(Some(v2)).await.unwrap();
+    assert_eq!(next(&mut observer).await, activity(v3, vec![]));
+    assert!(lb.presence().active_doc.is_none());
+}
+
+#[tokio::test]
+async fn replacing_a_v3_document_with_legacy_content_clears_queued_updates() {
+    use lb_rs::model::crypto::EncryptedDocument;
+
+    let lb = isolated_client().await;
+    let doc = create_v3_document(&lb).await;
+    let account = lb.get_account().unwrap();
+    let mut sender = connect(&lb).await;
+    let mut observer = connect(&lb).await;
+    focus(&mut sender, Some(doc)).await;
+    focus(&mut observer, Some(doc)).await;
+    publish(&mut sender, doc, LiveSignal::new(vec![1], vec![0; 12])).await;
+
+    let old = lb
+        .ro_tx()
+        .await
+        .db()
+        .base_metadata
+        .get(&doc)
+        .unwrap()
+        .clone();
+    let mut new = as_v2(&old);
+    new.set_hmac_and_size(Some([0; 32]), Some(0));
+    let diff = FileDiff::edit(old, new.sign_with(account).unwrap());
+    let new_content = EncryptedDocument::new(vec![], vec![]);
+    Server::change_doc_v2(&lb.client, account, ChangeDocRequestV2 { diff, new_content })
+        .await
+        .unwrap();
+
+    assert_eq!(next(&mut observer).await, ServerMessage::Revoked { doc });
+    assert!(observer.recv().now_or_never().is_none());
 }
 
 #[tokio::test]
@@ -157,7 +301,6 @@ async fn an_unreadable_target_and_invalid_or_stale_cursors_are_ignored() {
     let valid = LiveSignal::new(vec![0; MAX_SIGNAL_BYTES], vec![0; 12]);
     let mut invalid = valid.clone();
     invalid.nonce.pop();
-    assert!(symkey::decrypt(&symkey::generate_key(), &invalid).is_err());
     let mut oversized = valid.clone();
     oversized.value.push(0);
 
@@ -248,23 +391,18 @@ async fn eventually(condition: impl Fn() -> bool) {
 async fn live_clients<S: Server>(alice: lb_rs::Lb<S>, mut bob: lb_rs::Lb<S>) {
     bob.config.background_work = true;
     let doc = create_v3_document(&alice).await;
-    let name = bob.get_account().unwrap().username.clone();
-    alice.share_file(doc, &name, ShareMode::Read).await.unwrap();
+    let name = &bob.get_account().unwrap().username;
+    alice.share_file(doc, name, ShareMode::Read).await.unwrap();
     alice.sync().await.unwrap();
     bob.sync().await.unwrap();
-    bob.create_link_at_path("/shared.md", doc).await.unwrap();
+    let link = bob.create_link_at_path("/shared.md", doc).await.unwrap().id;
     bob.sync().await.unwrap();
+    assert!(bob.is_v3(link).await.unwrap());
 
     alice.set_active_document(Some(doc)).await.unwrap();
     eventually(|| bob.presence().activity.get(&doc) == Some(&vec![owner(&alice)])).await;
-    bob.config.background_work = false;
-    bob.sync().await.unwrap();
-    assert_eq!(
-        bob.presence().names.get(&owner(&alice)),
-        Some(&alice.get_account().unwrap().username)
-    );
     alice.publish_cursor(doc, b"position 4".to_vec());
-    bob.set_active_document(Some(doc)).await.unwrap();
+    bob.set_active_document(Some(link)).await.unwrap();
     eventually(|| {
         bob.presence()
             .cursors
@@ -273,7 +411,7 @@ async fn live_clients<S: Server>(alice: lb_rs::Lb<S>, mut bob: lb_rs::Lb<S>) {
             == Some(b"position 4")
     })
     .await;
-    bob.publish_cursor(doc, b"position 2".to_vec());
+    bob.publish_cursor(link, b"position 2".to_vec());
     eventually(|| {
         alice
             .presence()
@@ -290,7 +428,7 @@ async fn live_clients<S: Server>(alice: lb_rs::Lb<S>, mut bob: lb_rs::Lb<S>) {
             && bob.presence().activity.get(&doc) == Some(&vec![owner(&bob)])
     })
     .await;
-    alice.unshare_file(doc, &name).await.unwrap();
+    alice.unshare_file(doc, name).await.unwrap();
     alice.sync().await.unwrap();
     eventually(|| {
         let view = bob.presence();

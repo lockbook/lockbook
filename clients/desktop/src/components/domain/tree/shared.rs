@@ -146,10 +146,6 @@ fn paint_shared_row(
         .ready()
         .map(|r| r.expanded.contains(&row.id))
         .unwrap_or(false);
-    let active = app
-        .session
-        .ready()
-        .and_then(|ready| ready.workspace.active_users(row.id));
     let icon = row_type_icon(&row.name, row.is_folder, expanded);
     let kids_empty = shared_folder_empty(app, row.id, row.is_folder);
 
@@ -176,7 +172,6 @@ fn paint_shared_row(
         let resp =
             paint_tree_file_row(ui, t, row.name.clone(), icon, chrome, id, rect, row_hit, |r| {
                 r.subtitle(subtitle)
-                    .active_users(active)
                     .trail_reserve(trail)
                     .sense(sense_click())
             });
@@ -243,7 +238,7 @@ fn paint_shared_row(
         let id = ui.scope_id().with("shared_child").with(row.id);
         let resp =
             paint_tree_file_row(ui, t, row.name.clone(), icon, chrome, id, rect, rect, |r| {
-                r.active_users(active).sense(sense_click())
+                r.sense(sense_click())
             });
         if resp.clicked() && !resp.double_clicked() {
             if row.is_folder {

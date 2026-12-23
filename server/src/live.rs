@@ -101,10 +101,12 @@ impl<S: StripeClient, A: AppStoreClient, G: GooglePlayClient, D: DocumentService
     }
 }
 
-fn readers(db: &ServerV6, doc: Uuid) -> HashSet<Owner> {
+pub(crate) fn readers(db: &ServerV6, doc: Uuid) -> HashSet<Owner> {
     let mut readers = HashSet::new();
     let Some(file) = db.metas.get(&doc) else { return readers };
-    if !file.is_document() || crate::file_service::deleted(&db.metas, file) {
+    if !file.file.timestamped_value.value.is_v3_document()
+        || crate::file_service::deleted(&db.metas, file)
+    {
         return readers;
     }
     let tree = db.metas.as_lazy();
@@ -134,11 +136,7 @@ fn readers(db: &ServerV6, doc: Uuid) -> HashSet<Owner> {
 }
 
 impl LiveState {
-    pub(crate) fn changed(&mut self, db: &ServerV6, doc: Uuid, head: u64) {
-        if self.sessions.is_empty() {
-            return;
-        }
-        let readers = readers(db, doc);
+    pub(crate) fn changed(&mut self, readers: &HashSet<Owner>, doc: Uuid, head: u64) {
         for session in self
             .sessions
             .values_mut()
@@ -234,10 +232,7 @@ impl LiveState {
 
     fn cursor(&mut self, id: SessionId, doc: Uuid, encrypted: LiveSignal) {
         let Some(session) = self.sessions.get_mut(&id) else { return };
-        if session.active_doc != Some(doc)
-            || encrypted.value.len() > MAX_SIGNAL_BYTES
-            || encrypted.nonce.len() != 12
-        {
+        if session.active_doc != Some(doc) || !valid_live_signal(&encrypted) {
             return;
         }
         let owner = session.owner;

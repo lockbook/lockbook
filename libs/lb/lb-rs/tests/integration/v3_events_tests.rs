@@ -1,20 +1,16 @@
 use std::time::Duration;
 
+use super::v3_presence_tests::create_v3_document;
 use lb_rs::Uuid;
 use lb_rs::io::server::{LiveConnection, Server};
 use lb_rs::model::api::ServerMessage;
 use lb_rs::model::file::ShareMode;
-use lb_rs::model::file_metadata::FileType;
 use test_utils::*;
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
 async fn pushed_doc<S: Server>(lb: &lb_rs::Lb<S>, content: &[u8]) -> Uuid {
-    let root = lb.root().await.unwrap();
-    let name = format!("{}.md", random_name());
-    let file = lb.create_file(&name, &root.id, FileType::Document).await;
-    let id = file.unwrap().id;
-    lb.sync().await.unwrap();
+    let id = create_v3_document(lb).await;
     lb.safe_write_diff(id, None, content, None).await.unwrap();
     lb.sync_doc_v3(id).await.unwrap();
     id

@@ -54,7 +54,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import net.lockbook.Lb
-import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
 
@@ -361,7 +360,6 @@ class WorkspaceView(
         repaintCallback = null
         // no frame runs the autosave until a new workspace replaces this one
         if (wgpuObj != Long.MAX_VALUE) {
-            Workspace.clearPresence(wgpuObj)
             Workspace.saveAll(wgpuObj)
         }
         cancelRedraw()
@@ -457,11 +455,6 @@ class WorkspaceView(
         val response: AndroidResponse = Workspace.enterFrameOffloaded(wgpuObj)
         if (response.failureMessage.isNotEmpty()) {
             Toast.makeText(context, response.failureMessage, Toast.LENGTH_LONG).show()
-        }
-
-        Workspace.takeDocumentActivity(wgpuObj)?.let { json ->
-            val activity = JSONObject(json)
-            model.activeUsers.value = activity.keys().asSequence().associateWith(activity::getString)
         }
 
         val outlineOpen = Workspace.outlineOpen(wgpuObj)

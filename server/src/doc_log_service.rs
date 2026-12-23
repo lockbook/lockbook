@@ -95,7 +95,10 @@ where
         let head = head(&entries);
         self.document_service.push_entries(id, entries)?;
         let db = self.index_db.lock().await;
-        self.live.lock().unwrap().changed(&db.schema, id, head);
+        let readers = crate::live::readers(&db.schema, id);
+        if !readers.is_empty() {
+            self.live.lock().unwrap().changed(&readers, id, head);
+        }
         Ok(())
     }
 

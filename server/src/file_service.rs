@@ -183,8 +183,13 @@ where
         let changes_access = |diff| !matches!(diff, Diff::New | Diff::Name | Diff::Hmac);
         let live = updates
             .iter()
-            .flat_map(|u| u.diff())
-            .any(changes_access)
+            .any(|update| {
+                update.diff().into_iter().any(changes_access)
+                    || update.old.as_ref().is_some_and(|old| {
+                        old.timestamped_value.value.is_v3_document()
+                            && !update.new.timestamped_value.value.is_v3_document()
+                    })
+            })
             .then(|| self.live.lock().unwrap());
         tx.end()?;
         if let Some(mut live) = live {
@@ -326,6 +331,8 @@ where
                 }
             }
 
+            let was_v3 = current_meta.timestamped_value.value.is_v3_document();
+
             // every pull answered before this promote has an as_of at or below this version
             let new_meta = new_meta.file.add_time(get_time().0 as u64);
             let old_usage = tree.calculate_usage(tree_owner)?;
@@ -344,7 +351,11 @@ where
                     .insert((id, old_hmac), get_time().0)?;
             }
 
+            let live = was_v3.then(|| self.live.lock().unwrap());
             tx.end()?;
+            if let Some(mut live) = live {
+                live.revalidate(&lock.schema);
+            }
             drop(lock);
             Ok(())
         };

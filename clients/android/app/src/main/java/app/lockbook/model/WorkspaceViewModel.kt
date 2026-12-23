@@ -41,8 +41,6 @@ class WorkspaceViewModel(
     val closeFile: LiveData<String>
         get() = _closeFile
 
-    val activeUsers = MutableLiveData<Map<String, String>>(emptyMap())
-
     val _currentTab = MutableLiveData<WorkspaceTab>()
     val currentTab: LiveData<WorkspaceTab>
         get() = _currentTab

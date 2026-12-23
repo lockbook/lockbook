@@ -167,7 +167,6 @@ class FilesListFragment :
         }
 
         workspaceModel.currentTab.observe(viewLifecycleOwner, ::syncCurrentTab)
-        workspaceModel.activeUsers.observe(viewLifecycleOwner, fileTreeAdapter::updateActivity)
 
         return binding.root
     }

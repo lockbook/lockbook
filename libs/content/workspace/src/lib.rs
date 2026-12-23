@@ -15,7 +15,6 @@ pub mod mind_map;
 pub mod note_index;
 pub mod open_guard;
 pub mod output;
-mod presence;
 #[cfg(not(target_family = "wasm"))]
 pub mod preview;
 pub mod resolvers;

@@ -22,15 +22,6 @@ pub unsafe extern "C" fn enter_selected_atom(obj: *mut c_void) {
 }
 
 #[no_mangle]
-pub extern "C" fn take_document_activity(obj: *mut c_void) -> *mut c_char {
-    let obj = unsafe { &mut *(obj as *mut WgpuWorkspace) };
-    obj.take_activity()
-        .and_then(|json| CString::new(json).ok())
-        .map(CString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
-}
-
-#[no_mangle]
 pub extern "C" fn folder_selected(obj: *mut c_void, id: CUuid) {
     let obj = unsafe { &mut *(obj as *mut WgpuWorkspace) };
     let id = id.into();

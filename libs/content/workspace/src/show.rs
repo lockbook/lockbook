@@ -59,7 +59,6 @@ impl Workspace {
         self.process_clip_events();
 
         self.set_user_present();
-        self.update_presence();
 
         let rect = ui.max_rect();
         let wheel_x = self.history_swipe_wheel(rect);
@@ -71,7 +70,6 @@ impl Workspace {
             ui.centered_and_justified(|ui| self.show_open_tab(ui));
             self.landing_page_first_frame = true;
         }
-        self.publish_cursor();
         self.history_swipe_content_scrolled(wheel_x);
         self.paint_history_swipe(rect);
         // A gesture no editor took this frame is not owed to the next one.

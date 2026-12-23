@@ -40,10 +40,6 @@ pub struct WgpuWorkspace<'window> {
 }
 
 impl WgpuWorkspace<'_> {
-    fn take_activity(&mut self) -> Option<String> {
-        serde_json::to_string(self.workspace.take_activity()?).ok()
-    }
-
     pub fn prepare_frame(&mut self) -> (PreparedFrame, Response) {
         self.renderer.begin_frame();
         if cfg!(target_os = "android") || cfg!(target_os = "ios") {

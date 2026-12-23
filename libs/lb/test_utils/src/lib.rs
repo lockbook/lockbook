@@ -64,41 +64,6 @@ pub fn creating_attachments<S: Server>(mut core: lb_rs::Lb<S>) -> lb_rs::Lb<S> {
     core
 }
 
-pub async fn create_v3_document<S: Server>(lb: &lb_rs::Lb<S>) -> Uuid {
-    use lb_rs::model::api::UpsertRequestV2;
-    use lb_rs::model::file_metadata::{FileDiff, FileType, Owner};
-    use lb_rs::model::meta::Meta;
-    use lb_rs::model::secret_filename::SecretFileName;
-    use lb_rs::model::symkey;
-
-    let account = lb.get_account().unwrap();
-    let parent = lb.root().await.unwrap().id;
-    let parent_key = lb.keychain.get_aes_key(&parent).unwrap().unwrap();
-    let key = symkey::generate_key();
-    let id = Uuid::new_v4();
-    let doc = Meta::V3 {
-        id,
-        parent,
-        owner: Owner(account.public_key()),
-        file_type: FileType::Document,
-        name: SecretFileName::from_str(&format!("{}.md", random_name()), &key, &parent_key)
-            .unwrap(),
-        folder_access_key: symkey::encrypt(&parent_key, &key).unwrap(),
-        user_access_keys: vec![],
-        is_deleted: false,
-        attachment_of: None,
-        color: None,
-    };
-    let updates = vec![FileDiff::new(doc.sign_with(account).unwrap())];
-    lb.client
-        .upsert_file_metadata_v2(account, UpsertRequestV2 { updates })
-        .await
-        .unwrap();
-    lb.sync().await.unwrap();
-    assert!(lb.is_v3(id).await.unwrap());
-    id
-}
-
 /// A new account on a device that creates attachments folders.
 pub async fn test_core_with_attachments() -> Lb {
     with_account(creating_attachments(test_core().await)).await

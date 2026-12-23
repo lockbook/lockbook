@@ -19,7 +19,7 @@ use crate::model::errors::{LbErrKind, LbResult};
 use crate::model::file_like::FileLike;
 use crate::model::file_metadata::{DocumentHmac, FileType};
 use crate::model::filename::DocumentType;
-use crate::model::meta::Meta;
+use crate::model::signed_meta::SignedMeta;
 use crate::model::tree_like::TreeLike;
 use crate::model::validate;
 
@@ -38,27 +38,42 @@ async fn for_chunks<F: Future<Output = LbResult<()>>>(
         .await
 }
 
+fn target(tree: &impl TreeLike<F = SignedMeta>, id: Uuid) -> LbResult<&SignedMeta> {
+    let file = tree.find(&id)?;
+    match file.file_type() {
+        FileType::Link { target } => tree.find(&target),
+        _ => Ok(file),
+    }
+}
+
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
     pub async fn is_v3(&self, id: Uuid) -> LbResult<bool> {
         let tx = self.ro_tx().await;
         let db = tx.db();
-        let tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
-        let id = match tree.find(&id)?.file_type() {
-            FileType::Document | FileType::Folder => id,
-            FileType::Link { target } => target,
-        };
-        Ok(matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. }))
+        let tree = (&db.base_metadata).to_staged(&db.local_metadata);
+        Ok(target(&tree, id)?.timestamped_value.value.is_v3_document())
     }
 
-    pub(crate) async fn v3_doc(&self, id: Uuid) -> LbResult<(Uuid, AESKey, DocumentType)> {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn live_document(&self, id: Uuid) -> LbResult<Option<(Uuid, AESKey)>> {
         let tx = self.ro_tx().await;
         let db = tx.db();
         let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
-        let id = match tree.find(&id)?.file_type() {
-            FileType::Document | FileType::Folder => id,
-            FileType::Link { target } => target,
-        };
-        validate::is_document(tree.find(&id)?)?;
+        let file = target(&tree, id)?;
+        let doc = *file.id();
+        if !file.timestamped_value.value.is_v3_document() || tree.calculate_deleted(&doc)? {
+            return Ok(None);
+        }
+        Ok(Some((doc, tree.decrypt_key(&doc, &self.keychain)?)))
+    }
+
+    async fn v3_doc(&self, id: Uuid) -> LbResult<(Uuid, AESKey, DocumentType)> {
+        let tx = self.ro_tx().await;
+        let db = tx.db();
+        let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
+        let file = target(&tree, id)?;
+        validate::is_document(file)?;
+        let id = *file.id();
         let key = tree.decrypt_key(&id, &self.keychain)?;
         let name = tree.name(&id, &self.keychain)?;
         Ok((id, key, DocumentType::from_file_name_using_extension(&name)))
@@ -148,7 +163,7 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
             let mut tree = (&db.base_metadata).to_staged(&db.local_metadata).to_lazy();
             let mut ids = vec![];
             for id in tree.ids() {
-                if matches!(tree.find(&id)?.timestamped_value.value, Meta::V3 { .. })
+                if tree.find(&id)?.timestamped_value.value.is_v3_document()
                     && !tree.is_invisible_id(id)?
                 {
                     ids.push(id);
@@ -183,7 +198,9 @@ impl<S: Server, D: LocalDocuments> Lb<S, D> {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn pull_if_behind(&self, id: Uuid, head: u64) {
-        if self.base_head(id).is_ok_and(|base| base >= head) {
+        if !self.is_v3(id).await.unwrap_or(false)
+            || self.base_head(id).is_ok_and(|base| base >= head)
+        {
             return;
         }
         if let Err(err) = self.pull_doc_v3(id).await {

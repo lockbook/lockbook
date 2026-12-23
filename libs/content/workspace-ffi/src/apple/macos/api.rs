@@ -63,9 +63,6 @@ pub unsafe extern "C" fn modifier_event(
 #[no_mangle]
 pub unsafe extern "C" fn window_focused(obj: *mut c_void, focused: bool) {
     let obj = &mut *(obj as *mut WgpuWorkspace);
-    if !focused {
-        obj.workspace.clear_presence();
-    }
     obj.renderer.raw_input.focused = focused;
     obj.renderer
         .raw_input

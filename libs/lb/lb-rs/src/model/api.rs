@@ -229,6 +229,10 @@ pub type LiveSignal = AESEncrypted<Vec<u8>>;
 pub const MAX_SIGNAL_BYTES: usize = 4 * 1024;
 pub const LIVE_LEASE: std::time::Duration = std::time::Duration::from_secs(60);
 
+pub fn valid_live_signal(signal: &LiveSignal) -> bool {
+    signal.value.len() <= MAX_SIGNAL_BYTES && signal.nonce.len() == 12
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum ClientMessage {
     SetActiveDocument(Option<Uuid>),

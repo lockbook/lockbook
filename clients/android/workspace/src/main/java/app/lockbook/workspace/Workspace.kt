@@ -169,10 +169,6 @@ object Workspace {
     external fun closeCurrentTabToWelcome(rustObj: Long): Boolean
 
     external fun saveAll(rustObj: Long)
-
-    external fun clearPresence(rustObj: Long)
-
-    external fun takeDocumentActivity(rustObj: Long): String?
     external fun back(rustObj: Long): Boolean
     external fun forward(rustObj: Long): Boolean
     external fun canForward(rustObj: Long): Boolean

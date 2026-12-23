@@ -6,7 +6,6 @@ struct FileRowView: View {
     @Environment(FileTreeModel.self) private var fileTreeModel
     @Environment(HomeState.self) private var homeState
     @Environment(WorkspaceInputState.self) private var workspaceInput
-    @Environment(WorkspaceOutputState.self) private var workspaceOutput
 
     let file: File
     let level: CGFloat
@@ -51,14 +50,6 @@ struct FileRowView: View {
                 .truncationMode(.tail)
                 .allowsTightening(true)
                 .foregroundColor(.primary)
-
-            if let names = workspaceOutput.activeUsers[file.id] {
-                Image(systemName: "person.2.fill")
-                    .font(.caption)
-                    .foregroundStyle(.green)
-                    .accessibilityLabel("Active here — \(names)")
-                    .help("Active here — \(names)")
-            }
 
             if let dot = filesModel.statusDots[file.id] {
                 Circle()

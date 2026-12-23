@@ -9,19 +9,6 @@ import Observation
     public var selectedFolder: UUID? = nil
     public var currentTab: WorkspaceTab = .Welcome
     public var urlsOpened: [URL] = []
-    public private(set) var activeUsers: [UUID: String] = [:]
-
-    func updateActivity(_ workspace: UnsafeMutableRawPointer?) {
-        guard let workspace, let json = take_document_activity(workspace) else { return }
-        defer { free_text(json) }
-        let data = Data(String(cString: json).utf8)
-        guard let names = try? JSONDecoder().decode([String: String].self, from: data) else { return }
-        activeUsers = names.reduce(into: [:]) { result, entry in
-            if let id = UUID(uuidString: entry.key) {
-                result[id] = entry.value
-            }
-        }
-    }
 
     // Tab count includes non-files
     public var tabCount: Int = 0

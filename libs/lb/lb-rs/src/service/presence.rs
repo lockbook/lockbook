@@ -16,7 +16,6 @@ pub struct Presence {
     pub activity: Arc<HashMap<Uuid, Vec<Owner>>>,
     pub active_doc: Option<Uuid>,
     pub cursors: Arc<HashMap<Owner, Vec<u8>>>,
-    pub names: Arc<HashMap<Owner, String>>,
 }
 
 #[derive(Default)]
@@ -27,15 +26,6 @@ pub(crate) struct Live {
     focus: tokio::sync::watch::Sender<Option<native::Focus>>,
     view: Mutex<Presence>,
     wake: Mutex<Option<Wake>>,
-}
-
-impl Live {
-    pub(crate) fn cache_username(&self, owner: Owner, username: &str) {
-        let mut view = self.view.lock().unwrap();
-        if view.connected {
-            Arc::make_mut(&mut view.names).insert(owner, username.to_owned());
-        }
-    }
 }
 
 impl<S: Server, D: LocalDocuments> Lb<S, D> {
@@ -70,7 +60,7 @@ mod native {
     use super::*;
     use crate::io::server::LiveConnection;
     use crate::model::api::{
-        ClientMessage, DocumentActivity, LIVE_LEASE, LiveSignal, MAX_SIGNAL_BYTES, ServerMessage,
+        ClientMessage, DocumentActivity, LIVE_LEASE, LiveSignal, ServerMessage, valid_live_signal,
     };
     use crate::model::crypto::AESKey;
     use crate::model::symkey;
@@ -105,11 +95,10 @@ mod native {
     impl<S: Server, D: LocalDocuments> Lb<S, D> {
         pub async fn set_active_document(&self, id: Option<Uuid>) -> LbResult<()> {
             let focus = match id {
-                Some(id) => {
-                    let (doc, key, _) = self.v3_doc(id).await?;
+                Some(id) => self.live_document(id).await?.map(|(doc, key)| {
                     self.start_live();
-                    Some(Focus { id, doc, key, cursor: None, seen: Instant::now() })
-                }
+                    Focus { id, doc, key, cursor: None, seen: Instant::now() }
+                }),
                 None => None,
             };
             self.live.focus.send_replace(focus);
@@ -201,7 +190,7 @@ mod native {
                         if active != Some(focus.doc) { continue }
                         let Some(cursor) = focus.cursor else { continue };
                         let Ok(encrypted) = symkey::encrypt(&focus.key, &cursor) else { continue };
-                        if encrypted.value.len() > MAX_SIGNAL_BYTES { continue }
+                        if !valid_live_signal(&encrypted) { continue }
                         next_send = Instant::now() + CURSOR_SPACING;
                         ClientMessage::Cursor { doc: focus.doc, encrypted }
                     }
@@ -212,8 +201,8 @@ mod native {
                                 let entry = pending.entry(doc).or_default();
                                 *entry = (*entry).max(head);
                             }
-                            ServerMessage::ActivitySnapshot(docs) => self.apply_activity(docs, true).await,
-                            ServerMessage::Activity(doc) => self.apply_activity(vec![doc], false).await,
+                            ServerMessage::ActivitySnapshot(docs) => self.apply_activity(docs, true),
+                            ServerMessage::Activity(doc) => self.apply_activity(vec![doc], false),
                             ServerMessage::Cursor { doc, owner, encrypted } => {
                                 if active == Some(doc) {
                                     self.live.apply_cursor(doc, owner, encrypted);
@@ -233,21 +222,12 @@ mod native {
             }
         }
 
-        async fn apply_activity(&self, docs: Vec<DocumentActivity>, snapshot: bool) {
-            let names: HashMap<_, _> = {
-                let tx = self.ro_tx().await;
-                let names = &tx.db().pub_key_lookup;
-                docs.iter()
-                    .flat_map(|d| &d.accounts)
-                    .filter_map(|owner| names.get(owner).map(|name| (*owner, name.clone())))
-                    .collect()
-            };
+        fn apply_activity(&self, docs: Vec<DocumentActivity>, snapshot: bool) {
             self.live.update(|view| {
                 if snapshot {
                     view.connected = true;
                     view.activity = Default::default();
                 }
-                Arc::make_mut(&mut view.names).extend(names);
                 let activity = Arc::make_mut(&mut view.activity);
                 for DocumentActivity { doc, accounts } in docs {
                     if view.active_doc == Some(doc) {
@@ -266,6 +246,9 @@ mod native {
 
     impl Live {
         pub(crate) fn touch(&self) {
+            if !self.started.load(Ordering::Relaxed) {
+                return;
+            }
             self.focus.send_if_modified(|focus| {
                 let Some(focus) = focus else { return false };
                 let idle = focus.seen.elapsed() >= IDLE;
@@ -282,7 +265,9 @@ mod native {
                 .filter(|f| f.doc == doc)
                 .map(|f| f.key);
             let Some(key) = key else { return };
-            let cursor = encrypted.and_then(|c| symkey::decrypt(&key, &c).ok());
+            let cursor = encrypted
+                .filter(valid_live_signal)
+                .and_then(|c| symkey::decrypt(&key, &c).ok());
             self.update(|view| {
                 let cursors = Arc::make_mut(&mut view.cursors);
                 if let Some(cursor) = cursor {
