@@ -122,6 +122,15 @@ pub struct Thread {
     recovering: Option<Receiver<Vec<Line>>>,
     /// An in-place harness switch running off the UI thread.
     handoffing: Option<Receiver<HandoffOutcome>>,
+    /// Mid-thread harness switch deferred until the next message sends (avoids empty `Body::Session` clutter).
+    pending_harness: Option<Harness>,
+    /// Modal for claiming an idle `Host::Elsewhere` thread in place on this device.
+    continue_modal: Option<ContinueHereModal>,
+    /// Background `/clear` session boundary persistence.
+    clearing: Option<Receiver<Result<Vec<u8>, String>>>,
+    /// Cached `(dir, is_git_repo)` probed off-thread so the UI thread performs no filesystem IO.
+    git_repo_cache: Option<(PathBuf, bool)>,
+    probing_git_repo: Option<Receiver<(PathBuf, bool)>>,
     /// The part of the reply being written now.
     writing: Option<Writing>,
     /// What went wrong last, until dismissed or the next send.
@@ -146,11 +155,24 @@ pub struct Thread {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ModelOverflow {
+    Harness,
+    ChatGpt,
+    Anthropic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TouchMenu {
     Model,
     Agents,
-    MoreModels,
+    MoreModels(ModelOverflow),
     Auth,
+}
+
+struct ContinueHereModal {
+    harness: Harness,
+    dir: Option<PathBuf>,
+    picking: Option<Receiver<Option<PathBuf>>>,
 }
 
 struct PromptBox {
@@ -237,6 +259,10 @@ struct Row {
     view: TurnView,
     prompt: PromptBox,
     answer: MdEdit,
+    /// Read-only Markdown renderers for intermediate `Step::Said` assistant messages (keyed by step index).
+    said: HashMap<usize, MdEdit>,
+    /// Read-only Markdown renderer for `remark` (prior `view.answer` while new text streams).
+    remark: Option<MdEdit>,
     shots: HashMap<String, MdLabel>,
     fold: Fold,
     opened: HashSet<String>,
@@ -390,7 +416,7 @@ fn arrived<T>(waiting: &mut Option<Receiver<T>>) -> Option<T> {
     got.ok()
 }
 
-type HandoffOutcome = Result<(Harness, Vec<u8>), String>;
+type HandoffOutcome = Result<(Harness, Option<PathBuf>, Vec<u8>), String>;
 
 #[derive(Clone)]
 struct HarnessInfo {
@@ -617,6 +643,11 @@ impl Thread {
             threads,
             recovering: None,
             handoffing: None,
+            pending_harness: None,
+            continue_modal: None,
+            clearing: None,
+            git_repo_cache: None,
+            probing_git_repo: None,
             writing: None,
             error: None,
             error_expanded: false,
@@ -684,6 +715,20 @@ impl Thread {
                         ImageEmbedResolver::new(self.images.clone(), self.id)
                             .with_thread_links(resolver.clone(), self.embed_gen),
                     );
+                    for reader in row.said.values_mut() {
+                        reader.renderer.link_resolver = Box::new(resolver.clone());
+                        reader.renderer.embeds = Box::new(
+                            ImageEmbedResolver::new(self.images.clone(), self.id)
+                                .with_thread_links(resolver.clone(), self.embed_gen),
+                        );
+                    }
+                    if let Some(remark) = &mut row.remark {
+                        remark.renderer.link_resolver = Box::new(resolver.clone());
+                        remark.renderer.embeds = Box::new(
+                            ImageEmbedResolver::new(self.images.clone(), self.id)
+                                .with_thread_links(resolver.clone(), self.embed_gen),
+                        );
+                    }
                     for shot in row.shots.values_mut() {
                         shot.renderer.link_resolver = Box::new(resolver.clone());
                         shot.renderer.embeds = Box::new(
@@ -695,14 +740,25 @@ impl Thread {
                 }
                 None => self.row(view),
             };
-            for step in &row.view.steps {
-                if let render::Step::Tool(tool) = step {
-                    if !tool.pictures.is_empty() && !row.shots.contains_key(&tool.id) {
-                        row.shots
-                            .insert(tool.id.clone(), self.label(SHOT_IMAGE, Some(turn_id)));
+            let mut active_said: HashSet<usize> = HashSet::new();
+            for (idx, step) in row.view.steps.iter().enumerate() {
+                match step {
+                    render::Step::Tool(tool) => {
+                        if !tool.pictures.is_empty() && !row.shots.contains_key(&tool.id) {
+                            row.shots
+                                .insert(tool.id.clone(), self.label(SHOT_IMAGE, Some(turn_id)));
+                        }
                     }
+                    render::Step::Said(_) => {
+                        active_said.insert(idx);
+                        row.said
+                            .entry(idx)
+                            .or_insert_with(|| self.reader(Some(turn_id)));
+                    }
+                    render::Step::Thought(_) | render::Step::Note(_) => {}
                 }
             }
+            row.said.retain(|idx, _| active_said.contains(idx));
             self.rows.push(row);
         }
         if let Some(turn) = self.editing.as_ref().map(|edit| edit.turn) {
@@ -846,6 +902,8 @@ impl Thread {
             view,
             prompt: PromptBox::new(self.prompt_reader(turn)),
             answer: self.reader(turn),
+            said: HashMap::new(),
+            remark: None,
             shots: HashMap::new(),
             fold: Fold::default(),
             opened: HashSet::new(),
@@ -909,13 +967,25 @@ impl Thread {
         if self.try_note_preview(&text) {
             return;
         }
+        if replaced.is_none() && text.trim() == "/clear" {
+            self.clear_session();
+            return;
+        }
         self.error = None;
         self.updated = None;
         if !self.lockbook() && self.dir().is_none() {
             self.error = Some("Choose a folder for turns to run in.".into());
             return;
         }
-        let prefs = self.settings();
+        let pending_switch = self.pending_harness.take();
+        if pending_switch.is_some() {
+            self.close_idle_run();
+        }
+        let prefs = self.settings_for(
+            pending_switch
+                .map(Agent::Runs)
+                .unwrap_or_else(|| self.agent()),
+        );
         let now = chrono::Local::now().timestamp_millis();
         let echo = self.row(TurnView {
             id: Uuid::new_v4(),
@@ -948,8 +1018,8 @@ impl Thread {
                 .iter()
                 .all(|command| run.commands.send(command.clone()).is_ok())
         };
-        if !self.run.as_ref().is_some_and(all) {
-            let run = self.begin();
+        if pending_switch.is_some() || !self.run.as_ref().is_some_and(all) {
+            let run = self.begin_with(pending_switch);
             all(&run);
             self.run = Some(run);
         }
@@ -1044,9 +1114,18 @@ impl Thread {
         }
     }
 
+    /// The agent recorded in the latest `Body::Session` line (ignoring any pending UI switch).
+    fn session_agent(&self) -> Option<Agent> {
+        lb_thread::latest_session(&self.buffer)
+            .map(|session| Agent::named(session.harness).unwrap_or(Agent::Runs(Harness::ClaudeCode)))
+    }
+
     fn agent(&self) -> Agent {
-        if let Some(session) = lb_thread::latest_session(&self.buffer) {
-            return Agent::named(session.harness).unwrap_or(Agent::Runs(Harness::ClaudeCode));
+        if let Some(pending) = self.pending_harness {
+            return Agent::Runs(pending);
+        }
+        if let Some(session_agent) = self.session_agent() {
+            return session_agent;
         }
         let chosen = match self.prefs.harness.as_deref() {
             None => Some(Agent::Runs(Harness::ClaudeCode)),
@@ -1146,13 +1225,18 @@ impl Thread {
     }
 
     fn settings(&self) -> ThreadPrefs {
-        let harness = self.agent().pref();
+        self.settings_for(self.agent())
+    }
+
+    fn settings_for(&self, agent: Agent) -> ThreadPrefs {
+        let harness = agent.pref();
         if harness != self.prefs.harness {
             return ThreadPrefs {
                 harness,
                 dir: self.prefs.dir.clone(),
                 auto_attach_embeds: self.prefs.auto_attach_embeds,
                 capture_git_checkpoint: self.prefs.capture_git_checkpoint,
+                use_new_worktree: self.prefs.use_new_worktree,
                 ..Default::default()
             };
         }
@@ -1553,7 +1637,9 @@ impl Thread {
     }
 
     pub fn has_modal(&self) -> bool {
-        self.artifact_modal.is_some() || self.reviewing.is_some()
+        self.artifact_modal.is_some()
+            || self.reviewing.is_some()
+            || self.continue_modal.is_some()
     }
 
     pub fn will_consume_touch(&self, pos: Pos2) -> bool {
@@ -1564,10 +1650,19 @@ impl Thread {
     fn host(&self) -> Host {
         match lb_thread::latest_session(&self.buffer) {
             None => Host::Nobody,
-            Some(_) if self.lockbook() => Host::Here,
+            Some(s) if s.harness == lb_chat::HARNESS => Host::Here,
             Some(s) if s.by == self.me && s.device == self.device => Host::Here,
             Some(s) => Host::Elsewhere { by: s.by.to_string(), device: s.device.to_string() },
         }
+    }
+
+    /// Whether a turn or remote background task is currently active on another host.
+    fn running_elsewhere(&self) -> bool {
+        lb_thread::active_turn(&self.buffer).is_some()
+            || self.buffer.tasks().into_iter().any(|task| {
+                task.status == TaskStatus::Running
+                    && (task.by != self.me || task.device != self.device)
+            })
     }
 
     /// The folder turns run in: the session's once it has begun, till then the one chosen.
@@ -1584,20 +1679,140 @@ impl Thread {
         }
     }
 
+    fn dir_is_git_repo(&self) -> bool {
+        let Some(dir) = self.dir() else { return false };
+        self.git_repo_cache
+            .as_ref()
+            .is_some_and(|(cached, is_repo)| *cached == dir && *is_repo)
+    }
+
+    fn poll_git_repo(&mut self) {
+        if let Some((dir, is_repo)) = arrived(&mut self.probing_git_repo) {
+            self.git_repo_cache = Some((dir, is_repo));
+        }
+        if self.lockbook() || self.probing_git_repo.is_some() {
+            return;
+        }
+        let Some(dir) = self.dir() else { return };
+        if self
+            .git_repo_cache
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == dir)
+        {
+            return;
+        }
+        self.probing_git_repo = Some(spawn(&self.ctx, move || {
+            let is_repo = probe_git_repo(&dir);
+            (dir, is_repo)
+        }));
+    }
+
     fn can_switch_in_place(&self) -> bool {
-        matches!(self.agent(), Agent::Runs(_))
+        matches!(self.session_agent(), Some(Agent::Runs(_)))
             && self.host() == Host::Here
             && !self.working()
             && self.sending.is_empty()
             && self.handoffing.is_none()
     }
 
+    /// Queues a mid-thread harness switch in local UI state, deferring the `Body::Session`
+    /// write via `lb_thread::handoff_in_place` until the next message is actually sent.
+    fn queue_harness_switch(&mut self, to_harness: Harness) {
+        if !self.can_switch_in_place() {
+            return;
+        }
+        if self.session_agent() == Some(Agent::Runs(to_harness)) {
+            self.pending_harness = None;
+        } else {
+            self.pending_harness = Some(to_harness);
+        }
+        let dir = self.dir().or_else(|| self.prefs.dir.clone());
+        self.set_prefs(ThreadPrefs {
+            harness: Agent::Runs(to_harness).pref(),
+            dir,
+            auto_attach_embeds: self.prefs.auto_attach_embeds,
+            capture_git_checkpoint: self.prefs.capture_git_checkpoint,
+            use_new_worktree: self.prefs.use_new_worktree,
+            ..Default::default()
+        });
+        self.account = None;
+    }
+
+    fn open_continue_modal(&mut self) {
+        if self.running_elsewhere() || self.handoffing.is_some() || self.forking.is_some() {
+            return;
+        }
+        let default_harness = match self.session_agent() {
+            Some(Agent::Runs(h)) if self.installed(h) => h,
+            Some(Agent::Runs(h)) => Harness::ALL
+                .into_iter()
+                .find(|candidate| self.installed(*candidate))
+                .unwrap_or(h),
+            _ => Harness::ALL
+                .into_iter()
+                .find(|candidate| self.installed(*candidate))
+                .unwrap_or(Harness::ClaudeCode),
+        };
+        let dir = self.prefs.dir.clone();
+        self.continue_modal = Some(ContinueHereModal { harness: default_harness, dir, picking: None });
+    }
+
+    fn poll_continue_modal(&mut self) {
+        if let Some(modal) = &mut self.continue_modal {
+            if let Some(dir) = arrived(&mut modal.picking).flatten() {
+                modal.dir = Some(dir);
+            }
+        }
+    }
+
+    fn claim_here_in_place(&mut self, to_harness: Harness, to_cwd: PathBuf) {
+        if self.running_elsewhere() || self.handoffing.is_some() {
+            return;
+        }
+        self.error = None;
+        self.updated = None;
+        self.continue_modal = None;
+        let mut closing = std::mem::take(&mut self.closing_runs);
+        if let Some(handle) = self.run.take().and_then(|mut run| {
+            let _ = run.commands.send(Command::Close);
+            run.hosting.take()
+        }) {
+            closing.push(handle);
+        }
+        let (lb, blocking_lb, id, device) =
+            (self.core.async_lb().clone(), self.core.clone(), self.id, self.device.clone());
+        let handoff = move || -> HandoffOutcome {
+            for handle in closing {
+                let _ = handle.join();
+            }
+            block_on(async {
+                lb_thread::handoff_in_place(
+                    &lb,
+                    id,
+                    to_harness,
+                    Some(to_cwd.clone()),
+                    &device,
+                    None,
+                )
+                .await
+                .map_err(lb_thread::Error::from)
+            })?;
+            let bytes = blocking_lb
+                .read_document(id)
+                .map_err(|err| err.to_string())?;
+            Ok((to_harness, Some(to_cwd), bytes))
+        };
+        self.handoffing = Some(spawn(&self.ctx, handoff));
+    }
+
+    #[cfg(test)]
     fn switch_harness_in_place(&mut self, to_harness: Harness) {
         if !self.can_switch_in_place() {
             return;
         }
         self.error = None;
         self.updated = None;
+        self.pending_harness = None;
         // Close any parked idle run first so the local lease is released before handoff_in_place.
         let mut closing = std::mem::take(&mut self.closing_runs);
         if let Some(handle) = self.run.take().and_then(|mut run| {
@@ -1620,7 +1835,7 @@ impl Thread {
             let bytes = blocking_lb
                 .read_document(id)
                 .map_err(|err| err.to_string())?;
-            Ok((to_harness, bytes))
+            Ok((to_harness, None, bytes))
         };
         self.handoffing = Some(spawn(&self.ctx, handoff));
     }
@@ -1628,14 +1843,18 @@ impl Thread {
     fn poll_handoff(&mut self) {
         let Some(result) = arrived(&mut self.handoffing) else { return };
         match result {
-            Ok((to_harness, bytes)) => {
+            Ok((to_harness, claimed_dir, bytes)) => {
                 self.reload(&bytes);
-                let dir = self.dir().or_else(|| self.prefs.dir.clone());
+                self.pending_harness = None;
+                let dir = claimed_dir
+                    .or_else(|| self.dir())
+                    .or_else(|| self.prefs.dir.clone());
                 self.set_prefs(ThreadPrefs {
                     harness: Agent::Runs(to_harness).pref(),
                     dir,
                     auto_attach_embeds: self.prefs.auto_attach_embeds,
                     capture_git_checkpoint: self.prefs.capture_git_checkpoint,
+                    use_new_worktree: self.prefs.use_new_worktree,
                     ..Default::default()
                 });
                 self.account = None;
@@ -1646,6 +1865,115 @@ impl Thread {
             }
             Err(err) => self.error = Some(err),
         }
+    }
+
+    /// Starts a fresh native session boundary in the same thread without wiping transcript history.
+    /// Appends a `Body::Session` with `native: ""` so the next turn opens a brand-new native session
+    /// and a visual `"New session"` divider appears after the previous turn.
+    fn clear_session(&mut self) {
+        if self.working() || !self.sending.is_empty() || self.handoffing.is_some() {
+            self.error =
+                Some("Wait for the current turn to finish before starting a new session.".into());
+            return;
+        }
+        if self.rows.is_empty() && lb_thread::latest_session(&self.buffer).is_none() {
+            self.updated = Some("Already at the start of a new session.".into());
+            return;
+        }
+        self.error = None;
+        self.updated = None;
+        self.pending_harness = None;
+        self.close_idle_run();
+
+        let (harness, cwd) = match self.agent() {
+            Agent::Lockbook => (lb_chat::HARNESS.to_string(), "/".to_string()),
+            Agent::Runs(h) => {
+                let cwd = self
+                    .dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                (h.id().to_string(), cwd)
+            }
+        };
+        let boundary = Line {
+            id: Uuid::new_v4(),
+            ts: chrono::Local::now().timestamp_millis(),
+            by: self.me.clone(),
+            device: self.device.clone(),
+            body: Body::Session { harness, native: String::new(), cwd },
+        };
+        // Reflect immediately in local buffer so the `"New session"` divider draws on the same frame.
+        self.take(vec![boundary.clone()]);
+
+        let closing = std::mem::take(&mut self.closing_runs);
+        let (lb, blocking_lb, id) =
+            (self.core.async_lb().clone(), self.core.clone(), self.id);
+        let persist = move || -> Result<Vec<u8>, String> {
+            for handle in closing {
+                let _ = handle.join();
+            }
+            block_on(async {
+                let _lease = lb_thread::Lease::take(&lb, id).await?;
+                let base = lb.read_document(id).await?;
+                let mut buffer = Buffer::new(&base);
+                if !buffer.lines().any(|known| known.id == boundary.id) {
+                    buffer.push(boundary);
+                    lb.write_from_base(id, &base, buffer.serialize(), None)
+                        .await?;
+                }
+                Ok(())
+            })?;
+            blocking_lb
+                .read_document(id)
+                .map_err(|err| err.to_string())
+        };
+        self.clearing = Some(spawn(&self.ctx, persist));
+        self.jump = true;
+    }
+
+    fn poll_clear(&mut self) {
+        let Some(result) = arrived(&mut self.clearing) else { return };
+        match result {
+            Ok(bytes) => self.reload(&bytes),
+            Err(err) => self.error = Some(format!("Couldn't start a new session: {err}")),
+        }
+    }
+
+    /// Maps the turn immediately preceding a fresh session boundary (`Body::Session { native: "" }`)
+    /// to its divider label (`"New session"` or `"New session · <Agent>"`).
+    pub(super) fn session_dividers(&self) -> HashMap<Uuid, String> {
+        let active_turns: HashSet<Uuid> =
+            self.rows.iter().map(|row| row.view.id).collect();
+        let mut dividers = HashMap::new();
+        let mut last_turn: Option<Uuid> = None;
+        let mut prev_harness: Option<&str> = None;
+        for line in self.buffer.lines() {
+            match &line.body {
+                Body::Start { turn, .. } if active_turns.contains(turn) => {
+                    last_turn = Some(*turn);
+                }
+                Body::Session { harness, native, .. } => {
+                    if native.is_empty() {
+                        if let Some(after) = last_turn {
+                            let label = match prev_harness {
+                                Some(prev) if prev != harness.as_str() => {
+                                    let title: &str = match Agent::named(harness) {
+                                        Some(agent) => agent.title(),
+                                        None => harness.as_str(),
+                                    };
+                                    format!("New session · {title}")
+                                }
+                                _ => "New session".to_string(),
+                            };
+                            dividers.insert(after, label);
+                        }
+                    }
+                    prev_harness = Some(harness.as_str());
+                }
+                _ => {}
+            }
+        }
+        dividers
     }
 
     fn toggle_auto_attach_embeds(&mut self) {
@@ -1780,14 +2108,21 @@ impl Thread {
     }
 
     fn begin(&mut self) -> Run {
-        let harness = match self.agent() {
+        self.begin_with(None)
+    }
+
+    fn begin_with(&mut self, pending_switch: Option<Harness>) -> Run {
+        let begun = lb_thread::latest_session(&self.buffer).is_some();
+        let harness = pending_switch.or(match self.agent() {
             Agent::Runs(harness) => Some(harness),
             Agent::Lockbook => None,
-        };
+        });
         let needs_scratch_dir = harness.is_some()
             && self.prefs.dir.is_none()
             && lb_thread::latest_session(&self.buffer)
                 .is_none_or(|s| s.harness == lb_chat::HARNESS || s.cwd.trim().is_empty());
+        let create_worktree =
+            harness.is_some() && !begun && self.prefs.use_new_worktree && pending_switch.is_none();
         let target = harness.zip(self.dir());
         let claude = self.claude.clone();
         let codex = self.codex.clone();
@@ -1815,8 +2150,47 @@ impl Thread {
                     let tools = Box::new(tools::ThreadTools::new(lb.clone(), id));
                     lb_chat::host(&lb, id, &device, tools, taken, on_event)
                 }
-                Some((harness, dir)) => {
-                    if needs_scratch_dir {
+                Some((harness, mut dir)) => {
+                    if let Some(to_harness) = pending_switch {
+                        let switched = block_on(async {
+                            lb_thread::handoff_in_place(
+                                lb.async_lb(),
+                                id,
+                                to_harness,
+                                None,
+                                &device,
+                                None,
+                            )
+                            .await
+                            .map_err(lb_thread::Error::from)?;
+                            lb_thread::read(lb.async_lb(), id).await
+                        });
+                        match switched {
+                            Ok(buf) => {
+                                if let Some(session_line) = buf
+                                    .lines()
+                                    .filter(|l| matches!(l.body, Body::Session { .. }))
+                                    .last()
+                                    .cloned()
+                                {
+                                    on_event(Event::Line(session_line));
+                                }
+                            }
+                            Err(err) => {
+                                said(Ran::Done(Err(err)));
+                                return;
+                            }
+                        }
+                    } else if create_worktree {
+                        match create_thread_worktree(&dir, id) {
+                            Ok(Some(wt)) => dir = wt,
+                            Ok(None) => {}
+                            Err(err) => {
+                                said(Ran::Done(Err(err)));
+                                return;
+                            }
+                        }
+                    } else if needs_scratch_dir {
                         let _ = std::fs::create_dir_all(&dir);
                     }
                     let host_root = dir.clone();
@@ -2284,6 +2658,84 @@ fn detect_vault_artifact_conflicts(
 fn scratch_dir_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".lockbook").join("scratch"))
+}
+
+fn worktrees_base_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".lockbook").join("worktrees"))
+}
+
+/// Pure path check (no disk IO) for whether `dir` lives under `~/.lockbook/worktrees/`.
+pub(super) fn is_worktree_dir(dir: &std::path::Path) -> bool {
+    worktrees_base_dir().is_some_and(|base| dir.starts_with(&base))
+}
+
+/// Off-thread check for whether `dir` is inside a git repository.
+fn probe_git_repo(dir: &std::path::Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
+/// Creates a dedicated git worktree under `~/.lockbook/worktrees/<repo>/<branch>` off-thread.
+/// Returns `Ok(None)` if `dir` is not a git repository.
+pub(super) fn create_thread_worktree(
+    dir: &std::path::Path, thread_id: Uuid,
+) -> Result<Option<PathBuf>, String> {
+    let top = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|err| format!("Couldn't run git to check repository: {err}"))?;
+    if !top.status.success() {
+        return Ok(None);
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let raw_repo = repo_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "repo".to_string());
+    let repo_name: String = raw_repo
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .collect();
+    let short_id = &thread_id.simple().to_string()[..8];
+    let base = worktrees_base_dir()
+        .ok_or_else(|| "Couldn't locate home directory for git worktrees.".to_string())?;
+    let repo_worktrees = base.join(&repo_name);
+    std::fs::create_dir_all(&repo_worktrees)
+        .map_err(|err| format!("Couldn't create worktrees directory: {err}"))?;
+
+    let mut branch = format!("lb-{short_id}");
+    let mut target = repo_worktrees.join(&branch);
+    let mut suffix = 1u32;
+    while target.exists() {
+        suffix += 1;
+        branch = format!("lb-{short_id}-{suffix}");
+        target = repo_worktrees.join(&branch);
+    }
+
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_root)
+        .args(["worktree", "add", "-b", &branch])
+        .arg(&target)
+        .arg("HEAD")
+        .output()
+        .map_err(|err| format!("Couldn't create git worktree: {err}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("Couldn't create git worktree: {stderr}"));
+    }
+    Ok(Some(target))
 }
 
 fn markdown_link_targets(text: &str) -> Vec<&str> {

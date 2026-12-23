@@ -531,6 +531,7 @@ pub mod phosphor {
     pub const CIRCLE: &str = "\u{e18a}";
     pub const LINE_SEGMENT: &str = "\u{e6d2}";
     /// Where a linked issue or pull request stands (with `CIRCLE`, `CHECK_CIRCLE`).
+    pub const GIT_BRANCH: &str = "\u{e27a}";
     pub const GIT_MERGE: &str = "\u{e280}";
     pub const GIT_PULL_REQUEST: &str = "\u{e282}";
     pub const PROHIBIT: &str = "\u{e3de}";
